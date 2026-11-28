@@ -373,6 +373,9 @@ jobs:
     env:
       GLIDEFS_FORCE_USER_COPY: ${{ matrix.force_user_copy }}
       GLIDEFS_TEST_FORCE_USER_COPY: ${{ matrix.force_user_copy }}
+      # Line tables so a crash in a test binary has a symbolized backtrace (fio_bench died with an
+      # unexplained SIGSEGV once, 2026-11-24; the cores below are for the next occurrence).
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -465,10 +468,14 @@ jobs:
           sudo udevadm control --reload-rules
       - name: Report kernel version
         run: uname -r
+      - name: Capture cores from crashing test binaries
+        run: |
+          sudo apt-get install -y gdb
+          sudo sysctl -w kernel.core_pattern=/tmp/core.%e.%p
       - name: fio benchmark (${{ matrix.transport }})
-        run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features fio-bench --test fio_bench -- --nocapture --test-threads=1
+        run: sudo -E env "PATH=$PATH" bash -c 'ulimit -c unlimited; exec cargo test -p glidefs --release --features fio-bench --test fio_bench -- --nocapture --test-threads=1'
       - name: fio verify (${{ matrix.transport }})
-        run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features fio-bench --test fio_verify -- --nocapture
+        run: sudo -E env "PATH=$PATH" bash -c 'ulimit -c unlimited; exec cargo test -p glidefs --release --features fio-bench --test fio_verify -- --nocapture'
       - name: Handoff durability per-PR (${{ matrix.transport }})
         run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features ublk,fio-bench,test-fault-injection --test handoff_durability -- --ignored --nocapture handoff_durability_crh_per_pr
       - name: Handoff fault-injection grid (${{ matrix.transport }})
@@ -486,7 +493,14 @@ jobs:
         run: sudo -E env "PATH=$PATH" cargo test -p glidefs --features ublk,docker-tests --test docker_integration --verbose fs_crash -- --nocapture
       - name: Kernel logs (on failure)
         if: failure()
-        run: sudo dmesg --color=never | tail -200
+        run: |
+          sudo dmesg --color=never | tail -200
+          for core in /tmp/core.*; do
+            [ -e "$core" ] || continue
+            echo "::group::backtrace of $core"
+            sudo gdb -batch -ex "bt 40" -ex "thread apply all bt 15" -c "$core" 2>&1 | head -300
+            echo "::endgroup::"
+          done
 
   fuzz:
     name: Fuzz Tests
