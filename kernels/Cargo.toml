@@ -83,9 +83,13 @@ mut_count_by_deltas = []
 mut_cut_publishes_with_skips = []
 # A pass that never rotated (it flushed nothing) publishes the manifest: Verus red on `cut_publish::pass_verdict`.
 mut_cut_ignores_blocked_flush = []
+# A pass that skipped nothing and rotated is refused (a retry after the skip clears never publishes): Verus red on `cut_publish::pass_verdict`.
+mut_cut_refuses_a_clean_pass = []
 
 # A cut whose snapshot index entry was not saved is reported persisted: Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_without_index = []
+# A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
+mut_report_refuses_an_indexed_cut = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

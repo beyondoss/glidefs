@@ -20,6 +20,8 @@
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_report_without_index` (a cut whose index entry was not saved
 //! is reported persisted); `mut_gc_reclaims_named` (the collector step reclaims a named pack past its grace period: the clone theorem goes red;
 //! it also turns `pack_liveness::pack_verdict`'s proof red). `mut_gc_ignores_manifests` turns `pack_verdict`'s proof red.
+//! `mut_report_refuses_an_indexed_cut` (the liveness partner: a cut whose manifest and index entry are both saved is never reported) turns
+//! `snapshot_reported`'s proof red.
 
 #[cfg(verus_only)]
 use crate::pack_liveness::{verdict_spec, Verdict};
@@ -32,23 +34,31 @@ pub open spec fn reported_spec(persisted: bool, indexed: bool) -> bool {
 }
 
 /// `persisted`: the snapshot's manifest is in the store (`SnapshotResult::snapshot_persisted`); `indexed`: its index entry was saved.
-#[cfg(not(feature = "mut_report_without_index"))]
+#[cfg(not(any(feature = "mut_report_without_index", feature = "mut_report_refuses_an_indexed_cut")))]
 pub fn snapshot_reported(persisted: bool, indexed: bool) -> (r: bool)
     ensures
         r == reported_spec(persisted, indexed),
         r ==> persisted && indexed,
+        // Liveness: once the index entry is saved on a retry, the cut is reported.
+        (persisted && indexed) ==> r,
 {
     persisted && indexed
 }
 
-/// Mutation `mut_report_without_index`: the index entry is not asked.
-#[cfg(feature = "mut_report_without_index")]
+/// Mutations: `mut_report_without_index` does not ask the index entry; `mut_report_refuses_an_indexed_cut` never reports a cut.
+#[cfg(any(feature = "mut_report_without_index", feature = "mut_report_refuses_an_indexed_cut"))]
 pub fn snapshot_reported(persisted: bool, indexed: bool) -> (r: bool)
     ensures
         r == reported_spec(persisted, indexed),
         r ==> persisted && indexed,
+        // Liveness: once the index entry is saved on a retry, the cut is reported.
+        (persisted && indexed) ==> r,
 {
-    persisted
+    if cfg!(feature = "mut_report_refuses_an_indexed_cut") {
+        false
+    } else {
+        persisted
+    }
 }
 
 // ---- The model: the shared store ----

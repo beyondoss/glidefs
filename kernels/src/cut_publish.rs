@@ -15,7 +15,8 @@
 //!   block, a write at least as new as the last one acknowledged before the cut began.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_cut_publishes_with_skips` (a skip a write race explains
-//! publishes), `mut_cut_ignores_blocked_flush` (a pass that never rotated publishes).
+//! publishes), `mut_cut_ignores_blocked_flush` (a pass that never rotated publishes), `mut_cut_refuses_a_clean_pass` (the liveness partner: a
+//! pass that skipped nothing and rotated is refused, so a retry after the refusal clears never publishes).
 
 use crate::flush_kernel::Vol;
 #[cfg(verus_only)]
@@ -48,12 +49,14 @@ pub open spec fn verdict_spec(skipped: int, raced: int, blocked: bool, pass: int
 
 /// `skipped`: the blocks the pass skipped (`FlushStats::blocks_crc_mismatched`: every skipped block counts once); `raced`: the part of them a
 /// concurrent write explains; `blocked`: the pass returned before it rotated; `pass`: 1-based pass number; `max_passes`: the budget.
-#[cfg(not(any(feature = "mut_cut_publishes_with_skips", feature = "mut_cut_ignores_blocked_flush")))]
+#[cfg(not(any(feature = "mut_cut_publishes_with_skips", feature = "mut_cut_ignores_blocked_flush", feature = "mut_cut_refuses_a_clean_pass")))]
 pub fn pass_verdict(skipped: usize, raced: usize, blocked: bool, pass: usize, max_passes: usize) -> (r: Verdict)
     ensures
         r == verdict_spec(skipped as int, raced as int, blocked, pass as int, max_passes as int),
         r is Publish ==> skipped == 0 && !blocked,
         blocked ==> r is Fail,
+        // Liveness: once the skip clears (a retry's pass skipped nothing and rotated), the pass publishes.
+        (!blocked && skipped == 0) ==> r is Publish,
         // A retry stays inside the budget.
         r is Retry ==> pass < max_passes,
 {
@@ -69,16 +72,20 @@ pub fn pass_verdict(skipped: usize, raced: usize, blocked: bool, pass: usize, ma
 }
 
 /// Mutations: `mut_cut_publishes_with_skips` publishes when every skip is explained by a write race; `mut_cut_ignores_blocked_flush` treats a
-/// pass that never rotated as a clean one.
-#[cfg(any(feature = "mut_cut_publishes_with_skips", feature = "mut_cut_ignores_blocked_flush"))]
+/// pass that never rotated as a clean one; `mut_cut_refuses_a_clean_pass` refuses every pass that skipped nothing.
+#[cfg(any(feature = "mut_cut_publishes_with_skips", feature = "mut_cut_ignores_blocked_flush", feature = "mut_cut_refuses_a_clean_pass"))]
 pub fn pass_verdict(skipped: usize, raced: usize, blocked: bool, pass: usize, max_passes: usize) -> (r: Verdict)
     ensures
         r == verdict_spec(skipped as int, raced as int, blocked, pass as int, max_passes as int),
         r is Publish ==> skipped == 0 && !blocked,
         blocked ==> r is Fail,
+        // Liveness: once the skip clears (a retry's pass skipped nothing and rotated), the pass publishes.
+        (!blocked && skipped == 0) ==> r is Publish,
         r is Retry ==> pass < max_passes,
 {
     if blocked && !cfg!(feature = "mut_cut_ignores_blocked_flush") {
+        Verdict::Fail
+    } else if cfg!(feature = "mut_cut_refuses_a_clean_pass") {
         Verdict::Fail
     } else if skipped == 0 || (cfg!(feature = "mut_cut_publishes_with_skips") && raced == skipped) {
         Verdict::Publish
