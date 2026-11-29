@@ -4326,6 +4326,38 @@ async fn a_restart_counts_the_dirty_blocks_the_metadata_holds() {
     assert_eq!(cache.syncing_block_count(), blocks_in(&cache, SparseBlockState::SYNCING));
 }
 
+/// After every move of a block between phases the counters are the numbers of DIRTY and SYNCING blocks
+/// (`block_counters::lemma_a_block_move_keeps_the_counters_equal`): a write, a claim, a write over a claimed block, a requeue, a claim
+/// and an eviction, each checked against a scan of the state map.
+#[tokio::test]
+async fn every_move_of_a_block_keeps_the_counters_equal_the_phases() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let _clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    let agree = |what: &str| {
+        assert_eq!(cache.dirty_block_count(), blocks_in(&cache, SparseBlockState::DIRTY), "dirty after {what}");
+        assert_eq!(cache.syncing_block_count(), blocks_in(&cache, SparseBlockState::SYNCING), "syncing after {what}");
+    };
+    for i in 0..4u64 {
+        cache.write(i * 4096, &vec![0x60 + i as u8; 4096]).unwrap();
+    }
+    agree("four writes");
+    assert!(cache.inner.transition_dirty_to_syncing(0));
+    assert!(cache.inner.transition_dirty_to_syncing(1));
+    agree("two claims");
+    cache.write(0, &vec![0x70; 4096]).unwrap();
+    agree("a write over a claimed block");
+    assert!(cache.inner.requeue_syncing(1));
+    agree("a requeue");
+    assert!(cache.inner.transition_dirty_to_syncing(1));
+    assert!(cache.inner.evict_synced(1, true));
+    agree("a covered eviction");
+    assert!(!cache.inner.evict_synced(1, true));
+    agree("a refused eviction");
+}
+
 /// A restart whose WAL holds a write over a block the metadata has SYNCING (a rotation, then a guest write, then a crash): the block is
 /// DIRTY once and counts once. `init.rs` counted it in the load (SYNCING) and again for the WAL entry.
 #[tokio::test]
