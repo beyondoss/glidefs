@@ -79,6 +79,9 @@ mut_purge_gate_admits_packs = []
 # The recovered counters are the deltas of the load, not the final phases: Verus red on `block_counters::recount`; glidefs `block::write_cache::tests::a_restart_counts_the_dirty_blocks_the_metadata_holds`.
 mut_count_by_deltas = []
 
+# A block that leaves SYNCING for DIRTY leaves the syncing counter where it was: Verus red on `block_counters::move_delta`.
+mut_move_forgets_syncing = []
+
 # A pass that skipped blocks a write race explains publishes the manifest: Verus red on `cut_publish::pass_verdict`.
 mut_cut_publishes_with_skips = []
 # A pass that never rotated (it flushed nothing) publishes the manifest: Verus red on `cut_publish::pass_verdict`.

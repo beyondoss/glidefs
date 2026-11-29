@@ -4326,6 +4326,66 @@ async fn a_restart_counts_the_dirty_blocks_the_metadata_holds() {
     assert_eq!(cache.syncing_block_count(), blocks_in(&cache, SparseBlockState::SYNCING));
 }
 
+/// After every move of a block between phases the counters are the numbers of DIRTY and SYNCING blocks
+/// (`block_counters::lemma_a_block_move_keeps_the_counters_equal`): a write, a claim, a write over a claimed block, a requeue, a claim
+/// and an eviction, each checked against a scan of the state map.
+#[tokio::test]
+async fn every_move_of_a_block_keeps_the_counters_equal_the_phases() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let _clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    let agree = |what: &str| {
+        assert_eq!(cache.dirty_block_count(), blocks_in(&cache, SparseBlockState::DIRTY), "dirty after {what}");
+        assert_eq!(cache.syncing_block_count(), blocks_in(&cache, SparseBlockState::SYNCING), "syncing after {what}");
+    };
+    for i in 0..4u64 {
+        cache.write(i * 4096, &vec![0x60 + i as u8; 4096]).unwrap();
+    }
+    agree("four writes");
+    assert!(cache.inner.transition_dirty_to_syncing(0));
+    assert!(cache.inner.transition_dirty_to_syncing(1));
+    agree("two claims");
+    cache.write(0, &vec![0x70; 4096]).unwrap();
+    agree("a write over a claimed block");
+    assert!(cache.inner.requeue_syncing(1));
+    agree("a requeue");
+    assert!(cache.inner.transition_dirty_to_syncing(1));
+    assert!(cache.inner.evict_synced(1, true));
+    agree("a covered eviction");
+    assert!(!cache.inner.evict_synced(1, true));
+    agree("a refused eviction");
+}
+
+/// The successor's `replay_wal_tail` over a WAL entry for a block it holds SYNCING (a claimed block the predecessor then wrote): the block
+/// is DIRTY once, and leaves the syncing counter as it enters the dirty one. It used to add to the dirty counter only, leaving the syncing
+/// counter above the phases for good, so a detach never read drained.
+#[tokio::test]
+async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let _clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, &vec![0x61; 4096]).unwrap();
+    cache.write(4096, &vec![0x62; 4096]).unwrap();
+    assert!(cache.inner.transition_dirty_to_syncing(0));
+    assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (1, 1));
+
+    // The predecessor's later write to block 0, beyond this cache's sequence.
+    let mut buf = Vec::new();
+    crate::block::wal::serialize_entry(&mut buf, 0, 1_000_000);
+    let wal = crate::block::wal::Wal::open(&config.wal_path()).unwrap();
+    wal.append_batch(&buf).unwrap();
+    wal.sync().unwrap();
+
+    assert_eq!(cache.replay_wal_tail().unwrap(), 1);
+    assert_eq!(blocks_in(&cache, SparseBlockState::SYNCING), 0);
+    assert_eq!(cache.syncing_block_count(), 0, "the block left SYNCING");
+    assert_eq!(cache.dirty_block_count(), blocks_in(&cache, SparseBlockState::DIRTY), "and counts once as DIRTY");
+}
+
 /// A restart whose WAL holds a write over a block the metadata has SYNCING (a rotation, then a guest write, then a crash): the block is
 /// DIRTY once and counts once. `init.rs` counted it in the load (SYNCING) and again for the WAL entry.
 #[tokio::test]

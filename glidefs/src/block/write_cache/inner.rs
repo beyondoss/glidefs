@@ -1171,6 +1171,26 @@ impl CacheInner {
         }
     }
 
+    /// Move the dirty and syncing counters for one block that just went from phase `from` to phase `to` by a CAS that succeeded: each by
+    /// the step `block_counters::move_delta` gives, so after every move the counters are the numbers of DIRTY and SYNCING blocks
+    /// (`block_counters::lemma_a_block_move_keeps_the_counters_equal`, with `recount` at the open).
+    #[inline]
+    pub(super) fn count_move(&self, from: u8, to: u8) {
+        use glidefs_kernels::block_counters::{move_delta, Step};
+        let d = move_delta(from, to);
+        for (counter, step) in [(&self.dirty_block_count, d.dirty), (&self.syncing_block_count, d.syncing)] {
+            match step {
+                Step::Up => {
+                    counter.fetch_add(1, Ordering::Release);
+                }
+                Step::Down => {
+                    counter.fetch_sub(1, Ordering::Release);
+                }
+                Step::Same => {}
+            }
+        }
+    }
+
     /// CAS loop to transition a block to Dirty state (lock-free).
     ///
     /// Delegates the CAS logic to `SparseStateMap::transition_to_dirty()` and
@@ -1184,12 +1204,11 @@ impl CacheInner {
         match self.state_map.transition_to_dirty(idx) {
             DirtyTransition::AlreadyDirty => false,
             DirtyTransition::FromCleanOrNotPresent => {
-                self.dirty_block_count.fetch_add(1, Ordering::Release);
+                self.count_move(SparseBlockState::CLEAN, SparseBlockState::DIRTY);
                 true
             }
             DirtyTransition::FromSyncing => {
-                self.syncing_block_count.fetch_sub(1, Ordering::Release);
-                self.dirty_block_count.fetch_add(1, Ordering::Release);
+                self.count_move(SparseBlockState::SYNCING, SparseBlockState::DIRTY);
                 true
             }
         }
@@ -1202,8 +1221,7 @@ impl CacheInner {
     #[inline]
     pub(super) fn transition_dirty_to_syncing(&self, idx: usize) -> bool {
         if self.state_map.transition_dirty_to_syncing(idx) {
-            self.dirty_block_count.fetch_sub(1, Ordering::Release);
-            self.syncing_block_count.fetch_add(1, Ordering::Release);
+            self.count_move(SparseBlockState::DIRTY, SparseBlockState::SYNCING);
             true
         } else {
             false
@@ -1219,7 +1237,7 @@ impl CacheInner {
     #[inline]
     pub(super) fn transition_syncing_to_not_present(&self, idx: usize) -> bool {
         if self.state_map.transition_syncing_to_not_present(idx) {
-            self.syncing_block_count.fetch_sub(1, Ordering::Release);
+            self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
             true
         } else {
             false
@@ -1230,8 +1248,7 @@ impl CacheInner {
     #[inline]
     pub(super) fn requeue_syncing(&self, idx: usize) -> bool {
         if self.state_map.requeue_syncing(idx) {
-            self.syncing_block_count.fetch_sub(1, Ordering::Release);
-            self.dirty_block_count.fetch_add(1, Ordering::Release);
+            self.count_move(SparseBlockState::SYNCING, SparseBlockState::DIRTY);
             true
         } else {
             false
@@ -1243,7 +1260,7 @@ impl CacheInner {
     #[inline]
     pub(super) fn evict_synced(&self, idx: usize, covered: bool) -> bool {
         if self.state_map.evict_synced(idx, covered) {
-            self.syncing_block_count.fetch_sub(1, Ordering::Release);
+            self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
             true
         } else {
             false
@@ -1555,15 +1572,14 @@ impl CacheInner {
                             .cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY)
                             .is_ok()
                         {
-                            self.syncing_block_count.fetch_sub(1, Ordering::Release);
-                            self.dirty_block_count.fetch_add(1, Ordering::Release);
+                            self.count_move(SparseBlockState::SYNCING, SparseBlockState::DIRTY);
                         }
                     } else if self
                         .state_map
                         .cas(idx, SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY)
                         .is_ok()
                     {
-                        self.dirty_block_count.fetch_add(1, Ordering::Release);
+                        self.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
                     }
                     // _guard drops here, releasing the claim + waking waiters.
                     break;

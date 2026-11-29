@@ -429,9 +429,8 @@ impl WriteCache<Active> {
                         .cas(idx, current, SparseBlockState::DIRTY)
                         .is_ok()
                     {
-                        self.inner
-                            .dirty_block_count
-                            .fetch_add(1, Ordering::Release);
+                        // From the phase the CAS saw: a SYNCING block the replay makes DIRTY leaves the syncing counter too.
+                        self.inner.count_move(current, SparseBlockState::DIRTY);
                     }
             }
         }
