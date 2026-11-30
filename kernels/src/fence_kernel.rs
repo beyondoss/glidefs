@@ -35,6 +35,10 @@ pub fn attach_fence(stored_token: u128, my_token: u128) -> (r: Fence)
     ensures
         r == attach_spec(stored_token, my_token),
 {
+    // `mut_attach_refuses_caught_up`: a token equal to the stored one stays refused, so a refused attach never catches up.
+    if cfg!(feature = "mut_attach_refuses_caught_up") && my_token == stored_token {
+        return Fence::Reject;
+    }
     if my_token >= stored_token || cfg!(feature = "mut_attach_admits_older") {
         Fence::Grant
     } else {

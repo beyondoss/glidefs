@@ -41,6 +41,8 @@ mut_seed_ignores_store = []
 mut_attach_admits_older = []
 # The revision takes the token's high bits: the same test.
 mut_token_revision_dominates = []
+# A token equal to the stored one is refused, so a refused attach whose token caught up is never admitted: Verus red on `fence_kernel::attach_fence`.
+mut_attach_refuses_caught_up = []
 # A granted attach leaves the stored (lower) token as the volume's holder: Verus only (`attach_seize`).
 mut_seize_stamps_the_lower = []
 # `detach_kernel`: a detach reports before the device is drained (the remaining count is taken as 0): Verus only.
