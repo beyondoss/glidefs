@@ -30,6 +30,12 @@ use tracing::{error, info, warn};
 /// Stable body prefix of the 409 a drain answers when a newer fence token owns
 /// the volume. Callers match this prefix, never the free-form remainder.
 pub const SUPERSEDED_PREFIX: &str = "superseded:";
+
+/// Stable body prefix of the 404 `PUT /api/exports/{name}` answers when the manifest or the source it needs is not in the store:
+/// `source_not_found:` (the `from` ref names nothing) or `manifest_missing:` (the index lists the volume but its manifest is gone).
+/// A client that must tell "there is no such volume" from any other failure reads the status and this prefix, never the remainder.
+pub const SOURCE_NOT_FOUND_PREFIX: &str = "source_not_found:";
+pub const MANIFEST_MISSING_PREFIX: &str = "manifest_missing:";
 use url::form_urlencoded;
 
 /// Request to create, fork, re-attach, or resize a volume
@@ -521,7 +527,7 @@ async fn create_or_attach_volume(
         let src = match router.resolve_source(from).await {
             Ok(s) => s,
             Err(RouterError::SourceNotFound(s)) => {
-                return error_response(StatusCode::NOT_FOUND, &format!("source not found: {s}"));
+                return error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}"));
             }
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
@@ -674,6 +680,10 @@ async fn create_or_attach_volume(
         // manifest) is lost. Retrying cannot help -- the caller must re-fork.
         Err(e @ RouterError::LineageLost { .. }) => {
             error_response(StatusCode::GONE, &format!("lineage_lost: {e}"))
+        }
+        // 404: the volume's manifest is not in the store. Typed, so a client never reads the text of a 500.
+        Err(e @ RouterError::ManifestMissing(_)) => {
+            error_response(StatusCode::NOT_FOUND, &format!("{MANIFEST_MISSING_PREFIX} {e}"))
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -2403,6 +2413,23 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        assert!(
+            body["error"].as_str().unwrap().starts_with(SOURCE_NOT_FOUND_PREFIX),
+            "stable body prefix, got {body}"
+        );
+    }
+
+    /// A manifest the store does not hold is the typed `ManifestMissing`, whose text is the one a text-matching client already knew, and the
+    /// two 404 prefixes are the stable codes a typed client reads.
+    #[test]
+    fn test_manifest_missing_is_typed_and_keeps_its_text() {
+        assert_eq!(
+            RouterError::ManifestMissing("vol1".to_string()).to_string(),
+            "Manifest error: manifest 'vol1' not found"
+        );
+        assert_eq!(MANIFEST_MISSING_PREFIX, "manifest_missing:");
+        assert_eq!(SOURCE_NOT_FOUND_PREFIX, "source_not_found:");
     }
 
     /// A malformed `from` ref → 400.
