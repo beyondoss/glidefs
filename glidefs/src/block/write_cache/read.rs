@@ -9,6 +9,7 @@ use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
 use crate::block::pack::PackId;
 use crate::block::state::Active;
+use glidefs_kernels::read_locate;
 
 use super::{CacheError, WriteCache};
 
@@ -648,8 +649,9 @@ impl WriteCache<Active> {
                 }
             }
 
-            if (state == crate::block::block_map::SparseBlockState::DIRTY
-                || state == crate::block::block_map::SparseBlockState::SYNCING)
+            // The decision is `read_locate::local_candidate`: only a DIRTY or SYNCING block may be read from the local file; a block this node
+            // does not hold (NOT_PRESENT, as on every block of a fresh attach) falls through to the store.
+            if read_locate::local_candidate(state)
                 && let Some(data) = self.sync_read_local_block(block_index as u64)?
             {
                 return Ok(BlockLocation::Local(data));
@@ -783,12 +785,18 @@ impl WriteCache<Active> {
             return Ok(BlockLocation::Zero);
         }
 
-        // Check clean_cache (block may have been fetched earlier)
-        if let Some(cached_data) = clean_cache.get(&expected_hash).await {
-            if let Some(m) = metrics {
-                m.record_cache_hit();
+        // Check clean_cache (block may have been fetched earlier). The decision is `read_locate::cold_location`: a block the index names with
+        // data is the clean cache's copy of its hash or a fetch from the store, never zeros.
+        let cached_data = clean_cache.get(&expected_hash).await;
+        match read_locate::cold_location(true, comp_length, cached_data.is_some()) {
+            read_locate::Cold::Cached => {
+                if let Some(m) = metrics {
+                    m.record_cache_hit();
+                }
+                return Ok(BlockLocation::Cached(cached_data.expect("cold_location: Cached means the cache holds it")));
             }
-            return Ok(BlockLocation::Cached(cached_data));
+            read_locate::Cold::Zero => return Ok(BlockLocation::Zero),
+            read_locate::Cold::Fetch => {}
         }
 
         if let Some(m) = metrics {
@@ -1464,3 +1472,18 @@ impl WriteCache<Active> {
     }
 }
 
+
+#[cfg(test)]
+mod read_locate_tests {
+    use crate::block::block_map::SparseBlockState;
+    use glidefs_kernels::read_locate;
+
+    /// The kernel's state codes are the state map's: a drift would make the kernel judge another state.
+    #[test]
+    fn the_kernels_state_codes_are_the_state_maps() {
+        assert_eq!(read_locate::NOT_PRESENT, SparseBlockState::NOT_PRESENT);
+        assert_eq!(read_locate::CLEAN, SparseBlockState::CLEAN);
+        assert_eq!(read_locate::DIRTY, SparseBlockState::DIRTY);
+        assert_eq!(read_locate::SYNCING, SparseBlockState::SYNCING);
+    }
+}

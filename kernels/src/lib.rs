@@ -11,6 +11,7 @@ pub mod fence_kernel;
 pub mod flush_kernel;
 pub mod pack_liveness;
 pub mod purge_gate;
+pub mod read_locate;
 pub mod seq_counter;
 pub mod snapshot_objects;
 pub mod snapshot_owner;
