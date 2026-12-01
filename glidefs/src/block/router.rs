@@ -199,6 +199,11 @@ pub enum RouterError {
 
     #[error("Source not found: {0}")]
     SourceNotFound(String),
+
+    /// The manifest of a volume the index lists is not in the store (`get_manifest` answered `None`). The same text as
+    /// `Manifest`'s, a typed variant: the API answers it `404 manifest_missing:` so a client never reads the text.
+    #[error("Manifest error: manifest '{0}' not found")]
+    ManifestMissing(String),
 }
 
 /// Status of an in-flight OCI bless operation.
@@ -1703,10 +1708,7 @@ impl ExportRouter {
                         Ok(Some((data, _etag))) => VolumeManifest::deserialize(&data)
                             .map_err(|e| RouterError::Manifest(format!("failed to deserialize volume manifest: {}", e)))?,
                         Ok(None) => {
-                            return Err(RouterError::Manifest(format!(
-                                "manifest '{}' not found",
-                                manifest_name
-                            )));
+                            return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                         }
                         Err(e) => {
                             return Err(RouterError::Manifest(format!(
@@ -1724,10 +1726,7 @@ impl ExportRouter {
                     Ok(Some((data, _etag))) => VolumeManifest::deserialize(&data)
                         .map_err(|e| RouterError::Manifest(format!("failed to deserialize volume manifest: {}", e)))?,
                     Ok(None) => {
-                        return Err(RouterError::Manifest(format!(
-                            "manifest '{}' not found",
-                            manifest_name
-                        )));
+                        return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                     }
                     Err(e) => {
                         return Err(RouterError::Manifest(format!(
