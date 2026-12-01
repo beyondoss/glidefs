@@ -774,21 +774,17 @@ impl WriteCache<Active> {
             }
         }
 
-        let Some((pack_id, expected_hash, pack_offset, comp_length)) = resolved else {
-            return Ok(BlockLocation::Zero);
+        // The index walk is over. Where the block comes from is `read_locate::cold_location`'s decision, the one exit to zeros on this path: no
+        // pack names the block (`resolved` is None), or the pack that does names a zero tombstone (comp_length == 0: the entry overrides older
+        // non-zero entries via "newest wins", and there is no compressed data to fetch). A block the index names with data is the clean cache's
+        // copy of its hash or a fetch from the store.
+        let named = resolved.is_some();
+        let comp = resolved.map_or(0, |(_, _, _, c)| c);
+        let cached_data = match resolved {
+            Some((_, hash, _, c)) if c != 0 => clean_cache.get(&hash).await,
+            _ => None,
         };
-
-        // Zero block tombstone: comp_length == 0 means this block was explicitly
-        // zeroed. The pack index entry exists to override older non-zero entries
-        // via "newest wins", but there is no compressed data to fetch.
-        if comp_length == 0 {
-            return Ok(BlockLocation::Zero);
-        }
-
-        // Check clean_cache (block may have been fetched earlier). The decision is `read_locate::cold_location`: a block the index names with
-        // data is the clean cache's copy of its hash or a fetch from the store, never zeros.
-        let cached_data = clean_cache.get(&expected_hash).await;
-        match read_locate::cold_location(true, comp_length, cached_data.is_some()) {
+        match read_locate::cold_location(named, comp, cached_data.is_some()) {
             read_locate::Cold::Cached => {
                 if let Some(m) = metrics {
                     m.record_cache_hit();
@@ -798,6 +794,9 @@ impl WriteCache<Active> {
             read_locate::Cold::Zero => return Ok(BlockLocation::Zero),
             read_locate::Cold::Fetch => {}
         }
+        let Some((pack_id, expected_hash, pack_offset, comp_length)) = resolved else {
+            return Err(CacheError::DecompressFailed("cold_location: Fetch means the index names the block".into()));
+        };
 
         if let Some(m) = metrics {
             m.record_cache_miss();
@@ -1475,6 +1474,40 @@ impl WriteCache<Active> {
 
 #[cfg(test)]
 mod read_locate_tests {
+    const READ_RS: &str = include_str!("read.rs");
+
+    /// Every breach of the structure, as text: past the index walk of `locate_block`, the only way to zeros is `read_locate::cold_location`'s
+    /// `Cold::Zero` arm.
+    fn breaches(src: &str) -> Vec<String> {
+        let mut b = Vec::new();
+        let f = src.find("async fn locate_block(").unwrap_or(0);
+        let walk = src[f..].find("let named = resolved.is_some();").map(|i| f + i);
+        let Some(walk) = walk else { return vec!["the index walk's end is not marked by `let named = resolved.is_some();`".into()] };
+        let end = src[walk..].find("\n    }\n").map_or(src.len(), |i| walk + i);
+        let tail = &src[walk..end];
+        let zeros: Vec<&str> = tail.lines().filter(|l| l.contains("BlockLocation::Zero")).collect();
+        if zeros.len() != 1 || !zeros[0].contains("read_locate::Cold::Zero =>") {
+            b.push(format!("past the index walk, a zero exit other than the kernel's Cold::Zero arm: {zeros:?}"));
+        }
+        if !tail.contains("read_locate::cold_location(named, comp, cached_data.is_some())") {
+            b.push("cold_location is not called with the index walk's result".into());
+        }
+        b
+    }
+
+    #[test]
+    fn past_the_index_walk_the_kernel_is_the_only_exit_to_zeros() {
+        assert!(breaches(READ_RS).is_empty(), "{:?}", breaches(READ_RS));
+    }
+
+    #[test]
+    fn the_pin_sees_a_breach() {
+        let extra = READ_RS.replacen("        let Some((pack_id, expected_hash, pack_offset, comp_length)) = resolved else {", "        if comp == 0 {\n            return Ok(BlockLocation::Zero);\n        }\n        let Some((pack_id, expected_hash, pack_offset, comp_length)) = resolved else {", 1);
+        assert!(!breaches(&extra).is_empty(), "a shell zero exit after the index walk");
+        let literal = READ_RS.replacen("read_locate::cold_location(named, comp, cached_data.is_some())", "read_locate::cold_location(true, comp, cached_data.is_some())", 1);
+        assert!(!breaches(&literal).is_empty(), "a literal fed to the kernel");
+    }
+
     use crate::block::block_map::SparseBlockState;
     use glidefs_kernels::read_locate;
 
