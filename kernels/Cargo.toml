@@ -100,6 +100,12 @@ mut_cut_refuses_a_clean_pass = []
 mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
+# A cut whose manifest is not persisted is indexed: Verus red on `snapshot_objects::index_wanted`.
+mut_index_unpersisted = []
+# A snapshot resolves with no index entry: Verus red on `snapshot_objects::fork_resolves`.
+mut_fork_resolves_without_entry = []
+# A fork goes ahead with no snapshot manifest read: Verus red on `snapshot_objects::fork_reads`.
+mut_fork_proceeds_without_manifest = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
