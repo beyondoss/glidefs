@@ -42,11 +42,13 @@ pub enum ContentStoreError {
 /// and the manifest cache holds only `StoreObject`s, so a fork on any node reads nothing a node holds alone (compile-fail:
 /// `glidefs/tests/ui/*.rs`, run by `tests/store_object.rs`).
 #[derive(Clone, Debug)]
-pub struct StoreObject<T>(T);
+pub struct StoreObject<T> {
+    inner: T,
+}
 
 impl<T> StoreObject<T> {
     pub fn get(&self) -> &T {
-        &self.0
+        &self.inner
     }
 }
 
@@ -59,12 +61,12 @@ pub struct PutAcked {
 
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
 pub fn fork_entry<T>(obj: StoreObject<T>) -> T {
-    obj.0
+    obj.inner
 }
 
 /// The fork's intake of a source manifest: only a manifest the store returned or acknowledged.
 pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
-    Arc::try_unwrap(obj.0).unwrap_or_else(|shared| VolumeManifest::clone(&shared))
+    Arc::try_unwrap(obj.inner).unwrap_or_else(|shared| VolumeManifest::clone(&shared))
 }
 
 /// GET a JSON object of the store (the snapshot index entry).
@@ -76,7 +78,7 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
         Ok(result) => {
             let data = result.bytes().await?;
             let v = serde_json::from_slice(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-            Ok(Some(StoreObject(v)))
+            Ok(Some(StoreObject { inner: v }))
         }
         Err(object_store::Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
@@ -286,7 +288,7 @@ impl ContentStore {
         self.record_s3_result(&result);
         let put_result = result?;
         debug!(sequence, "uploaded snapshot manifest");
-        let manifest = decoded.map(|vm| StoreObject(Arc::new(vm)));
+        let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm) });
         Ok(PutAcked { etag: put_result.e_tag, manifest })
     }
 
@@ -299,7 +301,7 @@ impl ContentStore {
         match self.get_snapshot(name, sequence).await? {
             Some(data) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject(Arc::new(vm))))
+                Ok(Some(StoreObject { inner: Arc::new(vm) }))
             }
             None => Ok(None),
         }
@@ -310,7 +312,7 @@ impl ContentStore {
         match self.get_manifest(name).await? {
             Some((data, _etag)) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject(Arc::new(vm))))
+                Ok(Some(StoreObject { inner: Arc::new(vm) }))
             }
             None => Ok(None),
         }
