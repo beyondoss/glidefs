@@ -2018,6 +2018,7 @@ impl WriteCache<Active> {
                         manifest_etag: None,
                         sequence,
                         snapshot_persisted: true,
+                        acked_manifest: None,
                         stats: FlushStats::default(),
                         manifest_bytes: Vec::new(),
                         already_cut: true,
@@ -2059,13 +2060,15 @@ impl WriteCache<Active> {
 
         let snapshot_persisted = {
             let mut persisted = false;
+            let mut acked = None;
             for attempt in 0..3u32 {
                 if !may_write(started) {
                     return Err(CacheError::OwnedCutExpired);
                 }
                 match self.put_cut_manifest(&hold, content_store, seq_cutpoint, manifest_bytes.clone()).await {
-                    Ok(_) => {
+                    Ok(put) => {
                         persisted = true;
+                        acked = put.manifest;
                         break;
                     }
                     Err(e) => {
@@ -2082,13 +2085,15 @@ impl WriteCache<Active> {
                     }
                 }
             }
-            persisted
+            (persisted, acked)
         };
+        let (snapshot_persisted, acked_manifest) = snapshot_persisted;
 
         Ok(SnapshotResult {
             manifest_etag,
             sequence: seq_cutpoint,
             snapshot_persisted,
+            acked_manifest,
             stats,
             manifest_bytes,
             already_cut: false,
@@ -2149,8 +2154,8 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         sequence: u64,
         manifest_bytes: Vec<u8>,
-    ) -> Result<(), crate::block::content_store::ContentStoreError> {
-        content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await.map(|_| ())
+    ) -> Result<crate::block::content_store::PutAcked, crate::block::content_store::ContentStoreError> {
+        content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await
     }
 
     /// The sequence `owner` already cut of this export, if any: the highest owner marker that has a manifest. Only the

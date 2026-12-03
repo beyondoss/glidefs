@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/store_object_entry_from_local_value.rs:6:24
+  |
+6 |     let _ = fork_entry(local);
+  |             ---------- ^^^^^ expected `StoreObject<_>`, found `String`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `StoreObject<_>`
+             found struct `String`
+note: function defined here
+ --> src/block/content_store.rs
+  |
+  | pub fn fork_entry<T>(obj: StoreObject<T>) -> T {
+  |        ^^^^^^^^^^
