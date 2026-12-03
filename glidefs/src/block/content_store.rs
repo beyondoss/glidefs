@@ -64,7 +64,7 @@ pub fn fork_entry<T>(obj: StoreObject<T>) -> T {
 
 /// The fork's intake of a source manifest: only a manifest the store returned or acknowledged.
 pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
-    VolumeManifest::clone(&obj.0)
+    Arc::try_unwrap(obj.0).unwrap_or_else(|shared| VolumeManifest::clone(&shared))
 }
 
 /// GET a JSON object of the store (the snapshot index entry).
@@ -279,12 +279,14 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
-        let payload = PutPayload::from(data.clone());
+        // Decode before the bytes move into the PUT; the manifest is a StoreObject only once the store acknowledges.
+        let decoded = VolumeManifest::deserialize(&data).ok();
+        let payload = PutPayload::from(data);
         let result = self.object_store.put(&path, payload).await;
         self.record_s3_result(&result);
         let put_result = result?;
         debug!(sequence, "uploaded snapshot manifest");
-        let manifest = VolumeManifest::deserialize(&data).ok().map(|vm| StoreObject(Arc::new(vm)));
+        let manifest = decoded.map(|vm| StoreObject(Arc::new(vm)));
         Ok(PutAcked { etag: put_result.e_tag, manifest })
     }
 

@@ -5522,7 +5522,7 @@ mod tests {
         let create = body(src, "pub async fn create_export(");
         assert!(create.contains("let fork_vm = fork_manifest(source);"), "a fork takes its source manifest through the fork's manifest intake");
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
-        let read = fork.find("get_snapshot(manifest_name, seq)").expect("the fork reads the snapshot from the store");
+        let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
         let put = fork.find(".put_manifest(&name, manifest_bytes, None)").expect("the child's manifest is put in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
