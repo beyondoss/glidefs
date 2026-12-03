@@ -1,0 +1,25 @@
+warning: unreachable statement
+ --> tests/ui/store_object_from_local_value.rs:7:5
+  |
+6 |     let local: VolumeManifest = unimplemented!();
+  |                                 ---------------- any code following this expression is unreachable
+7 |     let _ = fork_manifest(local);
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unreachable statement
+  |
+  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+error[E0308]: mismatched types
+ --> tests/ui/store_object_from_local_value.rs:7:27
+  |
+7 |     let _ = fork_manifest(local);
+  |             ------------- ^^^^^ expected `StoreObject<Arc<VolumeManifest>>`, found `VolumeManifest`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `StoreObject<Arc<glidefs::block::volume_manifest::VolumeManifest>>`
+             found struct `glidefs::block::volume_manifest::VolumeManifest`
+note: function defined here
+ --> src/block/content_store.rs
+  |
+  | pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
+  |        ^^^^^^^^^^^^^

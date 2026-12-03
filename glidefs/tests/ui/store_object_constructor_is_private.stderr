@@ -1,0 +1,11 @@
+error[E0423]: cannot initialize a tuple struct which contains private fields
+ --> tests/ui/store_object_constructor_is_private.rs:5:13
+  |
+5 |     let _ = StoreObject(std::sync::Arc::new(1u8));
+  |             ^^^^^^^^^^^
+  |
+note: constructor is not visible here due to private fields
+ --> src/block/content_store.rs
+  |
+  | pub struct StoreObject<T>(T);
+  |                           ^ private field

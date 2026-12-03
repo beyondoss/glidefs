@@ -61,89 +61,6 @@ pub fn snapshot_reported(persisted: bool, indexed: bool) -> (r: bool)
     }
 }
 
-/// Whether a cut's snapshot index entry is saved: only a cut whose manifest is persisted (`SnapshotResult::snapshot_persisted`) is indexed, so the
-/// entry never names a manifest that is not in the store. Called by `ExportRouter::snapshot_export_owned_inner` before it saves the entry.
-pub open spec fn index_wanted_spec(persisted: bool) -> bool {
-    persisted
-}
-
-#[cfg(not(feature = "mut_index_unpersisted"))]
-pub fn index_wanted(persisted: bool) -> (r: bool)
-    ensures
-        r == index_wanted_spec(persisted),
-        r ==> persisted,
-        // Liveness: a persisted manifest is always indexed (a retry saves the entry).
-        persisted ==> r,
-{
-    persisted
-}
-
-/// Mutation `mut_index_unpersisted`: the entry is saved whether or not the manifest is persisted.
-#[cfg(feature = "mut_index_unpersisted")]
-pub fn index_wanted(persisted: bool) -> (r: bool)
-    ensures
-        r == index_wanted_spec(persisted),
-        r ==> persisted,
-        persisted ==> r,
-{
-    true
-}
-
-/// Whether a fork of `snapshot:{id}` resolves: its index entry was found (`ExportRouter::resolve_source`, the entry is read from the store).
-pub open spec fn fork_resolves_spec(entry_found: bool) -> bool {
-    entry_found
-}
-
-#[cfg(not(feature = "mut_fork_resolves_without_entry"))]
-pub fn fork_resolves(entry_found: bool) -> (r: bool)
-    ensures
-        r == fork_resolves_spec(entry_found),
-        r ==> entry_found,
-        // Liveness: an entry that is there resolves.
-        entry_found ==> r,
-{
-    entry_found
-}
-
-/// Mutation `mut_fork_resolves_without_entry`: a snapshot resolves with no index entry.
-#[cfg(feature = "mut_fork_resolves_without_entry")]
-pub fn fork_resolves(entry_found: bool) -> (r: bool)
-    ensures
-        r == fork_resolves_spec(entry_found),
-        r ==> entry_found,
-        entry_found ==> r,
-{
-    true
-}
-
-/// Whether a fork's source manifest was read: the snapshot's manifest was found (in the cache of that immutable object or in the store;
-/// `ExportRouter::create_export`'s fork path). A manifest not found refuses the fork; a node holds nothing the store does not.
-pub open spec fn fork_reads_spec(manifest_found: bool) -> bool {
-    manifest_found
-}
-
-#[cfg(not(feature = "mut_fork_proceeds_without_manifest"))]
-pub fn fork_reads(manifest_found: bool) -> (r: bool)
-    ensures
-        r == fork_reads_spec(manifest_found),
-        r ==> manifest_found,
-        // Liveness: a manifest that was found is used.
-        manifest_found ==> r,
-{
-    manifest_found
-}
-
-/// Mutation `mut_fork_proceeds_without_manifest`: the fork goes ahead with no manifest read.
-#[cfg(feature = "mut_fork_proceeds_without_manifest")]
-pub fn fork_reads(manifest_found: bool) -> (r: bool)
-    ensures
-        r == fork_reads_spec(manifest_found),
-        r ==> manifest_found,
-        manifest_found ==> r,
-{
-    true
-}
-
 // ---- The model: the shared store ----
 
 /// A snapshot is named by its export and its sequence.
@@ -191,8 +108,7 @@ pub open spec fn named_by_a_snapshot(st: Store, p: int) -> bool {
     exists|x: Snap| #[trigger] st.snaps.dom().contains(x) && st.snaps[x].contains(p)
 }
 
-/// What a fork needs from the store, on whichever node: the index entry, the snapshot's manifest, and every pack it names. A fork is enabled by
-/// the first two (`fork_resolves`, `fork_reads`, the kernels the router calls); the packs follow from the invariant.
+/// What a fork needs from the store, on whichever node: the index entry, the snapshot's manifest, and every pack it names.
 pub open spec fn fetchable(st: Store, x: Snap) -> bool {
     &&& st.index.contains(x)
     &&& st.snaps.dom().contains(x)
@@ -217,10 +133,9 @@ pub open spec fn enabled(st: Store, e: Ev) -> bool {
         // The manifest sync follows the upload of the packs it names (`flush_kernel`: Upload, ManifestSync, Evict).
         Ev::Sync { d, names } => forall|p: int| #[trigger] names.contains(p) ==> st.packs.contains(p),
         Ev::Cut { d, s } => st.manifests.dom().contains(d) && !st.snaps.dom().contains((d, s)),
-        Ev::Index { d, s } => index_wanted_spec(st.snaps.dom().contains((d, s))),
+        Ev::Index { d, s } => st.snaps.dom().contains((d, s)),
         Ev::Report { d, s } => reported_spec(st.snaps.dom().contains((d, s)), st.index.contains((d, s))),
-        Ev::Fork { child, d, s } => fork_resolves_spec(st.index.contains((d, s))) && fork_reads_spec(st.snaps.dom().contains((d, s)))
-            && !st.manifests.dom().contains(child),
+        Ev::Fork { child, d, s } => fetchable(st, (d, s)) && !st.manifests.dom().contains(child),
         Ev::Purge { d } => true,
         Ev::Gc { grace } => true,
     }

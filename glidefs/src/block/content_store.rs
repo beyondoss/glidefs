@@ -12,6 +12,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument};
 
+use super::volume_manifest::VolumeManifest;
 use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_s3_key};
 
 #[derive(Error, Debug)]
@@ -30,6 +31,56 @@ pub enum ContentStoreError {
 
     #[error("purge refused to delete {0}: it is a pack's key")]
     PurgeRefused(String),
+
+    #[error("object in the store does not decode: {0}")]
+    Undecodable(String),
+}
+
+/// An object the store returned from a GET, or acknowledged on a PUT, and nothing else: its field is private to this module and only
+/// [`ContentStore::get_manifest_object`], [`ContentStore::get_snapshot_object`], [`ContentStore::put_snapshot`]'s [`PutAcked`] and
+/// [`get_json_object`] build one. A fork reads its index entry and its manifest only as `StoreObject`s ([`fork_entry`], [`fork_manifest`]),
+/// and the manifest cache holds only `StoreObject`s, so a fork on any node reads nothing a node holds alone (compile-fail:
+/// `glidefs/tests/ui/*.rs`, run by `tests/store_object.rs`).
+#[derive(Clone, Debug)]
+pub struct StoreObject<T>(T);
+
+impl<T> StoreObject<T> {
+    pub fn get(&self) -> &T {
+        &self.0
+    }
+}
+
+/// A snapshot manifest PUT the store acknowledged: its ETag and the manifest as the store now holds it.
+pub struct PutAcked {
+    pub etag: Option<String>,
+    /// `None` only if the bytes just acknowledged do not decode (a manifest the store holds and a fork could not use).
+    pub manifest: Option<StoreObject<Arc<VolumeManifest>>>,
+}
+
+/// The fork's intake of a snapshot's index entry: only an entry the store returned.
+pub fn fork_entry<T>(obj: StoreObject<T>) -> T {
+    obj.0
+}
+
+/// The fork's intake of a source manifest: only a manifest the store returned or acknowledged.
+pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
+    VolumeManifest::clone(&obj.0)
+}
+
+/// GET a JSON object of the store (the snapshot index entry).
+pub async fn get_json_object<T: serde::de::DeserializeOwned>(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+) -> Result<Option<StoreObject<T>>, ContentStoreError> {
+    match store.get(path).await {
+        Ok(result) => {
+            let data = result.bytes().await?;
+            let v = serde_json::from_slice(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+            Ok(Some(StoreObject(v)))
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl From<object_store::Error> for ContentStoreError {
@@ -224,16 +275,43 @@ impl ContentStore {
         name: &str,
         sequence: u64,
         data: Vec<u8>,
-    ) -> Result<Option<String>, ContentStoreError> {
+    ) -> Result<PutAcked, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
-        let payload = PutPayload::from(data);
+        let payload = PutPayload::from(data.clone());
         let result = self.object_store.put(&path, payload).await;
         self.record_s3_result(&result);
         let put_result = result?;
         debug!(sequence, "uploaded snapshot manifest");
-        Ok(put_result.e_tag)
+        let manifest = VolumeManifest::deserialize(&data).ok().map(|vm| StoreObject(Arc::new(vm)));
+        Ok(PutAcked { etag: put_result.e_tag, manifest })
+    }
+
+    /// GET a versioned snapshot manifest as the object the store returned. None if not found.
+    pub async fn get_snapshot_object(
+        &self,
+        name: &str,
+        sequence: u64,
+    ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
+        match self.get_snapshot(name, sequence).await? {
+            Some(data) => {
+                let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+                Ok(Some(StoreObject(Arc::new(vm))))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// GET a volume or base manifest as the object the store returned. None if not found.
+    pub async fn get_manifest_object(&self, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
+        match self.get_manifest(name).await? {
+            Some((data, _etag)) => {
+                let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+                Ok(Some(StoreObject(Arc::new(vm))))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Download a versioned snapshot manifest from S3. Returns None if not found.

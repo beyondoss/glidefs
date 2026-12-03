@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::ContentStore;
+use crate::block::content_store::{ContentStore, StoreObject, fork_entry, fork_manifest, get_json_object};
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
 use crate::block::pack_index_cache::PackIndexCache;
@@ -539,7 +539,7 @@ pub struct ExportRouter {
     /// distinct entries and silently dropped everything after — fine
     /// for tiny base-set fleets, broken once snapshot churn or large
     /// volumes (10TB+) entered the mix.
-    manifest_cache: foyer::Cache<String, Arc<VolumeManifest>>,
+    manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,
 
     /// In-flight OCI bless tasks: "{s3_prefix}/{name}" → status.
     /// Entries exist only while in-flight. Removed on completion or failure.
@@ -811,11 +811,11 @@ impl ExportRouter {
             ),
         };
 
-        let manifest_cache: foyer::Cache<String, Arc<VolumeManifest>> =
+        let manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>> =
             foyer::Cache::builder(config.manifest_cache_bytes)
                 .with_name("glidefs-manifest-cache")
                 .with_eviction_config(foyer::EvictionConfig::S3Fifo(foyer::S3FifoConfig::default()))
-                .with_weighter(|_k: &String, v: &Arc<VolumeManifest>| v.size_estimate())
+                .with_weighter(|_k: &String, v: &StoreObject<Arc<VolumeManifest>>| v.get().size_estimate())
                 .build();
 
         // Build device managers before moving config.cache_dir.
@@ -913,16 +913,10 @@ impl ExportRouter {
                 async move {
                     let cache_key = base_manifest_cache_key(s3_prefix, &manifest_name);
                     if self.manifest_cache.get(&cache_key).is_none() {
-                        match cs.get_manifest(&manifest_name).await {
-                            Ok(Some((data, _etag))) => match VolumeManifest::deserialize(&data) {
-                                Ok(vm) => {
-                                    self.manifest_cache.insert(cache_key, Arc::new(vm));
-                                }
-                                Err(e) => warn!(
-                                    manifest = %manifest_name,
-                                    "prewarm: failed to deserialize manifest: {}", e
-                                ),
-                            },
+                        match cs.get_manifest_object(&manifest_name).await {
+                            Ok(Some(obj)) => {
+                                self.manifest_cache.insert(cache_key, obj);
+                            }
                             Ok(None) => debug!(manifest = %manifest_name, "prewarm: manifest not found"),
                             Err(e) => warn!(
                                 manifest = %manifest_name,
@@ -1318,16 +1312,9 @@ impl ExportRouter {
     pub async fn load_snapshot_entry(
         &self,
         id: &str,
-    ) -> Result<Option<SnapshotEntry>, RouterError> {
+    ) -> Result<Option<StoreObject<SnapshotEntry>>, RouterError> {
         let path = self.index_snapshot_path(id);
-        match self.object_store.get(&path).await {
-            Ok(result) => {
-                let data = result.bytes().await?;
-                Ok(Some(serde_json::from_slice(&data)?))
-            }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        Ok(get_json_object(self.object_store.as_ref(), &path).await?)
     }
 
     /// Resolve a logical [`FromRef`] to the physical coordinates the existing
@@ -1365,13 +1352,12 @@ impl ExportRouter {
                 })
             }
             FromRef::Snapshot(id) => {
-                // The entry is read from the store, so it resolves on every node: `fork_resolves` decides on whether it was found.
-                let found = self.load_snapshot_entry(id).await?;
-                let resolves = glidefs_kernels::snapshot_objects::fork_resolves(found.is_some());
-                let entry = match found {
-                    Some(entry) if resolves => entry,
-                    _ => return Err(RouterError::SourceNotFound(format!("snapshot:{id}"))),
-                };
+                // The entry is read from the store (`fork_entry` takes only a `StoreObject`), so it resolves on every node.
+                let entry = fork_entry(
+                    self.load_snapshot_entry(id)
+                        .await?
+                        .ok_or_else(|| RouterError::SourceNotFound(format!("snapshot:{id}")))?,
+                );
                 // Snapshots are read via `get_snapshot(volume, sequence)`, so the
                 // fork "manifest name" is the owning volume's name.
                 Ok(ResolvedSource {
@@ -1672,53 +1658,44 @@ impl ExportRouter {
             let is_base = manifest_name.starts_with("bases/");
 
             let t_manifest = Instant::now();
-            let fork_vm = if let Some(seq) = snapshot_sequence {
+            // Every arm yields a `StoreObject`: what the store returned (or acknowledged, for a cached entry), never a manifest this node
+            // holds alone. `fork_manifest` is the fork's only intake of it.
+            let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
                 let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
-                // The snapshot's manifest is an immutable object of the store: the cache of it or the store's copy. `fork_reads` decides on
-                // whether it was found; a node holds nothing the store does not.
-                let hit = self.manifest_cache.get(&snap_key).map(|entry| VolumeManifest::clone(entry.value()));
-                let hit_found = hit.is_some();
-                match hit {
-                    Some(vm) if glidefs_kernels::snapshot_objects::fork_reads(hit_found) => {
-                        debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
-                        manifest_cache_hit = Some(true);
-                        vm
-                    }
-                    _ => {
-                        manifest_cache_hit = Some(false);
-                        let read = content_store.get_snapshot(manifest_name, seq).await;
-                        let readable = glidefs_kernels::snapshot_objects::fork_reads(matches!(&read, Ok(Some(_))));
-                        let vm = match read {
-                            Ok(Some(data)) if readable => VolumeManifest::deserialize(&data)
-                                .map_err(|e| RouterError::Manifest(format!("failed to deserialize snapshot volume manifest: {}", e)))?,
-                            Ok(_) => {
-                                return Err(RouterError::Manifest(format!(
-                                    "snapshot '{}' seq={} not found",
-                                    manifest_name, seq
-                                )));
-                            }
-                            Err(e) => {
-                                return Err(RouterError::Manifest(format!(
-                                    "snapshot '{}' seq={} fetch error: {}",
-                                    manifest_name, seq, e
-                                )));
-                            }
-                        };
-                        self.manifest_cache.insert(snap_key, Arc::new(vm.clone()));
-                        vm
-                    }
+                if let Some(entry) = self.manifest_cache.get(&snap_key) {
+                    debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
+                    manifest_cache_hit = Some(true);
+                    entry.value().clone()
+                } else {
+                    manifest_cache_hit = Some(false);
+                    let obj = match content_store.get_snapshot_object(manifest_name, seq).await {
+                        Ok(Some(obj)) => obj,
+                        Ok(None) => {
+                            return Err(RouterError::Manifest(format!(
+                                "snapshot '{}' seq={} not found",
+                                manifest_name, seq
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(RouterError::Manifest(format!(
+                                "snapshot '{}' seq={} fetch error: {}",
+                                manifest_name, seq, e
+                            )));
+                        }
+                    };
+                    self.manifest_cache.insert(snap_key, obj.clone());
+                    obj
                 }
             } else if is_base {
                 let cache_key = base_manifest_cache_key(&s3_prefix, manifest_name);
                 if let Some(entry) = self.manifest_cache.get(&cache_key) {
                     debug!(manifest = %manifest_name, "base manifest cache hit");
                     manifest_cache_hit = Some(true);
-                    VolumeManifest::clone(entry.value())
+                    entry.value().clone()
                 } else {
                     manifest_cache_hit = Some(false);
-                    let vm = match content_store.get_manifest(manifest_name).await {
-                        Ok(Some((data, _etag))) => VolumeManifest::deserialize(&data)
-                            .map_err(|e| RouterError::Manifest(format!("failed to deserialize volume manifest: {}", e)))?,
+                    let obj = match content_store.get_manifest_object(manifest_name).await {
+                        Ok(Some(obj)) => obj,
                         Ok(None) => {
                             return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                         }
@@ -1729,14 +1706,13 @@ impl ExportRouter {
                             )));
                         }
                     };
-                    self.manifest_cache.insert(cache_key, Arc::new(vm.clone()));
-                    vm
+                    self.manifest_cache.insert(cache_key, obj.clone());
+                    obj
                 }
             } else {
                 // Non-base manifest (mutable) — always fetch from S3
-                match content_store.get_manifest(manifest_name).await {
-                    Ok(Some((data, _etag))) => VolumeManifest::deserialize(&data)
-                        .map_err(|e| RouterError::Manifest(format!("failed to deserialize volume manifest: {}", e)))?,
+                match content_store.get_manifest_object(manifest_name).await {
+                    Ok(Some(obj)) => obj,
                     Ok(None) => {
                         return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                     }
@@ -1748,6 +1724,7 @@ impl ExportRouter {
                     }
                 }
             };
+            let fork_vm = fork_manifest(source);
             t_manifest_fetch_ms = t_manifest.elapsed().as_millis();
 
             // Ensure fork is at least as large as the base
@@ -2292,7 +2269,7 @@ impl ExportRouter {
         }
 
         info!("Taking snapshot of export '{}'...", name);
-        let result: SnapshotResult = cache
+        let mut result: SnapshotResult = cache
             .snapshot_owned(&content_store, &pack_index_cache, &volume_manifest, owner, started)
             .await
             .map_err(RouterError::Cache)?;
@@ -2313,24 +2290,11 @@ impl ExportRouter {
         // Cache-miss path only deserializes once; this is the only place
         // where the daemon that *wrote* the snapshot also has the bytes
         // already in memory, so cache hand-off is essentially free.
-        if result.snapshot_persisted {
-            match VolumeManifest::deserialize(&result.manifest_bytes) {
-                Ok(vm) => {
-                    let snap_key = snapshot_manifest_cache_key(
-                        content_store.base_path(),
-                        name,
-                        result.sequence,
-                    );
-                    if self.manifest_cache.get(&snap_key).is_none() {
-                        self.manifest_cache.insert(snap_key, Arc::new(vm));
-                    }
-                }
-                Err(e) => {
-                    debug!(
-                        "snapshot cache pre-populate skipped: deserialize failed: {}",
-                        e
-                    );
-                }
+        // The cache is seeded only with the manifest the store acknowledged (`PutAcked`), never with bytes this node made.
+        if let Some(acked) = result.acked_manifest.take() {
+            let snap_key = snapshot_manifest_cache_key(content_store.base_path(), name, result.sequence);
+            if self.manifest_cache.get(&snap_key).is_none() {
+                self.manifest_cache.insert(snap_key, acked);
             }
         }
 
@@ -2350,7 +2314,7 @@ impl ExportRouter {
         // versioned key was actually persisted.
         let snapshot_id = crate::block::registry::snapshot_id(name, result.sequence);
         let mut indexed = false;
-        if glidefs_kernels::snapshot_objects::index_wanted(result.snapshot_persisted) {
+        if result.snapshot_persisted {
             // Lineage: the parent volume's own source, if any.
             let parent = self.load_export(name).await.ok().flatten().and_then(|c| c.source);
             let entry = SnapshotEntry {
@@ -5543,23 +5507,20 @@ mod tests {
             cut.contains("snapshot_persisted: glidefs_kernels::snapshot_objects::snapshot_reported(result.snapshot_persisted, indexed)"),
             "the response's snapshot_persisted is the kernel's verdict"
         );
-        assert_eq!(cut.matches("snapshot_objects::index_wanted(result.snapshot_persisted)").count(), 1, "the entry is saved only by the kernel's verdict");
         assert_eq!(cut.matches("indexed = true").count(), 1, "indexed is set once");
         assert!(
             cut.find("match self.save_snapshot_entry(&entry).await").unwrap() < cut.find("Ok(()) => indexed = true").unwrap(),
             "indexed follows a successful save of the entry"
         );
 
-        let resolve = body(src, "pub async fn resolve_source(");
+        // The types are the proof that a fork reads only the store (`tests/store_object.rs`, compile-fail); these name where it is used.
         assert!(
-            resolve.contains("fork_resolves(found.is_some())") && resolve.contains("Some(entry) if resolves => entry"),
-            "a snapshot resolves only by the kernel's verdict on the entry found"
+            src.contains("manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,"),
+            "the manifest cache holds only what the store returned or acknowledged"
         );
+        assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
         let create = body(src, "pub async fn create_export(");
-        assert!(
-            create.contains("fork_reads(hit_found)") && create.contains("fork_reads(matches!(&read, Ok(Some(_))))"),
-            "a fork reads the snapshot's manifest only by the kernel's verdict on what was found"
-        );
+        assert!(create.contains("let fork_vm = fork_manifest(source);"), "a fork takes its source manifest through the fork's manifest intake");
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");

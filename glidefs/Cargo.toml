@@ -125,6 +125,7 @@ io-uring = { version = "0.7", optional = true }
 seccompiler = "0.5"
 
 [dev-dependencies]
+trybuild = "1"
 tokio = { version = "1.49", features = ["test-util"] }
 futures = "0.3"
 criterion = { version = "0.5", features = ["async_tokio"] }
@@ -190,6 +191,10 @@ required-features = ["ublk"]
 name = "boot_profile"
 path = "src/bin/boot_profile.rs"
 required-features = ["ublk"]
+
+[[test]]
+name = "store_object"
+path = "tests/store_object.rs"
 
 [[test]]
 name = "integration"
