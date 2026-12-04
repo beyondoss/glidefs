@@ -3327,8 +3327,10 @@ impl ExportRouter {
         // Idempotent: a missing entry is success, any other failure is returned so the caller
         // retries the whole (idempotent) delete.
         let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, sequence));
-        #[allow(clippy::disallowed_methods, reason = "FINDING F2: the snapshot's index entry goes with a requested snapshot delete, which has no kernel verdict")]
-        match self.object_store.delete(&path).await {
+        let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
+            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
+        };
+        match crate::effects::store().delete_purged(&*self.object_store, &target).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -5880,7 +5882,7 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner("high-vol", "cap-a", seq).await.unwrap();
+            cs.put_snapshot_owner("high-vol", "cap-a", seq, glidefs_kernels::snapshot_owner::CutDecision::Cut).await.unwrap();
             cs.put_snapshot("high-vol", seq, vec![1, 2, 3]).await.unwrap();
         }
         let answer = router.snapshot_export_owned("high-vol", None, Some("cap-a")).await.unwrap();
@@ -5941,7 +5943,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner("crash-vol", "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner("crash-vol", "cap-a", 7, glidefs_kernels::snapshot_owner::CutDecision::Cut).await.unwrap();
         assert!(cs.list_snapshots("crash-vol").await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 

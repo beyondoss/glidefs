@@ -22,7 +22,7 @@
 //! `mut_d1_today` (a FLUSH never syncs the rotated file), `mut_d2_today` (the FUA bit is dropped), `mut_d4_today` (recovery unlinks the flushing
 //! file before its copied data is synced), `mut_d5_today` (a bad-CRC WAL record that is not the tail is skipped), `mut_d7_today` (a checkpoint
 //! truncates the WAL though its directory fsync failed), `mut_d7b_today` (a FLUSH ignores the directory changes still unsynced),
-//! `mut_w1_today` (a write is admitted on a fenced or degraded export).
+//! `mut_w1_today` (a write is admitted on a fenced or degraded export), `mut_dur_renames_unsynced` (a file is renamed before it is synced), `mut_rotation_over_flushing` (a rotation over a standing flushing file), `mut_undo_unrenamed` (an undo of a rename that did not happen).
 
 use vstd::prelude::*;
 
@@ -743,6 +743,166 @@ pub fn checkpoint_data_plan(rotated_exists: bool, rotated_synced: bool) -> (r: D
     DataPlan { active: !cfg!(feature = "mut_d9_today"), rotated: rotated_exists && !rotated_synced && !cfg!(feature = "mut_d9_today") }
 }
 
+// ---- The ordered steps of making a file change durable (a metadata snapshot, a rotation, a copy-back, a new file) ----
+
+/// Where a file change stands. `Written`: its bytes are written, not synced. `Synced`: they are durable. `Renamed`: the file is in place (or
+/// created), its directory entry not yet durable. `DirSynced`: the directory entry is durable. `Abandoned`: a sync failed before the file was
+/// in place: the change is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DStage {
+    Written,
+    Synced,
+    Renamed,
+    DirSynced,
+    Abandoned,
+}
+
+/// What the stage calls for next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DAct {
+    /// fsync the file.
+    Sync,
+    /// Rename it into place.
+    Rename,
+    /// fsync the directory.
+    SyncDir,
+    Stop,
+}
+
+/// E-fsync, E-rename: a file renamed before its bytes are synced may come back empty or torn after a power loss; a directory change is durable
+/// only after a directory fsync. So the file is synced, then renamed, then the directory is synced.
+/// `mut_dur_renames_unsynced`: the rename comes before the sync.
+pub open spec fn dur_act_spec(s: DStage) -> DAct {
+    match s {
+        DStage::Written => if cfg!(feature = "mut_dur_renames_unsynced") { DAct::Rename } else { DAct::Sync },
+        DStage::Synced => DAct::Rename,
+        DStage::Renamed => DAct::SyncDir,
+        DStage::DirSynced => DAct::Stop,
+        DStage::Abandoned => DAct::Stop,
+    }
+}
+
+pub fn dur_act(s: DStage) -> (a: DAct)
+    ensures
+        a == dur_act_spec(s),
+{
+    match s {
+        DStage::Written => if cfg!(feature = "mut_dur_renames_unsynced") { DAct::Rename } else { DAct::Sync },
+        DStage::Synced => DAct::Rename,
+        DStage::Renamed => DAct::SyncDir,
+        DStage::DirSynced => DAct::Stop,
+        DStage::Abandoned => DAct::Stop,
+    }
+}
+
+/// The stage after the step `dur_act` called for, whose outcome was `ok`. A failed sync before the rename abandons the change; a failed
+/// directory sync leaves it `Renamed` (the retry is the next FLUSH's: `flush_plan`).
+pub open spec fn dur_next_spec(s: DStage, ok: bool) -> DStage {
+    match s {
+        DStage::Written => if ok {
+            if cfg!(feature = "mut_dur_renames_unsynced") { DStage::Renamed } else { DStage::Synced }
+        } else {
+            DStage::Abandoned
+        },
+        DStage::Synced => if ok { DStage::Renamed } else { DStage::Abandoned },
+        DStage::Renamed => if ok { DStage::DirSynced } else { DStage::Renamed },
+        DStage::DirSynced => DStage::DirSynced,
+        DStage::Abandoned => DStage::Abandoned,
+    }
+}
+
+pub fn dur_next(s: DStage, ok: bool) -> (n: DStage)
+    ensures
+        n == dur_next_spec(s, ok),
+{
+    match s {
+        DStage::Written => if ok {
+            if cfg!(feature = "mut_dur_renames_unsynced") { DStage::Renamed } else { DStage::Synced }
+        } else {
+            DStage::Abandoned
+        },
+        DStage::Synced => if ok { DStage::Renamed } else { DStage::Abandoned },
+        DStage::Renamed => if ok { DStage::DirSynced } else { DStage::Renamed },
+        DStage::DirSynced => DStage::DirSynced,
+        DStage::Abandoned => DStage::Abandoned,
+    }
+}
+
+/// Safety: a file is renamed only from `Synced` (its bytes durable), and a change reaches `Renamed` only from `Synced`; the directory is
+/// synced only for a file in place.
+pub proof fn lemma_a_file_is_renamed_only_after_its_sync(s: DStage, ok: bool)
+    ensures
+        dur_act_spec(s) == DAct::Rename ==> s == DStage::Synced,
+        dur_act_spec(s) == DAct::SyncDir ==> s == DStage::Renamed,
+        dur_next_spec(s, ok) == DStage::Renamed && s != DStage::Renamed ==> s == DStage::Synced,
+{
+}
+
+/// Liveness partner of `Abandoned` and of the pending directory sync: with every step succeeding the change reaches `DirSynced`, and a
+/// failed directory sync leaves a retry that succeeds.
+pub proof fn lemma_a_change_whose_steps_succeed_is_durable()
+    ensures
+        dur_next_spec(dur_next_spec(dur_next_spec(DStage::Written, true), true), true) == DStage::DirSynced,
+        dur_next_spec(DStage::Renamed, true) == DStage::DirSynced,
+        dur_act_spec(DStage::Written) == DAct::Sync,
+{
+}
+
+/// A rename can be undone only if it happened: the file is in place (`Renamed`, or its directory then synced).
+pub open spec fn undo_allowed_spec(s: DStage) -> bool {
+    match s {
+        DStage::Renamed => true,
+        DStage::DirSynced => true,
+        DStage::Written => cfg!(feature = "mut_undo_unrenamed"),
+        DStage::Synced => cfg!(feature = "mut_undo_unrenamed"),
+        DStage::Abandoned => false,
+    }
+}
+
+pub fn undo_allowed(s: DStage) -> (r: bool)
+    ensures
+        r == undo_allowed_spec(s),
+{
+    match s {
+        DStage::Renamed => true,
+        DStage::DirSynced => true,
+        DStage::Written => cfg!(feature = "mut_undo_unrenamed"),
+        DStage::Synced => cfg!(feature = "mut_undo_unrenamed"),
+        DStage::Abandoned => false,
+    }
+}
+
+/// Safety and liveness of the undo: a rename that did not happen is not undone (it would move the live file away); one that did can be.
+pub proof fn lemma_a_rename_is_undone_only_if_it_happened()
+    ensures
+        !undo_allowed_spec(DStage::Written),
+        !undo_allowed_spec(DStage::Synced),
+        !undo_allowed_spec(DStage::Abandoned),
+        undo_allowed_spec(DStage::Renamed),
+{
+}
+
+/// A rotation (the active file renamed to the flushing file) starts only when no flushing file stands: it would replace the rotated file,
+/// whose bytes the upload is still reading.
+pub open spec fn rotation_allowed_spec(flushing_exists: bool) -> bool {
+    !flushing_exists || cfg!(feature = "mut_rotation_over_flushing")
+}
+
+pub fn rotation_allowed(flushing_exists: bool) -> (r: bool)
+    ensures
+        r == rotation_allowed_spec(flushing_exists),
+{
+    !flushing_exists || cfg!(feature = "mut_rotation_over_flushing")
+}
+
+/// Liveness partner of the refusal: with no flushing file a rotation starts.
+pub proof fn lemma_a_rotation_with_no_flushing_file_starts()
+    ensures
+        rotation_allowed_spec(false),
+        !rotation_allowed_spec(true),
+{
+}
+
 /// The record format of a WAL file. `V1` is the release before this one's: 20-byte records with no header, read with that release's decoder and
 /// verdict unchanged (a bad record is skipped, nothing counted) and rewritten as `V2` on the first append or truncate. `V2` starts with a header
 /// and carries the sync witness the rows below are about; every row states its guarantee for `V2` records.
@@ -1169,7 +1329,7 @@ pub open spec fn g_after_checkpoint_rename(g: G) -> G {
 
 pub open spec fn g_after_checkpoint_sync(g: G, dir_ok: bool) -> G {
     let g1 = g_after_checkpoint_rename(g);
-    if dir_ok { G { dir_synced: g1.dir_epoch, ..g1 } } else { g1 }
+    if dur_next_spec(DStage::Renamed, dir_ok) == DStage::DirSynced { G { dir_synced: g1.dir_epoch, ..g1 } } else { g1 }
 }
 
 /// The globals after a checkpoint: it syncs the data it names (`checkpoint_data_plan`), renames the snapshot, and a truncate takes the WAL's
@@ -1209,7 +1369,7 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
         },
         VEvent::FlushData => fdata_g(g, g.next_seq),
         VEvent::FlushWal { s } => fwal_g(g, s),
-        VEvent::Rotate => G { rotated: true, rotated_synced: false, dir_epoch: g.dir_epoch + 1, ..g },
+        VEvent::Rotate => if rotation_allowed_spec(g.rotated) { G { rotated: true, rotated_synced: false, dir_epoch: g.dir_epoch + 1, ..g } } else { g },
         VEvent::UploadDone => G { rotated: false, rotated_synced: false, ..g },
         VEvent::Checkpoint { dir_ok, quiet, handoff } => g_after_checkpoint(g, dir_ok, quiet, handoff),
         VEvent::Crash => G { dir_synced: g.dir_epoch, swap_pending: false, fl_hw: 0, ..g },
@@ -1239,7 +1399,7 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
         },
         VEvent::FlushData => fdata_w(x, plan_of(g)),
         VEvent::FlushWal { s } => fwal_w(x, plan_of(g), s),
-        VEvent::Rotate => if x.live && x.loc == Loc::Active { W { loc: Loc::Rotated, ..x } } else { x },
+        VEvent::Rotate => if rotation_allowed_spec(g.rotated) && x.live && x.loc == Loc::Active { W { loc: Loc::Rotated, ..x } } else { x },
         VEvent::UploadDone => if x.live && x.loc == Loc::Rotated { W { loc: Loc::Uploaded, ..x } } else { x },
         VEvent::Checkpoint { dir_ok, quiet, handoff } => {
             if !x.live || x.loc == Loc::Uploaded {

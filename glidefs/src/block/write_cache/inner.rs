@@ -1849,8 +1849,10 @@ impl CacheInner {
         file.write_all(&crc.to_le_bytes())?;
 
         // Fsync temp file to ensure data is on disk
-        #[allow(clippy::disallowed_methods, reason = "FINDING F14: the metadata snapshot's atomic replace (fsync, rename, directory fsync) is unconditional, no kernel verdict (`checkpoint_verdict` judges the directory epoch afterwards, not this write)")]
-        file.sync_all()?;
+        // The change's steps in the kernel's order (`durability::dur_act`): the file is synced, then renamed; the directory fsync follows below.
+        let fx = crate::effects::local();
+        let (stage, synced) = fx.dur_sync(glidefs_kernels::durability::DStage::Written, &file, false);
+        synced?;
         drop(file);
 
         #[cfg(feature = "test-utils")]
@@ -1859,8 +1861,8 @@ impl CacheInner {
         // Atomic rename (POSIX guarantees this is atomic). The rename is a directory change: it counts toward `dir_epoch` and is durable
         // only once a directory fsync covers its count.
         let rename_epoch = self.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        #[allow(clippy::disallowed_methods, reason = "FINDING F14: the metadata snapshot's rename (see the fsync above)")]
-        std::fs::rename(&tmp_path, &path)?;
+        let (_, renamed) = fx.dur_rename(stage, &tmp_path, &path);
+        renamed?;
         // A failed directory fsync leaves the change pending: the checkpoint keeps the WAL (`durability::checkpoint_verdict`) and every FLUSH
         // retries the sync until it succeeds (`durability::flush_plan`).
         if let Err(e) = self.sync_cache_dir(rename_epoch) {

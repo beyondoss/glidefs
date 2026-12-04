@@ -37,10 +37,14 @@
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`.
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`, `mut_lease_reuses_token` and `mut_lease_overwrites` (the lease's token not above what was read; its write not conditional),
+//! `mut_check_ignores_verdict` (the writer's step proceeds past a claim:
+//! `writer_step`, the kernel the upload, the layer bless and the model's writers all take), `mut_failed_keeps_marker` and `mut_release_keeps_marker`
+//! (the liveness partners: a failed upload and a release leave their marker behind).
 
 #[cfg(verus_only)]
 use crate::pack_liveness::verdict_spec;
+use crate::manifest_publish::Mode;
 use crate::pack_liveness::{pack_verdict, Verdict};
 use vstd::prelude::*;
 
@@ -314,6 +318,173 @@ pub fn fork_verdict(found: bool, same_version: bool) -> (v: ForkVerdict)
     }
 }
 
+// ---- A writer's marker: its steps, as the pack upload and the layer bless take them and as the model below moves its writers ----
+
+/// What a step does to the writer's own pending-publish marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkAct {
+    /// Put it (its key carries the writer's token: nobody else addresses it).
+    Put,
+    /// Remove it.
+    Remove,
+    /// Leave it.
+    Hold,
+}
+
+/// What happens to a writer: its marker goes down; its upload ends in a verdict (or fails: the upload or the claim listing); the manifest
+/// naming its pack is stored; the marker is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WEv {
+    Mark,
+    Checked(UploadVerdict),
+    Failed,
+    Published,
+    Released,
+}
+
+/// Where the writer goes (`None`: it has no marker, before its first step or after its last) and what it does to its marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WStep {
+    pub to: Option<Ph>,
+    pub act: MarkAct,
+}
+
+/// A writer's step. `from`: where it is (`None`: no marker). A step that does not apply where the writer is leaves it and its marker alone.
+/// The marker goes down BEFORE the upload; a verdict that turns the upload away, or a failure, removes it at once (a marker left behind
+/// blocks the collector from the pack for good); a proceeding upload keeps it until the manifest naming the pack is stored, then it is
+/// released.
+pub open spec fn writer_step_spec(from: Option<Ph>, ev: WEv) -> WStep {
+    match (from, ev) {
+        (None, WEv::Mark) => WStep { to: Some(Ph::Pm), act: MarkAct::Put },
+        (Some(Ph::Pm), WEv::Checked(v)) => if v == UploadVerdict::Proceed || cfg!(feature = "mut_check_ignores_verdict") {
+            WStep { to: Some(Ph::Pub), act: MarkAct::Hold }
+        } else {
+            WStep { to: None, act: MarkAct::Remove }
+        },
+        (Some(Ph::Pm), WEv::Failed) => if cfg!(feature = "mut_failed_keeps_marker") {
+            WStep { to: Some(Ph::Pm), act: MarkAct::Hold }
+        } else {
+            WStep { to: None, act: MarkAct::Remove }
+        },
+        (Some(Ph::Pub), WEv::Published) => WStep { to: Some(Ph::Rel), act: MarkAct::Hold },
+        (Some(Ph::Rel), WEv::Released) => if cfg!(feature = "mut_release_keeps_marker") {
+            WStep { to: Some(Ph::Rel), act: MarkAct::Hold }
+        } else {
+            WStep { to: None, act: MarkAct::Remove }
+        },
+        _ => WStep { to: from, act: MarkAct::Hold },
+    }
+}
+
+pub fn writer_step(from: Option<Ph>, ev: WEv) -> (r: WStep)
+    ensures
+        r == writer_step_spec(from, ev),
+{
+    match (from, ev) {
+        (None, WEv::Mark) => WStep { to: Some(Ph::Pm), act: MarkAct::Put },
+        (Some(Ph::Pm), WEv::Checked(v)) => {
+            let proceeds = match v {
+                UploadVerdict::Proceed => true,
+                _ => false,
+            };
+            if proceeds || cfg!(feature = "mut_check_ignores_verdict") {
+                WStep { to: Some(Ph::Pub), act: MarkAct::Hold }
+            } else {
+                WStep { to: None, act: MarkAct::Remove }
+            }
+        },
+        (Some(Ph::Pm), WEv::Failed) => if cfg!(feature = "mut_failed_keeps_marker") {
+            WStep { to: Some(Ph::Pm), act: MarkAct::Hold }
+        } else {
+            WStep { to: None, act: MarkAct::Remove }
+        },
+        (Some(Ph::Pub), WEv::Published) => WStep { to: Some(Ph::Rel), act: MarkAct::Hold },
+        (Some(Ph::Rel), WEv::Released) => if cfg!(feature = "mut_release_keeps_marker") {
+            WStep { to: Some(Ph::Rel), act: MarkAct::Hold }
+        } else {
+            WStep { to: None, act: MarkAct::Remove }
+        },
+        _ => WStep { to: from, act: MarkAct::Hold },
+    }
+}
+
+// ---- The collector lease: a counter, advanced by a conditional PUT ----
+
+/// What a collector read at its lease key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseRead {
+    /// No lease object yet.
+    Absent,
+    /// The counter's value.
+    Counter(u64),
+    /// The object is there and is not a counter: nothing can be said of the tokens issued before it.
+    Unreadable,
+}
+
+/// The token the collector takes and how it writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseNext {
+    pub token: u64,
+    pub mode: Mode,
+}
+
+/// The next lease: one past the counter read, written only if the counter is still what was read (`If-Match`), or created if there was none
+/// (`If-None-Match`): a write that loses to another collector's fails and the collector reads again, so two collectors never hold one
+/// token. `None`: no token can be issued (an unreadable counter, or one that cannot rise): the collector stops (fail closed).
+pub open spec fn lease_next_spec(r: LeaseRead) -> Option<LeaseNext> {
+    match r {
+        LeaseRead::Absent => Some(LeaseNext { token: 1, mode: Mode::CreateOnly }),
+        LeaseRead::Counter(n) => if n < u64::MAX {
+            Some(LeaseNext {
+                token: if cfg!(feature = "mut_lease_reuses_token") { n } else { (n + 1) as u64 },
+                mode: if cfg!(feature = "mut_lease_overwrites") { Mode::Overwrite } else { Mode::Conditional },
+            })
+        } else {
+            None
+        },
+        LeaseRead::Unreadable => None,
+    }
+}
+
+pub fn lease_next(r: LeaseRead) -> (n: Option<LeaseNext>)
+    ensures
+        n == lease_next_spec(r),
+{
+    match r {
+        LeaseRead::Absent => Some(LeaseNext { token: 1, mode: Mode::CreateOnly }),
+        LeaseRead::Counter(c) => if c < u64::MAX {
+            Some(LeaseNext {
+                token: if cfg!(feature = "mut_lease_reuses_token") { c } else { c + 1 },
+                mode: if cfg!(feature = "mut_lease_overwrites") { Mode::Overwrite } else { Mode::Conditional },
+            })
+        } else {
+            None
+        },
+        LeaseRead::Unreadable => None,
+    }
+}
+
+/// The lease's safety (what the model's "a collector's token is unique" rests on): the token is above the counter read and the write that
+/// takes it is conditional on that read, so a second collector that read the same counter loses its write and reads the new one.
+pub proof fn lemma_a_lease_token_is_above_what_was_read(n: u64)
+    requires
+        n < u64::MAX,
+    ensures
+        lease_next_spec(LeaseRead::Counter(n)) == Some(LeaseNext { token: (n + 1) as u64, mode: Mode::Conditional }),
+        lease_next_spec(LeaseRead::Absent) == Some(LeaseNext { token: 1u64, mode: Mode::CreateOnly }),
+{
+}
+
+/// Liveness partner of the refusal: a counter that can rise, or no lease yet, always yields a token.
+pub proof fn lemma_a_readable_lease_yields_a_token(r: LeaseRead)
+    requires
+        r != LeaseRead::Unreadable,
+        r != LeaseRead::Counter(u64::MAX),
+    ensures
+        lease_next_spec(r) is Some,
+{
+}
+
 // ---- The model: one pack, the roots that may name it, markers, one fork, two collectors, writers ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +554,8 @@ pub struct PS {
 pub enum Ev {
     WMark,
     WCheck { large: bool },
+    /// The upload or the claim listing failed: the writer removes its marker.
+    WFail,
     WPublish,
     WRelease,
     WAbandon { from: Ph },
@@ -468,32 +641,63 @@ pub open spec fn take(s: PS, from: Ph) -> PS {
     }
 }
 
+/// A writer is at `from` (`None`: not yet started).
+pub open spec fn has_writer(s: PS, from: Option<Ph>) -> bool {
+    match from {
+        Some(p) => count(s, p) > 0,
+        None => true,
+    }
+}
+
+/// One writer moves from `from` to `to` (`None`: no marker any more).
+pub open spec fn move_writer(s: PS, from: Option<Ph>, to: Option<Ph>) -> PS {
+    let s1 = match from {
+        Some(p) => take(s, p),
+        None => s,
+    };
+    match to {
+        Some(Ph::Pm) => PS { pm: s1.pm + 1, ..s1 },
+        Some(Ph::Pub) => PS { pb: s1.pb + 1, ..s1 },
+        Some(Ph::Rel) => PS { rl: s1.rl + 1, ..s1 },
+        Some(Ph::Dm) => PS { dm: s1.dm + 1, ..s1 },
+        None => s1,
+    }
+}
+
+/// A writer's event: where it goes is what `writer_step` (the kernel the pack upload and the layer bless call) says.
+pub open spec fn writer_event(s: PS, from: Option<Ph>, ev: WEv) -> PS {
+    if has_writer(s, from) {
+        move_writer(s, from, writer_step_spec(from, ev).to)
+    } else {
+        s
+    }
+}
+
 pub open spec fn step(s: PS, e: Ev) -> PS {
     match e {
-        Ev::WMark => PS { pm: s.pm + 1, ..s },
+        Ev::WMark => writer_event(s, None, WEv::Mark),
         // The writer lists the claims on the key after its marker (whether the pack existed or its create won).
         Ev::WCheck { large } => if s.pm > 0 {
             let created = !s.exists && !large;
             let claim = if any_claim(s) { Slot::Claimed } else { Slot::Free };
-            if upload_verdict_spec(claim, 0, 8) == UploadVerdict::Proceed {
-                PS { pm: s.pm - 1, pb: s.pb + 1, exists: true, ..s }
+            let v = upload_verdict_spec(claim, 0, 8);
+            let w = writer_event(s, Some(Ph::Pm), WEv::Checked(v));
+            if v == UploadVerdict::Proceed {
+                PS { exists: true, ..w }
             } else {
                 // The key is retired for it; a pack it just created stays behind, unnamed, for a collector.
-                PS { pm: s.pm - 1, exists: s.exists || created, ..s }
+                PS { exists: s.exists || created, ..w }
             }
         } else {
             s
         },
+        Ev::WFail => writer_event(s, Some(Ph::Pm), WEv::Failed),
         Ev::WPublish => if s.pb > 0 && s.exists {
-            PS { pb: s.pb - 1, rl: s.rl + 1, mnf: true, ..s }
+            PS { mnf: true, ..writer_event(s, Some(Ph::Pub), WEv::Published) }
         } else {
             s
         },
-        Ev::WRelease => if s.rl > 0 {
-            PS { rl: s.rl - 1, ..s }
-        } else {
-            s
-        },
+        Ev::WRelease => writer_event(s, Some(Ph::Rel), WEv::Released),
         Ev::WAbandon { from } => if from != Ph::Dm && count(s, from) > 0 {
             PS { dm: take(s, from).dm + 1, ..take(s, from) }
         } else {
@@ -677,6 +881,17 @@ proof fn ev_wcheck(s: PS, large: bool)
         inv(step(s, Ev::WCheck { large })),
 {
     assert forall|w: int| #[trigger] col_inv(step(s, Ev::WCheck { large }), col(step(s, Ev::WCheck { large }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wfail(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WFail)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFail), col(step(s, Ev::WFail), w)) by {
         assert(col_inv(s, col(s, w)));
     }
 }
@@ -956,6 +1171,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
     match e {
         Ev::WMark => ev_wmark(s),
         Ev::WCheck { large } => ev_wcheck(s, large),
+        Ev::WFail => ev_wfail(s),
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
@@ -1146,7 +1362,8 @@ pub open spec fn writers_finish(s: PS) -> bool {
 
 /// Fairness axiom `successor_arrives`: a holder that died is superseded (a newer fence token on its volume, a later bless of its base,
 /// which stamps a higher token into the base manifest) or its volume is gone. A bless that crashed and is never retried and whose base
-/// is never removed is outside this axiom: its markers stay until an operator abandons the base (`glidefs gc --abandon-bless`).
+/// is never removed is outside this axiom: its markers stay (`glidefs gc --abandon-bless` removes only the ones this rule admits: an operator's
+/// word that no bless runs is not a fact).
 pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: bool, token: (u64, u64)) -> bool {
     marker_reclaimable_spec(stamp, def, token)
 }
@@ -1165,6 +1382,7 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
         s.rl > 0 ==> markers(step(s, Ev::WRelease)) == markers(s) - 1,
         s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
         s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
+        s.pm > 0 ==> markers(step(s, Ev::WFail)) == markers(s) - 1,
         (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
             && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,

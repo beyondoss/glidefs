@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use tracing::{info, warn};
 
@@ -384,6 +384,16 @@ async fn reconcile_layers(
     let mut stats = GcStats::default();
 
     for digest in present {
+        // The same first-scan verdict as a pack's: named by a descriptor (`in_manifest`), every descriptor read, no marker looked at yet (the
+        // claim comes first, the marker listing after it), a dead mark and its grace.
+        let action = gc_liveness::gc_action(
+            live.contains(&digest),
+            false,
+            true,
+            false,
+            state.dead_layers.contains_key(&digest),
+            state.is_layer_eligible(&digest, grace_period),
+        );
         if live.contains(&digest) {
             stats.live_layers += 1;
             // Referenced again — clear any stale dead mark.
@@ -395,7 +405,7 @@ async fn reconcile_layers(
 
         // Unreferenced layer.
         stats.dead_layers_found += 1;
-        if state.is_layer_eligible(&digest, grace_period) {
+        if action == GcAction::Claim {
             if dry_run {
                 stats.eligible_layers += 1;
                 continue;
@@ -418,8 +428,7 @@ async fn reconcile_layers(
             // the layer after our first read has its marker down (and lists the claims after it); one that wrote its descriptor and
             // removed its marker before our listing is seen by the second read (`gc_liveness::delete_decision`, the pack path's own).
             let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest, token));
-            #[allow(clippy::disallowed_methods, reason = "FINDING F6: the collector's claim PUT is an unconditional write of its own key (its token is in the key), no kernel decides the write")]
-            let own_claim = object_store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await.is_ok();
+            let own_claim = crate::effects::store().put_claim(&**object_store, &claim_path, token, action).await.is_ok();
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
@@ -640,49 +649,59 @@ async fn list_all_packs(
 // Reconciliation (two-pass, snapshot-count-independent memory)
 // ---------------------------------------------------------------------------
 
-/// Operator-driven: remove the pending-publish markers of a base whose bless crashed and is never retried (and the layer claims left by a
-/// crashed collector). The operator asserts no bless of
-/// the base is running (a live one could still publish, which is what a marker guards); this is the same removal a newer bless's publish
-/// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
-/// rescans and deletes only what nothing names.
+/// Operator-driven: remove the pending-publish markers of a base whose bless crashed and is never retried, the ones the kernel admits.
+/// A marker goes only when `gc_liveness::marker_reclaimable` says its holder cannot publish any more (a later bless of the base published
+/// a manifest with a newer token): the operator's word that no bless runs is not a fact, and a marker removed under a live bless lets a
+/// collector delete the pack that bless goes on to name. It removes no collector claim (`claim_removable`: only the owner does), no layer
+/// marker (a layer bless has no fence to supersede it) and no pack: the next collector pass removes the same markers by the same rule, and
+/// claims, lists markers, rescans and deletes only what nothing names.
 pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str) -> Result<usize> {
     let owner_volume = format!("bases/{base}");
     let mut removed = 0usize;
-    // The bless's own layer markers (`layer-pending/{hex}/{image}.mk`) and, the operator asserting no collector is running, the layer
-    // claims a crashed collector left (they would stop that layer's bless: a layer's path is its digest, so it has no fresh id).
-    for (prefix, only_image) in [("layer-pending", true), ("layer-claims", false)] {
-        let dir = ObjectPath::from(format!("{}/{}/", db_path.trim_end_matches('/'), prefix));
-        let mut stream = store.list(Some(&dir));
-        let mut keys = Vec::new();
-        while let Some(meta) = stream.next().await {
-            let key = meta?.location;
-            if !only_image || key.to_string().ends_with(&format!("/{base}.mk")) {
-                keys.push(key);
+    if cfg!(feature = "mut_unpublish_removes_foreign") {
+        // Origin: the layer markers and every collector's layer claims go, and so do the base's pack markers, on the operator's word.
+        for prefix in ["layer-pending", "layer-claims"] {
+            let dir = ObjectPath::from(format!("{}/{}/", db_path.trim_end_matches('/'), prefix));
+            let keys: Vec<ObjectPath> = store.list(Some(&dir)).map_ok(|m| m.location).try_collect().await?;
+            for key in keys {
+                #[allow(clippy::disallowed_methods, reason = "the mutant's origin behaviour (never compiled in production)")]
+                store.delete(&key).await?;
+                removed += 1;
             }
-        }
-        for key in keys {
-            #[allow(clippy::disallowed_methods, reason = "FINDING F10: the operator's unpublish removes layer markers and claims with no kernel verdict (the operator asserts no collector runs)")]
-            store.delete(&key).await?;
-            removed += 1;
         }
     }
     for prefix in discover_s3_prefixes(&**store, db_path).await? {
-        let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
+        let cs = ContentStore::new(Arc::clone(store), &prefix);
+        let chunks_prefix = format!("{}/chunks/", prefix);
+        let chunks = ObjectPath::from(chunks_prefix.clone());
         let mut stream = store.list(Some(&chunks));
-        let mut keys = Vec::new();
+        let mut packs: HashSet<(u32, PackId)> = HashSet::new();
         while let Some(meta) = stream.next().await {
-            let key = meta?.location;
-            let name = key.to_string();
-            if let Some(owner) = name.rsplit_once(".pack.").and_then(|(_, r)| r.strip_suffix(".mk"))
-                && parse_marker_token(owner).is_some_and(|(volume, _, _)| volume == owner_volume)
-            {
-                keys.push(key);
+            let name = meta?.location.to_string();
+            if let Some(ChunkKey::Marker(key)) = name.strip_prefix(&chunks_prefix).and_then(classify_chunk_key) {
+                packs.insert(key);
             }
         }
-        for key in keys {
-            #[allow(clippy::disallowed_methods, reason = "FINDING F10: the operator's unpublish removes pack markers with no kernel verdict (the operator asserts no collector runs)")]
-            store.delete(&key).await?;
-            removed += 1;
+        for (chunk_idx, pack_id) in packs {
+            let mine = |key: &ObjectPath| {
+                let name = key.to_string();
+                name.rsplit_once(".pack.").and_then(|(_, r)| r.strip_suffix(".mk")).and_then(parse_marker_token).is_some_and(|(volume, _, _)| volume == owner_volume)
+            };
+            if cfg!(feature = "mut_unpublish_removes_foreign") {
+                for (key, _) in cs.list_markers(chunk_idx, pack_id).await? {
+                    if mine(&key) {
+                        #[allow(clippy::disallowed_methods, reason = "the mutant's origin behaviour (never compiled in production)")]
+                        store.delete(&key).await?;
+                        removed += 1;
+                    }
+                }
+                continue;
+            }
+            let (_, reclaim) = markers_block(&cs, db_path, chunk_idx, pack_id).await?;
+            for m in reclaim.into_iter().filter(|m| mine(&m.key)) {
+                cs.delete_reclaimable_marker(&m.key, m.stamp, m.definition_found, m.token).await?;
+                removed += 1;
+            }
         }
     }
     Ok(removed)
@@ -691,24 +710,27 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
 /// Take the collector lease at `key`: a counter, advanced by a conditional PUT, so a newer collector always holds a higher token than an
 /// older one. Returns this collector's token.
 pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> Result<u64> {
+    use gc_liveness::{lease_next, LeaseRead};
     let path = ObjectPath::from(key.to_string());
     for _ in 0..16 {
-        let (token, opts) = match store.get(&path).await {
+        let (read, etag) = match store.get(&path).await {
             Ok(r) => {
                 let etag = r.meta.e_tag.clone();
-                let n: u64 = String::from_utf8_lossy(&r.bytes().await?).trim().parse().unwrap_or(0);
-                (
-                    n + 1,
-                    object_store::PutOptions::from(object_store::PutMode::Update(object_store::UpdateVersion { e_tag: etag, version: None })),
-                )
+                let read = match String::from_utf8_lossy(&r.bytes().await?).trim().parse::<u64>() {
+                    Ok(n) => LeaseRead::Counter(n),
+                    Err(_) => LeaseRead::Unreadable,
+                };
+                (read, etag)
             }
-            Err(object_store::Error::NotFound { .. }) => (1, object_store::PutOptions::from(object_store::PutMode::Create)),
+            Err(object_store::Error::NotFound { .. }) => (LeaseRead::Absent, None),
             Err(e) => return Err(e).context("read collector lease"),
         };
-        #[allow(clippy::disallowed_methods, reason = "FINDING F11: the collector lease is a counter advanced by a conditional PUT whose mode is chosen inline from a GET, no kernel verdict (the fence_kernel tokens order manifests, not collectors)")]
-        let put = store.put_opts(&path, object_store::PutPayload::from(token.to_string()), opts).await;
+        let Some(next) = lease_next(read) else {
+            anyhow::bail!("collector lease at {key} cannot issue a token (unreadable or exhausted counter)");
+        };
+        let put = crate::effects::store().put_by_mode(&**store, &path, object_store::PutPayload::from(next.token.to_string()), next.mode, etag.as_deref()).await;
         match put {
-            Ok(_) => return Ok(token),
+            Ok(_) => return Ok(next.token),
             Err(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => continue,
             Err(e) => return Err(e).context("take collector lease"),
         }
@@ -778,7 +800,7 @@ async fn reconcile_prefix(
     }
 
     let db = base.rsplit_once("/exports/").map(|(db, _)| db.to_string()).unwrap_or_default();
-    let mut to_claim: Vec<(u32, PackId)> = Vec::new();
+    let mut to_claim: Vec<(u32, PackId, GcAction)> = Vec::new();
     for (&(chunk_idx, pack_id), listed) in &packs {
         let key = pack_key(chunk_idx, pack_id);
         // A mark counts only for the object it was made of.
@@ -821,14 +843,14 @@ async fn reconcile_prefix(
                 stats.dead_found += 1;
                 stats.eligible_for_deletion += 1;
                 if try_claim_delete_slot(budget) {
-                    to_claim.push((chunk_idx, pack_id));
+                    to_claim.push((chunk_idx, pack_id, action));
                 }
             }
         }
     }
 
     if dry_run {
-        for &(chunk_idx, pack_id) in &to_claim {
+        for &(chunk_idx, pack_id, _) in &to_claim {
             info!(chunk_idx, pack_id, "would delete orphaned pack (dry-run)");
         }
         stats.packs_deleted += to_claim.len();
@@ -839,9 +861,9 @@ async fn reconcile_prefix(
     // Claim every chosen pack, then list its markers (removing those whose holder cannot publish): from here a writer that finds the
     // pack stored sees the claim and retries.
     let mut claimed: Vec<((u32, PackId), bool, bool)> = Vec::new();
-    for &(chunk_idx, pack_id) in &to_claim {
+    for &(chunk_idx, pack_id, action) in &to_claim {
         // The collector's own claim key: no other collector's claim stops it, none of its own is ever removed by another.
-        let own_claim = match content_store.claim_pack(chunk_idx, pack_id, token).await {
+        let own_claim = match content_store.claim_pack(chunk_idx, pack_id, token, action).await {
             Ok(()) => true,
             Err(e) => {
                 warn!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
@@ -2218,7 +2240,7 @@ mod tests {
         let pack: PackId = 0x1010101010101010;
         let (id1, _) = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
         assert_eq!(id1, pack, "no claim: the content id");
-        cs.claim_pack(0, pack, 7).await.unwrap();
+        cs.claim_pack(0, pack, 7, GcAction::Claim).await.unwrap();
         let (id2, _) = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm2", 1)).await.unwrap();
         assert_ne!(id2, pack, "a claimed key is not revived");
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "only the first writer's marker stands on the claimed key");
@@ -2294,7 +2316,7 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3434343434343434;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
-        cs.claim_pack(0, pack, 99).await.unwrap();
+        cs.claim_pack(0, pack, 99, GcAction::Claim).await.unwrap();
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 1, "an old claim of another token stops no collector");
@@ -2332,30 +2354,46 @@ mod tests {
         assert!(cs.list_markers(0, pack).await.unwrap().is_empty());
     }
 
-    /// Operator abandon of a crashed bless: its markers go (the base's name, no other), the pack becomes collectable.
+    /// Operator abandon of a crashed bless: the markers of a bless a later publish superseded go (the base's name, no other); the markers of
+    /// one nothing superseded stay (it might still publish).
     #[tokio::test]
-    async fn test_abandoning_a_bless_removes_only_its_markers() {
+    async fn test_abandoning_a_bless_removes_only_its_superseded_markers() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let (p1, p2): (PackId, PackId) = (0x3838383838383838, 0x3939393939393939);
         cs.stream_chunk_pack(0, p1, one_block_pack(8), 4096, &owner("bases/x", 3)).await.unwrap();
         cs.stream_chunk_pack(0, p2, one_block_pack(9), 4096, &owner("vm9", 3)).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "x").await.unwrap(), 0, "no later bless published: the holder may still publish");
+        assert_eq!(cs.list_markers(0, p1).await.unwrap().len(), 1);
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.generation = 4;
+        cs.put_manifest("bases/x", vm.serialize().unwrap(), None).await.unwrap();
         let removed = abandon_bless_markers(&s3, "test", "x").await.unwrap();
         assert_eq!(removed, 1);
         assert!(cs.list_markers(0, p1).await.unwrap().is_empty());
         assert_eq!(cs.list_markers(0, p2).await.unwrap().len(), 1, "another owner's marker stays");
     }
 
-    /// A layer claim a crashed collector left stops that layer's bless; the operator's abandon removes it (and the bless's layer markers).
+    /// F10, red first: the operator's unpublish while a collector is mid-pass (its claim on a layer, its delete decided) and a bless is in
+    /// flight (its layer marker, its pack marker) removes none of them. Today's unpublish removed the claim (a writer then reuses the layer
+    /// the collector deletes) and the in-flight bless's markers (a collector then deletes the pack the bless publishes).
     #[tokio::test]
-    async fn test_abandon_clears_a_stale_layer_claim() {
-        use crate::oci::layer_store::{hold_layer_for_publish, layer_claim_key};
+    async fn test_unpublish_removes_no_claim_and_no_live_blesss_marker() {
+        use crate::oci::layer_store::{hold_layer_for_publish, layer_claim_key, layer_marker_key};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let layer = format!("sha256:{}", "dd".repeat(32));
-        s3.put(&ObjectPath::from(layer_claim_key("test", &layer, 4)), object_store::PutPayload::from_static(b"4")).await.unwrap();
-        assert!(hold_layer_for_publish(&s3, "test", &layer, "img").await.is_err(), "the stale claim blocks the bless");
-        assert_eq!(abandon_bless_markers(&s3, "test", "img").await.unwrap(), 1);
-        hold_layer_for_publish(&s3, "test", &layer, "img").await.unwrap();
+        let claim = ObjectPath::from(layer_claim_key("test", &layer, 4));
+        s3.put(&claim, object_store::PutPayload::from_static(b"4")).await.unwrap();
+        let other = format!("sha256:{}", "ee".repeat(32));
+        hold_layer_for_publish(&s3, "test", &other, "img").await.unwrap();
+        let pack: PackId = 0x3a3a3a3a3a3a3a3a;
+        cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner("bases/img", 3)).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "img").await.unwrap(), 0);
+        assert!(s3.head(&claim).await.is_ok(), "a collector's claim is removed only by its owner");
+        assert!(s3.head(&ObjectPath::from(layer_marker_key("test", &other, "img"))).await.is_ok(), "an in-flight bless's layer marker stays");
+        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "an in-flight bless's pack marker stays");
+        assert!(hold_layer_for_publish(&s3, "test", &layer, "img2").await.is_err(), "the standing claim still retires the layer for a writer");
     }
 
     /// NEW-5: sidecars of a manifest (`.boot-set.meta`, `.runspec`) are not manifests: they do not stop the collector.
@@ -2427,7 +2465,7 @@ mod tests {
         let mut state = GcState::default();
         state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
         // A bless reuses it: marker down.
-        hold_layer_for_publish(&s3, db, &layer, "img").await.unwrap();
+        let phase = hold_layer_for_publish(&s3, db, &layer, "img").await.unwrap();
         let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "the bless's marker blocks the delete");
         assert!(delta.deleted_layers.is_empty());
@@ -2435,7 +2473,7 @@ mod tests {
         put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "c".into(), layers: vec![layer.clone()], layer_sizes: vec![1] })
             .await
             .unwrap();
-        release_layers(&s3, db, std::slice::from_ref(&layer), "img").await;
+        release_layers(&s3, db, &[(layer.clone(), phase)], "img").await;
         let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "referenced");
         // A claim the collector holds: a bless that finds it retries and leaves no marker.

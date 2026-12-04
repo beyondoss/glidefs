@@ -476,7 +476,7 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 
 A kernel decides; production does what it says. The effects `effects::local()` and `effects::store()` cover are of three kinds: methods that
 take the kernel's verdict value (`FlushPlan`, `DataPlan`, `RecoverPlan`, `flushing_file::Unlink`, `WalFormat`, `SwapGate`,
-`manifest_publish::Mode`, `snapshot_put::PutAction`, `purge_gate::PurgeTarget`, `gc_liveness::FinalAction`/`UploadVerdict`) and do nothing
+`manifest_publish::Mode`, `snapshot_put::PutAction`, `purge_gate::PurgeTarget`, `gc_liveness::FinalAction`/`GcAction`/`MarkAct`, `snapshot_owner::CutDecision`, `durability::DStage`) and do nothing
 or error when it does not permit the effect; methods that take the facts of a pure kernel function and ask the kernel themselves
 (`claim_removable`, `closed_marker_removable`, `marker_reclaimable`); and `put_create`, a create-only PUT, which takes no verdict because it
 cannot replace an object. `clippy.toml` denies the raw calls (`File::sync_all`, `std::fs::rename`, `std::fs::remove_file`, `ObjectStore::put`, `put_opts`, `delete`, ...)
@@ -484,6 +484,8 @@ everywhere else (it resolves calls through `dyn ObjectStore`), and the workspace
 needs `#[allow(clippy::disallowed_methods, reason = "...")]`: `out of scope: ...` (config, log, socket, scratch and probe files) or
 `FINDING Fn: ...` (a durable decision no kernel makes yet; `grep -rn 'reason = "FINDING'` lists them). The capabilities have private
 constructors (`compile_fail` doctests on `LocalFx` and `StoreFx`). This is a lint and type gate, not a proof: the proof stays in the kernels.
+
+Four steps are kernel functions the model and production both call: `gc_liveness::writer_step` (a writer's marker: put before the upload, removed by a failure or a turned-away verdict, held to its publish, then released; the pack upload and the layer bless thread its `Option<Ph>` through, and the model's `writer_event` moves its writers by it), `gc_liveness::lease_next` (the collector lease's token and conditional-write mode from what it read; an unreadable counter stops the collector), `durability::dur_act`/`dur_next` (a file change's order: fsync, rename, directory fsync; the metadata snapshot, the rotation boundary and rename, the rotation file and the copy-back take it, and the model's checkpoint reads its directory fate from it), and `durability::rotation_allowed` (no rotation over a standing flushing file). `glidefs gc --abandon-bless` removes only the pack markers `marker_reclaimable` admits and no claim: an operator's word that no collector or bless runs is not a fact (a collector's claim removed under its pending delete, or a live bless's marker removed under its publish, lets the delete reach a named layer or pack).
 
 ### Snapshot Lifecycle
 

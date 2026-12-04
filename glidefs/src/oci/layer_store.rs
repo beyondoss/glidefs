@@ -24,6 +24,7 @@ use anyhow::{Context, Result};
 use ext4::tar_convert::{convert_layer_to_ext4, ConvertOptions};
 use ext4::writer::WriterOption;
 use object_store::path::Path as ObjectPath;
+use glidefs_kernels::gc_liveness::Ph;
 use object_store::{ObjectStore, PutPayload};
 use serde::{Deserialize, Serialize};
 
@@ -64,46 +65,50 @@ pub fn layer_claim_key(db_path: &str, digest: &str, token: u64) -> String {
 }
 
 /// Mark the layer for `image` (idempotent), then read the collector's claim: claimed, the marker is removed and the bless fails to be
-/// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides.
-pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<()> {
+/// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides, and `writer_step` (the
+/// writer's kernel step, the pack upload's own) says what happens to the marker. Returns where the writer stands (`Some(Ph::Pub)`: its
+/// marker holds the layer until `release_layers`).
+pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<Option<Ph>> {
     use futures::StreamExt;
-    use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
+    use glidefs_kernels::gc_liveness::{upload_verdict, writer_step, Slot, UploadVerdict, WEv};
     if cfg!(feature = "mut_g14_today") {
         // Origin: a layer is reused with no marker and no look at a claim.
-        return Ok(());
+        return Ok(None);
     }
     let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-    #[allow(clippy::disallowed_methods, reason = "FINDING F6: the layer's pending-publish marker PUT is an unconditional write of the bless's own key (the image is in the key), no kernel decides the write")]
-    let put = object_store.put(&marker, PutPayload::from_static(b"")).await;
-    put.context("put layer marker")?;
+    let put = writer_step(None, WEv::Mark);
+    crate::effects::store().put_marker(&**object_store, &marker, put.act).await.context("put layer marker")?;
     let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
     let claim = match object_store.list(Some(&claims_prefix)).next().await {
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
         Some(Err(e)) => {
-            #[allow(clippy::disallowed_methods, reason = "FINDING F5: a failed claim listing removes the bless's own pending-publish marker with no kernel verdict")]
-            let _ = object_store.delete(&marker).await;
+            let _ = crate::effects::store().delete_own_marker(&**object_store, &marker, writer_step(put.to, WEv::Failed).act).await;
             return Err(e).context("read layer claims");
         }
     };
-    match upload_verdict(claim, 0, 1) {
-        UploadVerdict::Proceed => Ok(()),
-        verdict => {
-            let _ = crate::effects::store().delete_turned_away_marker(&**object_store, &marker, verdict).await;
+    let verdict = upload_verdict(claim, 0, 1);
+    let checked = writer_step(put.to, WEv::Checked(verdict));
+    match verdict {
+        UploadVerdict::Proceed => Ok(checked.to),
+        _ => {
+            let _ = crate::effects::store().delete_own_marker(&**object_store, &marker, checked.act).await;
             anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
         }
     }
 }
 
-/// The image descriptor naming these layers is written: remove the markers.
-pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, digests: &[String], image: &str) {
-    for digest in digests {
+/// The image descriptor naming these layers is written: remove the markers (each `(digest, where its writer stands)`: the step of a writer
+/// whose manifest is stored is `Published`, then `Released`).
+pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[(String, Option<Ph>)], image: &str) {
+    use glidefs_kernels::gc_liveness::{writer_step, WEv};
+    for (digest, phase) in held {
         let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-        #[allow(clippy::disallowed_methods, reason = "FINDING F7: the markers an image descriptor releases are removed with no kernel verdict (no kernel says a layer marker may go once its descriptor is written)")]
-        let deleted = object_store.delete(&marker).await;
-        if let Err(e) = deleted
-            && !matches!(e, object_store::Error::NotFound { .. })
-        {
+        let released = writer_step(writer_step(*phase, WEv::Published).to, WEv::Released);
+        if released.act != glidefs_kernels::gc_liveness::MarkAct::Remove {
+            continue;
+        }
+        if let Err(e) = crate::effects::store().delete_own_marker(&**object_store, &marker, released.act).await {
             tracing::warn!(error = %e, layer = %digest, "failed to remove a layer's pending-publish marker");
         }
     }
