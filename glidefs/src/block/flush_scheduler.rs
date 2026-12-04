@@ -352,6 +352,7 @@ pub async fn flush_scheduler(
                         &pack_index_cache,
                         &volume_manifest,
                         &clean_cache,
+                        &cache.publish_owner(),
                     )
                     .await
                     {

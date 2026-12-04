@@ -1,5 +1,5 @@
-error[E0451]: field `inner` of struct `StoreObject` is private
+error[E0451]: fields `inner` and `version` of struct `StoreObject` are private
  --> tests/ui/store_object_constructor_is_private.rs:5:27
   |
-5 |     let _ = StoreObject { inner: std::sync::Arc::new(1u8) };
-  |                           ^^^^^ private field
+5 |     let _ = StoreObject { inner: std::sync::Arc::new(1u8), version: None };
+  |                           ^^^^^ private field              ^^^^^^^ private field
