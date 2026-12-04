@@ -115,6 +115,8 @@ mut_d5_today = []
 mut_d5b_today = []
 # A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
 mut_d5c_today = []
+# An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
+mut_d5d_today = []
 # A checkpoint truncates the WAL though its directory fsync failed.
 mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.

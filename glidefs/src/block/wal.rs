@@ -130,6 +130,10 @@ pub struct Wal {
     files: parking_lot::Mutex<Vec<File>>,
     /// `durability::WalFormat` of the file now: V1 (a previous release's, read-only until the first append or truncate) or V2.
     format_v2: std::sync::atomic::AtomicBool,
+    /// This open rewrote a previous release's WAL as V2 (a rename), and whether the directory fsync that makes the rename durable has
+    /// succeeded. `durability::wal_append_gate` holds every append until it has.
+    rewrote: std::sync::atomic::AtomicBool,
+    swap_dir_synced: std::sync::atomic::AtomicBool,
     /// Cross-process lockfile. Held for the lifetime of the `Wal`. The
     /// fd's flock (if we acquired it — see [`Wal::open`] for the
     /// PID-skip case where we don't) is released on close.
@@ -190,6 +194,9 @@ impl Wal {
         let (len, header_is_v2) = Self::probe_header(&file)?;
         let format = glidefs_kernels::durability::wal_format(len, header_is_v2);
         if len == 0 {
+            // No fsync of its own: the header is written before any record, in this file, so the WAL fdatasync that makes the first record
+            // durable (a FLUSH, `Wal::sync`) flushes the header with it; a crash before that has no acknowledged record to lose. The file's
+            // directory entry is covered by the cache's directory epoch (`CacheInner::dir_epoch`), synced by the first FLUSH.
             // SAFETY: `fd` is the valid O_APPEND descriptor just opened; the buffer is a live constant.
             let w = unsafe { libc::write(fd, WAL_HEADER.as_ptr().cast(), WAL_HEADER.len()) };
             if w != WAL_HEADER.len() as isize {
@@ -291,6 +298,8 @@ impl Wal {
             fd: std::sync::atomic::AtomicI32::new(fd),
             files: parking_lot::Mutex::new(vec![file]),
             format_v2: std::sync::atomic::AtomicBool::new(format == glidefs_kernels::durability::WalFormat::V2),
+            rewrote: std::sync::atomic::AtomicBool::new(false),
+            swap_dir_synced: std::sync::atomic::AtomicBool::new(false),
             _lockfile: lockfile,
             guard: RwLock::new(()),
             session: {
@@ -346,15 +355,26 @@ impl Wal {
             f.write_all(&buf)?;
             f.sync_all()?;
         }
+        // Before the rename any error fails the upgrade and keeps the V1 file untouched. After it both files hold every entry (the temp file was
+        // synced), so the swap completes whatever the directory fsync does, and `durability::wal_append_gate` keeps every append unacknowledged
+        // until that fsync has succeeded: an append acknowledged through the new file while the rename is unsynced would be lost with it if a
+        // crash brought the old file back.
         std::fs::rename(&tmp, &self.path)?;
-        if let Some(dir) = self.path.parent().map(File::open).and_then(Result::ok) {
-            let _ = dir.sync_all();
-        }
         let file = OpenOptions::new().read(true).append(true).open(&self.path)?;
         self.fd.store(file.as_raw_fd(), std::sync::atomic::Ordering::Release);
         self.files.lock().push(file);
         self.format_v2.store(true, std::sync::atomic::Ordering::Release);
+        self.rewrote.store(true, std::sync::atomic::Ordering::Release);
+        self.swap_dir_synced.store(false, std::sync::atomic::Ordering::Release);
         tracing::info!(entries = entries.len(), "rewrote a previous release's WAL as V2");
+        self.sync_parent_dir()
+    }
+
+    /// fsync the WAL's directory (under the write guard): the rewrite's rename is durable once it succeeds. Any error is returned.
+    fn sync_parent_dir(&self) -> io::Result<()> {
+        let dir = self.path.parent().ok_or_else(|| io::Error::other("WAL path has no parent directory"))?;
+        File::open(dir)?.sync_all()?;
+        self.swap_dir_synced.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -394,9 +414,21 @@ impl Wal {
             return Ok(());
         }
         debug_assert_eq!(buf.len() % WAL_RECORD_BYTES, 0, "a batch is whole records");
+        use glidefs_kernels::durability::{SwapGate, wal_append_gate};
         if !self.is_v2() {
             let _w = self.guard.write();
             self.upgrade_to_v2_locked()?;
+        }
+        // No append is acknowledged through a rewritten WAL before the rewrite's rename is durable.
+        if wal_append_gate(
+            self.rewrote.load(std::sync::atomic::Ordering::Acquire),
+            self.swap_dir_synced.load(std::sync::atomic::Ordering::Acquire),
+        ) == SwapGate::SyncDirFirst
+        {
+            let _w = self.guard.write();
+            if !self.swap_dir_synced.load(std::sync::atomic::Ordering::Acquire) {
+                self.sync_parent_dir()?;
+            }
         }
         let _guard = self.guard.read();
         // Sampled under the read guard: `sync` counts itself as begun under the write guard, so no sync begins between this sample and the

@@ -499,6 +499,31 @@ pub proof fn lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_o
     }
 }
 
+/// Whether an append to the WAL may be acknowledged now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapGate {
+    Append,
+    /// The WAL was rewritten as V2 in this open and the directory fsync that makes the rename durable has not succeeded: fsync the directory
+    /// first; an append acknowledged through the new inode before that is lost with the rename if the crash brings the old inode back.
+    SyncDirFirst,
+}
+
+pub open spec fn swap_gate_spec(rewrote: bool, dir_synced: bool) -> SwapGate {
+    if !rewrote || dir_synced || cfg!(feature = "mut_d5d_today") { SwapGate::Append } else { SwapGate::SyncDirFirst }
+}
+
+/// The gate on every append: `rewrote` is whether this open rewrote a previous release's WAL as V2 (a rename), `dir_synced` whether the
+/// directory fsync after that rename has succeeded. The row's text: no append is acknowledged through a rewritten WAL before the rewrite's rename
+/// is durable. `mut_d5d_today` skips the directory fsync.
+pub fn wal_append_gate(rewrote: bool, dir_synced: bool) -> (r: SwapGate)
+    ensures
+        r == swap_gate_spec(rewrote, dir_synced),
+        (!rewrote || dir_synced) ==> r == SwapGate::Append,
+        (rewrote && !dir_synced) ==> r == SwapGate::SyncDirFirst,
+{
+    if !rewrote || dir_synced || cfg!(feature = "mut_d5d_today") { SwapGate::Append } else { SwapGate::SyncDirFirst }
+}
+
 /// A previous release's WAL is read, not withheld: a header-less non-empty file is V1.
 pub proof fn thm_d_a_a_previous_release_wal_is_read_as_v1(len: u64, header_is_v2: bool)
     requires
@@ -585,6 +610,8 @@ pub struct W {
     pub covered: bool,
     /// The export was neither fenced nor degraded when the write was admitted.
     pub admitted: bool,
+    /// Its WAL record sits in a file whose rewrite (rename) was durable when it was appended: an unsynced rename can bring the old file back.
+    pub swap_ok: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +625,8 @@ pub struct G {
     pub dir_synced: int,
     pub fenced: bool,
     pub degraded: bool,
+    /// The WAL was rewritten (renamed) and the directory fsync after it has not succeeded.
+    pub swap_pending: bool,
 }
 
 pub struct Vol {
@@ -620,10 +649,14 @@ pub enum VEvent {
     Recover,
     Fence,
     Degrade,
+    /// A previous release's WAL is rewritten as V2: the temp file is synced and renamed; `dir_ok` is whether the directory fsync after the rename succeeded.
+    WalSwap { dir_ok: bool },
+    /// The retried directory fsync after a rewrite succeeded.
+    WalSwapSync,
 }
 
 pub open spec fn durable(x: W) -> bool {
-    x.data_sync && x.ent_ok && (x.wal_sync || x.meta)
+    x.data_sync && x.ent_ok && x.swap_ok && (x.wal_sync || x.meta)
 }
 
 pub open spec fn pending(g: G) -> bool {
@@ -690,6 +723,7 @@ pub open spec fn fresh_w(g: G, op_flags: u32) -> W {
         ent_ok: !pending(g),
         covered: guest_wants_fua(op_flags),
         admitted: !g.fenced && !g.degraded,
+        swap_ok: !g.swap_pending,
     }
 }
 
@@ -729,7 +763,7 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
         VEvent::Rotate => G { rotated: true, rotated_synced: false, dir_epoch: g.dir_epoch + 1, ..g },
         VEvent::UploadDone => G { rotated: false, rotated_synced: false, ..g },
         VEvent::Checkpoint { dir_ok, quiet, handoff } => g_after_checkpoint_sync(g, dir_ok),
-        VEvent::Crash => G { dir_synced: g.dir_epoch, ..g },
+        VEvent::Crash => G { dir_synced: g.dir_epoch, swap_pending: false, ..g },
         VEvent::Recover => {
             let p = recover_plan_of(g);
             G {
@@ -741,6 +775,8 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
         },
         VEvent::Fence => G { fenced: true, ..g },
         VEvent::Degrade => G { degraded: true, ..g },
+        VEvent::WalSwap { dir_ok } => G { swap_pending: !dir_ok, ..g },
+        VEvent::WalSwapSync => G { swap_pending: false, ..g },
     }
 }
 
@@ -782,6 +818,9 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
         },
         VEvent::Fence => x,
         VEvent::Degrade => x,
+        // The records already there are durable in the old file or the new one; only later appends depend on the rename.
+        VEvent::WalSwap { dir_ok } => x,
+        VEvent::WalSwapSync => if x.live { W { swap_ok: true, ..x } } else { x },
     }
 }
 
@@ -792,7 +831,7 @@ pub open spec fn vstep(v: Vol, e: VEvent) -> Vol {
 /// Whether the event can happen: a write is performed only if its admission says so; a rotation only with no rotated file; an upload only with one.
 pub open spec fn enabled(v: Vol, e: VEvent) -> bool {
     match e {
-        VEvent::Write { w, tr, op_flags } => !(v.ws)(w).live && admitted(v.g, tr, op_flags),
+        VEvent::Write { w, tr, op_flags } => !(v.ws)(w).live && admitted(v.g, tr, op_flags) && swap_gate_spec(true, !v.g.swap_pending) == SwapGate::Append,
         VEvent::Rotate => !v.g.rotated,
         VEvent::UploadDone => v.g.rotated,
         _ => true,
@@ -811,6 +850,7 @@ pub open spec fn inv_w(g: G, x: W) -> bool {
         &&& (g.rotated_synced && x.loc == Loc::Rotated) ==> x.data_sync
         &&& x.loc == Loc::Rotated ==> g.rotated
         &&& x.admitted
+        &&& x.swap_ok
     }
 }
 
@@ -1105,6 +1145,15 @@ mod tests {
         assert_eq!(wal_format(8, true), WalFormat::V2);
         assert_eq!(wal_format(100, false), WalFormat::V1);
         assert_eq!(wal_format(5, false), WalFormat::V1);
+    }
+
+    /// Red under `mut_d5d_today`: an append through a rewritten WAL waits for the rename's directory fsync.
+    #[test]
+    fn no_append_is_acknowledged_through_a_rewritten_wal_before_its_rename_is_durable() {
+        assert_eq!(wal_append_gate(true, false), SwapGate::SyncDirFirst);
+        assert_eq!(wal_append_gate(true, true), SwapGate::Append);
+        assert_eq!(wal_append_gate(false, false), SwapGate::Append);
+        assert_eq!(wal_append_gate(false, true), SwapGate::Append);
     }
 
     #[test]
