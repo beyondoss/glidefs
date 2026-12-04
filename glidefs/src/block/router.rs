@@ -617,20 +617,11 @@ fn remove_file_if_exists(path: &std::path::Path) {
 }
 
 fn validate_export_name(name: &str) -> Result<(), RouterError> {
-    if name.is_empty() || name.len() > 128 {
-        return Err(RouterError::InvalidExportName(name.to_string()));
+    if glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
+        Ok(())
+    } else {
+        Err(RouterError::InvalidExportName(name.to_string()))
     }
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return Err(RouterError::InvalidExportName(name.to_string())); // unreachable: checked is_empty above
-    };
-    if !first.is_ascii_alphanumeric() {
-        return Err(RouterError::InvalidExportName(name.to_string()));
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
-        return Err(RouterError::InvalidExportName(name.to_string()));
-    }
-    Ok(())
 }
 
 /// Backoff/restart policy for `run_supervisor_loop`. Pulled out as constants
@@ -2832,6 +2823,7 @@ impl ExportRouter {
         credentials: oci_registry::Credentials,
         insecure: bool,
     ) -> Result<BlessStatus, RouterError> {
+        validate_export_name(name)?;
         let key = format!("{s3_prefix}/{name}");
 
         // Check if already in-flight.
@@ -4470,6 +4462,15 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use tempfile::TempDir;
+
+    /// OCI-5 (`mut_oci5_today`): a disk or base named like a sidecar of a manifest is refused by the router's name check.
+    #[test]
+    fn test_a_name_shaped_like_a_sidecar_is_refused() {
+        for n in ["x.boot-set", "x.boot-set.meta", "x.runspec", "x.hot-set"] {
+            assert!(validate_export_name(n).is_err(), "{n}");
+        }
+        assert!(validate_export_name("ubuntu-22.04").is_ok());
+    }
 
     fn fast_test_policy() -> SupervisorPolicy {
         SupervisorPolicy {

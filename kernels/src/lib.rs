@@ -10,6 +10,7 @@ pub mod detach_kernel;
 pub mod export_lifecycle;
 pub mod fence_kernel;
 pub mod flush_kernel;
+pub mod manifest_names;
 pub mod oci_layer;
 pub mod pack_liveness;
 pub mod purge_gate;

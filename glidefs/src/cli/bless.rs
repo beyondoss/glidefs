@@ -74,6 +74,17 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
     })
 }
 
+/// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`).
+fn check_base_name(name: &str) -> Result<()> {
+    if !glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
+        anyhow::bail!(
+            "invalid base name {name:?}: 1-128 letters, digits, '-', '_' or '.', starting with a letter or digit, \
+             not ending in .boot-set, .boot-set.meta, .runspec or .hot-set"
+        );
+    }
+    Ok(())
+}
+
 /// Record the boot-set provenance (`.boot-set.meta`) + the run command
 /// (`.runspec`) so a later, decoupled `glidefs profile` can skip an unchanged
 /// base and reconstruct the entrypoint. Best-effort: never fails the bless.
@@ -140,6 +151,7 @@ pub async fn run_bless(
     s3_prefix: String,
     config_path: PathBuf,
 ) -> Result<()> {
+    check_base_name(&name)?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -234,6 +246,7 @@ pub async fn run_bless_oci(
     profile: bool,
     config_path: PathBuf,
 ) -> Result<()> {
+    check_base_name(&name)?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -502,6 +515,7 @@ pub async fn run_bless_oci_erofs(
     profile: bool,
     config_path: PathBuf,
 ) -> Result<()> {
+    check_base_name(&name)?;
     use crate::oci::BlockAdapter;
 
     tracing_subscriber::fmt()
