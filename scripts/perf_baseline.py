@@ -49,6 +49,52 @@ def row(mode, job, run, op, j):
             f"{o['iops']:.0f}", f"{o['bw_bytes'] / 1e6:.2f}", f(sp, "50.000000"), f(sp, "95.000000")]
 
 
+def daemon_start(binary, mode, cfg, log):
+    """A fresh daemon on a wiped cache dir; returns when /health/ready answers."""
+    subprocess.run("sudo rm -rf /var/cache/glidefs-bench/*", shell=True, check=True)
+    envs = ["GLIDEFS_FORCE_USER_COPY=1"] if mode == "copy" else []
+    p = subprocess.Popen(["sudo", "env", *envs, "RUST_LOG=info", binary, "run", "-c", cfg], stdout=open(log, "a"), stderr=subprocess.STDOUT)
+    for _ in range(120):
+        if subprocess.run(["curl", "-sf", ub.API_DEFAULT + "/health/ready"], capture_output=True).returncode == 0:
+            return p
+        time.sleep(1)
+    raise RuntimeError(f"daemon {binary} not ready, see {log}")
+
+
+def daemon_stop(binary, p):
+    subprocess.run(["sudo", "pkill", "-x", os.path.basename(binary)])
+    p.wait(timeout=60)
+    time.sleep(2)
+
+
+def ab(a, out):
+    """A/B on one host: per run, each ref in turn (A B A B ...) gets a fresh daemon, a fresh export and one fio run. Rows are labelled
+    <mode>@<label> and written for both refs together, so a pair is either complete or absent."""
+    refs = [x.split("=", 1) for x in a.ab.split(",")]  # label=binary
+    log = os.path.expanduser(f"~/out/daemon-{a.mode}.log")
+    for job in a.jobs.split(","):
+        args, ops, fill = JOBS[job]
+        for r in range(a.runs):
+            rows = []
+            for label, binary in refs:
+                d = daemon_start(binary, a.mode, a.config, log)
+                name = f"bench-{job.replace('_', '-')}"
+                try:
+                    dev = ub.create_export(a.api, name, a.transport, a.size_gb)["device"]
+                    try:
+                        if fill:
+                            prefill(dev, fill)
+                        fio(dev, args, 3, 1)
+                        j = fio(dev, args, a.runtime, a.ramp)
+                    finally:
+                        ub.delete_export(a.api, name)
+                finally:
+                    daemon_stop(binary, d)
+                rows += ["\t".join(row(f"{a.mode}@{label}", job, r, op, j)) + "\n" for op in ops]
+            out.write("".join(rows)); out.flush()
+        print(f"# {a.mode} {job}: {a.runs} pairs", file=sys.stderr, flush=True)
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--api", default=ub.API_DEFAULT)
@@ -60,10 +106,14 @@ def main():
     a.add_argument("--jobs", default=",".join(JOBS))
     a.add_argument("--out", required=True)
     a.add_argument("--size-gb", type=int, default=4)
+    a.add_argument("--ab", help="label=binary,label=binary: interleave these daemons run by run on this host (daemons managed here)")
+    a.add_argument("--config", default="scripts/multi-device-bench.toml")
     a = a.parse_args()
     out = open(a.out, "a")
     if out.tell() == 0:
         out.write("\t".join(HDR) + "\n")
+    if a.ab:
+        return ab(a, out)
     for job in a.jobs.split(","):
         args, ops, fill = JOBS[job]
         name = f"bench-{job.replace('_', '-')}"
