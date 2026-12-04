@@ -20,7 +20,7 @@ use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
 
 use super::{BLOCK_SIZE, DEVICE_SIZE, create_cold_reader};
 
-/// Helper to create a test cache config with `wal_sync: false`.
+/// Helper to create a test cache config with the default (FLUSH-only) durability.
 fn test_config(dir: &TempDir, name: &str) -> WriteCacheConfig {
     WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
@@ -802,7 +802,7 @@ async fn test_flush_truncates_wal_before_crash() {
 
 /// Test: WAL file lost (truncated to zero) while SSD has written data.
 ///
-/// Scenario: Write blocks with wal_sync=true, then simulate WAL loss by
+/// Scenario: Write blocks, FLUSH, then simulate WAL loss by
 /// truncating to zero. The metadata file was never saved.
 ///
 /// Expected: Without WAL entries AND without metadata, the blocks appear

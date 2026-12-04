@@ -145,6 +145,7 @@ impl WriteCache<Initializing> {
             for entry in wal_entries {
                 serialize_entry(&mut buf, entry.block_index, entry.sequence);
             }
+            crate::block::wal::seal_records_without_witness(&mut buf);
             let tmp_path = wal_path.with_extension("wal.tmp");
             let mut tmp_file = std::fs::File::create(&tmp_path)?;
             tmp_file.write_all(&buf)?;

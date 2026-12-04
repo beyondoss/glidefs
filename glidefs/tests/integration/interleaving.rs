@@ -1293,8 +1293,8 @@ async fn cf6_crash_after_manifest_before_checkpoint() {
 /// SSD but no WAL entry. On recovery, the block appears NOT_PRESENT.
 /// The data is on SSD but won't be flushed to S3 until re-written.
 ///
-/// This is a known limitation with wal_sync=false: there's a window
-/// where pwrite completed but WAL hasn't. With wal_sync=true, both
+/// This is a known limitation without a FLUSH: there's a window
+/// where pwrite completed but WAL hasn't. After a FLUSH, both
 /// are fsynced together.
 #[tokio::test]
 async fn cw1_crash_after_pwrite_before_wal() {
@@ -1304,7 +1304,7 @@ async fn cw1_crash_after_pwrite_before_wal() {
     {
         let (cache, _cs, _pic, _vm, _cc, _m) =
             super::create_test_cache(&dir, "cw1", Arc::clone(&s3)).await;
-        // Write block 0. With wal_sync=false, the WAL may not be durable.
+        // Write block 0. The WAL may not be durable without a FLUSH.
         cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
         // Write block 1 to ensure at least some WAL entries exist.
         cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
@@ -1314,7 +1314,7 @@ async fn cw1_crash_after_pwrite_before_wal() {
     }
 
     let cache = recover_cache(&dir, "cw1", Arc::clone(&s3)).await;
-    // With wal_sync=false + metadata save, blocks should be recoverable.
+    // With a metadata save, blocks should be recoverable.
     // The WAL entries were flushed to kernel page cache (wal.flush() is no-op
     // for O_APPEND) and save_metadata persists state atomically.
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
@@ -2504,7 +2504,7 @@ async fn cw_crash_at_set_present() {
     // are benign — they'll be treated as dirty on recovery and the
     // SSD zeros will be flushed (which is wrong data, but recovery
     // doesn't know what the data should be). This documents the
-    // known limitation with wal_sync=false.
+    // known limitation without a FLUSH.
     let _ = cache.block_state(0);
 }
 

@@ -769,7 +769,17 @@ impl WriteCache<Active> {
     /// Independent of S3 — keeps the WAL bounded in demand-driven mode
     /// where S3 flushes may be infrequent. Should run every ~5s when
     /// there are dirty blocks.
+    ///
+    /// Takes `flush_lock`: a checkpoint never runs while a flush rotates, uploads or evicts, so its snapshot is taken between a flush's
+    /// steps and the model's atomic Checkpoint step (`durability::Vol`) is the code's. A flush that checkpoints itself calls
+    /// [`checkpoint_locked`](Self::checkpoint_locked).
     pub async fn checkpoint(&self) -> Result<(), CacheError> {
+        let _flush_guard = self.inner.flush_lock.lock().await;
+        self.checkpoint_locked().await
+    }
+
+    /// The checkpoint, for a caller that already holds `flush_lock` (a flush or a manifest sync).
+    pub(crate) async fn checkpoint_locked(&self) -> Result<(), CacheError> {
         let inner = Arc::clone(&self.inner);
         crate::task::spawn_blocking_named("checkpoint", move || {
             // One checkpoint at a time, snapshot through truncate (see `ckpt_lock`).
@@ -987,7 +997,13 @@ impl WriteCache<Active> {
 
         // Rename active → flushing. The file handle in data_file_guard
         // still refers to the same inode (now at flushing_path).
-        std::fs::rename(&active_path, &flushing_path)?;
+        if let Err(e) = std::fs::rename(&active_path, &flushing_path) {
+            // Nothing moved: the rotation never started. Leaving the flags set would block every later flush (`flushing_active` with no
+            // flushing file) and persist a rotation sequence no flushing file belongs to.
+            self.inner.flushing_active.store(false, Ordering::Release);
+            self.inner.rotation_seq.store(0, Ordering::Release);
+            return Err(CacheError::Io(e));
+        }
 
         // Create new sparse active file. If this fails (e.g. inode
         // exhaustion), undo the rename and reset flags so future flush
@@ -1777,7 +1793,7 @@ impl WriteCache<Active> {
         // their data is gone (we're about to delete the flushing file).
         // Instead log + skip cleanup so the flushing file stays as the
         // crash-safety net; the next flush cycle's checkpoint retries.
-        let checkpoint_ok = match self.checkpoint().await {
+        let checkpoint_ok = match self.checkpoint_locked().await {
             Ok(()) => true,
             Err(e) => {
                 warn!(error = %e, "checkpoint after atomic flush failed; flushing file preserved");
@@ -1862,6 +1878,17 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
+        let _flush_guard = self.inner.flush_lock.lock().await;
+        self.sync_manifest_locked(content_store, volume_manifest).await
+    }
+
+    /// [`sync_manifest`](Self::sync_manifest) for a caller that already holds `flush_lock`.
+    #[must_use = "manifest sync errors must be handled to avoid orphaned packs"]
+    pub(crate) async fn sync_manifest_locked(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+    ) -> Result<(), CacheError> {
         let manifest_bytes = volume_manifest.read().serialize()?;
         let expected_etag = self.inner.manifest_etag.lock().clone();
         let new_etag = content_store
@@ -1872,7 +1899,7 @@ impl WriteCache<Active> {
             )
             .await?;
         *self.inner.manifest_etag.lock() = new_etag;
-        self.checkpoint().await?;
+        self.checkpoint_locked().await?;
         // Manifest synced and checkpoint persisted — the flushing file is no
         // longer needed as a crash-safety net. Delete it so the next flush
         // cycle can rotate the data file.

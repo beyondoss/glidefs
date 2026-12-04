@@ -47,7 +47,7 @@ impl WriteCache<Active> {
         self.inner.sync_gate(super::inner::FlushStep::WriterMarkedBeforeAppend);
 
         if !batch.is_empty() {
-            self.inner.wal.append_batch(&batch)?;
+            self.inner.wal.append_batch(&mut batch)?;
             self.inner.wal.flush()?;
         }
 
@@ -120,18 +120,9 @@ impl WriteCache<Active> {
             "materialization claim belongs to a different cache"
         );
         let block_idx = claim.block_idx();
-        if data.is_empty() {
+        let Some(end) = self.admit_write(offset, data.len() as u64)? else {
             return Ok(true);
-        }
-        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
-            CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
-        })?;
-        if end > self.inner.config.device_size {
-            return Err(CacheError::offset_out_of_bounds(
-                end,
-                self.inner.config.device_size,
-            ));
-        }
+        };
         let block_size = self.inner.config.block_size as u64;
         let start_block = offset / block_size;
         let end_block = (end - 1) / block_size;
@@ -175,44 +166,46 @@ impl WriteCache<Active> {
         self.write_inner(offset, data, true)
     }
 
-    fn write_inner(
-        &self,
-        offset: u64,
-        data: &[u8],
-        require_promotion: bool,
-    ) -> Result<(), CacheError> {
-        // The admission is the kernel's: a fenced writer's writes could never durably commit (the manifest sync is fenced), so they are
-        // refused rather than acknowledged. The same function the handler's paths call (`durability::write_admit`).
-        let end = offset.checked_add(data.len() as u64);
-        let facts = glidefs_kernels::durability::WriteFacts {
+    /// The kernel's admission of a write of `len` bytes at `offset` (`durability::write_admit`): a fenced writer's writes could never durably
+    /// commit (the manifest sync is fenced), so they are refused rather than acknowledged. Every cache-level write path calls it, so none
+    /// acknowledges a write the others refuse. `Ok(None)` is an empty write; `Ok(Some(end))` is the write's end offset.
+    fn admit_write(&self, offset: u64, len: u64) -> Result<Option<u64>, CacheError> {
+        use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
+        let end = offset.checked_add(len);
+        let facts = WriteFacts {
             readonly: false,
             in_bounds: end.is_some_and(|e| e <= self.inner.config.device_size),
-            empty: data.is_empty(),
+            empty: len == 0,
             fenced: self.is_fenced(),
             degraded: false,
             ssd_over_threshold: false,
             has_new_blocks: false,
             fua: false,
         };
-        use glidefs_kernels::durability::{Admit, Refusal};
-        match glidefs_kernels::durability::write_admit(facts) {
-            Admit::Write { .. } => {}
-            Admit::Empty => return Ok(()),
+        match write_admit(facts) {
+            Admit::Write { .. } => Ok(end),
+            Admit::Empty => Ok(None),
             Admit::Refuse(Refusal::Fenced) => {
                 let held = *self.inner.current_generation.lock();
-                return Err(CacheError::Fenced { held, superseded_by: 0 });
+                Err(CacheError::Fenced { held, superseded_by: 0 })
             }
-            Admit::Refuse(Refusal::OutOfBounds) => {
-                return Err(CacheError::offset_out_of_bounds(
-                    end.unwrap_or(u64::MAX),
-                    self.inner.config.device_size,
-                ));
-            }
-            Admit::Refuse(other) => {
-                return Err(CacheError::Io(std::io::Error::other(format!("write refused: {other:?}"))));
-            }
+            Admit::Refuse(Refusal::OutOfBounds) => Err(CacheError::offset_out_of_bounds(
+                end.unwrap_or(u64::MAX),
+                self.inner.config.device_size,
+            )),
+            Admit::Refuse(other) => Err(CacheError::Io(std::io::Error::other(format!("write refused: {other:?}")))),
         }
-        let end = end.unwrap_or(u64::MAX);
+    }
+
+    fn write_inner(
+        &self,
+        offset: u64,
+        data: &[u8],
+        require_promotion: bool,
+    ) -> Result<(), CacheError> {
+        let Some(end) = self.admit_write(offset, data.len() as u64)? else {
+            return Ok(());
+        };
 
         // Calculate affected blocks
         let block_size = self.inner.config.block_size as u64;
@@ -282,19 +275,9 @@ impl WriteCache<Active> {
     ///
     /// On other platforms, falls back to writing a static zero buffer.
     pub fn zero_range(&self, offset: u64, len: u64) -> Result<(), CacheError> {
-        if len == 0 {
+        let Some(end) = self.admit_write(offset, len)? else {
             return Ok(());
-        }
-
-        let end = offset.checked_add(len).ok_or_else(|| {
-            CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
-        })?;
-        if end > self.inner.config.device_size {
-            return Err(CacheError::offset_out_of_bounds(
-                end,
-                self.inner.config.device_size,
-            ));
-        }
+        };
 
         let block_size = self.inner.config.block_size as u64;
         let start_block = offset / block_size;
@@ -468,7 +451,7 @@ impl WriteCache<Active> {
         data: &[u8],
     ) -> Result<(), CacheError> {
         let len = data.len() as u64;
-        if len == 0 {
+        if self.admit_write(offset, len)?.is_none() {
             return Ok(());
         }
 
@@ -595,7 +578,7 @@ impl WriteCache<Active> {
         offset: u64,
         length: u64,
     ) -> Result<(), CacheError> {
-        if length == 0 {
+        if self.admit_write(offset, length)?.is_none() {
             return Ok(());
         }
         let block_size = self.inner.config.block_size as u64;

@@ -1081,7 +1081,7 @@ impl ExportRouter {
             };
             match cache.flush_packs(cs, cmc, vm, Some(&self.clean_cache)).await {
                 Ok((stats, _)) if stats.packs_uploaded > 0 => {
-                    if let Err(e) = cache.sync_manifest(cs, vm).await {
+                    if let Err(e) = cache.sync_manifest_locked(cs, vm).await {
                         warn!(export = %name, error = %e, "pressure flush manifest sync failed");
                     }
                     info!(export = %name, packs = stats.packs_uploaded, "pressure flush");

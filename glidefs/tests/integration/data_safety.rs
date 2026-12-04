@@ -269,7 +269,7 @@ fn test_config(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
     }
 }
 
-fn test_config_wal_sync(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
+fn test_config_flushed(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
     WriteCacheConfig {
         cache_dir: dir.to_path_buf(),
         device_name: name.to_string(),
@@ -315,7 +315,7 @@ async fn create_reader(
 // TEST 1: WAL DURABILITY GAP
 // =============================================================================
 
-/// Test: WAL with wal_sync:true makes writes recoverable after crash.
+/// Test: A flushed WAL makes writes recoverable after crash.
 ///
 /// Write data → save metadata (checkpoints clean state) → write more data →
 /// "crash" (drop without saving metadata). On recovery, the WAL entries from
@@ -325,7 +325,7 @@ async fn create_reader(
 #[tokio::test]
 async fn test_wal_recovery_after_crash_without_metadata_save() {
     let dir = TempDir::new().unwrap();
-    let config = test_config_wal_sync(dir.path(), "wal-test");
+    let config = test_config_flushed(dir.path(), "wal-test");
 
     let original_data = vec![0xAA; BLOCK_SIZE];
     let second_data = vec![0xBB; BLOCK_SIZE];
@@ -341,7 +341,7 @@ async fn test_wal_recovery_after_crash_without_metadata_save() {
         cache.write(0, &original_data).unwrap();
         cache.save_metadata().unwrap();
 
-        // Write block 1 — WAL entry is fsynced (wal_sync: true) but metadata NOT saved
+        // Write block 1 — WAL entry is in the WAL (flushed) but metadata NOT saved
         cache.write(BLOCK_SIZE as u64, &second_data).unwrap();
 
         // "Crash" — drop without saving metadata.
@@ -388,7 +388,7 @@ async fn test_wal_recovery_after_crash_without_metadata_save() {
 #[tokio::test]
 async fn test_multi_crash_wal_recovery() {
     let dir = TempDir::new().unwrap();
-    let config = test_config_wal_sync(dir.path(), "multi-crash");
+    let config = test_config_flushed(dir.path(), "multi-crash");
     let _clean = SimpleBlockCache::new(1024);
 
     let data_a = vec![0xAA; BLOCK_SIZE];
@@ -1226,7 +1226,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
     let s3 = Arc::new(ManifestFailingObjectStore::new());
     let dir = TempDir::new().unwrap();
 
-    let config = test_config_wal_sync(dir.path(), "manifest-drain-fail");
+    let config = test_config_flushed(dir.path(), "manifest-drain-fail");
 
     let _clean = Arc::new(SimpleBlockCache::new(1024));
     let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
@@ -1335,7 +1335,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
 #[tokio::test]
 async fn test_wal_replay_same_block_last_write_wins() {
     let dir = TempDir::new().unwrap();
-    let config = test_config_wal_sync(dir.path(), "wal-dup");
+    let config = test_config_flushed(dir.path(), "wal-dup");
     let _clean = SimpleBlockCache::new(1024);
 
     let data_a = vec![0xAA; BLOCK_SIZE];
@@ -1373,7 +1373,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
 
     // Session 3: Extend to 3 writes — also verify with a flush + cold read
     let dir2 = TempDir::new().unwrap();
-    let config2 = test_config_wal_sync(dir2.path(), "wal-dup-3");
+    let config2 = test_config_flushed(dir2.path(), "wal-dup-3");
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
     let data_c = vec![0xCC; BLOCK_SIZE];

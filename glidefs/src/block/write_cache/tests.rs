@@ -93,6 +93,48 @@ async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable(
     assert_eq!(wal_len(), 0, "a durable snapshot truncates the WAL");
 }
 
+/// Red under `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
+/// others refuse (NEW-7: `write_materialized`, `zero_range`, `pwrite_and_commit` and the zero-copy commit had no fence check).
+#[tokio::test]
+async fn test_every_cache_write_path_refuses_when_fenced() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    let claim = cache.claim_block_for_materialization(3).unwrap();
+    cache.inner.fenced.store(true, Ordering::Release);
+    let fenced = |r: Result<(), CacheError>| matches!(r, Err(CacheError::Fenced { .. }));
+    assert!(fenced(cache.write(0, b"x")));
+    assert!(fenced(cache.zero_range(0, 4096)));
+    assert!(matches!(cache.write_materialized(3 * 4096, &[1u8; 4096], &claim), Err(CacheError::Fenced { .. })));
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    {
+        let df = cache.inner.data_file.read();
+        assert!(fenced(cache.commit_after_zc_write_with(&df, 0, 4096)));
+        drop(df);
+        assert!(fenced(cache.pwrite_and_commit(0, b"x")));
+    }
+    assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
+}
+
+/// NEW-13: a rotation whose rename fails leaves no rotation behind (`flushing_active` and `rotation_seq` reset), so the next flush is not
+/// blocked and the next metadata snapshot does not persist a rotation sequence no flushing file belongs to.
+#[tokio::test]
+async fn test_a_failed_rotation_rename_resets_the_rotation_flags() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    // A directory where the flushing file goes: renaming the active file over it fails.
+    std::fs::create_dir(dir.path().join("test.flushing")).unwrap();
+    assert!(cache.rotate_data_file().is_err());
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert!(cache.inner.flushing_file.lock().is_none());
+    std::fs::remove_dir(dir.path().join("test.flushing")).unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(cache.inner.flushing_active.load(Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn test_flush() {
     let dir = TempDir::new().unwrap();
@@ -3977,7 +4019,7 @@ async fn test_checkpoint_truncates_wal_under_sustained_writes() {
         }
         ck.await.unwrap().unwrap();
     }
-    assert!(wal_len() <= 20 * 4, "WAL grew without bound: {} bytes", wal_len());
+    assert!(wal_len() <= crate::block::wal::WAL_RECORD_BYTES as u64 * 4, "WAL grew without bound: {} bytes", wal_len());
     // the last checkpoint ran exclusive and emptied the WAL
     *cache.inner.flush_sync.lock() = None;
     cache.checkpoint().await.unwrap();
@@ -4406,7 +4448,7 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     let mut buf = Vec::new();
     crate::block::wal::serialize_entry(&mut buf, 0, 1_000_000);
     let wal = crate::block::wal::Wal::open(&config.wal_path()).unwrap();
-    wal.append_batch(&buf).unwrap();
+    wal.append_batch(&mut buf).unwrap();
     wal.sync().unwrap();
 
     assert_eq!(cache.replay_wal_tail().unwrap(), 1);

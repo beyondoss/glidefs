@@ -121,6 +121,29 @@ pub fn write_admit(f: WriteFacts) -> (r: Admit)
 /// The `UBLK_IO_F_FUA` bit of a descriptor's `op_flags` (`ublk_cmd.h`: `1U << 13`; glidefs's `ublk_fua_bit_is_the_kernels` test checks it).
 pub const UBLK_IO_F_FUA: u32 = 0x2000;
 
+/// How a queue receives I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// `UBLK_F_USER_COPY`: the payload is read and written through the char device.
+    UserCopy,
+    /// The kernel copies the payload to and from a buffer the server registers.
+    NeedGetData,
+    /// `UBLK_F_AUTO_BUF_REG` and `UBLK_F_SUPPORT_ZERO_COPY`: a shared worker moves the payload with fixed-buffer io_uring ops.
+    ZeroCopy,
+}
+
+pub open spec fn transport_spec(zero_copy: bool, user_copy: bool) -> Transport {
+    if zero_copy { Transport::ZeroCopy } else if user_copy { Transport::UserCopy } else { Transport::NeedGetData }
+}
+
+/// The transport of a queue, from the device's flags (`dev_info.flags`) read at the queue's setup.
+pub fn transport_of(zero_copy: bool, user_copy: bool) -> (r: Transport)
+    ensures
+        r == transport_spec(zero_copy, user_copy),
+{
+    if zero_copy { Transport::ZeroCopy } else if user_copy { Transport::UserCopy } else { Transport::NeedGetData }
+}
+
 /// A ublk descriptor's operation and FUA bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Io {
@@ -137,19 +160,21 @@ pub open spec fn guest_wants_fua(f: u32) -> bool {
     f & 0x2000u32 != 0
 }
 
-/// The FUA flag the decoder reports (`mut_d2_today`: origin/main's zero-copy path never sees it).
-pub open spec fn io_fua_spec(f: u32) -> bool {
-    f & 0x2000u32 != 0 && !cfg!(feature = "mut_d2_today")
+/// The FUA flag the decoder reports on `tr` (`mut_d2_today`: origin/main's zero-copy path masks the flags down to the operation and never
+/// sees FUA; USER_COPY and need-get-data decoded it).
+pub open spec fn io_fua_spec(tr: Transport, f: u32) -> bool {
+    f & 0x2000u32 != 0 && !(tr == Transport::ZeroCopy && cfg!(feature = "mut_d2_today"))
 }
 
-/// The operation (the low byte) and the FUA flag of `op_flags`, on every transport (USER_COPY, need-get-data, zero-copy).
+/// The operation (the low byte) and the FUA flag of `op_flags`, on every transport.
 /// The row's text: a write whose descriptor carries FUA is decoded as FUA, whatever the transport.
-pub fn decode_io(op_flags: u32) -> (r: Io)
+pub fn decode_io(tr: Transport, op_flags: u32) -> (r: Io)
     ensures
         r.op == io_op_spec(op_flags),
-        r.fua == io_fua_spec(op_flags),
+        r.fua == io_fua_spec(tr, op_flags),
+        r.fua == guest_wants_fua(op_flags),
 {
-    Io { op: (op_flags & 0xff) as u8, fua: (op_flags & 0x2000) != 0 && !cfg!(feature = "mut_d2_today") }
+    Io { op: (op_flags & 0xff) as u8, fua: (op_flags & 0x2000) != 0 && !(matches!(tr, Transport::ZeroCopy) && cfg!(feature = "mut_d2_today")) }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -328,39 +353,162 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
 pub enum Record {
     /// An intact record.
     Accept,
-    /// The last record of the file is short or fails its CRC: a write torn by the power loss, never acknowledged durable. Dropped and counted.
+    /// A record that is short or fails its CRC and that no completed WAL sync covered (the write was never promised durable): the power loss
+    /// tore it. Dropped and counted; the records after it, if any landed, are kept.
     TornTail,
-    /// A complete record that fails its CRC with more of the file after it: it may hold an acknowledged dirty mark. Fail closed, counted.
+    /// A complete record that fails its CRC although a completed WAL sync covered it: it may hold an acknowledged dirty mark. Fail closed, counted.
     Corrupt,
 }
 
-pub open spec fn record_spec(complete: bool, crc_ok: bool, last: bool) -> Record {
+/// What a replay has dropped or refused so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tally {
+    pub torn_tails: u64,
+    pub corrupt: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Judged {
+    pub record: Record,
+    pub tally: Tally,
+}
+
+pub open spec fn sat_inc(x: u64) -> u64 {
+    if x == u64::MAX { x } else { (x + 1) as u64 }
+}
+
+/// Every WAL record carries `started` (the WAL syncs begun) and `done` (the WAL syncs completed) as they were when it was appended, and the
+/// session that appended it. A bad record `R` is covered when some later intact record `Q` of the session of the first intact record `F`
+/// after `R` has `Q.done > F.started`: more syncs had completed by `Q`'s append than had started by `F`'s, so one of them started after `F`
+/// was appended, hence after `R`, and it completed before `Q`'s append (`lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one`).
+/// `R`'s own fields are never read: a bad record's counters are not to be trusted.
+pub open spec fn record_spec(complete: bool, crc_ok: bool, ref_started: Option<u32>, witness_done: Option<u32>) -> Record {
     if complete && crc_ok {
         Record::Accept
-    } else if !complete || last || cfg!(feature = "mut_d5_today") {
+    } else if !complete {
         Record::TornTail
     } else {
-        Record::Corrupt
+        match (ref_started, witness_done) {
+            (Some(s), Some(d)) => if d > s || cfg!(feature = "mut_d5b_today") { Record::Corrupt } else { Record::TornTail },
+            _ => Record::TornTail,
+        }
     }
 }
 
-/// The verdict on one WAL record: `complete` is a full record read, `crc_ok` its CRC matched, `last` nothing follows it.
-/// The row's text: a WAL record that fails its CRC and is not the tail is never skipped: replay refuses; only the torn tail is dropped.
-/// Liveness partner (completeness): an intact record, and a torn last record, never make replay refuse.
-pub fn wal_record_verdict(complete: bool, crc_ok: bool, last: bool) -> (r: Record)
+pub open spec fn tally_spec(t: Tally, r: Record) -> Tally {
+    match r {
+        Record::Accept => t,
+        Record::TornTail => if cfg!(feature = "mut_d5_today") { t } else { Tally { torn_tails: sat_inc(t.torn_tails), ..t } },
+        Record::Corrupt => Tally { corrupt: sat_inc(t.corrupt), ..t },
+    }
+}
+
+/// The verdict on one WAL record and the tally after it. `complete`: a full record was read; `crc_ok`: its CRC matched; `ref_started`: the
+/// `started` of the first intact record after it; `witness_done`: the highest `done` among the intact records after it that share that
+/// record's session. `mut_d5_today` is origin/main (a bad record is skipped, nothing counted); `mut_d5b_today` refuses every bad record that
+/// has a later intact record (a legitimate power loss tears unsynced records anywhere in the unsynced tail).
+/// The rows' text: replay refuses a bad record exactly when a completed WAL sync covered it, and drops and counts every other bad record.
+/// Liveness partner (completeness): a bad record with such a witness is always refused; a torn, uncovered record never makes replay refuse.
+pub fn wal_record_verdict(complete: bool, crc_ok: bool, ref_started: Option<u32>, witness_done: Option<u32>, t: Tally) -> (r: Judged)
     ensures
-        r == record_spec(complete, crc_ok, last),
-        r == Record::Corrupt ==> complete && !crc_ok && !last,
-        (complete && crc_ok) ==> r == Record::Accept,
-        (!complete || last) && !(complete && crc_ok) ==> r == Record::TornTail,
+        r.record == record_spec(complete, crc_ok, ref_started, witness_done),
+        r.tally == tally_spec(t, r.record),
+        (complete && crc_ok) ==> r.record == Record::Accept && r.tally == t,
+        !complete ==> r.record == Record::TornTail && r.tally.torn_tails == sat_inc(t.torn_tails) && r.tally.corrupt == t.corrupt,
+        r.record == Record::Corrupt ==> complete && !crc_ok && ref_started is Some && witness_done is Some
+            && witness_done->Some_0 > ref_started->Some_0,
+        (complete && !crc_ok && ref_started is Some && witness_done is Some && witness_done->Some_0 > ref_started->Some_0)
+            ==> r.record == Record::Corrupt && r.tally.corrupt == sat_inc(t.corrupt) && r.tally.torn_tails == t.torn_tails,
+        (complete && !crc_ok && !(ref_started is Some && witness_done is Some && witness_done->Some_0 > ref_started->Some_0))
+            ==> r.record == Record::TornTail && r.tally.torn_tails == sat_inc(t.torn_tails) && r.tally.corrupt == t.corrupt,
 {
-    if complete && crc_ok {
+    let sat = |x: u64| -> (y: u64) ensures y == sat_inc(x) { if x == u64::MAX { x } else { x + 1 } };
+    let record = if complete && crc_ok {
         Record::Accept
-    } else if !complete || last || cfg!(feature = "mut_d5_today") {
+    } else if !complete {
         Record::TornTail
     } else {
-        Record::Corrupt
+        match (ref_started, witness_done) {
+            (Some(s), Some(d)) => if d > s || cfg!(feature = "mut_d5b_today") { Record::Corrupt } else { Record::TornTail },
+            _ => Record::TornTail,
+        }
+    };
+    let tally = match record {
+        Record::Accept => t,
+        Record::TornTail => if cfg!(feature = "mut_d5_today") { t } else { Tally { torn_tails: sat(t.torn_tails), corrupt: t.corrupt } },
+        Record::Corrupt => Tally { torn_tails: t.torn_tails, corrupt: sat(t.corrupt) },
+    };
+    Judged { record, tally }
+}
+
+// ---- Why a witness means a completed sync covered the record: the counting argument, over every number of syncs
+
+/// The WAL syncs counted as started before the record appended at position `p`: sync `k` began once `sp(k)` records were appended.
+pub open spec fn started_before(n: int, sp: spec_fn(int) -> int, p: int) -> Set<int> {
+    Set::<int>::range(0, n).filter(|k: int| sp(k) <= p)
+}
+
+/// The WAL syncs completed before the record at position `p` was appended: sync `k` completed once `dp(k)` records were appended.
+pub open spec fn done_by(n: int, dp: spec_fn(int) -> int, p: int) -> Set<int> {
+    Set::<int>::range(0, n).filter(|k: int| dp(k) <= p)
+}
+
+/// More syncs completed by `j`'s append than started by `f`'s: one of them started after `f` was appended and completed by `j`'s append.
+pub proof fn lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one(n: int, sp: spec_fn(int) -> int, dp: spec_fn(int) -> int, f: int, j: int)
+    requires
+        done_by(n, dp, j).len() > started_before(n, sp, f).len(),
+    ensures
+        exists|k: int| 0 <= k < n && #[trigger] sp(k) > f && dp(k) <= j,
+{
+    if !(exists|k: int| 0 <= k < n && #[trigger] sp(k) > f && dp(k) <= j) {
+        assert(done_by(n, dp, j).subset_of(started_before(n, sp, f))) by {
+            assert forall|k: int| done_by(n, dp, j).contains(k) implies started_before(n, sp, f).contains(k) by {
+                assert(0 <= k < n && dp(k) <= j);
+                assert(!(sp(k) > f));
+            }
+        }
+        vstd::set_lib::lemma_len_subset(done_by(n, dp, j), started_before(n, sp, f));
     }
+}
+
+/// P.durability.a-corrupt-wal-record-is-covered: replay refuses a bad record only if a completed WAL sync covered it. `i` is the bad record's
+/// position, `f` the first intact record after it, `j` the record whose `done` is the witness: the verdict `Corrupt` implies a sync that began
+/// after `i` was appended completed before `j` was appended (so it was durable: the record can only be bad by corruption, not by power loss).
+pub proof fn thm_d_a_a_refused_wal_record_was_covered_by_a_completed_sync(
+    n: int, sp: spec_fn(int) -> int, dp: spec_fn(int) -> int, i: int, f: int, j: int, ref_started: u32, witness_done: u32,
+)
+    requires
+        i < f,
+        f <= j,
+        ref_started as int == started_before(n, sp, f).len(),
+        witness_done as int == done_by(n, dp, j).len(),
+        record_spec(true, false, Some(ref_started), Some(witness_done)) == Record::Corrupt,
+    ensures
+        exists|k: int| 0 <= k < n && #[trigger] sp(k) > i && dp(k) <= j,
+{
+    lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one(n, sp, dp, f, j);
+    let k = choose|k: int| 0 <= k < n && #[trigger] sp(k) > f && dp(k) <= j;
+    assert(sp(k) > i);
+}
+
+/// The other direction: a bad record with a witness is refused, never skipped.
+pub proof fn thm_d_a_a_witnessed_bad_wal_record_is_refused(ref_started: u32, witness_done: u32)
+    requires
+        witness_done > ref_started,
+    ensures
+        record_spec(true, false, Some(ref_started), Some(witness_done)) == Record::Corrupt,
+{
+}
+
+/// A bad record no witness covers is dropped and counted, never refused (a legitimate power loss tears unsynced records anywhere in the unsynced
+/// tail), whatever records landed after it.
+pub proof fn thm_d_a_an_uncovered_bad_wal_record_is_dropped_and_counted(ref_started: Option<u32>, witness_done: Option<u32>, t: Tally)
+    requires
+        !(ref_started is Some && witness_done is Some && witness_done->Some_0 > ref_started->Some_0),
+    ensures
+        record_spec(true, false, ref_started, witness_done) == Record::TornTail,
+        tally_spec(t, Record::TornTail).torn_tails == sat_inc(t.torn_tails),
+{
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -421,14 +569,14 @@ pub struct Vol {
 
 pub enum VEvent {
     /// The guest's write `w` (its descriptor's `op_flags`) arrives.
-    Write { w: int, op_flags: u32 },
+    Write { w: int, tr: Transport, op_flags: u32 },
     /// A guest FLUSH completes.
     Flush,
     Rotate,
     /// The upload of the rotated file finishes: the manifest names its blocks and the file is deleted.
     UploadDone,
     /// A checkpoint: the snapshot is written; `dir_ok` is whether the directory fsync after its rename succeeded.
-    Checkpoint { dir_ok: bool },
+    Checkpoint { dir_ok: bool, quiet: bool, handoff: bool },
     /// Power loss: whatever the environment allows is lost.
     Crash,
     Recover,
@@ -455,7 +603,7 @@ pub open spec fn sync_after_of(a: Admit) -> bool {
     }
 }
 
-pub open spec fn facts_of(g: G, op_flags: u32) -> WriteFacts {
+pub open spec fn facts_of(g: G, tr: Transport, op_flags: u32) -> WriteFacts {
     WriteFacts {
         readonly: false,
         in_bounds: true,
@@ -464,12 +612,12 @@ pub open spec fn facts_of(g: G, op_flags: u32) -> WriteFacts {
         degraded: g.degraded,
         ssd_over_threshold: false,
         has_new_blocks: false,
-        fua: io_fua_spec(op_flags),
+        fua: io_fua_spec(tr, op_flags),
     }
 }
 
-pub open spec fn admitted(g: G, op_flags: u32) -> bool {
-    admit_spec(facts_of(g, op_flags)) is Write
+pub open spec fn admitted(g: G, tr: Transport, op_flags: u32) -> bool {
+    admit_spec(facts_of(g, tr, op_flags)) is Write
 }
 
 pub open spec fn flush_g(g: G, p: FlushPlan) -> G {
@@ -516,10 +664,10 @@ pub open spec fn g_after_checkpoint_sync(g: G, dir_ok: bool) -> G {
     if dir_ok { G { dir_synced: g1.dir_epoch, ..g1 } } else { g1 }
 }
 
-pub open spec fn truncates(g: G, dir_ok: bool) -> bool {
+pub open spec fn truncates(g: G, dir_ok: bool, quiet: bool, handoff: bool) -> bool {
     let g1 = g_after_checkpoint_rename(g);
     let g2 = g_after_checkpoint_sync(g, dir_ok);
-    checkpoint_spec(true, g1.dir_epoch, g2.dir_synced, true, false) == Ckpt::Truncate
+    checkpoint_spec(true, g1.dir_epoch, g2.dir_synced, quiet, handoff) == Ckpt::Truncate
 }
 
 pub open spec fn recover_plan_of(g: G) -> RecoverPlan {
@@ -538,11 +686,11 @@ pub open spec fn recover_plan_of(g: G) -> RecoverPlan {
 
 pub open spec fn gstep(g: G, e: VEvent) -> G {
     match e {
-        VEvent::Write { w, op_flags } => if sync_after_of(admit_spec(facts_of(g, op_flags))) { flush_g(g, plan_of(g)) } else { g },
+        VEvent::Write { w, tr, op_flags } => if sync_after_of(admit_spec(facts_of(g, tr, op_flags))) { flush_g(g, plan_of(g)) } else { g },
         VEvent::Flush => flush_g(g, plan_of(g)),
         VEvent::Rotate => G { rotated: true, rotated_synced: false, dir_epoch: g.dir_epoch + 1, ..g },
         VEvent::UploadDone => G { rotated: false, rotated_synced: false, ..g },
-        VEvent::Checkpoint { dir_ok } => g_after_checkpoint_sync(g, dir_ok),
+        VEvent::Checkpoint { dir_ok, quiet, handoff } => g_after_checkpoint_sync(g, dir_ok),
         VEvent::Crash => G { dir_synced: g.dir_epoch, ..g },
         VEvent::Recover => {
             let p = recover_plan_of(g);
@@ -560,20 +708,20 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
 
 pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
     match e {
-        VEvent::Write { w, op_flags } => {
-            let sa = sync_after_of(admit_spec(facts_of(g, op_flags)));
+        VEvent::Write { w, tr, op_flags } => {
+            let sa = sync_after_of(admit_spec(facts_of(g, tr, op_flags)));
             let x1 = if i == w { fresh_w(g, op_flags) } else { x };
             if sa { flush_w(x1, plan_of(g)) } else { x1 }
         },
         VEvent::Flush => flush_w(x, plan_of(g)),
         VEvent::Rotate => if x.live && x.loc == Loc::Active { W { loc: Loc::Rotated, ..x } } else { x },
         VEvent::UploadDone => if x.live && x.loc == Loc::Rotated { W { loc: Loc::Uploaded, ..x } } else { x },
-        VEvent::Checkpoint { dir_ok } => {
+        VEvent::Checkpoint { dir_ok, quiet, handoff } => {
             if !x.live || x.loc == Loc::Uploaded {
                 x
             } else {
                 let x1 = W { meta_pend: true, meta: x.meta || dir_ok, ent_ok: x.ent_ok || dir_ok, ..x };
-                if truncates(g, dir_ok) { W { wal_app: false, wal_sync: false, ..x1 } } else { x1 }
+                if truncates(g, dir_ok, quiet, handoff) { W { wal_app: false, wal_sync: false, ..x1 } } else { x1 }
             }
         },
         VEvent::Crash => {
@@ -606,7 +754,7 @@ pub open spec fn vstep(v: Vol, e: VEvent) -> Vol {
 /// Whether the event can happen: a write is performed only if its admission says so; a rotation only with no rotated file; an upload only with one.
 pub open spec fn enabled(v: Vol, e: VEvent) -> bool {
     match e {
-        VEvent::Write { w, op_flags } => !(v.ws)(w).live && admitted(v.g, op_flags),
+        VEvent::Write { w, tr, op_flags } => !(v.ws)(w).live && admitted(v.g, tr, op_flags),
         VEvent::Rotate => !v.g.rotated,
         VEvent::UploadDone => v.g.rotated,
         _ => true,
@@ -663,44 +811,126 @@ pub proof fn lemma_every_event_keeps_the_invariant(v: Vol, e: VEvent)
     }
 }
 
-/// P.durability.a-covered-write-survives-a-crash: in every state the environment allows, a write the guest was told is durable (acknowledged and
-/// then covered by an acknowledged FLUSH, or written with FUA) is in the image recovery produces, and stays so through any number of further
-/// crashes and recoveries. No bound on the number of writes, flushes, rotations, checkpoints or crashes.
-pub proof fn thm_d_a_covered_write_survives_a_crash_and_recovery(v: Vol, w: int)
+/// A sequence of events is one the volume can take: each is enabled where it happens.
+pub open spec fn valid_trace(v: Vol, t: Seq<VEvent>) -> bool
+    decreases t.len(),
+{
+    if t.len() == 0 { true } else { enabled(v, t[0]) && valid_trace(vstep(v, t[0]), t.drop_first()) }
+}
+
+pub open spec fn run(v: Vol, t: Seq<VEvent>) -> Vol
+    decreases t.len(),
+{
+    if t.len() == 0 { v } else { run(vstep(v, t[0]), t.drop_first()) }
+}
+
+pub proof fn lemma_every_trace_keeps_the_invariant(v: Vol, t: Seq<VEvent>)
+    requires
+        inv(v),
+        valid_trace(v, t),
+    ensures
+        inv(run(v, t)),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        lemma_every_event_keeps_the_invariant(v, t[0]);
+        lemma_every_trace_keeps_the_invariant(vstep(v, t[0]), t.drop_first());
+    }
+}
+
+/// The image recovery produces from the volume as it stands after a crash: the writes that are live once the crash has taken what the
+/// environment allows and recovery has run.
+pub open spec fn recovered(v: Vol) -> Vol {
+    vstep(vstep(v, VEvent::Crash), VEvent::Recover)
+}
+
+/// Is write `w` in the image recovery produces from `v`.
+pub open spec fn in_image(v: Vol, w: int) -> bool {
+    (recovered(v).ws)(w).live
+}
+
+/// `n` crashes, each followed by a recovery.
+pub open spec fn cycles(v: Vol, n: nat) -> Vol
+    decreases n,
+{
+    if n == 0 { v } else { cycles(recovered(v), (n - 1) as nat) }
+}
+
+pub proof fn lemma_a_crash_and_recovery_keep_the_covered_writes(v: Vol, w: int)
     requires
         inv(v),
         (v.ws)(w).covered,
     ensures
-        ({
-            let c = vstep(v, VEvent::Crash);
-            let r = vstep(c, VEvent::Recover);
-            &&& inv(c) && inv(r)
-            &&& (c.ws)(w).live && (c.ws)(w).covered
-            &&& (r.ws)(w).live && (r.ws)(w).covered
-        }),
+        inv(recovered(v)),
+        in_image(v, w),
+        (recovered(v).ws)(w).covered,
 {
     lemma_every_event_keeps_the_invariant(v, VEvent::Crash);
     let c = vstep(v, VEvent::Crash);
     lemma_every_event_keeps_the_invariant(c, VEvent::Recover);
-    let r = vstep(c, VEvent::Recover);
     assert(inv_w(v.g, (v.ws)(w)));
     assert((c.ws)(w) == wstep(v.g, VEvent::Crash, w, (v.ws)(w)));
     assert((c.ws)(w).live && (c.ws)(w).covered);
     assert(inv_w(c.g, (c.ws)(w)));
-    assert((r.ws)(w) == wstep(c.g, VEvent::Recover, w, (c.ws)(w)));
+    assert((recovered(v).ws)(w) == wstep(c.g, VEvent::Recover, w, (c.ws)(w)));
 }
 
-/// P.durability.a-corrupt-wal-record-is-never-skipped: a WAL record that fails its CRC and is not the tail makes replay refuse; only the torn
-/// tail is dropped.
-pub proof fn thm_d_a_bad_record_that_is_not_the_tail_is_never_skipped(complete: bool, crc_ok: bool, last: bool)
+pub proof fn lemma_any_number_of_crashes_and_recoveries_keep_the_covered_writes(v: Vol, w: int, n: nat)
     requires
-        complete && !crc_ok && !last,
+        inv(v),
+        (v.ws)(w).covered,
     ensures
-        record_spec(complete, crc_ok, last) == Record::Corrupt,
+        inv(cycles(v, n)),
+        (cycles(v, n).ws)(w).live,
+        (cycles(v, n).ws)(w).covered,
+    decreases n,
+{
+    assert(inv_w(v.g, (v.ws)(w)));
+    if n > 0 {
+        assert(cycles(v, n) == cycles(recovered(v), (n - 1) as nat));
+        lemma_a_crash_and_recovery_keep_the_covered_writes(v, w);
+        lemma_any_number_of_crashes_and_recoveries_keep_the_covered_writes(recovered(v), w, (n - 1) as nat);
+    }
+}
+
+/// P.durability.a-covered-write-survives-a-crash: from a volume nothing was written to, after ANY finite sequence of writes, flushes,
+/// rotations, uploads, checkpoints, fences, crashes and recoveries (a crash and a recovery are events like the others, so they repeat), a write the
+/// guest was told is durable (acknowledged and then covered by an acknowledged FLUSH, or written with FUA) is in the image recovery produces
+/// from the state the sequence ends in, and it is in the image after any number of further crashes and recoveries. No bound on the number of
+/// writes, flushes, rotations, checkpoints or crashes.
+pub proof fn thm_d_a_covered_write_survives_a_crash_and_recovery(v0: Vol, t: Seq<VEvent>, w: int)
+    requires
+        fresh(v0),
+        valid_trace(v0, t),
+        (run(v0, t).ws)(w).covered,
+    ensures
+        in_image(run(v0, t), w),
+        forall|n: nat| (cycles(run(v0, t), n).ws)(w).live && (cycles(run(v0, t), n).ws)(w).covered,
+{
+    lemma_a_fresh_volume_is_in_the_invariant(v0);
+    lemma_every_trace_keeps_the_invariant(v0, t);
+    lemma_a_crash_and_recovery_keep_the_covered_writes(run(v0, t), w);
+    assert forall|n: nat| (cycles(run(v0, t), n).ws)(w).live && (cycles(run(v0, t), n).ws)(w).covered by {
+        lemma_any_number_of_crashes_and_recoveries_keep_the_covered_writes(run(v0, t), w, n);
+    }
+}
+
+/// Each FLUSH retries a pending directory fsync, so a FLUSH completes once the directory fsync has succeeded once: the plan syncs the
+/// directory exactly while changes of it are unsynced, one successful sync leaves none unsynced, and the rank (the changes unsynced) falls
+/// by that sync, to zero, and no FLUSH adds to it.
+pub proof fn lemma_a_flush_completes_once_the_dir_fsync_succeeds(g: G)
+    requires
+        g.dir_synced <= g.dir_epoch,
+    ensures
+        pending(g) ==> plan_of(g).sync_dir,
+        !pending(g) ==> !plan_of(g).sync_dir,
+        !pending(flush_g(g, plan_of(g))),
+        pending(g) ==> g.dir_epoch - flush_g(g, plan_of(g)).dir_synced < g.dir_epoch - g.dir_synced,
+        flush_g(g, plan_of(g)).dir_epoch == g.dir_epoch,
 {
 }
 
-/// A WAL with such a record is never opened over: recovery refuses.
+/// A WAL with a covered bad record is never opened over: recovery refuses.
 pub proof fn thm_d_a_recovery_refuses_a_corrupt_wal(f: RecoverFacts)
     requires
         f.wal_corrupt,
@@ -710,12 +940,12 @@ pub proof fn thm_d_a_recovery_refuses_a_corrupt_wal(f: RecoverFacts)
 }
 
 /// The refusal of a fenced or degraded export is complete in the model: no write is admitted after the fence or the degrade.
-pub proof fn thm_w_no_write_is_acknowledged_on_a_fenced_or_degraded_export(v: Vol, w: int, op_flags: u32)
+pub proof fn thm_w_no_write_is_acknowledged_on_a_fenced_or_degraded_export(v: Vol, w: int, tr: Transport, op_flags: u32)
     requires
         inv(v),
         v.g.fenced || v.g.degraded,
     ensures
-        !enabled(v, VEvent::Write { w, op_flags }),
+        !enabled(v, VEvent::Write { w, tr, op_flags }),
 {
 }
 
@@ -757,9 +987,14 @@ mod tests {
     #[test]
     fn a_descriptor_with_fua_decodes_as_fua() {
         let write_op = 1u32;
-        assert_eq!(decode_io(write_op | UBLK_IO_F_FUA), Io { op: 1, fua: true });
-        assert_eq!(decode_io(write_op), Io { op: 1, fua: false });
-        assert_eq!(decode_io(0xdead_0000 | 0x0003 | UBLK_IO_F_FUA).op, 3);
+        for tr in [Transport::UserCopy, Transport::NeedGetData, Transport::ZeroCopy] {
+            assert_eq!(decode_io(tr, write_op | UBLK_IO_F_FUA), Io { op: 1, fua: true }, "{tr:?}");
+            assert_eq!(decode_io(tr, write_op), Io { op: 1, fua: false }, "{tr:?}");
+            assert_eq!(decode_io(tr, 0xdead_0000 | 0x0003 | UBLK_IO_F_FUA).op, 3);
+        }
+        assert_eq!(transport_of(true, true), Transport::ZeroCopy);
+        assert_eq!(transport_of(false, true), Transport::UserCopy);
+        assert_eq!(transport_of(false, false), Transport::NeedGetData);
     }
 
     /// Red under `mut_d1_today` (rotated file) and `mut_d7b_today` (directory).
@@ -801,14 +1036,28 @@ mod tests {
         assert_eq!(p.initial_seq, 10);
     }
 
-    /// Red under `mut_d5_today`: a bad-CRC record that is not the tail was skipped.
+    /// Red under `mut_d5_today` (origin/main skips any bad record and counts nothing) and `mut_d5b_today` (a record no completed sync covered
+    /// makes replay refuse, so a legitimate power loss refuses to open).
     #[test]
-    fn recovery_refuses_a_corrupt_wal_and_a_bad_record_that_is_not_the_tail_is_corrupt() {
+    fn replay_refuses_a_bad_record_a_completed_sync_covered_and_drops_and_counts_the_rest() {
         assert_eq!(recover_plan(RecoverFacts { wal_corrupt: true, ..rfacts() }), Recover::Refuse);
-        assert_eq!(wal_record_verdict(true, false, false), Record::Corrupt);
-        assert_eq!(wal_record_verdict(true, false, true), Record::TornTail);
-        assert_eq!(wal_record_verdict(false, false, true), Record::TornTail);
-        assert_eq!(wal_record_verdict(true, true, false), Record::Accept);
+        let t0 = Tally::default();
+        // Covered: the first intact record after it began with 3 syncs started, a later one saw 4 completed.
+        let j = wal_record_verdict(true, false, Some(3), Some(4), t0);
+        assert_eq!((j.record, j.tally), (Record::Corrupt, Tally { torn_tails: 0, corrupt: 1 }));
+        // Uncovered: later records landed but no sync completed after the first of them was appended.
+        for (s, d) in [(3, 3), (3, 2), (0, 0)] {
+            let j = wal_record_verdict(true, false, Some(s), Some(d), t0);
+            assert_eq!((j.record, j.tally), (Record::TornTail, Tally { torn_tails: 1, corrupt: 0 }), "{s} {d}");
+        }
+        // Nothing after it, or nothing intact after it.
+        let j = wal_record_verdict(true, false, None, None, t0);
+        assert_eq!((j.record, j.tally), (Record::TornTail, Tally { torn_tails: 1, corrupt: 0 }));
+        // A short record is the torn tail.
+        let j = wal_record_verdict(false, false, None, None, Tally { torn_tails: 4, corrupt: 0 });
+        assert_eq!((j.record, j.tally), (Record::TornTail, Tally { torn_tails: 5, corrupt: 0 }));
+        let j = wal_record_verdict(true, true, Some(3), Some(9), t0);
+        assert_eq!((j.record, j.tally), (Record::Accept, t0));
     }
 
     #[test]

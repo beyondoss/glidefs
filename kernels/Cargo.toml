@@ -105,12 +105,14 @@ mut_report_refuses_an_indexed_cut = []
 # the named glidefs test (`kernels/src/durability.rs` tests).
 # A FLUSH never syncs the rotated file.
 mut_d1_today = []
-# The FUA bit of a ublk descriptor is dropped.
+# The zero-copy path drops the FUA bit of a ublk descriptor (USER_COPY and need-get-data decode it).
 mut_d2_today = []
 # Recovery unlinks the flushing file before its copied data and the directory are synced.
 mut_d4_today = []
-# A bad-CRC WAL record that is not the tail is skipped.
+# A bad-CRC WAL record is skipped and nothing is counted (origin/main).
 mut_d5_today = []
+# A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
+mut_d5b_today = []
 # A checkpoint truncates the WAL though its directory fsync failed.
 mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.

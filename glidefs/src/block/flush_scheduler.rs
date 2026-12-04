@@ -375,7 +375,7 @@ pub async fn flush_scheduler(
                                 let _flush_guard = cache.flush_lock().lock().await;
                                 let mut last_err: Option<crate::block::write_cache::CacheError> = None;
                                 for attempt in 0..3u32 {
-                                    match cache.sync_manifest(&content_store, &volume_manifest).await {
+                                    match cache.sync_manifest_locked(&content_store, &volume_manifest).await {
                                         Ok(()) => {
                                             metrics.record_manifest_synced();
                                             last_err = None;

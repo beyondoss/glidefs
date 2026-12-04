@@ -107,8 +107,7 @@ async fn test_flush_ordering_guarantee() {
             .unwrap();
 
         // Crash: save metadata (simulates checkpoint) but no flush after block B
-        // In a real crash, the WAL entry for B may or may not be durable.
-        // With wal_sync=true, B's WAL entry IS durable, so B will survive.
+        // In a real crash, the WAL entry for B may or may not be durable: only a FLUSH or FUA makes it so.
         // The key invariant: A MUST survive because it was explicitly flushed.
         cache.save_metadata().unwrap();
         drop(cache);
@@ -127,32 +126,28 @@ async fn test_flush_ordering_guarantee() {
             "block A must survive crash — it was explicitly flushed"
         );
 
-        // Block B: with wal_sync=true, the WAL entry is durable, so B survives too.
-        // This is expected — the WAL guarantees durability for all acknowledged writes
-        // when wal_sync=true. The ordering guarantee is: flush makes PRIOR writes
-        // durable even without WAL, but WAL makes ALL acknowledged writes durable.
+        // Block B was acknowledged but never flushed: the contract does not promise it (a real power loss may drop it), so it is not
+        // asserted here. If it is present it holds what was written, never a torn mix.
         let recovered_b = cache.read_local(BLOCK_SIZE as u64, BLOCK_SIZE).unwrap();
-        assert_eq!(
-            recovered_b.as_ref(),
-            &block_b_data[..],
-            "block B should survive with wal_sync=true (WAL entry is durable)"
+        assert!(
+            recovered_b.as_ref() == &block_b_data[..] || recovered_b.iter().all(|&x| x == 0),
+            "an unflushed block is its written content or absent"
         );
     }
 }
 
-/// Same as above but with wal_sync=false — block B is NOT guaranteed to survive.
+/// Same as above but with no metadata save — block B is NOT guaranteed to survive.
 ///
-/// With wal_sync=false, WAL entries are buffered. A crash after write() but before
-/// the OS flushes the WAL buffer means B's WAL entry is lost. Block A survives
-/// because flush() synced the data file.
+/// A write's WAL entry is only in the OS buffer until a FLUSH or FUA; a crash after write() but before the OS flushes the buffer
+/// means B's WAL entry is lost. Block A survives because flush() synced the data file and the WAL.
 ///
 /// We can't reliably simulate a "lost WAL buffer" in a test (the OS usually flushes
 /// it immediately), so we test the weaker property: block A always survives, and
 /// block B survives OR reads as zeros (both are valid outcomes).
 #[tokio::test]
-async fn test_flush_ordering_guarantee_wal_sync_false() {
+async fn test_flush_ordering_guarantee_without_metadata_save() {
     let temp_dir = TempDir::new().unwrap();
-    let mut config = test_config(&temp_dir, "flush_order_nosync");
+    let config = test_config(&temp_dir, "flush_order_nosync");
 
     let block_a_data = vec![0xAAu8; BLOCK_SIZE];
     let block_b_data = vec![0xBBu8; BLOCK_SIZE];

@@ -1288,6 +1288,7 @@ pub(super) async fn io_task(
         return io_task_user_copy(q, tag, &**handler).await;
     }
 
+    let transport = queue_transport(q);
     let mut buffer = IoBuf::<u8>::new(q.dev.dev_info.max_io_buf_bytes as usize);
 
     // Initial fetch.
@@ -1297,7 +1298,7 @@ pub(super) async fn io_task(
     loop {
         let iod = q.get_iod(tag);
         // One decoder for the operation and the FUA bit on every transport (`durability::decode_io`).
-        let io = glidefs_kernels::durability::decode_io(iod.op_flags);
+        let io = glidefs_kernels::durability::decode_io(transport, iod.op_flags);
         let (op, fua) = (u32::from(io.op), io.fua);
         let offset = iod.start_sector << 9;
         let byte_len = u64::from(iod.nr_sectors) * 512;
@@ -1392,6 +1393,8 @@ pub(super) async fn io_task(
 /// regression hardest can opt out via `GLIDEFS_FORCE_USER_COPY=1`.
 struct GlidefsZcTarget {
     handler: Arc<BlockHandler>,
+    /// The queue's transport (`durability::transport_of`), the one `decode_io` reads descriptors with.
+    transport: glidefs_kernels::durability::Transport,
     runtime: tokio::runtime::Handle,
     /// Process-wide `/dev/zero` (see [`dev_zero_fd`]; not owned here). Used
     /// as the source fd for `READ_FIXED` covering all-zero chunks — no
@@ -1451,7 +1454,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         use ublk_core::zc::{ZcAction, ZcChunk, ZcChunkOp, ZcDispatch};
 
         // The same decoder as the USER_COPY path: a FUA write is a FUA write on every transport (`durability::decode_io`).
-        let io = glidefs_kernels::durability::decode_io(op_flags);
+        let io = glidefs_kernels::durability::decode_io(self.transport, op_flags);
         let fua = io.fua;
         match u32::from(io.op) {
             op if crate::block::ublk_zc_policy::zc_no_payload(op)
@@ -1781,7 +1784,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         };
         match self
             .handler
-            .commit_after_zc_write_with(df, offset, u64::from(length), glidefs_kernels::durability::decode_io(op_flags).fua)
+            .commit_after_zc_write_with(df, offset, u64::from(length), glidefs_kernels::durability::decode_io(self.transport, op_flags).fua)
         {
             Ok(()) => {
                 #[allow(clippy::cast_possible_wrap)]
@@ -2058,6 +2061,12 @@ fn dev_zero_fd() -> std::io::Result<std::os::fd::RawFd> {
 }
 
 /// Whether the queue's device uses the kernel zero-copy transport.
+/// The queue's transport, from the device's flags (`durability::transport_of`).
+pub(super) fn queue_transport(q: &UblkQueue) -> glidefs_kernels::durability::Transport {
+    let user_copy = (q.dev.dev_info.flags & u64::from(ublk_core::sys::UBLK_F_USER_COPY)) != 0;
+    glidefs_kernels::durability::transport_of(is_zero_copy(q), user_copy)
+}
+
 pub(super) fn is_zero_copy(q: &UblkQueue) -> bool {
     let dev_flags = q.dev.dev_info.flags;
     (dev_flags & u64::from(ublk_core::sys::UBLK_F_AUTO_BUF_REG)) != 0
@@ -2123,6 +2132,7 @@ pub(super) fn place_zero_copy(
     // the queue is never placed (below) or ends.
     let target: Arc<dyn ublk_core::zc::ZcTarget> = Arc::new(GlidefsZcTarget {
         handler,
+        transport: queue_transport(q),
         runtime,
         dev_zero_fd,
         scratch_fd,
@@ -2211,10 +2221,11 @@ async fn io_task_user_copy(
     q.submit_io_prep_cmd(tag, BufDesc::Slice(&[]), 0, None)
         .await?;
 
+    let transport = queue_transport(q);
     loop {
         let iod = q.get_iod(tag);
         // One decoder for the operation and the FUA bit on every transport (`durability::decode_io`).
-        let io = glidefs_kernels::durability::decode_io(iod.op_flags);
+        let io = glidefs_kernels::durability::decode_io(transport, iod.op_flags);
         let (op, fua) = (u32::from(io.op), io.fua);
         let offset = iod.start_sector << 9;
         let byte_len = u64::from(iod.nr_sectors) * 512;
@@ -2746,10 +2757,13 @@ mod tests {
     #[test]
     fn ublk_fua_bit_is_the_kernels() {
         assert_eq!(glidefs_kernels::durability::UBLK_IO_F_FUA, sys::UBLK_IO_F_FUA);
-        let io = glidefs_kernels::durability::decode_io(sys::UBLK_IO_OP_WRITE | sys::UBLK_IO_F_FUA);
-        assert!(io.fua);
-        assert_eq!(u32::from(io.op), sys::UBLK_IO_OP_WRITE);
-        assert!(!glidefs_kernels::durability::decode_io(sys::UBLK_IO_OP_WRITE).fua);
+        use glidefs_kernels::durability::{Transport, decode_io};
+        for tr in [Transport::UserCopy, Transport::NeedGetData, Transport::ZeroCopy] {
+            let io = decode_io(tr, sys::UBLK_IO_OP_WRITE | sys::UBLK_IO_F_FUA);
+            assert!(io.fua, "{tr:?}");
+            assert_eq!(u32::from(io.op), sys::UBLK_IO_OP_WRITE);
+            assert!(!decode_io(tr, sys::UBLK_IO_OP_WRITE).fua);
+        }
     }
 
     #[tokio::test]
