@@ -158,3 +158,14 @@ impl Drop for ClaimSet {
         }
     }
 }
+
+#[cfg(any(test, feature = "test-utils"))]
+impl WriteCache<Active> {
+    /// Test helper: win `idx` and keep its CLEAN (nothing gives it back), as the old `try_claim_block` did.
+    pub fn try_claim_block(&self, idx: usize) -> bool {
+        let mut claims = self.claim_set();
+        let won = claims.claim(idx);
+        claims.owned.clear();
+        won
+    }
+}
