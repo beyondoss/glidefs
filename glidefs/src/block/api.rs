@@ -917,10 +917,14 @@ where
                     StatusCode::OK,
                     &ExportInfoResponse::from(export),
                 ),
-                None => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
+                // Boot withheld it (`boot_fate`): a typed error, never a 404 that reads as "gone".
+                None => match router.withheld_answer(name) {
+                    Some((glidefs_kernels::export_lifecycle::Fate::Withhold410, msg)) => {
+                        error_response(StatusCode::GONE, &format!("lineage_lost: {msg}"))
+                    }
+                    Some((_, msg)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {msg}")),
+                    None => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                },
             }
         }
 

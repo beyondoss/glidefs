@@ -179,19 +179,19 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     // (per the local device maps), not every export.json in the shared bucket.
     // Anything else attaches on demand by name (resolve-by-name).
     info!("Recovering this node's exports from local device map...");
-    // Every failure below is counted and `boot_verdict` decides once, after the static exports: a node that could not recover an export it
-    // owns (its WAL may hold acked writes) does not serve, and the supervisor's restart retries.
-    let mut map_unreadable = 0u64;
-    let mut load_failed = 0u64;
-    let mut create_failed = 0u64;
-    let mut save_failed = 0u64;
-    let mut first_failure: Option<anyhow::Error> = None;
+    // Per export (`export_lifecycle::boot_fate`): an export whose recovery failed, or whose static definition could not be saved, is not served;
+    // it is recorded with its typed error (410 lost lineage, 503 otherwise) and retried below, and every other export serves.
+    let mut recovered = 0usize;
     let discovered_count = match router.discover_local_exports().await {
         Ok(local) => {
             use futures::stream::{self, StreamExt};
             let discovered = local.configs;
-            map_unreadable += local.map_unreadable;
-            load_failed += local.load_failed;
+            for (name, message) in local.load_failed {
+                router.withhold_unreadable(&name, message);
+            }
+            if local.map_unreadable > 0 {
+                warn!("{} local device map(s) unreadable: exports they list cannot be recovered until the map is readable", local.map_unreadable);
+            }
             let total = discovered.len();
             info!("Found {} local export(s), recovering in parallel...", total);
 
@@ -200,43 +200,15 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
                 .map(|c| format!("{}/exports/{}", &db_path_for_prewarm, c.s3_prefix()))
                 .collect();
 
-            // `Ok(false)`: a fork whose manifest is lost is left out (it serves nothing and a PUT answers 410 `lineage_lost`: retrying cannot
-            // help, so it must not keep the whole node down); every other failed recovery is counted.
-            let results: Vec<Result<bool, anyhow::Error>> = stream::iter(discovered)
+            let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(discovered)
                 .map(|config| {
                     let router = Arc::clone(&router);
-                    async move {
-                        let name = config.name.clone();
-                        match router.create_export(config, false, None, None).await {
-                            Ok(()) => {
-                                info!("Restored export '{}'", name);
-                                Ok(true)
-                            }
-                            Err(e @ crate::block::router::RouterError::LineageLost { .. }) => {
-                                warn!("Export '{}' left out: {}", name, e);
-                                Ok(false)
-                            }
-                            Err(e) => {
-                                warn!("Failed to restore export '{}': {}", name, e);
-                                Err(anyhow::Error::new(e).context(format!("Failed to restore export '{name}'")))
-                            }
-                        }
-                    }
+                    async move { router.boot_recover(config, false).await }
                 })
                 .buffer_unordered(16)
                 .collect()
                 .await;
-            let mut count = 0usize;
-            for r in results {
-                match r {
-                    Ok(true) => count += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        create_failed += 1;
-                        first_failure.get_or_insert(e);
-                    }
-                }
-            }
+            let count = fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
             info!("Discovered {}/{} export(s) from S3", count, total);
 
             for prefix in &s3_prefixes {
@@ -247,15 +219,14 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         }
         Err(e) => {
             warn!("Failed to discover this node's exports: {}", e);
-            map_unreadable += 1;
-            first_failure.get_or_insert(anyhow::Error::new(e).context("Failed to discover this node's exports"));
             0
         }
     };
+    recovered += discovered_count;
 
     // Load static exports from config.
     let exports = nbd_config.get_exports();
-    if exports.is_empty() && discovered_count == 0 && first_failure.is_none() && load_failed == 0 && map_unreadable == 0 {
+    if exports.is_empty() && discovered_count == 0 && router.withheld_count() == 0 {
         return Err(anyhow::anyhow!(
             "No exports configured or discovered. Add exports to your config file or use the API to create them."
         ));
@@ -263,49 +234,30 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
 
     {
         use futures::stream::{self, StreamExt};
-        // (created, saved): a static export that is not created counts as `create_failed`; one whose definition is not saved as
-        // `save_failed` (it would vanish at the next restart).
-        let outcomes: Vec<(Result<(), anyhow::Error>, Result<(), anyhow::Error>)> = stream::iter(exports)
+        let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(exports)
             .map(|config| {
                 let router = Arc::clone(&router);
                 async move {
-                    let name = config.name.clone();
-                    info!("Loading static export '{}' ({}GB)", name, config.size_gb);
-                    if let Err(e) = router.create_export(config.clone(), false, None, None).await {
-                        let e = anyhow::Error::new(e).context(format!("Failed to create export '{}'", name));
-                        return (Err(e), Ok(()));
-                    }
-                    let saved = router
-                        .save_export(&config)
-                        .await
-                        .map_err(|e| anyhow::Error::new(e).context(format!("Failed to persist export '{}' to S3", name)));
-                    (Ok(()), saved)
+                    info!("Loading static export '{}' ({}GB)", config.name, config.size_gb);
+                    router.boot_recover(config, true).await
                 }
             })
             .buffer_unordered(16)
             .collect()
             .await;
-        for (created, saved) in outcomes {
-            if let Err(e) = created {
-                create_failed += 1;
-                first_failure.get_or_insert(e);
-            }
-            if let Err(e) = saved {
-                warn!("{e:#}");
-                save_failed += 1;
-                first_failure.get_or_insert(e);
-            }
-        }
+        recovered += fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
     }
+    info!("{} export(s) serving, {} withheld", recovered, router.withheld_count());
 
-    if glidefs_kernels::export_lifecycle::boot_verdict(map_unreadable, load_failed, create_failed, save_failed)
-        == glidefs_kernels::export_lifecycle::Boot::Refuse
-    {
-        let cause = first_failure.map(|e| format!("{e:#}")).unwrap_or_else(|| "a mapped export's definition could not be read".to_string());
-        return Err(anyhow::anyhow!(
-            "boot refused: {map_unreadable} unreadable device map(s), {load_failed} unreadable definition(s), {create_failed} failed recovery(ies), \
-             {save_failed} unsaved definition(s); first cause: {cause}"
-        ));
+    // FA-supervisor-retry: a withheld export is attempted again on a timer until it serves.
+    if router.withheld_count() > 0 {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move {
+            while router.withheld_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                router.retry_withheld().await;
+            }
+        });
     }
 
     // Prefetch chunk metadata from S3.

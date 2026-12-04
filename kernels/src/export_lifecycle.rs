@@ -14,12 +14,13 @@
 //!   ([`thm_a_reported_detach_closed_its_cache`]).
 //! * Lineage, [`lineage_record`] (snapshot entries, resize): a durable record carries the lineage the store holds; a read that failed
 //!   refuses, never records "no lineage" ([`thm_a_record_never_states_less_lineage_than_the_store_holds`]).
-//! * Boot, [`boot_verdict`] (`cli/server.rs`): the daemon serves only when every export its node owns was recovered and every static
-//!   definition was saved ([`thm_a_node_serves_only_after_every_export_it_owns_was_recovered`]).
+//! * Boot, [`boot_fate`] (`cli/server.rs`): an export serves only after it was recovered with its definition saved; a withheld export answers a typed
+//!   error and is retried while the others serve ([`thm_an_export_serves_only_after_it_was_recovered`]).
+//! * Purge claim ([`thm_no_attach_after_a_purge_claim`]): a purge stamps the Purging record with a conditional PUT before it deletes.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_removes_recovered_wal`, `mut_bless_drain_claimed_only`
 //! (a `detach_kernel::drained` mutation), `mut_purge_admits_stale`, `mut_promote_admits_stale`, `mut_detach_forgives_failed_close`,
-//! `mut_lineage_failed_is_none`, `mut_boot_serves_with_failures`.
+//! `mut_lineage_failed_is_none`, `mut_boot_serves_unrecovered`, `mut_detach_forgives_held_cache`.
 
 use vstd::prelude::*;
 
@@ -135,7 +136,7 @@ pub proof fn lemma_flushed_then_unwind_removes_the_files(s: Local)
 // The bless drain: `detach_kernel::drained` ends it
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// A drain pass ends the bless drain. `detach_kernel::drained` decides it for the bless as for the detach.
+/// Whether a drain pass ends the bless drain: the detach's rule (`detach_kernel::drained_spec`).
 #[cfg(not(feature = "mut_bless_drain_claimed_only"))]
 pub open spec fn bless_ready_spec(claimed: u64, dirty: u64, syncing: u64) -> bool {
     detach_kernel::drained_spec(claimed, dirty, syncing)
@@ -147,14 +148,29 @@ pub open spec fn bless_ready_spec(claimed: u64, dirty: u64, syncing: u64) -> boo
     claimed == 0
 }
 
-/// The bless of one image: the cache's counts, whether the last pass ended the drain, and, once the base manifest is published, how many blocks
-/// it lacks (those not yet in the store).
+/// The bless drain's decision, called by `Router::drain_cache` for a bless (a detach passes `detach_kernel::drained` to the same loop). It is
+/// the detach's own kernel, so what a bless publishes is what a detach would report.
+pub fn bless_drained(claimed: u64, dirty: u64, syncing: u64) -> (done: bool)
+    ensures
+        done == bless_ready_spec(claimed, dirty, syncing),
+        done ==> claimed == 0 && dirty == 0 && syncing == 0,
+{
+    if cfg!(feature = "mut_bless_drain_claimed_only") {
+        return claimed == 0;
+    }
+    detach_kernel::drained(claimed, dirty, syncing)
+}
+
+/// The bless of one image: the cache's counts, the last pass's claim count, whether it ended the drain, and, once the base manifest is
+/// published, how many blocks it lacks (not yet in the store) and what the last pass had claimed.
 pub struct Bless {
     pub dirty: int,
     pub syncing: int,
+    pub claimed_last: int,
     pub ready: bool,
     pub published: bool,
     pub lacking: int,
+    pub claimed_at_publish: int,
 }
 
 pub enum BEvent {
@@ -180,22 +196,23 @@ pub open spec fn bstep(b: Bless, e: BEvent) -> Bless {
         BEvent::Pass { claimed, dirty, syncing } => Bless {
             dirty: dirty as int,
             syncing: syncing as int,
+            claimed_last: claimed as int,
             ready: bless_ready_spec(claimed, dirty, syncing),
             ..b
         },
-        BEvent::Publish => Bless { published: true, lacking: b.dirty + b.syncing, ..b },
+        BEvent::Publish => Bless { published: true, lacking: b.dirty + b.syncing, claimed_at_publish: b.claimed_last, ..b },
     }
 }
 
 pub open spec fn binv(b: Bless) -> bool {
     &&& b.dirty >= 0
     &&& b.syncing >= 0
-    &&& b.ready ==> nothing_owed(b.dirty, b.syncing)
-    &&& b.published ==> b.lacking == 0
+    &&& b.ready ==> nothing_owed(b.dirty, b.syncing) && b.claimed_last == 0
+    &&& b.published ==> b.lacking == 0 && b.claimed_at_publish == 0
 }
 
 pub open spec fn bstart() -> Bless {
-    Bless { dirty: 0, syncing: 0, ready: false, published: false, lacking: 0 }
+    Bless { dirty: 0, syncing: 0, claimed_last: 0, ready: false, published: false, lacking: 0, claimed_at_publish: 0 }
 }
 
 pub proof fn lemma_the_bless_start_is_in_the_invariant()
@@ -213,12 +230,12 @@ pub proof fn lemma_every_bless_event_keeps_the_invariant(b: Bless, e: BEvent)
 {
 }
 
-/// A blessed base lacks no block: it is published only after a drain pass that claimed none and left none dirty or syncing.
+/// A blessed base is published only after a drain pass that claimed no block and left none dirty or syncing (so it lacks no block).
 pub proof fn thm_a_published_base_has_every_block(b: Bless)
     requires
         binv(b),
     ensures
-        b.published ==> b.lacking == 0,
+        b.published ==> b.claimed_at_publish == 0 && b.lacking == 0,
 {
 }
 
@@ -234,15 +251,17 @@ pub proof fn lemma_a_clean_pass_enables_the_publish(b: Bless)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// W: a purge or a promote needs a current token
+// W: a purge or a promote needs a current token; a purge claims the volume before it deletes
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// What the store says the volume's holder token is, read from its manifest.
+/// What the store says the volume's holder token is, read from its manifest. The token `(u64::MAX, u64::MAX)` is the Purging record: a purge
+/// stamped it with a conditional PUT (If-Match on the ETag it read, or create-if-absent) before it deleted anything. Every attach carries a
+/// token below it (AX-token-below-seal: placement generations are never `u64::MAX`), so the attach fence refuses it, and a promote refuses it here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stored {
     /// The manifest holds this token.
     Token { generation: u64, lease_revision: u64 },
-    /// The store has no manifest: no holder has stamped the volume, so there is no token to be stale against.
+    /// The store has no manifest: no holder has stamped the volume.
     Unfenced,
     /// The read failed or the manifest does not parse: the holder is unknown.
     Unreadable,
@@ -258,11 +277,20 @@ pub enum Mutation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
+    /// A promote is admitted.
     Admit,
-    /// A newer token owns the volume (proven bad, 409): retrying with the same token cannot succeed.
+    /// A purge is admitted and must first claim the volume: stamp the Purging record (conditional on what it read), then delete.
+    Claim,
+    /// The volume is already Purging (an earlier purge claimed it and did not finish): the purge resumes without a claim.
+    Resume,
+    /// A newer token owns the volume, or it is Purging and this is a promote (proven bad, 409).
     Stale,
     /// The holder could not be read (transient, 503): retry.
     Unavailable,
+}
+
+pub open spec fn is_sealed(generation: u64, lease_revision: u64) -> bool {
+    generation == 0xFFFF_FFFF_FFFF_FFFFu64 && lease_revision == 0xFFFF_FFFF_FFFF_FFFFu64
 }
 
 pub open spec fn token_admitted(stored: Stored, my_generation: u64, my_lease_revision: u64) -> bool {
@@ -276,132 +304,202 @@ pub open spec fn token_admitted(stored: Stored, my_generation: u64, my_lease_rev
     }
 }
 
+/// Mutation (origin/main): the op never reads the holder's token. A purge goes ahead without a claim, a promote flips, whatever the store holds
+/// (an unreadable or Purging record included).
+#[cfg(any(feature = "mut_purge_admits_stale", feature = "mut_promote_admits_stale"))]
+pub open spec fn forgiven_spec(op: Mutation) -> bool {
+    (op == Mutation::Purge && cfg!(feature = "mut_purge_admits_stale")) || (op == Mutation::Promote && cfg!(feature = "mut_promote_admits_stale"))
+}
+
 #[cfg(not(any(feature = "mut_purge_admits_stale", feature = "mut_promote_admits_stale")))]
-pub open spec fn gate_spec(op: Mutation, stored: Stored, my_generation: u64, my_lease_revision: u64) -> Gate {
-    match stored {
-        Stored::Unreadable => Gate::Unavailable,
-        _ => if token_admitted(stored, my_generation, my_lease_revision) { Gate::Admit } else { Gate::Stale },
-    }
+pub open spec fn forgiven_spec(op: Mutation) -> bool {
+    false
 }
 
-/// Mutation (today's behaviour of a purge): a stale token purges.
-#[cfg(all(feature = "mut_purge_admits_stale", not(feature = "mut_promote_admits_stale")))]
 pub open spec fn gate_spec(op: Mutation, stored: Stored, my_generation: u64, my_lease_revision: u64) -> Gate {
-    match stored {
-        Stored::Unreadable => Gate::Unavailable,
-        _ => if token_admitted(stored, my_generation, my_lease_revision) || op == Mutation::Purge { Gate::Admit } else { Gate::Stale },
-    }
-}
-
-/// Mutation (today's behaviour of a promote): a stale token promotes.
-#[cfg(all(feature = "mut_promote_admits_stale", not(feature = "mut_purge_admits_stale")))]
-pub open spec fn gate_spec(op: Mutation, stored: Stored, my_generation: u64, my_lease_revision: u64) -> Gate {
-    match stored {
-        Stored::Unreadable => Gate::Unavailable,
-        _ => if token_admitted(stored, my_generation, my_lease_revision) || op == Mutation::Promote { Gate::Admit } else { Gate::Stale },
-    }
-}
-
-#[cfg(all(feature = "mut_promote_admits_stale", feature = "mut_purge_admits_stale"))]
-pub open spec fn gate_spec(op: Mutation, stored: Stored, my_generation: u64, my_lease_revision: u64) -> Gate {
-    match stored {
-        Stored::Unreadable => Gate::Unavailable,
-        _ => Gate::Admit,
+    if forgiven_spec(op) {
+        match op {
+            Mutation::Purge => Gate::Claim,
+            Mutation::Promote => Gate::Admit,
+        }
+    } else {
+        match stored {
+            Stored::Unreadable => Gate::Unavailable,
+            Stored::Token { generation, lease_revision } if is_sealed(generation, lease_revision) => match op {
+                Mutation::Purge => Gate::Resume,
+                Mutation::Promote => Gate::Stale,
+            },
+            _ => if !token_admitted(stored, my_generation, my_lease_revision) {
+                Gate::Stale
+            } else {
+                match op {
+                    Mutation::Purge => Gate::Claim,
+                    Mutation::Promote => Gate::Admit,
+                }
+            },
+        }
     }
 }
 
 pub fn mutation_gate(op: Mutation, stored: Stored, my_generation: u64, my_lease_revision: u64) -> (g: Gate)
     ensures
         g == gate_spec(op, stored, my_generation, my_lease_revision),
-        g == Gate::Admit ==> token_admitted(stored, my_generation, my_lease_revision),
-        token_admitted(stored, my_generation, my_lease_revision) ==> g == Gate::Admit,
+        (g == Gate::Admit || g == Gate::Claim) ==> token_admitted(stored, my_generation, my_lease_revision),
+        g == Gate::Resume ==> op == Mutation::Purge && stored is Token && is_sealed(stored->Token_generation, stored->Token_lease_revision),
         g == Gate::Unavailable <==> stored == Stored::Unreadable,
 {
+    // `mut_purge_admits_stale` / `mut_promote_admits_stale`: today, the holder's token is not read.
+    if cfg!(feature = "mut_purge_admits_stale") && op == Mutation::Purge {
+        return Gate::Claim;
+    }
+    if cfg!(feature = "mut_promote_admits_stale") && op == Mutation::Promote {
+        return Gate::Admit;
+    }
     match stored {
         Stored::Unreadable => Gate::Unavailable,
-        Stored::Unfenced => Gate::Admit,
+        Stored::Unfenced => match op {
+            Mutation::Purge => Gate::Claim,
+            Mutation::Promote => Gate::Admit,
+        },
         Stored::Token { generation, lease_revision } => {
-            // `mut_purge_admits_stale` / `mut_promote_admits_stale`: the holder's token is not asked for.
-            if cfg!(feature = "mut_purge_admits_stale") && op == Mutation::Purge {
-                return Gate::Admit;
-            }
-            if cfg!(feature = "mut_promote_admits_stale") && op == Mutation::Promote {
-                return Gate::Admit;
+            if generation == 0xFFFF_FFFF_FFFF_FFFFu64 && lease_revision == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                return match op {
+                    Mutation::Purge => Gate::Resume,
+                    Mutation::Promote => Gate::Stale,
+                };
             }
             match fence_kernel::fence_attach(generation, lease_revision, my_generation, my_lease_revision) {
-                Fence::Grant => Gate::Admit,
                 Fence::Reject => Gate::Stale,
+                Fence::Grant => match op {
+                    Mutation::Purge => Gate::Claim,
+                    Mutation::Promote => Gate::Admit,
+                },
             }
         },
     }
 }
 
-/// A volume's holder token `(generation, lease_revision)`, and the token the last purge or promote was admitted with and the composite holder
-/// token at that moment.
-pub struct Vol {
-    pub holder_generation: u64,
-    pub holder_lease_revision: u64,
-    pub mutated: bool,
+/// One volume's store record and one purge. `ver` is the manifest's ETag (every write changes it); `read` records what the purge's last read saw.
+pub struct V {
+    pub hg: u64,
+    pub hl: u64,
+    pub ver: int,
+    pub claimed: bool,
+    pub deleted: bool,
+    pub read: bool,
+    pub sg: u64,
+    pub sl: u64,
+    pub sv: int,
     pub by: int,
     pub over: int,
 }
 
 pub enum VEvent {
-    /// A holder with a token at or above the stored one seized the volume.
-    Seize { generation: u64, lease_revision: u64 },
-    /// A purge or a promote carrying a token, against a store whose read succeeded (`Token`) or failed.
-    Mutate { op: Mutation, generation: u64, lease_revision: u64, read_ok: bool },
+    /// An attach carrying a token (below the seal) is granted by the fence and stamps its token.
+    Seize { g: u64, l: u64 },
+    /// The purge reads the record and its ETag.
+    Read,
+    /// The purge's conditional PUT of the Purging record, carrying the purge's token; it succeeds only on the ETag it read.
+    Claim { g: u64, l: u64 },
+    /// The purge deletes the manifest, snapshots, index entries and definition.
+    Delete,
 }
 
-pub open spec fn vstep(v: Vol, e: VEvent) -> Vol {
+pub open spec fn venabled(v: V, e: VEvent) -> bool {
     match e {
-        VEvent::Seize { generation, lease_revision } => if fence_kernel::compose_spec(generation, lease_revision) >= fence_kernel::compose_spec(v.holder_generation, v.holder_lease_revision) {
-            Vol { holder_generation: generation, holder_lease_revision: lease_revision, ..v }
-        } else {
-            v
-        },
-        VEvent::Mutate { op, generation, lease_revision, read_ok } => {
-            let read = if read_ok {
-                Stored::Token { generation: v.holder_generation, lease_revision: v.holder_lease_revision }
-            } else {
-                Stored::Unreadable
-            };
-            if gate_spec(op, read, generation, lease_revision) == Gate::Admit {
-                Vol {
-                    mutated: true,
-                    by: fence_kernel::compose_spec(generation, lease_revision),
-                    over: fence_kernel::compose_spec(v.holder_generation, v.holder_lease_revision),
-                    ..v
-                }
-            } else {
-                v
-            }
-        },
+        VEvent::Seize { g, l } => g < 0xFFFF_FFFF_FFFF_FFFFu64 && fence_kernel::compose_spec(g, l) >= fence_kernel::compose_spec(v.hg, v.hl),
+        VEvent::Read => true,
+        VEvent::Claim { g, l } => v.read && v.ver == v.sv && gate_spec(Mutation::Purge, Stored::Token { generation: v.sg, lease_revision: v.sl }, g, l)
+            == Gate::Claim,
+        VEvent::Delete => v.claimed,
     }
 }
 
-pub open spec fn vinv(v: Vol) -> bool {
-    v.mutated ==> v.by >= v.over
+pub open spec fn vstep(v: V, e: VEvent) -> V {
+    match e {
+        VEvent::Seize { g, l } => V { hg: g, hl: l, ver: v.ver + 1, ..v },
+        VEvent::Read => V { read: true, sg: v.hg, sl: v.hl, sv: v.ver, ..v },
+        VEvent::Claim { g, l } => V {
+            hg: 0xFFFF_FFFF_FFFF_FFFFu64,
+            hl: 0xFFFF_FFFF_FFFF_FFFFu64,
+            ver: v.ver + 1,
+            claimed: true,
+            by: fence_kernel::compose_spec(g, l),
+            over: fence_kernel::compose_spec(v.hg, v.hl),
+            ..v
+        },
+        VEvent::Delete => V { deleted: true, ..v },
+    }
 }
 
-pub proof fn lemma_every_volume_event_keeps_the_invariant(v: Vol, e: VEvent)
+pub open spec fn vinv(v: V) -> bool {
+    &&& v.claimed ==> is_sealed(v.hg, v.hl)
+    &&& v.deleted ==> v.claimed
+    &&& v.claimed ==> v.by >= v.over
+    &&& v.sv <= v.ver
+    &&& (v.read && v.ver == v.sv) ==> (v.sg == v.hg && v.sl == v.hl)
+}
+
+pub proof fn lemma_every_purge_event_keeps_the_invariant(v: V, e: VEvent)
     requires
         vinv(v),
+        venabled(v, e),
     ensures
         vinv(vstep(v, e)),
 {
     match e {
-        VEvent::Mutate { op, generation, lease_revision, read_ok } => {
-            if read_ok {
-                fence_kernel::lemma_token_order(v.holder_generation, v.holder_lease_revision, generation, lease_revision);
+        VEvent::Seize { g, l } => {
+            fence_kernel::lemma_token_order(g, l, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64);
+            if v.claimed {
+                fence_kernel::lemma_token_order(v.hg, v.hl, g, l);
             }
+        },
+        VEvent::Claim { g, l } => {
+            fence_kernel::lemma_token_order(v.sg, v.sl, g, l);
         },
         _ => {},
     }
 }
 
-/// Theorem W for the two mutations the router did not fence: a purge or promote that took effect carried a token at or above the one the
-/// store held when it did. A stale holder (a lower token) cannot purge a volume or flip it read-write, and an unreadable store admits nothing.
+/// No attach is admitted after a purge's claim succeeded: the Purging record outranks every token an attach can carry.
+pub proof fn thm_no_attach_after_a_purge_claim(v: V, g: u64, l: u64)
+    requires
+        vinv(v),
+        v.claimed,
+    ensures
+        !venabled(v, VEvent::Seize { g, l }),
+{
+    fence_kernel::lemma_token_order(g, l, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64);
+}
+
+/// A purge deletes only after its claim, and it claimed only at a token at or above the holder's at that moment.
+pub proof fn thm_a_purge_deletes_only_after_its_claim(v: V)
+    requires
+        vinv(v),
+    ensures
+        venabled(v, VEvent::Delete) ==> v.claimed,
+        v.deleted ==> v.claimed && v.by >= v.over,
+{
+}
+
+/// Liveness: a purge whose claim failed (the record moved under it) re-reads, and then the claim is enabled or the purge is refused for good
+/// (a newer token: `Stale`) or resumes (an earlier purge already claimed: `Resume`): never stuck. Ranking: each failed claim is caused by a
+/// distinct write to the record, and attaches only raise the token, so the re-read ends in one of the three.
+pub proof fn lemma_a_failed_claim_rereads_and_is_enabled_or_refused(v: V, g: u64, l: u64)
+    requires
+        vinv(v),
+    ensures
+        vstep(v, VEvent::Read).ver == vstep(v, VEvent::Read).sv,
+        ({
+            let r = vstep(v, VEvent::Read);
+            let gate = gate_spec(Mutation::Purge, Stored::Token { generation: r.sg, lease_revision: r.sl }, g, l);
+            (gate == Gate::Claim ==> venabled(r, VEvent::Claim { g, l })) && (gate == Gate::Claim || gate == Gate::Stale || gate == Gate::Resume)
+        }),
+{
+}
+
+/// Theorem W for the two mutations: a purge or promote that is admitted carried a token at or above the one the store held; an unreadable store
+/// admits nothing; a Purging record refuses every promote.
 pub proof fn thm_w_a_stale_holder_cannot_purge_or_promote(
     op: Mutation,
     stored: Stored,
@@ -409,57 +507,85 @@ pub proof fn thm_w_a_stale_holder_cannot_purge_or_promote(
     my_lease_revision: u64,
 )
     ensures
-        gate_spec(op, stored, my_generation, my_lease_revision) == Gate::Admit ==> token_admitted(stored, my_generation, my_lease_revision),
-        stored is Token && gate_spec(op, stored, my_generation, my_lease_revision) == Gate::Admit ==> fence_kernel::compose_spec(my_generation, my_lease_revision)
-            >= fence_kernel::compose_spec(stored->Token_generation, stored->Token_lease_revision),
-        stored == Stored::Unreadable ==> gate_spec(op, stored, my_generation, my_lease_revision) != Gate::Admit,
+        (gate_spec(op, stored, my_generation, my_lease_revision) == Gate::Admit || gate_spec(op, stored, my_generation, my_lease_revision) == Gate::Claim)
+            ==> token_admitted(stored, my_generation, my_lease_revision),
+        stored is Token && (gate_spec(op, stored, my_generation, my_lease_revision) == Gate::Admit || gate_spec(
+            op,
+            stored,
+            my_generation,
+            my_lease_revision,
+        ) == Gate::Claim) ==> fence_kernel::compose_spec(my_generation, my_lease_revision) >= fence_kernel::compose_spec(
+            stored->Token_generation,
+            stored->Token_lease_revision,
+        ),
+        stored == Stored::Unreadable ==> gate_spec(op, stored, my_generation, my_lease_revision) == Gate::Unavailable,
+        stored is Token && is_sealed(stored->Token_generation, stored->Token_lease_revision) ==> gate_spec(
+            Mutation::Promote,
+            stored,
+            my_generation,
+            my_lease_revision,
+        ) == Gate::Stale,
 {
     if stored is Token {
         fence_kernel::lemma_token_order(stored->Token_generation, stored->Token_lease_revision, my_generation, my_lease_revision);
     }
 }
 
-/// Liveness: a refusal ends. `Stale` is admitted once the caller's token catches up to the holder's (the fence's own completeness,
-/// `fence_kernel::thm_a_caught_up_token_is_admitted`); `Unavailable` is admitted once the read succeeds (it depends on the read alone).
-pub proof fn lemma_a_refused_mutation_is_admitted_once_its_token_catches_up(op: Mutation, generation: u64, lease_revision: u64)
+/// Liveness: a refusal ends. `Stale` is admitted once the caller's token catches up to the holder's (the fence's own completeness); `Unavailable`
+/// once the read succeeds.
+pub proof fn lemma_a_refused_mutation_is_admitted_once_its_token_catches_up(generation: u64, lease_revision: u64)
+    requires
+        !is_sealed(generation, lease_revision),
     ensures
-        gate_spec(op, Stored::Token { generation, lease_revision }, generation, lease_revision) == Gate::Admit,
-        gate_spec(op, Stored::Unfenced, 0, 0) == Gate::Admit,
+        gate_spec(Mutation::Purge, Stored::Token { generation, lease_revision }, generation, lease_revision) == Gate::Claim,
+        gate_spec(Mutation::Promote, Stored::Token { generation, lease_revision }, generation, lease_revision) == Gate::Admit,
+        gate_spec(Mutation::Purge, Stored::Unfenced, 0, 0) == Gate::Claim,
+        gate_spec(Mutation::Promote, Stored::Unfenced, 0, 0) == Gate::Admit,
 {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// The detach tail: the cache closed
+// The detach tail: the cache closed, its last reference dropped
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// What the detach still owes after the teardown tried to close the cache (`cache.shutdown()` saved its metadata and the typestate moved
-/// to Draining): the blocks `remaining` already owed, or one when the close failed, so `detach_kernel::detach_reported` cannot report.
-pub open spec fn owed_spec(remaining: u64, closed: bool) -> u64 {
-    if remaining > 0 { remaining } else if closed { 0 } else { 1 }
+/// The cache is closed: its metadata was saved by `shutdown()` (which moves the typestate to Draining, only possible once the cache is unwrapped
+/// from its `Arc`) and no other reference to it is left, so no holder can write after the volume reattaches elsewhere.
+pub open spec fn closed_spec(metadata_saved: bool, refs_left: u64) -> bool {
+    metadata_saved && refs_left == 0
 }
 
-pub fn owed_after_close(remaining: u64, closed: bool) -> (owed: u64)
+/// What the detach still owes after the teardown tried to close the cache and waited for every other reference to drop: the blocks `remaining`
+/// already owed, or one when the cache is not closed, so `detach_kernel::detach_reported` cannot report.
+pub open spec fn owed_spec(remaining: u64, metadata_saved: bool, refs_left: u64) -> u64 {
+    if remaining > 0 { remaining } else if closed_spec(metadata_saved, refs_left) { 0 } else { 1 }
+}
+
+pub fn owed_after_close(remaining: u64, metadata_saved: bool, refs_left: u64) -> (owed: u64)
     ensures
-        owed == owed_spec(remaining, closed),
+        owed == owed_spec(remaining, metadata_saved, refs_left),
 {
-    // `mut_detach_forgives_failed_close`: a cache that failed to close owes nothing.
+    // `mut_detach_forgives_failed_close`: a cache whose metadata was not saved owes nothing.
     if cfg!(feature = "mut_detach_forgives_failed_close") {
         return remaining;
     }
+    // `mut_detach_forgives_held_cache`: a cache still held by other references counts as closed.
+    if cfg!(feature = "mut_detach_forgives_held_cache") {
+        return if remaining > 0 { remaining } else if metadata_saved { 0 } else { 1 };
+    }
     if remaining > 0 {
         remaining
-    } else if closed {
+    } else if metadata_saved && refs_left == 0 {
         0
     } else {
         1
     }
 }
 
-/// A reported detach flushed everything and closed its cache.
-pub proof fn thm_a_reported_detach_closed_its_cache(remaining: u64, closed: bool)
+/// A reported detach flushed everything and closed its cache: metadata saved, last reference dropped.
+pub proof fn thm_a_reported_detach_closed_its_cache(remaining: u64, metadata_saved: bool, refs_left: u64)
     ensures
-        owed_spec(remaining, closed) == 0 ==> remaining == 0 && closed,
-        remaining == 0 && closed ==> owed_spec(remaining, closed) == 0,
+        owed_spec(remaining, metadata_saved, refs_left) == 0 ==> remaining == 0 && closed_spec(metadata_saved, refs_left),
+        remaining == 0 && closed_spec(metadata_saved, refs_left) ==> owed_spec(remaining, metadata_saved, refs_left) == 0,
 {
 }
 
@@ -529,6 +655,15 @@ pub fn lineage_record(r: DefRead) -> (l: Lineage)
     }
 }
 
+/// Ranking under FA-store-read (a read of the definition eventually succeeds): the refusal is a function of the read alone, so the retry's record
+/// is made at the first read that does not fail.
+pub proof fn lemma_a_lineage_refusal_ends_when_the_read_succeeds(r: DefRead)
+    ensures
+        lineage_spec(r) == Lineage::Refuse ==> r == DefRead::Failed,
+        r != DefRead::Failed ==> lineage_spec(r) != Lineage::Refuse,
+{
+}
+
 /// A record of a volume's lineage (a snapshot entry's parent, the export.json a resize rewrites) states what the store holds: with a source only
 /// if the definition had one, without only if it had none. `store_has_source` is the definition's truth; a read is `Source`/`NoSource`/`Missing`
 /// only when it saw that truth (a missing definition holds no source), and `Failed` whatever the truth is.
@@ -544,69 +679,125 @@ pub proof fn thm_a_record_never_states_less_lineage_than_the_store_holds(store_h
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// Boot: the node serves only what it recovered
+// Boot: an export serves only after it was recovered, one export at a time
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+/// How one export's recovery ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Boot {
+pub enum Recovery {
+    /// `create_export` succeeded (definition read, WAL replayed, manifest loaded).
+    Recovered,
+    /// A fork whose manifest is lost (`RouterError::LineageLost`): retrying cannot help until it is re-forked.
+    LineageLost,
+    /// Any other failure (a definition or manifest that cannot be read, a WAL that does not replay): transient or not, a retry decides.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// The export is recovered and its definition saved: it serves.
     Serve,
-    /// Boot fails with a typed error; the supervisor retries it.
-    Refuse,
+    /// Not served; it answers `410 lineage_lost` and is retried.
+    Withhold410,
+    /// Not served; it answers `503 recovery_failed` and is retried.
+    Withhold503,
 }
 
-pub open spec fn failures_spec(map_unreadable: u64, load_failed: u64, create_failed: u64, save_failed: u64) -> int {
-    map_unreadable as int + load_failed as int + create_failed as int + save_failed as int
+#[cfg(not(feature = "mut_boot_serves_unrecovered"))]
+pub open spec fn fate_spec(rec: Recovery, saved: bool) -> Fate {
+    match rec {
+        Recovery::Recovered => if saved { Fate::Serve } else { Fate::Withhold503 },
+        Recovery::LineageLost => Fate::Withhold410,
+        Recovery::Failed => Fate::Withhold503,
+    }
 }
 
-#[cfg(not(feature = "mut_boot_serves_with_failures"))]
-pub open spec fn boot_spec(map_unreadable: u64, load_failed: u64, create_failed: u64, save_failed: u64) -> Boot {
-    if failures_spec(map_unreadable, load_failed, create_failed, save_failed) == 0 { Boot::Serve } else { Boot::Refuse }
+/// Mutation (today's boot): a failed recovery or an unsaved definition is a warning and the export serves.
+#[cfg(feature = "mut_boot_serves_unrecovered")]
+pub open spec fn fate_spec(rec: Recovery, saved: bool) -> Fate {
+    Fate::Serve
 }
 
-/// Mutation (today's boot): every failure is a warning and the daemon serves what it has.
-#[cfg(feature = "mut_boot_serves_with_failures")]
-pub open spec fn boot_spec(map_unreadable: u64, load_failed: u64, create_failed: u64, save_failed: u64) -> Boot {
-    Boot::Serve
-}
-
-/// Whether the daemon serves after recovering this node's exports (`map_unreadable`: a device map that is corrupt or unreadable, so the set
-/// of exports the node owns is unknown; `load_failed`: a mapped export whose definition could not be read; `create_failed`: a recovery
-/// (`create_export`: WAL replay, manifest load) that failed; `save_failed`: a static export whose definition could not be saved).
-pub fn boot_verdict(map_unreadable: u64, load_failed: u64, create_failed: u64, save_failed: u64) -> (b: Boot)
+/// One export's fate at boot (and at every retry), per export: the node's other exports are untouched by it.
+pub fn boot_fate(rec: Recovery, saved: bool) -> (f: Fate)
     ensures
-        b == boot_spec(map_unreadable, load_failed, create_failed, save_failed),
-        b == Boot::Serve ==> failures_spec(map_unreadable, load_failed, create_failed, save_failed) == 0,
-        failures_spec(map_unreadable, load_failed, create_failed, save_failed) == 0 ==> b == Boot::Serve,
+        f == fate_spec(rec, saved),
+        f == Fate::Serve ==> rec == Recovery::Recovered && saved,
+        rec == Recovery::Recovered && saved ==> f == Fate::Serve,
+        rec == Recovery::LineageLost ==> f == Fate::Withhold410,
+        (rec == Recovery::Failed || (rec == Recovery::Recovered && !saved)) ==> f == Fate::Withhold503,
 {
-    if cfg!(feature = "mut_boot_serves_with_failures") {
-        return Boot::Serve;
+    if cfg!(feature = "mut_boot_serves_unrecovered") {
+        return Fate::Serve;
     }
-    if map_unreadable == 0 && load_failed == 0 && create_failed == 0 && save_failed == 0 {
-        Boot::Serve
-    } else {
-        Boot::Refuse
+    match rec {
+        Recovery::Recovered => if saved { Fate::Serve } else { Fate::Withhold503 },
+        Recovery::LineageLost => Fate::Withhold410,
+        Recovery::Failed => Fate::Withhold503,
     }
 }
 
-pub proof fn thm_a_node_serves_only_after_every_export_it_owns_was_recovered(
-    map_unreadable: u64,
-    load_failed: u64,
-    create_failed: u64,
-    save_failed: u64,
-)
+/// One export of a node: serving, and whether it was ever recovered with its definition saved.
+pub struct Exp {
+    pub serving: bool,
+    pub recovered: bool,
+}
+
+pub enum EEvent {
+    /// A recovery attempt (at boot, or the retry) with its outcome.
+    Attempt { rec: Recovery, saved: bool },
+}
+
+pub open spec fn estep(x: Exp, e: EEvent) -> Exp {
+    match e {
+        EEvent::Attempt { rec, saved } => {
+            let f = fate_spec(rec, saved);
+            Exp { serving: f == Fate::Serve, recovered: rec == Recovery::Recovered && saved }
+        },
+    }
+}
+
+pub open spec fn einv(x: Exp) -> bool {
+    x.serving ==> x.recovered
+}
+
+pub proof fn lemma_every_attempt_keeps_the_invariant(x: Exp, e: EEvent)
+    requires
+        einv(x),
     ensures
-        boot_spec(map_unreadable, load_failed, create_failed, save_failed) == Boot::Serve ==> failures_spec(
-            map_unreadable,
-            load_failed,
-            create_failed,
-            save_failed,
-        ) == 0,
-        failures_spec(map_unreadable, load_failed, create_failed, save_failed) == 0 ==> boot_spec(
-            map_unreadable,
-            load_failed,
-            create_failed,
-            save_failed,
-        ) == Boot::Serve,
+        einv(estep(x, e)),
+{
+}
+
+/// Theorem: an export serves only after it was recovered with its definition saved.
+pub proof fn thm_an_export_serves_only_after_it_was_recovered(x: Exp, rec: Recovery, saved: bool)
+    requires
+        einv(x),
+    ensures
+        estep(x, EEvent::Attempt { rec, saved }).serving ==> rec == Recovery::Recovered && saved,
+{
+}
+
+/// The node's withheld exports; the retry timer (FA-supervisor-retry: while an export is withheld, an attempt on it happens infinitely often)
+/// attempts one.
+pub struct Node {
+    pub withheld: nat,
+}
+
+pub open spec fn nstep(n: Node, rec: Recovery, saved: bool) -> Node {
+    if n.withheld > 0 && fate_spec(rec, saved) == Fate::Serve { Node { withheld: (n.withheld - 1) as nat } } else { n }
+}
+
+/// Ranking under FA-supervisor-retry: an attempt that recovers its export lowers the number of withheld exports, so, each export being attempted
+/// infinitely often and the store eventually answering, every withheld export serves. Other exports are never in the rank: one failure takes
+/// none of them down.
+pub proof fn lemma_a_recovering_attempt_lowers_the_withheld_count(n: Node, rec: Recovery, saved: bool)
+    requires
+        n.withheld > 0,
+        rec == Recovery::Recovered,
+        saved,
+    ensures
+        nstep(n, rec, saved).withheld < n.withheld,
 {
 }
 

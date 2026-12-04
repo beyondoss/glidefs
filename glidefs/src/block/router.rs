@@ -375,19 +375,41 @@ pub struct ExportState {
     prefetch_handle: Option<JoinHandle<Result<(), task::Panicked>>>,
 }
 
+/// An export boot recovery withheld: why, and what a retry needs (`config`: its definition when it was read, else the retry reads it).
+#[derive(Debug, Clone)]
+pub struct Withheld {
+    pub fate: glidefs_kernels::export_lifecycle::Fate,
+    pub message: String,
+    pub config: Option<ExportConfig>,
+    /// The definition is not in the store yet (a static export): the retry saves it.
+    pub save: bool,
+}
+
+/// What `admit_mutation` read of a volume's holder record.
+struct HolderRead {
+    stored: glidefs_kernels::export_lifecycle::Stored,
+    etag: Option<String>,
+    manifest: Option<VolumeManifest>,
+    cs: Option<Arc<ContentStore>>,
+}
+
 /// The exports this node owns a device for, and the recoveries that could not even start: `boot_verdict`'s inputs.
 #[derive(Debug)]
 pub struct LocalExports {
     pub configs: Vec<ExportConfig>,
     /// Device maps that were corrupt or unreadable: the set of exports the node owns is unknown.
     pub map_unreadable: u64,
-    /// Mapped exports whose definition could not be read.
-    pub load_failed: u64,
+    /// Mapped exports whose definition could not be read: `(name, error)`.
+    pub load_failed: Vec<(String, String)>,
 }
 
 /// Maximum drain iterations before giving up. Prevents infinite loops when
 /// concurrent writes keep producing new dirty blocks faster than we flush.
 const MAX_DRAIN_ITERATIONS: usize = 100;
+
+/// How long a teardown waits for the last other reference to an export's cache to drop (polls of `CACHE_REF_WAIT_POLL`).
+const CACHE_REF_WAIT_POLLS: u32 = 100;
+const CACHE_REF_WAIT_POLL: Duration = Duration::from_millis(50);
 
 /// Superblock offset in bytes (always 1024 for ext4).
 const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
@@ -525,6 +547,10 @@ pub struct ExportRouter {
 
     /// Shared S3 circuit breaker: opens after 5 consecutive failures, probes after 30s.
     s3_circuit_breaker: Arc<CircuitBreaker>,
+
+    /// Exports whose boot recovery did not end in `Fate::Serve`: not served, answered with a typed error, retried
+    /// (`export_lifecycle::boot_fate`). One entry never affects another export.
+    withheld: dashmap::DashMap<String, Withheld>,
 
     /// Global S3 upload concurrency limit (None = unlimited).
     upload_semaphore: Option<Arc<tokio::sync::Semaphore>>,
@@ -867,6 +893,7 @@ impl ExportRouter {
             default_flush_threshold: config.default_flush_threshold,
             scrubber_metrics: Arc::new(crate::block::scrubber::ScrubberMetrics::new()),
             s3_circuit_breaker,
+            withheld: dashmap::DashMap::new(),
             upload_semaphore,
             download_semaphore,
             flush_semaphore,
@@ -1163,10 +1190,12 @@ impl ExportRouter {
             Ok(None) => DefRead::Missing,
             Err(_) => DefRead::Failed,
         };
-        match (lineage_record(seen), read) {
-            (Lineage::WithSource | Lineage::WithoutSource, Ok(found)) => Ok(found.and_then(|c| c.source)),
-            (_, Err(e)) => Err(e),
-            (Lineage::Refuse, Ok(_)) => Err(RouterError::Manifest(format!("the lineage of '{name}' is unknown"))),
+        match lineage_record(seen) {
+            Lineage::WithSource | Lineage::WithoutSource => Ok(read.ok().flatten().and_then(|c| c.source)),
+            Lineage::Refuse => Err(match read {
+                Err(e) => e,
+                Ok(_) => RouterError::Manifest(format!("the lineage of '{name}' is unknown")),
+            }),
         }
     }
 
@@ -1542,6 +1571,83 @@ impl ExportRouter {
         Ok(exports)
     }
 
+    /// Recover one export at boot or on a retry, and decide its fate (`export_lifecycle::boot_fate`): it serves only when `create_export` succeeded
+    /// and its definition is in the store (`save`: this export's definition is not yet, so it is saved now). Otherwise it is withheld: out of the
+    /// map (its local files kept while they hold acked writes, `cleanup_failed_create`), recorded with its typed error, and retried by
+    /// [`Self::retry_withheld`]. Never affects another export.
+    pub async fn boot_recover(&self, config: ExportConfig, save: bool) -> glidefs_kernels::export_lifecycle::Fate {
+        use glidefs_kernels::export_lifecycle::{Fate, Recovery, boot_fate};
+        let name = config.name.clone();
+        let transport = config.transport.clone().unwrap_or_else(|| "nbd".to_string());
+        let (rec, saved, message) = match self.create_export(config.clone(), false, None, None).await {
+            Ok(()) => {
+                if save {
+                    match self.save_export(&config).await {
+                        Ok(()) => (Recovery::Recovered, true, String::new()),
+                        Err(e) => (Recovery::Recovered, false, format!("definition not saved: {e}")),
+                    }
+                } else {
+                    (Recovery::Recovered, true, String::new())
+                }
+            }
+            Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, true, e.to_string()),
+            Err(e) => (Recovery::Failed, true, e.to_string()),
+        };
+        let fate = boot_fate(rec, saved);
+        if fate == Fate::Serve {
+            self.withheld.remove(&name);
+            return fate;
+        }
+        warn!(export = %name, fate = ?fate, error = %message, "export withheld: not served until its recovery succeeds");
+        if self.exports.contains_key(&name) {
+            self.cleanup_failed_create(&name, &transport).await;
+        }
+        self.withheld.insert(name, Withheld { fate, message, config: Some(config), save });
+        fate
+    }
+
+    /// Record an export whose definition could not even be read at boot.
+    pub fn withhold_unreadable(&self, name: &str, message: String) {
+        use glidefs_kernels::export_lifecycle::{Recovery, boot_fate};
+        let fate = boot_fate(Recovery::Failed, true);
+        self.withheld.insert(name.to_string(), Withheld { fate, message, config: None, save: false });
+    }
+
+    /// The typed answer for an export boot withheld (`410` lost lineage, `503` otherwise), if it is withheld and not served.
+    pub fn withheld_answer(&self, name: &str) -> Option<(glidefs_kernels::export_lifecycle::Fate, String)> {
+        if self.exports.contains_key(name) {
+            return None;
+        }
+        self.withheld.get(name).map(|w| (w.fate, w.message.clone()))
+    }
+
+    pub fn withheld_count(&self) -> usize {
+        self.withheld.len()
+    }
+
+    /// One retry pass over the withheld exports (FA-supervisor-retry: the caller runs it on a timer for as long as any is withheld).
+    pub async fn retry_withheld(&self) {
+        let pending: Vec<(String, Withheld)> = self.withheld.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
+        for (name, w) in pending {
+            let config = match w.config {
+                Some(c) => c,
+                None => match self.load_export(&name).await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        // A stale device-map entry (its definition was purged): nothing to recover.
+                        self.withheld.remove(&name);
+                        continue;
+                    }
+                    Err(e) => {
+                        self.withheld.insert(name.clone(), Withheld { message: e.to_string(), ..w });
+                        continue;
+                    }
+                },
+            };
+            let _ = self.boot_recover(config, w.save).await;
+        }
+    }
+
     /// Discover only the exports **this node** currently owns a device for.
     ///
     /// Unlike [`discover_exports`], which lists every `export.json` under the
@@ -1583,11 +1689,11 @@ impl ExportRouter {
 
         if names.is_empty() {
             info!("No local device-map entries — recovering no exports (fresh node / clean state)");
-            return Ok(LocalExports { configs: Vec::new(), map_unreadable, load_failed: 0 });
+            return Ok(LocalExports { configs: Vec::new(), map_unreadable, load_failed: Vec::new() });
         }
 
         let total = names.len();
-        let loads: Vec<Result<Option<ExportConfig>, ()>> = stream::iter(names)
+        let loads: Vec<Result<Option<ExportConfig>, (String, String)>> = stream::iter(names)
             .map(|name| async move {
                 match self.load_export(&name).await {
                     Ok(Some(config)) => Ok(Some(config)),
@@ -1600,15 +1706,22 @@ impl ExportRouter {
                     }
                     Err(e) => {
                         warn!("Failed to load local export '{}': {}", name, e);
-                        Err(())
+                        Err((name.clone(), e.to_string()))
                     }
                 }
             })
             .buffer_unordered(32)
             .collect()
             .await;
-        let load_failed = loads.iter().filter(|l| l.is_err()).count() as u64;
-        let configs: Vec<ExportConfig> = loads.into_iter().filter_map(|l| l.ok().flatten()).collect();
+        let mut load_failed = Vec::new();
+        let mut configs: Vec<ExportConfig> = Vec::new();
+        for l in loads {
+            match l {
+                Ok(Some(c)) => configs.push(c),
+                Ok(None) => {}
+                Err(f) => load_failed.push(f),
+            }
+        }
 
         info!(
             "Recovered {}/{} local export(s) from device map",
@@ -2147,6 +2260,7 @@ impl ExportRouter {
             }
             Entry::Vacant(slot) => {
                 slot.insert(state);
+                self.withheld.remove(&name);
             }
         }
 
@@ -2944,7 +3058,7 @@ impl ExportRouter {
         // --- Drain to S3 ---
         info!("draining to S3");
 
-        Self::drain_cache(name, &cache, &content_store, &self.pack_index_cache, &volume_manifest).await?;
+        Self::drain_cache(name, &cache, &content_store, &self.pack_index_cache, &volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await?;
 
         // --- Save manifest as a base. Index warming on fork is driven by the
         // manifest's pack list; non-EROFS bases also store the precise boot block
@@ -3491,24 +3605,26 @@ impl ExportRouter {
         };
 
         info!("Draining export '{}'...", name);
-        Self::drain_cache(name, &cache, &content_store, &pack_index_cache, &volume_manifest).await
+        Self::drain_cache(name, &cache, &content_store, &pack_index_cache, &volume_manifest, crate::block::detach::drained).await
     }
 
-    /// Flush a cache to the store pass by pass until `detach::drained` says a pass left nothing claimed, dirty or syncing. The one drain loop:
-    /// `drain_export` and the OCI bless both end here, so a bless cannot publish a base while blocks are still dirty or syncing.
+    /// Flush a cache to the store pass by pass until `ends` (a kernel: `detach::drained` for a detach, `export_lifecycle::bless_drained` for the
+    /// OCI bless) says a pass left nothing claimed, dirty or syncing. The one drain loop, so a bless cannot publish a base while blocks are still
+    /// dirty or syncing.
     async fn drain_cache(
         name: &str,
         cache: &Arc<WriteCache<Active>>,
         content_store: &Arc<ContentStore>,
         pack_index_cache: &Arc<PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
+        ends: fn(u64, u64, u64) -> bool,
     ) -> Result<(), RouterError> {
         for i in 0..MAX_DRAIN_ITERATIONS {
             let stats = cache
                 .flush_to_s3(content_store, pack_index_cache, volume_manifest)
                 .await
                 .map_err(RouterError::Cache)?;
-            if crate::block::detach::drained(stats.blocks_claimed as u64, cache.dirty_block_count(), cache.syncing_block_count()) {
+            if ends(stats.blocks_claimed as u64, cache.dirty_block_count(), cache.syncing_block_count()) {
                 info!("Export '{}' drained successfully", name);
                 return Ok(());
             }
@@ -3573,9 +3689,10 @@ impl ExportRouter {
         failed
     }
 
-    /// The holder token the store holds for a volume, read from its manifest (the in-map export's own store, else the one its `export.json`
-    /// names). The in-memory manifest is not asked: a stale holder's copy still carries the stale token.
-    async fn stored_holder(&self, name: &str) -> glidefs_kernels::export_lifecycle::Stored {
+    /// What the store holds for a volume's holder record, read from its manifest (the in-map export's own store, else the one its `export.json`
+    /// names). The in-memory manifest is not asked: a stale holder's copy still carries the stale token. The ETag and store come back so a purge
+    /// can claim the record conditionally on exactly what was read.
+    async fn read_holder(&self, name: &str) -> HolderRead {
         use glidefs_kernels::export_lifecycle::Stored;
         let in_map = self.exports.get(name).map(|e| Arc::clone(&e.value().content_store));
         let cs = match in_map {
@@ -3588,22 +3705,30 @@ impl ExportRouter {
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     )
                 }
-                Ok(None) => return Stored::Unfenced,
-                Err(_) => return Stored::Unreadable,
+                Ok(None) => return HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: None },
+                Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
             },
         };
         match cs.get_manifest(name).await {
-            Ok(Some((data, _))) => match VolumeManifest::deserialize(&data) {
-                Ok(m) => Stored::Token { generation: m.generation, lease_revision: m.lease_revision },
-                Err(_) => Stored::Unreadable,
+            Ok(Some((data, etag))) => match VolumeManifest::deserialize(&data) {
+                Ok(m) => HolderRead {
+                    stored: Stored::Token { generation: m.generation, lease_revision: m.lease_revision },
+                    etag,
+                    manifest: Some(m),
+                    cs: Some(cs),
+                },
+                Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
             },
-            Ok(None) => Stored::Unfenced,
-            Err(_) => Stored::Unreadable,
+            Ok(None) => HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: Some(cs) },
+            Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
         }
     }
 
-    /// Admit a purge or a promote carrying `(generation, lease_revision)` only at or above the token the store holds
-    /// (`export_lifecycle::mutation_gate`, theorem W): a stale holder can neither delete a volume nor flip it read-write.
+    /// Admit a purge or a promote carrying `(generation, lease_revision)` (`export_lifecycle::mutation_gate`, theorem W): a stale holder can
+    /// neither delete a volume nor flip it read-write. A purge first CLAIMS the volume: it stamps the Purging record `(u64::MAX, u64::MAX)` with a
+    /// conditional PUT (If-Match on the ETag it read, or create-if-absent), so no attach is granted after the claim and a seize that moved the
+    /// record between the read and the claim makes it fail; the purge then re-reads and is refused (a newer token) or claims again
+    /// (`thm_no_attach_after_a_purge_claim`, `lemma_a_failed_claim_rereads_and_is_enabled_or_refused`).
     async fn admit_mutation(
         &self,
         op: glidefs_kernels::export_lifecycle::Mutation,
@@ -3613,12 +3738,40 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         use glidefs_kernels::export_lifecycle::{Gate, Mutation, mutation_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
-        let stored = self.stored_holder(name).await;
-        match mutation_gate(op, stored, generation, lease_revision) {
-            Gate::Admit => Ok(()),
-            Gate::Stale => Err(RouterError::Fenced { name: name.to_string(), op: op_name, generation, lease_revision }),
-            Gate::Unavailable => Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name }),
+        for _ in 0..5u32 {
+            let held = self.read_holder(name).await;
+            match mutation_gate(op, held.stored, generation, lease_revision) {
+                Gate::Admit | Gate::Resume => return Ok(()),
+                Gate::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: op_name, generation, lease_revision }),
+                Gate::Unavailable => return Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name }),
+                Gate::Claim => {
+                    // No store to stamp (no definition names one): nothing is held, nothing to claim.
+                    let Some(cs) = held.cs else { return Ok(()) };
+                    let claimed = match (held.manifest, held.etag) {
+                        (Some(mut m), etag) => {
+                            m.generation = u64::MAX;
+                            m.lease_revision = u64::MAX;
+                            let bytes = m.serialize().map_err(|e| RouterError::Manifest(format!("serialize purging record: {e}")))?;
+                            cs.put_manifest(name, bytes, etag.as_deref()).await
+                        }
+                        (None, _) => {
+                            let mut m = VolumeManifest::new(0, self.block_size as u32);
+                            m.generation = u64::MAX;
+                            m.lease_revision = u64::MAX;
+                            let bytes = m.serialize().map_err(|e| RouterError::Manifest(format!("serialize purging record: {e}")))?;
+                            cs.put_manifest_if_absent(name, bytes).await
+                        }
+                    };
+                    match claimed {
+                        Ok(_) => return Ok(()),
+                        // The record moved under the claim: re-read and decide again.
+                        Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
         }
+        Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name })
     }
 
     /// Promote a readonly export to read-write, for a caller whose token `(generation, lease_revision)` is at or above the store's.
@@ -4205,31 +4358,39 @@ impl ExportRouter {
         // 4. Drop the handler (releases its Arc clone)
         drop(handler);
 
-        // 5. Unwrap the Arc and transition through Draining state. A cache that does not close is owed, never reported
-        //    (`export_lifecycle::owed_after_close`): `remove_export` reports a detach only for `detach_reported(owed)`.
-        let closed = match Arc::try_unwrap(cache) {
-            Ok(cache) => match cache.shutdown().await {
-                Ok(draining) => {
-                    draining.finish();
-                    info!("Export '{}' torn down cleanly", name);
-                    true
+        // 5. Wait for the last other reference to the cache to drop, unwrap the Arc and transition through Draining state. A holder that outlives
+        //    the teardown could write after the volume reattaches elsewhere, so a cache still held after the wait is owed, never reported, and so
+        //    is one whose metadata could not be saved (`export_lifecycle::owed_after_close`): `remove_export` reports a detach only for
+        //    `detach_reported(owed)`.
+        let mut cache = cache;
+        let mut waited = 0u32;
+        let (metadata_saved, refs_left) = loop {
+            match Arc::try_unwrap(cache) {
+                Ok(owned) => match owned.shutdown().await {
+                    Ok(draining) => {
+                        draining.finish();
+                        info!("Export '{}' torn down cleanly", name);
+                        break (true, 0u64);
+                    }
+                    Err(e) => {
+                        warn!("Failed to close the cache of export '{}': {} — the detach is not reported", name, e);
+                        break (false, 0u64);
+                    }
+                },
+                Err(arc) if waited < CACHE_REF_WAIT_POLLS => {
+                    waited += 1;
+                    cache = arc;
+                    tokio::time::sleep(CACHE_REF_WAIT_POLL).await;
                 }
-                Err(e) => {
-                    warn!("Failed to close the cache of export '{}': {} — the detach is not reported", name, e);
-                    false
+                Err(arc) => {
+                    let others = (Arc::strong_count(&arc) as u64).saturating_sub(1).max(1);
+                    warn!("Export '{}' cache is still held by {} other reference(s): the detach is not reported", name, others);
+                    break (false, others);
                 }
-            },
-            Err(arc) => {
-                warn!(
-                    "Export '{}' has {} references, cannot transition typestate",
-                    name,
-                    Arc::strong_count(&arc)
-                );
-                true
             }
         };
 
-        glidefs_kernels::export_lifecycle::owed_after_close(remaining, closed)
+        glidefs_kernels::export_lifecycle::owed_after_close(remaining, metadata_saved, refs_left)
     }
 
     /// Create a minimal router for testing protocol handling.
@@ -4788,6 +4949,40 @@ mod tests {
         let handler = router.get_handler("vol1").await.unwrap();
         let back = handler.read(0, 4096).await.unwrap();
         assert_eq!(&back[..], &[0xAB; 4096][..], "the acked write survived the unwind");
+    }
+
+    /// Theorem W, the claim (`export_lifecycle::thm_no_attach_after_a_purge_claim`): once a purge claimed the volume, no attach or promote is
+    /// admitted, whatever its token, and the purge itself resumes.
+    #[tokio::test]
+    async fn test_a_purge_claim_refuses_every_later_attach_and_promote() {
+        use glidefs_kernels::export_lifecycle::Mutation;
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        assert_eq!(router.enforce_attach_fence("vol1", 5, 2).await.unwrap(), crate::block::fence::Fence::Grant);
+
+        router.admit_mutation(Mutation::Purge, "vol1", 5, 2).await.unwrap();
+
+        assert_eq!(router.enforce_attach_fence("vol1", 6, 0).await.unwrap(), crate::block::fence::Fence::Reject, "a higher token is refused after the claim");
+        assert!(matches!(router.promote_export("vol1", 9, 9).await, Err(RouterError::Fenced { .. })));
+        router.admit_mutation(Mutation::Purge, "vol1", 1, 1).await.expect("an interrupted purge resumes");
+        router.purge_export("vol1", 5, 2).await.unwrap();
+    }
+
+    /// Fail closed per export (`export_lifecycle::boot_fate`): a fork whose manifest is lost is withheld with a typed 410 answer, not served,
+    /// and the router's other exports are untouched.
+    #[tokio::test]
+    async fn test_boot_withholds_an_export_it_could_not_recover() {
+        use glidefs_kernels::export_lifecycle::Fate;
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        assert_eq!(router.boot_recover(test_export_config("good"), false).await, Fate::Serve);
+        let mut lost = test_export_config("lost");
+        lost.source = Some("volume:gone".to_string());
+        assert_eq!(router.boot_recover(lost, false).await, Fate::Withhold410);
+        assert_eq!(router.list_exports().await.len(), 1, "only the recovered export serves");
+        assert!(matches!(router.withheld_answer("lost"), Some((Fate::Withhold410, _))));
+        assert!(router.withheld_answer("good").is_none());
     }
 
     #[tokio::test]
