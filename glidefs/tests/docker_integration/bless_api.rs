@@ -387,6 +387,7 @@ async fn test_bless_api_full_flow() {
         transport: None,
         compaction_cooldown: None,
         source: None,
+        kind: None,
     };
     router
         .create_export(config, false, Some("bases/myimage"), None)

@@ -1,15 +1,20 @@
 //! The objects a disk's purge may delete, as a decision proven with Verus and a capability only it mints. A pack is a store object under
 //! `{db}/exports/{pool}/chunks/` (`ContentStore`'s pack keys), shared by every disk forked in the pool; the collector (`pack_liveness`) is the
-//! only deleter of one. `ExportRouter::purge_s3_state` deletes a disk's manifest, its snapshots and owner markers, its snapshot index entries
-//! and its definition, and each object it deletes (each concrete key, including every object a listing under a prefix returns) first passes
+//! only deleter of one. `ExportRouter::purge_s3_state` deletes a disk's manifest, its snapshots and owner markers, its snapshot index entries, its
+//! own image index entry and its definition, and each object it deletes (each concrete key, including every object a listing under a prefix returns) first passes
 //! [`purge_gate`], which refuses a pack key; the deleters take the [`PurgeTarget`] it mints.
 //!
 //! * [`not_a_pack`]: `true` exactly when the key is not under `{db}/exports/{pool}/chunks/` for any slash-free `pool`.
 //! * [`thm_the_keys_a_purge_deletes_are_not_packs`]: the manifest, snapshot, owner marker, index and definition keys of a disk (the shapes
-//!   `manifest_s3_key`, `snapshot_s3_key`, `snapshot_owner_s3_key`, `index/snapshots/{name}@...` and `exports/{name}/export.json` build) are
-//!   all accepted, and a pack key (`ContentStore::chunk_pack_key`'s shape) never is.
+//!   `manifest_s3_key`, `snapshot_s3_key`, `snapshot_owner_s3_key`, `index/snapshots/{name}@...`, `index/images/{name}.json` and
+//!   `exports/{name}/export.json` build) are all accepted, and a pack key (`ContentStore::chunk_pack_key`'s shape) never is.
+//! * [`image_entry_goes`]: the image-index entry `index/images/{name}.json` goes with the disk's purge exactly when it resolves to the
+//!   manifest the purge deletes (the disk's own detach tag: pool = the disk's pool, manifest = the disk's name). An entry naming any other
+//!   manifest (a base `bases/{name}` a promote registered) stays: its manifest stays too.
 //!
-//! Mutation (`scripts/verify-kernels.sh --features mut_purge_gate_admits_packs` must go red): the gate admits every key.
+//! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_purge_gate_admits_packs` (the gate admits every key);
+//! `mut_purge_gate_skips_image_index` (a purge leaves the disk's own image-index entry, which then resolves `image:{name}` to a deleted
+//! manifest and keeps the disk's name in the store).
 
 use vstd::prelude::*;
 
@@ -66,6 +71,18 @@ pub open spec fn index_key(db: Seq<u8>, name: Seq<u8>, rest: Seq<u8>) -> Seq<u8>
         + name + seq![64u8] + rest
 }
 
+
+/// `{db}/index/images/{name}.json`
+pub open spec fn image_index_key(db: Seq<u8>, name: Seq<u8>) -> Seq<u8> {
+    db + seq![47u8, 105u8, 110u8, 100u8, 101u8, 120u8, 47u8, 105u8, 109u8, 97u8, 103u8, 101u8, 115u8, 47u8] + name
+        + seq![46u8, 106u8, 115u8, 111u8, 110u8]
+}
+
+/// An image-index entry `(pool, manifest)` is the disk's own when it resolves to the manifest the disk's purge deletes:
+/// `{db}/exports/{pool}/manifests/{name}` (`manifest_key`).
+pub open spec fn own_image_entry(entry_pool: Seq<u8>, entry_manifest: Seq<u8>, pool: Seq<u8>, name: Seq<u8>) -> bool {
+    entry_pool == pool && entry_manifest == name
+}
 
 /// `key` begins with `{db}/exports/`.
 pub open spec fn has_prefix(db: Seq<u8>, key: Seq<u8>) -> bool {
@@ -303,6 +320,7 @@ pub proof fn thm_the_keys_a_purge_deletes_are_not_packs(db: Seq<u8>, pool: Seq<u
         !is_pack(db, owner_marker_key(db, pool, name, rest)),
         !is_pack(db, definition_key(db, name)),
         !is_pack(db, index_key(db, name, rest)),
+        !is_pack(db, image_index_key(db, name)),
 {
     assert(is_pack(db, pack_key(db, pool, tail)));
     let x1 = manifests_word() + name;
@@ -324,6 +342,53 @@ pub proof fn thm_the_keys_a_purge_deletes_are_not_packs(db: Seq<u8>, pool: Seq<u
         assert(exports_lit()[1] == 101u8);
     }
     no_pack_without_prefix(db, k);
+    // So do the image index's.
+    let ki = image_index_key(db, name);
+    assert(!has_prefix(db, ki)) by {
+        assert(ki[db.len() + 1int] == 105u8);
+        assert(exports_lit()[1] == 101u8);
+    }
+    no_pack_without_prefix(db, ki);
+}
+
+fn slices_eq(a: &[u8], b: &[u8]) -> (r: bool)
+    ensures
+        r == (a@ == b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            a.len() == b.len(),
+            0 <= i <= a.len(),
+            forall|k: int| 0 <= k < i ==> a@[k] == b@[k],
+        decreases a.len() - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
+}
+
+/// Whether the purge of the disk `name` in `pool` deletes the image-index entry `{db}/index/images/{name}.json` that reads `(entry_pool,
+/// entry_manifest)`: exactly when it is the disk's own ([`own_image_entry`]).
+///
+/// Mutation: `mut_purge_gate_skips_image_index` keeps every entry.
+pub fn image_entry_goes(entry_pool: &[u8], entry_manifest: &[u8], pool: &[u8], name: &[u8]) -> (r: bool)
+    ensures
+        r == own_image_entry(entry_pool@, entry_manifest@, pool@, name@),
+{
+    if cfg!(feature = "mut_purge_gate_skips_image_index") {
+        return false;
+    }
+    slices_eq(entry_pool, pool) && slices_eq(entry_manifest, name)
 }
 
 } // verus!
@@ -359,7 +424,16 @@ mod tests {
         assert!(purge_gate("db", "db/exports/vol/snapshot-owners/vol/cap-a/00000000000000000007").is_some());
         assert!(purge_gate("db", "db/exports/vol/export.json").is_some());
         assert!(purge_gate("db", "db/index/snapshots/vol@1").is_some());
+        assert!(purge_gate("db", "db/index/images/vol.json").is_some());
         // A volume named `chunks` has its definition at `{db}/exports/chunks/export.json`, which is no pack's key.
         assert!(purge_gate("db", "db/exports/chunks/export.json").is_some());
+    }
+
+    /// The disk's own image-index entry goes with it; a base's entry (another manifest) and another pool's do not.
+    #[test]
+    fn only_the_disks_own_image_entry_goes() {
+        assert!(image_entry_goes(b"pg-base", b"vol", b"pg-base", b"vol"), "the detach tag of `vol` in its pool goes");
+        assert!(!image_entry_goes(b"pg-base", b"bases/vol", b"pg-base", b"vol"), "a base registered under the name stays");
+        assert!(!image_entry_goes(b"other", b"vol", b"pg-base", b"vol"), "an entry in another pool stays");
     }
 }

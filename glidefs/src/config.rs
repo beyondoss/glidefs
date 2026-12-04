@@ -443,6 +443,28 @@ pub struct ExportConfig {
     /// parent/child graph. See `block::registry`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub source: Option<String>,
+
+    /// What the export is, as its creator declared it: `Some(DataVolume)` for a volume a caller created as a data volume (instd's
+    /// `VolumeManager`). Recorded in the definition (`export.json`) and answered by `GET /api/resolve/{name}`, so a caller that deletes data
+    /// volumes by name (instd's `datavolume:` delete) can refuse an export that is not one. Sticky: a re-attach keeps it
+    /// (`ExportKind::on_reattach`). `None`: undeclared (an instance's disk, a snapshot fork, a base).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub kind: Option<ExportKind>,
+}
+
+/// The kind an export's creator declared ([`ExportConfig::kind`]).
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportKind {
+    /// A data volume: storage that outlives the VMs it is attached to.
+    DataVolume,
+}
+
+impl ExportKind {
+    /// The kind a re-attach records: the stored one, which no request changes; a request may declare one only for an export that has none.
+    pub fn on_reattach(stored: Option<ExportKind>, requested: Option<ExportKind>) -> Option<ExportKind> {
+        stored.or(requested)
+    }
 }
 
 impl ExportConfig {
@@ -589,6 +611,7 @@ impl NbdConfig {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             }];
         }
 
@@ -603,6 +626,7 @@ impl NbdConfig {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         }]
     }
 }
@@ -927,6 +951,7 @@ impl Settings {
                         transport: None,
                         compaction_cooldown: None,
                         source: None,
+                        kind: None,
                     }],
                     device_name: None,
                     device_size_gb: None,

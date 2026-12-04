@@ -786,6 +786,7 @@ impl TestServer {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         self.router
             .create_export(config, false, None, None)
@@ -807,6 +808,7 @@ impl TestServer {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         self.router.save_export(&config).await.unwrap();
     }
@@ -823,6 +825,7 @@ impl TestServer {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         self.router
             .create_export(config, false, Some(name), None)
@@ -844,6 +847,7 @@ impl TestServer {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         self.router
             .create_export(config, false, Some(name), None)
@@ -870,6 +874,7 @@ impl TestServer {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         self.router
             .create_export(config, false, Some(source_manifest), None)
@@ -897,6 +902,7 @@ impl TestServer {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         self.router
             .create_export(config, false, Some(source_manifest), Some(snapshot_sequence))
@@ -918,6 +924,7 @@ impl TestServer {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         self.router
             .create_export(config, true, Some(source_manifest), None)
