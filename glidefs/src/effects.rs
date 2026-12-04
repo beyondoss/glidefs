@@ -361,3 +361,114 @@ impl StoreFx {
         store.delete(marker).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glidefs_kernels::gc_liveness::{claim_removable, delete_decision};
+    use object_store::memory::InMemory;
+
+    fn key(k: &str) -> ObjectPath {
+        ObjectPath::from(k)
+    }
+
+    async fn seeded() -> InMemory {
+        let m = InMemory::new();
+        m.put(&key("a"), PutPayload::from_static(b"x")).await.unwrap();
+        m
+    }
+
+    fn recover_plan(unlink: bool) -> RecoverPlan {
+        RecoverPlan {
+            copy_back: unlink,
+            sync_data_before_unlink: unlink,
+            sync_dir_before_unlink: unlink,
+            unlink,
+            rewrite_wal: false,
+            initial_seq: 0,
+        }
+    }
+
+    #[test]
+    fn recovery_unlinks_the_flushing_file_only_when_the_plan_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x.flushing");
+        std::fs::write(&f, b"1").unwrap();
+        local().recover_unlink(&recover_plan(false), &f).unwrap();
+        assert!(f.exists(), "a plan that does not unlink leaves the file");
+        local().recover_unlink(&recover_plan(true), &f).unwrap();
+        assert!(!f.exists());
+        local().recover_unlink(&recover_plan(true), &f).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_unlink_verdict_retires_the_flushing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("x.flushing");
+        for v in [Unlink::KeepStranded, Unlink::KeepUncheckpointed, Unlink::KeepUnsynced] {
+            std::fs::write(&f, b"1").unwrap();
+            assert!(!local().retire_flushing_file(v, &f, dir.path()).await.unwrap());
+            assert!(f.exists(), "{v:?} keeps the file");
+        }
+        assert!(local().retire_flushing_file(Unlink::Unlink, &f, dir.path()).await.unwrap());
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_plan_that_syncs_nothing_syncs_nothing() {
+        let plan = glidefs_kernels::durability::FlushPlan { sync_active: false, sync_rotated: false, sync_wal: false, sync_dir: false };
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!local().flush_dir(&plan, dir.path()).unwrap());
+        // A descriptor that is not open: a sync would fail, so Ok(false) shows none ran.
+        assert!(!local().flush_wal(&plan, -1).unwrap());
+        let on = glidefs_kernels::durability::FlushPlan { sync_wal: true, ..plan };
+        assert!(local().flush_wal(&on, -1).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_delete_the_collector_did_not_release_is_refused() {
+        let m = seeded().await;
+        let release = delete_decision(true, true, false, false, true);
+        assert_eq!(release, FinalAction::Release);
+        assert!(store().delete_collected(&m, &key("a"), release).await.is_err());
+        assert!(m.head(&key("a")).await.is_ok(), "the object stays");
+        let delete = delete_decision(true, false, false, false, true);
+        store().delete_collected(&m, &key("a"), delete).await.unwrap();
+        assert!(m.head(&key("a")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_claim_goes_only_to_its_owner() {
+        let m = seeded().await;
+        assert!(!claim_removable(7, 8, false));
+        assert!(!store().delete_claim(&m, &key("a"), 7, 8, false).await.unwrap());
+        assert!(m.head(&key("a")).await.is_ok());
+        assert!(store().delete_claim(&m, &key("a"), 7, 7, false).await.unwrap());
+        assert!(m.head(&key("a")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_proceeds_keeps_its_marker() {
+        let m = seeded().await;
+        assert!(store().delete_turned_away_marker(&m, &key("a"), UploadVerdict::Proceed).await.is_err());
+        assert!(m.head(&key("a")).await.is_ok());
+        store().delete_turned_away_marker(&m, &key("a"), UploadVerdict::GiveUp).await.unwrap();
+        assert!(m.head(&key("a")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_put_follows_its_verdict() {
+        let m = seeded().await;
+        let body = || PutPayload::from_static(b"y");
+        // No version to name: refused, nothing written.
+        assert!(store().put_by_mode(&m, &key("a"), body(), Mode::Refuse, None).await.is_err());
+        // Create-only over an object: refused by the store.
+        assert!(store().put_by_mode(&m, &key("a"), body(), Mode::CreateOnly, None).await.is_err());
+        assert!(store().put_snapshot(&m, &key("a"), body(), PutAction::PutCreate).await.is_err());
+        // Any other snapshot action is not a PUT.
+        assert!(store().put_snapshot(&m, &key("b"), body(), PutAction::ReadExisting).await.is_err());
+        assert!(m.head(&key("b")).await.is_err());
+        store().put_snapshot(&m, &key("b"), body(), PutAction::PutCreate).await.unwrap();
+        assert!(m.head(&key("b")).await.is_ok());
+    }
+}

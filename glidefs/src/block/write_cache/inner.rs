@@ -93,7 +93,7 @@ mod sync_file {
         /// Sync all data and metadata to disk.
         #[inline]
         pub fn sync_all(&self) -> std::io::Result<()> {
-            #[allow(clippy::disallowed_methods, reason = "the wrapper `effects` calls under a verdict; every other caller of `SyncFile::sync_all` is denied by clippy.toml (left in place: PR #175 edits this file)")]
+            #[allow(clippy::disallowed_methods, reason = "the wrapper `effects` calls under a verdict; every other caller of `SyncFile::sync_all` is denied by clippy.toml")]
             self.file.sync_all()
         }
 
