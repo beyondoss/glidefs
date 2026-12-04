@@ -108,6 +108,8 @@ mut_g1_today = []
 mut_delete_ignores_marker = []
 # The delete proceeds whether or not the collector's claim was won.
 mut_delete_without_claim = []
+# The delete proceeds although a newer collector holds the lease.
+mut_delete_ignores_lease = []
 # The delete ignores a snapshot that names the pack.
 mut_delete_ignores_snapshots = []
 # The collector never claims an unnamed pack: nothing is reclaimed (the liveness mutant).

@@ -363,6 +363,8 @@ async fn reconcile_layers(
     budget: &AtomicUsize,
     dry_run: bool,
 ) -> Result<(GcStateDelta, GcStats)> {
+    let lease_key = format!("{}/gc.layers.lease", db_path.trim_end_matches('/'));
+    let token = if dry_run { 0 } else { acquire_lease(object_store, &lease_key).await? };
     let live = collect_referenced_layers(object_store, db_path).await?;
     let present = list_layer_digests(object_store, db_path).await?;
 
@@ -390,29 +392,46 @@ async fn reconcile_layers(
             if !try_claim_delete_slot(budget) {
                 continue;
             }
+            if cfg!(feature = "mut_g14_today") {
+                // Origin: delete on the first read of the descriptors, no claim, no markers, no second read.
+                let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
+                stats.layers_deleted += deleted.min(1);
+                delta.deleted_layers.push(digest.clone());
+                continue;
+            }
             // Claim, list the pending-publish markers, read the descriptors again, and only then delete: a bless that reused the layer
             // after our first read has its marker down (and reads our claim after it); one that wrote its descriptor and removed its
             // marker before our listing is seen by the second read (`gc_liveness::delete_decision`, the pack path's own decision).
             let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest));
-            let outcome = match object_store
-                .put_opts(&claim_path, object_store::PutPayload::from_static(b""), object_store::PutOptions::from(object_store::PutMode::Create))
+            let mut outcome = match object_store
+                .put_opts(&claim_path, object_store::PutPayload::from(token.to_string()), object_store::PutOptions::from(object_store::PutMode::Create))
                 .await
             {
                 Ok(_) => ClaimOutcome::Won,
                 Err(object_store::Error::AlreadyExists { .. }) => ClaimOutcome::Lost,
                 Err(e) => return Err(e).context("claim layer"),
             };
+            // A claim of an older collector (its deletes are refused) is dropped; this pass claims again next run.
+            if outcome == ClaimOutcome::Lost
+                && let Ok(r) = object_store.get(&claim_path).await
+                && let Ok(b) = r.bytes().await
+                && String::from_utf8_lossy(&b).trim().parse::<u64>().unwrap_or(0) < token
+            {
+                let _ = object_store.delete(&claim_path).await;
+                outcome = ClaimOutcome::Lost;
+            }
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
-            let decision = gc_liveness::delete_decision(outcome, blocking, live_now, false, true);
+            let lease_ours = lease_is_ours(object_store, &lease_key, token).await;
+            let decision = gc_liveness::delete_decision(outcome, blocking, live_now, false, true, lease_ours);
             if decision == FinalAction::Delete {
                 let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
                 info!(layer = %digest, objects = deleted, "deleted orphaned layer");
                 stats.layers_deleted += 1;
                 delta.deleted_layers.push(digest.clone());
             }
-            if outcome == ClaimOutcome::Won {
+            if outcome == ClaimOutcome::Won && lease_ours {
                 let _ = object_store.delete(&claim_path).await;
             }
         } else if !state.dead_layers.contains_key(&digest) {
@@ -620,6 +639,43 @@ async fn list_all_packs(
 // Reconciliation (two-pass, snapshot-count-independent memory)
 // ---------------------------------------------------------------------------
 
+/// Take the collector lease at `key`: a counter, advanced by a conditional PUT, so a newer collector always holds a higher token than an
+/// older one. Returns this collector's token.
+pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> Result<u64> {
+    let path = ObjectPath::from(key.to_string());
+    for _ in 0..16 {
+        let (token, opts) = match store.get(&path).await {
+            Ok(r) => {
+                let etag = r.meta.e_tag.clone();
+                let n: u64 = String::from_utf8_lossy(&r.bytes().await?).trim().parse().unwrap_or(0);
+                (
+                    n + 1,
+                    object_store::PutOptions::from(object_store::PutMode::Update(object_store::UpdateVersion { e_tag: etag, version: None })),
+                )
+            }
+            Err(object_store::Error::NotFound { .. }) => (1, object_store::PutOptions::from(object_store::PutMode::Create)),
+            Err(e) => return Err(e).context("read collector lease"),
+        };
+        match store.put_opts(&path, object_store::PutPayload::from(token.to_string()), opts).await {
+            Ok(_) => return Ok(token),
+            Err(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => continue,
+            Err(e) => return Err(e).context("take collector lease"),
+        }
+    }
+    anyhow::bail!("collector lease at {key} is contended: another collector keeps taking it")
+}
+
+/// Whether `token` still holds the lease at `key` (no newer collector has taken it).
+pub(crate) async fn lease_is_ours(store: &Arc<dyn object_store::ObjectStore>, key: &str, token: u64) -> bool {
+    match store.get(&ObjectPath::from(key.to_string())).await {
+        Ok(r) => match r.bytes().await {
+            Ok(b) => String::from_utf8_lossy(&b).trim().parse::<u64>().ok() == Some(token),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
 /// Reconcile a single S3 prefix: find and delete orphaned packs.
 ///
 /// Two-pass algorithm with memory independent of snapshot count:
@@ -644,6 +700,9 @@ async fn reconcile_prefix(
     let mut stats = GcStats::default();
     let mut delta = GcStateDelta::default();
     let pass_start = Utc::now();
+    let lease_key = format!("{}/gc.lease", content_store.base_path());
+    // This collector's token: a newer collector holds a higher one, and this one's deletes are then refused (`delete_decision`).
+    let token = if dry_run { 0 } else { acquire_lease(content_store.object_store(), &lease_key).await? };
 
     // The listing: every pack with when its object was written, the claims of earlier passes, and the markers standing.
     let mut packs: HashMap<(u32, PackId), ListedPack> = HashMap::new();
@@ -693,7 +752,21 @@ async fn reconcile_prefix(
             Some(ts) => pass_start.signed_duration_since(ts).to_std().unwrap_or(Duration::ZERO) >= grace_period,
             None => grace_period.is_zero(),
         };
-        let claim = if claims_seen.contains(&(chunk_idx, pack_id)) { Slot::Claimed } else { Slot::Free };
+        let claim = if claims_seen.contains(&(chunk_idx, pack_id)) {
+            // A claim of an older collector is dropped (that collector's deletes are refused); one of a newer collector means this
+            // pass is superseded.
+            match content_store.read_claim_token(chunk_idx, pack_id).await {
+                Ok(Some(t)) if t > token && !dry_run => {
+                    warn!("a newer collector holds this prefix — this pass deletes nothing");
+                    stats.prefixes_scanned += 1;
+                    return Ok((delta, stats));
+                }
+                Ok(_) => Slot::Claimed,
+                Err(_) => Slot::Claimed,
+            }
+        } else {
+            Slot::Free
+        };
         // A marker blocks unless its holder was superseded or its volume is gone; only unnamed packs with markers are looked into.
         let blocked = if marked_packs.contains(&(chunk_idx, pack_id)) && !listed.in_manifest && !listed.in_snapshot {
             match markers_block(content_store, &db, chunk_idx, pack_id).await {
@@ -751,7 +824,7 @@ async fn reconcile_prefix(
     // pack stored sees the claim and retries.
     let mut claimed: Vec<((u32, PackId), ClaimOutcome, bool)> = Vec::new();
     for &(chunk_idx, pack_id) in &to_claim {
-        let outcome = match content_store.claim_pack(chunk_idx, pack_id).await {
+        let outcome = match content_store.claim_pack(chunk_idx, pack_id, token).await {
             Ok(o) => o,
             Err(e) => {
                 warn!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
@@ -783,12 +856,14 @@ async fn reconcile_prefix(
     for ((chunk_idx, pack_id), outcome, blocking) in claimed {
         let listed = &second[&(chunk_idx, pack_id)];
         let result: Result<bool> = async {
-            let decision = gc_liveness::delete_decision(outcome, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+            // The lease is read immediately before the decision and the delete: refused once a newer collector holds it.
+            let lease_ours = lease_is_ours(content_store.object_store(), &lease_key, token).await;
+            let decision = gc_liveness::delete_decision(outcome, blocking, listed.in_manifest, listed.in_snapshot, complete2, lease_ours);
             if decision == FinalAction::Delete {
                 content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
             }
-            // Only a claim we won is ours to drop.
-            if outcome == ClaimOutcome::Won {
+            // Only a claim we won, under a lease still ours, is ours to drop.
+            if outcome == ClaimOutcome::Won && lease_ours {
                 content_store.clear_claim(chunk_idx, pack_id).await?;
             }
             Ok(decision == FinalAction::Delete)
@@ -890,11 +965,12 @@ async fn markers_block(
     Ok((blocking, reclaim))
 }
 
-/// `{volume}@{generation:x}.{lease:x}` with `/` written `~`.
+/// `{hex of the volume name}@{generation:x}.{lease:x}`.
 fn parse_marker_token(token: &str) -> Option<(String, u64, u64)> {
-    let (volume, fence) = token.rsplit_once('@')?;
+    let (hex, fence) = token.rsplit_once('@')?;
     let (g, l) = fence.split_once('.')?;
-    Some((volume.replace('~', "/"), u64::from_str_radix(g, 16).ok()?, u64::from_str_radix(l, 16).ok()?))
+    let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    Some((String::from_utf8(bytes).ok()?, u64::from_str_radix(g, 16).ok()?, u64::from_str_radix(l, 16).ok()?))
 }
 
 /// A dead mark's value: when it was made and the write time of the pack object it was made of (`{ts}@{written}`).
@@ -2117,8 +2193,8 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x1010101010101010;
         cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
-        assert_eq!(cs.claim_pack(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Won);
-        assert_eq!(cs.claim_pack(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Lost, "one claim wins");
+        assert_eq!(cs.claim_pack(0, pack, 1).await.unwrap(), gc_liveness::ClaimOutcome::Won);
+        assert_eq!(cs.claim_pack(0, pack, 1).await.unwrap(), gc_liveness::ClaimOutcome::Lost, "one claim wins");
         let hit = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm2", 1)).await;
         assert!(
             matches!(hit, Err(crate::block::content_store::ContentStoreError::PackClaimed { .. })),
@@ -2197,12 +2273,51 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3434343434343434;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
-        assert_eq!(cs.claim_pack(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Won);
+        assert_eq!(cs.claim_pack(0, pack, 1).await.unwrap(), gc_liveness::ClaimOutcome::Won);
         let mut state = new_gc_state_for_test();
         for pass in 0..2 {
             reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
             assert_eq!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), pass == 0, "pass {pass}");
         }
+    }
+
+    /// A newer collector's token refuses an older one's delete, and an older collector's claim is dropped by the newer; a newer collector's
+    /// claim stops this pass. Red under `mut_delete_ignores_lease` (kernel test above) and by the collector's own paths here.
+    #[tokio::test]
+    async fn test_collectors_are_fenced_by_a_lease_token() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let a = acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
+        assert!(lease_is_ours(&s3, "test/exports/vm1/gc.lease", a).await);
+        let b = acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
+        assert!(b > a && !lease_is_ours(&s3, "test/exports/vm1/gc.lease", a).await, "the older collector is fenced");
+        // A pack claimed by a NEWER collector is not touched by a pass that holds an older token... the pass takes the next token (> any
+        // held), so a claim with a token above it stops the pass.
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x3636363636363636;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        cs.claim_pack(0, pack, 1_000_000).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "a newer collector's claim stops this pass");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
+    }
+
+    /// A crashed bless's markers are reclaimed once a later bless of the base has published a manifest with a higher token.
+    #[tokio::test]
+    async fn test_a_crashed_blesss_markers_are_superseded_by_the_next_bless() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x3737373737373737;
+        cs.stream_chunk_pack(0, pack, one_block_pack(7), 4096, &owner("bases/x", 3)).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "the crashed bless might still publish");
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.generation = 4; // a later bless of the base published
+        cs.put_manifest("bases/x", vm.serialize().unwrap(), None).await.unwrap();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 1, "its token is superseded: the pack and the marker go");
+        assert!(cs.list_markers(0, pack).await.unwrap().is_empty());
     }
 
     /// NEW-5: sidecars of a manifest (`.boot-set.meta`, `.runspec`) are not manifests: they do not stop the collector.
@@ -2241,12 +2356,13 @@ mod tests {
     #[test]
     fn test_the_delete_decision_needs_every_condition() {
         use gc_liveness::{delete_decision, ClaimOutcome::{Lost, Won}, FinalAction::{Delete, Release}};
-        assert_eq!(delete_decision(Won, false, false, false, true), Delete);
-        assert_eq!(delete_decision(Lost, false, false, false, true), Release, "a claim another holds");
-        assert_eq!(delete_decision(Won, true, false, false, true), Release, "a marker");
-        assert_eq!(delete_decision(Won, false, true, false, true), Release, "a manifest");
-        assert_eq!(delete_decision(Won, false, false, true, true), Release, "a snapshot");
-        assert_eq!(delete_decision(Won, false, false, false, false), Release, "an unreadable root");
+        assert_eq!(delete_decision(Won, false, false, false, true, true), Delete);
+        assert_eq!(delete_decision(Lost, false, false, false, true, true), Release, "a claim another holds");
+        assert_eq!(delete_decision(Won, true, false, false, true, true), Release, "a marker");
+        assert_eq!(delete_decision(Won, false, true, false, true, true), Release, "a manifest");
+        assert_eq!(delete_decision(Won, false, false, true, true, true), Release, "a snapshot");
+        assert_eq!(delete_decision(Won, false, false, false, false, true), Release, "an unreadable root");
+        assert_eq!(delete_decision(Won, false, false, false, true, false), Release, "a newer collector holds the lease");
     }
 
     /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; red under `mut_never_claims`.

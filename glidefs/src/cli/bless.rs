@@ -179,8 +179,18 @@ pub async fn run_bless(
     info!(device_size, total_blocks, "reading image");
 
     // --- Stream image: read blocks, upload each chunk as it completes ---
-    let (volume_manifest, stats) =
-        store_ext4_stream(&content_store, file, device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), 0, 0)).await?;
+    // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
+    // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
+    let bless_token = super::gc::acquire_lease(&object_store, &format!("{}/bless-lease/bases/{}", db_path, name)).await?;
+    let (mut volume_manifest, stats) = store_ext4_stream(
+        &content_store,
+        file,
+        device_size,
+        crate::block::block_map::COMPRESSION_BLESS,
+        &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), bless_token, 0),
+    )
+    .await?;
+    volume_manifest.generation = bless_token;
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);

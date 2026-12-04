@@ -620,7 +620,7 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
   3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
 
-Collector, per export prefix, one pass:
+Collector, per export prefix, one pass (it first takes the collector lease `{prefix}/gc.lease`: a counter advanced by a conditional PUT; its token goes in every claim):
   List     every *.pack, *.pack.claim, *.pack.*.mk under chunks/
   Scan 1   snapshots, then manifests (gc_liveness::scan_after): picks the unnamed packs; gc_liveness::gc_action decides
            Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Unclaim (an old claim) | Claim
@@ -628,11 +628,11 @@ Collector, per export prefix, one pass:
   Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
            volume has neither manifest nor definition; gc_liveness::marker_reclaimable) is removed, any other blocks
   Scan 2   snapshots, then manifests again, after the claim and the marker listing
-  Delete   gc_liveness::delete_decision: only if the claim was won, no marker blocks, no root names the pack and every root was read;
-           then the claim is dropped (always, if won)
+  Delete   gc_liveness::delete_decision: only if the claim was won, the lease is still ours (read immediately before), no marker
+           blocks, no root names the pack and every root was read; then the claim is dropped (if won and the lease is ours)
 ```
 
-Why it holds: a writer's marker is down before its claim read, the collector's claim is down before its marker listing, so one sees the other (a writer that proceeded has its marker listed, a writer that did not retries); a publish that finished and released its marker before the listing is in a manifest the second scan reads. Axiom `E-fence`: a publisher superseded by a newer holder, or whose volume is purged, cannot publish a manifest; a single collector runs at a time (a second collector's claim makes this one release, never delete). A manifest that vanishes between listing and read is deleted, not unreadable; a volume whose first manifest is still in flight has its packs' markers, and a marker is never reclaimed as "gone" while the volume's definition exists (bases and layers have none: theirs are reclaimed only by their publish). A bless or layer upload that crashes leaves its markers until a rerun publishes them.
+Why it holds: a writer's marker is down before its claim read, the collector's claim is down before its marker listing, so one sees the other (a writer that proceeded has its marker listed, a writer that did not retries); a publish that finished and released its marker before the listing is in a manifest the second scan reads. Axiom `E-fence`: a publisher superseded by a newer holder, or whose volume is purged, cannot publish a manifest; collectors are fenced by the lease: a claim of an older token is dropped by a newer collector, a claim of a newer token stops an older pass, and a delete is refused once a newer token holds the lease. Axiom `E-delete-fence`: the lease check and the delete are one conditional request; with a plain DELETE (the object_store crate has no conditional delete) a collector paused between the check and the DELETE for longer than a newer collector's whole pass could delete a pack uploaded in between (closing it needs If-Match on the delete). A manifest that vanishes between listing and read is deleted, not unreadable; a volume whose first manifest is still in flight has its packs' markers, and a marker is never reclaimed as "gone" while the volume's definition exists (bases and layers have none: theirs are reclaimed only by their publish). A bless takes a fence token from `bless-lease/bases/{name}` and stamps it into the base manifest's generation: once a later bless of the base publishes, a crashed bless's markers are reclaimable. A bless that crashed and is never retried (and whose base is never removed) keeps its markers: outside the fairness axiom `successor_arrives`. A layer store's markers likewise go at its publish.
 
 **Dead marks** (`{ts}@{written}`, the write time of the pack object they were made of) only order the grace tuning; a kept pack's mark is void whichever root names it.
 
@@ -640,7 +640,7 @@ Why it holds: a writer's marker is down before its claim read, the collector's c
 
 **Layers** (`reconcile_layers`): the same protocol at layer granularity: a layered bless writes `layer-pending/{hex}/{image}.mk` before it stores or reuses a layer and reads `layer-claims/{hex}`; it removes the markers after the image descriptor is written. The collector claims a dead layer, lists its markers, reads the descriptors again, and deletes through `delete_decision`.
 
-**Costs**: +1 PUT and +1 DELETE per uploaded pack (the marker), +1 GET/HEAD of the claim on a dedup hit or multipart upload, +1 HEAD per fork, a second scan of the roots when packs are claimed; memory O(listed packs); every snapshot is read each pass.
+**Costs**: +1 PUT per uploaded pack (the marker) and one bulk DELETE (S3 multi-delete, up to 1000 keys) per manifest publish, +1 GET/HEAD of the claim on a dedup hit or multipart upload, a lease GET per deleted pack, one lease PUT per pass, +1 HEAD per fork, a second scan of the roots when packs are claimed; memory O(listed packs); every snapshot is read each pass.
 
 **Grace period**: dead packs are not deleted at first sight. GC records the dead mark in a local JSON state file (`gc-state.json`, fsynced with its directory) and a pack is eligible once the grace has passed since the mark; a lost state file only restarts the marks.
 

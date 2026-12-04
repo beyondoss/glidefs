@@ -55,9 +55,10 @@ impl PublishOwner {
         Self { volume: volume.to_string(), generation, lease }
     }
 
-    /// The marker's owner segment: `/` in a base name is written `~`, so it is one path segment.
+    /// The marker's owner segment: the volume name in hex (one safe path segment whatever the name holds), `@`, the fence token.
     pub fn token(&self) -> String {
-        format!("{}@{:x}.{:x}", self.volume.replace('/', "~"), self.generation, self.lease)
+        let hex: String = self.volume.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("{hex}@{:x}.{:x}", self.generation, self.lease)
     }
 }
 
@@ -1338,6 +1339,15 @@ impl ContentStore {
         }
     }
 
+    /// The collector token written in the claim (`None`: no claim, or one that does not parse: read as the oldest).
+    pub async fn read_claim_token(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Option<u64>, ContentStoreError> {
+        match self.object_store.get(&self.claim_path(chunk_idx, pack_id)).await {
+            Ok(r) => Ok(Some(String::from_utf8_lossy(&r.bytes().await?).trim().parse().unwrap_or(0))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Drop the claim (idempotent).
     pub async fn clear_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<(), ContentStoreError> {
         match self.object_store.delete(&self.claim_path(chunk_idx, pack_id)).await {
@@ -1347,11 +1357,11 @@ impl ContentStore {
     }
 
     /// The collector's claim: create it if absent. `Won` only if this call created it.
-    pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<ClaimOutcome, ContentStoreError> {
+    pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<ClaimOutcome, ContentStoreError> {
         self.check_circuit()?;
         let result = self
             .object_store
-            .put_opts(&self.claim_path(chunk_idx, pack_id), PutPayload::from_static(b""), PutOptions::from(PutMode::Create))
+            .put_opts(&self.claim_path(chunk_idx, pack_id), PutPayload::from(token.to_string()), PutOptions::from(PutMode::Create))
             .await;
         match &result {
             Ok(_) => {
@@ -1411,12 +1421,19 @@ impl ContentStore {
             return;
         }
         let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
-        for (key, chunk_idx, pack_id) in std::mem::take(&mut ticket.keys) {
-            if !named.contains(&(chunk_idx, pack_id)) {
-                self.pending_markers.lock().push((key, chunk_idx, pack_id));
-            } else if let Err(e) = self.delete_marker(&key).await {
-                tracing::warn!(error = %e, marker = %key, "failed to remove a pending-publish marker; the next publish retries");
-                self.pending_markers.lock().push((key, chunk_idx, pack_id));
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut ticket.keys).into_iter().partition(|(_, c, p)| named.contains(&(*c, *p)));
+        self.pending_markers.lock().extend(keep);
+        // One bulk request (S3 multi-delete takes up to 1000 keys) for every marker this manifest releases.
+        let keys = futures::stream::iter(done.iter().map(|(k, _, _)| Ok(k.clone()))).boxed();
+        let results: Vec<_> = self.object_store.delete_stream(keys).collect().await;
+        let deleted: std::collections::HashSet<ObjectPath> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+        if let Some(e) = results.iter().find_map(|r| r.as_ref().err()) {
+            tracing::warn!(error = %e, "failed to remove a pending-publish marker; the next publish retries");
+        }
+        // Whatever was not confirmed gone goes back for the next publish (a delete is idempotent).
+        for (key, c, p) in done {
+            if !deleted.contains(&key) {
+                self.pending_markers.lock().push((key, c, p));
             }
         }
     }

@@ -67,6 +67,10 @@ pub fn layer_claim_key(db_path: &str, digest: &str) -> String {
 /// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides.
 pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<()> {
     use glidefs_kernels::gc_liveness::{upload_verdict, DedupVerdict, Slot};
+    if cfg!(feature = "mut_g14_today") {
+        // Origin: a layer is reused with no marker and no look at a claim.
+        return Ok(());
+    }
     let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
     object_store.put(&marker, PutPayload::from_static(b"")).await.context("put layer marker")?;
     let claim = match object_store.head(&ObjectPath::from(layer_claim_key(db_path, digest))).await {
