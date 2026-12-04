@@ -287,6 +287,8 @@ impl ContentStore {
             })),
             Mode::Overwrite => PutOptions::default(),
         };
+        // `bytes::Bytes` shares: the PUT and the conflict re-read compare the same allocation.
+        let data = bytes::Bytes::from(data);
         let result = self.object_store.put_opts(&path, PutPayload::from(data.clone()), opts).await;
         self.record_s3_result(&result);
         match result {
