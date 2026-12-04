@@ -201,6 +201,10 @@ enum Msg {
         action: ZcAction,
         keepalive: Option<Keepalive>,
     },
+    /// The sync a batch of writes waited for has ended: acknowledge each `(queue key, tag, result)`.
+    Commit {
+        acks: Vec<(u64, u16, i32)>,
+    },
     Shutdown,
 }
 
@@ -324,6 +328,15 @@ impl ZcQueueHandle {
     }
 }
 
+/// What a target says after a write's data and metadata commit.
+pub enum ZcAck {
+    /// Acknowledge the write with this result now.
+    Done(i32),
+    /// Acknowledge it with this (successful) result once the target's [`ZcTarget::sync_owed`] for the batch it joins has succeeded; the
+    /// result is `-EIO` if that sync fails. One sync serves every write of the batch.
+    SyncThen(i32),
+}
+
 /// Target plugged into the ZC worker.
 ///
 /// `dispatch` is called from the worker thread when a FETCH delivers I/O.
@@ -357,8 +370,16 @@ pub trait ZcTarget: Send + Sync {
         _tag: u16,
         result: i32,
         _keepalive: Option<&(dyn Any + Send)>,
-    ) -> i32 {
-        result
+    ) -> ZcAck {
+        ZcAck::Done(result)
+    }
+
+    /// Make every write that returned [`ZcAck::SyncThen`] durable, then call `done(ok)`. The worker calls it once per batch of such writes (the
+    /// ones whose data CQEs it reaped in one pass), on its own thread, and acknowledges the batch when `done` is called, from any thread.
+    /// It MUST NOT block: the worker must keep reaping CQEs (a sync that waits for a lock held by an in-flight write's guard would otherwise
+    /// deadlock the worker against the CQE that drops the guard). A target that never returns `SyncThen` never sees this.
+    fn sync_owed(&self, done: Box<dyn FnOnce(bool) + Send>) {
+        done(true);
     }
 
     fn after_read(
@@ -565,6 +586,9 @@ struct Worker {
     free: Vec<u16>,
     /// Slots whose state changed this iteration and may be retirable.
     touched: Vec<u16>,
+    /// Writes whose acknowledgement waits for their target's sync: `(slot, tag, result)`, in the order their data landed. Drained after each
+    /// pass over the CQEs, so one sync serves everything that landed in the pass.
+    owed: Vec<(u16, u16, i32)>,
     shutdown: bool,
 }
 
@@ -628,6 +652,7 @@ pub fn run_zc_worker(inbox: ZcWorkerInbox) {
         by_key: HashMap::new(),
         free: (0..ZC_MAX_QUEUES as u16).rev().collect(),
         touched: Vec::new(),
+        owed: Vec::new(),
         shutdown: false,
     };
     let exit = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(&rx))) {
@@ -663,6 +688,7 @@ impl Worker {
             for cqe in cqes {
                 self.on_cqe(cqe.user_data(), cqe.result(), rx, &mut to_submit);
             }
+            self.sync_owed_batch();
 
             for slot in std::mem::take(&mut self.touched) {
                 if self.queues[slot as usize]
@@ -729,6 +755,19 @@ impl Worker {
                     } => {
                         if let Some(&slot) = self.by_key.get(&key) {
                             self.apply_action(slot, tag, action, keepalive, to_submit);
+                        }
+                    }
+                    Msg::Commit { acks } => {
+                        for (key, tag, res) in acks {
+                            let Some(&slot) = self.by_key.get(&key) else { continue };
+                            let Some(q) = self.queues[slot as usize].as_mut() else { continue };
+                            if q.closing {
+                                // `finalize` reserved this commit's CQE: none will come.
+                                q.pending = q.pending.saturating_sub(1);
+                            } else {
+                                to_submit.push(build_commit_sqe(slot, q.qid, tag, res));
+                            }
+                            self.touched.push(slot);
                         }
                     }
                     Msg::Shutdown => self.shutdown = true,
@@ -875,7 +914,7 @@ impl Worker {
         let aggregate_res = inf
             .forced
             .unwrap_or_else(|| completion_kernel::finish(inf.io));
-        let final_res = match u32::from(inf.op) {
+        let ack = match u32::from(inf.op) {
             sys::UBLK_IO_OP_WRITE => q.target.after_write(
                 inf.op,
                 inf.op_flags,
@@ -885,7 +924,7 @@ impl Worker {
                 aggregate_res,
                 inf.keepalive.as_deref(),
             ),
-            sys::UBLK_IO_OP_READ => q.target.after_read(
+            sys::UBLK_IO_OP_READ => ZcAck::Done(q.target.after_read(
                 inf.op,
                 inf.op_flags,
                 inf.offset,
@@ -893,12 +932,41 @@ impl Worker {
                 tag,
                 aggregate_res,
                 inf.keepalive.as_deref(),
-            ),
-            _ => aggregate_res,
+            )),
+            _ => ZcAck::Done(aggregate_res),
         };
         drop(inf);
+        // The commit's CQE is reserved now, whether its SQE goes out now or after the batch's sync.
         q.pending += 1;
-        to_submit.push(build_commit_sqe(slot, q.qid, tag, final_res));
+        match ack {
+            ZcAck::Done(final_res) => to_submit.push(build_commit_sqe(slot, q.qid, tag, final_res)),
+            ZcAck::SyncThen(res) => self.owed.push((slot, tag, res)),
+        }
+    }
+
+    /// One `sync_owed` per target for the writes that landed in this pass over the CQEs; each acknowledges its writes when the sync ends.
+    fn sync_owed_batch(&mut self) {
+        if self.owed.is_empty() {
+            return;
+        }
+        let mut batches: Vec<(Arc<dyn ZcTarget>, Vec<(u64, u16, i32)>)> = Vec::new();
+        for (slot, tag, res) in std::mem::take(&mut self.owed) {
+            let Some(q) = self.queues[slot as usize].as_ref() else { continue };
+            match batches.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &q.target)) {
+                Some((_, acks)) => acks.push((q.key, tag, res)),
+                None => batches.push((Arc::clone(&q.target), vec![(q.key, tag, res)])),
+            }
+        }
+        for (target, acks) in batches {
+            let handle = self.handle.clone();
+            target.sync_owed(Box::new(move |ok| {
+                let acks = acks
+                    .into_iter()
+                    .map(|(key, tag, res)| (key, tag, glidefs_kernels::durability::owed_ack(res, ok)))
+                    .collect();
+                handle.send(Msg::Commit { acks });
+            }));
+        }
     }
 
     fn add_queue(&mut self, spec: ZcQueueSpec, to_submit: &mut Vec<squeue::Entry>) {

@@ -409,6 +409,100 @@ pub fn flush_marker(next_seq: u64, last_below: u64) -> (r: Option<u64>)
     if next_seq > last_below { Some(next_seq) } else { None }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Group commit: concurrent FLUSHes (every FUA write is one) share the flush that began after them
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// What a caller that needs a flush does next (`WriteCache::flush`): flushes run one at a time and are numbered in the order they start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// A flush that began after the caller's append completed successfully: acknowledge.
+    Done,
+    /// A flush that began after the caller's append failed and none after it succeeded: refuse.
+    Failed,
+    /// A flush is running and is not yet one that covers the caller: wait for it.
+    Wait,
+    /// No flush is running and none covers the caller: run the next one.
+    Lead,
+}
+
+/// The number of the first flush that covers a caller that arrives when `started` flushes have begun: flush `started`, if still running, began
+/// before the caller's write and WAL append, so it proves nothing about them (`mut_d_gc_running_covers` takes it anyway).
+pub open spec fn group_need_spec(started: u64) -> u64 {
+    if cfg!(feature = "mut_d_gc_running_covers") { started } else { (started + 1) as u64 }
+}
+
+/// The flush a caller must wait for. The row's text: a write that owes a sync is acknowledged only after a flush that began after its append.
+pub fn group_need(started: u64) -> (r: u64)
+    requires
+        started < u64::MAX,
+    ensures
+        r == group_need_spec(started),
+{
+    if cfg!(feature = "mut_d_gc_running_covers") { started } else { started + 1 }
+}
+
+/// A flush numbered at least the caller's need began after the caller's append: the later the flush, the later it began.
+pub proof fn lemma_a_covering_flush_began_after_the_append(started: u64)
+    requires
+        started < u64::MAX,
+    ensures
+        group_need_spec(started) > started,
+{
+}
+
+pub open spec fn group_spec(need: u64, running: bool, ok_hi: u64, failed_hi: u64) -> Group {
+    if ok_hi >= need {
+        Group::Done
+    } else if failed_hi >= need {
+        Group::Failed
+    } else if running {
+        Group::Wait
+    } else {
+        Group::Lead
+    }
+}
+
+/// The verdict for a caller that needs flush `need`, given the flush in progress (`running`), the highest number of a flush that succeeded
+/// (`ok_hi`) and the highest that failed (`failed_hi`).
+/// Safety (the rows' text): `Done` only when a flush numbered at least `need` succeeded, `Failed` only when one failed and none succeeded.
+/// Liveness partner: a caller waits only while a flush is running, so with none running and none covering it, it leads the next one.
+pub fn group_verdict(need: u64, running: bool, ok_hi: u64, failed_hi: u64) -> (r: Group)
+    ensures
+        r == group_spec(need, running, ok_hi, failed_hi),
+        r is Done ==> ok_hi >= need,
+        r is Failed ==> failed_hi >= need && ok_hi < need,
+        r is Wait ==> running && ok_hi < need && failed_hi < need,
+        r is Lead ==> !running && ok_hi < need && failed_hi < need,
+        (!running && ok_hi < need && failed_hi < need) ==> r is Lead,
+{
+    if ok_hi >= need {
+        Group::Done
+    } else if failed_hi >= need {
+        Group::Failed
+    } else if running {
+        Group::Wait
+    } else {
+        Group::Lead
+    }
+}
+
+/// What the guest is told for a write that owes a sync, once the sync it waited for has ended. The row's text: such a write succeeds only if its
+/// own result did and the sync did; a failed sync never leaves a success. `-5` is `-EIO`.
+pub open spec fn owed_ack_spec(res: i32, sync_ok: bool) -> i32 {
+    if res < 0 { res } else if sync_ok || cfg!(feature = "mut_d_ack_ignores_sync") { res } else { -5i32 }
+}
+
+pub fn owed_ack(res: i32, sync_ok: bool) -> (r: i32)
+    ensures
+        r == owed_ack_spec(res, sync_ok),
+        res < 0 ==> r == res,
+        (res >= 0 && sync_ok) ==> r == res,
+        (res >= 0 && !sync_ok) ==> r == -5,
+{
+    if res < 0 { res } else if sync_ok || cfg!(feature = "mut_d_ack_ignores_sync") { res } else { -5 }
+}
+
 /// A planned handoff's freeze: whether the predecessor may report itself frozen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freeze {
@@ -1510,6 +1604,34 @@ mod tests {
         assert_eq!(freeze_verdict(true, true), Freeze::Frozen);
         assert_eq!(freeze_verdict(true, false), Freeze::Abort);
         assert_eq!(freeze_verdict(false, true), Freeze::Abort);
+    }
+
+    /// Red under `mut_d_gc_running_covers`: a flush already running when a caller arrives did not cover it.
+    #[test]
+    fn a_flush_that_began_before_the_caller_does_not_cover_it() {
+        // Flush 5 is running when the caller arrives: it needs flush 6, and flush 5's success is no answer.
+        let need = group_need(5);
+        assert_eq!(need, 6);
+        assert_eq!(group_verdict(need, true, 4, 0), Group::Wait);
+        assert_eq!(group_verdict(need, true, 5, 0), Group::Wait);
+        assert_eq!(group_verdict(need, false, 5, 0), Group::Lead);
+        assert_eq!(group_verdict(need, false, 6, 0), Group::Done);
+        assert_eq!(group_verdict(need, false, 7, 0), Group::Done);
+        assert_eq!(group_verdict(need, false, 5, 6), Group::Failed);
+        // A later flush that succeeds answers a caller whose own flush failed.
+        assert_eq!(group_verdict(need, false, 7, 6), Group::Done);
+        // An idle caller starts the next flush.
+        assert_eq!(group_need(0), 1);
+        assert_eq!(group_verdict(1, false, 0, 0), Group::Lead);
+    }
+
+    /// Red under `mut_d_ack_ignores_sync`: a write that owes a sync is acknowledged though the sync failed.
+    #[test]
+    fn a_failed_sync_never_acknowledges_the_writes_that_waited_for_it() {
+        assert_eq!(owed_ack(4096, true), 4096);
+        assert_eq!(owed_ack(4096, false), -5);
+        assert_eq!(owed_ack(-5, true), -5);
+        assert_eq!(owed_ack(-28, false), -28);
     }
 
     #[test]

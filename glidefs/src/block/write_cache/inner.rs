@@ -118,6 +118,16 @@ mod sync_file {
 
 pub use sync_file::SyncFile;
 
+/// The numbering of FLUSHes, one at a time, in the order they start: `started` have begun, `running` is whether the last one still is, and
+/// `ok_hi` / `failed_hi` are the highest numbers that succeeded / failed (`durability::group_verdict`).
+#[derive(Default)]
+pub(super) struct FlushGroup {
+    pub(super) started: u64,
+    pub(super) running: bool,
+    pub(super) ok_hi: u64,
+    pub(super) failed_hi: u64,
+}
+
 /// Check if a block is all zeros.
 ///
 /// Uses SIMD when available:
@@ -730,6 +740,10 @@ pub(crate) struct CacheInner {
     /// a directory fsync has covered. A change is durable only after a directory fsync (`durability` E-rename).
     pub(super) dir_epoch: AtomicU64,
     pub(super) dir_synced_epoch: AtomicU64,
+
+    /// Group commit of FLUSHes (`WriteCache::flush`, `durability::group_verdict`): the flush in progress and the outcome of the ones done.
+    pub(super) flush_group: parking_lot::Mutex<FlushGroup>,
+    pub(super) flush_group_cv: parking_lot::Condvar,
 
     /// Test: every directory fsync fails.
     #[cfg(test)]

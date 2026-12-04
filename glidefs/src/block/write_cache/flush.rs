@@ -290,8 +290,49 @@ impl WriteCache<Active> {
     ///
     /// This is fast (<10ms). It does NOT wait for S3 sync — that happens in
     /// the background.
+    ///
+    /// Concurrent callers share flushes (group commit, `durability::group_verdict`): a caller is acknowledged by a flush that began after it
+    /// arrived, so the flush running when it arrives never answers it; the callers that arrive while one runs share the next. A FUA write,
+    /// which appends its WAL entry first and then calls this, is covered like any FLUSH by the flush that began after its append.
     #[instrument(skip(self))]
     pub fn flush(&self) -> Result<(), CacheError> {
+        use glidefs_kernels::durability::{Group, group_need, group_verdict};
+        let g = &self.inner.flush_group;
+        let mut st = g.lock();
+        let need = group_need(st.started);
+        loop {
+            match group_verdict(need, st.running, st.ok_hi, st.failed_hi) {
+                Group::Done => return Ok(()),
+                Group::Failed => {
+                    return Err(CacheError::Io(std::io::Error::other("the flush that covered this write failed")));
+                }
+                Group::Wait => self.inner.flush_group_cv.wait(&mut st),
+                Group::Lead => {
+                    st.started += 1;
+                    st.running = true;
+                    let id = st.started;
+                    drop(st);
+                    // A panic must not leave `running` set: every waiter would wait for a flush that never ends.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.flush_once()));
+                    let ok = matches!(r, Ok(Ok(())));
+                    let mut st = g.lock();
+                    st.running = false;
+                    if ok {
+                        st.ok_hi = st.ok_hi.max(id);
+                    } else {
+                        st.failed_hi = st.failed_hi.max(id);
+                    }
+                    drop(st);
+                    self.inner.flush_group_cv.notify_all();
+                    // The leader's need is at most `id`, and flushes run one at a time: its answer is this flush's.
+                    return r.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                }
+            }
+        }
+    }
+
+    /// One flush: the data files, the marker and the WAL, the directory, as the plan says.
+    fn flush_once(&self) -> Result<(), CacheError> {
         use glidefs_kernels::durability::flush_plan;
         // The plan and its syncs run under the rotation gate: a rotation (the data-file write lock) cannot move acknowledged writes
         // from the active file to the rotated file between the two.

@@ -95,6 +95,43 @@ async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable(
     assert_eq!(wal_len(), header, "a durable snapshot truncates the WAL to its header");
 }
 
+/// Group commit (`flush`): concurrent writers that each flush are all acknowledged, and share flushes; while the
+/// directory fsync fails no caller is acknowledged, whichever flush it shared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_flushes_share_syncs_and_a_failed_one_acknowledges_nobody() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = Arc::new(cache.finish_recovery().await.unwrap());
+    let (threads, rounds) = (8u64, 40u64);
+    let run = |cache: &Arc<WriteCache<Active>>| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let cache = Arc::clone(cache);
+                std::thread::spawn(move || {
+                    (0..rounds)
+                        .map(|r| {
+                            cache.write((t * rounds + r) % 200 * 4096, b"x").unwrap();
+                            cache.flush().is_ok()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<bool>>()
+    };
+    let before = cache.inner.flush_group.lock().started;
+    assert!(run(&cache).into_iter().all(|ok| ok), "every flush of a healthy cache is acknowledged");
+    let flushes = cache.inner.flush_group.lock().started - before;
+    assert!(flushes <= threads * rounds, "never more flushes than callers ({flushes} for {})", threads * rounds);
+    eprintln!("group commit: {flushes} flushes for {} callers", threads * rounds);
+    // A change of the directory that cannot be synced: every flush fails, and so does every caller that shared one.
+    cache.inner.dir_epoch.fetch_add(1, Ordering::AcqRel);
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    assert!(run(&cache).into_iter().all(|ok| !ok), "a failed flush acknowledges nobody");
+    cache.inner.dir_sync_fails.store(false, Ordering::Release);
+    cache.flush().unwrap();
+}
+
 /// Red under `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
 /// others refuse (NEW-7: `write_materialized`, `zero_range`, `pwrite_and_commit` and the zero-copy commit had no fence check).
 #[tokio::test]

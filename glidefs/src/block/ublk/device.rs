@@ -1748,6 +1748,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         result
     }
 
+    #[allow(clippy::cast_possible_wrap)]
     fn after_write(
         &self,
         _op: u8,
@@ -1757,14 +1758,15 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         _tag: u16,
         result: i32,
         keepalive: Option<&(dyn std::any::Any + Send)>,
-    ) -> i32 {
+    ) -> ublk_core::zc::ZcAck {
+        use ublk_core::zc::ZcAck;
         // The keepalive is the write's `ZcWriteHold` (gate + claims). It drops at `finalize` after this returns, on
         // every outcome; `settle` tells its claims whether the write committed (`claim_kernel::zc_write_fate`), so a
         // failed write gives its CLEAN blocks back.
         let hold: Option<&crate::block::handler::ZcWriteHold> =
             keepalive.and_then(|k| k.downcast_ref::<crate::block::handler::ZcWriteHold>());
-        let res = if result < 0 {
-            result
+        let ack = if result < 0 {
+            ZcAck::Done(result)
         } else if let Some(hold) = hold {
             match self
                 .handler
@@ -1775,24 +1777,35 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                     glidefs_kernels::durability::decode_io(self.transport, op_flags).fua,
                 )
             {
-                Ok(()) => {
-                    #[allow(clippy::cast_possible_wrap)]
-                    let r = length as i32;
-                    r
-                }
+                // The write owes a sync (FUA): the worker acknowledges it after one sync for its whole batch (`sync_owed`).
+                Ok(true) => ZcAck::SyncThen(length as i32),
+                Ok(false) => ZcAck::Done(length as i32),
                 Err(e) => {
                     tracing::warn!(?e, offset, length, "ZC commit_after_zc_write failed");
-                    -libc::EIO
+                    ZcAck::Done(-libc::EIO)
                 }
             }
         } else {
             tracing::error!(offset, length, "ZC after_write: missing write hold (rotation gate and claims)");
-            -libc::EIO
+            ZcAck::Done(-libc::EIO)
         };
         if let Some(hold) = hold {
-            hold.claims().settle(res);
+            hold.claims().settle(match ack {
+                ZcAck::Done(r) | ZcAck::SyncThen(r) => r,
+            });
         }
-        res
+        ack
+    }
+
+    /// One `flush` for every FUA write of the batch (`WriteCache::flush` also shares it with any flush running meanwhile), off the worker
+    /// thread: `flush` takes the rotation gate, which a queued rotation holds until the in-flight writes' guards drop, and those drop on
+    /// the worker (the same deadlock `UBLK_IO_OP_FLUSH` avoids).
+    fn sync_owed(&self, done: Box<dyn FnOnce(bool) + Send>) {
+        let handler = Arc::clone(&self.handler);
+        self.runtime.spawn(async move {
+            let ok = tokio::task::spawn_blocking(move || handler.flush()).await.is_ok_and(|r| r.is_ok());
+            done(ok);
+        });
     }
 }
 
