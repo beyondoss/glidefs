@@ -1073,7 +1073,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     // Upload manifest so GC can read it
     {
         let manifest_bytes = vm.read().serialize().unwrap();
-        cs.seed_manifest("orphan-gc", manifest_bytes).await.unwrap();
+        cs.put_manifest("orphan-gc", manifest_bytes, None).await.unwrap();
     }
 
     // Second compaction with SAME stale pack_ids — CAS fails because
@@ -2253,8 +2253,8 @@ async fn test_cold_wake_stress_concurrent_writes() {
         }
 
         // Drain to S3
-        drop(handler); // the router waits for the last other holder of the cache
         router1.drain_export("vol1").await.unwrap();
+        drop(handler);
         router1.shutdown().await.unwrap();
         drop(cache_dir1);
 
@@ -2313,7 +2313,7 @@ async fn test_cold_wake_stress_concurrent_writes() {
             }
         }
 
-        drop(handler2); // the router waits for the last other holder of the cache
+        drop(handler2);
         router2.shutdown().await.unwrap();
 
         assert!(
@@ -2597,8 +2597,8 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
         }
 
         // Drain to S3.
-        drop(handler1); // the router waits for the last other holder of the cache
         router1.drain_export("vol").await.unwrap();
+        drop(handler1);
         router1.shutdown().await.unwrap();
         drop(cache_dir1);
 
@@ -2722,7 +2722,7 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
             }
         }
 
-        drop(handler2); // the router waits for the last other holder of the cache
+        drop(handler2);
         router2.shutdown().await.unwrap();
 
         assert!(

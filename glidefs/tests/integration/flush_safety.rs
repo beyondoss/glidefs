@@ -475,7 +475,7 @@ async fn test_resize_export_preserves_data() {
     }
 
     // Resize from 10MB (0.01 GB) to 20MB (0.02 GB)
-    drop(handler); // a detach waits for the last other holder of the cache
+    drop(handler);
     router.resize_export("vm1", 0.02).await.unwrap();
 
     // Export should have the new size
