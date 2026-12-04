@@ -201,22 +201,10 @@ pub struct BlockHandler {
     /// safe way back to a known-good state.
     degraded: AtomicBool,
 
-    /// Set during graceful daemon handoff (CRH): the predecessor flips this
-    /// to `true` before it drops the UblkServer / NBD listeners. While set,
-    /// mutating ops (write/trim/write_zeroes/flush) return
-    /// `CommandError::Frozen`; reads still work.
-    ///
-    /// Why this exists separately from `degraded`: freeze is a transient,
-    /// recoverable state tied to a specific handoff window. After the
-    /// kernel transitions devices to QUIESCED, no new ops reach this
-    /// handler from the guest anyway — `frozen` is defense-in-depth for
-    /// any path that bypasses the worker pool drop (e.g. API-driven
-    /// drain calls during handoff). The successor process never sees
-    /// `frozen=true`; it builds a fresh BlockHandler on its own.
-    ///
-    /// Cleared by `unfreeze()` on the predecessor if S crashes before
-    /// ALIVE and P revives — keeps the API symmetric.
-    frozen: AtomicBool,
+    /// The write gate through a graceful daemon handoff (`handoff::gate`, the proven `handoff_phase` kernel): `freeze_all` freezes it, drains the
+    /// writes in flight and cuts it; a frozen or cut gate admits no write (`write`, `trim`, `write_zeroes` and the zero-copy entries wait at it);
+    /// reads still work. Reopened by `unfreeze` when the handoff fails.
+    gate: crate::handoff::gate::WriteGate,
 
     /// I/O metrics for this export
     metrics: Arc<ExportMetrics>,
@@ -301,7 +289,7 @@ impl BlockHandler {
             device_size: AtomicU64::new(device_size),
             readonly: AtomicBool::new(readonly),
             degraded: AtomicBool::new(false),
-            frozen: AtomicBool::new(false),
+            gate: crate::handoff::gate::WriteGate::default(),
             metrics,
             readahead: Mutex::new(SequentialDetector::new()),
             ssd_utilization,
@@ -382,42 +370,36 @@ impl BlockHandler {
         }
     }
 
-    /// Helper for the mutating public ops: short-circuit to `IoError` if
-    /// degraded, `Frozen` if frozen for handoff. Reads should call
-    /// `check_not_degraded` directly — frozen handlers serve reads.
-    /// Inlined so the happy path is two atomic loads.
-    #[inline]
-    fn check_writable(&self) -> CommandResult<()> {
-        if self.degraded.load(Ordering::Acquire) {
-            return Err(CommandError::IoError);
-        }
-        if self.frozen.load(Ordering::Acquire) {
-            return Err(CommandError::Frozen);
-        }
-        Ok(())
-    }
-
-    /// True iff this handler has been frozen for handoff.
+    /// True iff this handler's gate no longer admits writes (frozen or cut for a handoff).
     #[inline]
     pub fn is_frozen(&self) -> bool {
-        self.frozen.load(Ordering::Acquire)
+        !matches!(self.gate.phase(), glidefs_kernels::handoff_phase::Phase::Serving)
     }
 
-    /// Freeze this handler. After this returns, all mutating ops on this
-    /// handler return `CommandError::Frozen`. Reads continue to work.
-    ///
-    /// Used by the handoff predecessor immediately before it drops the
-    /// UblkServer / NBD listeners. Idempotent.
+    /// `freeze_all` step 1: stop admitting writes. Idempotent.
     pub fn freeze(&self) {
-        if !self.frozen.swap(true, Ordering::AcqRel) {
+        if !self.is_frozen() {
+            self.gate.freeze();
             tracing::info!("BlockHandler frozen for handoff");
         }
     }
 
-    /// Reverse `freeze()`. Used by the predecessor's revival path if the
-    /// successor crashes before sending `ALIVE`. Idempotent.
-    pub fn unfreeze(&self) {
-        if self.frozen.swap(false, Ordering::AcqRel) {
+    /// `freeze_all` step 2: `true` once every write admitted before the freeze has completed and the gate is cut, so the WAL gets no more
+    /// appends from this handler. A zero-copy write in flight holds the data file's rotation gate (`zc_inflight_enter`), so a busy gate counts as one
+    /// more in flight.
+    pub fn cut_for_handoff(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        let zc_busy = self.cache.inner().zc_busy();
+        #[cfg(not(all(target_os = "linux", feature = "ublk")))]
+        let zc_busy = false;
+        self.gate.cut(zc_busy)
+    }
+
+    /// Reopen the gate after a handoff that failed. `successor_quiet`: `PREDS_DEAD` was not sent, or the successor was killed and reaped.
+    pub fn unfreeze(&self, successor_quiet: bool) {
+        let was = self.is_frozen();
+        self.gate.unfreeze(successor_quiet);
+        if was && !self.is_frozen() {
             tracing::info!("BlockHandler unfrozen (handoff aborted)");
         }
     }
@@ -1107,17 +1089,11 @@ impl BlockHandler {
     /// the write touches blocks not yet present on SSD.
     pub async fn write(&self, offset: u64, data: &[u8], fua: bool) -> CommandResult<()> {
         let start = Instant::now();
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
         self.check_not_degraded()?;
+        // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
+        // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
+        // this one (`_in_flight`) to complete before the successor may replay the WAL.
+        let _in_flight = self.gate.admit().await;
 
         if self.is_readonly() {
             return Err(CommandError::ReadOnly);
@@ -1201,17 +1177,11 @@ impl BlockHandler {
     /// methods (fallocate on Linux, static buffer fallback elsewhere).
     /// Returns error if the export is readonly.
     pub async fn trim(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
         self.check_not_degraded()?;
+        // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
+        // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
+        // this one (`_in_flight`) to complete before the successor may replay the WAL.
+        let _in_flight = self.gate.admit().await;
         if self.is_readonly() {
             return Err(CommandError::ReadOnly);
         }
@@ -1249,17 +1219,11 @@ impl BlockHandler {
     ///
     /// Returns error if the export is readonly.
     pub async fn write_zeroes(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
         self.check_not_degraded()?;
+        // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
+        // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
+        // this one (`_in_flight`) to complete before the successor may replay the WAL.
+        let _in_flight = self.gate.admit().await;
         if self.is_readonly() {
             return Err(CommandError::ReadOnly);
         }
@@ -1310,16 +1274,7 @@ impl BlockHandler {
     ///
     /// S3 sync happens asynchronously in the background via the sync worker.
     pub fn flush(&self) -> CommandResult<()> {
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
+        // Not a write: it syncs what the gate already admitted, so a frozen handler still flushes (`freeze_all` flushes after its cut).
         self.check_not_degraded()?;
         self.cache.flush().map_err(CommandError::from)
     }
@@ -1406,6 +1361,10 @@ impl BlockHandler {
     /// the async runtime entirely when no S3 traffic is needed.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn pre_write_sync(&self, offset: u64, length: u64) -> Option<CommandResult<ClaimSet>> {
+        // Under the caller's rotation-gate guard (see `cut_for_handoff`): the handoff gate's answer: `None` (take the async path, which waits at the gate) when it admits no write.
+        if !self.gate.admits() {
+            return None;
+        }
         if self.is_readonly() {
             return Some(Err(CommandError::ReadOnly));
         }
@@ -1667,8 +1626,16 @@ impl BlockHandler {
         // the IO loudly (-EIO) than hang the queue.
         const MAX_BACKFILL_RETRIES: usize = 16;
         for attempt in 0..MAX_BACKFILL_RETRIES {
+            // Held (not failed) while the handoff gate is frozen or cut; see `cut_for_handoff` for the re-check under the rotation gate below.
+            // Order: handoff gate first, then claims, so a frozen volume never takes a claim.
+            self.gate.wait_admits().await;
             let claims = self.pre_write(offset, length).await?;
             let gate = self.zc_inflight_enter();
+            // Under the rotation gate just taken (see `cut_for_handoff`): a write the handoff gate refuses never reaches the kernel.
+            if !self.gate.admits() {
+                drop(gate);
+                continue;
+            }
             match self.zc_promote_for_write_with(&gate, offset, length) {
                 Ok(()) => return Ok(ZcWriteHold::new(claims, gate)),
                 Err(CommandError::BlockEvicted) => {

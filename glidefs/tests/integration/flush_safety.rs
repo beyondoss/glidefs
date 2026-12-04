@@ -617,7 +617,7 @@ async fn test_promote_export_already_readwrite() {
         .unwrap();
 
     // Promote should succeed (idempotent no-op)
-    let result = router.promote_export("vm1").await;
+    let result = router.promote_export("vm1", 0, 0).await;
     assert!(
         result.is_ok(),
         "promote on already-writable export should succeed: {:?}",
@@ -643,7 +643,7 @@ async fn test_promote_export_not_found() {
         .await
         .unwrap();
 
-    let result = router.promote_export("nonexistent").await;
+    let result = router.promote_export("nonexistent", 0, 0).await;
     assert!(result.is_err(), "promote on missing export should fail");
     let err = result.unwrap_err().to_string();
     assert!(

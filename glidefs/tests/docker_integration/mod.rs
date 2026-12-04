@@ -931,7 +931,7 @@ impl TestServer {
 
     /// Promote a readonly export to read-write.
     pub async fn promote_export(&self, name: &str) {
-        self.router.promote_export(name).await.unwrap();
+        self.router.promote_export(name, 0, 0).await.unwrap();
     }
 
     /// Resize an export (grow only). Client must reconnect to see new size.
