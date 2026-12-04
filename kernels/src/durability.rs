@@ -349,6 +349,88 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
     }
 }
 
+/// What a replayed WAL record does to its block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Mark the block DIRTY: the record's data is durable (or no power was lost).
+    Dirty,
+    /// Leave the block as the metadata says: the record is a marker, or its data may not have reached the disk.
+    Skip,
+}
+
+pub open spec fn replay_action_spec(is_marker: bool, seq: int, trusted_below: int, power_loss: bool) -> Mark {
+    if is_marker {
+        Mark::Skip
+    } else if !power_loss || seq < trusted_below || cfg!(feature = "mut_h2_today") {
+        Mark::Dirty
+    } else {
+        Mark::Skip
+    }
+}
+
+/// What a WAL record does at replay. A record's entry can be durable while its data is not (a write landing between a FLUSH's data sync and its
+/// WAL sync has its entry made durable by that WAL sync only), and a block marked DIRTY over data that never reached the disk reads zeros where
+/// the store holds an older, durable value. So after a power loss a record marks its block only if a durable marker covers it: every FLUSH
+/// appends a marker `trusted_below = S + 1` after its data sync completed, `S` being the highest sequence assigned before that sync began, so a
+/// record with `seq < trusted_below` had its data written before the sync and is durable. Without a power loss (a handoff's tail replay) every
+/// record marks. `mut_h2_today` marks every record (origin/main).
+/// The row's text: after a power loss a replayed WAL record marks its block DIRTY only when its data is durable (a durable marker covers its
+/// sequence); a marker marks nothing.
+/// Liveness partner (completeness): every record below the highest durable marker marks its block; with no power loss every record does.
+pub fn replay_action(is_marker: bool, seq: u64, trusted_below: u64, power_loss: bool) -> (r: Mark)
+    ensures
+        r == replay_action_spec(is_marker, seq as int, trusted_below as int, power_loss),
+        is_marker ==> r == Mark::Skip,
+        (!is_marker && seq < trusted_below) ==> r == Mark::Dirty,
+        (!is_marker && !power_loss) ==> r == Mark::Dirty,
+        (!is_marker && power_loss && seq >= trusted_below) ==> r == Mark::Skip,
+{
+    if is_marker {
+        Mark::Skip
+    } else if !power_loss || seq < trusted_below || cfg!(feature = "mut_h2_today") {
+        Mark::Dirty
+    } else {
+        Mark::Skip
+    }
+}
+
+pub open spec fn flush_marker_spec(next_seq: int, last_below: int) -> Option<int> {
+    if next_seq > last_below { Some(next_seq) } else { None }
+}
+
+/// The marker a FLUSH appends before it syncs the WAL, taken from the sequence counter read before its data sync began (`next_seq`: every
+/// record with a smaller sequence had its data written by then) and the highest `trusted_below` already appended: `None` when an earlier marker
+/// covers it, so a FLUSH with no new record appends nothing.
+pub fn flush_marker(next_seq: u64, last_below: u64) -> (r: Option<u64>)
+    ensures
+        next_seq > last_below ==> r == Some(next_seq),
+        next_seq <= last_below ==> r is None,
+{
+    if next_seq > last_below { Some(next_seq) } else { None }
+}
+
+/// What a checkpoint syncs before its snapshot names any block DIRTY: a durable DIRTY mark over data that never reached the disk is the same
+/// corruption as an unsynced WAL record's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataPlan {
+    pub active: bool,
+    pub rotated: bool,
+}
+
+pub open spec fn checkpoint_data_plan_spec(rotated_exists: bool, rotated_synced: bool) -> DataPlan {
+    DataPlan { active: !cfg!(feature = "mut_d9_today"), rotated: rotated_exists && !rotated_synced && !cfg!(feature = "mut_d9_today") }
+}
+
+/// The data a checkpoint syncs, between collecting the blocks it names and writing the metadata that names them.
+/// The row's text: a metadata snapshot names a block DIRTY only after the data of every block it names is durable. `mut_d9_today` syncs nothing.
+pub fn checkpoint_data_plan(rotated_exists: bool, rotated_synced: bool) -> (r: DataPlan)
+    ensures
+        r == checkpoint_data_plan_spec(rotated_exists, rotated_synced),
+        r.active == !cfg!(feature = "mut_d9_today"),
+{
+    DataPlan { active: !cfg!(feature = "mut_d9_today"), rotated: rotated_exists && !rotated_synced && !cfg!(feature = "mut_d9_today") }
+}
+
 /// The record format of a WAL file. `V1` is the release before this one's: 20-byte records with no header, read with that release's decoder and
 /// verdict unchanged (a bad record is skipped, nothing counted) and rewritten as `V2` on the first append or truncate. `V2` starts with a header
 /// and carries the sync witness the rows below are about; every row states its guarantee for `V2` records.
@@ -610,6 +692,8 @@ pub struct W {
     pub covered: bool,
     /// The export was neither fenced nor degraded when the write was admitted.
     pub admitted: bool,
+    /// Its sequence number (taken after its data landed, before its WAL entry is appended).
+    pub seq: int,
     /// Its WAL record sits in a file whose rewrite (rename) was durable when it was appended: an unsynced rename can bring the old file back.
     pub swap_ok: bool,
 }
@@ -627,6 +711,12 @@ pub struct G {
     pub degraded: bool,
     /// The WAL was rewritten (renamed) and the directory fsync after it has not succeeded.
     pub swap_pending: bool,
+    /// The next sequence number.
+    pub next_seq: int,
+    /// Every write with a smaller sequence (and not uploaded) has durable data: the highest sequence bound a FLUSH has synced the data files to.
+    pub fl_hw: int,
+    /// The highest `trusted_below` of a durable WAL marker: after a power loss a record below it marks its block, any other does not.
+    pub marker_sync: int,
 }
 
 pub struct Vol {
@@ -637,8 +727,11 @@ pub struct Vol {
 pub enum VEvent {
     /// The guest's write `w` (its descriptor's `op_flags`) arrives.
     Write { w: int, tr: Transport, op_flags: u32 },
-    /// A guest FLUSH completes.
-    Flush,
+    /// A guest FLUSH syncs the data files (and the directory), reading the sequence counter first.
+    FlushData,
+    /// That FLUSH appends its marker `s` and syncs the WAL, then is acknowledged: it covers the writes with a smaller sequence. Writes may land
+    /// between the two.
+    FlushWal { s: int },
     Rotate,
     /// The upload of the rotated file finishes: the manifest names its blocks and the file is deleted.
     UploadDone,
@@ -655,8 +748,13 @@ pub enum VEvent {
     WalSwapSync,
 }
 
-pub open spec fn durable(x: W) -> bool {
-    x.data_sync && x.ent_ok && x.swap_ok && (x.wal_sync || x.meta)
+/// Whether recovery replays the WAL record of `x` (`replay_action`): after a power loss, only below a durable marker.
+pub open spec fn replayed(g: G, x: W) -> bool {
+    replay_action_spec(false, x.seq, g.marker_sync, true) == Mark::Dirty
+}
+
+pub open spec fn durable(g: G, x: W) -> bool {
+    x.data_sync && x.ent_ok && x.swap_ok && ((x.wal_sync && replayed(g, x)) || x.meta)
 }
 
 pub open spec fn pending(g: G) -> bool {
@@ -695,20 +793,42 @@ pub open spec fn flush_g(g: G, p: FlushPlan) -> G {
     G { rotated_synced: g.rotated_synced || p.sync_rotated, dir_synced: if p.sync_dir { g.dir_epoch } else { g.dir_synced }, ..g }
 }
 
-/// A completed FLUSH on one write.
-pub open spec fn flush_w(x: W, p: FlushPlan) -> W {
+/// A FLUSH's data phase on the globals: the plan's syncs, taken with the sequence counter `s` read before them.
+pub open spec fn fdata_g(g: G, s: int) -> G {
+    let g1 = flush_g(g, plan_of(g));
+    G { fl_hw: if s > g.fl_hw { s } else { g.fl_hw }, ..g1 }
+}
+
+/// ... on one write.
+pub open spec fn fdata_w(x: W, p: FlushPlan) -> W {
     if !x.live {
         x
     } else {
         W {
             data_sync: x.data_sync || (if x.loc == Loc::Active { p.sync_active } else if x.loc == Loc::Rotated { p.sync_rotated } else { false }),
-            wal_sync: x.wal_sync || (p.sync_wal && x.wal_app),
             ent_ok: x.ent_ok || p.sync_dir,
             meta: x.meta || (p.sync_dir && x.meta_pend),
-            covered: true,
             ..x
         }
     }
+}
+
+/// A FLUSH's WAL phase on the globals: its marker `s` is durable with the WAL sync.
+pub open spec fn fwal_g(g: G, s: int) -> G {
+    G { marker_sync: if s > g.marker_sync { s } else { g.marker_sync }, ..g }
+}
+
+/// ... on one write: every entry appended so far is made durable, and the writes below `s` are covered.
+pub open spec fn fwal_w(x: W, p: FlushPlan, s: int) -> W {
+    if !x.live {
+        x
+    } else {
+        W { wal_sync: x.wal_sync || (p.sync_wal && x.wal_app), covered: x.covered || x.seq < s, ..x }
+    }
+}
+
+pub open spec fn ckpt_plan_of(g: G) -> DataPlan {
+    checkpoint_data_plan_spec(g.rotated, g.rotated_synced)
 }
 
 pub open spec fn fresh_w(g: G, op_flags: u32) -> W {
@@ -724,6 +844,7 @@ pub open spec fn fresh_w(g: G, op_flags: u32) -> W {
         covered: guest_wants_fua(op_flags),
         admitted: !g.fenced && !g.degraded,
         swap_ok: !g.swap_pending,
+        seq: g.next_seq,
     }
 }
 
@@ -734,6 +855,15 @@ pub open spec fn g_after_checkpoint_rename(g: G) -> G {
 pub open spec fn g_after_checkpoint_sync(g: G, dir_ok: bool) -> G {
     let g1 = g_after_checkpoint_rename(g);
     if dir_ok { G { dir_synced: g1.dir_epoch, ..g1 } } else { g1 }
+}
+
+/// The globals after a checkpoint: it syncs the data it names (`checkpoint_data_plan`), renames the snapshot, and a truncate takes the WAL's
+/// markers with it.
+pub open spec fn g_after_checkpoint(g: G, dir_ok: bool, quiet: bool, handoff: bool) -> G {
+    let cp = ckpt_plan_of(g);
+    let g0 = G { rotated_synced: g.rotated_synced || cp.rotated, ..g };
+    let g2 = g_after_checkpoint_sync(g0, dir_ok);
+    if truncates(g, dir_ok, quiet, handoff) { G { marker_sync: 0, ..g2 } } else { g2 }
 }
 
 pub open spec fn truncates(g: G, dir_ok: bool, quiet: bool, handoff: bool) -> bool {
@@ -758,12 +888,16 @@ pub open spec fn recover_plan_of(g: G) -> RecoverPlan {
 
 pub open spec fn gstep(g: G, e: VEvent) -> G {
     match e {
-        VEvent::Write { w, tr, op_flags } => if sync_after_of(admit_spec(facts_of(g, tr, op_flags))) { flush_g(g, plan_of(g)) } else { g },
-        VEvent::Flush => flush_g(g, plan_of(g)),
+        VEvent::Write { w, tr, op_flags } => {
+            let g1 = G { next_seq: g.next_seq + 1, ..g };
+            if sync_after_of(admit_spec(facts_of(g, tr, op_flags))) { fwal_g(fdata_g(g1, g1.next_seq), g1.next_seq) } else { g1 }
+        },
+        VEvent::FlushData => fdata_g(g, g.next_seq),
+        VEvent::FlushWal { s } => fwal_g(g, s),
         VEvent::Rotate => G { rotated: true, rotated_synced: false, dir_epoch: g.dir_epoch + 1, ..g },
         VEvent::UploadDone => G { rotated: false, rotated_synced: false, ..g },
-        VEvent::Checkpoint { dir_ok, quiet, handoff } => g_after_checkpoint_sync(g, dir_ok),
-        VEvent::Crash => G { dir_synced: g.dir_epoch, swap_pending: false, ..g },
+        VEvent::Checkpoint { dir_ok, quiet, handoff } => g_after_checkpoint(g, dir_ok, quiet, handoff),
+        VEvent::Crash => G { dir_synced: g.dir_epoch, swap_pending: false, fl_hw: 0, ..g },
         VEvent::Recover => {
             let p = recover_plan_of(g);
             G {
@@ -785,21 +919,24 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
         VEvent::Write { w, tr, op_flags } => {
             let sa = sync_after_of(admit_spec(facts_of(g, tr, op_flags)));
             let x1 = if i == w { fresh_w(g, op_flags) } else { x };
-            if sa { flush_w(x1, plan_of(g)) } else { x1 }
+            if sa { fwal_w(fdata_w(x1, plan_of(g)), plan_of(g), g.next_seq + 1) } else { x1 }
         },
-        VEvent::Flush => flush_w(x, plan_of(g)),
+        VEvent::FlushData => fdata_w(x, plan_of(g)),
+        VEvent::FlushWal { s } => fwal_w(x, plan_of(g), s),
         VEvent::Rotate => if x.live && x.loc == Loc::Active { W { loc: Loc::Rotated, ..x } } else { x },
         VEvent::UploadDone => if x.live && x.loc == Loc::Rotated { W { loc: Loc::Uploaded, ..x } } else { x },
         VEvent::Checkpoint { dir_ok, quiet, handoff } => {
             if !x.live || x.loc == Loc::Uploaded {
                 x
             } else {
-                let x1 = W { meta_pend: true, meta: x.meta || dir_ok, ent_ok: x.ent_ok || dir_ok, ..x };
+                let cp = ckpt_plan_of(g);
+                let xd = W { data_sync: x.data_sync || (if x.loc == Loc::Active { cp.active } else { cp.rotated }), ..x };
+                let x1 = W { meta_pend: true, meta: xd.meta || dir_ok, ent_ok: xd.ent_ok || dir_ok, ..xd };
                 if truncates(g, dir_ok, quiet, handoff) { W { wal_app: false, wal_sync: false, ..x1 } } else { x1 }
             }
         },
         VEvent::Crash => {
-            if x.live && (x.loc == Loc::Uploaded || durable(x)) {
+            if x.live && (x.loc == Loc::Uploaded || durable(g, x)) {
                 W { wal_app: x.wal_sync, meta_pend: x.meta, ..x }
             } else {
                 W { live: false, ..x }
@@ -834,6 +971,7 @@ pub open spec fn enabled(v: Vol, e: VEvent) -> bool {
         VEvent::Write { w, tr, op_flags } => !(v.ws)(w).live && admitted(v.g, tr, op_flags) && swap_gate_spec(true, !v.g.swap_pending) == SwapGate::Append,
         VEvent::Rotate => !v.g.rotated,
         VEvent::UploadDone => v.g.rotated,
+        VEvent::FlushWal { s } => s <= v.g.fl_hw,
         _ => true,
     }
 }
@@ -842,7 +980,7 @@ pub open spec fn enabled(v: Vol, e: VEvent) -> bool {
 pub open spec fn inv_w(g: G, x: W) -> bool {
     &&& x.covered ==> x.live
     &&& x.live ==> {
-        &&& x.covered ==> (x.loc == Loc::Uploaded || durable(x))
+        &&& x.covered ==> (x.loc == Loc::Uploaded || durable(g, x))
         &&& x.loc != Loc::Uploaded ==> (x.wal_app || x.meta_pend || x.meta)
         &&& x.wal_sync ==> x.wal_app
         &&& (x.loc != Loc::Uploaded && x.meta_pend && !pending(g)) ==> x.meta
@@ -851,17 +989,28 @@ pub open spec fn inv_w(g: G, x: W) -> bool {
         &&& x.loc == Loc::Rotated ==> g.rotated
         &&& x.admitted
         &&& x.swap_ok
+        // The corruption the crash harness found (H-2): a durable mark over data that never reached the disk. A mark recovery acts on (a
+        // snapshot that names the block, a WAL record it replays) has durable data; every write below a FLUSH's sequence bound has.
+        &&& (x.loc != Loc::Uploaded && x.meta_pend) ==> x.data_sync
+        &&& (x.loc != Loc::Uploaded && x.wal_sync && replayed(g, x)) ==> x.data_sync
+        &&& (x.loc != Loc::Uploaded && x.seq < g.marker_sync) ==> x.data_sync
+        &&& (x.loc != Loc::Uploaded && x.seq < g.fl_hw) ==> (x.data_sync && x.ent_ok && (x.wal_app || x.meta))
+        &&& 0 <= x.seq < g.next_seq
     }
 }
 
 pub open spec fn inv(v: Vol) -> bool {
     &&& v.g.dir_synced <= v.g.dir_epoch
+    &&& 0 <= v.g.fl_hw <= v.g.next_seq
+    &&& 0 <= v.g.marker_sync <= v.g.next_seq
     &&& forall|i: int| #[trigger] inv_w(v.g, (v.ws)(i))
 }
 
 /// A volume nothing was written to.
 pub open spec fn fresh(v: Vol) -> bool {
     &&& v.g.dir_synced <= v.g.dir_epoch
+    &&& 0 <= v.g.fl_hw <= v.g.next_seq
+    &&& 0 <= v.g.marker_sync <= v.g.next_seq
     &&& forall|i: int| !(#[trigger] (v.ws)(i)).live && !(v.ws)(i).covered
 }
 
@@ -873,10 +1022,12 @@ pub proof fn lemma_a_fresh_volume_is_in_the_invariant(v: Vol)
 {
 }
 
-pub proof fn lemma_every_event_keeps_the_invariant(v: Vol, e: VEvent)
+#[verifier::rlimit(100)]
+pub proof fn lemma_a_write_keeps_the_invariant(v: Vol, e: VEvent)
     requires
         inv(v),
         enabled(v, e),
+        e is Write,
     ensures
         inv(vstep(v, e)),
 {
@@ -886,6 +1037,113 @@ pub proof fn lemma_every_event_keeps_the_invariant(v: Vol, e: VEvent)
         let x = (v.ws)(i);
         assert(inv_w(g, x));
         assert((n.ws)(i) == wstep(g, e, i, x));
+    }
+}
+
+#[verifier::rlimit(100)]
+pub proof fn lemma_a_flush_data_keeps_the_invariant(v: Vol, e: VEvent)
+    requires
+        inv(v),
+        enabled(v, e),
+        e is FlushData,
+    ensures
+        inv(vstep(v, e)),
+{
+    let g = v.g;
+    let n = vstep(v, e);
+    assert forall|i: int| #[trigger] inv_w(n.g, (n.ws)(i)) by {
+        let x = (v.ws)(i);
+        assert(inv_w(g, x));
+        assert((n.ws)(i) == wstep(g, e, i, x));
+    }
+}
+
+#[verifier::rlimit(100)]
+pub proof fn lemma_a_flush_wal_keeps_the_invariant(v: Vol, e: VEvent)
+    requires
+        inv(v),
+        enabled(v, e),
+        e is FlushWal,
+    ensures
+        inv(vstep(v, e)),
+{
+    let g = v.g;
+    let n = vstep(v, e);
+    assert forall|i: int| #[trigger] inv_w(n.g, (n.ws)(i)) by {
+        let x = (v.ws)(i);
+        assert(inv_w(g, x));
+        assert((n.ws)(i) == wstep(g, e, i, x));
+    }
+}
+
+#[verifier::rlimit(100)]
+pub proof fn lemma_a_checkpoint_keeps_the_invariant(v: Vol, e: VEvent)
+    requires
+        inv(v),
+        enabled(v, e),
+        e is Checkpoint,
+    ensures
+        inv(vstep(v, e)),
+{
+    let g = v.g;
+    let n = vstep(v, e);
+    assert forall|i: int| #[trigger] inv_w(n.g, (n.ws)(i)) by {
+        let x = (v.ws)(i);
+        assert(inv_w(g, x));
+        assert((n.ws)(i) == wstep(g, e, i, x));
+    }
+}
+
+#[verifier::rlimit(100)]
+pub proof fn lemma_a_crash_keeps_the_invariant(v: Vol, e: VEvent)
+    requires
+        inv(v),
+        enabled(v, e),
+        e is Crash,
+    ensures
+        inv(vstep(v, e)),
+{
+    let g = v.g;
+    let n = vstep(v, e);
+    assert forall|i: int| #[trigger] inv_w(n.g, (n.ws)(i)) by {
+        let x = (v.ws)(i);
+        assert(inv_w(g, x));
+        assert((n.ws)(i) == wstep(g, e, i, x));
+    }
+}
+
+#[verifier::rlimit(100)]
+pub proof fn lemma_the_other_events_keep_the_invariant(v: Vol, e: VEvent)
+    requires
+        inv(v),
+        enabled(v, e),
+        !(e is Write) && !(e is FlushData) && !(e is FlushWal) && !(e is Checkpoint) && !(e is Crash),
+    ensures
+        inv(vstep(v, e)),
+{
+    let g = v.g;
+    let n = vstep(v, e);
+    assert forall|i: int| #[trigger] inv_w(n.g, (n.ws)(i)) by {
+        let x = (v.ws)(i);
+        assert(inv_w(g, x));
+        assert((n.ws)(i) == wstep(g, e, i, x));
+    }
+}
+
+pub proof fn lemma_every_event_keeps_the_invariant(v: Vol, e: VEvent)
+    requires
+        inv(v),
+        enabled(v, e),
+    ensures
+        inv(vstep(v, e)),
+{
+    match e {
+        VEvent::Write { .. } => lemma_a_write_keeps_the_invariant(v, e),
+        VEvent::FlushData => lemma_a_flush_data_keeps_the_invariant(v, e),
+        VEvent::FlushWal { .. } => lemma_a_flush_wal_keeps_the_invariant(v, e),
+        VEvent::Checkpoint { .. } => lemma_a_checkpoint_keeps_the_invariant(v, e),
+        VEvent::Crash => lemma_a_crash_keeps_the_invariant(v, e),
+        _ => lemma_the_other_events_keep_the_invariant(v, e),
     }
 }
 

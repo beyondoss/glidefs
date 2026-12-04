@@ -1706,7 +1706,11 @@ impl CacheInner {
     /// snapshot. Reading it after (as this once did) persisted a sequence newer
     /// than the state it described, and `Wal::replay` then dropped the entry
     /// of a block dirtied in between.
-    pub(super) fn save_block_states(&self) -> Result<(u64, u64), CacheError> {
+    ///
+    /// The data of every block the snapshot names is made durable first (`durability::checkpoint_data_plan`), after the blocks are collected: a
+    /// durable DIRTY mark over data that never reached the disk reads zeros where the store holds an older value (H-2). `data_lock_wait` bounds
+    /// the wait for the data file's lock (a caller that holds the WAL guard must not block behind a queued writer); `None` waits.
+    pub(super) fn save_block_states(&self, data_lock_wait: Option<std::time::Duration>) -> Result<(u64, u64), CacheError> {
         let covered_seq = self.sequence.current();
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.config.metadata_path();
@@ -1751,6 +1755,11 @@ impl CacheInner {
         let entry_count = entries.len() as u64;
         #[cfg(feature = "test-utils")]
         self.sync_gate(FlushStep::MetadataAfterEntries);
+        if let Err(e) = self.sync_data_for_snapshot(data_lock_wait) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CacheError::Io(e));
+        }
         write_hashed!(&entry_count.to_le_bytes());
 
         for (idx, state) in &entries {
@@ -1793,6 +1802,32 @@ impl CacheInner {
         Ok((covered_seq, rename_epoch))
     }
 
+    /// Sync the data files a snapshot's blocks live in, as `durability::checkpoint_data_plan` says.
+    pub(super) fn sync_data_for_snapshot(&self, wait: Option<std::time::Duration>) -> std::io::Result<()> {
+        let df = match wait {
+            None => Some(self.data_file.read()),
+            Some(d) => self.data_file.try_read_for(d),
+        };
+        let Some(df) = df else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the data file is busy: the checkpoint retries",
+            ));
+        };
+        let rotated = self.flushing_file.lock().clone();
+        let plan = glidefs_kernels::durability::checkpoint_data_plan(rotated.is_some(), self.rotated_synced.load(Ordering::Acquire));
+        if plan.active {
+            df.sync_all()?;
+        }
+        if plan.rotated {
+            if let Some(rotated) = &rotated {
+                rotated.sync_all()?;
+                self.rotated_synced.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
     /// fsync the cache directory and record that every directory change up to `epoch` is durable.
     pub(super) fn sync_cache_dir(&self, epoch: u64) -> std::io::Result<()> {
         #[cfg(test)]
@@ -1808,7 +1843,7 @@ impl CacheInner {
     /// Persist block states and presence.
     pub(super) fn save_metadata(&self) -> Result<(), CacheError> {
         let _ck = self.ckpt_lock.lock();
-        let (_, rename_epoch) = self.save_block_states()?;
+        let (_, rename_epoch) = self.save_block_states(None)?;
         if self.dir_synced_epoch.load(Ordering::Acquire) < rename_epoch {
             return Err(CacheError::Io(std::io::Error::other("metadata rename not yet durable: directory fsync failed")));
         }

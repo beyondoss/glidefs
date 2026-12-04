@@ -117,6 +117,10 @@ mut_d5b_today = []
 mut_d5c_today = []
 # An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
 mut_d5d_today = []
+# A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
+mut_h2_today = []
+# A checkpoint names blocks DIRTY before syncing their data.
+mut_d9_today = []
 # A checkpoint truncates the WAL though its directory fsync failed.
 mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.

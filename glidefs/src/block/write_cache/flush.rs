@@ -304,6 +304,11 @@ impl WriteCache<Active> {
             dir_epoch,
             self.inner.dir_synced_epoch.load(Ordering::Acquire),
         );
+        // The sequence counter, read BEFORE the data syncs begin: every record with a sequence up to it had its data written already (a
+        // write takes its sequence number after its data landed), so the syncs below make that data durable. The WAL sync below makes
+        // durable every entry appended by then, including a write's that landed after these syncs began and whose data is not durable (H-2):
+        // the marker tells recovery which records it may trust (`durability::replay_action`).
+        let next_seq = self.inner.sequence.current() + 1;
         if plan.sync_active {
             df.sync_all()?;
         }
@@ -314,6 +319,7 @@ impl WriteCache<Active> {
             }
         }
         if plan.sync_wal {
+            self.inner.wal.append_marker(next_seq)?;
             self.inner.wal.sync()?;
         }
         if plan.sync_dir {
@@ -808,7 +814,7 @@ impl WriteCache<Active> {
             if handoff_active() {
                 // Always save the block-state metadata file — it's the canonical record of what's PRESENT/DIRTY/SYNCING. The WAL stays
                 // (the successor's `replay_wal_tail` reads the WAL the predecessor is appending to).
-                inner.save_block_states()?;
+                inner.save_block_states(None)?;
                 debug!("checkpoint: skipping WAL truncate (handoff in progress)");
                 return Ok(());
             }
@@ -821,7 +827,11 @@ impl WriteCache<Active> {
                 inner.wal.exclusive_then_truncate(
                     || {
                         let before = inner.wal.len()?;
-                        let (_, rename_epoch) = inner.save_block_states().map_err(std::io::Error::other)?;
+                        // Under the WAL guard the data file is taken with a bound: a queued rotation or materialization writer would otherwise wait on
+                        // appenders that wait on this guard. Contended, the checkpoint fails and retries on its timer.
+                        let (_, rename_epoch) = inner
+                            .save_block_states(Some(std::time::Duration::from_millis(100)))
+                            .map_err(std::io::Error::other)?;
                         state.set((rename_epoch, inner.wal.len()? == before));
                         Ok(())
                     },
@@ -846,7 +856,7 @@ impl WriteCache<Active> {
                 return Ok(());
             }
 
-            let (covered_seq, rename_epoch) = inner.save_block_states()?;
+            let (covered_seq, rename_epoch) = inner.save_block_states(None)?;
 
             #[cfg(feature = "test-utils")]
             inner.sync_gate(super::inner::FlushStep::CheckpointAfterSnapshot);

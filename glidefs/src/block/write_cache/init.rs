@@ -49,7 +49,7 @@ impl WriteCache<Initializing> {
         // in the active file (even zeros). Safe: already-DIRTY blocks from the
         // metadata are skipped (idempotent state transitions).
         let wal_min_seq = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
-        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq) {
+        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, true) {
             Ok(replay) => {
                 if !replay.entries.is_empty() {
                     info!(
@@ -67,9 +67,10 @@ impl WriteCache<Initializing> {
             }
         };
         // Torn tail records dropped: the counted warning.
-        let recovery_warning_count: u64 = replay.torn_tails;
+        let recovery_warning_count: u64 = replay.torn_tails + replay.untrusted_records;
         let wal_entries = &replay.entries;
-        let max_wal_seq_seen = wal_entries.iter().map(|e| e.sequence).max().unwrap_or(0);
+        // Every intact record counts, trusted or not: the sequence counter restarts above all of them.
+        let max_wal_seq_seen = replay.max_seq_seen;
 
         // One decision for the whole recovery (`durability::recover_plan`): refuse a corrupt WAL, copy back and sync before unlinking the
         // flushing file, the sequence counter's start.
@@ -144,6 +145,12 @@ impl WriteCache<Initializing> {
             let mut records = Vec::new();
             for entry in wal_entries {
                 serialize_entry(&mut records, entry.block_index, entry.sequence);
+            }
+            // The kept entries are the ones recovery trusts (below a durable marker, or from a previous release's WAL, whose rule this is), and
+            // their data is made durable now: the rewrite carries a marker over them, so a crash before the next checkpoint trusts them again.
+            if let Some(kept_max) = wal_entries.iter().map(|e| e.sequence).max() {
+                data_file.sync_all()?;
+                serialize_entry(&mut records, crate::block::wal::MARKER_BLOCK, kept_max + 1);
             }
             crate::block::wal::seal_records_without_witness(&mut records);
             let mut buf = crate::block::wal::WAL_HEADER.to_vec();

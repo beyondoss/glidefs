@@ -51,7 +51,17 @@ pub struct Replay {
     pub torn_tails: u64,
     /// Bad records a completed WAL sync covered: the open must refuse (`durability::recover_plan`).
     pub corrupt_records: u64,
+    /// Intact records after a power loss that no durable marker covers: their data may not have reached the disk, so they mark no block
+    /// (`durability::replay_action`).
+    pub untrusted_records: u64,
+    /// The highest sequence among every intact record (markers' bound excluded): the sequence counter restarts above it.
+    pub max_seq_seen: u64,
+    /// The highest `trusted_below` among the intact markers: the sequences below it are covered.
+    pub trusted_below: u64,
 }
+
+/// The `block_index` of a marker record: a marker names no block; its `sequence` field is the `trusted_below` bound.
+pub const MARKER_BLOCK: u64 = u64::MAX;
 
 /// Corrupt (covered, bad-CRC) WAL records seen by any replay in this process: a counted error, never a silent skip.
 pub static CORRUPT_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -108,6 +118,14 @@ fn seal_record(rec: &mut [u8], session: u32, started: u32, done: u32) {
     rec[32..36].copy_from_slice(&crc.to_le_bytes());
 }
 
+/// What one read of a V2 record found.
+enum Entry {
+    Eof,
+    Intact(Intact),
+    /// A complete record that fails its CRC; `zero` when it is all zero bytes (a hole).
+    Bad { zero: bool },
+}
+
 /// An intact record read back.
 struct Intact {
     entry: WalEntry,
@@ -140,6 +158,8 @@ pub struct Wal {
     _lockfile: File,
     /// RwLock: read = append (concurrent), write = truncate (exclusive).
     guard: RwLock<()>,
+    /// The highest `trusted_below` this open appended since the WAL was last emptied (reset under the write guard, with the markers it empties).
+    marker_below: std::sync::atomic::AtomicU64,
     /// Names this open: the records it appends carry it, so counters of different opens are never compared.
     session: u32,
     /// WAL syncs begun and completed by this open. A sync is counted as begun under the write guard, so no append samples the counters
@@ -300,6 +320,7 @@ impl Wal {
             format_v2: std::sync::atomic::AtomicBool::new(format == glidefs_kernels::durability::WalFormat::V2),
             rewrote: std::sync::atomic::AtomicBool::new(false),
             swap_dir_synced: std::sync::atomic::AtomicBool::new(false),
+            marker_below: std::sync::atomic::AtomicU64::new(0),
             _lockfile: lockfile,
             guard: RwLock::new(()),
             session: {
@@ -381,6 +402,7 @@ impl Wal {
     /// Empty the WAL (under the write guard): V2 keeps its header; a V1 file (its entries covered by whatever the caller persisted) becomes an
     /// empty V2 file.
     fn reset_locked(&self) -> io::Result<()> {
+        self.marker_below.store(0, std::sync::atomic::Ordering::Release);
         if self.is_v2() {
             // SAFETY: `fd` is a valid open descriptor; appends are excluded by the caller's write guard.
             if unsafe { libc::ftruncate(self.fd(), WAL_HEADER_BYTES as libc::off_t) } != 0 {
@@ -413,7 +435,13 @@ impl Wal {
         if buf.is_empty() {
             return Ok(());
         }
-        debug_assert_eq!(buf.len() % WAL_RECORD_BYTES, 0, "a batch is whole records");
+        self.prepare_append()?;
+        let _guard = self.guard.read();
+        self.write_sealed_locked(buf)
+    }
+
+    /// What an append waits for before it takes the read guard: a previous release's WAL rewritten as V2, and the rewrite's rename durable.
+    fn prepare_append(&self) -> io::Result<()> {
         use glidefs_kernels::durability::{SwapGate, wal_append_gate};
         if !self.is_v2() {
             let _w = self.guard.write();
@@ -430,7 +458,12 @@ impl Wal {
                 self.sync_parent_dir()?;
             }
         }
-        let _guard = self.guard.read();
+        Ok(())
+    }
+
+    /// Seal and write whole records, under the read guard the caller holds.
+    fn write_sealed_locked(&self, buf: &mut [u8]) -> io::Result<()> {
+        debug_assert_eq!(buf.len() % WAL_RECORD_BYTES, 0, "a batch is whole records");
         // Sampled under the read guard: `sync` counts itself as begun under the write guard, so no sync begins between this sample and the
         // write below.
         let started = self.syncs_started.load(std::sync::atomic::Ordering::Acquire);
@@ -446,7 +479,7 @@ impl Wal {
         // small buffers (< page size) should never short-write.
         // SAFETY: `self.fd` is a valid open O_APPEND descriptor owned by
         // `Wal` for its entire lifetime (closed only in `Drop`). The read
-        // guard taken above excludes concurrent `truncate`. `buf`/`buf.len()`
+        // guard the caller holds excludes concurrent `truncate`. `buf`/`buf.len()`
         // describe a live, initialized slice; the kernel only reads from it.
         let written =
             unsafe { libc::write(self.fd(), buf.as_ptr() as *const libc::c_void, buf.len()) };
@@ -462,6 +495,24 @@ impl Wal {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Append a FLUSH's marker: every record with a sequence below `next_seq` had its data written before the data sync this FLUSH has just
+    /// completed, so recovery may trust those records (`durability::replay_action`). `durability::flush_marker` decides under the read guard
+    /// (an emptying of the WAL cannot fall between the decision and the append) and appends nothing when an earlier marker already covers it.
+    /// Call it after the data syncs, before [`sync`](Self::sync).
+    pub fn append_marker(&self, next_seq: u64) -> io::Result<()> {
+        use glidefs_kernels::durability::flush_marker;
+        self.prepare_append()?;
+        let _guard = self.guard.read();
+        let Some(below) = flush_marker(next_seq, self.marker_below.load(std::sync::atomic::Ordering::Acquire)) else {
+            return Ok(());
+        };
+        let mut rec = Vec::with_capacity(WAL_RECORD_BYTES);
+        serialize_entry(&mut rec, MARKER_BLOCK, below);
+        self.write_sealed_locked(&mut rec)?;
+        self.marker_below.fetch_max(below, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -560,7 +611,8 @@ impl Wal {
     /// Returns `Ok(vec![])` if the file does not exist. A torn last record is discarded; a record that fails its CRC with more of the file
     /// after it is an error (`replay_outcome`).
     pub fn replay(path: &Path, min_sequence: u64) -> io::Result<Vec<WalEntry>> {
-        let outcome = Self::replay_outcome(path, min_sequence)?;
+        // No power loss between the writes and this replay (a handoff's tail replay): every intact record marks its block.
+        let outcome = Self::replay_outcome(path, min_sequence, false)?;
         if outcome.corrupt_records > 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -578,8 +630,11 @@ impl Wal {
     /// A bad record is covered when a later intact record of the same session as the first intact record after it saw more syncs completed
     /// than that first record saw started (`durability::lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one`). A
     /// WAL without the V2 header is a previous release's: `v1::replay_outcome`.
-    pub fn replay_outcome(path: &Path, min_sequence: u64) -> io::Result<Replay> {
-        use glidefs_kernels::durability::{Record, Tally, wal_record_verdict};
+    ///
+    /// `power_loss` is whether the process may have died with a power loss (an open): then a record marks its block only when a durable marker
+    /// covers it (`durability::replay_action`), because a WAL sync can make a record's entry durable while its data is not.
+    pub fn replay_outcome(path: &Path, min_sequence: u64, power_loss: bool) -> io::Result<Replay> {
+        use glidefs_kernels::durability::{Mark, Record, Tally, replay_action, wal_record_verdict};
         use std::collections::HashMap;
         let mut out = Replay::default();
         let mut file = match File::open(path) {
@@ -600,11 +655,16 @@ impl Wal {
 
         // Every record, in file order: intact (with its counters) or bad (complete or short).
         let mut slots: Vec<(bool, Option<Intact>)> = Vec::new();
+        // What a bad record looked like, by index into `slots` (a diagnosis aid: a page-sized hole of zeros and a garbled record read differently).
+        let mut bad_zero: HashMap<usize, bool> = HashMap::new();
         loop {
             match Self::read_entry(&mut reader) {
-                Ok(Some(rec)) => slots.push((true, Some(rec))),
-                Ok(None) => break, // clean EOF
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => slots.push((true, None)),
+                Ok(Entry::Intact(rec)) => slots.push((true, Some(rec))),
+                Ok(Entry::Eof) => break,
+                Ok(Entry::Bad { zero }) => {
+                    bad_zero.insert(slots.len(), zero);
+                    slots.push((true, None));
+                }
                 // A short record is the torn tail; any other read error (EIO) is not: it must not silently drop the entries after it.
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     slots.push((false, None));
@@ -619,6 +679,7 @@ impl Wal {
         let mut verdicts = vec![Record::Accept; slots.len()];
         let mut best_done: HashMap<u32, u32> = HashMap::new();
         let mut first_after: Option<(u32, u32)> = None; // (session, started)
+        let mut corrupt_at: Vec<(usize, Option<u32>, Option<u32>)> = Vec::new();
         for (i, (complete, intact)) in slots.iter().enumerate().rev() {
             let (ref_started, witness_done) = match (intact, first_after) {
                 (Some(_), _) | (None, None) => (None, None),
@@ -627,6 +688,9 @@ impl Wal {
             let judged = wal_record_verdict(*complete, intact.is_some(), ref_started, witness_done, tally);
             tally = judged.tally;
             verdicts[i] = judged.record;
+            if judged.record == Record::Corrupt {
+                corrupt_at.push((i, ref_started, witness_done));
+            }
             if let Some(rec) = intact {
                 best_done.entry(rec.session).and_modify(|d| *d = (*d).max(rec.done)).or_insert(rec.done);
                 first_after = Some((rec.session, rec.started));
@@ -636,20 +700,56 @@ impl Wal {
         out.corrupt_records = tally.corrupt;
         if tally.corrupt > 0 {
             CORRUPT_RECORDS.fetch_add(tally.corrupt, std::sync::atomic::Ordering::Relaxed);
+            // Where the covered bad records are and what they hold: the first run's byte range, whether it is all zeros (a hole) and the witness
+            // counters, so a refusal can be told from a hole in synced data and from a garbled record.
+            corrupt_at.sort_unstable();
+            let first = corrupt_at.first().copied();
+            let last = corrupt_at.last().copied();
+            let zero_records = corrupt_at.iter().filter(|(i, _, _)| bad_zero.get(i).copied().unwrap_or(false)).count();
             tracing::error!(
                 corrupt = tally.corrupt,
+                first_offset = first.map(|(i, _, _)| WAL_HEADER_BYTES + i * WAL_RECORD_BYTES),
+                last_offset = last.map(|(i, _, _)| WAL_HEADER_BYTES + i * WAL_RECORD_BYTES),
+                zero_records,
+                ref_started = ?first.and_then(|(_, s, _)| s),
+                witness_done = ?first.and_then(|(_, _, d)| d),
+                records = slots.len(),
                 "WAL record with a bad CRC that a completed sync covered: it may hold an acknowledged write"
             );
         }
         if tally.torn_tails > 0 {
             tracing::warn!(torn = tally.torn_tails, "WAL replay dropped bad records no completed sync covered");
         }
-        for ((_, intact), verdict) in slots.into_iter().zip(verdicts) {
-            if let (Record::Accept, Some(rec)) = (verdict, intact) {
-                if rec.entry.sequence > min_sequence {
-                    out.entries.push(rec.entry);
-                }
+        let intact: Vec<Intact> = slots
+            .into_iter()
+            .zip(verdicts)
+            .filter_map(|((_, intact), verdict)| if verdict == Record::Accept { intact } else { None })
+            .collect();
+        out.trusted_below = intact
+            .iter()
+            .filter(|r| r.entry.block_index == MARKER_BLOCK)
+            .map(|r| r.entry.sequence)
+            .max()
+            .unwrap_or(0);
+        for rec in intact {
+            let is_marker = rec.entry.block_index == MARKER_BLOCK;
+            if !is_marker {
+                out.max_seq_seen = out.max_seq_seen.max(rec.entry.sequence);
             }
+            if is_marker || rec.entry.sequence <= min_sequence {
+                continue;
+            }
+            match replay_action(false, rec.entry.sequence, out.trusted_below, power_loss) {
+                Mark::Dirty => out.entries.push(rec.entry),
+                Mark::Skip => out.untrusted_records += 1,
+            }
+        }
+        if out.untrusted_records > 0 {
+            tracing::warn!(
+                untrusted = out.untrusted_records,
+                trusted_below = out.trusted_below,
+                "WAL replay ignored records no durable marker covers: their data may not have reached the disk"
+            );
         }
         Ok(out)
     }
@@ -659,7 +759,7 @@ impl Wal {
     /// - `Ok(None)` on clean EOF (zero bytes remaining)
     /// - `Err(InvalidData)` on a CRC mismatch (the stride is fixed, so the next record is aligned)
     /// - `Err(UnexpectedEof)` on a short record
-    fn read_entry(reader: &mut impl Read) -> io::Result<Option<Intact>> {
+    fn read_entry(reader: &mut impl Read) -> io::Result<Entry> {
         let mut rec = [0u8; WAL_RECORD_BYTES];
         let mut got = 0;
         while got < rec.len() {
@@ -670,7 +770,7 @@ impl Wal {
             got += n;
         }
         if got == 0 {
-            return Ok(None);
+            return Ok(Entry::Eof);
         }
         if got < rec.len() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short WAL record"));
@@ -679,11 +779,11 @@ impl Wal {
         hasher.update(&rec[..32]);
         let stored = u32::from_le_bytes(rec[32..36].try_into().unwrap());
         if stored != hasher.finalize() as u32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL record CRC mismatch"));
+            return Ok(Entry::Bad { zero: rec.iter().all(|&b| b == 0) });
         }
         let u32_at = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(rec[o..o + 8].try_into().unwrap());
-        Ok(Some(Intact {
+        Ok(Entry::Intact(Intact {
             entry: WalEntry { block_index: u64_at(8), sequence: u64_at(16) },
             session: u32_at(4),
             started: u32_at(24),
@@ -730,7 +830,8 @@ mod v1 {
                 }
             }
         }
-        Ok(Replay { entries, torn_tails: 0, corrupt_records: 0 })
+        let max_seq_seen = entries.iter().map(|e| e.sequence).max().unwrap_or(0);
+        Ok(Replay { entries, max_seq_seen, ..Replay::default() })
     }
 
     fn read_entry(reader: &mut impl Read) -> io::Result<Option<WalEntry>> {
@@ -1195,7 +1296,7 @@ mod tests {
         }
         flip_crc_of_entry(&wal_path, (WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES) as u64);
         let before = CORRUPT_RECORDS.load(std::sync::atomic::Ordering::Relaxed);
-        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
         assert_eq!((out.corrupt_records, out.torn_tails), (1, 0));
         assert!(CORRUPT_RECORDS.load(std::sync::atomic::Ordering::Relaxed) > before);
         assert!(Wal::replay(&wal_path, 0).is_err(), "replay must refuse, never skip");
@@ -1217,7 +1318,7 @@ mod tests {
             append_test_entry(&wal, 5); // the same: never covered by a sync that began after record 4
         }
         flip_crc_of_entry(&wal_path, (WAL_HEADER_BYTES + 4 * WAL_RECORD_BYTES) as u64);
-        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
         assert_eq!((out.corrupt_records, out.torn_tails), (0, 1));
         let seqs: Vec<u64> = out.entries.iter().map(|e| e.sequence).collect();
         assert_eq!(seqs, vec![1, 2, 3, 5]);
@@ -1236,7 +1337,7 @@ mod tests {
             }
         }
         OpenOptions::new().write(true).open(&wal_path).unwrap().set_len((WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES + 10) as u64).unwrap();
-        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
         assert_eq!((out.entries.len(), out.torn_tails, out.corrupt_records), (2, 1, 0));
         assert!(Wal::replay(&wal_path, 0).is_ok());
     }
@@ -1257,7 +1358,7 @@ mod tests {
         write_v1_wal(&wal_path, &[1, 2, 3]);
         // That release's verdict, unchanged: a bad record in the middle is skipped, the rest replayed.
         flip_crc_of_entry(&wal_path, 40);
-        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
         let seqs: Vec<u64> = out.entries.iter().map(|e| e.sequence).collect();
         assert_eq!(seqs, vec![1, 3]);
         assert_eq!((out.torn_tails, out.corrupt_records), (0, 0));
@@ -1273,7 +1374,7 @@ mod tests {
         assert!(!wal.is_v2());
         append_test_entry(&wal, 3);
         assert!(wal.is_v2());
-        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
         assert_eq!(out.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3]);
         assert_eq!(&std::fs::read(&wal_path).unwrap()[..WAL_HEADER_BYTES], &WAL_HEADER);
         // A V2 truncate keeps the header, so the version survives it.
@@ -1281,5 +1382,40 @@ mod tests {
         assert_eq!(std::fs::read(&wal_path).unwrap(), WAL_HEADER);
         append_test_entry(&wal, 4);
         assert_eq!(Wal::replay(&wal_path, 0).unwrap().len(), 1);
+    }
+
+    /// Red under `mut_h2_today` (origin/main): after a power loss a record whose data no durable marker covers must not mark its block (H-2:
+    /// a WAL sync made the entry durable while the data was not, and recovery marked the block DIRTY over zeros where the store held a value).
+    #[test]
+    fn after_a_power_loss_only_records_below_a_durable_marker_mark_their_blocks() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("test.wal");
+        {
+            let wal = Wal::open(&wal_path).unwrap();
+            for i in 1..=3 {
+                append_test_entry(&wal, i);
+            }
+            // A FLUSH read the counter at 3 before its data sync: its marker covers sequences below 4.
+            wal.append_marker(4).unwrap();
+            // Records that landed after the data sync: the WAL sync below makes their entries durable, their data may not be.
+            for i in 4..=5 {
+                append_test_entry(&wal, i);
+            }
+            wal.sync().unwrap();
+            // A second FLUSH with nothing new appends no marker.
+            wal.append_marker(4).unwrap();
+        }
+        let after_power_loss = Wal::replay_outcome(&wal_path, 0, true).unwrap();
+        assert_eq!(after_power_loss.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!((after_power_loss.untrusted_records, after_power_loss.trusted_below, after_power_loss.max_seq_seen), (2, 4, 5));
+        // No power loss (a handoff's tail replay): every record marks.
+        let tail = Wal::replay_outcome(&wal_path, 0, false).unwrap();
+        assert_eq!(tail.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        // The marker is one record, and emptying the WAL forgets it so the next FLUSH appends a fresh one.
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len() as usize, WAL_HEADER_BYTES + 6 * WAL_RECORD_BYTES);
+        let wal = Wal::open(&wal_path).unwrap();
+        wal.truncate().unwrap();
+        wal.append_marker(9).unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len() as usize, WAL_HEADER_BYTES + WAL_RECORD_BYTES);
     }
 }

@@ -80,17 +80,19 @@ async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable(
     let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     cache.write(0, b"dirty").unwrap();
+    // The WAL always holds its header; records come after it.
+    let header = crate::block::wal::WAL_HEADER_BYTES as u64;
     let wal_len = || std::fs::metadata(dir.path().join("test.wal")).unwrap().len();
-    assert!(wal_len() > 0);
+    assert!(wal_len() > header);
     cache.inner.dir_sync_fails.store(true, Ordering::Release);
     assert!(cache.checkpoint().await.is_err(), "a checkpoint whose rename is not durable reports it");
-    assert!(wal_len() > 0, "and keeps the WAL");
+    assert!(wal_len() > header, "and keeps the WAL");
     // Every FLUSH fails until the directory fsync succeeds: no acknowledgement rests on the unsynced rename.
     assert!(cache.flush().is_err());
     cache.inner.dir_sync_fails.store(false, Ordering::Release);
     cache.flush().unwrap();
     cache.checkpoint().await.unwrap();
-    assert_eq!(wal_len(), 0, "a durable snapshot truncates the WAL");
+    assert_eq!(wal_len(), header, "a durable snapshot truncates the WAL to its header");
 }
 
 /// Red under `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
@@ -161,10 +163,45 @@ async fn test_a_previous_release_wal_recovers() {
         let wal = std::fs::read(config.wal_path()).unwrap();
         assert_eq!(&wal[..crate::block::wal::WAL_HEADER_BYTES], &crate::block::wal::WAL_HEADER, "rewritten as V2");
         cache.write(3 * 4096, b"after the upgrade").unwrap();
+        cache.flush().unwrap();
     }
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert_eq!(cache.dirty_block_count(), 4, "the V2 WAL recovers too");
+}
+
+/// Red under `mut_h2_today`: a WAL sync that made a record durable without a marker covering it (a write that landed after a FLUSH's data
+/// syncs began) must not mark its block after a power loss: its data may not be durable, and a DIRTY block over zeros hides the store's value.
+#[tokio::test]
+async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+        let cache = cache.finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.flush().unwrap(); // the marker covers block 0's record
+        cache.write(4096, &[0xBB; 4096]).unwrap(); // lands after the flush's data syncs
+        cache.inner.wal.sync().unwrap(); // a later WAL sync makes its record durable; no marker covers it
+    }
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    assert!(cache.block_state(0).is_dirty(), "the flushed write is replayed");
+    assert!(!cache.block_state(1).is_dirty(), "a record whose data no durable marker covers marks nothing");
+    assert_eq!(cache.dirty_block_count(), 1);
+}
+
+/// Red under `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).
+#[tokio::test]
+async fn test_a_checkpoint_syncs_the_data_it_names() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, &[1u8; 4096]).unwrap();
+    // The plan the checkpoint follows says the active file is synced.
+    let plan = glidefs_kernels::durability::checkpoint_data_plan(false, false);
+    assert!(plan.active, "a snapshot is never written over unsynced data");
+    cache.checkpoint().await.unwrap();
 }
 
 #[tokio::test]
@@ -4051,7 +4088,11 @@ async fn test_checkpoint_truncates_wal_under_sustained_writes() {
         }
         ck.await.unwrap().unwrap();
     }
-    assert!(wal_len() <= crate::block::wal::WAL_RECORD_BYTES as u64 * 4, "WAL grew without bound: {} bytes", wal_len());
+    assert!(
+        wal_len() <= (crate::block::wal::WAL_HEADER_BYTES + crate::block::wal::WAL_RECORD_BYTES * 4) as u64,
+        "WAL grew without bound: {} bytes",
+        wal_len()
+    );
     // the last checkpoint ran exclusive and emptied the WAL
     *cache.inner.flush_sync.lock() = None;
     cache.checkpoint().await.unwrap();
