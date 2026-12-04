@@ -215,7 +215,7 @@ async fn bless_layered(
     let mut results = Vec::new();
     let mut digests = Vec::new();
     let mut sizes = Vec::new();
-    for layer in &resolved.layers {
+    for layer in resolved.layers() {
         let tmp = pull_layer_to_tempfile(client, &image, layer, &auth)
             .await
             .unwrap();
@@ -233,7 +233,7 @@ async fn bless_layered(
         name,
         &ImageDescriptor {
             image_ref: image_ref.to_string(),
-            config_digest: resolved.manifest.config.digest.clone(),
+            config_digest: resolved.manifest().config.digest.clone(),
             layers: digests,
             layer_sizes: sizes,
         },

@@ -228,20 +228,17 @@ impl PackIndexCache {
 pub type ExistingBlocks = std::collections::HashMap<u32, (Blake3Hash, u32)>;
 
 /// Live blocks (newest entry non-zero) in `existing` after `new` entries are
-/// applied over it. `new` is `(chunk_offset, is_live)` per block the new pack
-/// writes (`is_live` = not a zero tombstone). Counts overwrites, zeroing
-/// (live → tombstone) and un-zeroing (tombstone/absent → live) correctly.
+/// applied over it, newest entry per `chunk_offset` winning (`new` is
+/// `(chunk_offset, is_live)` per block the new pack writes; `is_live` = not a
+/// zero tombstone). Exact for every input, duplicate offsets in `new` included
+/// (`glidefs_kernels::live_after::live_after`); `None` only past `u32::MAX`.
 pub fn live_blocks_after(
     existing: &ExistingBlocks,
     new: impl IntoIterator<Item = (u32, bool)>,
-) -> u32 {
-    let is_live = |&(_, comp_length): &(Blake3Hash, u32)| comp_length > 0;
-    let mut live = existing.values().filter(|e| is_live(e)).count() as i64;
-    for (chunk_offset, now_live) in new {
-        let was_live = existing.get(&chunk_offset).is_some_and(is_live);
-        live += i64::from(now_live) - i64::from(was_live);
-    }
-    live as u32
+) -> Option<u32> {
+    let old: Vec<(u32, bool)> = existing.iter().map(|(&offset, &(_, comp_length))| (offset, comp_length > 0)).collect();
+    let new: Vec<(u32, bool)> = new.into_iter().collect();
+    glidefs_kernels::live_after::live_after(&old, &new)
 }
 
 // ============================================================================
@@ -641,22 +638,31 @@ mod tests {
         let cache = open_test_cache(tmp.path()).await;
         cache.insert_entries(0xA, &[make_entry(0), make_entry(1), make_entry(2)]);
         let existing = cache.existing_blocks(&[0xA]).await.unwrap();
-        assert_eq!(live_blocks_after(&existing, []), 3);
+        assert_eq!(live_blocks_after(&existing, []), Some(3));
         // overwrite 1 with new data: still 3
-        assert_eq!(live_blocks_after(&existing, [(1, true)]), 3);
+        assert_eq!(live_blocks_after(&existing, [(1, true)]), Some(3));
         // zero 1 (data -> zero): 2
-        assert_eq!(live_blocks_after(&existing, [(1, false)]), 2);
+        assert_eq!(live_blocks_after(&existing, [(1, false)]), Some(2));
         // new block 5: 4
-        assert_eq!(live_blocks_after(&existing, [(5, true)]), 4);
+        assert_eq!(live_blocks_after(&existing, [(5, true)]), Some(4));
         // zero a block that was never written: unchanged
-        assert_eq!(live_blocks_after(&existing, [(9, false)]), 3);
+        assert_eq!(live_blocks_after(&existing, [(9, false)]), Some(3));
 
         // zero -> data: tombstone at 1 in a newer pack, then written again.
         cache.insert_entries(0xB, &[tombstone(1)]);
         let existing = cache.existing_blocks(&[0xA, 0xB]).await.unwrap();
-        assert_eq!(live_blocks_after(&existing, []), 2);
-        assert_eq!(live_blocks_after(&existing, [(1, true)]), 3);
+        assert_eq!(live_blocks_after(&existing, []), Some(2));
+        assert_eq!(live_blocks_after(&existing, [(1, true)]), Some(3));
         // zeroing the tombstone again: unchanged
-        assert_eq!(live_blocks_after(&existing, [(1, false)]), 2);
+        assert_eq!(live_blocks_after(&existing, [(1, false)]), Some(2));
+    }
+
+    /// `live_after`: a block `new` zeroes twice is counted once (origin subtracted it twice and wrapped to a huge `u32`).
+    #[test]
+    fn a_block_zeroed_twice_is_counted_once() {
+        let existing: ExistingBlocks = [(1u32, (Blake3Hash([1u8; 16]), 10u32)), (2u32, (Blake3Hash([2u8; 16]), 10u32))].into_iter().collect();
+        assert_eq!(live_blocks_after(&existing, [(1, false), (1, false)]), Some(1));
+        assert_eq!(live_blocks_after(&existing, [(1, false), (1, true)]), Some(2));
+        assert_eq!(live_blocks_after(&existing, [(7, true), (7, true)]), Some(3));
     }
 }

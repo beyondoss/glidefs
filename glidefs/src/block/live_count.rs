@@ -77,7 +77,9 @@ async fn ensure_once(
         .map(|(chunk_idx, pack_ids)| async move {
             let _permit = CHUNK_PERMITS.acquire().await.expect("semaphore is never closed");
             let existing = load_existing(pack_index_cache, content_store, chunk_idx, &pack_ids).await?;
-            let live = live_blocks_after(&existing, []);
+            let live = live_blocks_after(&existing, []).ok_or_else(|| {
+                ContentStoreError::Undecodable(format!("chunk {chunk_idx}: the live-block count is not a u32"))
+            })?;
             vm.write().set_live_blocks_if_unknown(chunk_idx, &pack_ids, live);
             Ok(())
         })

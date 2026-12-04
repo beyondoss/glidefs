@@ -13,6 +13,10 @@ tracing = "0.1"
 futures = "0.3"
 bytes = "1"
 
+[features]
+# `ResolvedImage::fixture`: a resolved image with no registry, for tests.
+fixture = []
+
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 
