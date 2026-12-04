@@ -9,7 +9,7 @@
 //! * [`mat_step`]: the order of one materialization, claim then fetch then land (`MaterializationClaim`: the fetch takes the claim, so the
 //!   order is the types'; this table is the one the model takes).
 //! * The model ([`Sys`], [`step`]): any number of blocks and actors (each a full-block write or a sub-block write that materializes first), the
-//!   guest write's gate entry, data landing and commit, and the flush's rotation, upload, eviction and cleanup. `step` calls `claim_after_spec`
+//!   guest write's gate entry, data landing and commit, and the flush's rotation, upload, eviction and finish. `step` calls `claim_after_spec`
 //!   for every slot change, `preimage_lands_spec` for every landing decision, `mat_step_spec` for every materialization phase and
 //!   `flush_kernel::step_spec` for every block phase.
 //!
