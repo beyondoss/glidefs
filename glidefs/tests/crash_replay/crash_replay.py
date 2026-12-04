@@ -160,7 +160,6 @@ allow_http = "true"
 [servers.nbd]
 api_address = "127.0.0.1:{port}"
 block_size = 4096
-wal_sync = false
 flush_threshold = {a.flush_threshold}
 max_connections = 16
 api_max_connections = 16
