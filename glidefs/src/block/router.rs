@@ -3715,7 +3715,7 @@ impl ExportRouter {
     /// and never removes it, so a purge that skipped it leaked one file per
     /// export). Call after the export's WAL is dropped.
     fn remove_local_files(&self, name: &str) {
-        for ext in ["cache", "flushing", "meta", "wal", "wal.lock"] {
+        for ext in ["cache", "flushing", "meta", "wal", "wal.lock", "rotation"] {
             remove_file_if_exists(&self.cache_dir.join(format!("{name}.{ext}")));
         }
     }

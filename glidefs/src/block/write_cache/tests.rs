@@ -1818,9 +1818,9 @@ async fn test_bottomless_crash_recovery_with_flushing_file() {
         // Save metadata (blocks are DIRTY)
         cache.save_metadata().unwrap();
 
-        // Simulate crash mid-flush: rename active file to flushing file.
-        // The active file has our data. The next open() will see the flushing
-        // file and recover.
+        // Simulate crash mid-flush: the rotation marker (written before the rename), then rename the active file to the flushing
+        // file. The active file has our data. The next open() will see the flushing file and recover.
+        std::fs::write(config.rotation_path(), cache.last_persisted_seq().to_le_bytes()).unwrap();
         let active_path = config.data_path();
         let flushing_path = config.flushing_path();
         std::fs::rename(&active_path, &flushing_path).unwrap();
@@ -4727,18 +4727,6 @@ fn recovery_flushes_a_block_the_wal_names_after_the_meta() {
     assert_eq!(recovered_phase(Phase::Dirty, false), Phase::Dirty);
 }
 
-/// F-DUR16b (`mut_f18_today`): recovery copies from the flushing file only a block no write after the rotation touched.
-#[test]
-fn recovery_never_copies_over_a_write_after_the_rotation() {
-    use glidefs_kernels::flush_kernel::Phase;
-    use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
-    assert_eq!(recopy_verdict(Phase::Syncing, false, true), Recopy::CopyFromFlushing);
-    assert_eq!(recopy_verdict(Phase::Syncing, true, true), Recopy::KeepActive, "mut_f18_today copies over the WAL-named write");
-    assert_eq!(recopy_verdict(Phase::Dirty, false, true), Recopy::KeepActive);
-    assert_eq!(recopy_verdict(Phase::Dirty, false, false), Recopy::CopyFromFlushing);
-    assert_eq!(recopy_verdict(Phase::NotPresent, false, false), Recopy::Skip);
-}
-
 /// F-DUR11 (`mut_f11_today`): a skipped SYNCING block with no flushing file is held, never re-dirtied.
 #[test]
 fn a_skipped_syncing_block_with_no_flushing_file_is_held() {
@@ -4813,4 +4801,57 @@ async fn test_a_flush_aborted_at_any_await_point_leaves_a_state_the_next_flush_c
             assert!(got.iter().all(|&b| b == 0x90 + i), "{step:?}: block {i} reads back from the store");
         }
     }
+}
+
+/// H-1 / F-DUR17 (`mut_f19_today`, `mut_f18_today`): a crash after a rotation and before any checkpoint. The WAL lists every block written since
+/// the last checkpoint, before and after the rotation; the `.meta` has no rotation boundary. Recovery copies the blocks written before the rotation
+/// from the flushing file and keeps the ones written after it, including a block written on both sides.
+#[tokio::test]
+async fn test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        for i in 0..3u64 {
+            cache.write(i * 4096, &vec![0x10 + i as u8; 4096]).unwrap(); // before the rotation: blocks 0, 1, 2
+        }
+        assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 3);
+        cache.write(4096, &vec![0x77; 4096]).unwrap(); // after: block 1 again
+        cache.write(5 * 4096, &vec![0x55; 4096]).unwrap(); // after: block 5
+        assert!(config.flushing_path().exists());
+    }
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    let block = |i: u64| cache.read_local_only(i * 4096, 4096).unwrap();
+    assert!(block(0).iter().all(|&b| b == 0x10), "block 0 was written before the rotation: it comes back from the flushing file");
+    assert!(block(2).iter().all(|&b| b == 0x12), "block 2 likewise");
+    assert!(block(1).iter().all(|&b| b == 0x77), "block 1 was rewritten after the rotation: the newer bytes stay");
+    assert!(block(5).iter().all(|&b| b == 0x55), "block 5 was written after the rotation: its bytes stay");
+}
+
+/// A flushing file whose rotation boundary is gone (no marker, no `.meta`) is refused, never guessed.
+#[tokio::test]
+async fn test_a_flushing_file_with_no_rotation_boundary_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[1u8; 4096]).unwrap();
+        assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 1);
+    }
+    std::fs::remove_file(config.rotation_path()).unwrap();
+    let err = WriteCache::<Initializing>::open(config).err().expect("no boundary: refused");
+    assert!(matches!(err, CacheError::RotationBoundaryLost(_)), "{err}");
+}
+
+/// The kernel's verdict on the two sides of the boundary.
+#[test]
+fn recovery_copies_exactly_the_blocks_written_before_the_rotation() {
+    use glidefs_kernels::flush_kernel::Phase;
+    use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
+    assert_eq!(recopy_verdict(Phase::Dirty, Some(10), Phase::NotPresent, 0, 20), Recopy::CopyFromFlushing, "mut_f19_today keeps the active file's zeros");
+    assert_eq!(recopy_verdict(Phase::Dirty, Some(30), Phase::NotPresent, 0, 20), Recopy::KeepActive, "mut_f18_today copies over the newer write");
+    assert_eq!(recopy_verdict(Phase::Syncing, None, Phase::Syncing, 25, 20), Recopy::CopyFromFlushing);
+    assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 25, 20), Recopy::KeepActive);
+    assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 15, 20), Recopy::CopyFromFlushing);
+    assert_eq!(recopy_verdict(Phase::NotPresent, Some(10), Phase::NotPresent, 0, 20), Recopy::Skip);
 }

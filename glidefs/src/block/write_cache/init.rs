@@ -56,6 +56,12 @@ impl WriteCache<Initializing> {
         } else {
             persisted_max_seq
         };
+        // The `.meta`'s phases before the WAL marks anything: recovery's copy-or-keep choice reads them (`flushing_file::recopy_verdict`).
+        let meta_phases: std::collections::HashMap<usize, u8> = if config.flushing_path().exists() {
+            state_map.iter_present().collect()
+        } else {
+            std::collections::HashMap::new()
+        };
         let wal_entries = match Wal::replay(&wal_path, wal_min_seq) {
             Ok(entries) => {
                 if !entries.is_empty() {
@@ -185,6 +191,9 @@ impl WriteCache<Initializing> {
 
         let block_size = config.block_size;
         let (zbb, zbh) = shared_zero_block(block_size);
+        // Read the boundary before the file is opened for writing (a crash recovery needs the previous run's value).
+        let marker_boundary = Self::read_rotation_boundary(&config);
+        let rotation_file = Self::open_rotation_file(&config)?;
 
         // Crash recovery: if a flushing file exists, we crashed mid-flush.
         //
@@ -234,18 +243,34 @@ impl WriteCache<Initializing> {
             let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
             let block_size = config.block_size;
 
-            let rotated = rotation_seq > 0;
-            let wal_marked: HashSet<usize> = wal_entries
-                .iter()
-                .map(|e| e.block_index as usize)
-                .filter(|&idx| idx < num_blocks)
-                .collect();
+            // The boundary: the durable rotation marker; a `.meta` written during the rotation by a release without the marker; else nothing
+            // says which writes the flushing file holds, and recovery refuses.
+            let boundary = match marker_boundary {
+                Some(r) => r,
+                None if rotation_seq > 0 => rotation_seq,
+                None => return Err(CacheError::RotationBoundaryLost(flushing_path.clone())),
+            };
+            let mut wal_latest: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+            for e in &wal_entries {
+                let idx = e.block_index as usize;
+                if idx < num_blocks {
+                    let slot = wal_latest.entry(idx).or_insert(0);
+                    *slot = (*slot).max(e.sequence);
+                }
+            }
             let mut recovered = 0usize;
             let mut skipped = 0usize;
             for (idx, state) in state_map.iter_present() {
                 use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
                 // The kernel decides: copy the block's bytes from the flushing file, or keep the active file's (a write after the rotation).
-                match recopy_verdict(crate::block::block_map::phase_of_raw(state), wal_marked.contains(&idx), rotated) {
+                let meta_state = meta_phases.get(&idx).copied().unwrap_or(SparseBlockState::NOT_PRESENT);
+                match recopy_verdict(
+                    crate::block::block_map::phase_of_raw(state),
+                    wal_latest.get(&idx).copied(),
+                    crate::block::block_map::phase_of_raw(meta_state),
+                    persisted_max_seq,
+                    boundary,
+                ) {
                     Recopy::Skip => continue,
                     Recopy::KeepActive => skipped += 1,
                     Recopy::CopyFromFlushing => {
@@ -286,7 +311,7 @@ impl WriteCache<Initializing> {
             info!(
                 recovered_blocks = recovered,
                 skipped_blocks = skipped,
-                post_rotation_blocks = wal_marked.len(),
+                wal_listed_blocks = wal_latest.len(),
                 "flush recovery complete"
             );
         } else {
@@ -383,6 +408,7 @@ impl WriteCache<Initializing> {
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),
+            rotation_file,
             checkpointed_epoch: AtomicU64::new(0),
             copied_epoch: AtomicU64::new(recovery_copied),
             synced_epoch: AtomicU64::new(0),
@@ -408,6 +434,23 @@ impl WriteCache<Initializing> {
             inner,
             _state: PhantomData,
         })
+    }
+
+    /// The rotation marker's boundary, if the file holds one.
+    fn read_rotation_boundary(config: &WriteCacheConfig) -> Option<u64> {
+        let bytes = std::fs::read(config.rotation_path()).ok()?;
+        Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
+    }
+
+    /// Open (creating, with the directory synced) the rotation marker file.
+    fn open_rotation_file(config: &WriteCacheConfig) -> Result<std::fs::File, CacheError> {
+        let path = config.rotation_path();
+        let existed = path.exists();
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        if !existed && let Ok(d) = std::fs::File::open(&config.cache_dir) {
+            let _ = d.sync_all();
+        }
+        Ok(f)
     }
 
     /// What an earlier export left in `config`'s directory, and the kernel's verdict on opening a fresh cache over it.
@@ -472,6 +515,7 @@ impl WriteCache<Initializing> {
         })?;
         let export_name = config.device_name.clone();
         let (zbb, zbh) = shared_zero_block(block_size);
+        let rotation_file = Self::open_rotation_file(&config)?;
 
         let inner = Arc::new(CacheInner {
             config,
@@ -519,6 +563,7 @@ impl WriteCache<Initializing> {
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),
+            rotation_file,
             checkpointed_epoch: AtomicU64::new(0),
             copied_epoch: AtomicU64::new(0),
             synced_epoch: AtomicU64::new(0),

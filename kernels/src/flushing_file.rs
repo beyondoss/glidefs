@@ -20,10 +20,10 @@
 //! of a checkpoint, SyncData, Unlink, and the crash that loses memory (and any byte not synced, E-fsync) and may undo an unlink (E-dir-fsync) and
 //! the recovery that follows. [`inv_a1`], [`inv_a2`], [`inv_b`], [`inv_c`], [`inv_s`], [`inv_w`], [`inv_q`] are its inductive invariants (`inv`); [`thm_f_every_block_is_recoverable`] is the theorem, over every finite sequence of events with crashes and recoveries.
 //! Assumed, not proven here: every `Write` is covered (acknowledged and then FLUSHed or FUA, `durability`'s theorem); the rotated file's bytes are
-//! synced with the guest's FLUSH (`durability::flush_plan`); recovery's source for each block is the one `recopy_verdict` names, and a block
-//! written after the rotation has its bytes where the model puts them (`Write` clears `ff`) only if the WAL entries older than the rotation
-//! are told from the newer by a `rotation_seq` that reached the `.meta` before the crash (finding: the rotation is not checkpointed before the
-//! upload, `flush.rs` `rotate_data_file_inner`, so a crash between them reads a pre-rotation write as a post-rotation one; reported, not fixed here).
+//! synced with the guest's FLUSH (`durability::flush_plan`); recovery's source for each block is the one `recopy_verdict` names, over the WAL's
+//! newest record for the block and the durable rotation marker (`.rotation`, written and synced before the rename: a crash between rotation and
+//! the next checkpoint no longer reads a pre-rotation write as a post-rotation one, harness finding H-1); the model idealises that source as the
+//! file holding the block's latest bytes (`ff`), and proves the decision itself separately ([`thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`]).
 //! Not modelled: CLEAN blocks (a claimed `NOT_PRESENT` block mid-materialization; the write buffer carries none across a rotation).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): the behaviour of origin/main for each suspect.
@@ -32,7 +32,7 @@
 //! block with no flushing file is re-dirtied), `mut_f12_today` (a fresh cache ignores an earlier export's unflushed state), `mut_f14_today`
 //! (an absent flushing file evicts every SYNCING block), `mut_f15_today` (clean-cache bytes are served without a hash check), `mut_f16_today`
 //! (the file is unlinked with a copy from it not yet synced), `mut_f17_today` (recovery ignores the WAL's marks), `mut_f18_today` (recovery
-//! copies over a write the WAL names after the rotation).
+//! copies over a write after the rotation), `mut_f19_today` (recovery treats every WAL-listed block as written after the rotation).
 
 #[cfg(verus_only)]
 use crate::flush_kernel::{step_spec, Event};
@@ -861,63 +861,95 @@ pub enum Recopy {
     CopyFromFlushing,
 }
 
-/// `map`: the block's phase after the `.meta` and the WAL replay. `wal_marked`: the WAL names a write to it after the `.meta`. `rotated`: the
-/// `.meta` was written during a rotation (`rotation_seq > 0`), so a DIRTY block in it was written after the rotation.
-#[cfg(not(feature = "mut_f18_today"))]
-pub open spec fn recopy_spec(map: Phase, wal_marked: bool, rotated: bool) -> Recopy {
-    if !(map == Phase::Dirty || map == Phase::Syncing) {
-        Recopy::Skip
-    } else if wal_marked || (rotated && map == Phase::Dirty) {
-        Recopy::KeepActive
-    } else {
-        Recopy::CopyFromFlushing
+/// `map`: the block's phase after the `.meta` and the WAL replay. `wal_latest`: the sequence of the newest WAL record naming the block (the WAL
+/// holds the writes after the `.meta`). `meta`, `meta_seq`: the phase the `.meta` lists for it and the sequence it covers. `boundary`: the
+/// sequence of the newest write that was in the active file when it was rotated to the flushing file (the durable rotation marker): a write with
+/// a higher sequence went to the new active file.
+pub open spec fn latest_before_rotation(wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64) -> bool {
+    match wal_latest {
+        Some(s) => s <= boundary,
+        // No write after the `.meta`: the `.meta` says where the bytes are. One taken before the rotation lists every claimed block, whatever
+        // its phase; one taken after lists a block still in the flushing file as SYNCING and a block written since as DIRTY.
+        None => meta_seq <= boundary || meta == Phase::Syncing,
     }
 }
 
-/// Mutation (`mut_f18_today`): a block the WAL names after the rotation is copied over from the flushing file too, replacing its newer bytes.
+#[cfg(not(any(feature = "mut_f18_today", feature = "mut_f19_today")))]
+pub open spec fn recopy_spec(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64) -> Recopy {
+    if !(map == Phase::Dirty || map == Phase::Syncing) {
+        Recopy::Skip
+    } else if latest_before_rotation(wal_latest, meta, meta_seq, boundary) {
+        Recopy::CopyFromFlushing
+    } else {
+        Recopy::KeepActive
+    }
+}
+
+/// Mutation (`mut_f18_today`): a block whose newest write is after the rotation is copied over from the flushing file too.
 #[cfg(feature = "mut_f18_today")]
-pub open spec fn recopy_spec(map: Phase, wal_marked: bool, rotated: bool) -> Recopy {
+pub open spec fn recopy_spec(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64) -> Recopy {
+    if !(map == Phase::Dirty || map == Phase::Syncing) { Recopy::Skip } else { Recopy::CopyFromFlushing }
+}
+
+/// Today's `init.rs:231-248` (`mut_f19_today`): every block the WAL lists is "post-rotation" and keeps the active file's bytes, so a block written
+/// before the rotation and listed by the WAL is read as zeros from the new active file.
+#[cfg(feature = "mut_f19_today")]
+pub open spec fn recopy_spec(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64) -> Recopy {
     if !(map == Phase::Dirty || map == Phase::Syncing) {
         Recopy::Skip
-    } else if rotated && map == Phase::Dirty {
+    } else if wal_latest.is_some() || (boundary > 0 && map == Phase::Dirty) {
         Recopy::KeepActive
     } else {
         Recopy::CopyFromFlushing
     }
 }
 
-pub fn recopy_verdict(map: Phase, wal_marked: bool, rotated: bool) -> (r: Recopy)
+pub fn recopy_verdict(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64) -> (r: Recopy)
     ensures
-        r == recopy_spec(map, wal_marked, rotated),
+        r == recopy_spec(map, wal_latest, meta, meta_seq, boundary),
 {
     match map {
         Phase::Dirty | Phase::Syncing => {},
         _ => return Recopy::Skip,
     }
-    if (wal_marked && !cfg!(feature = "mut_f18_today")) || (rotated && matches!(map, Phase::Dirty)) {
-        Recopy::KeepActive
-    } else {
-        Recopy::CopyFromFlushing
+    if cfg!(feature = "mut_f18_today") {
+        return Recopy::CopyFromFlushing;
     }
+    if cfg!(feature = "mut_f19_today") {
+        return if wal_latest.is_some() || (boundary > 0 && matches!(map, Phase::Dirty)) { Recopy::KeepActive } else { Recopy::CopyFromFlushing };
+    }
+    let before = match wal_latest {
+        Some(s) => s <= boundary,
+        None => meta_seq <= boundary || matches!(meta, Phase::Syncing),
+    };
+    if before { Recopy::CopyFromFlushing } else { Recopy::KeepActive }
 }
 
-/// F-DUR16b: recovery copies a block from the flushing file only when it needs a flush and no write after the rotation put newer bytes in the
-/// active file.
-pub proof fn thm_f_recovery_never_copies_over_a_write_after_the_rotation(map: Phase, wal_marked: bool, rotated: bool)
+/// F-DUR17 (H-1): recovery copies a block from the flushing file exactly when its newest write was before the rotation, and keeps the active
+/// file's bytes exactly when it was after: a block the WAL lists with a sequence at or below the boundary is copied, one above it is kept.
+pub proof fn thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation(
+    map: Phase,
+    wal_latest: Option<u64>,
+    meta: Phase,
+    meta_seq: u64,
+    boundary: u64,
+)
+    requires
+        map == Phase::Dirty || map == Phase::Syncing,
     ensures
-        recopy_spec(map, wal_marked, rotated) == Recopy::CopyFromFlushing ==> {
-            &&& (map == Phase::Dirty || map == Phase::Syncing)
-            &&& !wal_marked
-            &&& !(rotated && map == Phase::Dirty)
-        },
+        wal_latest is Some ==> (recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::CopyFromFlushing <==> wal_latest->Some_0 <= boundary),
+        wal_latest is Some ==> (recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::KeepActive <==> wal_latest->Some_0 > boundary),
+        wal_latest is None && meta_seq <= boundary ==> recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::CopyFromFlushing,
+        wal_latest is None && meta == Phase::Syncing ==> recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::CopyFromFlushing,
 {
 }
 
-/// F-DUR16b liveness (validator completeness): a SYNCING block the WAL does not name is always copied, so no block that only the flushing file
-/// holds is left behind.
-pub proof fn lemma_f_a_syncing_block_nothing_names_is_copied(rotated: bool)
+/// F-DUR17 liveness (validator completeness): a block in flight is always given a source (copy or keep), never left undecided, and a block that is
+/// not in flight needs none.
+pub proof fn lemma_f_every_block_in_flight_has_a_source(map: Phase, wal_latest: Option<u64>, meta: Phase, meta_seq: u64, boundary: u64)
     ensures
-        recopy_spec(Phase::Syncing, false, rotated) == Recopy::CopyFromFlushing,
+        (map == Phase::Dirty || map == Phase::Syncing) ==> recopy_spec(map, wal_latest, meta, meta_seq, boundary) != Recopy::Skip,
+        !(map == Phase::Dirty || map == Phase::Syncing) ==> recopy_spec(map, wal_latest, meta, meta_seq, boundary) == Recopy::Skip,
 {
 }
 

@@ -937,6 +937,16 @@ impl WriteCache<Active> {
         // active file (which is about to become the flushing file). Used by
         // crash recovery to distinguish pre- vs post-rotation WAL entries.
         let rotation_seq = self.inner.sequence.current();
+        // The boundary is durable BEFORE the rename: a crash after the rename finds it, and one before it finds no flushing file (so the marker is
+        // ignored). Without it the boundary lives only in the `.meta`, which the next checkpoint writes, and recovery reads every write the WAL
+        // lists as one made after the rotation: the flushing file's blocks come back as zeros (`flushing_file::recopy_verdict`).
+        {
+            use std::os::unix::fs::FileExt;
+            self.inner
+                .rotation_file
+                .write_all_at(&rotation_seq.to_le_bytes(), 0)
+                .and_then(|()| self.inner.rotation_file.sync_data())?;
+        }
         self.inner
             .rotation_seq
             .store(rotation_seq, Ordering::Release);
@@ -1200,6 +1210,7 @@ impl WriteCache<Active> {
         let df = self.inner.data_file.write();
         let mut recovered = std::collections::HashSet::with_capacity(snapshot.len());
         let mut stranded = Vec::new();
+        let mut copied_now: Vec<usize> = Vec::new();
         let ff = self.inner.flushing_file.lock();
         for &idx in snapshot {
             if self.inner.state_map.get(idx) != SparseBlockState::SYNCING {
@@ -1236,8 +1247,27 @@ impl WriteCache<Active> {
             };
             if copied {
                 recovered.insert(idx);
+                copied_now.push(idx);
             } else {
                 stranded.push(idx);
+            }
+        }
+        // The copies are in the page cache. Sync them now, under the write lock (no copy lands meanwhile): a block re-dirtied here must be
+        // durable in the active file before a checkpoint can list it DIRTY, because recovery keeps the active file's bytes for a block the
+        // `.meta` lists DIRTY after a rotation (`flushing_file::recopy_verdict`). A failed sync leaves the copied blocks SYNCING (stranded).
+        if !copied_now.is_empty() {
+            let c = self.inner.copied_epoch.load(Ordering::Acquire);
+            match df.sync_all() {
+                Ok(()) => {
+                    self.inner.synced_epoch.fetch_max(c, Ordering::AcqRel);
+                }
+                Err(e) => {
+                    warn!(error = %e, "sync after copying blocks back from the flushing file failed; they stay SYNCING");
+                    for idx in copied_now {
+                        recovered.remove(&idx);
+                        stranded.push(idx);
+                    }
+                }
             }
         }
         (recovered, stranded)

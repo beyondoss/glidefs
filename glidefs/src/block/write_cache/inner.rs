@@ -559,6 +559,10 @@ pub(crate) struct CacheInner {
     /// Evictions so far: SYNCING to NOT_PRESENT, counted after the block's state changed (`flushing_file::unlink_verdict`'s `evicted`).
     pub(super) evicted_epoch: AtomicU64,
 
+    /// The rotation marker file (`WriteCacheConfig::rotation_path`): the boundary sequence is written and synced here before every rotation's
+    /// rename.
+    pub(super) rotation_file: std::fs::File,
+
     /// The evictions the `.meta` on disk covers: the value of `evicted_epoch` read before the snapshot of the last durable save
     /// (`flushing_file::unlink_verdict`'s `checkpointed`). Raised only, by `save_block_states`.
     pub(super) checkpointed_epoch: AtomicU64,
@@ -1580,6 +1584,11 @@ impl CacheInner {
                     // have raced (state→NOT_PRESENT) — in that case CAS fails
                     // harmlessly; the pwrite we already landed is still
                     // correct in the active file.
+                    // The block turns DIRTY here, before the write path's own `transition_to_dirty` (which then sees it DIRTY and logs
+                    // nothing): this is the write's WAL record. Without it a crash before the next checkpoint finds a block written after a
+                    // rotation with no record newer than the rotation (`flushing_file::recopy_verdict` reads the record's sequence).
+                    // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`.
+                    let mut dirtied = false;
                     if state == SparseBlockState::SYNCING {
                         if self
                             .state_map
@@ -1587,6 +1596,7 @@ impl CacheInner {
                             .is_ok()
                         {
                             self.count_move(SparseBlockState::SYNCING, SparseBlockState::DIRTY);
+                            dirtied = true;
                         }
                     } else if self
                         .state_map
@@ -1594,6 +1604,17 @@ impl CacheInner {
                         .is_ok()
                     {
                         self.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
+                        dirtied = true;
+                    }
+                    if dirtied {
+                        let mut batch = Vec::new();
+                        crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
+                        self.wal.append_batch(&batch)?;
+                        if self.config.wal_sync {
+                            self.wal.sync()?;
+                        } else {
+                            self.wal.flush()?;
+                        }
                     }
                     // _guard drops here, releasing the claim + waking waiters.
                     break;

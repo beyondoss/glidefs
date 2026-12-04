@@ -122,8 +122,10 @@ mut_f15_today = []
 mut_f16_today = []
 # Recovery ignores the WAL's marks: a write acknowledged after the last `.meta` is read from the store: `thm_f_every_block_is_recoverable`.
 mut_f17_today = []
-# Recovery copies a block the WAL names after the rotation over from the flushing file: `thm_f_recovery_never_copies_over_a_write_after_the_rotation`.
+# Recovery copies a block the WAL names after the rotation over from the flushing file: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
 mut_f18_today = []
+# Recovery treats every block the WAL lists as written after the rotation: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
+mut_f19_today = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
