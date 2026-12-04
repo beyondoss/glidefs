@@ -12,6 +12,9 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument};
 
+use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
+use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
+use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
 use super::volume_manifest::VolumeManifest;
 use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_s3_key};
 
@@ -47,6 +50,15 @@ pub enum ContentStoreError {
     /// A strictly newer fence token owns the manifest (`manifest_publish::on_conflict`: `Fenced`).
     #[error("manifest fenced by generation {generation} lease {lease_revision}")]
     ManifestFenced { generation: u64, lease_revision: u64 },
+
+    #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
+    PackClaimed { chunk_idx: u32, pack_id: u64 },
+
+    #[error("snapshot {0} is already published with other bytes")]
+    SnapshotConflict(String),
+
+    #[error("purge incomplete: {0}")]
+    PurgeIncomplete(&'static str),
 }
 
 /// What a writer last read of a manifest object: absent, at an ETag, or present with no ETag. Built only by [`ManifestSeen::read`], through
@@ -85,6 +97,58 @@ impl ManifestSeen {
     }
 }
 
+/// How many pack ids one upload tries before it gives up (a claim retires a key; a fresh id is the same bytes under another name).
+const MAX_PACK_ID_ATTEMPTS: u32 = 8;
+
+/// The id an upload uses on its `attempt`-th try: the content id itself first, then fresh ones.
+pub fn fresh_pack_id(pack_id: super::pack::PackId, attempt: u32) -> super::pack::PackId {
+    pack_id.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// Who a pack upload is for: the volume (or base, or layer pool) whose manifest will name it, under the fence token it holds. Its marker
+/// (`{pack}.pack.{volume}@{gen}.{lease}.mk`) stands from before the upload until that manifest is published.
+#[derive(Clone, Debug)]
+pub struct PublishOwner {
+    pub volume: String,
+    pub generation: u64,
+    pub lease: u64,
+}
+
+impl PublishOwner {
+    pub fn new(volume: &str, generation: u64, lease: u64) -> Self {
+        Self { volume: volume.to_string(), generation, lease }
+    }
+
+    /// The marker's owner segment: the volume name in hex (one safe path segment whatever the name holds), `@`, the fence token.
+    pub fn token(&self) -> String {
+        let hex: String = self.volume.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("{hex}@{:x}.{:x}", self.generation, self.lease)
+    }
+}
+
+/// Markers of uploads whose manifest is not yet published; taken before the manifest is serialized, removed once it is in the store.
+#[derive(Debug)]
+pub struct PublishTicket {
+    keys: Vec<(ObjectPath, u32, u64)>,
+    home: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+}
+
+impl PublishTicket {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+impl Drop for PublishTicket {
+    /// A ticket dropped without `end_publish` (the publish failed or returned early) gives its markers back.
+    fn drop(&mut self) {
+        if !self.keys.is_empty() {
+            self.home.lock().append(&mut self.keys);
+        }
+    }
+}
+
+
 /// An object the store returned from a GET, or acknowledged on a PUT, and nothing else: its field is private to this module and only
 /// [`ContentStore::get_manifest_object`], [`ContentStore::get_snapshot_object`], [`ContentStore::put_snapshot`]'s [`PutAcked`] and
 /// [`get_json_object`] build one. A fork reads its index entry and its manifest only as `StoreObject`s ([`fork_entry`], [`fork_manifest`]),
@@ -100,20 +164,19 @@ impl ManifestSeen {
 #[derive(Clone, Debug)]
 pub struct StoreObject<T> {
     inner: T,
+    /// The ETag of the object as the store returned it (`None`: the store gave none, or the object was built from an index entry).
+    version: Option<String>,
 }
 
 impl<T> StoreObject<T> {
     pub fn get(&self) -> &T {
         &self.inner
     }
-}
 
-/// A manifest as the store holds it at an ETag: what the manifest caches keep, so a hit is served only while the store's object still has
-/// that ETag (`manifest_publish::cache_verdict`). `etag` is `None` where the backend names no version: such an entry is never served.
-#[derive(Clone, Debug)]
-pub struct CachedManifest {
-    pub etag: Option<String>,
-    pub obj: StoreObject<Arc<VolumeManifest>>,
+    /// The ETag the store returned with the object: what a fork compares its source against after it PUTs the child.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
 }
 
 /// What a HEAD of a manifest object returned.
@@ -141,7 +204,25 @@ impl StoreHead {
 pub struct PutAcked {
     pub etag: Option<String>,
     /// `None` only if the bytes just acknowledged do not decode (a manifest the store holds and a fork could not use).
-    pub manifest: Option<CachedManifest>,
+    pub manifest: Option<StoreObject<Arc<VolumeManifest>>>,
+}
+
+/// What a fork copied its child manifest from.
+#[derive(Clone, Copy, Debug)]
+pub enum ForkSource<'a> {
+    Manifest(&'a str),
+    Snapshot(&'a str, u64),
+}
+
+/// The fork's verdict after its child manifest is PUT: `Commit` only when the source is still found at the version the fork read
+/// (`glidefs_kernels::gc_liveness::fork_verdict`). A source with no ETag on either side never matches: the fork fails closed.
+pub fn fork_source_verdict(
+    read_version: Option<&str>,
+    now: &Option<Option<String>>,
+) -> glidefs_kernels::gc_liveness::ForkVerdict {
+    let found = now.is_some();
+    let same = matches!((read_version, now), (Some(read), Some(Some(head))) if read == head.as_str());
+    glidefs_kernels::gc_liveness::fork_verdict(found, same)
 }
 
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
@@ -187,7 +268,7 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
         Ok(result) => {
             let data = result.bytes().await?;
             let v = serde_json::from_slice(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-            Ok(Some(StoreObject { inner: v }))
+            Ok(Some(StoreObject { inner: v, version: None }))
         }
         Err(object_store::Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
@@ -226,6 +307,14 @@ pub struct ContentStore {
     upload_semaphore: Option<Arc<Semaphore>>,
     /// Global S3 download concurrency limit shared across all exports (read path).
     download_semaphore: Option<Arc<Semaphore>>,
+    /// Markers of this store's uploads not yet released by a published manifest.
+    pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+}
+
+/// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
+/// filter every lister of manifests uses, the collector's scan included (`glidefs_kernels::manifest_names`).
+pub fn is_manifest_sidecar(relative: &str) -> bool {
+    glidefs_kernels::manifest_names::manifest_sidecar(relative.as_bytes())
 }
 
 impl ContentStore {
@@ -236,6 +325,7 @@ impl ContentStore {
             circuit_breaker: None,
             upload_semaphore: None,
             download_semaphore: None,
+            pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
@@ -354,6 +444,16 @@ impl ContentStore {
         }
     }
 
+    /// Publish a manifest whose packs this store just uploaded (a bless, a layer): read the object's version, replace exactly it, and the
+    /// markers of the packs the manifest names go once it is in the store (`begin_publish`/`end_publish`, the collector's publish ticket).
+    pub async fn replace_manifest_published(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
+        let ticket = self.begin_publish();
+        let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+        let seen = self.replace_manifest(name, data).await?;
+        self.end_publish(ticket, &named).await;
+        Ok(seen)
+    }
+
     /// What the store holds of a manifest object now: one HEAD.
     pub async fn head_manifest_seen(&self, name: &str) -> Result<ManifestSeen, ContentStoreError> {
         self.check_circuit()?;
@@ -382,6 +482,16 @@ impl ContentStore {
             None => self.seed_manifest(name, data).await,
             Some(e) => Ok(self.publish_manifest(name, data, &ManifestSeen::At(e.to_string()), 0).await?.etag().map(str::to_string)),
         }
+    }
+
+    /// The test-only spelling #166's collector tests use: a manifest put inside the collector's publish ticket (no ETag: whatever the object is).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn put_manifest_published(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
+        let ticket = self.begin_publish();
+        let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+        let etag = self.put_manifest(name, data, expected_etag).await?;
+        self.end_publish(ticket, &named).await;
+        Ok(etag)
     }
 
     /// Put a manifest whatever the object is. Tests that arrange a store's contents only.
@@ -465,14 +575,67 @@ impl ContentStore {
         let path = ObjectPath::from(key);
         // Decode before the bytes move into the PUT; the manifest is a StoreObject only once the store acknowledges.
         let decoded = VolumeManifest::deserialize(&data).ok();
-        let payload = PutPayload::from(data);
-        let result = self.object_store.put(&path, payload).await;
-        self.record_s3_result(&result);
-        let put_result = result?;
-        debug!(sequence, "uploaded snapshot manifest");
-        let etag = put_result.e_tag;
-        let manifest = decoded.map(|vm| CachedManifest { etag: etag.clone(), obj: StoreObject { inner: Arc::new(vm) } });
-        Ok(PutAcked { etag, manifest })
+        // `snapshot_put` decides every step: a create-only PUT (a published snapshot is never replaced), an identical object already there is
+        // an idempotent retry, other bytes there are a conflict.
+        let mut state = PutState::Start;
+        let mut event = PutEvent::Begin;
+        let mut acked_etag: Option<Option<String>> = None;
+        let mut existing_etag: Option<String> = None;
+        loop {
+            let (next, action) = put_step(state, event);
+            state = next;
+            match action {
+                PutAction::PutCreate => {
+                    let result =
+                        self.object_store.put_opts(&path, PutPayload::from(data.clone()), PutOptions::from(PutMode::Create)).await;
+                    match &result {
+                        Err(object_store::Error::AlreadyExists { .. }) => self.record_s3_result(&Ok(())),
+                        r => self.record_s3_result(r),
+                    }
+                    event = match result {
+                        Ok(put) => {
+                            acked_etag = Some(put.e_tag);
+                            PutEvent::Wrote
+                        }
+                        Err(object_store::Error::AlreadyExists { .. }) => PutEvent::Exists,
+                        Err(e) => return Err(e.into()),
+                    };
+                }
+                #[cfg(feature = "mut_s2_snapshot_overwrites")]
+                PutAction::PutOverwrite => {
+                    let result = self.object_store.put(&path, PutPayload::from(data.clone())).await;
+                    self.record_s3_result(&result);
+                    acked_etag = Some(result?.e_tag);
+                    event = PutEvent::Wrote;
+                }
+                PutAction::ReadExisting => {
+                    let result = self.object_store.get(&path).await;
+                    self.record_s3_result(&result);
+                    event = match result {
+                        Ok(response) => {
+                            existing_etag = response.meta.e_tag.clone();
+                            let bytes = response.bytes().await?;
+                            PutEvent::Read { same: bytes.as_ref() == data.as_slice() }
+                        }
+                        Err(object_store::Error::NotFound { .. }) => PutEvent::Gone,
+                        Err(e) => return Err(e.into()),
+                    };
+                }
+                PutAction::Ack => {
+                    let etag = acked_etag.take().unwrap_or(existing_etag.take());
+                    debug!(sequence, "snapshot manifest is published");
+                    let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm), version: etag.clone() });
+                    return Ok(PutAcked { etag, manifest });
+                }
+                PutAction::Conflict => return Err(ContentStoreError::SnapshotConflict(format!("{name}@{sequence}"))),
+                PutAction::Fail => {
+                    return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                        store: "snapshot_put",
+                        source: "unexpected event".into(),
+                    }));
+                }
+            }
+        }
     }
 
     /// GET a versioned snapshot manifest as the object the store returned, with its ETag. None if not found.
@@ -480,22 +643,22 @@ impl ContentStore {
         &self,
         name: &str,
         sequence: u64,
-    ) -> Result<Option<CachedManifest>, ContentStoreError> {
+    ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         match self.get_snapshot_versioned(name, sequence).await? {
-            Some((data, etag)) => {
+            Some((data, version)) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(CachedManifest { etag, obj: StoreObject { inner: Arc::new(vm) } }))
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
     }
 
     /// GET a volume or base manifest as the object the store returned, with its ETag. None if not found.
-    pub async fn get_manifest_object(&self, name: &str) -> Result<Option<CachedManifest>, ContentStoreError> {
+    pub async fn get_manifest_object(&self, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         match self.get_manifest(name).await? {
-            Some((data, etag)) => {
+            Some((data, version)) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(CachedManifest { etag, obj: StoreObject { inner: Arc::new(vm) } }))
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
@@ -534,9 +697,8 @@ impl ContentStore {
         Ok(self.get_snapshot_versioned(name, sequence).await?.map(|(bytes, _)| bytes))
     }
 
-    /// Download a versioned snapshot manifest and its ETag (if the backend gives one). Returns None if not found.
-    #[instrument(skip(self), fields(name = %name, sequence))]
-    pub async fn get_snapshot_versioned(
+    /// Download a versioned snapshot manifest and its ETag. None if not found.
+    async fn get_snapshot_versioned(
         &self,
         name: &str,
         sequence: u64,
@@ -552,6 +714,22 @@ impl ContentStore {
                 let bytes = response.bytes().await?;
                 Ok(Some((bytes.to_vec(), etag)))
             }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
+    pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
+        self.check_circuit()?;
+        let key = match source {
+            ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
+            ForkSource::Snapshot(name, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)),
+        };
+        let result = self.object_store.head(&ObjectPath::from(key)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(meta) => Ok(Some(meta.e_tag)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -788,30 +966,59 @@ impl ContentStore {
         Ok(())
     }
 
-    /// Delete all snapshot manifests for an export (idempotent, best-effort).
+    /// The prefix a purge lists (`purge_tally::purge_prefix`): built only for a base of `{db}/exports/{pool}` with a one-segment pool, so
+    /// every key under it is one the purge gate admits.
+    fn purge_prefix(&self, db: &str, name: &str, owners: bool) -> Result<ObjectPath, ContentStoreError> {
+        let refused = ContentStoreError::PurgeIncomplete("the store's base is not {db}/exports/{pool} for a one-segment pool");
+        let prefix = glidefs_kernels::purge_tally::purge_prefix(db.as_bytes(), self.base_path.as_bytes(), name.as_bytes(), owners)
+            .ok_or(refused)?;
+        let prefix = String::from_utf8(prefix)
+            .map_err(|_| ContentStoreError::PurgeIncomplete("the purge prefix is not text"))?;
+        Ok(ObjectPath::from(prefix))
+    }
+
+    /// Delete all snapshot manifests and owner markers for an export (idempotent).
     ///
-    /// Streams the S3 list directly into concurrent deletes (`buffer_unordered`)
-    /// so listing and deletion overlap without materializing the full snapshot list.
+    /// Streams the S3 list directly into concurrent deletes (`buffer_unordered`) so listing and deletion overlap without materializing the
+    /// full snapshot list. Every listing entry and every failure folds into a `purge_tally`, and only a tally with no failed listing, failed
+    /// delete or refused key is `Ok`: a purge that left objects behind returns `PurgeIncomplete`, and the caller's retry runs it again.
     #[instrument(skip(self), fields(name = %name))]
     pub async fn delete_all_snapshots(&self, db: &str, name: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let owners = ObjectPath::from(format!("{}/snapshot-owners/{}/", self.base_path, name));
+        let mut tally = tally_empty();
+        let owners = self.purge_prefix(db, name, true)?;
         let mut owner_stream = self.object_store.list(Some(&owners));
-        while let Some(Ok(meta)) = owner_stream.next().await {
-            // Every object a listing returns passes the purge gate before it is deleted (`purge_gate`: a purge deletes no pack).
-            let Some(target) = glidefs_kernels::purge_gate::purge_gate(db, meta.location.as_ref()) else {
-                tracing::error!(key = %meta.location, "purge refused an owner marker that is a pack's key");
-                continue;
+        while let Some(entry) = owner_stream.next().await {
+            let item = match entry {
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to list owner markers during purge");
+                    self.record_s3_list_error(&e);
+                    PurgeItem::ListFailed
+                }
+                // Every object a listing returns passes the purge gate before it is deleted (`purge_gate`: a purge deletes no pack).
+                Ok(meta) => match glidefs_kernels::purge_gate::purge_gate(db, meta.location.as_ref()) {
+                    None => {
+                        tracing::error!(key = %meta.location, "purge refused an owner marker that is a pack's key");
+                        PurgeItem::Refused
+                    }
+                    Some(target) => match self.object_store.delete(&ObjectPath::from(target.key())).await {
+                        Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
+                        Err(e) => {
+                            tracing::warn!(key = %meta.location, error = %e, "failed to delete an owner marker during purge");
+                            PurgeItem::DeleteFailed
+                        }
+                    },
+                },
             };
-            let _ = self.object_store.delete(&ObjectPath::from(target.key())).await;
+            tally = tally_step(tally, item);
         }
-        let prefix_str = format!("{}/snapshots/{}/", self.base_path, name);
-        let prefix = ObjectPath::from(prefix_str);
+        let prefix = self.purge_prefix(db, name, false)?;
         let store = Arc::clone(&self.object_store);
         let cb = self.circuit_breaker.clone();
         let db = db.to_string();
 
-        self.object_store
+        let tally = self
+            .object_store
             .list(Some(&prefix))
             .map(move |result| {
                 let store = Arc::clone(&store);
@@ -821,14 +1028,13 @@ impl ContentStore {
                     let meta = match result {
                         Ok(m) => m,
                         Err(e) => {
-                            tracing::warn!(error = %e, "failed to list snapshot during delete_all (continuing)");
-                            return;
+                            tracing::warn!(error = %e, "failed to list snapshot during purge");
+                            return PurgeItem::ListFailed;
                         }
                     };
-                    let seq_str = meta.location.filename().unwrap_or_default().to_string();
                     let Some(target) = glidefs_kernels::purge_gate::purge_gate(&db, meta.location.as_ref()) else {
                         tracing::error!(key = %meta.location, "purge refused a snapshot that is a pack's key");
-                        return;
+                        return PurgeItem::Refused;
                     };
                     let result = store.delete(&ObjectPath::from(target.key())).await;
                     if let Some(cb) = &cb {
@@ -838,21 +1044,25 @@ impl ContentStore {
                             Err(_) => cb.record_success(),
                         }
                     }
-                    if let Err(e) = &result
-                        && !matches!(e, object_store::Error::NotFound { .. })
-                    {
-                        tracing::warn!(
-                            snapshot = %seq_str, error = %e,
-                            "failed to delete snapshot during cleanup (continuing)"
-                        );
+                    match result {
+                        Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
+                        Err(e) => {
+                            tracing::warn!(key = %meta.location, error = %e, "failed to delete a snapshot during purge");
+                            PurgeItem::DeleteFailed
+                        }
                     }
                 }
             })
             .buffer_unordered(16)
-            .for_each(|()| async {})
+            .fold(tally, |t, item| async move { tally_step(t, item) })
             .await;
 
-        Ok(())
+        match purge_verdict(tally) {
+            PurgeVerdict::Done => Ok(()),
+            PurgeVerdict::ListFailed => Err(ContentStoreError::PurgeIncomplete("a listing failed")),
+            PurgeVerdict::DeleteFailed => Err(ContentStoreError::PurgeIncomplete("a delete failed")),
+            PurgeVerdict::Refused => Err(ContentStoreError::PurgeIncomplete("a key was refused")),
+        }
     }
 
     /// Fetch a byte range from an S3 key.
@@ -1080,11 +1290,7 @@ impl ContentStore {
             let path_str = meta.location.to_string();
             // Extract path relative to manifests/
             if let Some(relative) = path_str.strip_prefix(&prefix_str) {
-                if relative.ends_with(".hot-set")
-                    || relative.ends_with(".boot-set")
-                    || relative.ends_with(".boot-set.meta")
-                    || relative.ends_with(".runspec")
-                {
+                if is_manifest_sidecar(relative) {
                     continue;
                 }
                 if !relative.is_empty() {
@@ -1174,14 +1380,58 @@ impl ContentStore {
         pack_id: super::pack::PackId,
         blocks: Vec<(super::block_map::Blake3Hash, u32, bytes::Bytes)>,
         chunk_size: u32,
-    ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
+        owner: &PublishOwner,
+    ) -> Result<(super::pack::PackId, Vec<super::pack::PackIndexEntry>), ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
-        let path = ObjectPath::from(key);
+        // A key a collector has claimed is retired: the pack goes under a fresh id (same bytes), and the caller names that id.
+        let mut attempt = 0u32;
+        loop {
+            let id = fresh_pack_id(pack_id, attempt);
+            let path = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, id));
+            // The marker goes down BEFORE the first byte of the pack: from here until the manifest naming the pack is published, no
+            // collector deletes it (`gc_liveness`). Whatever happens next, a failed upload removes it.
+            let marker = self.put_marker(chunk_idx, id, owner).await?;
+            let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(e);
+                }
+            };
+            // The marker is down and the pack is stored: the claims on the key tell whether a collector may delete it
+            // (`gc_liveness::upload_verdict`: a claim made after this listing lists our marker and leaves the pack).
+            let claim = match self.claims_standing(chunk_idx, id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(e);
+                }
+            };
+            match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {
+                UploadVerdict::Proceed => {
+                    self.pending_markers.lock().push((marker, chunk_idx, id));
+                    return Ok((id, entries));
+                }
+                UploadVerdict::FreshId => {
+                    // The pack at the claimed key stays for the collector; our marker goes.
+                    let _ = self.object_store.delete(&marker).await;
+                    attempt += 1;
+                }
+                UploadVerdict::GiveUp => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(ContentStoreError::PackClaimed { chunk_idx, pack_id: id });
+                }
+            }
+        }
+    }
 
+    /// Upload the pack's bytes at `path`: one PUT (small, `PutMode::Create`: an existing identical pack is a dedup hit) or multipart.
+    async fn upload_pack(
+        &self,
+        blocks: &[(super::block_map::Blake3Hash, u32, bytes::Bytes)],
+        chunk_size: u32,
+        path: &ObjectPath,
+    ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
         // Estimate pack size: header + compressed data + index + trailer.
         let data_bytes: usize = blocks.iter().map(|(_, _, c)| c.len()).sum();
         let estimated_size = super::pack::PACK_HEADER_SIZE
@@ -1191,10 +1441,8 @@ impl ContentStore {
 
         if estimated_size < Self::MULTIPART_CUTOFF {
             // Small pack: assemble in memory, single PUT with PutMode::Create.
-            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> = blocks
-                .into_iter()
-                .map(|(h, co, b)| (h, co, b.to_vec()))
-                .collect();
+            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> =
+                blocks.iter().map(|(h, co, b)| (*h, *co, b.to_vec())).collect();
             let (pack_bytes, entries) =
                 super::pack::assemble_pack(owned_blocks, chunk_size).map_err(|e| {
                     ContentStoreError::ObjectStore(object_store::Error::Generic {
@@ -1213,7 +1461,7 @@ impl ContentStore {
                 ),
                 None => None,
             };
-            let result = self.object_store.put_opts(&path, payload, opts).await;
+            let result = self.object_store.put_opts(path, payload, opts).await;
             match &result {
                 Ok(_) => {
                     self.record_s3_result(&result);
@@ -1241,13 +1489,13 @@ impl ContentStore {
 
             let upload = self
                 .object_store
-                .put_multipart_opts(&path, PutMultipartOptions::default())
+                .put_multipart_opts(path, PutMultipartOptions::default())
                 .await;
             self.record_s3_result(&upload);
             let upload = upload?;
 
             let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
-            let entries = stream_pack_to_writer(blocks, chunk_size, &mut writer)
+            let entries = stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer)
                 .await
                 .map_err(|e| {
                     ContentStoreError::ObjectStore(object_store::Error::Generic {
@@ -1367,6 +1615,130 @@ impl ContentStore {
         Ok(index.entries)
     }
 
+    fn pack_prefix(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> String {
+        format!("{}/chunks/{:04}/{:016x}.pack.", self.base_path, chunk_idx, pack_id)
+    }
+
+    /// A collector's claim on a pack key: `{pack}.pack.claim.{token}`, one key per collector token, so collectors never contend and no
+    /// collector removes another's.
+    fn claim_path(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {
+        ObjectPath::from(format!("{}claim.{}", self.pack_prefix(chunk_idx, pack_id), token))
+    }
+
+    /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
+    async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
+        let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
+        let result = self.object_store.put(&path, PutPayload::from_static(b"")).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(path)
+    }
+
+    /// The claims standing on the key (any collector's, crashed or not): `Claimed` if there is one.
+    pub async fn claims_standing(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Slot, ContentStoreError> {
+        Ok(if self.list_claims(chunk_idx, pack_id).await?.is_empty() { Slot::Free } else { Slot::Claimed })
+    }
+
+    /// The claims on a pack key: `(key, collector token)`.
+    pub async fn list_claims(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, u64)>, ContentStoreError> {
+        let prefix = format!("{}claim.", self.pack_prefix(chunk_idx, pack_id));
+        let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
+        let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(self.pack_prefix(chunk_idx, pack_id).trim_end_matches('.').to_string()));
+        let mut out = Vec::new();
+        while let Some(meta) = stream.next().await {
+            let key = meta?.location;
+            let name = key.to_string();
+            match name.strip_prefix(&prefix) {
+                Some(rest) => out.push((key.clone(), rest.parse().unwrap_or(0))),
+                None if name.as_str() > prefix.as_str() => break,
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// The collector's own claim on the key. Always its own key, so it never loses to another collector.
+    pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.put(&self.claim_path(chunk_idx, pack_id, token), PutPayload::from(token.to_string())).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(())
+    }
+
+    /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
+    /// owner removes a claim.
+    pub async fn clear_own_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
+        if !glidefs_kernels::gc_liveness::claim_removable(token, token, false) {
+            return Ok(());
+        }
+        match self.object_store.delete(&self.claim_path(chunk_idx, pack_id, token)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The markers standing on a pack: `(key, owner token)`.
+    pub async fn list_markers(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, String)>, ContentStoreError> {
+        let prefix = self.pack_prefix(chunk_idx, pack_id);
+        let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
+        // The directory listing is sorted: start just before this pack's keys and stop at the first key past them.
+        let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(prefix.trim_end_matches('.').to_string()));
+        let mut out = Vec::new();
+        while let Some(meta) = stream.next().await {
+            let key = meta?.location;
+            let name = key.to_string();
+            match name.strip_prefix(&prefix) {
+                Some(rest) => {
+                    if let Some(owner) = rest.strip_suffix(".mk") {
+                        out.push((key.clone(), owner.to_string()));
+                    }
+                }
+                None if name.as_str() > prefix.as_str() => break,
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete a marker (idempotent).
+    pub async fn delete_marker(&self, key: &ObjectPath) -> Result<(), ContentStoreError> {
+        match self.object_store.delete(key).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Take the markers of every upload so far, BEFORE the manifest that will name those packs is serialized.
+    pub fn begin_publish(&self) -> PublishTicket {
+        PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock()), home: Arc::clone(&self.pending_markers) }
+    }
+
+    /// A manifest is in the store: remove the markers of the packs it names (`named`: every `(chunk, pack)` of the manifest as it was
+    /// serialized). A marker whose pack the manifest does not name (an upload that finished after the manifest was serialized, a
+    /// compaction's pack) stays for the publish that does. A marker that cannot be removed now goes back for the next publish.
+    pub async fn end_publish(&self, mut ticket: PublishTicket, named: &[(u32, u64)]) {
+        if ticket.keys.is_empty() {
+            return;
+        }
+        let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut ticket.keys).into_iter().partition(|(_, c, p)| named.contains(&(*c, *p)));
+        self.pending_markers.lock().extend(keep);
+        // One bulk request (S3 multi-delete takes up to 1000 keys) for every marker this manifest releases.
+        let keys = futures::stream::iter(done.iter().map(|(k, _, _)| Ok(k.clone()))).boxed();
+        let results: Vec<_> = self.object_store.delete_stream(keys).collect().await;
+        let deleted: std::collections::HashSet<ObjectPath> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+        if let Some(e) = results.iter().find_map(|r| r.as_ref().err()) {
+            tracing::warn!(error = %e, "failed to remove a pending-publish marker; the next publish retries");
+        }
+        // Whatever was not confirmed gone goes back for the next publish (a delete is idempotent).
+        for (key, c, p) in done {
+            if !deleted.contains(&key) {
+                self.pending_markers.lock().push((key, c, p));
+            }
+        }
+    }
+
     /// Delete a chunk pack from S3 (idempotent).
     pub async fn delete_chunk_pack(
         &self,
@@ -1467,6 +1839,19 @@ mod tests {
         let gate = include_str!("../../../kernels/src/purge_gate.rs");
         assert_eq!(gate.matches("PurgeTarget {").count(), 3, "the struct, its impl and the one mint in purge_gate");
         assert!(!gate.contains("derive(") || !gate[gate.find("pub struct PurgeTarget").unwrap() - 40..gate.find("pub struct PurgeTarget").unwrap()].contains("derive"));
+    }
+
+    /// `snapshot_put` (theorem M): a published snapshot is never replaced. The same bytes again are an idempotent retry; other bytes are a
+    /// conflict and the store keeps what it held (`mut_s2_snapshot_overwrites` replaces it).
+    #[tokio::test]
+    async fn a_published_snapshot_is_never_replaced() {
+        let store = test_store("test-bucket");
+        let first = store.put_snapshot("vol", 7, b"first".to_vec()).await.unwrap();
+        let again = store.put_snapshot("vol", 7, b"first".to_vec()).await.unwrap();
+        assert_eq!(first.etag, again.etag, "an identical retry is acknowledged with the stored object's etag");
+        let other = store.put_snapshot("vol", 7, b"other".to_vec()).await;
+        assert!(matches!(other, Err(ContentStoreError::SnapshotConflict(_))), "other bytes at a published key conflict: {:?}", other.as_ref().err());
+        assert_eq!(store.get_snapshot("vol", 7).await.unwrap().unwrap(), b"first", "the published bytes are untouched");
     }
 
     #[tokio::test]
@@ -1609,6 +1994,38 @@ mod tests {
     /// trailer via `WriteMultipart`. This test verifies that `get_pack_index`
     /// can parse the footer and that `get_chunk_block` returns data that
     /// decompresses to the original block content.
+    /// G-3: a fork commits only if its source is still found at the version it read (`gc_liveness::fork_verdict`); red under
+    /// `mut_g3_no_recheck`.
+    #[tokio::test]
+    async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
+        use glidefs_kernels::gc_liveness::ForkVerdict;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
+        let vm = VolumeManifest::new(1024 * 1024, 4096);
+        cs.put_manifest("src", vm.serialize().unwrap(), None).await.unwrap();
+        cs.put_snapshot("src", 1, vm.serialize().unwrap()).await.unwrap();
+        for source in [ForkSource::Manifest("src"), ForkSource::Snapshot("src", 1)] {
+            let read = match source {
+                ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
+                ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
+            };
+            let head = cs.head_fork_source(source).await.unwrap();
+            assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Commit, "{source:?} unchanged");
+        }
+        // The manifest is rewritten after the fork read it: the version differs.
+        let read = cs.get_manifest_object("src").await.unwrap().unwrap();
+        let mut changed = VolumeManifest::new(1024 * 1024, 4096);
+        changed.append_pack(0, 0xAB, None);
+        cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a rewritten source");
+        // The snapshot is deleted after the fork read it: not found.
+        let read = cs.get_snapshot_object("src", 1).await.unwrap().unwrap();
+        store.delete(&ObjectPath::from(format!("test/exports/p/{}", snapshot_s3_key("src", 1)))).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Snapshot("src", 1)).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a vanished source");
+    }
+
     #[tokio::test]
     async fn test_stream_chunk_pack_round_trip() {
         use crate::block::block_map::{blake3_128, lz4_compress, lz4_decompress};
@@ -1633,9 +2050,10 @@ mod tests {
 
         // Upload via the streaming production path.
         let entries: Vec<PackIndexEntry> = store
-            .stream_chunk_pack(0, pack_id, blocks, chunk_size)
+            .stream_chunk_pack(0, pack_id, blocks, chunk_size, &PublishOwner::new("t", 0, 0))
             .await
-            .expect("stream_chunk_pack should succeed");
+            .expect("stream_chunk_pack should succeed")
+            .1;
 
         assert_eq!(entries.len(), 3);
         // Entries must be sorted by chunk_offset (stream_pack_to_writer sorts).
@@ -1738,9 +2156,10 @@ mod tests {
 
         // Upload via streaming path
         let entries = store
-            .stream_chunk_pack(0, pack_id, blocks, block_size)
+            .stream_chunk_pack(0, pack_id, blocks, block_size, &PublishOwner::new("t", 0, 0))
             .await
-            .expect("stream_chunk_pack should succeed with 2048 blocks");
+            .expect("stream_chunk_pack should succeed with 2048 blocks")
+            .1;
         assert_eq!(entries.len(), block_count as usize);
 
         // Read back via suffix-based index parse — this was the bug:
@@ -1861,8 +2280,8 @@ mod tests {
         let store = test_store("db");
         store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
         let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
-        assert!(store.head_manifest_etag("bases/x").await.unwrap().serves(first.etag.as_deref()));
+        assert!(store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
-        assert!(!store.head_manifest_etag("bases/x").await.unwrap().serves(first.etag.as_deref()));
+        assert!(!store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
     }
 }

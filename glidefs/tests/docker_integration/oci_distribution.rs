@@ -57,7 +57,6 @@ async fn test_handler() -> (Arc<BlockHandler>, TempDir) {
         device_name: "oci-dist-test".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -445,19 +444,19 @@ async fn test_publish_serve_pull_roundtrip() {
         .resolve(&image, &Credentials::Anonymous)
         .await
         .unwrap();
-    assert_eq!(resolved.layers.len(), 1, "single-layer image");
+    assert_eq!(resolved.layers().len(), 1, "single-layer image");
     assert_eq!(
-        resolved.layers[0].media_type,
+        resolved.layers()[0].media_type,
         "application/vnd.oci.image.layer.v1.tar+gzip"
     );
 
     // Verify config has correct diff_id.
-    let config: serde_json::Value = serde_json::from_slice(&resolved.config).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&resolved.config()).unwrap();
     let diff_ids = config["rootfs"]["diff_ids"].as_array().unwrap();
     assert_eq!(diff_ids.len(), 1, "config should have 1 diff_id");
 
     // Pull layer, decompress, parse tar, verify file contents.
-    let layer = &resolved.layers[0];
+    let layer = resolved.layers()[0];
     let stream = client
         .pull_layer(&image, layer, &Credentials::Anonymous)
         .await

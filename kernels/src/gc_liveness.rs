@@ -1,0 +1,1190 @@
+//! Theorem G: no pack is deleted while any reachable manifest, snapshot, fork or in-flight publish names it; and a pack no root names is
+//! reclaimed. No clock, any grace (`--grace-period 0` included), any number of collectors interleaved in any way. The decisions are kernel
+//! fns called verbatim by the collector (`cli::gc::reconcile_prefix`), the pack upload (`ContentStore::stream_chunk_pack`) and the fork
+//! (`ExportRouter::create_export`); the model below calls their specs.
+//!
+//! The protocol (one pack, the objects it concerns):
+//!
+//! * **The pending-publish marker** `{pack}.pack.{volume}@{gen}.{lease}.mk`. A writer creates it BEFORE it uploads the pack (fresh,
+//!   dedup hit or multipart alike) and removes it only after the volume manifest naming the pack is published. A pack with a marker is not
+//!   deleted. A dead writer's marker is reclaimed only when its holder cannot publish any more: the volume's manifest carries a newer fence
+//!   token, or the volume is gone ([`marker_reclaimable`]); no time. Axiom `E-fence`: a publisher superseded by a newer holder, or whose
+//!   volume is purged, cannot publish a manifest.
+//! * **The claim** `{pack}.pack.claim.{token}`: each collector pass creates its OWN claim (its token from the collector lease is unique), so
+//!   collectors never contend and never remove each other's claims ([`claim_removable`]: only the owner, after its delete or on abandon).
+//!   A writer that finds ANY claim on a pack key, whether the pack already existed or its own create won, does not use that key: it writes
+//!   the pack under a fresh id ([`upload_verdict`]). Marker down, then claims listed; claim down, then markers listed: one sees the other.
+//! * **The order of a pass.** List the packs; scan every snapshot, then every manifest ([`scan_after`]) to pick the unnamed ones
+//!   ([`gc_action`]); claim each (own claim); list its markers; scan the snapshots then the manifests AGAIN; delete only if the own claim
+//!   stands, no marker blocks, nothing names the pack and every root was read ([`delete_decision`]); then drop the own claim. The first
+//!   scan only chooses what to claim; safety rests on the second. A collector paused between its claim and its delete still holds the key:
+//!   nobody removes its claim, so no writer revives the key meanwhile and its late delete finds nothing named. The collector lease only
+//!   makes tokens unique and orders work (liveness); safety does not read it.
+//! * **Forks.** A fork reads its source, PUTs the child manifest, and re-reads the source; it commits only if the source is still found at
+//!   the version it read ([`fork_verdict`]), else rolls the child back. Snapshots scanned first, manifests last.
+//! * **Fail closed.** A root that cannot be read makes the scan incomplete: nothing is deleted.
+//!
+//! * [`thm_g_no_named_pack_is_deleted`]: along every sequence of events of ANY number of collectors (`PS::cols`, a map from token to pass)
+//!   interleaved arbitrarily, with writers, fences, forks, snapshot and manifest drops and crashes, and with a collector's decision to
+//!   delete and its DELETE two separate events, every pack a manifest, a snapshot, a committed fork child or an in-flight publish names is
+//!   in the store.
+//! * Liveness (leaks are in scope): a marker whose holder is superseded or gone is reclaimed ([`lemma_every_marker_is_eventually_removed`]);
+//!   a pack no root names with no blocking marker is deleted within two passes
+//!   ([`lemma_an_unnamed_pack_is_reclaimed_within_two_passes`], under `grace_fairness`); a claim a crashed collector left retires its pack
+//!   key (writers use fresh ids) and blocks no collector.
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_g1_today` (a writer uses a claimed key),
+//! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
+//! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
+//! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`.
+
+#[cfg(verus_only)]
+use crate::pack_liveness::verdict_spec;
+use crate::pack_liveness::{pack_verdict, Verdict};
+use vstd::prelude::*;
+
+verus! {
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Free,
+    /// Some collector's claim stands on the pack key.
+    Claimed,
+}
+
+/// A class of roots a pass scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Root {
+    Snapshots,
+    Manifests,
+}
+
+/// The collector's verdict for one listed pack, from the first scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcAction {
+    /// A root could not be read: change nothing.
+    Hold,
+    /// A manifest or snapshot names it: void its dead mark.
+    Keep,
+    /// Named by nothing, never marked: mark it dead now.
+    Mark,
+    /// Named by nothing and marked (or blocked by a marker), grace not elapsed.
+    Wait,
+    /// Named by nothing, grace elapsed, no blocking marker: claim it.
+    Claim,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadVerdict {
+    /// No claim stands on the key: the pack stays until our manifest names it.
+    Proceed,
+    /// A claim stands: remove our marker and write the pack under a fresh id.
+    FreshId,
+    /// Every id tried was claimed.
+    GiveUp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkVerdict {
+    Commit,
+    /// The source changed or vanished between the fork's read and its child's PUT: delete the child, fail the fork.
+    Rollback,
+}
+
+/// The second look, after the claim and the marker listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalAction {
+    Delete,
+    /// Drop the own claim, delete nothing.
+    Release,
+}
+
+// ---- The decisions ----
+
+/// The class a pass scans after `prev` (`None`: before any); `None` result: the scans are done.
+pub open spec fn scan_after_spec(prev: Option<Root>) -> Option<Root> {
+    if cfg!(feature = "mut_g3_manifests_first") {
+        match prev {
+            None => Some(Root::Manifests),
+            Some(Root::Manifests) => Some(Root::Snapshots),
+            Some(Root::Snapshots) => None,
+        }
+    } else {
+        match prev {
+            None => Some(Root::Snapshots),
+            Some(Root::Snapshots) => Some(Root::Manifests),
+            Some(Root::Manifests) => None,
+        }
+    }
+}
+
+pub fn scan_after(prev: Option<Root>) -> (r: Option<Root>)
+    ensures
+        r == scan_after_spec(prev),
+{
+    if cfg!(feature = "mut_g3_manifests_first") {
+        match prev {
+            None => Some(Root::Manifests),
+            Some(Root::Manifests) => Some(Root::Snapshots),
+            Some(Root::Snapshots) => None,
+        }
+    } else {
+        match prev {
+            None => Some(Root::Snapshots),
+            Some(Root::Snapshots) => Some(Root::Manifests),
+            Some(Root::Manifests) => None,
+        }
+    }
+}
+
+/// `complete`: every root was read. `blocked`: a marker that is not reclaimable names the pack. `marked`: a dead mark exists.
+/// `grace_elapsed`: the mark is older than the grace (a tuning input: safety does not depend on it).
+pub open spec fn action_spec(in_manifest: bool, in_snapshot: bool, complete: bool, blocked: bool, marked: bool, grace_elapsed: bool) -> GcAction {
+    if !complete && !cfg!(feature = "mut_g4_skip_unreadable") {
+        GcAction::Hold
+    } else {
+        match verdict_spec(in_manifest, in_snapshot, grace_elapsed) {
+            Verdict::Keep => GcAction::Keep,
+            Verdict::Wait => if marked {
+                GcAction::Wait
+            } else {
+                GcAction::Mark
+            },
+            Verdict::Reclaim => if blocked || cfg!(feature = "mut_never_claims") {
+                GcAction::Wait
+            } else {
+                GcAction::Claim
+            },
+        }
+    }
+}
+
+/// The collector's whole first-scan decision for a listed pack; the three booleans of [`pack_verdict`] are its inputs.
+pub fn gc_action(in_manifest: bool, in_snapshot: bool, complete: bool, blocked: bool, marked: bool, grace_elapsed: bool) -> (a: GcAction)
+    ensures
+        a == action_spec(in_manifest, in_snapshot, complete, blocked, marked, grace_elapsed),
+{
+    if !complete && !cfg!(feature = "mut_g4_skip_unreadable") {
+        GcAction::Hold
+    } else {
+        match pack_verdict(in_manifest, in_snapshot, grace_elapsed) {
+            Verdict::Keep => GcAction::Keep,
+            Verdict::Wait => if marked {
+                GcAction::Wait
+            } else {
+                GcAction::Mark
+            },
+            Verdict::Reclaim => if blocked || cfg!(feature = "mut_never_claims") {
+                GcAction::Wait
+            } else {
+                GcAction::Claim
+            },
+        }
+    }
+}
+
+/// The delete decision, after the claim, the marker listing and the second scan. `claimed`: this pass's own claim stands.
+pub open spec fn delete_decision_spec(claimed: bool, blocking: bool, in_manifest: bool, in_snapshot: bool, complete: bool) -> FinalAction {
+    if (claimed || cfg!(feature = "mut_delete_without_claim")) && (!blocking || cfg!(feature = "mut_delete_ignores_marker")) && !in_manifest
+        && (!in_snapshot || cfg!(feature = "mut_delete_ignores_snapshots")) && (complete || cfg!(feature = "mut_g4_skip_unreadable")) {
+        FinalAction::Delete
+    } else {
+        FinalAction::Release
+    }
+}
+
+#[allow(clippy::match_like_matches_macro)]
+pub fn delete_decision(claimed: bool, blocking: bool, in_manifest: bool, in_snapshot: bool, complete: bool) -> (r: FinalAction)
+    ensures
+        r == delete_decision_spec(claimed, blocking, in_manifest, in_snapshot, complete),
+{
+    if (claimed || cfg!(feature = "mut_delete_without_claim")) && (!blocking || cfg!(feature = "mut_delete_ignores_marker")) && !in_manifest
+        && (!in_snapshot || cfg!(feature = "mut_delete_ignores_snapshots")) && (complete || cfg!(feature = "mut_g4_skip_unreadable")) {
+        FinalAction::Delete
+    } else {
+        FinalAction::Release
+    }
+}
+
+/// Whether the collector with token `who` may remove the claim owned by token `owner`: only its owner (after its delete or on abandon).
+/// `after_own_delete`: `who` has itself deleted the pack under its own claim. The mutants: `mut_drops_older_claim` lets any newer collector
+/// drop an older collector's claim; `mut_clears_stale_claim` lets a newer one do it after its own delete (the rule that was proposed for
+/// reclaiming a crashed collector's claims: unsafe, a paused collector still holds an unchecked decision to delete).
+pub open spec fn claim_removable_spec(owner: int, who: int, after_own_delete: bool) -> bool {
+    owner == who || (cfg!(feature = "mut_drops_older_claim") && owner < who)
+        || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
+}
+
+pub fn claim_removable(owner: u64, who: u64, after_own_delete: bool) -> (r: bool)
+    ensures
+        r == claim_removable_spec(owner as int, who as int, after_own_delete),
+{
+    owner == who || (cfg!(feature = "mut_drops_older_claim") && owner < who)
+        || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
+}
+
+/// A kept pack's dead mark is void: any root (manifest or snapshot) that names it restarts its grace.
+pub open spec fn revive_spec(in_manifest: bool, in_snapshot: bool, marked: bool) -> bool {
+    marked && (in_manifest || in_snapshot)
+}
+
+pub fn revive(in_manifest: bool, in_snapshot: bool, marked: bool) -> (r: bool)
+    ensures
+        r == revive_spec(in_manifest, in_snapshot, marked),
+{
+    marked && (in_manifest || (in_snapshot && !cfg!(feature = "mut_g2_today")))
+}
+
+/// A writer's upload of a pack, its marker down, after it listed the claims on the key (whether the pack existed or its create won).
+/// `attempt`: how many ids it has tried; `max`: how many it may.
+pub open spec fn upload_verdict_spec(claim: Slot, attempt: int, max: int) -> UploadVerdict {
+    if claim == Slot::Free || cfg!(feature = "mut_g1_today") {
+        UploadVerdict::Proceed
+    } else if attempt + 1 < max {
+        UploadVerdict::FreshId
+    } else {
+        UploadVerdict::GiveUp
+    }
+}
+
+#[allow(clippy::match_like_matches_macro)]
+pub fn upload_verdict(claim: Slot, attempt: u32, max: u32) -> (v: UploadVerdict)
+    ensures
+        v == upload_verdict_spec(claim, attempt as int, max as int),
+{
+    let free = match claim {
+        Slot::Free => true,
+        _ => false,
+    };
+    if free || cfg!(feature = "mut_g1_today") {
+        UploadVerdict::Proceed
+    } else if attempt < u32::MAX && attempt + 1 < max {
+        UploadVerdict::FreshId
+    } else {
+        UploadVerdict::GiveUp
+    }
+}
+
+/// A marker whose holder cannot publish: `stamp`: the (generation, lease) the volume's manifest carries now (`None`: no manifest);
+/// `definition_found`: the volume's definition exists; `token`: the (generation, lease) the marker was made under.
+/// Newer holder, or the volume gone (no manifest and no definition).
+pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, definition_found: bool, token: (u64, u64)) -> bool {
+    if cfg!(feature = "mut_marker_never_reclaimed") {
+        false
+    } else {
+        match stamp {
+            Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
+            None => !definition_found,
+        }
+    }
+}
+
+pub fn marker_reclaimable(stamp: Option<(u64, u64)>, definition_found: bool, token: (u64, u64)) -> (r: bool)
+    ensures
+        r == marker_reclaimable_spec(stamp, definition_found, token),
+{
+    if cfg!(feature = "mut_marker_never_reclaimed") {
+        false
+    } else {
+        match stamp {
+            Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
+            None => !definition_found,
+        }
+    }
+}
+
+/// After the child manifest is PUT: the source object was found, at the version the fork read.
+pub open spec fn fork_verdict_spec(found: bool, same_version: bool) -> ForkVerdict {
+    if (found && same_version) || cfg!(feature = "mut_g3_no_recheck") {
+        ForkVerdict::Commit
+    } else {
+        ForkVerdict::Rollback
+    }
+}
+
+pub fn fork_verdict(found: bool, same_version: bool) -> (v: ForkVerdict)
+    ensures
+        v == fork_verdict_spec(found, same_version),
+{
+    if (found && same_version) || cfg!(feature = "mut_g3_no_recheck") {
+        ForkVerdict::Commit
+    } else {
+        ForkVerdict::Rollback
+    }
+}
+
+// ---- The model: one pack, the roots that may name it, markers, one fork, two collectors, writers ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkSt {
+    Idle,
+    Read,
+    Put,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gp {
+    Idle,
+    /// The own claim is down, the markers not yet listed.
+    Claimed,
+    /// Scanning (after the marker listing): the class scanned last.
+    Scan(Option<Root>),
+    /// The decision is Delete; the DELETE is not yet issued.
+    Pending,
+    /// The pack is deleted, the own claim not yet dropped.
+    Deleted,
+}
+
+/// Where a writer is, for the events that move one writer out of its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ph {
+    Pm,
+    Pub,
+    Rel,
+    Dm,
+}
+
+/// One collector's pass and its own claim on the pack key.
+pub struct Col {
+    pub gp: Gp,
+    /// This collector's claim object stands on the pack key.
+    pub claim: bool,
+    pub blk: bool,
+    pub os: bool,
+    pub om: bool,
+    pub complete: bool,
+}
+
+pub struct PS {
+    pub exists: bool,
+    pub mnf: bool,
+    pub src: bool,
+    pub src_snap: bool,
+    /// The fork's source object exists; its version now (`sv`), and the version the fork read (`rv`).
+    pub sfound: bool,
+    pub sv: int,
+    pub rv: int,
+    /// Some snapshot (not the fork's source) names it.
+    pub snp: bool,
+    pub fork: ForkSt,
+    /// A committed fork child's manifest names it.
+    pub child: bool,
+    /// Writers by place; each has exactly one marker. `rm`: markers of writers that cannot publish, not yet reclaimed.
+    pub pm: int,
+    pub pb: int,
+    pub rl: int,
+    pub dm: int,
+    pub rm: int,
+    /// Every collector's pass, by token (any number; a token with no entry is a collector not yet started).
+    pub cols: Map<int, Col>,
+}
+
+pub enum Ev {
+    WMark,
+    WCheck { large: bool },
+    WPublish,
+    WRelease,
+    WAbandon { from: Ph },
+    WFence { from: Ph, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64) },
+    WUnname,
+    SrcDrop,
+    /// The source object is rewritten (a new version), still naming the pack or not.
+    SrcRewrite { keep: bool },
+    SnapDrop,
+    ForkRead,
+    ForkPut,
+    ForkRecheck,
+    ChildDrop,
+    GClaim { w: int },
+    GList { w: int },
+    GObs { w: int, readable: bool },
+    GFinal { w: int },
+    /// The decided delete is carried out (no look at anything since the decision).
+    GDelete { w: int },
+    GClear { w: int },
+    GCrash { w: int },
+    /// Collector `w` tries to remove `victim`'s claim.
+    GDrop { w: int, victim: int },
+}
+
+pub open spec fn new_col() -> Col {
+    Col { gp: Gp::Idle, claim: false, blk: false, os: false, om: false, complete: true }
+}
+
+pub open spec fn init_state(src_snap: bool) -> PS {
+    PS {
+        exists: false,
+        mnf: false,
+        src: false,
+        src_snap,
+        sfound: false,
+        sv: 0,
+        rv: 0,
+        snp: false,
+        fork: ForkSt::Idle,
+        child: false,
+        pm: 0,
+        pb: 0,
+        rl: 0,
+        dm: 0,
+        rm: 0,
+        cols: Map::empty(),
+    }
+}
+
+pub open spec fn col(s: PS, w: int) -> Col {
+    if s.cols.dom().contains(w) {
+        s.cols[w]
+    } else {
+        new_col()
+    }
+}
+
+pub open spec fn with_col(s: PS, w: int, c: Col) -> PS {
+    PS { cols: s.cols.insert(w, c), ..s }
+}
+
+/// Some collector's claim stands on the pack key.
+pub open spec fn any_claim(s: PS) -> bool {
+    exists|w: int| #[trigger] col(s, w).claim
+}
+
+pub open spec fn count(s: PS, from: Ph) -> int {
+    match from {
+        Ph::Pm => s.pm,
+        Ph::Pub => s.pb,
+        Ph::Rel => s.rl,
+        Ph::Dm => s.dm,
+    }
+}
+
+pub open spec fn take(s: PS, from: Ph) -> PS {
+    match from {
+        Ph::Pm => PS { pm: s.pm - 1, ..s },
+        Ph::Pub => PS { pb: s.pb - 1, ..s },
+        Ph::Rel => PS { rl: s.rl - 1, ..s },
+        Ph::Dm => PS { dm: s.dm - 1, ..s },
+    }
+}
+
+pub open spec fn step(s: PS, e: Ev) -> PS {
+    match e {
+        Ev::WMark => PS { pm: s.pm + 1, ..s },
+        // The writer lists the claims on the key after its marker (whether the pack existed or its create won).
+        Ev::WCheck { large } => if s.pm > 0 {
+            let created = !s.exists && !large;
+            let claim = if any_claim(s) { Slot::Claimed } else { Slot::Free };
+            if upload_verdict_spec(claim, 0, 8) == UploadVerdict::Proceed {
+                PS { pm: s.pm - 1, pb: s.pb + 1, exists: true, ..s }
+            } else {
+                // The key is retired for it; a pack it just created stays behind, unnamed, for a collector.
+                PS { pm: s.pm - 1, exists: s.exists || created, ..s }
+            }
+        } else {
+            s
+        },
+        Ev::WPublish => if s.pb > 0 && s.exists {
+            PS { pb: s.pb - 1, rl: s.rl + 1, mnf: true, ..s }
+        } else {
+            s
+        },
+        Ev::WRelease => if s.rl > 0 {
+            PS { rl: s.rl - 1, ..s }
+        } else {
+            s
+        },
+        Ev::WAbandon { from } => if from != Ph::Dm && count(s, from) > 0 {
+            PS { dm: take(s, from).dm + 1, ..take(s, from) }
+        } else {
+            s
+        },
+        Ev::WFence { from, stamp, def, token } => if marker_reclaimable_spec(stamp, def, token) && count(s, from) > 0 {
+            PS { rm: s.rm + 1, ..take(s, from) }
+        } else {
+            s
+        },
+        Ev::WUnname => PS { mnf: false, ..s },
+        Ev::SrcDrop => PS { src: false, sfound: false, ..s },
+        Ev::SrcRewrite { keep } => PS { src: s.src && keep, sv: s.sv + 1, ..s },
+        Ev::SnapDrop => PS { snp: false, ..s },
+        Ev::ForkRead => if s.src && s.fork == ForkSt::Idle {
+            PS { fork: ForkSt::Read, rv: s.sv, ..s }
+        } else {
+            s
+        },
+        Ev::ForkPut => if s.fork == ForkSt::Read {
+            PS { fork: ForkSt::Put, ..s }
+        } else {
+            s
+        },
+        Ev::ForkRecheck => if s.fork == ForkSt::Put {
+            if fork_verdict_spec(s.sfound, s.sv == s.rv) == ForkVerdict::Commit {
+                PS { child: true, fork: ForkSt::Idle, ..s }
+            } else {
+                PS { fork: ForkSt::Idle, ..s }
+            }
+        } else {
+            s
+        },
+        Ev::ChildDrop => PS { child: false, ..s },
+        // The first scan chose this pack; safety does not depend on why. The collector's claim is its own key: it always succeeds.
+        Ev::GClaim { w } => if col(s, w).gp == Gp::Idle && s.exists {
+            with_col(s, w, Col { gp: Gp::Claimed, claim: true, ..col(s, w) })
+        } else {
+            s
+        },
+        // The markers, listed after the claim; the reclaimable ones removed.
+        Ev::GList { w } => if col(s, w).gp == Gp::Claimed {
+            let c = Col { gp: Gp::Scan(None), blk: s.pm + s.pb + s.rl + s.dm > 0, os: false, om: false, complete: true, ..col(s, w) };
+            PS { rm: 0, ..with_col(s, w, c) }
+        } else {
+            s
+        },
+        Ev::GObs { w, readable } => match col(s, w).gp {
+            Gp::Scan(prev) => match scan_after_spec(prev) {
+                Some(r) => with_col(s, w, Col {
+                    gp: Gp::Scan(Some(r)),
+                    os: if r == Root::Snapshots { readable && (s.snp || (s.src && s.src_snap)) } else { col(s, w).os },
+                    om: if r == Root::Manifests {
+                        readable && (s.mnf || s.child || s.fork == ForkSt::Put || (s.src && !s.src_snap))
+                    } else {
+                        col(s, w).om
+                    },
+                    complete: col(s, w).complete && readable,
+                    ..col(s, w)
+                }),
+                None => s,
+            },
+            _ => s,
+        },
+        Ev::GFinal { w } => match col(s, w).gp {
+            Gp::Scan(prev) => if scan_after_spec(prev) == None::<Root> {
+                let c = col(s, w);
+                match delete_decision_spec(c.claim, c.blk, c.om, c.os, c.complete) {
+                    FinalAction::Delete => with_col(s, w, Col { gp: Gp::Pending, ..c }),
+                    FinalAction::Release => with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(w, w, false) && c.claim, ..c }),
+                }
+            } else {
+                s
+            },
+            _ => s,
+        },
+        Ev::GDelete { w } => if col(s, w).gp == Gp::Pending {
+            PS { exists: false, ..with_col(s, w, Col { gp: Gp::Deleted, ..col(s, w) }) }
+        } else {
+            s
+        },
+        Ev::GClear { w } => if col(s, w).gp == Gp::Deleted {
+            with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(w, w, false) && col(s, w).claim, ..col(s, w) })
+        } else {
+            s
+        },
+        // The collector dies: its claim stays.
+        Ev::GCrash { w } => with_col(s, w, Col { gp: Gp::Idle, ..col(s, w) }),
+        // An owner drops its own claim only outside its pass (after its delete, or on abandon): its own code never drops it mid-pass.
+        // `after_own_delete`: the dropper has itself deleted this pack under its own claim.
+        Ev::GDrop { w, victim } => if col(s, victim).claim && claim_removable_spec(victim, w, col(s, w).gp == Gp::Deleted) && (w != victim || !pass(col(s, victim))) {
+            with_col(s, victim, Col { claim: false, ..col(s, victim) })
+        } else {
+            s
+        },
+    }
+}
+
+/// Every pack a manifest, snapshot, committed fork child or in-flight publish names is in the store.
+pub open spec fn no_named_pack_missing(s: PS) -> bool {
+    (s.mnf || s.child || s.src || s.snp || s.pb > 0) ==> s.exists
+}
+
+pub open spec fn pass(c: Col) -> bool {
+    match c.gp {
+        Gp::Claimed => true,
+        Gp::Scan(_) => true,
+        Gp::Pending => true,
+        _ => false,
+    }
+}
+
+pub open spec fn scanning(c: Col) -> bool {
+    match c.gp {
+        Gp::Scan(_) => true,
+        _ => false,
+    }
+}
+
+pub open spec fn scanned_snapshots(c: Col) -> bool {
+    match c.gp {
+        Gp::Scan(p) => p == Some(Root::Snapshots) || p == Some(Root::Manifests),
+        _ => false,
+    }
+}
+
+pub open spec fn scanned_manifests(c: Col) -> bool {
+    match c.gp {
+        Gp::Scan(p) => p == Some(Root::Manifests),
+        _ => false,
+    }
+}
+
+/// What holds of one collector's pass whatever the other does: its own claim stands (nobody else removes it), so no writer gets past
+/// its check, and what its clean scans found stays true.
+pub open spec fn col_inv(s: PS, c: Col) -> bool {
+    (pass(c) ==> c.claim)
+    && (scanning(c) && !c.blk ==> s.pb == 0 && s.rl == 0)
+    && (scanned_snapshots(c) && c.complete && !c.os ==> !(s.src && s.src_snap) && !s.snp)
+    && (scanned_manifests(c) && c.complete && !c.om ==> !(s.src && !s.src_snap))
+    && (scanned_manifests(c) && c.complete && !c.om && !c.os ==> !s.child)
+    && (scanned_manifests(c) && c.complete && !c.om && !c.blk ==> !s.mnf)
+    // The decision to delete, once taken, stays safe to carry out: nothing names the pack, nothing is in flight, and nothing can start.
+    && (c.gp == Gp::Pending ==> !s.mnf && !s.child && !s.src && !s.snp && s.pb == 0 && c.claim)
+}
+
+pub open spec fn inv(s: PS) -> bool {
+    no_named_pack_missing(s)
+    && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
+    && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
+    && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
+    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
+    && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
+}
+
+pub open spec fn run(s: PS, t: Seq<Ev>) -> PS
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        s
+    } else {
+        run(step(s, t[0]), t.subrange(1, t.len() as int))
+    }
+}
+
+proof fn ev_wmark(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WMark)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WMark), col(step(s, Ev::WMark), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wcheck(s: PS, large: bool)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WCheck { large })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WCheck { large }), col(step(s, Ev::WCheck { large }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wpublish(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WPublish)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WPublish), col(step(s, Ev::WPublish), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wrelease(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WRelease)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WRelease), col(step(s, Ev::WRelease), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wabandon(s: PS, from: Ph)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WAbandon { from })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WAbandon { from }), col(step(s, Ev::WAbandon { from }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64))
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WFence { from, stamp, def, token })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token }), col(step(s, Ev::WFence { from, stamp, def, token }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wunname(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WUnname)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WUnname), col(step(s, Ev::WUnname), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_srcdrop(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::SrcDrop)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::SrcDrop), col(step(s, Ev::SrcDrop), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_srcrewrite(s: PS, keep: bool)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::SrcRewrite { keep })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::SrcRewrite { keep }), col(step(s, Ev::SrcRewrite { keep }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_snapdrop(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::SnapDrop)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::SnapDrop), col(step(s, Ev::SnapDrop), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_forkread(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::ForkRead)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ForkRead), col(step(s, Ev::ForkRead), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_forkput(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::ForkPut)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ForkPut), col(step(s, Ev::ForkPut), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_forkrecheck(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::ForkRecheck)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ForkRecheck), col(step(s, Ev::ForkRecheck), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_childdrop(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::ChildDrop)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ChildDrop), col(step(s, Ev::ChildDrop), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_gclaim(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GClaim { w })),
+{
+    let s2 = step(s, Ev::GClaim { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_glist(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GList { w })),
+{
+    let s2 = step(s, Ev::GList { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_gobs(s: PS, w: int, readable: bool)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GObs { w, readable })),
+{
+    let s2 = step(s, Ev::GObs { w, readable });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_gfinal(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GFinal { w })),
+{
+    let s2 = step(s, Ev::GFinal { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_gdelete(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GDelete { w })),
+{
+    let s2 = step(s, Ev::GDelete { w });
+    if col(s, w).gp == Gp::Pending {
+        assert(col_inv(s, col(s, w)));
+        assert(!s.mnf && !s.child && !s.src && !s.snp && s.pb == 0);
+        assert(no_named_pack_missing(s2));
+    }
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_gclear(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GClear { w })),
+{
+    let s2 = step(s, Ev::GClear { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_gcrash(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GCrash { w })),
+{
+    let s2 = step(s, Ev::GCrash { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_gdrop(s: PS, w: int, victim: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GDrop { w, victim })),
+{
+    let s2 = step(s, Ev::GDrop { w, victim });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, victim)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != victim {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, e)),
+{
+    match e {
+        Ev::WMark => ev_wmark(s),
+        Ev::WCheck { large } => ev_wcheck(s, large),
+        Ev::WPublish => ev_wpublish(s),
+        Ev::WRelease => ev_wrelease(s),
+        Ev::WAbandon { from } => ev_wabandon(s, from),
+        Ev::WFence { from, stamp, def, token } => ev_wfence(s, from, stamp, def, token),
+        Ev::WUnname => ev_wunname(s),
+        Ev::SrcDrop => ev_srcdrop(s),
+        Ev::SrcRewrite { keep } => ev_srcrewrite(s, keep),
+        Ev::SnapDrop => ev_snapdrop(s),
+        Ev::ForkRead => ev_forkread(s),
+        Ev::ForkPut => ev_forkput(s),
+        Ev::ForkRecheck => ev_forkrecheck(s),
+        Ev::ChildDrop => ev_childdrop(s),
+        Ev::GClaim { w } => ev_gclaim(s, w),
+        Ev::GList { w } => ev_glist(s, w),
+        Ev::GObs { w, readable } => ev_gobs(s, w, readable),
+        Ev::GFinal { w } => ev_gfinal(s, w),
+        Ev::GDelete { w } => ev_gdelete(s, w),
+        Ev::GClear { w } => ev_gclear(s, w),
+        Ev::GCrash { w } => ev_gcrash(s, w),
+        Ev::GDrop { w, victim } => ev_gdrop(s, w, victim),
+    }
+}
+
+pub proof fn lemma_the_initial_state_is_in_the_invariant(src_snap: bool)
+    ensures
+        inv(init_state(src_snap)),
+{
+}
+
+/// G: along every sequence of events, two collectors interleaved arbitrarily with writers, fences, forks, drops and crashes, whatever a
+/// manifest, a snapshot, a committed fork child or an in-flight publish names is in the store: no pack is deleted while named. No grace,
+/// no clock, no lease.
+pub proof fn thm_g_no_named_pack_is_deleted(s: PS, t: Seq<Ev>)
+    requires
+        inv(s),
+    ensures
+        inv(run(s, t)),
+        no_named_pack_missing(run(s, t)),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        lemma_every_event_keeps_the_invariant(s, t[0]);
+        thm_g_no_named_pack_is_deleted(step(s, t[0]), t.subrange(1, t.len() as int));
+    }
+}
+
+pub proof fn thm_g_from_the_empty_store(src_snap: bool, t: Seq<Ev>)
+    ensures
+        no_named_pack_missing(run(init_state(src_snap), t)),
+{
+    lemma_the_initial_state_is_in_the_invariant(src_snap);
+    thm_g_no_named_pack_is_deleted(init_state(src_snap), t);
+}
+
+// ---- Liveness: every refusal has a partner ----
+
+/// The scan order the proof needs.
+pub proof fn lemma_scan_visits_snapshots_before_manifests()
+    ensures
+        scan_after_spec(None) == Some(Root::Snapshots),
+        scan_after_spec(Some(Root::Snapshots)) == Some(Root::Manifests),
+        scan_after_spec(Some(Root::Manifests)) == None::<Root>,
+{
+}
+
+/// Liveness partner of `Hold` and of the delete's refusal on an unreadable root: with every root read, an unnamed pack is never held.
+pub proof fn lemma_a_complete_scan_never_holds(in_manifest: bool, in_snapshot: bool, blocked: bool, marked: bool, grace_elapsed: bool)
+    ensures
+        action_spec(in_manifest, in_snapshot, true, blocked, marked, grace_elapsed) != GcAction::Hold,
+        !in_manifest && !in_snapshot ==> action_spec(in_manifest, in_snapshot, true, blocked, marked, grace_elapsed) != GcAction::Keep,
+        delete_decision_spec(true, false, false, false, true) == FinalAction::Delete,
+{
+}
+
+/// Liveness partner of `Wait` (a blocked pack) and of the delete's refusal on a marker: a marker whose holder is superseded, or whose
+/// volume is gone, is reclaimable: the next claim's listing removes it and does not block.
+pub proof fn lemma_a_superseded_marker_is_reclaimable(sgen: u64, slease: u64, tgen: u64, tlease: u64, def: bool)
+    ensures
+        sgen > tgen ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
+        sgen == tgen && slease > tlease ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
+        marker_reclaimable_spec(None, false, (tgen, tlease)),
+        !marker_reclaimable_spec(None, true, (tgen, tlease)),
+{
+}
+
+/// A pack nothing names, no blocking marker, as the passes see it: whether it has a dead mark, whether it is stored.
+pub struct Q {
+    pub marked: bool,
+    pub exists: bool,
+}
+
+/// Fairness axiom `grace_fairness` (the grace, a tuning input, is finite): by the next pass every marked pack's grace has elapsed.
+pub open spec fn grace_fairness(ge: spec_fn(bool) -> bool) -> bool {
+    forall|m: bool| m ==> #[trigger] ge(m)
+}
+
+/// One complete pass over a pack nothing names and no marker blocks (its own claim is down, the second scan finds nothing). Claims of
+/// other collectors, crashed or not, are not an input: they block no collector.
+pub open spec fn qpass(q: Q, ge: spec_fn(bool) -> bool) -> Q {
+    if !q.exists {
+        q
+    } else {
+        match action_spec(false, false, true, false, q.marked, ge(q.marked)) {
+            GcAction::Claim => match delete_decision_spec(true, false, false, false, true) {
+                FinalAction::Delete => Q { marked: false, exists: false },
+                FinalAction::Release => q,
+            },
+            GcAction::Mark => Q { marked: true, ..q },
+            _ => q,
+        }
+    }
+}
+
+/// Liveness: a pack no root names and no marker blocks is deleted within TWO collector passes (a dead mark made, the claim made and the
+/// pack deleted), under `grace_fairness`; a claim a crashed collector left costs no pass.
+pub proof fn lemma_an_unnamed_pack_is_reclaimed_within_two_passes(q: Q, ge: spec_fn(bool) -> bool)
+    requires
+        grace_fairness(ge),
+    ensures
+        !qpass(qpass(q, ge), ge).exists,
+{
+    assert(ge(true));
+}
+
+/// Liveness partner of a delete's refusal: a pass whose own claim stands, with nothing blocking and nothing naming the pack, deletes it.
+pub proof fn lemma_a_clean_claim_deletes()
+    ensures
+        delete_decision_spec(true, false, false, false, true) == FinalAction::Delete,
+        delete_decision_spec(false, false, false, false, true) == FinalAction::Release,
+{
+}
+
+/// A claim another collector left (crashed, slow, anything) never stops a collector from claiming: its claim is its own key.
+pub proof fn lemma_a_collector_claims_whatever_claims_stand(s: PS, w: int)
+    requires
+        col(s, w).gp == Gp::Idle,
+        s.exists,
+    ensures
+        col(step(s, Ev::GClaim { w }), w).claim,
+{
+}
+
+/// Liveness partner of a claim's removal: only its owner removes it, and the owner always may.
+pub proof fn lemma_an_owner_may_remove_its_claim(owner: int)
+    ensures
+        claim_removable_spec(owner, owner, false),
+{
+}
+
+/// The leak a crash costs, and no more: a collector that dies keeps its claims (each a small object, one per pack of that pass; they retire
+/// the keys for writers and block no collector). Nobody else clears them: the proposed rule (the current lease holder clears a superseded
+/// token's claim after its own delete) is `mut_clears_stale_claim`, and the proof is red on it: a collector paused after its decision
+/// still holds an unchecked delete, and the cleared key is revived under it.
+pub proof fn lemma_a_crash_leaves_its_claims_and_changes_nothing_else(s: PS, w: int)
+    ensures
+        col(step(s, Ev::GCrash { w }), w).claim == col(s, w).claim,
+        step(s, Ev::GCrash { w }).exists == s.exists,
+{
+}
+
+/// A pack claimed by a collector that crashed (a superseded token) is reclaimed like any unnamed pack: its claim is another collector's
+/// key, so it stops no collector from claiming, and (nothing being named) the two passes delete it. Only the claim tombstone stays.
+pub proof fn lemma_a_pack_claimed_by_a_dead_collector_is_reclaimed(s: PS, w: int, q: Q, ge: spec_fn(bool) -> bool)
+    requires
+        grace_fairness(ge),
+        col(s, w).gp == Gp::Idle,
+        s.exists,
+    ensures
+        col(step(s, Ev::GClaim { w }), w).claim,
+        !qpass(qpass(q, ge), ge).exists,
+{
+    lemma_an_unnamed_pack_is_reclaimed_within_two_passes(q, ge);
+}
+
+/// Liveness partner of the writer's retry: a writer that finds no claim proceeds; one that finds a claim has an id to try next until
+/// its attempts run out.
+pub proof fn lemma_a_writer_without_a_claim_proceeds(attempt: int, max: int)
+    ensures
+        upload_verdict_spec(Slot::Free, attempt, max) == UploadVerdict::Proceed,
+        attempt + 1 < max ==> upload_verdict_spec(Slot::Claimed, attempt, max) == UploadVerdict::FreshId,
+{
+}
+
+/// Fairness axiom `writers_finish`: an in-flight writer takes its next step (check, publish, release); its pack is stored.
+pub open spec fn writers_finish(s: PS) -> bool {
+    s.exists
+}
+
+/// Fairness axiom `successor_arrives`: a holder that died is superseded (a newer fence token on its volume, a later bless of its base,
+/// which stamps a higher token into the base manifest) or its volume is gone. A bless that crashed and is never retried and whose base
+/// is never removed is outside this axiom: its markers stay until an operator abandons the base (`glidefs gc --abandon-bless`).
+pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: bool, token: (u64, u64)) -> bool {
+    marker_reclaimable_spec(stamp, def, token)
+}
+
+pub open spec fn markers(s: PS) -> int {
+    s.pm + s.pb + s.rl + s.dm + s.rm
+}
+
+/// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
+/// is superseded or gone, becomes reclaimable and the next marker listing removes it.
+pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64), large: bool, w: int)
+    requires
+        inv(s),
+        writers_finish(s),
+    ensures
+        s.rl > 0 ==> markers(step(s, Ev::WRelease)) == markers(s) - 1,
+        s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
+        s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
+        (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
+            && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
+        col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,
+{
+}
+
+/// Liveness partner of `Rollback` (a validator's completeness): a fork whose source is found at the version it read commits.
+pub proof fn lemma_a_fork_of_an_unchanged_source_commits()
+    ensures
+        fork_verdict_spec(true, true) == ForkVerdict::Commit,
+{
+}
+
+/// The grace (a tuning input): a kept pack's mark is void whichever root names it.
+pub proof fn lemma_a_kept_pack_loses_its_mark(in_manifest: bool, in_snapshot: bool)
+    requires
+        in_manifest || in_snapshot,
+    ensures
+        revive_spec(in_manifest, in_snapshot, true),
+{
+}
+
+} // verus!

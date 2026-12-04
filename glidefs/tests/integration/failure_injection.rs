@@ -195,11 +195,10 @@ async fn create_test_cache(
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -238,7 +237,7 @@ async fn create_reader_from_manifest(
     Arc<SimpleBlockCache>,
     Arc<ExportMetrics>,
 ) {
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
 
     // Fetch VolumeManifest from S3
     let (manifest_bytes, _etag) = content_store
@@ -254,7 +253,6 @@ async fn create_reader_from_manifest(
         device_name: name.to_string(),
         device_size: volume_manifest.size,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let metrics = Arc::new(ExportMetrics::new());
@@ -893,13 +891,10 @@ async fn test_partial_pack_upload_preserves_dirty() {
 // DELETE_ALL_SNAPSHOTS PARTIAL FAILURE
 // =============================================================================
 
-/// Test: delete_all_snapshots returns Ok even when individual deletes fail.
-///
-/// This documents the best-effort contract: callers (e.g. purge_export)
-/// cannot distinguish partial cleanup from full success. Orphaned snapshots
-/// remain and their referenced packs won't be collected by GC.
+/// Test: delete_all_snapshots reports `PurgeIncomplete` when a delete fails (`purge_tally`: done means every object was removed), and a
+/// retry without the fault completes.
 #[tokio::test]
-async fn test_delete_all_snapshots_returns_ok_on_partial_failure() {
+async fn test_delete_all_snapshots_reports_incomplete_on_partial_failure() {
     let s3 = Arc::new(FailingObjectStore::new());
     let temp_dir = TempDir::new().unwrap();
     let (cache, content_store, pack_index_cache, volume_manifest, _clean_cache, _metrics) =
@@ -925,12 +920,12 @@ async fn test_delete_all_snapshots_returns_ok_on_partial_failure() {
     let snapshots = content_store.list_snapshots("vol1").await.unwrap();
     assert_eq!(snapshots.len(), 2, "should have 2 snapshots");
 
-    // Enable delete failures — delete_all_snapshots should still return Ok
+    // Enable delete failures: the purge must not report done while objects remain
     s3.set_fail_deletes(true);
     let result = content_store.delete_all_snapshots("test", "vol1").await;
     assert!(
-        result.is_ok(),
-        "delete_all_snapshots should return Ok even when deletes fail"
+        matches!(result, Err(glidefs::block::content_store::ContentStoreError::PurgeIncomplete(_))),
+        "a purge that left snapshots behind must fail: {result:?}"
     );
 
     // Snapshots should still exist (deletes failed)

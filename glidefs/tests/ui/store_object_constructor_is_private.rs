@@ -2,5 +2,5 @@
 use glidefs::block::content_store::StoreObject;
 
 fn main() {
-    let _ = StoreObject { inner: std::sync::Arc::new(1u8) };
+    let _ = StoreObject { inner: std::sync::Arc::new(1u8), version: None };
 }

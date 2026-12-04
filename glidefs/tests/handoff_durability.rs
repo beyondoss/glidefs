@@ -312,7 +312,6 @@ url = "{storage_url}"
 [servers.nbd]
 api_address = "127.0.0.1:{api_port}"
 block_size = 4096
-wal_sync = false
 flush_threshold = 32
 nbd_dead_conn_timeout = 30
 max_connections = 64

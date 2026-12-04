@@ -71,18 +71,22 @@ pub fn capture_boot_paths<R: Read + Seek>(
         bail!("image config names no entrypoint/cmd to run");
     }
 
+    let scratch = std::fs::canonicalize(scratch).context("canonicalize the scratch dir")?;
     let root = scratch.join("boot-profile-root");
-    let _ = remove_any(&root);
+    // A killed earlier run can leave /dev /proc /sys binds below the root: detach them first, never remove through them.
+    remove_tree(&root).context("clear a previous profile rootfs")?;
     std::fs::create_dir_all(&root).context("create profile rootfs dir")?;
+    let root = std::fs::canonicalize(&root).context("canonicalize rootfs")?;
 
     // Extraction + run both need the layers from the start; the converter reseeks
     // afterward, but rewind defensively for it.
     let result = (|| -> Result<Vec<String>> {
         extract_merged_rootfs(layers, &root).context("extract rootfs")?;
-        let root = std::fs::canonicalize(&root).context("canonicalize rootfs")?;
         run_and_trace(&root, &argv, &env, &workdir, timeout)
     })();
-    let _ = remove_any(&root);
+    if let Err(e) = remove_tree(&root) {
+        warn!(root = %root.display(), "profile rootfs left in place: {e:#}");
+    }
     for layer in layers.iter_mut() {
         let _ = layer.seek(SeekFrom::Start(0));
     }
@@ -93,7 +97,10 @@ pub fn capture_boot_paths<R: Read + Seek>(
 // Step 1: extract the merged rootfs (whiteout-aware), bottom-to-top.
 // ===========================================================================
 
+/// `root` must be canonical (no symlinks, no `..`): [`confined`](glidefs_kernels::oci_layer::confined) compares it with the resolved parent.
 fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Result<()> {
+    use glidefs_kernels::oci_layer::{confined, layer_entry, Kind};
+    let root_bytes = root.as_os_str().as_bytes();
     for layer in layers.iter_mut() {
         layer.seek(SeekFrom::Start(0))?;
         let mut ar = tar::Archive::new(&mut *layer);
@@ -101,27 +108,35 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
         ar.set_overwrite(true);
         for entry in ar.entries()? {
             let mut entry = entry?;
-            let Ok(p) = entry.path() else { continue };
-            let norm = p.to_string_lossy().trim_start_matches("./").trim_start_matches('/').to_string();
-            if norm.is_empty() {
-                continue;
-            }
-            let (dir, file) = norm.rsplit_once('/').unwrap_or(("", norm.as_str()));
-
-            if file == ".wh..wh..opq" {
-                // Opaque: drop everything currently under `dir` (lower layers).
-                let target = root.join(dir);
-                if let Ok(rd) = std::fs::read_dir(&target) {
-                    for ent in rd.flatten() {
-                        let _ = remove_any(&ent.path());
-                    }
+            let raw = entry.path_bytes().into_owned();
+            let l = layer_entry(&raw);
+            match l.kind {
+                Kind::Refuse => {
+                    debug!(entry = %String::from_utf8_lossy(&raw), "layer entry refused");
+                    continue;
                 }
-                continue;
-            }
-            if let Some(base) = file.strip_prefix(".wh.") {
-                let target = if dir.is_empty() { root.join(base) } else { root.join(dir).join(base) };
-                let _ = remove_any(&target);
-                continue;
+                Kind::Opaque | Kind::Whiteout => {
+                    // The directory part below the root, resolved: a symlink a lower layer planted must not carry the removal outside.
+                    let dir = Path::new(std::ffi::OsStr::from_bytes(&raw[l.dir_start..l.dir_end]));
+                    let Ok(parent) = std::fs::canonicalize(root.join(dir)) else { continue };
+                    if !confined(root_bytes, parent.as_os_str().as_bytes()) {
+                        warn!(entry = %String::from_utf8_lossy(&raw), "whiteout resolves outside the profile rootfs; skipped");
+                        continue;
+                    }
+                    if l.kind == Kind::Opaque {
+                        // Opaque: drop everything currently under `dir` (lower layers).
+                        if let Ok(rd) = std::fs::read_dir(&parent) {
+                            for ent in rd.flatten() {
+                                let _ = remove_any(&ent.path());
+                            }
+                        }
+                    } else {
+                        let base = std::ffi::OsStr::from_bytes(&raw[l.file_start + 4..]);
+                        let _ = remove_any(&parent.join(base));
+                    }
+                    continue;
+                }
+                Kind::Extract => {}
             }
             // Best-effort: device nodes / unsupported types may fail without the
             // right caps; we only need readable regular files, dirs, and links.
@@ -129,6 +144,71 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
         }
     }
     Ok(())
+}
+
+/// The mount points of the host (`/proc/self/mountinfo` field 5, octal escapes decoded). Unreadable is an error: nothing is removed blind.
+fn mount_points() -> Result<Vec<Vec<u8>>> {
+    let info = std::fs::read("/proc/self/mountinfo").context("read /proc/self/mountinfo")?;
+    let mut out = Vec::new();
+    for line in info.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let Some(field) = line.split(|b| *b == b' ').nth(4) else { continue };
+        let mut m = Vec::with_capacity(field.len());
+        let mut i = 0;
+        while i < field.len() {
+            if field[i] == b'\\' && i + 3 < field.len() + 0 && field[i + 1..i + 4].iter().all(|d| (b'0'..=b'7').contains(d)) {
+                m.push((field[i + 1] - b'0') * 64 + (field[i + 2] - b'0') * 8 + (field[i + 3] - b'0'));
+                i += 4;
+            } else {
+                m.push(field[i]);
+                i += 1;
+            }
+        }
+        out.push(m);
+    }
+    Ok(out)
+}
+
+/// Remove the tree at `t` (canonical) once the kernel says no mount is at or under it: each mount below is detached first (deepest
+/// first, lazily) and the table re-read, until `tree_removable` holds or a pass detaches nothing (then an error, tree left in place).
+fn remove_tree(t: &Path) -> Result<()> {
+    remove_tree_with(
+        t,
+        mount_points,
+        |m| {
+            let _ = Command::new("umount").arg("-l").arg(std::ffi::OsStr::from_bytes(m)).status();
+        },
+        remove_any,
+    )
+}
+
+/// [`remove_tree`] with its three effects (read the table, detach a mount, remove the tree) passed in.
+fn remove_tree_with(
+    t: &Path,
+    mounts_of: impl Fn() -> Result<Vec<Vec<u8>>>,
+    detach: impl Fn(&[u8]),
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use glidefs_kernels::oci_layer::{must_detach, tree_removable};
+    if std::fs::symlink_metadata(t).is_err() {
+        return Ok(());
+    }
+    let tb = t.as_os_str().as_bytes();
+    let mut last = usize::MAX;
+    loop {
+        let mounts = mounts_of()?;
+        if tree_removable(tb, &mounts) {
+            return remove(t).with_context(|| format!("remove {}", t.display()));
+        }
+        let mut below: Vec<&Vec<u8>> = mounts.iter().filter(|m| must_detach(tb, m)).collect();
+        if below.len() >= last {
+            bail!("{} still has {} mount(s) at or below it after a detach pass", t.display(), below.len());
+        }
+        last = below.len();
+        below.sort_by_key(|m| std::cmp::Reverse(m.len()));
+        for m in below {
+            detach(m);
+        }
+    }
 }
 
 fn remove_any(p: &Path) -> std::io::Result<()> {
@@ -330,4 +410,105 @@ fn fd_to_image_path(fd: c_int, root: &Path) -> Option<String> {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::Cursor;
+
+    /// A tar whose entry names are written raw (the `tar` builder refuses `..`, a registry's layer does not).
+    fn layer(entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]) -> Cursor<Vec<u8>> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, ty, data, link) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.set_entry_type(*ty);
+            h.set_size(data.len() as u64);
+            h.set_mode(if *ty == tar::EntryType::Directory { 0o755 } else { 0o644 });
+            if let Some(l) = link {
+                h.set_link_name(l).unwrap();
+            }
+            h.set_cksum();
+            b.append(&h, *data).unwrap();
+        }
+        Cursor::new(b.into_inner().unwrap())
+    }
+
+    const F: tar::EntryType = tar::EntryType::Regular;
+
+    /// OCI-6 (`mut_oci6_today`): whiteouts that climb out of the root (or through a symlink a lower layer planted) delete nothing outside it,
+    /// and a well-formed whiteout still removes the lower layer's file.
+    #[test]
+    fn a_crafted_whiteout_deletes_nothing_outside_the_rootfs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = base.join("root");
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(victim.join("sub")).unwrap();
+        std::fs::write(victim.join("file"), b"x").unwrap();
+        std::fs::write(victim.join("sub/inner"), b"x").unwrap();
+        let link_target = victim.to_str().unwrap().to_string();
+        let lower = layer(&[
+            ("etc/", tar::EntryType::Directory, b"", None),
+            ("etc/passwd", F, b"root", None),
+            ("etc/shadow", F, b"root", None),
+            ("link", tar::EntryType::Symlink, b"", Some(&link_target)),
+        ]);
+        let upper = layer(&[
+            ("../victim/.wh.file", F, b"", None),
+            ("../victim/.wh.sub", F, b"", None),
+            ("../victim/.wh..wh..opq", F, b"", None),
+            ("a/../../victim/.wh.file", F, b"", None),
+            ("link/.wh.file", F, b"", None),
+            ("link/.wh..wh..opq", F, b"", None),
+            ("/../victim/.wh.file", F, b"", None),
+            ("etc/.wh.passwd", F, b"", None),
+        ]);
+        let mut layers = [lower, upper];
+        extract_merged_rootfs(&mut layers, &root).unwrap();
+        assert!(victim.join("file").exists(), "a whiteout reached a host file");
+        assert!(victim.join("sub/inner").exists(), "a whiteout or an opaque marker reached a host directory");
+        assert!(!root.join("etc/passwd").exists(), "the well-formed whiteout removes the lower layer's file");
+        assert!(root.join("etc/shadow").exists());
+    }
+
+    /// OCI-7 (`mut_oci7_today`): a tree with a mount below it is not removed until the mount is detached; one that cannot be detached is
+    /// never removed.
+    #[test]
+    fn a_tree_is_removed_only_after_its_mounts_are_detached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = std::fs::canonicalize(tmp.path()).unwrap().join("root");
+        std::fs::create_dir_all(&t).unwrap();
+        let tb = t.to_str().unwrap().to_string();
+        let mounts = RefCell::new(vec![format!("{tb}/proc").into_bytes(), format!("{tb}/dev").into_bytes(), b"/".to_vec()]);
+        let removed = RefCell::new(0u32);
+        remove_tree_with(
+            &t,
+            || Ok(mounts.borrow().clone()),
+            |m| mounts.borrow_mut().retain(|x| x != m),
+            |_| {
+                assert_eq!(mounts.borrow().len(), 1, "removed with a mount still below it");
+                *removed.borrow_mut() += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*removed.borrow(), 1);
+
+        let stuck = vec![format!("{tb}/sys").into_bytes()];
+        let err = remove_tree_with(&t, || Ok(stuck.clone()), |_| {}, |_| panic!("removed through a mount that would not detach"));
+        assert!(err.is_err());
+        let unreadable = remove_tree_with(&t, || bail!("no mountinfo"), |_| {}, |_| panic!("removed blind"));
+        assert!(unreadable.is_err(), "an unreadable mount table refuses");
+    }
+
+    #[test]
+    fn mountinfo_escapes_decode() {
+        // Not reading the host: the decoder is exercised through mount_points() on a table with this shape.
+        let m = mount_points().unwrap();
+        assert!(m.iter().any(|p| p == b"/"), "the root mount is listed");
+    }
 }

@@ -44,7 +44,6 @@ async fn export(name: &str) -> Export {
         device_name: name.to_string(),
         device_size,
         block_size: BLOCK as u32 as _,
-        wal_sync: false,
     };
     let s3 = Arc::new(InMemory::new());
     let content_store = Arc::new(ContentStore::new(s3.clone() as _, "test"));

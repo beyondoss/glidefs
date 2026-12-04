@@ -18,11 +18,6 @@ pub struct WriteCacheConfig {
     /// Block size in bytes
     pub block_size: usize,
 
-    /// Whether to fsync the WAL after each write batch (default: false).
-    /// When true, calls sync() (fsync) instead of flush_buf() (OS buffer flush).
-    /// Adds ~10ms latency per write but guarantees durability on SSDs without
-    /// power-loss protection.
-    pub wal_sync: bool,
 }
 
 impl WriteCacheConfig {
@@ -49,6 +44,13 @@ impl WriteCacheConfig {
     /// Path to the flushing data file (exists only during active flush).
     pub fn flushing_path(&self) -> PathBuf {
         self.cache_dir.join(format!("{}.flushing", self.device_name))
+    }
+
+    /// Path to the rotation marker: the sequence of the newest write that was in the active file when it was last rotated to the flushing
+    /// file, made durable before the rename (`rotate_data_file_inner`). Recovery reads it to tell the writes in the flushing file from the
+    /// ones in the new active file.
+    pub fn rotation_path(&self) -> PathBuf {
+        self.cache_dir.join(format!("{}.rotation", self.device_name))
     }
 
     /// Validate configuration. Guards against zero block_size which would

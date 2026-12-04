@@ -122,6 +122,104 @@ mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
 
+# `durability`: the behaviour of origin/main for each suspect. Each goes red in Verus (`scripts/verify-kernels.sh --features mut_x`) and under
+# the named glidefs test (`kernels/src/durability.rs` tests).
+# A FLUSH never syncs the rotated file.
+mut_d1_today = []
+# The zero-copy path drops the FUA bit of a ublk descriptor (USER_COPY and need-get-data decode it).
+mut_d2_today = []
+# Recovery unlinks the flushing file before its copied data and the directory are synced.
+mut_d4_today = []
+# A bad-CRC WAL record is skipped and nothing is counted (origin/main).
+mut_d5_today = []
+# A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
+mut_d5b_today = []
+# A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
+mut_d5c_today = []
+# An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
+mut_d5d_today = []
+# A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
+mut_h2_today = []
+# A checkpoint names blocks DIRTY before syncing their data.
+mut_d9_today = []
+# A planned handoff is reported frozen without the FLUSH that covers every acknowledged write.
+mut_h4_today = []
+# A checkpoint truncates the WAL though its directory fsync failed.
+mut_d7_today = []
+# A FLUSH ignores directory changes still unsynced.
+mut_d7b_today = []
+# A write is admitted on a fenced or degraded export (the zero-copy path).
+mut_w1_today = []
+# Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
+# A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
+mut_g1_today = []
+# The delete ignores the markers listed after its claim.
+mut_delete_ignores_marker = []
+# The delete proceeds whether or not the collector's claim was won.
+mut_delete_without_claim = []
+# No marker is ever reclaimable: a dead holder's marker stays for ever (the leak).
+mut_marker_never_reclaimed = []
+# A newer collector drops an older collector's claim.
+mut_drops_older_claim = []
+# A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
+mut_clears_stale_claim = []
+# The delete ignores a snapshot that names the pack.
+mut_delete_ignores_snapshots = []
+# The collector never claims an unnamed pack: nothing is reclaimed (the liveness mutant).
+mut_never_claims = []
+# Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
+mut_g2_today = []
+# A fork commits without re-reading its source.
+mut_g3_no_recheck = []
+# A pass scans the manifests before the snapshots.
+mut_g3_manifests_first = []
+# An unreadable root names nothing: the pass decides on an incomplete scan.
+mut_g4_skip_unreadable = []
+
+
+
+# Today's snapshot PUT: the request replaces whatever the key holds: Verus red on `snapshot_put::thm_a_step_never_replaces`; glidefs `a_published_snapshot_is_never_replaced`.
+mut_s2_snapshot_overwrites = []
+# An identical retry of a published snapshot is refused as a conflict (the liveness partner): Verus red on `snapshot_put::thm_an_identical_retry_is_acknowledged`.
+mut_snapshot_refuses_identical = []
+# Today's startup probe: a rejected create-only write passes, the update condition is never probed: Verus red on `store_probe::thm_a_pass_saw_both_conditions_enforced`; glidefs `storage_compatibility::tests::a_store_that_ignores_if_match_is_refused`.
+mut_s11_probe_create_only = []
+# A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
+mut_probe_unreachable_is_unsupported = []
+# Today's purge: a failed listing, a failed delete and a refusal are lost and the purge reports done: Verus red on `purge_tally::thm_done_means_every_item_was_removed`.
+mut_s4_purge_swallows = []
+# A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.
+mut_purge_refuses_clean = []
+# Origin's live count: `existing`'s live blocks plus the per-entry `now - was` against `existing` alone, cast to `u32`: Verus red on `live_after::live_after`; glidefs `pack_index_cache::tests::a_block_zeroed_twice_is_counted_once`.
+mut_s9_live_by_delta = []
+# A pool of several segments is accepted into a purge's prefix (`x/chunks/y` makes its keys a pack's): Verus red on `purge_tally::purge_prefix`.
+mut_purge_prefix_unchecked = []
+# No base is accepted (the liveness partner): Verus red on `purge_tally::purge_prefix`.
+mut_purge_prefix_refuses_all = []
+# `durability`: the behaviour of origin/main for each suspect. Each goes red in Verus (`scripts/verify-kernels.sh --features mut_x`) and under
+# the named glidefs test (`kernels/src/durability.rs` tests).
+# A FLUSH never syncs the rotated file.
+# The zero-copy path drops the FUA bit of a ublk descriptor (USER_COPY and need-get-data decode it).
+# Recovery unlinks the flushing file before its copied data and the directory are synced.
+# A bad-CRC WAL record is skipped and nothing is counted (origin/main).
+# A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
+# A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
+# An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
+# A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
+# A checkpoint names blocks DIRTY before syncing their data.
+# A planned handoff is reported frozen without the FLUSH that covers every acknowledged write.
+# A checkpoint truncates the WAL though its directory fsync failed.
+# A FLUSH ignores directory changes still unsynced.
+# A write is admitted on a fenced or degraded export (the zero-copy path).
+# Today's snapshot PUT: the request replaces whatever the key holds: Verus red on `snapshot_put::thm_a_step_never_replaces`; glidefs `a_published_snapshot_is_never_replaced`.
+# An identical retry of a published snapshot is refused as a conflict (the liveness partner): Verus red on `snapshot_put::thm_an_identical_retry_is_acknowledged`.
+# Today's startup probe: a rejected create-only write passes, the update condition is never probed: Verus red on `store_probe::thm_a_pass_saw_both_conditions_enforced`; glidefs `storage_compatibility::tests::a_store_that_ignores_if_match_is_refused`.
+# A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
+# Today's purge: a failed listing, a failed delete and a refusal are lost and the purge reports done: Verus red on `purge_tally::thm_done_means_every_item_was_removed`.
+# A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.
+# Origin's live count: `existing`'s live blocks plus the per-entry `now - was` against `existing` alone, cast to `u32`: Verus red on `live_after::live_after`; glidefs `pack_index_cache::tests::a_block_zeroed_twice_is_counted_once`.
+# A pool of several segments is accepted into a purge's prefix (`x/chunks/y` makes its keys a pack's): Verus red on `purge_tally::purge_prefix`.
+# No base is accepted (the liveness partner): Verus red on `purge_tally::purge_prefix`.
 # A short chunk counts as moved in full: Verus red on `completion_kernel::on_chunk`; glidefs `completion_kernel` test `a_short_chunk_is_not_success`.
 mut_dv1_today = []
 # A short USER_COPY transfer returns the requested length: Verus red on `completion_kernel::copy_result`.
@@ -204,6 +302,41 @@ mut_attach_stamp_unconditional = []
 mut_boot_serves_unrecovered = []
 # A cache still held by other references counts as closed: Verus red on `export_lifecycle::owed_after_close`.
 mut_detach_forgives_held_cache = []
+# The flushing file's lifecycle (`flushing_file`): each is the behaviour of origin/main for one suspect; Verus goes red under it.
+# The flushing file is unlinked with an eviction not yet in the `.meta` on disk: `thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta`.
+mut_f2_today = []
+# The flushing file is unlinked with blocks stranded SYNCING: `thm_f_the_flushing_file_stays_while_a_block_is_stranded`.
+mut_f3_today = []
+# A WAL that fails to open is removed and recreated: `thm_f_a_wal_that_fails_to_open_is_never_replaced`.
+mut_f6_today = []
+# An I/O error mid-WAL is a torn tail: `thm_f_an_io_error_is_never_a_torn_tail`.
+mut_f10_today = []
+# A skipped block with no flushing file is re-dirtied: `thm_f_a_skipped_block_is_re_dirtied_only_with_its_bytes_in_the_active_file`.
+mut_f11_today = []
+# A fresh cache ignores an earlier export's unflushed state: `thm_f_a_fresh_cache_never_opens_over_unflushed_state`.
+mut_f12_today = []
+# An absent flushing file evicts every SYNCING block: `thm_f_an_absent_flushing_file_never_means_done`.
+mut_f14_today = []
+# Clean-cache bytes are served without a hash check: `thm_f_a_clean_cache_hit_serves_only_bytes_that_hash_to_its_key`.
+mut_f15_today = []
+# The flushing file is unlinked with a copy from it not yet synced (recovery's copy-back, a failed flush's give-back): `thm_f_the_flushing_file_stays_until_its_copies_are_synced`.
+mut_f16_today = []
+# Recovery ignores the WAL's marks: a write acknowledged after the last `.meta` is read from the store: `thm_f_every_block_is_recoverable`.
+mut_f17_today = []
+# Recovery copies a block the WAL names after the rotation over from the flushing file: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
+mut_f18_today = []
+# Recovery treats every block the WAL lists as written after the rotation: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
+mut_f19_today = []
+
+# `oci_layer` (area O). Each is red in Verus on the named fn and in the named test calling the real kernel.
+# A whiteout's path is joined to the scratch root as the tar entry gave it (`..`, absolute, empty and `.` names pass): Verus red on `oci_layer::layer_entry`; `kernels/tests/oci_layer.rs`.
+mut_oci6_today = []
+# A tree is removed whatever is mounted below it: Verus red on `oci_layer::tree_removable`; the same test file.
+mut_oci7_today = []
+# `manifest_names` (area O). Red in Verus on `manifest_names::lemma_an_admitted_name_is_never_skipped_as_a_root` and in `kernels/tests/manifest_names.rs`.
+# Origin's name check (characters only): a sidecar-shaped name and a bless scratch key are admitted, so the collector skips such a manifest as a root.
+mut_oci5_today = []# `promote_base` (area O): an existing base answers AlreadyThere whatever it holds (today): Verus red on `promote_base::thm_a_successful_promote_leaves_the_snapshot_as_the_base`; `kernels/tests/promote_base.rs`.
+mut_oci10_today = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

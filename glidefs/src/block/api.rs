@@ -1247,6 +1247,7 @@ where
                 Err(RouterError::Manifest(m)) => {
                     error_response(StatusCode::NOT_FOUND, &m)
                 }
+                Err(e @ RouterError::BaseConflict(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -1889,7 +1890,6 @@ mod tests {
                 block_size: 128 * 1024,
                 clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 0,
                 max_s3_downloads: 0,
                 default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -2607,7 +2607,6 @@ mod tests {
                 block_size: 128 * 1024,
                 clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 0,
                 max_s3_downloads: 0,
                 default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -2715,7 +2714,6 @@ mod tests {
                 block_size: 128 * 1024,
                 clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 0,
                 max_s3_downloads: 0,
                 default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -3429,7 +3427,6 @@ mod tests {
                         block_size: 128 * 1024,
                         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
                         pack_index_cache: None,
-                        wal_sync: false,
                         max_s3_uploads: 0,
                         max_s3_downloads: 0,
                         default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,

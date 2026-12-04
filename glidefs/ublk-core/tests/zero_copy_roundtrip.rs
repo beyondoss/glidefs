@@ -51,6 +51,7 @@ impl ZcTarget for MemfdTarget {
     fn dispatch(
         &self,
         op: u8,
+        _op_flags: u32,
         offset: u64,
         length: u32,
         _tag: u16,

@@ -143,7 +143,6 @@ async fn test_trim_fork_semantics() {
             device_name: "trim-fork-child".to_string(),
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
         let cache = WriteCache::open_fresh_active(config).unwrap();
         let cs = ContentStore::new(Arc::clone(&s3), "test");
@@ -216,7 +215,6 @@ async fn test_trim_crash_recovery() {
         device_name: "trim-crash".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: true,
     };
 
     // Session 1: write block, then TRIM, then crash (drop without save)
@@ -230,6 +228,7 @@ async fn test_trim_crash_recovery() {
 
         // TRIM same block
         cache.zero_range(0, BLOCK_SIZE as u64).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Drop without metadata save — simulates crash
     }

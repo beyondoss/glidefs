@@ -734,7 +734,6 @@ async fn recover_cache(dir: &TempDir, name: &str, s3: Arc<dyn ObjectStore>) -> A
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     Arc::new(WriteCache::open(config).unwrap().finish_recovery().await.unwrap())
 }
@@ -751,6 +750,7 @@ async fn crash_after_writes_before_flush() {
             super::create_test_cache(&dir, "crash1", Arc::clone(&s3)).await;
         cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
         cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache); // crash
     }
 
@@ -827,6 +827,7 @@ async fn crash_recover_flush_cold_read() {
             super::create_test_cache(&dir, "crash-e2e", Arc::clone(&s3)).await;
         cache.write(0, &vec![0xEE; BLOCK_SIZE]).unwrap();
         cache.write(BLOCK_SIZE as u64, &vec![0xFF; BLOCK_SIZE]).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 
@@ -837,7 +838,6 @@ async fn crash_recover_flush_cold_read() {
             device_name: "crash-e2e".to_string(),
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
         let cache = Arc::new(
             WriteCache::open(config).unwrap()
@@ -894,7 +894,6 @@ async fn crash_during_flush_syncing_blocks() {
             device_name: "crash-syncing".to_string(),
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
         let cache = Arc::new(
             WriteCache::open(config).unwrap()
@@ -1057,7 +1056,6 @@ async fn manifest_window_writes_after_sync() {
         device_name: "manifest-post-sync".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let cache = Arc::new(
         WriteCache::open(config).unwrap()
@@ -1226,6 +1224,7 @@ async fn cf2_crash_after_crc_prepass() {
         // CRC pre-pass runs on a blocking thread and reads from the active
         // file. It produces no durable state. Crashing here is identical to
         // crashing with dirty blocks.
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 
@@ -1297,8 +1296,8 @@ async fn cf6_crash_after_manifest_before_checkpoint() {
 /// SSD but no WAL entry. On recovery, the block appears NOT_PRESENT.
 /// The data is on SSD but won't be flushed to S3 until re-written.
 ///
-/// This is a known limitation with wal_sync=false: there's a window
-/// where pwrite completed but WAL hasn't. With wal_sync=true, both
+/// This is a known limitation without a FLUSH: there's a window
+/// where pwrite completed but WAL hasn't. After a FLUSH, both
 /// are fsynced together.
 #[tokio::test]
 async fn cw1_crash_after_pwrite_before_wal() {
@@ -1308,7 +1307,7 @@ async fn cw1_crash_after_pwrite_before_wal() {
     {
         let (cache, _cs, _pic, _vm, _cc, _m) =
             super::create_test_cache(&dir, "cw1", Arc::clone(&s3)).await;
-        // Write block 0. With wal_sync=false, the WAL may not be durable.
+        // Write block 0. The WAL may not be durable without a FLUSH.
         cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
         // Write block 1 to ensure at least some WAL entries exist.
         cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
@@ -1318,7 +1317,7 @@ async fn cw1_crash_after_pwrite_before_wal() {
     }
 
     let cache = recover_cache(&dir, "cw1", Arc::clone(&s3)).await;
-    // With wal_sync=false + metadata save, blocks should be recoverable.
+    // With a metadata save, blocks should be recoverable.
     // The WAL entries were flushed to kernel page cache (wal.flush() is no-op
     // for O_APPEND) and save_metadata persists state atomically.
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
@@ -1609,7 +1608,7 @@ async fn ms1_manifest_sync_retry_after_failure() {
     let s3 = Arc::new(FailNthPut {
         inner: object_store::memory::InMemory::new(),
         put_count: AtomicU32::new(0),
-        fail_on: 1, // fail the first put_opts (manifest upload attempt 1)
+        fail_on: 2, // puts: the pack's marker (0), the pack (1), then the first manifest upload attempt (2)
     });
 
     let dir = TempDir::new().unwrap();
@@ -1619,7 +1618,6 @@ async fn ms1_manifest_sync_retry_after_failure() {
             device_name: "ms1".to_string(),
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
         let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
@@ -1776,7 +1774,6 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
         device_name: "wf9".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
@@ -1886,7 +1883,6 @@ async fn ms4_etag_conflict_detected() {
         device_name: "ms4".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
@@ -2511,7 +2507,7 @@ async fn cw_crash_at_set_present() {
     // are benign — they'll be treated as dirty on recovery and the
     // SSD zeros will be flushed (which is wrong data, but recovery
     // doesn't know what the data should be). This documents the
-    // known limitation with wal_sync=false.
+    // known limitation without a FLUSH.
     let _ = cache.block_state(0);
 }
 

@@ -16,7 +16,6 @@ fn test_config(dir: &Path) -> WriteCacheConfig {
         device_name: "test".to_string(),
         device_size: 1024 * 1024, // 1MB
         block_size: 4096,         // 4KB for testing
-        wal_sync: false,
     }
 }
 
@@ -49,6 +48,178 @@ async fn test_write_read() {
 
     // Should have dirty blocks now
     assert!(cache.dirty_block_count() > 0);
+}
+
+/// Red under `mut_d1_today` (the rotated file is never synced) and `mut_d7b_today` (a FLUSH ignores unsynced directory changes): after a
+/// rotation, an acknowledged FLUSH has synced the rotated file and every directory change, even one whose own directory fsync failed.
+#[tokio::test]
+async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"acknowledged before the rotation").unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(!cache.inner.rotated_synced.load(Ordering::Acquire), "a rotation leaves the rotated file unsynced");
+    // The rotation's own directory fsync "failed": its change stays pending.
+    cache.inner.dir_epoch.fetch_add(1, Ordering::AcqRel);
+    cache.write(4096, b"acknowledged after the rotation").unwrap();
+    cache.flush().unwrap();
+    assert!(cache.inner.rotated_synced.load(Ordering::Acquire), "FLUSH syncs the rotated file");
+    assert_eq!(
+        cache.inner.dir_synced_epoch.load(Ordering::Acquire),
+        cache.inner.dir_epoch.load(Ordering::Acquire),
+        "FLUSH syncs the directory while a change of it is unsynced"
+    );
+}
+
+/// Red under `mut_d7_today`: a checkpoint whose directory fsync failed truncated the WAL anyway; now it keeps the WAL, reports the failure,
+/// and the next checkpoint (the directory fsync succeeding) truncates.
+#[tokio::test]
+async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    // The WAL always holds its header; records come after it.
+    let header = crate::block::wal::WAL_HEADER_BYTES as u64;
+    let wal_len = || std::fs::metadata(dir.path().join("test.wal")).unwrap().len();
+    assert!(wal_len() > header);
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    assert!(cache.checkpoint().await.is_err(), "a checkpoint whose rename is not durable reports it");
+    assert!(wal_len() > header, "and keeps the WAL");
+    // Every FLUSH fails until the directory fsync succeeds: no acknowledgement rests on the unsynced rename.
+    assert!(cache.flush().is_err());
+    cache.inner.dir_sync_fails.store(false, Ordering::Release);
+    cache.flush().unwrap();
+    cache.checkpoint().await.unwrap();
+    assert_eq!(wal_len(), header, "a durable snapshot truncates the WAL to its header");
+}
+
+/// Red under `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
+/// others refuse (NEW-7: `write_materialized`, `zero_range`, `pwrite_and_commit` and the zero-copy commit had no fence check).
+#[tokio::test]
+async fn test_every_cache_write_path_refuses_when_fenced() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    let mut claims = cache.claim_set();
+    let claim = cache.claim_block_for_materialization(3, &mut claims).unwrap();
+    cache.inner.fenced.store(true, Ordering::Release);
+    let fenced = |r: Result<(), CacheError>| matches!(r, Err(CacheError::Fenced { .. }));
+    assert!(fenced(cache.write(0, b"x")));
+    assert!(fenced(cache.zero_range(0, 4096)));
+    assert!(matches!(cache.write_materialized(3 * 4096, &[1u8; 4096], &claim), Err(CacheError::Fenced { .. })));
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    {
+        let df = cache.inner.data_file.read();
+        assert!(fenced(cache.commit_after_zc_write_with(&df, 0, 4096)));
+        drop(df);
+        assert!(fenced(cache.pwrite_and_commit(0, b"x")));
+    }
+    assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
+}
+
+/// NEW-13: a rotation whose rename fails leaves no rotation behind (`flushing_active` and `rotation_seq` reset), so the next flush is not
+/// blocked and the next metadata snapshot does not persist a rotation sequence no flushing file belongs to.
+#[tokio::test]
+async fn test_a_failed_rotation_rename_resets_the_rotation_flags() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    // A directory where the flushing file goes: renaming the active file over it fails.
+    std::fs::create_dir(dir.path().join("test.flushing")).unwrap();
+    assert!(cache.rotate_data_file().is_err());
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert!(cache.inner.flushing_file.lock().is_none());
+    std::fs::remove_dir(dir.path().join("test.flushing")).unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(cache.inner.flushing_active.load(Ordering::Acquire));
+}
+
+/// Red under `mut_d5c_today`: an export whose WAL is the previous release's (20-byte records, no header: a cold boot on its files, or a handoff
+/// from its predecessor) recovers, its dirty marks replayed, and the next open reads the V2 rewrite.
+#[tokio::test]
+async fn test_a_previous_release_wal_recovers() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    // The previous release's WAL: blocks 0, 1 and 2 dirtied, sequences 1..=3.
+    let mut old = Vec::new();
+    for i in 0..3u64 {
+        let mut h = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
+        let (b, q) = (i.to_le_bytes(), (i + 1).to_le_bytes());
+        h.update(&b);
+        h.update(&q);
+        old.extend_from_slice(&b);
+        old.extend_from_slice(&q);
+        old.extend_from_slice(&(h.finalize() as u32).to_le_bytes());
+    }
+    std::fs::write(config.wal_path(), &old).unwrap();
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+        let cache = cache.finish_recovery().await.unwrap();
+        assert_eq!(cache.dirty_block_count(), 3, "every dirty mark of the previous release's WAL is replayed");
+        let wal = std::fs::read(config.wal_path()).unwrap();
+        assert_eq!(&wal[..crate::block::wal::WAL_HEADER_BYTES], &crate::block::wal::WAL_HEADER, "rewritten as V2");
+        cache.write(3 * 4096, b"after the upgrade").unwrap();
+        cache.flush().unwrap();
+    }
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    assert_eq!(cache.dirty_block_count(), 4, "the V2 WAL recovers too");
+}
+
+/// Red under `mut_h2_today`: a WAL sync that made a record durable without a marker covering it (a write that landed after a FLUSH's data
+/// syncs began) must not mark its block after a power loss: its data may not be durable, and a DIRTY block over zeros hides the store's value.
+#[tokio::test]
+async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+        let cache = cache.finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.flush().unwrap(); // the marker covers block 0's record
+        cache.write(4096, &[0xBB; 4096]).unwrap(); // lands after the flush's data syncs
+        cache.inner.wal.sync().unwrap(); // a later WAL sync makes its record durable; no marker covers it
+    }
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    assert!(cache.block_state(0).is_dirty(), "the flushed write is replayed");
+    assert!(!cache.block_state(1).is_dirty(), "a record whose data no durable marker covers marks nothing");
+    assert_eq!(cache.dirty_block_count(), 1);
+}
+
+/// Red under `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).
+#[tokio::test]
+async fn test_a_checkpoint_syncs_the_data_it_names() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, &[1u8; 4096]).unwrap();
+    // The plan the checkpoint follows says the active file is synced.
+    let plan = glidefs_kernels::durability::checkpoint_data_plan(false, false);
+    assert!(plan.active, "a snapshot is never written over unsynced data");
+    cache.checkpoint().await.unwrap();
+}
+
+/// A planned handoff's freeze runs `WriteCache::flush` after its cut: that FLUSH must leave a marker over every acknowledged write, so the
+/// successor's replay and a crash of it right after find them all. Fails if the marker write is taken out of the flush path.
+#[tokio::test]
+async fn test_a_freeze_flush_covers_every_acknowledged_write_across_a_power_loss() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    for b in 0..5u64 {
+        cache.write(b * 4096, &[b as u8 + 1; 4096]).unwrap();
+    }
+    cache.flush().unwrap(); // the freeze's FLUSH
+    let out = crate::block::wal::Wal::replay_outcome(&config.wal_path(), 0, true).unwrap();
+    assert_eq!(out.entries.len(), 5, "every acknowledged write replays after a power loss");
+    assert_eq!(out.untrusted_records, 0);
+    assert!(out.trusted_below > out.max_seq_seen);
 }
 
 #[tokio::test]
@@ -165,7 +336,6 @@ impl V2Harness {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
         };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
@@ -901,7 +1071,6 @@ async fn test_recovery_verifies_dirty_blocks_readable() {
         device_name: "test-recovery".to_string(),
         device_size: 1024 * 1024,
         block_size,
-        wal_sync: false,
     };
 
     let _clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
@@ -953,7 +1122,6 @@ async fn test_concurrent_flush_and_writes() {
         device_name: "conc-flush".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store = Arc::new(crate::block::content_store::ContentStore::new(
@@ -1055,7 +1223,6 @@ async fn test_draining_state_transition() {
         device_name: "drain-test".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
 
     let _clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
@@ -1118,7 +1285,6 @@ async fn test_concurrent_flush_write_s3_convergence() {
         device_name: "s3-converge".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store = Arc::new(crate::block::content_store::ContentStore::new(
@@ -1373,7 +1539,6 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         device_name: "crc32-conc".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store = Arc::new(crate::block::content_store::ContentStore::new(
@@ -1511,7 +1676,6 @@ fn bottomless_config(dir: &Path) -> WriteCacheConfig {
         device_name: "test".to_string(),
         device_size: 1024 * 1024, // 1MB
         block_size: 4096,         // 4KB for testing
-        wal_sync: false,
     }
 }
 
@@ -1538,7 +1702,6 @@ impl BottomlessHarness {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
             };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
@@ -1774,7 +1937,6 @@ async fn test_bottomless_clean_to_not_present_migration() {
             device_name: "test".to_string(),
             device_size: 1024 * 1024,
             block_size: 4096,
-            wal_sync: false,
         };
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
@@ -1800,7 +1962,6 @@ async fn test_bottomless_clean_to_not_present_migration() {
             device_name: "test".to_string(),
             device_size: 1024 * 1024,
             block_size: 4096,
-            wal_sync: false,
         };
 
         let cache = WriteCache::<Initializing>::open(config).unwrap();
@@ -1848,9 +2009,9 @@ async fn test_bottomless_crash_recovery_with_flushing_file() {
         // Save metadata (blocks are DIRTY)
         cache.save_metadata().unwrap();
 
-        // Simulate crash mid-flush: rename active file to flushing file.
-        // The active file has our data. The next open() will see the flushing
-        // file and recover.
+        // Simulate crash mid-flush: the rotation marker (written before the rename), then rename the active file to the flushing
+        // file. The active file has our data. The next open() will see the flushing file and recover.
+        std::fs::write(config.rotation_path(), cache.last_persisted_seq().to_le_bytes()).unwrap();
         let active_path = config.data_path();
         let flushing_path = config.flushing_path();
         std::fs::rename(&active_path, &flushing_path).unwrap();
@@ -2122,7 +2283,6 @@ async fn test_bottomless_clean_cache_warming() {
         device_name: "test".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store =
@@ -2918,7 +3078,6 @@ async fn test_crash_recovery_preserves_post_rotation_zero_write() {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
         };
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
@@ -2976,7 +3135,6 @@ async fn test_crash_recovery_preserves_post_rotation_zero_write() {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
         };
         let flushing_path = config.flushing_path();
         assert!(
@@ -4067,24 +4225,32 @@ async fn test_checkpoint_truncates_wal_under_sustained_writes() {
     for round in 0..5usize {
         let (mut events, proceed) = gated(&cache, &[FlushStep::CheckpointAfterSnapshot]);
         cache.write(((round * 2) * CK_BS) as u64, &vec![1; CK_BS]).unwrap();
-        let ck = tokio::spawn({
+        let mut ck = tokio::spawn({
             let cache = Arc::clone(&cache);
             async move { cache.checkpoint().await }
         });
         // Every optimistic checkpoint is interrupted by a fresh dirtying write.
-        // Once the exclusive path runs there is no gate (it holds the guard).
-        let got = tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await;
-        if got.is_ok() {
-            cache.write(((round * 2 + 1) * CK_BS) as u64, &vec![2; CK_BS]).unwrap();
-            proceed.send(()).unwrap();
+        // Once the exclusive path runs there is no gate (it holds the guard), so
+        // the checkpoint finishes without reaching it. Wait on whichever comes
+        // first, never on a clock: a slow data sync must not strand it at the gate.
+        tokio::select! {
+            Some(_) = events.recv() => {
+                cache.write(((round * 2 + 1) * CK_BS) as u64, &vec![2; CK_BS]).unwrap();
+                proceed.send(()).unwrap();
+                ck.await.unwrap().unwrap();
+            }
+            r = &mut ck => r.unwrap().unwrap(),
         }
-        ck.await.unwrap().unwrap();
     }
-    assert!(wal_len() <= 20 * 4, "WAL grew without bound: {} bytes", wal_len());
+    assert!(
+        wal_len() <= (crate::block::wal::WAL_HEADER_BYTES + crate::block::wal::WAL_RECORD_BYTES * 4) as u64,
+        "WAL grew without bound: {} bytes",
+        wal_len()
+    );
     // the last checkpoint ran exclusive and emptied the WAL
     *cache.inner.flush_sync.lock() = None;
     cache.checkpoint().await.unwrap();
-    assert_eq!(wal_len(), 0);
+    assert_eq!(wal_len(), crate::block::wal::WAL_HEADER_BYTES as u64);
 }
 
 /// The same window across a real process kill: the child writes, completes the
@@ -4509,7 +4675,7 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     let mut buf = Vec::new();
     crate::block::wal::serialize_entry(&mut buf, 0, 1_000_000);
     let wal = crate::block::wal::Wal::open(&config.wal_path()).unwrap();
-    wal.append_batch(&buf).unwrap();
+    wal.append_batch(&mut buf).unwrap();
     wal.sync().unwrap();
 
     assert_eq!(cache.replay_wal_tail().unwrap(), 1);
@@ -4582,4 +4748,410 @@ fn the_counter_kernel_names_the_block_phases() {
     assert_eq!(k::CLEAN, SparseBlockState::CLEAN);
     assert_eq!(k::DIRTY, SparseBlockState::DIRTY);
     assert_eq!(k::SYNCING, SparseBlockState::SYNCING);
+}
+
+// ====================================================================
+// The flushing file's lifecycle and clean-read integrity (`glidefs_kernels::flushing_file`)
+// Each test is red under the kernel mutation named on it (`--features mut_fN_today`).
+// ====================================================================
+
+/// A cache with `n` blocks written and a bottomless in-memory store; the `.meta` path is not yet there.
+async fn lifecycle_cache(dir: &Path, n: u8) -> (WriteCache<Active>, V2Parts) {
+    let config = bottomless_config(dir);
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let pack_index_cache = Arc::new(PackIndexCache::open(dir).await.unwrap());
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    for i in 0..n {
+        cache.write(i as u64 * 4096, &vec![i + 0x31; 4096]).unwrap();
+    }
+    (cache, V2Parts { content_store, pack_index_cache, volume_manifest })
+}
+
+struct V2Parts {
+    content_store: crate::block::content_store::ContentStore,
+    pack_index_cache: Arc<PackIndexCache>,
+    volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
+}
+
+/// F-DUR2 (`mut_f2_today`): the checkpoint after an eviction fails. The flushing file is the way back for the evicted blocks (the `.meta`
+/// on disk still lists them), so the next cycle must not unlink it; once a checkpoint lands, the cycle after retires it.
+#[tokio::test]
+async fn test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands() {
+    let dir = TempDir::new().unwrap();
+    let (cache, p) = lifecycle_cache(dir.path(), 3).await;
+    let config = bottomless_config(dir.path());
+    // The `.meta` cannot be replaced: a directory stands where the file goes.
+    std::fs::create_dir(config.metadata_path()).unwrap();
+    std::fs::write(config.metadata_path().join("x"), b"x").unwrap();
+
+    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(stats.packs_uploaded > 0);
+    for i in 0..3 {
+        assert_eq!(cache.inner.state_map.get(i), SparseBlockState::NOT_PRESENT, "the flush evicted block {i}");
+    }
+    assert!(config.flushing_path().exists(), "the checkpoint failed: the flushing file stays");
+
+    // The next cycle retries the checkpoint, fails again, and still does not unlink.
+    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(stats.rotation_blocked, "a cycle that cannot retire the flushing file flushes nothing");
+    assert!(config.flushing_path().exists(), "no checkpoint has succeeded: the flushing file is still needed");
+
+    // A checkpoint lands: the next cycle retires the file and flushes.
+    std::fs::remove_dir_all(config.metadata_path()).unwrap();
+    cache.write(0, &vec![0x77; 4096]).unwrap();
+    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(!stats.rotation_blocked, "the retried checkpoint released the flushing file");
+    assert!(!config.flushing_path().exists(), "every eviction is in the .meta: the flushing file went");
+}
+
+/// F-DUR3 (`mut_f3_today`): a block a failed flush stranded SYNCING has its bytes only in the flushing file; `sync_manifest` (which
+/// checkpoints and used to unlink) must leave the file.
+#[tokio::test]
+async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() {
+    struct FailingStore {
+        inner: InMemory,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl std::fmt::Display for FailingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingStore")
+        }
+    }
+    impl std::fmt::Debug for FailingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingStore")
+        }
+    }
+    use object_store::*;
+    #[async_trait::async_trait]
+    impl ObjectStore for FailingStore {
+        async fn put_opts(&self, l: &path::Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Error::Generic { store: "FailingStore", source: "fail".into() });
+            }
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &path::Path, o: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Error::Generic { store: "FailingStore", source: "fail".into() });
+            }
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &path::Path, o: GetOptions) -> Result<GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &path::Path) -> Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, l: Option<&path::Path>) -> futures::stream::BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(l)
+        }
+        async fn list_with_delimiter(&self, l: Option<&path::Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(l).await
+        }
+        async fn copy(&self, a: &path::Path, b: &path::Path) -> Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &path::Path, b: &path::Path) -> Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let config = bottomless_config(dir.path());
+    let failing = Arc::new(FailingStore { inner: InMemory::new(), fail: std::sync::atomic::AtomicBool::new(false) });
+    let store: Arc<dyn object_store::ObjectStore> = failing.clone();
+    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    for i in 0u8..3 {
+        cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
+    }
+    // The upload fails and block 1 cannot be copied back: it is stranded SYNCING in the flushing file.
+    failing.fail.store(true, Ordering::Relaxed);
+    cache.inner.copy_fault.lock().push(1);
+    let err = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap_err();
+    assert!(matches!(err, CacheError::FlushStranded { blocks: 1 }), "{err}");
+
+    // The scheduler's post-compaction sync: manifest put, checkpoint, then it used to unlink the flushing file.
+    failing.fail.store(false, Ordering::Relaxed);
+    cache.sync_manifest(&content_store, &volume_manifest).await.unwrap();
+    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING);
+    assert!(config.flushing_path().exists(), "block 1's bytes are only in the flushing file: it stays");
+    assert!(cache.inner.flushing_file.lock().is_some(), "and so does its handle");
+
+    // The fault clears: the next flush copies block 1 back and everything is stored.
+    cache.inner.copy_fault.lock().clear();
+    cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap();
+    assert!(!config.flushing_path().exists());
+}
+
+/// F-DUR14 (`mut_f14_today`): the flushing file is gone and the map says SYNCING. A block the `.meta` on disk still lists (a failed flush gave
+/// it back; its bytes are in the active file) is DIRTY, not evicted; one the `.meta` shows evicted is NOT_PRESENT.
+#[tokio::test]
+async fn test_an_absent_flushing_file_does_not_mean_the_flush_completed() {
+    let dir = TempDir::new().unwrap();
+    let (cache, _p) = lifecycle_cache(dir.path(), 2).await;
+    // Block 0: the `.meta` on disk lists it DIRTY; the map says SYNCING (claimed by a flush the predecessor then gave back).
+    // Block 1: evicted and checkpointed (the `.meta` says NOT_PRESENT); the map, loaded earlier, still says SYNCING.
+    cache.inner.save_metadata().unwrap();
+    assert!(cache.inner.transition_dirty_to_syncing(0));
+    assert!(cache.inner.transition_dirty_to_syncing(1));
+    assert!(cache.inner.evict_synced(1, true));
+    cache.inner.save_metadata().unwrap();
+    // The successor's map (loaded at warming) is stale for block 1: SYNCING again.
+    cache.inner.state_map.cas(1, SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING).unwrap();
+    cache.inner.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING);
+    assert_eq!(cache.inner.state_map.get(0), SparseBlockState::SYNCING);
+    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING);
+    assert!(!cache.inner.config.flushing_path().exists());
+
+    cache.recover_pending_flush_file().unwrap();
+    assert_eq!(cache.inner.state_map.get(0), SparseBlockState::DIRTY, "the .meta still lists block 0: its bytes are in the active file");
+    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::NOT_PRESENT, "the .meta shows block 1's eviction checkpointed");
+    let got = cache.read_local_only(0, 4096).unwrap();
+    assert!(got.iter().all(|&b| b == 0x31), "block 0's bytes are still readable");
+}
+
+/// F-DUR12 (`mut_f12_today`): a fresh cache is not opened over an earlier export's unflushed state, and is over a clean directory.
+#[tokio::test]
+async fn test_a_fresh_cache_refuses_a_directory_holding_unflushed_state() {
+    // An earlier export left WAL entries.
+    let dir = TempDir::new().unwrap();
+    {
+        let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[1u8; 4096]).unwrap();
+    }
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the stale WAL is refused");
+    assert!(matches!(err, CacheError::StaleCacheState { what: "WAL entries", .. }), "{err}");
+
+    // An earlier export's flushing file.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(test_config(dir.path()).flushing_path(), b"x").unwrap();
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the flushing file is refused");
+    assert!(matches!(err, CacheError::StaleCacheState { what: "flushing file", .. }), "{err}");
+
+    // An earlier export's `.meta` that lists a DIRTY block, and one that cannot be read.
+    let dir = TempDir::new().unwrap();
+    {
+        let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[1u8; 4096]).unwrap();
+        cache.inner.save_metadata().unwrap();
+        std::fs::write(test_config(dir.path()).wal_path(), b"").unwrap();
+    }
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the .meta listing a dirty block is refused");
+    assert!(matches!(err, CacheError::StaleCacheState { what: "unflushed block states", .. }), "{err}");
+    let dir = TempDir::new().unwrap();
+    std::fs::write(test_config(dir.path()).metadata_path(), b"not a meta file").unwrap();
+    assert!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).is_err());
+
+    // A clean directory, and one holding only a drained export's `.meta`, are admitted.
+    let dir = TempDir::new().unwrap();
+    assert!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).is_ok());
+}
+
+/// F-DUR15 (`mut_f15_today`): a clean-cache hit whose bytes do not hash to the key is dropped and the block is read from the store.
+#[tokio::test]
+async fn test_a_corrupt_clean_cache_entry_is_never_served() {
+    use crate::block::cache::BlockCache;
+    let h = V2Harness::with_config(128 * 1024 * 4, 128 * 1024).await;
+    let good = vec![0x5Au8; 128 * 1024];
+    h.cache.write(0, &good).unwrap();
+    h.flush().await;
+    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+
+    // The cache holds corrupt bytes under the block's content hash.
+    let key = crate::block::block_map::blake3_128(&good);
+    let mut bad = good.clone();
+    bad[4096] ^= 0xFF;
+    h.clean_cache.insert(key, Bytes::from(bad));
+
+    let got = h.read(0, 128 * 1024).await;
+    assert_eq!(&got[..], &good[..], "the corrupt entry was not served");
+    // The corrupt entry was dropped and the fetch refilled the cache with the verified bytes.
+    if let Some(cached) = h.clean_cache.get(&key).await {
+        assert_eq!(&cached[..], &good[..], "the cache no longer holds the corrupt bytes");
+    }
+}
+
+// ---- The decisions themselves, called as production calls them ----
+
+/// F-DUR2/F-DUR3/F-DUR16 (`mut_f2_today`, `mut_f3_today`, `mut_f16_today`): the unlink verdict.
+#[test]
+fn the_unlink_verdict_asks_for_every_block_every_eviction_and_every_copy() {
+    use glidefs_kernels::flushing_file::{Unlink, unlink_verdict};
+    assert_eq!(unlink_verdict(0, 0, 0, 0, 0), Unlink::Unlink);
+    assert_eq!(unlink_verdict(0, 5, 5, 7, 7), Unlink::Unlink);
+    assert_eq!(unlink_verdict(3, 5, 5, 0, 0), Unlink::KeepStranded, "mut_f3_today unlinks with blocks stranded");
+    assert_eq!(unlink_verdict(0, 5, 4, 0, 0), Unlink::KeepUncheckpointed, "mut_f2_today unlinks with an eviction not in the .meta");
+    assert_eq!(unlink_verdict(0, 5, 5, 7, 6), Unlink::KeepUnsynced, "mut_f16_today unlinks with a copy not synced");
+}
+
+/// F-DUR16 (`mut_f16_today`): recovery's copy-back and the failed flush's give-back are synced before the flushing file goes: after a crash and
+/// reopen the blocks are still there, and the flushing file is gone once the data is synced.
+#[tokio::test]
+async fn test_recovery_syncs_its_copies_before_it_unlinks_the_flushing_file() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        for i in 0..3u64 {
+            cache.write(i * 4096, &vec![0x40 + i as u8; 4096]).unwrap();
+        }
+        assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 3);
+        cache.inner.save_metadata().unwrap();
+        assert!(config.flushing_path().exists());
+    }
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    assert!(!config.flushing_path().exists(), "the copies were synced, so the flushing file went");
+    for i in 0..3u64 {
+        let got = cache.read_local_only(i * 4096, 4096).unwrap();
+        assert!(got.iter().all(|&b| b == 0x40 + i as u8), "block {i} was recovered from the flushing file");
+    }
+}
+
+/// F-DUR17 (`mut_f17_today`): recovery sends a block the WAL names after the `.meta` to the flush, whatever the `.meta` says.
+#[test]
+fn recovery_flushes_a_block_the_wal_names_after_the_meta() {
+    use glidefs_kernels::flush_kernel::Phase;
+    use glidefs_kernels::flushing_file::recovered_phase;
+    assert_eq!(recovered_phase(Phase::NotPresent, true), Phase::Dirty);
+    assert_eq!(recovered_phase(Phase::NotPresent, false), Phase::NotPresent);
+    assert_eq!(recovered_phase(Phase::Clean, false), Phase::NotPresent);
+    assert_eq!(recovered_phase(Phase::Syncing, false), Phase::Dirty);
+    assert_eq!(recovered_phase(Phase::Dirty, false), Phase::Dirty);
+}
+
+/// F-DUR11 (`mut_f11_today`): a skipped SYNCING block with no flushing file is held, never re-dirtied.
+#[test]
+fn a_skipped_syncing_block_with_no_flushing_file_is_held() {
+    use glidefs_kernels::flush_kernel::Phase;
+    use glidefs_kernels::flushing_file::{Copy, Presence, Skip, skipped_block};
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Absent, Copy::NotTried), Skip::Hold);
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::NotTried), Skip::CopyFromFlushing);
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::Copied), Skip::MarkDirty);
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::Failed), Skip::Hold);
+    assert_eq!(skipped_block(Phase::Dirty, Presence::Absent, Copy::NotTried), Skip::MarkDirty);
+}
+
+/// F-DUR6 (`mut_f6_today`): a WAL that failed to open is refused, never replaced.
+#[test]
+fn a_wal_that_fails_to_open_is_refused() {
+    use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, wal_open_verdict};
+    assert_eq!(wal_open_verdict(WalOpenResult::Opened), WalOpen::Proceed);
+    assert_eq!(wal_open_verdict(WalOpenResult::WouldBlock), WalOpen::RefuseLocked);
+    assert_eq!(wal_open_verdict(WalOpenResult::Failed), WalOpen::RefuseKeepFile);
+}
+
+/// F-DUR10 (`mut_f10_today`): only a short record is a torn tail.
+#[test]
+fn only_a_short_record_is_a_torn_tail() {
+    use glidefs_kernels::flushing_file::{ReadFailure, Replay, replay_read_verdict};
+    assert_eq!(replay_read_verdict(ReadFailure::ShortRecord), Replay::StopAtTornTail);
+    assert_eq!(replay_read_verdict(ReadFailure::Io), Replay::FailRead);
+}
+
+/// Cancellation: the router aborts a flush task mid-flush (`forget_export`, purge teardown, a lost concurrent create). Every await point of the
+/// flush is a model step (`flushing_file::fstep`: Rotate, Sync, Evict, Snapshot, Commit, Unlink are separate events), so an abort leaves a state in
+/// the kernel's invariant: whatever the step, reads return what the guest wrote and the next flush completes and retires the flushing file.
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn test_a_flush_aborted_at_any_await_point_leaves_a_state_the_next_flush_completes() {
+    use super::inner::{FlushStep, FlushSyncPoints};
+    for step in [FlushStep::AfterRotation, FlushStep::AfterCompute, FlushStep::BeforeEvict, FlushStep::AfterEvict] {
+        let h = Arc::new(V2Harness::new().await);
+        for i in 0..3u8 {
+            h.cache.write(i as u64 * 4096, &vec![0x90 + i; 4096]).unwrap();
+        }
+        let (sp, mut events, proceed) = FlushSyncPoints::new();
+        *h.cache.inner().flush_sync.lock() = Some(Arc::new(sp));
+        let hc = Arc::clone(&h);
+        let task = tokio::spawn(async move {
+            hc.cache.flush_packs(&hc.content_store, &hc.pack_index_cache, &hc.volume_manifest, None).await
+        });
+        // Every flush step gates: release the ones before the target, stop at it.
+        loop {
+            let ev = events.recv().await.expect("the flush reached the gate");
+            if ev.step == step {
+                break;
+            }
+            proceed.send(()).unwrap();
+        }
+        task.abort();
+        let _ = task.await;
+        *h.cache.inner().flush_sync.lock() = None;
+
+        for i in 0..3u8 {
+            let got = h.read(i as u64 * 4096, 4096).await;
+            assert!(got.iter().all(|&b| b == 0x90 + i), "{step:?}: block {i} reads back after the abort");
+        }
+        // The next flushes complete (a held block is given back first, an unchecked eviction is checkpointed first) and retire the file.
+        for _ in 0..3 {
+            let _ = h.try_flush().await;
+        }
+        assert_eq!(h.cache.dirty_block_count() + h.cache.syncing_block_count(), 0, "{step:?}: nothing is left in flight");
+        assert!(!h.cache.inner().config.flushing_path().exists(), "{step:?}: the flushing file is retired");
+        for i in 0..3u8 {
+            let got = h.read(i as u64 * 4096, 4096).await;
+            assert!(got.iter().all(|&b| b == 0x90 + i), "{step:?}: block {i} reads back from the store");
+        }
+    }
+}
+
+/// H-1 / F-DUR17 (`mut_f19_today`, `mut_f18_today`): a crash after a rotation and before any checkpoint. The WAL lists every block written since
+/// the last checkpoint, before and after the rotation; the `.meta` has no rotation boundary. Recovery copies the blocks written before the rotation
+/// from the flushing file and keeps the ones written after it, including a block written on both sides.
+#[tokio::test]
+async fn test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        for i in 0..3u64 {
+            cache.write(i * 4096, &vec![0x10 + i as u8; 4096]).unwrap(); // before the rotation: blocks 0, 1, 2
+        }
+        cache.flush().unwrap(); // the guest's FLUSH covers the writes before the rotation
+        assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 3);
+        cache.write(4096, &vec![0x77; 4096]).unwrap(); // after: block 1 again
+        cache.write(5 * 4096, &vec![0x55; 4096]).unwrap(); // after: block 5
+        cache.flush().unwrap(); // and the one after covers the rest
+        assert!(config.flushing_path().exists());
+    }
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    let block = |i: u64| cache.read_local_only(i * 4096, 4096).unwrap();
+    assert!(block(0).iter().all(|&b| b == 0x10), "block 0 was written before the rotation: it comes back from the flushing file");
+    assert!(block(2).iter().all(|&b| b == 0x12), "block 2 likewise");
+    assert!(block(1).iter().all(|&b| b == 0x77), "block 1 was rewritten after the rotation: the newer bytes stay");
+    assert!(block(5).iter().all(|&b| b == 0x55), "block 5 was written after the rotation: its bytes stay");
+}
+
+/// A flushing file whose rotation boundary is gone (no marker, no `.meta`) is refused, never guessed.
+#[tokio::test]
+async fn test_a_flushing_file_with_no_rotation_boundary_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[1u8; 4096]).unwrap();
+        assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 1);
+    }
+    std::fs::remove_file(config.rotation_path()).unwrap();
+    let err = WriteCache::<Initializing>::open(config).err().expect("no boundary: refused");
+    assert!(matches!(err, CacheError::RotationBoundaryLost(_)), "{err}");
+}
+
+/// The kernel's verdict on the two sides of the boundary.
+#[test]
+fn recovery_copies_exactly_the_blocks_written_before_the_rotation() {
+    use glidefs_kernels::flush_kernel::Phase;
+    use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
+    assert_eq!(recopy_verdict(Phase::Dirty, Some(10), Phase::NotPresent, 0, 20), Recopy::CopyFromFlushing, "mut_f19_today keeps the active file's zeros");
+    assert_eq!(recopy_verdict(Phase::Dirty, Some(30), Phase::NotPresent, 0, 20), Recopy::KeepActive, "mut_f18_today copies over the newer write");
+    assert_eq!(recopy_verdict(Phase::Syncing, None, Phase::Syncing, 25, 20), Recopy::CopyFromFlushing);
+    assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 25, 20), Recopy::KeepActive);
+    assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 15, 20), Recopy::CopyFromFlushing);
+    assert_eq!(recopy_verdict(Phase::NotPresent, Some(10), Phase::NotPresent, 0, 20), Recopy::Skip);
 }

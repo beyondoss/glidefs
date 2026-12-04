@@ -135,7 +135,6 @@ async fn test_fork_from_snapshot() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -324,7 +323,6 @@ async fn test_purge_export_deletes_snapshots() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -388,7 +386,6 @@ async fn test_purge_deletes_snapshot_index_entries() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -480,7 +477,6 @@ async fn test_api_list_and_delete_snapshots() {
             block_size: BLOCK_SIZE,
             clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: 500,
@@ -600,7 +596,6 @@ async fn test_remove_without_purge_preserves_snapshots() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -662,7 +657,6 @@ async fn test_snapshot_tag_and_fork() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -738,7 +732,6 @@ async fn test_standalone_tag() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -865,7 +858,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    )
+    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
     .await
     .unwrap();
 
@@ -998,7 +991,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
         tokio::spawn(async move {
             let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
-            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc)
+            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
                 .await
                 .unwrap();
             // Sync the compacted manifest to S3
@@ -1031,7 +1024,6 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         device_name: "fork-reader".to_string(),
         device_size: super::DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let fork_cache = glidefs::block::write_cache::WriteCache::open_fresh_active(fork_config)
         .unwrap();
@@ -1236,7 +1228,6 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -1401,7 +1392,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    )
+    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
     .await
     .unwrap();
 
@@ -1425,7 +1416,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    )
+    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
     .await;
     assert!(
         result.is_err(),
@@ -1495,7 +1486,6 @@ async fn test_head_manifest_not_found() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -1534,7 +1524,6 @@ async fn test_fork_parent_deleted_child_survives() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -1625,7 +1614,6 @@ async fn test_fork_parent_deleted_child_survives() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -1713,7 +1701,6 @@ async fn test_fork_concurrent_parent_write_during_fork() {
             block_size: BLOCK_SIZE,
             clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: 500,
@@ -1830,7 +1817,6 @@ async fn test_fork_inherit_then_overwrite_all() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -1910,7 +1896,6 @@ async fn test_fork_inherit_then_overwrite_all() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -1972,7 +1957,6 @@ async fn test_fork_from_snapshot_during_active_writes() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -2075,7 +2059,6 @@ async fn test_fork_both_children_from_same_parent() {
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,

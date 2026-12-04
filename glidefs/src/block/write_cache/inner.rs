@@ -556,6 +556,24 @@ pub(crate) struct CacheInner {
     /// file during flush).
     pub(super) flushing_active: AtomicBool,
 
+    /// Evictions so far: SYNCING to NOT_PRESENT, counted after the block's state changed (`flushing_file::unlink_verdict`'s `evicted`).
+    pub(super) evicted_epoch: AtomicU64,
+
+    /// The rotation marker file (`WriteCacheConfig::rotation_path`): the boundary sequence is written and synced here before every rotation's
+    /// rename.
+    pub(super) rotation_file: std::fs::File,
+
+    /// The evictions the `.meta` on disk covers: the value of `evicted_epoch` read before the snapshot of the last durable save
+    /// (`flushing_file::unlink_verdict`'s `checkpointed`). Raised only, by `save_block_states`.
+    pub(super) checkpointed_epoch: AtomicU64,
+
+    /// Copies from the flushing file to the active file so far (a promote, a failed flush's give-back, a skipped block, recovery), counted after
+    /// the write (`flushing_file::unlink_verdict`'s `copied`).
+    pub(super) copied_epoch: AtomicU64,
+
+    /// The copies the last data-file `fsync` covers: `copied_epoch` read before it. Raised only, by `sync_data`.
+    pub(super) synced_epoch: AtomicU64,
+
     /// Sparse block state map - LOCK-FREE
     /// Combines block state and presence into a single sparse page table.
     /// State encoding: 0=NotPresent, 1=Clean (transient), 2=Dirty, 3=Syncing
@@ -706,6 +724,19 @@ pub(crate) struct CacheInner {
     /// while they ran. At `CKPT_MAX_SKIPS` the next checkpoint holds the WAL
     /// guard across its snapshot, so the WAL stays bounded.
     pub(super) ckpt_skips: std::sync::atomic::AtomicU32,
+
+    /// Every write in the rotated (flushing) file is durable: set once a FLUSH synced that file, cleared by each rotation (under the
+    /// data-file write lock). `durability::flush_plan` reads it under the data-file read lock, so no rotation falls between plan and syncs.
+    pub(super) rotated_synced: AtomicBool,
+
+    /// Directory changes made to the cache directory (a rotation's rename and new file, a metadata snapshot's rename), and the highest count
+    /// a directory fsync has covered. A change is durable only after a directory fsync (`durability` E-rename).
+    pub(super) dir_epoch: AtomicU64,
+    pub(super) dir_synced_epoch: AtomicU64,
+
+    /// Test: every directory fsync fails.
+    #[cfg(test)]
+    pub(super) dir_sync_fails: AtomicBool,
 
     /// Serializes whole checkpoints (snapshot through truncate) and `save_metadata`.
     /// Two overlapping checkpoints could otherwise rename an older snapshot over a
@@ -930,6 +961,46 @@ impl PromoteSyncPoints {
     }
 }
 
+
+/// The tail of a copy-back from the flushing file (`durability::recover_plan`): the plan's fsync of the active file and of the directory,
+/// then the unlink of the flushing file. The copied blocks are then the only copy, and they are durable before the other goes.
+pub(super) fn finish_copy_back(
+    plan: &glidefs_kernels::durability::RecoverPlan,
+    data_file: &SyncFile,
+    dir: &std::path::Path,
+    flushing_path: &std::path::Path,
+) -> std::io::Result<()> {
+    if plan.sync_data_before_unlink {
+        data_file.sync_all()?;
+    }
+    if plan.sync_dir_before_unlink {
+        File::open(dir)?.sync_all()?;
+    }
+    if plan.unlink {
+        match std::fs::remove_file(flushing_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The recovery plan for a copy-back made while running (a failed flush giving its blocks back, a post-takeover recovery): the same
+/// decision as `open`'s, over the facts at the call.
+pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durability::RecoverPlan, CacheError> {
+    use glidefs_kernels::durability::{Recover, RecoverFacts, recover_plan};
+    match recover_plan(RecoverFacts {
+        flushing_exists: true,
+        passive: successor_passive(),
+        wal_corrupt: false,
+        persisted_max_seq: sequence,
+        wal_max_seq: sequence,
+    }) {
+        Recover::Go(plan) => Ok(plan),
+        Recover::Refuse => Err(CacheError::Io(std::io::Error::other("copy-back refused"))),
+    }
+}
 
 impl CacheInner {
     /// Get the raw file descriptor of the data file (for io_uring registration).
@@ -1266,6 +1337,7 @@ impl CacheInner {
     pub(super) fn transition_syncing_to_not_present(&self, idx: usize) -> bool {
         if self.state_map.transition_syncing_to_not_present(idx) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
+            self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
             false
@@ -1289,28 +1361,25 @@ impl CacheInner {
     pub(super) fn evict_synced(&self, idx: usize, covered: bool) -> bool {
         if self.state_map.evict_synced(idx, covered) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
+            self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
             false
         }
     }
 
+    /// `fsync` the active file, then record the copies it covers (`copied_epoch` read before the sync: a copy landing during it is not claimed).
+    pub(super) fn sync_data(&self) -> std::io::Result<()> {
+        let copied = self.copied_epoch.load(Ordering::Acquire);
+        self.data_file.read().sync_all()?;
+        self.synced_epoch.fetch_max(copied, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Count present blocks (for metrics/logging).
     #[allow(dead_code)]
     pub(super) fn count_present(&self) -> usize {
         self.state_map.count_present()
-    }
-
-    /// True iff any block in the cache is currently SYNCING.
-    ///
-    /// Used by `flush_dirty_inner` to detect a stale rotation: if a
-    /// flushing file is on disk and `flushing_active=true` but no block
-    /// is SYNCING (e.g. every claimed block was promoted back to DIRTY
-    /// or evicted), the flushing file is no longer load-bearing and the
-    /// next flush cycle can safely clean it up before rotating again.
-    pub(super) fn has_any_syncing(&self) -> bool {
-        use crate::block::block_map::SparseBlockState;
-        (0..self.num_blocks).any(|i| self.state_map.get(i) == SparseBlockState::SYNCING)
     }
 
     /// Promote SYNCING blocks from flushing → active file before a guest write.
@@ -1580,6 +1649,8 @@ impl CacheInner {
                     }
 
                     df.write_all_at(&buf[..valid], offset)?;
+                    // A copy from the flushing file, not synced: the file stays until a data-file sync covers it (`flushing_file::unlink_verdict`).
+                    self.copied_epoch.fetch_add(1, Ordering::AcqRel);
 
                     #[cfg(feature = "test-utils")]
                     {
@@ -1594,6 +1665,11 @@ impl CacheInner {
                     // have raced (state→NOT_PRESENT) — in that case CAS fails
                     // harmlessly; the pwrite we already landed is still
                     // correct in the active file.
+                    // The block turns DIRTY here, before the write path's own `transition_to_dirty` (which then sees it DIRTY and logs
+                    // nothing): this is the write's WAL record. Without it a crash before the next checkpoint finds a block written after a
+                    // rotation with no record newer than the rotation (`flushing_file::recopy_verdict` reads the record's sequence).
+                    // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`.
+                    let mut dirtied = false;
                     if state == SparseBlockState::SYNCING {
                         if self
                             .state_map
@@ -1601,6 +1677,7 @@ impl CacheInner {
                             .is_ok()
                         {
                             self.count_move(SparseBlockState::SYNCING, SparseBlockState::DIRTY);
+                            dirtied = true;
                         }
                     } else if self
                         .state_map
@@ -1608,6 +1685,13 @@ impl CacheInner {
                         .is_ok()
                     {
                         self.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
+                        dirtied = true;
+                    }
+                    if dirtied {
+                        let mut batch = Vec::new();
+                        crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
+                        self.wal.append_batch(&mut batch)?;
+                        self.wal.flush()?;
                     }
                     // _guard drops here, releasing the claim + waking waiters.
                     break;
@@ -1656,8 +1740,15 @@ impl CacheInner {
     /// snapshot. Reading it after (as this once did) persisted a sequence newer
     /// than the state it described, and `Wal::replay` then dropped the entry
     /// of a block dirtied in between.
-    pub(super) fn save_block_states(&self) -> Result<u64, CacheError> {
+    ///
+    /// The data of every block the snapshot names is made durable first (`durability::checkpoint_data_plan`), after the blocks are collected: a
+    /// durable DIRTY mark over data that never reached the disk reads zeros where the store holds an older value (H-2). `data_lock_wait` bounds
+    /// the wait for the data file's lock (a caller that holds the WAL guard must not block behind a queued writer); `None` waits.
+    pub(super) fn save_block_states(&self, data_lock_wait: Option<std::time::Duration>) -> Result<(u64, u64), CacheError> {
         let covered_seq = self.sequence.current();
+        // Read BEFORE the state map is serialized: every eviction counted here changed its block's state before it was counted, so the
+        // snapshot shows it. An eviction counted later is not claimed as covered.
+        let evicted_at_snapshot = self.evicted_epoch.load(Ordering::Acquire);
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.config.metadata_path();
         // Use a unique temp file name to prevent a race between concurrent
@@ -1701,6 +1792,11 @@ impl CacheInner {
         let entry_count = entries.len() as u64;
         #[cfg(feature = "test-utils")]
         self.sync_gate(FlushStep::MetadataAfterEntries);
+        if let Err(e) = self.sync_data_for_snapshot(data_lock_wait) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CacheError::Io(e));
+        }
         write_hashed!(&entry_count.to_le_bytes());
 
         for (idx, state) in &entries {
@@ -1723,29 +1819,18 @@ impl CacheInner {
         #[cfg(feature = "test-utils")]
         self.sync_gate(FlushStep::MetadataBeforeRename);
 
-        // Atomic rename (POSIX guarantees this is atomic)
+        // Atomic rename (POSIX guarantees this is atomic). The rename is a directory change: it counts toward `dir_epoch` and is durable
+        // only once a directory fsync covers its count.
+        let rename_epoch = self.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         std::fs::rename(&tmp_path, &path)?;
-
-        // Fsync the parent directory so the rename is durable across power loss.
-        // Without this, the directory entry update can be lost on crash.
-        if let Some(parent) = path.parent() {
-            match File::open(parent) {
-                Ok(dir) => {
-                    if let Err(e) = dir.sync_all() {
-                        warn!(
-                            error = %e,
-                            "dir fsync after metadata rename failed — durability weakened"
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "failed to open parent dir for fsync — durability weakened"
-                    );
-                }
-            }
+        // A failed directory fsync leaves the change pending: the checkpoint keeps the WAL (`durability::checkpoint_verdict`) and every FLUSH
+        // retries the sync until it succeeds (`durability::flush_plan`).
+        if let Err(e) = self.sync_cache_dir(rename_epoch) {
+            warn!(error = %e, "dir fsync after metadata rename failed: the WAL is kept and every FLUSH retries it");
         }
+
+        // The `.meta` naming these evictions is in place: the flushing file is no longer the only way back for them.
+        self.checkpointed_epoch.fetch_max(evicted_at_snapshot, Ordering::AcqRel);
 
         let present_count = entry_count;
         debug!(
@@ -1754,13 +1839,55 @@ impl CacheInner {
             present = present_count,
             "saved block states (atomic)"
         );
-        Ok(covered_seq)
+        Ok((covered_seq, rename_epoch))
+    }
+
+    /// Sync the data files a snapshot's blocks live in, as `durability::checkpoint_data_plan` says.
+    pub(super) fn sync_data_for_snapshot(&self, wait: Option<std::time::Duration>) -> std::io::Result<()> {
+        let df = match wait {
+            None => Some(self.data_file.read()),
+            Some(d) => self.data_file.try_read_for(d),
+        };
+        let Some(df) = df else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the data file is busy: the checkpoint retries",
+            ));
+        };
+        let rotated = self.flushing_file.lock().clone();
+        let plan = glidefs_kernels::durability::checkpoint_data_plan(rotated.is_some(), self.rotated_synced.load(Ordering::Acquire));
+        if plan.active {
+            df.sync_all()?;
+        }
+        if plan.rotated {
+            if let Some(rotated) = &rotated {
+                rotated.sync_all()?;
+                self.rotated_synced.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    /// fsync the cache directory and record that every directory change up to `epoch` is durable.
+    pub(super) fn sync_cache_dir(&self, epoch: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.dir_sync_fails.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("injected directory fsync failure"));
+        }
+        let dir = File::open(&self.config.cache_dir)?;
+        dir.sync_all()?;
+        self.dir_synced_epoch.fetch_max(epoch, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Persist block states and presence.
     pub(super) fn save_metadata(&self) -> Result<(), CacheError> {
         let _ck = self.ckpt_lock.lock();
-        self.save_block_states().map(|_| ())
+        let (_, rename_epoch) = self.save_block_states(None)?;
+        if self.dir_synced_epoch.load(Ordering::Acquire) < rename_epoch {
+            return Err(CacheError::Io(std::io::Error::other("metadata rename not yet durable: directory fsync failed")));
+        }
+        Ok(())
     }
 
     /// Load block states and presence from metadata file.

@@ -21,7 +21,7 @@ use ublk_core::zc::{
 
 struct Never;
 impl ZcTarget for Never {
-    fn dispatch(&self, _: u8, _: u64, _: u32, _: u16, _: &ZcQueueHandle) -> ZcDispatch {
+    fn dispatch(&self, _: u8, _: u32, _: u64, _: u32, _: u16, _: &ZcQueueHandle) -> ZcDispatch {
         unreachable!("no IO is ever delivered to a fake cdev")
     }
 }

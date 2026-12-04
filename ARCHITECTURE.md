@@ -12,10 +12,12 @@ Guest VM
     ▼
 Transport ──► ExportRouter ──► BlockHandler
                                     │
-                              ┌─────┤ pre-checks
+                              ┌─────┤ admission: `durability::write_admit`, one function on every
+                              │     │ path (async, NBD, trim, write-zeroes, ZC pre-write AND ZC commit)
+                              │     ├── degraded or fenced?    → EIO
                               │     ├── readonly?              → EPERM
-                              │     ├── SSD >95% + new blocks? → ENOSPC
-                              │     └── offset > device_size?  → EINVAL
+                              │     ├── offset > device_size?  → EINVAL
+                              │     └── SSD >95% + new blocks? → ENOSPC
                               │
                               ▼ OK
                          BlockHandler::backfill_and_write()
@@ -337,7 +339,9 @@ After flush:   {name}.cache          ← active
 9. `compute_flush_batch` reads from `flushing_file` (rayon parallel: pread + CRC32 + BLAKE3 + compress)
 10. Stream GLPK v3 packs to S3
 11. Finalize: CAS SYNCING→NOT_PRESENT (evict), copy skipped blocks flushing→active
-12. `flushing_active.store(false)`, drop flushing_file, `unlink("{name}.flushing")`
+12. Checkpoint (`.meta` + WAL), then ask `flushing_file::unlink_verdict`; on `Unlink`: `flushing_active.store(false)`, drop flushing_file, `unlink("{name}.flushing")`
+
+**The flushing file's unlink** (`flushing_file::unlink_verdict`, executed by `WriteCache::retire_flushing_file`, the only place the running cache unlinks it): the file is the way back for a block a flush claimed (SYNCING: its bytes are only there) and for an eviction the `.meta` on disk does not yet show (recovery re-flushes a block the `.meta` lists as SYNCING or DIRTY, so without the file it would flush zeros over the store's data). It goes only when `syncing_block_count == 0`, `checkpointed_epoch >= evicted_epoch` and `synced_epoch >= copied_epoch`: `evicted_epoch` counts SYNCING→NOT_PRESENT evictions (`CacheInner::evict_synced`), `checkpointed_epoch` is the eviction count read before the snapshot of the last durable `save_block_states`; `copied_epoch` counts copies from the flushing file to the active file (a promote, a failed flush's give-back, a skipped block, recovery's copy-back: all in the page cache until synced) and `synced_epoch` is the count read before the last `fsync` of the active file (`CacheInner::sync_data`; `retire_flushing_file` syncs, then asks again). Recovery (`init.rs`) copies per `flushing_file::recopy_verdict`, syncs the active file, and only then unlinks (and syncs the directory); a crash anywhere re-runs it over the same file. The Verus model (`flushing_file::Fl`) includes power loss (memory and unsynced bytes are lost, an unlink may be undone) and recovery, repeated: `thm_f_every_block_is_recoverable`. A router abort of a flush task (`forget_export`, purge teardown) stops the flush at an await point, and each await point is a separate model event, so the state it leaves is in the invariant; if the cache is dropped it is a crash. A purge removes the export's cache, flushing file, `.meta`, WAL and lockfile (`router.rs` `remove_local_files`), so a create after a delete finds nothing and `open_fresh_active` admits it; only an earlier export's unflushed state is refused. Every path asks: the end of a flush, the start of the next (which retries a failed checkpoint before it refuses a cycle with `rotation_blocked`), `sync_manifest`, the failed-flush release, the empty-snapshot cleanup, and takeover recovery. A cycle that cannot retire the file flushes nothing; it never rotates over it. A skipped block (CRC mismatch) is re-dirtied only after its bytes were copied from the flushing file to the active file (`flushing_file::skipped_block`); with no flushing file, or a failed copy, it stays SYNCING for the next cycle's retry.
 
 **CRC baselines and zero-copy**: USER_COPY writes record per-page CRC32C baselines at pwrite time; ublk zero-copy writes never see the bytes, so `commit_after_zc_write_with` invalidates (zeroes) any older baseline for the touched pages instead. A flush that skips any block for CRC mismatch is not a complete cut: `snapshot()` and `flush_to_s3()` re-flush (up to 3 passes) while skips are explained by a write race, and return `CacheError::FlushSkippedBlocks` publishing nothing if skips persist or any skip is unexplained (possible cache-file corruption).
 
@@ -353,9 +357,37 @@ If a crash occurs mid-flush, the flushing file persists on disk. On startup:
 
 1. `load_metadata()` converts SYNCING→DIRTY (conservative)
 2. If `{name}.flushing` exists: copy all DIRTY block data from flushing file to active file
-3. Delete flushing file
+3. fsync the active file and the cache directory, then delete the flushing file (`durability::recover_plan`: the copies are the only copy once the source goes, so they are durable first; the same tail runs in `release_flushing_file`, `recover_pending_flush_file` and the orphan removal in `flush_dirty_inner`)
 
 **Invariant**: after recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3).
+
+### What an acknowledged FLUSH makes durable
+
+The contract is FLUSH and FUA only: a write is acknowledged with its data and WAL entry in the page cache (there is no `wal_sync` option). A guest FLUSH, or a write with FUA (decoded by `durability::decode_io` on every transport, ZC included), makes every earlier acknowledged write durable. `WriteCache::flush` executes `durability::flush_plan`, under the rotation gate (the data-file read lock), so no rotation moves acknowledged writes between the plan and its syncs:
+
+- the active file, always;
+- the rotated (flushing) file, once per rotation (`rotated_synced`): writes acknowledged before the rotation live there and the rotation does not sync it;
+- the WAL, always;
+- the cache directory while any change of it is unsynced (`dir_epoch > dir_synced_epoch`): a rotation's rename and new file, a metadata snapshot's rename are durable only after a directory fsync. A failed directory fsync leaves the epoch pending, so every FLUSH retries it and fails until it succeeds.
+
+`checkpoint()` takes `flush_lock` (a flush that checkpoints itself, and `sync_manifest_locked`, call `checkpoint_locked`), so a snapshot is never taken in the middle of a rotation, upload or eviction and the model's atomic Checkpoint step is the code's; a write racing the snapshot is the model's `quiet = false` Checkpoint followed by a Write. It truncates the WAL only when `durability::checkpoint_verdict` says so: the snapshot is saved, its rename is covered by a directory fsync, nothing was appended since, no handoff runs. A failed directory fsync keeps the WAL and the checkpoint returns an error.
+
+`durability.rs` proves, over every write with no bound (Write, Flush, Rotate, UploadDone, Checkpoint, Crash, Recover; the environment: fsync covers its file only, a directory change is durable after a directory fsync, unsynced bytes may be absent or torn), that a write covered by an acknowledged FLUSH, or written with FUA, is in the recovered image and stays so through further crashes. The model composes the kernel fns' specs; `scripts/verify-kernels.sh --features mut_d1_today ...` (one mutant per past behaviour) goes red. Checkpoints are atomic in the model: the concurrent snapshot window is the `seq_counter`/`truncate_if` rule below.
+
+#### A durable mark over data that is not durable (H-2)
+
+A write takes its sequence number after its data landed, so a WAL entry can be made durable (by the WAL sync of a FLUSH whose data syncs began before the write) while its data is not. After a crash the block is marked DIRTY over zeros where the store holds an older, durable value, and the next flush uploads the zeros. Two durable marks need the same guard, and neither costs an extra fsync per FLUSH:
+
+- **WAL records.** `WriteCache::flush` reads the sequence counter before its data syncs, syncs the active (and a rotated) file, appends one marker record (`trusted_below = counter + 1`, `Wal::append_marker`, decided by `durability::flush_marker`: nothing when an earlier marker covers it) and syncs the WAL. Every record with a smaller sequence had its data written before those syncs, so it is durable once the marker is. After a power loss `durability::replay_action` lets a record mark its block DIRTY only below the highest durable marker; a record above it is counted (`recovery_warnings`) and ignored, so the block stays as the metadata says (NOT_PRESENT reads the store). A handoff's tail replay has no power loss between the writes and the replay, so every record marks. A marker names no block; the WAL rewrite on recovery appends a marker over the entries it keeps (it syncs the data file first); emptying the WAL forgets the markers. Cost: one 36-byte append per FLUSH that has new records, no fsync. An unflushed write survives a process crash only if a later FLUSH or checkpoint covered it (the contract is FLUSH and FUA).
+- **Metadata snapshots.** `save_block_states` collects the blocks it names, then syncs the data files (`durability::checkpoint_data_plan`: the active file, and the rotated file once), then writes the metadata, so every named block's data is durable when its mark is. Cost: one data-file fsync per checkpoint (every ~5s while dirty). Under the WAL guard the data file is taken with a bound (`try_read_for`): a queued rotation or materialization writer would otherwise wait on appenders that wait on the guard; a contended checkpoint fails and retries.
+
+The model (`durability::Vol`) splits a FLUSH into `FlushData` (reads the counter, syncs) and `FlushWal` (marker and WAL sync), with writes, rotations, checkpoints and crashes between them; its invariant says every mark recovery acts on (a named block, a replayed record, a block below a flush's bound) has durable data. `mut_h2_today` (a record marks after a power loss though no marker covers it) and `mut_d9_today` (a snapshot names blocks before syncing their data) are red.
+
+**The rotation boundary** (`flushing_file::recopy_verdict`, harness H-1): before every rotation's rename, `rotate_data_file_inner` writes the sequence of the newest write in the active file to `{name}.rotation` and syncs it (one `fdatasync` under the data-file write lock per rotation). Recovery with a flushing file on disk reads it and decides per block: a block whose newest WAL record is at or below the boundary (or, with no record, whose `.meta` predates the boundary or lists it SYNCING) is copied from the flushing file; one with a newer record keeps the active file's bytes. A promote that turns a SYNCING block DIRTY writes its WAL record itself (the write path's own `transition_to_dirty` then sees DIRTY and logs nothing), and a failed flush's give-back syncs its copies before re-dirtying. No boundary (marker missing, `.meta` without one) refuses with `CacheError::RotationBoundaryLost`.
+
+**Recovery fails closed** (`flushing_file`): a WAL that cannot be opened (other than `Locked`) or read (an I/O error, not a short last record) is a typed refusal (`CacheError::WalUnreadable`, `Wal::replay` returns the error) and the file stays on disk. A fresh cache (`open_fresh_active`, forks and bless) refuses a directory holding an earlier export's unflushed state: a flushing file, a WAL with entries, or a `.meta` that lists SYNCING or DIRTY blocks or cannot be read (`CacheError::StaleCacheState`). After a handoff, a missing flushing file is not read as "the predecessor's flush completed": `recover_pending_flush_file` reads the `.meta` on disk, evicting a SYNCING block only if it shows the eviction checkpointed (`flushing_file::absent_flushing`) and re-dirtying the rest.
+
+**Clean-read integrity** (`flushing_file::clean_read_verdict`): the clean cache is keyed by content hash, and a hit on the cold read path (`cache::verified_hit`) is served only if its bytes hash (BLAKE3-128) to the key; otherwise the entry is dropped and the block is fetched from the store. Cost: one BLAKE3 over the block per clean-cache hit (the flush hashes each block once at insert; there was no check on read).
 
 ### ublk Interaction
 
@@ -430,6 +462,14 @@ explicit snapshot()        →  snapshots/{name}/{seq:020}  ← immutable, accum
 
 Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns results in lexicographic = numeric order without sorting.
 
+### Store writes proven in `kernels/`
+
+* **A published snapshot is never replaced** (`snapshot_put`, driven by `ContentStore::put_snapshot`): the PUT is create-only. A key already holding the same bytes is an idempotent retry (acknowledged with the stored object's ETag); other bytes are `ContentStoreError::SnapshotConflict` and the store keeps what it held.
+* **A purge reports done only when nothing remains** (`purge_tally`, folded by `ContentStore::delete_all_snapshots`): a failed listing, a failed delete or a refused key makes it `ContentStoreError::PurgeIncomplete`; `purge_s3_state` keeps the export definition, so the retry runs again.
+* **A chunk's live-block count is the merged view's** (`live_after`, called by `pack_index_cache::live_blocks_after` from the flush and the backfill): the offsets whose newest entry (existing, then new) is live, exact for every input including a block the new entries zero twice; `None` only past `u32::MAX` (the flush records it unknown for the backfill).
+* **A purge lists only keys the gate admits** (`purge_tally::purge_prefix`, called by `ContentStore::purge_prefix`): the listing prefix is built only when the store's base is `{db}/exports/{pool}` with a one-segment pool (`create_export` rejects an empty or `/`-containing `s3_prefix`), so every key listed is a snapshot or owner-marker key, never a pack's (`thm_a_listed_key_is_never_refused`).
+* **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied. A store that ignores `If-Match` fails startup at once; one that does not answer is waited out.
+
 ### Snapshot Lifecycle
 
 ```
@@ -451,23 +491,7 @@ Step 3 is best-effort. If the versioned snapshot upload fails, the base manifest
 
 ### GC and Snapshot Packs
 
-After compaction, old pack_ids are removed from the live manifest via `replace_packs`. If a snapshot was taken before compaction, that snapshot's manifest still references the old pack_ids. GC handles this with a two-pass algorithm that keeps memory independent of snapshot count:
-
-```
-GC reconcile_prefix():
-  Pass 1a: Load live manifests/{name}        → live_packs via all_pack_ids()
-  Pass 1b: Stream .pack files from S3        → classify:
-           in live_packs? → revive if previously dead
-           not in live_packs? → maybe_dead set
-           drop(live_packs)                  ← free memory before pass 2
-
-  Pass 2:  Stream snapshot manifests one at a time:
-           for each: remove referenced packs from maybe_dead, then drop manifest
-           early exit if maybe_dead empties
-           if any snapshot fails to load → abort, delete nothing
-
-  Survivors in maybe_dead are truly dead → grace period check → delete
-```
+After compaction, old pack_ids are removed from the live manifest via `replace_packs`. If a snapshot was taken before compaction, that snapshot's manifest still references the old pack_ids. GC reads every snapshot, then every manifest, and decides each listed pack with `gc_liveness::gc_action` (see "Garbage Collection" below): a pack any snapshot or manifest names is kept and its dead mark voided.
 
 **Deleting a snapshot unpins its exclusive packs** — packs not referenced by any other snapshot or the current manifest become orphaned and eligible for GC after the grace period. Snapshot lifecycle is managed by the orchestrator, not GC.
 
@@ -612,10 +636,12 @@ Sparse: only chunks with written data appear. Absent chunk = all-zero / unwritte
 Append-only on local SSD. Metadata only — block data lives in the cache file.
 
 ```
-[block_index:u64][sequence:u64][crc32:u32]   (20 bytes per entry)
+[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]   (36 bytes per record, CRC over the first 32)
 ```
 
-CRC32 trailer detects torn writes. On recovery, replay stops at the first corrupt entry — the torn tail is discarded, not an error. WAL is truncated after block map persistence, under one rule: **a checkpoint may drop only entries its snapshot already contains.**
+A WAL file has a version in its header (`GLWAL\0v2`, written when the file is created and kept by every truncate, which cuts to the header): `durability::wal_format` decides from the file's length and header. A file without it and with at least one byte is the previous release's (V1: 20-byte records `[block_index:u64][sequence:u64][crc32:u32]`, no header): it is read with that release's decoder and verdict, unchanged (a bad record is skipped, nothing counted), and rewritten as V2 by the first append (temp file, synced, renamed, descriptor swapped) or by the next truncate, or by recovery's own rewrite on a cold boot; a handoff successor replaying the previous release's predecessor therefore recovers too. The rows below are stated for V2 records.
+
+V2 records are 36 bytes: `[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]` (CRC over the first 32). `syncs_started` and `syncs_done` are the WAL syncs begun and completed when the record was appended (`Wal::append_batch` samples them under its read guard; `Wal::sync` counts itself as begun under the write guard, so no sync begins between a record's sample and its append), and `session` names the `Wal` open that appended it. Under E-fsync a record covered by a completed sync is intact, so a covered bad record exists only if that axiom fails; a power loss tears unsynced records anywhere in the unsynced tail, so a bad record is not refused for being in the middle. `durability::wal_record_verdict` refuses (counted in `wal::CORRUPT_RECORDS`) exactly when the witness shows a completed WAL sync covered the bad record, i.e. a later intact record of the session of the first intact record after it has `syncs_done` greater than that record's `syncs_started` (more syncs completed than had started, so one began after the bad record was appended: `lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one`). Every other bad record, short or failing its CRC, is dropped and counted (`recovery_warnings`, the Tally's `torn_tails`), and the intact records after it are kept. A bad record's own counters are never read. A read error other than a short record aborts the open.
 
 - A writer marks its block DIRTY *before* it takes a sequence number (`write.rs`), so every entry with `seq <= s` belongs to a block that is DIRTY in any snapshot taken after `s` was read.
 - `save_block_states` reads `s = sequence.current()` *before* serializing the state map and persists that `s` as `max_sequence`. Reading it afterwards persisted a sequence newer than the state, and `Wal::replay(min_sequence)` then dropped the entry of a block dirtied in between.
@@ -627,40 +653,44 @@ CRC32 trailer detects torn writes. On recovery, replay stops at the first corrup
 
 Pack IDs are read directly from binary manifests via `VolumeManifest::all_pack_ids()` — no extra S3 fetches beyond the manifests themselves.
 
-Two-pass algorithm with memory independent of snapshot count:
+Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus, no clock): no pack is deleted while any manifest, snapshot, committed fork child or in-flight publish names it, for any grace (`--grace-period 0` included) and any number of collectors interleaved in any way (the model is a map from collector token to pass; a collector's decision to delete and its DELETE are separate events); a pack nothing names, with no blocking marker, is deleted within two passes. Every decision below is a kernel fn the production path calls with runtime values.
 
 ```
-For each export prefix in S3 (16-wide parallel):
+Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedup hit, multipart):
+  1. PUT the marker  chunks/{c}/{pack}.pack.{hex(volume)}@{gen}.{lease}.mk      (before the first byte of the pack)
+  2. upload the pack, then LIST {pack}.pack.claim.*: gc_liveness::upload_verdict: any claim on the key -> the key is retired for
+     this writer: its marker is removed and the same bytes go under a fresh id (PackId + attempt * golden), which the caller names
+  3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
+     (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
 
-  Pass 1a — Build live set from live manifests only:
-    Load manifests/{name} → live_packs HashSet<(chunk_idx, pack_id)>
-    (bounded by current volume pack count, not snapshot count)
-
-  Pass 1b — Stream S3 pack list, classify against live set:
-    Stream chunks/{chunk_idx:04}/*.pack
-    In live_packs? → revive if previously marked dead in state file
-    Not in live_packs? → add to maybe_dead HashSet
-    drop(live_packs)  ← free memory before pass 2
-
-  Pass 2 — Stream snapshot manifests one at a time:
-    For each snapshots/{name}/{seq}:
-      Deserialize → remove referenced packs from maybe_dead → drop manifest
-      Early exit if maybe_dead empties
-      If any snapshot fails to load → abort prefix, delete nothing
-
-  Survivors in maybe_dead are truly dead:
-    Mark newly-dead with first-seen timestamp in state file
-    Check grace period eligibility
-    Delete up to max_deletes (32-wide parallel)
+Collector, per export prefix, one pass (it first takes a token from the collector lease `{prefix}/gc.lease`, a counter advanced by a
+conditional PUT, so tokens are unique):
+  List     every *.pack and *.pack.*.mk under chunks/
+  Scan 1   snapshots, then manifests (gc_liveness::scan_after): picks the unnamed packs; gc_liveness::gc_action decides
+           Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Claim
+  Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector
+  Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
+           volume has neither manifest nor definition; gc_liveness::marker_reclaimable) is removed, any other blocks
+  Scan 2   snapshots, then manifests again, after the claim and the marker listing
+  Delete   gc_liveness::delete_decision: only if the own claim stands, no marker blocks, no root names the pack and every root was
+           read; then the collector drops its own claim (gc_liveness::claim_removable: only the owner removes a claim)
 ```
 
-**Memory**: O(live_manifest_packs + maybe_dead + max_deletes). Snapshot manifests are never held simultaneously — each is deserialized, used to shrink `maybe_dead`, and dropped. 1,000 snapshots use the same memory as 1.
+Why it holds: a writer's marker is down before it lists the claims, a collector's claim is down before it lists the markers, so one sees the other (a writer that proceeded has its marker listed, a writer that did not uses a fresh id); a publish that finished and released its marker before the listing is in a manifest the second scan reads. No collector ever removes another's claim, so a collector that is paused (or crashed) between its claim and its delete still holds the key: no writer revives it meanwhile, and its late delete finds nothing named. Claims of different collectors are different keys: they never make a collector lose, release or wait, so concurrent collectors need no coordination and the collector lease serves only to make tokens unique (liveness and leak bounds, never safety). A claim a crashed collector leaves retires its pack key (writers use a fresh id) and costs one small object; it blocks no collector, and its pack is reclaimed like any unnamed pack by the next collector pass (`lemma_a_pack_claimed_by_a_dead_collector_is_reclaimed`): the only residual is one claim tombstone per pack claimed by a collector that crashed mid-pass. It is never cleared by anyone else: the rule "the current lease holder clears a superseded token's claim after it has itself deleted the pack" is unsafe with a plain DELETE (a collector paused after its decision still holds an unchecked delete, and the cleared key is revived under it: the proof is red on it, `mut_clears_stale_claim`); it would need a conditional DELETE. The leak is bounded by one object per pack of each crashed pass (at most `--max-deletes`). A layer's path is its digest (`layer_store.rs:46`, shared by every image that uses the layer, `layer_store.rs:16`, and read from the descriptor's digests, e.g. `bin/boot_profile.rs:249`), so a layer key has no fresh id: a layer claim a crashed collector left stops that layer's bless until `glidefs gc --abandon-bless <image>` (operator-driven; it also removes the bless's layer markers and, asserting no collector is running, the layer claims). Axiom `E-fence`: a publisher superseded by a newer holder, or whose volume is purged, cannot publish a manifest. If S3's conditional `DeleteObject` (If-Match on the ETag) is available it could replace nothing here: safety does not depend on it (the `object_store` crate has no conditional delete, and not every provider has one). A manifest that vanishes between listing and read is deleted, not unreadable; a volume whose first manifest is still in flight has its packs' markers, and a marker is never reclaimed as "gone" while the volume's definition exists (bases and layers have none: theirs are reclaimed by a later bless's publish, or by the operator). A bless takes a fence token from `bless-lease/bases/{name}` and stamps it into the base manifest's generation: once a later bless of the base publishes, a crashed bless's markers are reclaimable. A bless that crashed and is never retried (and whose base is never removed) keeps its markers until `glidefs gc --abandon-bless <base>` (operator-driven: it asserts no bless of that base is running; it removes that base's markers only, no pack and no claim).
 
-**Grace period**: Dead packs are not deleted immediately. GC records the first-seen-dead timestamp in a local JSON state file (`gc-state.json`). Packs are only eligible for deletion after the grace period (default 24h). This prevents races where a flush uploads a pack but the manifest hasn't been committed yet.
+**Dead marks** (`{ts}@{written}`, the write time of the pack object they were made of) only order the grace tuning; a kept pack's mark is void whichever root names it.
+
+**Forks** (`ExportRouter::create_export`): the fork reads its source (a snapshot, a base or a volume manifest, with its ETag), PUTs the child manifest, then HEADs the source; `gc_liveness::fork_verdict` commits only if the source is found at the version read, else the child manifest is deleted and the fork fails. With the scan order (snapshots first, manifests last) a child committed before the manifest scan is seen by it, and a source gone before the snapshot scan was gone before the recheck.
+
+**Layers** (`reconcile_layers`): the same protocol at layer granularity: a layered bless writes `layer-pending/{hex}/{image}.mk` before it stores or reuses a layer and lists `layer-claims/{hex}/*` (a claim fails the bless, to be rerun: a layer's path is its digest, so it has no fresh id); it removes the markers after the image descriptor is written. The collector claims a dead layer under its own token key, lists its markers, reads the descriptors again, and deletes through `delete_decision`.
+
+**Costs**: +1 PUT and +1 LIST (claims) per uploaded pack, one bulk DELETE (S3 multi-delete, up to 1000 keys) per manifest publish, +1 HEAD per fork, one lease PUT per pass, a second scan of the roots when packs are claimed; memory O(listed packs); every snapshot is read each pass.
+
+**Grace period**: dead packs are not deleted at first sight. GC records the dead mark in a local JSON state file (`gc-state.json`, fsynced with its directory) and a pack is eligible once the grace has passed since the mark; a lost state file only restarts the marks.
 
 **Snapshot lifecycle**: GC never creates or deletes snapshots. Snapshot retention is the orchestrator's responsibility — `DELETE /api/exports/{name}/snapshots/{seq}`. Once a snapshot is deleted, its exclusive packs become orphaned and eligible for GC after the grace period.
 
-**Safety controls**: `--dry-run` reports without deleting. `--max-deletes` caps deletions per run (default 100,000). Corrupt or unreadable manifests cause the entire prefix to be skipped — no packs deleted when uncertain. (`cli/gc.rs`)
+**Safety controls**: `--dry-run` reports without deleting. `--max-deletes` caps deletions per run (default 100,000). Corrupt or unreadable manifests or snapshots make the pass incomplete: `gc_action` returns `Hold` for every pack — no packs deleted when uncertain. (`cli/gc.rs`)
 
 ## Background Subsystems
 
@@ -732,6 +762,8 @@ CRC32 is stored in `crc_map: SparseCrcMap` on `CacheInner` — a lock-free two-l
 ### Bless Pipeline
 
 `glidefs bless` reads a raw disk image sequentially, processes one 128 MiB volume chunk at a time (streaming — never accumulates the full image). For each chunk: deduplicates 128 KB blocks by hash, then `stream_chunk_pack()` uploads the chunk as a GLPK pack via `WriteMultipart` — the previous chunk's upload runs concurrently with the next chunk's disk reads (one upload in flight at a time). Builds a GLVM VolumeManifest from the uploaded pack IDs. Output: VolumeManifest at `exports/{s3_prefix}/manifests/bases/{name}`. (Index warming on fork comes from this manifest; a raw `--image` bless writes no boot-set sidecar — raw VM disks have no OCI entrypoint to profile. The boot-set data warm is produced for OCI bases by `--profile` / `glidefs profile`; see `glidefs/src/oci/ARCHITECTURE.md` → "Boot-set profiling".) `bless --oci` ingests OCI layers into **ext4** (writable bases); `bless --oci --erofs` instead emits a read-only **EROFS** rootfs for the overlay/immutable case. (`cli/bless.rs`)
+
+Bless decisions (area O, `kernels/src/oci_layer.rs`, `kernels/src/manifest_names.rs`, Verus-proven, called by production): every OCI bless (the router's, the CLI's ext4 and EROFS) resolves the tag once and passes the `ResolvedImage` to `pull_image`, so the device size, uuid, config and the bytes written come from one manifest; it publishes its base only after `ExportRouter::drain_for_bless`, which ends by `export_lifecycle::bless_drained` (nothing claimed, dirty or syncing). The scratch cache's manifest `manifests/bless-{oci,erofs}-{name}` is deleted on every exit of the bless (it is no root once the base is published, and a failed bless must not pin its packs), and `manifest_names::export_name_admitted` (called by `validate_export_name` and the CLI bless) admits no name that ends in a sidecar suffix (`.boot-set`, `.boot-set.meta`, `.runspec`, `.hot-set`: the collector and `list_all_manifests` skip those as non-manifests through one filter, `content_store::is_manifest_sidecar` = `manifest_names::manifest_sidecar`) or starts with a scratch prefix. The `--profile` run unpacks untrusted layers: `oci_layer::layer_entry` classifies each entry (a `..` component, an absolute directory part, an empty, `.`, `..` or reserved `.wh..wh.*` whiteout name is refused), `oci_layer::confined` checks the resolved parent is inside the scratch root, and the scratch root is removed only when `oci_layer::tree_removable` holds over `/proc/self/mountinfo` (a `/dev` `/proc` `/sys` bind a killed run left is detached first, never removed through).
 
 ## Management API
 
@@ -848,7 +880,6 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 | `block_size` | 128 KB | Fixed block size (4 KB–1 MB, power of 2). Matches ZFS recordsize. Smaller blocks reduce write amplification for random I/O. |
 | `max_s3_uploads` | 128 | Global semaphore cap on concurrent S3 PUT operations across all exports. 0 = unlimited. |
 | `max_s3_downloads` | 512 | Global semaphore cap on concurrent S3 GET operations across all exports. 0 = unlimited. |
-| `wal_sync` | false | When false: WAL appends use OS buffer flush (~20µs). When true: fsync per batch (~10ms). Set true on SSDs without power-loss protection. |
 | `scrubber_blocks_per_second` | 0 (disabled) | Rate limit for background CleanCache hash verification. Set to 1000+ for continuous integrity checking. |
 | `nbd_dead_conn_timeout` | 30 s | Seconds the kernel NBD driver queues I/O when the socket disconnects. Enables hot reload without client timeouts. 0 disables. |
 | `shutdown_timeout_secs` | 30 s | Graceful shutdown window: all exports are drained to S3 within this period. Exports exceeding it log a warning and exit with dirty blocks. |
@@ -977,7 +1008,7 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 
 | File | Purpose |
 |------|---------|
-| `cli/gc.rs` | GC: two-pass algorithm (live manifests → stream S3 → stream snapshots), grace period, max-delete cap |
+| `cli/gc.rs` | GC: list packs, scan snapshots then manifests, decide each pack with `gc_liveness::gc_action`, claim-then-delete through the pack's slot, grace period, max-delete cap |
 | `cli/bless.rs` | Base image preparation: raw disk / OCI → GLPK packs + GLVM manifest (ext4, or read-only EROFS with `--erofs`) |
 | `circuit_breaker.rs` | Lock-free S3 circuit breaker (`AtomicU64` packed state) |
 | `config.rs` | `Settings`, `ExportConfig`, `CacheConfig`, `StorageConfig` |
