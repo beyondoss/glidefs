@@ -184,7 +184,7 @@ mod ublk {
         if status == StatusCode::OK {
             let device = body["device"].as_str().unwrap_or_else(|| panic!("200 without a device is the stranding answer: {body}"));
             assert!(std::path::Path::new(device).exists(), "{device}");
-            router.remove_export(name, true).await.unwrap();
+            router.purge_export(name, 0, 0).await.unwrap();
         } else {
             assert!(
                 status == StatusCode::INTERNAL_SERVER_ERROR || status == StatusCode::INSUFFICIENT_STORAGE,
