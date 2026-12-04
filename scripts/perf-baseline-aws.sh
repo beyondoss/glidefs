@@ -51,7 +51,14 @@ HOSTS=""
 launch_host() {
   AT0=$(date +%s); IID=""
   echo "== launching $TYPE spot ($RUN)" >&2
-  (cd "$BEYOND_WT" && proof/aws/up.sh) >>"$LOGS/aws-up.log" 2>&1 || { echo "up.sh failed, see $LOGS/aws-up.log" >&2; return 1; }
+  # spot capacity for one type comes and goes: wait for it (up to ~40 min) rather than change the type, which would change the hardware
+  local try; rm -f "$HOME/.cache/beyond-proof/$RUN/nodes.json"
+  for try in $(seq 40); do
+    (cd "$BEYOND_WT" && proof/aws/up.sh) >>"$LOGS/aws-up.log" 2>&1 && break
+    tail -3 "$LOGS/aws-up.log" | grep -q "no capacity" || { echo "up.sh failed, see $LOGS/aws-up.log" >&2; return 1; }
+    echo "no spot capacity for $TYPE, retry $try/40 in 60s" >&2; sleep 60
+  done
+  [ -s "$HOME/.cache/beyond-proof/$RUN/nodes.json" ] || { echo "no capacity for $TYPE after 40 tries" >&2; return 1; }
   CACHE=$HOME/.cache/beyond-proof/$RUN
   IP=$(jq -r '.[0].public_ip' "$CACHE/nodes.json"); IID=$(jq -r '.[0].id' "$CACHE/nodes.json"); HOSTS="$HOSTS $IID"
   SSHO=(-i "$CACHE/id_ed25519" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$WORK/kh" -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes)
