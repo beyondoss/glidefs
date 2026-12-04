@@ -230,7 +230,7 @@ pub async fn put_image_descriptor(
     descriptor: &ImageDescriptor,
 ) -> Result<()> {
     let path = ObjectPath::from(image_key(db_path, name));
-    #[allow(clippy::disallowed_methods, reason = "FINDING F9: the image descriptor is overwritten unconditionally (no create-only or If-Match, unlike `put_json_guarded`), no kernel verdict: a second blesser replaces it unread")]
+    #[allow(clippy::disallowed_methods, reason = "out of scope: an image name is mutable by contract (last writer wins); the layers it names stay protected by the marker and claim protocol (theorem G) until no name remains")]
     let put = object_store.put(&path, PutPayload::from(descriptor.to_json()?)).await;
     put.context("put image descriptor")?;
     Ok(())

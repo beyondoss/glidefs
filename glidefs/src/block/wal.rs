@@ -146,8 +146,9 @@ pub struct Wal {
     fd: std::sync::atomic::AtomicI32,
     /// Owns every fd this `Wal` has used so they get closed on drop.
     files: parking_lot::Mutex<Vec<File>>,
-    /// `durability::WalFormat` of the file now: V1 (a previous release's, read-only until the first append or truncate) or V2.
-    format_v2: std::sync::atomic::AtomicBool,
+    /// The `durability::wal_format` verdict for the file now (0 = V1, 1 = V2): V1 is a previous release's, read-only until the first append or
+    /// truncate. The verdict itself is the state, not a flag derived from it: the rewrite effect takes it.
+    format: std::sync::atomic::AtomicU8,
     /// This open rewrote a previous release's WAL as V2 (a rename), and whether the directory fsync that makes the rename durable has
     /// succeeded. `durability::wal_append_gate` holds every append until it has.
     rewrote: std::sync::atomic::AtomicBool,
@@ -320,7 +321,7 @@ impl Wal {
         Ok(Wal {
             fd: std::sync::atomic::AtomicI32::new(fd),
             files: parking_lot::Mutex::new(vec![file]),
-            format_v2: std::sync::atomic::AtomicBool::new(format == glidefs_kernels::durability::WalFormat::V2),
+            format: std::sync::atomic::AtomicU8::new(format as u8),
             rewrote: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-utils")]
             fail_appends: std::sync::atomic::AtomicBool::new(false),
@@ -355,7 +356,17 @@ impl Wal {
 
     /// Whether the file is V2 now: false for a previous release's WAL not yet rewritten.
     pub fn is_v2(&self) -> bool {
-        self.format_v2.load(std::sync::atomic::Ordering::Acquire)
+        self.format() == glidefs_kernels::durability::WalFormat::V2
+    }
+
+    /// The format verdict held now.
+    fn format(&self) -> glidefs_kernels::durability::WalFormat {
+        use glidefs_kernels::durability::WalFormat;
+        if self.format.load(std::sync::atomic::Ordering::Acquire) == WalFormat::V1 as u8 { WalFormat::V1 } else { WalFormat::V2 }
+    }
+
+    fn set_v2(&self) {
+        self.format.store(glidefs_kernels::durability::WalFormat::V2 as u8, std::sync::atomic::Ordering::Release);
     }
 
     /// Rewrite a previous release's (V1) WAL as V2: its entries, read with that release's decoder, sealed as V2 records after the header, in
@@ -375,23 +386,17 @@ impl Wal {
         seal_records_without_witness(&mut records);
         buf.extend_from_slice(&records);
         let tmp = self.path.with_extension("wal.v2tmp");
-        {
-            use std::io::Write;
-            let mut f = File::create(&tmp)?;
-            f.write_all(&buf)?;
-            #[allow(clippy::disallowed_methods, reason = "FINDING F19: the V1-to-V2 WAL rewrite (temp fsync, rename, directory fsync) is gated by `is_v2`, a flag mirroring `durability::wal_format`'s verdict rather than the verdict itself; `wal_append_gate` then holds appends until the directory fsync succeeds")]
-            f.sync_all()?;
-        }
+        let verdict = self.format();
         // Before the rename any error fails the upgrade and keeps the V1 file untouched. After it both files hold every entry (the temp file was
         // synced), so the swap completes whatever the directory fsync does, and `durability::wal_append_gate` keeps every append unacknowledged
         // until that fsync has succeeded: an append acknowledged through the new file while the rename is unsynced would be lost with it if a
         // crash brought the old file back.
-        #[allow(clippy::disallowed_methods, reason = "FINDING F19: the V1-to-V2 WAL rename (see the fsync above)")]
-        std::fs::rename(&tmp, &self.path)?;
+        // The temp file, its fsync and the rename: only for the V1 verdict (`wal_format`).
+        crate::effects::local().upgrade_wal_to_v2(verdict, &tmp, &self.path, &buf)?;
         let file = OpenOptions::new().read(true).append(true).open(&self.path)?;
         self.fd.store(file.as_raw_fd(), std::sync::atomic::Ordering::Release);
         self.files.lock().push(file);
-        self.format_v2.store(true, std::sync::atomic::Ordering::Release);
+        self.set_v2();
         self.rewrote.store(true, std::sync::atomic::Ordering::Release);
         self.swap_dir_synced.store(false, std::sync::atomic::Ordering::Release);
         tracing::info!(entries = entries.len(), "rewrote a previous release's WAL as V2");
@@ -401,8 +406,12 @@ impl Wal {
     /// fsync the WAL's directory (under the write guard): the rewrite's rename is durable once it succeeds. Any error is returned.
     fn sync_parent_dir(&self) -> io::Result<()> {
         let dir = self.path.parent().ok_or_else(|| io::Error::other("WAL path has no parent directory"))?;
-        #[allow(clippy::disallowed_methods, reason = "FINDING F19: the V1-to-V2 WAL directory fsync (see the fsync above)")]
-        File::open(dir)?.sync_all()?;
+        // The gate over the rewrite's state (`wal_append_gate`): only `SyncDirFirst` syncs.
+        let gate = glidefs_kernels::durability::wal_append_gate(
+            self.rewrote.load(std::sync::atomic::Ordering::Acquire),
+            self.swap_dir_synced.load(std::sync::atomic::Ordering::Acquire),
+        );
+        crate::effects::local().sync_wal_dir(gate, dir)?;
         self.swap_dir_synced.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -427,7 +436,7 @@ impl Wal {
         if w != WAL_HEADER.len() as isize {
             return Err(io::Error::other("could not write the WAL header"));
         }
-        self.format_v2.store(true, std::sync::atomic::Ordering::Release);
+        self.set_v2();
         Ok(())
     }
 

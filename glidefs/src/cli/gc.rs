@@ -406,8 +406,10 @@ async fn reconcile_layers(
             }
             if cfg!(feature = "mut_g14_today") {
                 // Origin: delete on the first read of the descriptors, no claim, no markers, no second read.
-                // The origin has no decision: the mutation hands the effect the verdict it never asked for.
-                let deleted = delete_layer_subtree(object_store, db_path, &digest, FinalAction::Delete).await?;
+                // The origin skips the claim, the markers and the second read: its facts are "claimed, nothing blocking, no name, complete",
+                // so the kernel's own verdict over them is the one it acts on.
+                let origin = gc_liveness::delete_decision(true, false, false, false, true);
+                let deleted = delete_layer_subtree(object_store, db_path, &digest, origin).await?;
                 stats.layers_deleted += deleted.min(1);
                 delta.deleted_layers.push(digest.clone());
                 continue;

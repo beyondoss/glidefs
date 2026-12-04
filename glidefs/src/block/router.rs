@@ -622,7 +622,7 @@ pub struct ExportRouter {
 /// Validate an export name: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// must start with an alphanumeric character. Rejects path traversal attempts.
 /// Remove a file, logging non-NotFound errors instead of silently swallowing them.
-#[allow(clippy::disallowed_methods, reason = "FINDING F8: an export's WAL, cache and metadata files go on a purge with no kernel verdict on two of its three callers (only the failed-create unwind asks `export_lifecycle::unwind_removes_local_files`)")]
+#[allow(clippy::disallowed_methods, reason = "FINDING F8: the handoff successor's forget removes an export's files on the fact that its definition is gone from S3 (`export_defined`), no kernel verdict; the purge and unwind callers take theirs through `effects`")]
 fn remove_file_if_exists(path: &std::path::Path) {
     if let Err(e) = std::fs::remove_file(path)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -3908,7 +3908,7 @@ impl ExportRouter {
         name: &str,
         generation: u64,
         lease_revision: u64,
-    ) -> Result<(), RouterError> {
+    ) -> Result<glidefs_kernels::export_lifecycle::Gate, RouterError> {
         use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Mutation, lifecycle_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
         let life_op = if op == Mutation::Purge { LifeOp::Purge } else { LifeOp::Promote };
@@ -3917,12 +3917,12 @@ impl ExportRouter {
             let (resizing, mine) = self.resize_state(name);
             match lifecycle_gate(life_op, resizing, mine, held.stored, generation, lease_revision) {
                 Gate::Resizing => return Err(RouterError::Resizing(name.to_string())),
-                Gate::Admit | Gate::Resume => return Ok(()),
+                g @ (Gate::Admit | Gate::Resume) => return Ok(g),
                 Gate::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: op_name, generation, lease_revision }),
                 Gate::Unavailable => return Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name }),
                 Gate::Claim => {
                     // No store to stamp (no definition names one): nothing is held, nothing to claim.
-                    let Some(cs) = held.cs else { return Ok(()) };
+                    let Some(cs) = held.cs else { return Ok(Gate::Claim) };
                     let claimed = match (held.manifest, held.etag) {
                         (Some(mut m), etag) => {
                             m.generation = u64::MAX;
@@ -3939,7 +3939,7 @@ impl ExportRouter {
                         }
                     };
                     match claimed {
-                        Ok(_) => return Ok(()),
+                        Ok(_) => return Ok(Gate::Claim),
                         // The record moved under the claim: re-read and decide again.
                         Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => continue,
                         Err(e) => return Err(e.into()),
@@ -4129,7 +4129,7 @@ impl ExportRouter {
         let _ = Self::teardown_export(name, state, true).await;
 
         if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
-            self.remove_local_files(name);
+            crate::effects::local().unwind_files(dirty, syncing, &self.local_files(name));
             info!(export = %name, "cleanup_failed_create: in-memory state and local files cleared");
         } else {
             warn!(
@@ -4181,7 +4181,7 @@ impl ExportRouter {
         flush_handle.abort();
         let _ = flush_handle.await;
         if purged {
-            self.remove_local_files(name);
+            self.remove_forgotten_local_files(name);
         }
         info!(export = %name, purged, "export forgotten (handoff successor)");
     }
@@ -4195,9 +4195,19 @@ impl ExportRouter {
     /// WAL and the WAL's sibling lockfile (`wal.rs` creates `{name}.wal.lock`
     /// and never removes it, so a purge that skipped it leaked one file per
     /// export). Call after the export's WAL is dropped.
-    fn remove_local_files(&self, name: &str) {
-        for ext in ["cache", "flushing", "meta", "wal", "wal.lock", "rotation"] {
-            remove_file_if_exists(&self.cache_dir.join(format!("{name}.{ext}")));
+    fn local_files(&self, name: &str) -> Vec<std::path::PathBuf> {
+        ["cache", "flushing", "meta", "wal", "wal.lock", "rotation"].iter().map(|ext| self.cache_dir.join(format!("{name}.{ext}"))).collect()
+    }
+
+    /// A purge's local files go under the verdict `admit_mutation` took (`lifecycle_gate`).
+    fn remove_purged_local_files(&self, name: &str, gate: glidefs_kernels::export_lifecycle::Gate) {
+        crate::effects::local().purge_files(gate, &self.local_files(name));
+    }
+
+    /// The handoff successor's forget: the files go on the caller's fact that the definition is gone from S3.
+    fn remove_forgotten_local_files(&self, name: &str) {
+        for f in self.local_files(name) {
+            remove_file_if_exists(&f);
         }
     }
 
@@ -4205,7 +4215,7 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     pub async fn detach_export(&self, name: &str) -> Result<(), RouterError> {
-        self.remove_export(name, false).await
+        self.remove_export(name, None).await
     }
 
     /// Purge an export: delete its local files and its store state (manifest, snapshots, definition). Admitted only for a token at or above the
@@ -4214,8 +4224,8 @@ impl ExportRouter {
     /// **Idempotent**: If export doesn't exist, the store state is still swept.
     pub async fn purge_export(&self, name: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
         validate_export_name(name)?;
-        self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision).await?;
-        self.remove_export(name, true).await
+        let gate = self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision).await?;
+        self.remove_export(name, Some(gate)).await
     }
 
     /// Remove an export.
@@ -4224,7 +4234,9 @@ impl ExportRouter {
     /// Properly transitions the cache through Draining state.
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
-    async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
+    async fn remove_export(&self, name: &str, purge_gate: Option<glidefs_kernels::export_lifecycle::Gate>) -> Result<(), RouterError> {
+        // A purge carries the verdict `admit_mutation` took (`lifecycle_gate`): the local files go only under it.
+        let purge = purge_gate.is_some();
         validate_export_name(name)?;
         self.admit_lifecycle(
             name,
@@ -4254,9 +4266,9 @@ impl ExportRouter {
                 Some((_k, state)) => state,
                 None => {
                     info!("Export '{}' doesn't exist, nothing to remove", name);
-                    if purge {
+                    if let Some(gate) = purge_gate {
                         // Clean local cache files
-                        self.remove_local_files(name);
+                        self.remove_purged_local_files(name, gate);
 
                         // S3 cleanup: load export config to discover s3_prefix,
                         // then delete manifest, snapshots, and export definition.
@@ -4314,8 +4326,8 @@ impl ExportRouter {
         let remaining = Self::teardown_export(name, state, purge).await;
 
         let mut purge_result = Ok(());
-        if purge {
-            self.remove_local_files(name);
+        if let Some(gate) = purge_gate {
+            self.remove_purged_local_files(name, gate);
             info!("Purged cache files for export '{}'", name);
 
             if let Some(cs) = &snapshot_cs {
@@ -6231,8 +6243,8 @@ mod tests {
         {
             let _claim = router.claim_for_resize("vol1").unwrap();
             assert!(matches!(router.claim_for_resize("vol1"), Err(RouterError::Resizing(_))), "a second resize is refused");
-            assert!(matches!(router.remove_export("vol1", false).await, Err(RouterError::Resizing(_))), "a detach is refused");
-            assert!(matches!(router.remove_export("vol1", true).await, Err(RouterError::Resizing(_))), "a purge is refused");
+            assert!(matches!(router.remove_export("vol1", None).await, Err(RouterError::Resizing(_))), "a detach is refused");
+            assert!(matches!(router.remove_export("vol1", Some(glidefs_kernels::export_lifecycle::Gate::Admit)).await, Err(RouterError::Resizing(_))), "a purge is refused");
             assert!(matches!(router.promote_export("vol1", 0, 0).await, Err(RouterError::Resizing(_))), "a promote is refused");
             assert!(matches!(router.enforce_attach_fence("vol1", 1, 1).await, Err(RouterError::Resizing(_))), "an attach is refused");
             assert!(

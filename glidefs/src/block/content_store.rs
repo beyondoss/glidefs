@@ -595,7 +595,7 @@ impl ContentStore {
                 }
                 #[cfg(feature = "mut_s2_snapshot_overwrites")]
                 PutAction::PutOverwrite => {
-                    #[allow(clippy::disallowed_methods, reason = "the mutation mut_s2_snapshot_overwrites: the origin bug, a PUT over a published snapshot; red by design")]
+                    #[allow(clippy::disallowed_methods, reason = "out of scope: the mutation seam mut_s2_snapshot_overwrites (the origin bug, a PUT over a published snapshot; red by design, never in a release)")]
                     let result = self.object_store.put(&path, PutPayload::from(data.clone())).await;
                     self.record_s3_result(&result);
                     acked_etag = Some(result?.e_tag);
@@ -1177,7 +1177,7 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.boot-set", self.base_path, name);
         let path = ObjectPath::from(key);
-#[allow(clippy::disallowed_methods, reason = "FINDING F3: the boot-set of a base is overwritten unconditionally, no kernel verdict (a derived artefact: a stale one costs a cold start, not data)")]
+#[allow(clippy::disallowed_methods, reason = "out of scope: the boot-set of a base is overwritten unconditionally, no kernel verdict (a derived artefact: a stale one costs a cold start, not data)")]
         let result = self.object_store.put(&path, PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
@@ -1211,7 +1211,7 @@ impl ContentStore {
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.boot-set.meta", self.base_path, name);
-        #[allow(clippy::disallowed_methods, reason = "FINDING F3: the boot-set meta of a base is overwritten unconditionally, no kernel verdict (a derived artefact)")]
+        #[allow(clippy::disallowed_methods, reason = "out of scope: the boot-set meta of a base is overwritten unconditionally, no kernel verdict (a derived artefact)")]
         let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
@@ -1241,7 +1241,7 @@ impl ContentStore {
     pub async fn put_runspec(&self, name: &str, data: Vec<u8>) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.runspec", self.base_path, name);
-        #[allow(clippy::disallowed_methods, reason = "FINDING F3: the runspec of a base is overwritten unconditionally, no kernel verdict (a derived artefact)")]
+        #[allow(clippy::disallowed_methods, reason = "out of scope: the runspec of a base is overwritten unconditionally, no kernel verdict (a derived artefact)")]
         let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
@@ -1321,6 +1321,7 @@ impl ContentStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     /// Upload a chunk pack to S3 (non-streaming, used by tests and GC).
     ///
     /// S3 key: `{base_path}/chunks/{chunk_idx:04}/{pack_id:016x}.pack`
@@ -1343,7 +1344,7 @@ impl ContentStore {
         );
         let path = ObjectPath::from(key);
         let payload = PutPayload::from(data);
-        #[allow(clippy::disallowed_methods, reason = "FINDING F4: a PUT of a pack that may replace the key, no kernel verdict; no production caller (tests and benches only): remove it or make it create-only")]
+        #[allow(clippy::disallowed_methods, reason = "out of scope: test arrangement (feature test-utils), not compiled into a release; the product uploads packs through `upload_pack`")]
         let result = self.object_store.put(&path, payload).await;
         self.record_s3_result(&result);
         result?;
@@ -1482,7 +1483,7 @@ impl ContentStore {
             // limit — the pack can't fan out into unbounded connections.
             use super::pack::{BoundedMultipart, stream_pack_to_writer};
 
-            #[allow(clippy::disallowed_methods, reason = "the pack key is fresh and a multipart upload commits only on completion; a claimed id is retired, never reused (gc_liveness::upload_verdict picks a fresh one): no existing object is replaced")]
+            #[allow(clippy::disallowed_methods, reason = "FINDING F20: a multipart pack upload cannot be create-only (object_store has no PutMode for multipart); the fresh-id protocol (`gc_liveness::upload_verdict`) keeps it off an existing key, not the effect")]
             let upload = self
                 .object_store
                 .put_multipart_opts(path, PutMultipartOptions::default())

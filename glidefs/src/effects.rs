@@ -1,11 +1,19 @@
 //! The one door for durable effects.
 //!
-//! A kernel decides (`glidefs_kernels::*`); production does what it says. This module is where "does what it says" is a type fact: every
-//! method here that makes bytes durable, moves or removes a durable file, or writes or deletes an object takes the kernel verdict that
-//! permits it, and does nothing (local) or refuses (store) when the verdict is not the one that permits it. The raw calls
-//! (`File::sync_all`, `std::fs::rename`, `std::fs::remove_file`, `ObjectStore::{put, put_opts, delete, delete_stream}`, `libc::fdatasync`)
-//! are denied everywhere else by `clippy.toml` (`disallowed-methods`, a CI step), so a new durable effect cannot skip a verdict without
-//! an `#[allow(clippy::disallowed_methods, reason = "...")]` that names why, which review reads.
+//! A kernel decides (`glidefs_kernels::*`); production does what it says. This module is where "does what it says" is a type fact for
+//! the effects it covers. Three kinds of method, and no other:
+//!
+//! * takes the kernel's verdict value (`FlushPlan`, `DataPlan`, `RecoverPlan`, `Unlink`, `Mode`, `PutAction`, `PurgeTarget`, `FinalAction`,
+//!   `UploadVerdict`, `WalFormat`, `SwapGate`) and does nothing (local) or refuses (store) when the variant does not permit the effect;
+//! * takes the facts of a pure kernel function and asks the kernel itself, so the verdict cannot be forged by the caller
+//!   (`delete_claim`: `claim_removable`; `delete_closed_marker`: `closed_marker_removable`; `delete_reclaimable_marker`:
+//!   `marker_reclaimable`);
+//! * `put_create`, which takes no verdict: a create-only PUT cannot replace an object, so there is no decision to make about what it keeps.
+//!
+//! The raw calls (`File::sync_all`, `std::fs::rename`, `std::fs::remove_file`, `ObjectStore::{put, put_opts, delete, delete_stream}`,
+//! `libc::fdatasync`) are denied everywhere else by `clippy.toml` (`disallowed-methods`, deny, a CI step; it resolves calls through
+//! `dyn ObjectStore` too), so a new durable effect cannot skip a verdict without an `#[allow(clippy::disallowed_methods, reason = "...")]`
+//! that names why, which review reads.
 //!
 //! What this is not: a proof. The proof stays in the kernels; this shows nothing in the product bypasses them. The verdict types are
 //! the kernels' own plain enums and plans, so a caller can still build one by hand; the effect then checks the variant, so a hand-built
@@ -37,9 +45,9 @@ use crate::block::write_cache::inner::SyncFile;
 /// let _fx = glidefs::effects::LocalFx(());
 /// ```
 ///
-/// ```compile_fail
-/// // An effect cannot be called without the verdict that permits it.
-/// let _ = glidefs::effects::local().recover_unlink(std::path::Path::new("x"));
+/// ```compile_fail,E0308
+/// // The effect wants the kernel's `RecoverPlan`; a unit value is not one.
+/// let _ = glidefs::effects::local().recover_unlink(&(), std::path::Path::new("x"));
 /// ```
 #[derive(Debug)]
 pub struct LocalFx(());
@@ -51,8 +59,8 @@ pub struct LocalFx(());
 /// let _fx = glidefs::effects::StoreFx(());
 /// ```
 ///
-/// ```compile_fail
-/// // An effect cannot be called without the verdict that permits it.
+/// ```compile_fail,E0308
+/// // The effect wants the purge gate's `PurgeTarget`; a bare path is not one.
 /// async fn f(s: &dyn object_store::ObjectStore, p: &object_store::path::Path) {
 ///     let _ = glidefs::effects::store().delete_purged(s, p).await;
 /// }
@@ -79,6 +87,17 @@ fn refused(what: &str) -> io::Error {
 
 fn store_refused(what: &str) -> object_store::Error {
     object_store::Error::Generic { store: "effects", source: format!("the kernel verdict does not permit {what}").into() }
+}
+
+fn remove_each(files: &[std::path::PathBuf]) {
+    for path in files {
+        #[allow(clippy::disallowed_methods, reason = "the effect: the callers above are gated by their verdicts")]
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), error = %e, "failed to remove file");
+        }
+    }
 }
 
 impl LocalFx {
@@ -240,6 +259,48 @@ impl LocalFx {
         Ok(true)
     }
 
+    /// The V1-to-V2 WAL rewrite: `bytes` to `tmp`, fsync, rename over `wal`; only for the `WalFormat::V1` verdict (`durability::wal_format`).
+    pub fn upgrade_wal_to_v2(&self, verdict: glidefs_kernels::durability::WalFormat, tmp: &Path, wal: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        if verdict != glidefs_kernels::durability::WalFormat::V1 {
+            return Err(refused("rewriting a V2 WAL"));
+        }
+        let mut f = std::fs::File::create(tmp)?;
+        f.write_all(bytes)?;
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by WalFormat::V1 above")]
+        f.sync_all()?;
+        drop(f);
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by WalFormat::V1 above")]
+        std::fs::rename(tmp, wal)?;
+        Ok(())
+    }
+
+    /// The directory fsync that makes the WAL rewrite's rename durable: only for `SwapGate::SyncDirFirst` (`durability::wal_append_gate`).
+    pub fn sync_wal_dir(&self, gate: glidefs_kernels::durability::SwapGate, dir: &Path) -> io::Result<()> {
+        if gate != glidefs_kernels::durability::SwapGate::SyncDirFirst {
+            return Ok(());
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by SwapGate::SyncDirFirst above")]
+        std::fs::File::open(dir)?.sync_all()
+    }
+
+    /// Remove an exported volume's local files (cache, flushing, metadata, WAL) on a purge, only under the verdict that admitted it
+    /// (`export_lifecycle::lifecycle_gate`: `Admit`, `Claim` or `Resume`). A file already gone is fine; other errors are logged.
+    pub fn purge_files(&self, gate: glidefs_kernels::export_lifecycle::Gate, files: &[std::path::PathBuf]) {
+        use glidefs_kernels::export_lifecycle::Gate;
+        if matches!(gate, Gate::Admit | Gate::Claim | Gate::Resume) {
+            remove_each(files);
+        }
+    }
+
+    /// Remove an export's local files when a failed create unwinds, only when `export_lifecycle::unwind_removes_local_files(dirty, syncing)`
+    /// says the cache owes the store nothing (the effect asks the kernel itself).
+    pub fn unwind_files(&self, dirty: u64, syncing: u64, files: &[std::path::PathBuf]) {
+        if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
+            remove_each(files);
+        }
+    }
+
     /// fsync the active file so a copy made from the flushing file is on disk: only for the verdict that asks for it
     /// (`Unlink::KeepUnsynced`: a copy is in the page cache only).
     pub fn sync_copies(&self, verdict: Unlink, file: &SyncFile) -> io::Result<()> {
@@ -279,7 +340,7 @@ impl StoreFx {
         self.put_create(store, path, payload).await
     }
 
-    /// A create-only PUT: it cannot replace an object, so no verdict is needed to keep what is there (a fresh pack key).
+    /// A create-only PUT. It takes no verdict: it cannot replace an object, so it has no decision to make about what is there (a fresh pack key).
     pub async fn put_create(&self, store: &dyn ObjectStore, path: &ObjectPath, payload: PutPayload) -> object_store::Result<PutResult> {
         #[allow(clippy::disallowed_methods, reason = "the effect: create-only, replaces nothing")]
         store.put_opts(path, payload, PutOptions::from(PutMode::Create)).await
@@ -470,5 +531,44 @@ mod tests {
         assert!(m.head(&key("b")).await.is_err());
         store().put_snapshot(&m, &key("b"), body(), PutAction::PutCreate).await.unwrap();
         assert!(m.head(&key("b")).await.is_ok());
+    }
+
+    #[test]
+    fn local_files_go_only_under_their_verdict() {
+        use glidefs_kernels::export_lifecycle::Gate;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("v.cache");
+        std::fs::write(&f, b"1").unwrap();
+        let files = vec![f.clone()];
+        for g in [Gate::Stale, Gate::Unavailable, Gate::Resizing] {
+            local().purge_files(g, &files);
+            assert!(f.exists(), "{g:?} keeps the files");
+        }
+        // A cache that still owes the store blocks keeps its files.
+        local().unwind_files(1, 0, &files);
+        local().unwind_files(0, 1, &files);
+        assert!(f.exists());
+        local().unwind_files(0, 0, &files);
+        assert!(!f.exists());
+        std::fs::write(&f, b"1").unwrap();
+        local().purge_files(Gate::Claim, &files);
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_v2_wal_is_never_rewritten_and_the_directory_syncs_only_for_its_gate() {
+        use glidefs_kernels::durability::{SwapGate, WalFormat};
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("w.wal");
+        std::fs::write(&wal, b"old").unwrap();
+        let tmp = dir.path().join("w.tmp");
+        assert!(local().upgrade_wal_to_v2(WalFormat::V2, &tmp, &wal, b"new").is_err());
+        assert_eq!(std::fs::read(&wal).unwrap(), b"old");
+        local().upgrade_wal_to_v2(WalFormat::V1, &tmp, &wal, b"new").unwrap();
+        assert_eq!(std::fs::read(&wal).unwrap(), b"new");
+        // A directory that is not there: only the gate that syncs notices.
+        let gone = dir.path().join("nope");
+        local().sync_wal_dir(SwapGate::Append, &gone).unwrap();
+        assert!(local().sync_wal_dir(SwapGate::SyncDirFirst, &gone).is_err());
     }
 }

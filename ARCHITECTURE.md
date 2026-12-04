@@ -474,13 +474,13 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 
 ### Durable effects (`glidefs/src/effects.rs`)
 
-A kernel decides; production does what it says. Every fsync, rename, unlink and object PUT/DELETE that follows a kernel verdict runs
-through `effects::local()` or `effects::store()`, and each method takes the verdict that permits it (`FlushPlan`, `DataPlan`,
-`RecoverPlan`, `flushing_file::Unlink`, `manifest_publish::Mode`, `snapshot_put::PutAction`, `purge_gate::PurgeTarget`,
-`gc_liveness::FinalAction`/`UploadVerdict`, or the facts of `claim_removable`, `closed_marker_removable`, `marker_reclaimable`, which the
-effect asks the kernel over). A verdict that does not permit the effect makes it do nothing (local) or return an error (store).
-`clippy.toml` denies the raw calls (`File::sync_all`, `std::fs::rename`, `std::fs::remove_file`, `ObjectStore::put`, `put_opts`, `delete`, ...)
-everywhere else, and the workspace sets `disallowed_methods` to deny, so CI's clippy step fails a new raw call. Outside `effects` a raw call
+A kernel decides; production does what it says. The effects `effects::local()` and `effects::store()` cover are of three kinds: methods that
+take the kernel's verdict value (`FlushPlan`, `DataPlan`, `RecoverPlan`, `flushing_file::Unlink`, `WalFormat`, `SwapGate`,
+`manifest_publish::Mode`, `snapshot_put::PutAction`, `purge_gate::PurgeTarget`, `gc_liveness::FinalAction`/`UploadVerdict`) and do nothing
+or error when it does not permit the effect; methods that take the facts of a pure kernel function and ask the kernel themselves
+(`claim_removable`, `closed_marker_removable`, `marker_reclaimable`); and `put_create`, a create-only PUT, which takes no verdict because it
+cannot replace an object. `clippy.toml` denies the raw calls (`File::sync_all`, `std::fs::rename`, `std::fs::remove_file`, `ObjectStore::put`, `put_opts`, `delete`, ...)
+everywhere else (it resolves calls through `dyn ObjectStore`), and the workspace sets `disallowed_methods` to deny, so CI's clippy step fails a new raw call. Outside `effects` a raw call
 needs `#[allow(clippy::disallowed_methods, reason = "...")]`: `out of scope: ...` (config, log, socket, scratch and probe files) or
 `FINDING Fn: ...` (a durable decision no kernel makes yet; `grep -rn 'reason = "FINDING'` lists them). The capabilities have private
 constructors (`compile_fail` doctests on `LocalFx` and `StoreFx`). This is a lint and type gate, not a proof: the proof stays in the kernels.

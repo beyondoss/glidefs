@@ -93,7 +93,7 @@ mod sync_file {
         /// Sync all data and metadata to disk.
         #[inline]
         pub fn sync_all(&self) -> std::io::Result<()> {
-            #[allow(clippy::disallowed_methods, reason = "the wrapper `effects` calls under a verdict; every other caller of `SyncFile::sync_all` is denied by clippy.toml")]
+            #[allow(clippy::disallowed_methods, reason = "out of scope: the wrapper only `effects` calls under a verdict (clippy.toml denies `SyncFile::sync_all` everywhere else)")]
             self.file.sync_all()
         }
 
@@ -1922,15 +1922,9 @@ impl CacheInner {
     /// fsync the cache directory and record that every directory change up to `epoch` is durable: the attempt right after a rotation or a
     /// metadata rename (the plan's `sync_dir` retries it at every FLUSH until it succeeds).
     pub(super) fn sync_cache_dir(&self, epoch: u64) -> std::io::Result<()> {
-        #[cfg(test)]
-        if self.dir_sync_fails.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("injected directory fsync failure"));
-        }
-        let dir = File::open(&self.config.cache_dir)?;
-        #[allow(clippy::disallowed_methods, reason = "FINDING F13: the directory fsync attempt right after a rotation or a metadata rename is unconditional, no kernel verdict (`flush_plan`'s `sync_dir` decides the retries, not this first attempt)")]
-        dir.sync_all()?;
-        self.dir_synced_epoch.fetch_max(epoch, Ordering::AcqRel);
-        Ok(())
+        // The same verdict as every FLUSH's (`flush_plan`): sync only while this change's epoch is above what a directory fsync covered.
+        let plan = glidefs_kernels::durability::flush_plan(false, true, epoch, self.dir_synced_epoch.load(Ordering::Acquire));
+        self.flush_cache_dir(&plan, epoch)
     }
 
     /// Persist block states and presence.
