@@ -18,7 +18,6 @@ verus! {
 
 broadcast use vstd::std_specs::hash::group_hash_axioms;
 
-global size_of usize == 8;
 
 /// `m` with `entries` applied in order, each overwriting its offset.
 pub open spec fn apply(m: Map<u32, bool>, entries: Seq<(u32, bool)>) -> Map<u32, bool>
