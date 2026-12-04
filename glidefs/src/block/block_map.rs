@@ -228,7 +228,7 @@ mod block_phase {
     use super::SparseBlockState as S;
     use glidefs_kernels::flush_kernel::{Event, Phase, step};
 
-    fn phase(raw: u8) -> Phase {
+    pub(super) fn phase(raw: u8) -> Phase {
         match raw {
             S::NOT_PRESENT => Phase::NotPresent,
             S::CLEAN => Phase::Clean,
@@ -253,6 +253,11 @@ mod block_phase {
     }
 }
 use glidefs_kernels::flush_kernel::Event;
+
+/// The kernel's phase of a raw block state (a persisted `.meta` entry, a map read).
+pub fn phase_of_raw(raw: u8) -> glidefs_kernels::flush_kernel::Phase {
+    block_phase::phase(raw)
+}
 
 /// Number of 2-bit entries packed into each `AtomicU8`.
 const ENTRIES_PER_BYTE: usize = 4;

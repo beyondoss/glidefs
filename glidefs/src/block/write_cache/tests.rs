@@ -4451,3 +4451,268 @@ fn the_counter_kernel_names_the_block_phases() {
     assert_eq!(k::DIRTY, SparseBlockState::DIRTY);
     assert_eq!(k::SYNCING, SparseBlockState::SYNCING);
 }
+
+// ====================================================================
+// The flushing file's lifecycle and clean-read integrity (`glidefs_kernels::flushing_file`)
+// Each test is red under the kernel mutation named on it (`--features mut_fN_today`).
+// ====================================================================
+
+/// A cache with `n` blocks written and a bottomless in-memory store; the `.meta` path is not yet there.
+async fn lifecycle_cache(dir: &Path, n: u8) -> (WriteCache<Active>, V2Parts) {
+    let config = bottomless_config(dir);
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let pack_index_cache = Arc::new(PackIndexCache::open(dir).await.unwrap());
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    for i in 0..n {
+        cache.write(i as u64 * 4096, &vec![i + 0x31; 4096]).unwrap();
+    }
+    (cache, V2Parts { content_store, pack_index_cache, volume_manifest })
+}
+
+struct V2Parts {
+    content_store: crate::block::content_store::ContentStore,
+    pack_index_cache: Arc<PackIndexCache>,
+    volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
+}
+
+/// F-DUR2 (`mut_f2_today`): the checkpoint after an eviction fails. The flushing file is the way back for the evicted blocks (the `.meta`
+/// on disk still lists them), so the next cycle must not unlink it; once a checkpoint lands, the cycle after retires it.
+#[tokio::test]
+async fn test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands() {
+    let dir = TempDir::new().unwrap();
+    let (cache, p) = lifecycle_cache(dir.path(), 3).await;
+    let config = bottomless_config(dir.path());
+    // The `.meta` cannot be replaced: a directory stands where the file goes.
+    std::fs::create_dir(config.metadata_path()).unwrap();
+    std::fs::write(config.metadata_path().join("x"), b"x").unwrap();
+
+    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(stats.packs_uploaded > 0);
+    for i in 0..3 {
+        assert_eq!(cache.inner.state_map.get(i), SparseBlockState::NOT_PRESENT, "the flush evicted block {i}");
+    }
+    assert!(config.flushing_path().exists(), "the checkpoint failed: the flushing file stays");
+
+    // The next cycle retries the checkpoint, fails again, and still does not unlink.
+    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(stats.rotation_blocked, "a cycle that cannot retire the flushing file flushes nothing");
+    assert!(config.flushing_path().exists(), "no checkpoint has succeeded: the flushing file is still needed");
+
+    // A checkpoint lands: the next cycle retires the file and flushes.
+    std::fs::remove_dir_all(config.metadata_path()).unwrap();
+    cache.write(0, &vec![0x77; 4096]).unwrap();
+    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    assert!(!stats.rotation_blocked, "the retried checkpoint released the flushing file");
+    assert!(!config.flushing_path().exists(), "every eviction is in the .meta: the flushing file went");
+}
+
+/// F-DUR3 (`mut_f3_today`): a block a failed flush stranded SYNCING has its bytes only in the flushing file; `sync_manifest` (which
+/// checkpoints and used to unlink) must leave the file.
+#[tokio::test]
+async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() {
+    struct FailingStore {
+        inner: InMemory,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    impl std::fmt::Display for FailingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingStore")
+        }
+    }
+    impl std::fmt::Debug for FailingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingStore")
+        }
+    }
+    use object_store::*;
+    #[async_trait::async_trait]
+    impl ObjectStore for FailingStore {
+        async fn put_opts(&self, l: &path::Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Error::Generic { store: "FailingStore", source: "fail".into() });
+            }
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &path::Path, o: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(Error::Generic { store: "FailingStore", source: "fail".into() });
+            }
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &path::Path, o: GetOptions) -> Result<GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &path::Path) -> Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, l: Option<&path::Path>) -> futures::stream::BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(l)
+        }
+        async fn list_with_delimiter(&self, l: Option<&path::Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(l).await
+        }
+        async fn copy(&self, a: &path::Path, b: &path::Path) -> Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &path::Path, b: &path::Path) -> Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let config = bottomless_config(dir.path());
+    let failing = Arc::new(FailingStore { inner: InMemory::new(), fail: std::sync::atomic::AtomicBool::new(false) });
+    let store: Arc<dyn object_store::ObjectStore> = failing.clone();
+    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    for i in 0u8..3 {
+        cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
+    }
+    // The upload fails and block 1 cannot be copied back: it is stranded SYNCING in the flushing file.
+    failing.fail.store(true, Ordering::Relaxed);
+    cache.inner.copy_fault.lock().push(1);
+    let err = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap_err();
+    assert!(matches!(err, CacheError::FlushStranded { blocks: 1 }), "{err}");
+
+    // The scheduler's post-compaction sync: manifest put, checkpoint, then it used to unlink the flushing file.
+    failing.fail.store(false, Ordering::Relaxed);
+    cache.sync_manifest(&content_store, &volume_manifest).await.unwrap();
+    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING);
+    assert!(config.flushing_path().exists(), "block 1's bytes are only in the flushing file: it stays");
+    assert!(cache.inner.flushing_file.lock().is_some(), "and so does its handle");
+
+    // The fault clears: the next flush copies block 1 back and everything is stored.
+    cache.inner.copy_fault.lock().clear();
+    cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap();
+    assert!(!config.flushing_path().exists());
+}
+
+/// F-DUR14 (`mut_f14_today`): the flushing file is gone and the map says SYNCING. A block the `.meta` on disk still lists (a failed flush gave
+/// it back; its bytes are in the active file) is DIRTY, not evicted; one the `.meta` shows evicted is NOT_PRESENT.
+#[tokio::test]
+async fn test_an_absent_flushing_file_does_not_mean_the_flush_completed() {
+    let dir = TempDir::new().unwrap();
+    let (cache, _p) = lifecycle_cache(dir.path(), 2).await;
+    // Block 0: the `.meta` on disk lists it DIRTY; the map says SYNCING (claimed by a flush the predecessor then gave back).
+    // Block 1: evicted and checkpointed (the `.meta` says NOT_PRESENT); the map, loaded earlier, still says SYNCING.
+    cache.inner.save_metadata().unwrap();
+    assert!(cache.inner.transition_dirty_to_syncing(0));
+    assert!(cache.inner.transition_dirty_to_syncing(1));
+    assert!(cache.inner.evict_synced(1, true));
+    cache.inner.save_metadata().unwrap();
+    // The successor's map (loaded at warming) is stale for block 1: SYNCING again.
+    cache.inner.state_map.cas(1, SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING).unwrap();
+    cache.inner.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING);
+    assert_eq!(cache.inner.state_map.get(0), SparseBlockState::SYNCING);
+    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING);
+    assert!(!cache.inner.config.flushing_path().exists());
+
+    cache.recover_pending_flush_file().unwrap();
+    assert_eq!(cache.inner.state_map.get(0), SparseBlockState::DIRTY, "the .meta still lists block 0: its bytes are in the active file");
+    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::NOT_PRESENT, "the .meta shows block 1's eviction checkpointed");
+    let got = cache.read_local_only(0, 4096).unwrap();
+    assert!(got.iter().all(|&b| b == 0x31), "block 0's bytes are still readable");
+}
+
+/// F-DUR12 (`mut_f12_today`): a fresh cache is not opened over an earlier export's unflushed state, and is over a clean directory.
+#[tokio::test]
+async fn test_a_fresh_cache_refuses_a_directory_holding_unflushed_state() {
+    // An earlier export left WAL entries.
+    let dir = TempDir::new().unwrap();
+    {
+        let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[1u8; 4096]).unwrap();
+    }
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the stale WAL is refused");
+    assert!(matches!(err, CacheError::StaleCacheState { what: "WAL entries", .. }), "{err}");
+
+    // An earlier export's flushing file.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(test_config(dir.path()).flushing_path(), b"x").unwrap();
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the flushing file is refused");
+    assert!(matches!(err, CacheError::StaleCacheState { what: "flushing file", .. }), "{err}");
+
+    // An earlier export's `.meta` that lists a DIRTY block, and one that cannot be read.
+    let dir = TempDir::new().unwrap();
+    {
+        let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[1u8; 4096]).unwrap();
+        cache.inner.save_metadata().unwrap();
+        std::fs::write(test_config(dir.path()).wal_path(), b"").unwrap();
+    }
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the .meta listing a dirty block is refused");
+    assert!(matches!(err, CacheError::StaleCacheState { what: "unflushed block states", .. }), "{err}");
+    let dir = TempDir::new().unwrap();
+    std::fs::write(test_config(dir.path()).metadata_path(), b"not a meta file").unwrap();
+    assert!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).is_err());
+
+    // A clean directory, and one holding only a drained export's `.meta`, are admitted.
+    let dir = TempDir::new().unwrap();
+    assert!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).is_ok());
+}
+
+/// F-DUR15 (`mut_f15_today`): a clean-cache hit whose bytes do not hash to the key is dropped and the block is read from the store.
+#[tokio::test]
+async fn test_a_corrupt_clean_cache_entry_is_never_served() {
+    use crate::block::cache::BlockCache;
+    let h = V2Harness::with_config(128 * 1024 * 4, 128 * 1024).await;
+    let good = vec![0x5Au8; 128 * 1024];
+    h.cache.write(0, &good).unwrap();
+    h.flush().await;
+    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+
+    // The cache holds corrupt bytes under the block's content hash.
+    let key = crate::block::block_map::blake3_128(&good);
+    let mut bad = good.clone();
+    bad[4096] ^= 0xFF;
+    h.clean_cache.insert(key, Bytes::from(bad));
+
+    let got = h.read(0, 128 * 1024).await;
+    assert_eq!(&got[..], &good[..], "the corrupt entry was not served");
+    assert!(h.clean_cache.get(&key).await.is_none(), "the corrupt entry was dropped from the cache");
+}
+
+// ---- The decisions themselves, called as production calls them ----
+
+/// F-DUR2/F-DUR3 (`mut_f2_today`, `mut_f3_today`): the unlink verdict.
+#[test]
+fn the_unlink_verdict_asks_for_every_block_and_every_eviction() {
+    use glidefs_kernels::flushing_file::{Unlink, unlink_verdict};
+    assert_eq!(unlink_verdict(0, 0, 0), Unlink::Unlink);
+    assert_eq!(unlink_verdict(0, 5, 5), Unlink::Unlink);
+    assert_eq!(unlink_verdict(3, 5, 5), Unlink::KeepStranded, "mut_f3_today unlinks with blocks stranded");
+    assert_eq!(unlink_verdict(0, 5, 4), Unlink::KeepUncheckpointed, "mut_f2_today unlinks with an eviction not in the .meta");
+}
+
+/// F-DUR11 (`mut_f11_today`): a skipped SYNCING block with no flushing file is held, never re-dirtied.
+#[test]
+fn a_skipped_syncing_block_with_no_flushing_file_is_held() {
+    use glidefs_kernels::flush_kernel::Phase;
+    use glidefs_kernels::flushing_file::{Copy, Presence, Skip, skipped_block};
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Absent, Copy::NotTried), Skip::Hold);
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::NotTried), Skip::CopyFromFlushing);
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::Copied), Skip::MarkDirty);
+    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::Failed), Skip::Hold);
+    assert_eq!(skipped_block(Phase::Dirty, Presence::Absent, Copy::NotTried), Skip::MarkDirty);
+}
+
+/// F-DUR6 (`mut_f6_today`): a WAL that failed to open is refused, never replaced.
+#[test]
+fn a_wal_that_fails_to_open_is_refused() {
+    use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, wal_open_verdict};
+    assert_eq!(wal_open_verdict(WalOpenResult::Opened), WalOpen::Proceed);
+    assert_eq!(wal_open_verdict(WalOpenResult::WouldBlock), WalOpen::RefuseLocked);
+    assert_eq!(wal_open_verdict(WalOpenResult::Failed), WalOpen::RefuseKeepFile);
+}
+
+/// F-DUR10 (`mut_f10_today`): only a short record is a torn tail.
+#[test]
+fn only_a_short_record_is_a_torn_tail() {
+    use glidefs_kernels::flushing_file::{ReadFailure, Replay, replay_read_verdict};
+    assert_eq!(replay_read_verdict(ReadFailure::ShortRecord), Replay::StopAtTornTail);
+    assert_eq!(replay_read_verdict(ReadFailure::Io), Replay::FailRead);
+}

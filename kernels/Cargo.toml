@@ -101,6 +101,24 @@ mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
 
+# The flushing file's lifecycle (`flushing_file`): each is the behaviour of origin/main for one suspect; Verus goes red under it.
+# The flushing file is unlinked with an eviction not yet in the `.meta` on disk: `thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta`.
+mut_f2_today = []
+# The flushing file is unlinked with blocks stranded SYNCING: `thm_f_the_flushing_file_stays_while_a_block_is_stranded`.
+mut_f3_today = []
+# A WAL that fails to open is removed and recreated: `thm_f_a_wal_that_fails_to_open_is_never_replaced`.
+mut_f6_today = []
+# An I/O error mid-WAL is a torn tail: `thm_f_an_io_error_is_never_a_torn_tail`.
+mut_f10_today = []
+# A skipped block with no flushing file is re-dirtied: `thm_f_a_skipped_block_is_re_dirtied_only_with_its_bytes_in_the_active_file`.
+mut_f11_today = []
+# A fresh cache ignores an earlier export's unflushed state: `thm_f_a_fresh_cache_never_opens_over_unflushed_state`.
+mut_f12_today = []
+# An absent flushing file evicts every SYNCING block: `thm_f_an_absent_flushing_file_never_means_done`.
+mut_f14_today = []
+# Clean-cache bytes are served without a hash check: `thm_f_a_clean_cache_hit_serves_only_bytes_that_hash_to_its_key`.
+mut_f15_today = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

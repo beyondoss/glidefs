@@ -494,16 +494,25 @@ impl WriteCache<Active> {
         }
 
         if !flushing_path.exists() {
-            // Predecessor finished the flush before exiting. Demote
-            // SYNCING → NOT_PRESENT so reads go through S3.
-            // The flushing file is removed only after the manifest sync and the checkpoint, so its absence says the manifest names these
-            // blocks: covered (`flush_kernel::step`).
+            // The file's absence says nothing by itself: the predecessor either finished its flush (it evicted these blocks and checkpointed
+            // the eviction before unlinking: `flushing_file::unlink_verdict`) or gave them back after a failed one (their bytes are in the
+            // active file and the `.meta` still lists them). The `.meta` on disk, read now, tells which (`flushing_file::absent_flushing`).
+            let (on_disk, _, _) = super::inner::CacheInner::load_metadata(&self.inner.config)?;
+            let mut evicted = 0usize;
             for idx in &syncing_blocks {
-                let _ = self.inner.evict_synced(*idx, true);
+                use glidefs_kernels::flushing_file::{Absent, absent_flushing};
+                let verdict = absent_flushing(crate::block::block_map::phase_of_raw(on_disk.get(*idx)));
+                // `covered`: the eviction is in the `.meta`, so the manifest in the store names the block (`flush_kernel::step`).
+                if self.inner.evict_synced(*idx, matches!(verdict, Absent::ToNotPresent)) {
+                    evicted += 1;
+                } else if matches!(verdict, Absent::ToDirty) {
+                    self.inner.requeue_syncing(*idx);
+                }
             }
             tracing::info!(
-                invalidated = syncing_blocks.len(),
-                "post-takeover recovery: predecessor completed flush; SYNCING→NOT_PRESENT (S3 fallback)"
+                evicted,
+                requeued = syncing_blocks.len() - evicted,
+                "post-takeover recovery: flushing file gone; SYNCING blocks the .meta shows evicted → NOT_PRESENT, the rest → DIRTY"
             );
             return Ok(syncing_blocks.len());
         }
@@ -533,7 +542,10 @@ impl WriteCache<Active> {
         }
         drop(df_guard);
         drop(flushing_file);
-        std::fs::remove_file(&flushing_path)?;
+        // Every block was copied back and re-dirtied: the kernel's verdict, as on every unlink (here no block is SYNCING).
+        if matches!(self.flushing_file_verdict(), glidefs_kernels::flushing_file::Unlink::Unlink) {
+            std::fs::remove_file(&flushing_path)?;
+        }
         tracing::info!(
             recovered,
             "post-takeover recovery: predecessor exited mid-flush; copied flushing→active"
@@ -1046,56 +1058,49 @@ impl WriteCache<Active> {
         // handles this via retry; direct callers of flush_to_s3 must not assume
         // packs_uploaded>0 implies all dirty blocks were flushed.
         if self.inner.config.flushing_path().exists() {
-            // The flushing file might be orphaned from a previous cleanup
-            // failure (e.g., empty flush or error recovery where remove_file
-            // failed). If no rotation is in progress (flushing_active=false,
-            // flushing_file=None), the file is stale — try to delete it so
-            // this flush cycle can proceed.
-            //
-            // Also stale: an in-flight rotation whose every claimed block
-            // has since transitioned out of SYNCING (promoted back to DIRTY
-            // via guest write, or evicted to NOT_PRESENT). The flushing
-            // file holds data nothing reads anymore — drop it so the next
-            // rotation can proceed.
-            let active_rotation = self.inner.flushing_active.load(Ordering::Acquire)
-                || self.inner.flushing_file.lock().is_some();
-            let stale_rotation = active_rotation && !self.inner.has_any_syncing();
-            if !active_rotation || stale_rotation {
-                if stale_rotation {
-                    info!("clearing stale rotation (no SYNCING blocks remain)");
-                    self.inner.flushing_active.store(false, Ordering::Release);
-                    self.inner.rotation_seq.store(0, Ordering::Release);
-                    drop(self.inner.flushing_file.lock().take());
+            // A flushing file on disk is the way back for a block a flush claimed (SYNCING: its bytes are only there) and for an eviction
+            // the `.meta` on disk does not yet show. It goes only when the kernel says nothing needs it (`flushing_file::unlink_verdict`):
+            // no block is SYNCING and every eviction is in the `.meta`. Rotation would rename the active file over it, so a flush that
+            // cannot retire it flushes nothing this cycle.
+            let mut verdict = self.retire_flushing_file().await.map_err(|e| {
+                warn!(error = %e, "flushing file exists but cannot be removed — flush blocked");
+                e
+            });
+            if matches!(verdict, Ok(glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed)) {
+                // An eviction is not in the `.meta` yet (the checkpoint after it failed): retry it, then ask again.
+                match self.checkpoint().await {
+                    Ok(()) => verdict = self.retire_flushing_file().await.map_err(|e| {
+                        warn!(error = %e, "flushing file exists but cannot be removed — flush blocked");
+                        e
+                    }),
+                    Err(e) => warn!(error = %e, "checkpoint retry failed; the flushing file stays"),
                 }
-                let flushing_path = self.inner.config.flushing_path();
-                // tokio::fs to avoid blocking the executor on the journal
-                // commit that an ext4 unlink can incur.
-                match tokio::fs::remove_file(&flushing_path).await {
-                    Ok(()) => {
-                        info!("removed orphaned flushing file");
+            }
+            match verdict {
+                Err(_) => {
+                    return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
+                }
+                Ok(glidefs_kernels::flushing_file::Unlink::Unlink) => {
+                    info!("removed the flushing file nothing needs");
+                }
+                Ok(glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed) => {
+                    debug!("flush: flushing file still exists (an eviction is not in the .meta yet), skipping");
+                    return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
+                }
+                Ok(glidefs_kernels::flushing_file::Unlink::KeepStranded) => {
+                    // The caller holds `flush_lock`, so no flush is in flight: SYNCING blocks here are the ones an earlier flush could not give
+                    // back (upload and SSD copy both failed). Retry the copy; once nothing is stranded the flushing file goes and this flush
+                    // proceeds, otherwise they stay SYNCING in it and this flush fails (never drops them).
+                    use crate::block::block_map::SparseBlockState;
+                    let claimed: Vec<usize> = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).collect();
+                    let (recovered, stranded) = self.requeue_claimed(&claimed);
+                    if !stranded.is_empty() {
+                        return Err(CacheError::FlushStranded { blocks: stranded.len() });
                     }
-                    Err(e) => {
-                        warn!(
-                            error = %e,
-                            "orphaned flushing file exists but cannot be removed — flush blocked"
-                        );
+                    if !matches!(self.release_flushing_file(&recovered).await, Ok(glidefs_kernels::flushing_file::Unlink::Unlink)) {
                         return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
                     }
                 }
-            } else if self.inner.has_any_syncing() {
-                // The caller holds `flush_lock`, so no flush is in flight: SYNCING blocks here are the ones an earlier flush could not give
-                // back (upload and SSD copy both failed). Retry the copy; once nothing is stranded the flushing file goes and this flush
-                // proceeds, otherwise they stay SYNCING in it and this flush fails (never drops them).
-                use crate::block::block_map::SparseBlockState;
-                let claimed: Vec<usize> = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).collect();
-                let (recovered, stranded) = self.requeue_claimed(&claimed);
-                if !stranded.is_empty() {
-                    return Err(CacheError::FlushStranded { blocks: stranded.len() });
-                }
-                self.release_flushing_file(&recovered);
-            } else {
-                debug!("flush: flushing file still exists (pending manifest sync), skipping");
-                return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
             }
         }
 
@@ -1129,15 +1134,9 @@ impl WriteCache<Active> {
 
         if snapshot.is_empty() {
             debug!("flush: no dirty blocks to flush");
-            // Clean up the empty flushing file (rotated but no dirty blocks)
-            self.inner.flushing_active.store(false, Ordering::Release);
-            self.inner.rotation_seq.store(0, Ordering::Release);
-            drop(self.inner.flushing_file.lock().take());
-            let flushing_path = self.inner.config.flushing_path();
-            match tokio::fs::remove_file(&flushing_path).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(error = %e, "failed to remove empty flushing file"),
+            // Clean up the empty flushing file (rotated but no dirty blocks): the kernel's verdict, as everywhere.
+            if let Err(e) = self.retire_flushing_file().await {
+                warn!(error = %e, "failed to remove empty flushing file");
             }
             return Ok((FlushStats::default(), seq_cutpoint));
         }
@@ -1168,7 +1167,9 @@ impl WriteCache<Active> {
                 );
                 return Err(CacheError::FlushStranded { blocks: stranded.len() });
             }
-            self.release_flushing_file(&recovered);
+            if let Err(e) = self.release_flushing_file(&recovered).await {
+                warn!(error = %e, "failed to remove the flushing file after a failed flush; the next flush retries");
+            }
         }
 
         result.map(|stats| (stats, seq_cutpoint))
@@ -1226,17 +1227,50 @@ impl WriteCache<Active> {
         (recovered, stranded)
     }
 
-    /// Nothing is stranded: drop the flushing file so the next flush can rotate, and re-dirty the blocks that were copied back.
-    fn release_flushing_file(&self, recovered: &std::collections::HashSet<usize>) {
-        self.inner.flushing_active.store(false, Ordering::Release);
-        self.inner.rotation_seq.store(0, Ordering::Release);
-        drop(self.inner.flushing_file.lock().take());
-        // Synchronous remove: cold recovery path. NotFound is fine.
-        let _ = std::fs::remove_file(self.inner.config.flushing_path());
+    /// The verdict `flushing_file::unlink_verdict` over the live counters. The caller holds `flush_lock`: nothing claims or evicts while it
+    /// runs. `checkpointed` is read before `evicted`, so a checkpoint landing in between cannot make an eviction look covered.
+    fn flushing_file_verdict(&self) -> glidefs_kernels::flushing_file::Unlink {
+        let syncing = self.inner.syncing_block_count.load(Ordering::Acquire);
+        let checkpointed = self.inner.checkpointed_epoch.load(Ordering::Acquire);
+        let evicted = self.inner.evicted_epoch.load(Ordering::Acquire);
+        glidefs_kernels::flushing_file::unlink_verdict(syncing, evicted, checkpointed)
+    }
+
+    /// Retire the flushing file as far as the kernel allows, and report its verdict. `Unlink`: the rotation ends and the file is removed
+    /// (`NotFound` is fine). `KeepUncheckpointed`: the rotation ends (no block is SYNCING, reads need nothing from the file) and the file
+    /// stays as the way back for evictions the `.meta` does not show yet. `KeepStranded`: nothing changes; the file, its handle and the
+    /// rotation stay with the SYNCING blocks. The only place the flushing file is unlinked while the cache runs.
+    async fn retire_flushing_file(&self) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
+        use glidefs_kernels::flushing_file::Unlink;
+        let verdict = self.flushing_file_verdict();
+        if !matches!(verdict, Unlink::KeepStranded) {
+            // Clear flushing_active and rotation_seq BEFORE dropping the handle so resolve_read_plan re-enables LocalSsd only after the
+            // cleanup is complete.
+            self.inner.flushing_active.store(false, Ordering::Release);
+            self.inner.rotation_seq.store(0, Ordering::Release);
+            drop(self.inner.flushing_file.lock().take());
+        }
+        if matches!(verdict, Unlink::Unlink) {
+            // tokio::fs: an ext4 unlink can wait on a journal commit.
+            match tokio::fs::remove_file(self.inner.config.flushing_path()).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(verdict)
+    }
+
+    /// A failed flush's blocks were copied back to the active file: re-dirty them, then retire the flushing file if the kernel allows.
+    async fn release_flushing_file(
+        &self,
+        recovered: &std::collections::HashSet<usize>,
+    ) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
         for &idx in recovered {
             // A block no longer SYNCING was re-dirtied by a write: nothing to give back.
             self.inner.requeue_syncing(idx);
         }
+        self.retire_flushing_file().await
     }
 
     /// Inner body of flush_dirty_inner, factored out for error recovery.
@@ -1364,40 +1398,42 @@ impl WriteCache<Active> {
                 let flushing_guard = self.inner.flushing_file.lock();
                 let block_size = self.inner.config.block_size;
                 for &idx in &batch.skipped {
-                    if self.inner.state_map.get(idx) == SparseBlockState::SYNCING
-                        && let Some(ref ff) = *flushing_guard
-                    {
-                        let offset = idx as u64 * block_size as u64;
-                        let valid = std::cmp::min(
-                            block_size as u64,
-                            self.inner.config.device_size.saturating_sub(offset),
-                        ) as usize;
-                        if valid > 0 {
-                            let mut buf = vec![0u8; valid];
-                            if ff.read_exact_at(&mut buf, offset).is_ok() {
-                                if let Err(e) = df.write_all_at(&buf, offset) {
-                                    warn!(
-                                        block = idx,
-                                        error = %e,
-                                        "pwrite to active file failed during \
-                                         skipped-block recovery — block left SYNCING"
-                                    );
-                                    continue;
+                    use glidefs_kernels::flushing_file::{Copy, Presence, Skip, skipped_block};
+                    let phase = crate::block::block_map::phase_of_raw(self.inner.state_map.get(idx));
+                    let presence = if flushing_guard.is_some() { Presence::Present } else { Presence::Absent };
+                    // The kernel decides every step: copy the block's bytes from the flushing file to the active file, re-dirty it once they
+                    // are there, or leave it SYNCING (its bytes only in the flushing file, or nothing can read them) for the next flush
+                    // cycle's retry. Blocks already DIRTY were promoted by the write path: re-dirty without copying.
+                    let mut outcome = Copy::NotTried;
+                    loop {
+                        match skipped_block(phase, presence, outcome) {
+                            Skip::CopyFromFlushing => {
+                                let offset = idx as u64 * block_size as u64;
+                                let valid = std::cmp::min(
+                                    block_size as u64,
+                                    self.inner.config.device_size.saturating_sub(offset),
+                                ) as usize;
+                                outcome = Copy::Copied;
+                                if valid > 0
+                                    && let Some(ref ff) = *flushing_guard
+                                {
+                                    let mut buf = vec![0u8; valid];
+                                    if let Err(e) = ff.read_exact_at(&mut buf, offset) {
+                                        warn!(block = idx, error = %e, "pread from flushing file failed during skipped-block recovery — block left SYNCING");
+                                        outcome = Copy::Failed;
+                                    } else if let Err(e) = df.write_all_at(&buf, offset) {
+                                        warn!(block = idx, error = %e, "pwrite to active file failed during skipped-block recovery — block left SYNCING");
+                                        outcome = Copy::Failed;
+                                    }
                                 }
-                            } else {
-                                // Cannot read from flushing file. Leave SYNCING
-                                // so crash recovery can attempt it. Do NOT mark
-                                // dirty: the active file has zeros for this block.
-                                warn!(
-                                    block = idx,
-                                    "pread from flushing file failed during \
-                                     skipped-block recovery — block left SYNCING"
-                                );
-                                continue;
                             }
+                            Skip::MarkDirty => {
+                                self.inner.transition_to_dirty(idx);
+                                break;
+                            }
+                            Skip::Hold => break,
                         }
                     }
-                    self.inner.transition_to_dirty(idx);
                 }
             }
 
@@ -1716,30 +1752,16 @@ impl WriteCache<Active> {
         // their data is gone (we're about to delete the flushing file).
         // Instead log + skip cleanup so the flushing file stays as the
         // crash-safety net; the next flush cycle's checkpoint retries.
-        let checkpoint_ok = match self.checkpoint().await {
-            Ok(()) => true,
-            Err(e) => {
-                warn!(error = %e, "checkpoint after atomic flush failed; flushing file preserved");
-                false
-            }
-        };
+        if let Err(e) = self.checkpoint().await {
+            warn!(error = %e, "checkpoint after atomic flush failed; flushing file preserved");
+        }
 
-        // Cleanup: drop flushing-file safety net only after checkpoint
-        // succeeded. Manifest is durable, .meta has CLEAN/NP states,
-        // WAL truncated — flushing file is no longer needed.
-        //
-        // Clear flushing_active and rotation_seq BEFORE dropping the handle so
-        // resolve_read_plan re-enables LocalSsd only after cleanup is complete.
-        self.inner.flushing_active.store(false, Ordering::Release);
-        self.inner.rotation_seq.store(0, Ordering::Release);
-        drop(self.inner.flushing_file.lock().take());
-        if checkpoint_ok {
-            let flushing_path = self.inner.config.flushing_path();
-            if let Err(e) = tokio::fs::remove_file(&flushing_path).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                warn!(error = %e, "failed to remove flushing file after atomic flush");
-            }
+        // Cleanup: the flushing file is the safety net until nothing needs it. A block this flush could not give back is still SYNCING in
+        // it, and an eviction the checkpoint did not persist is still one the `.meta` on disk lists as needing a flush, so recovery would
+        // flush it from this file: the kernel decides (`flushing_file::unlink_verdict`). A failed checkpoint therefore leaves the file for
+        // the next cycle, which retries the checkpoint before it asks again.
+        if let Err(e) = self.retire_flushing_file().await {
+            warn!(error = %e, "failed to remove flushing file after atomic flush");
         }
 
         info!(
@@ -1812,13 +1834,9 @@ impl WriteCache<Active> {
             .await?;
         *self.inner.manifest_etag.lock() = new_etag;
         self.checkpoint().await?;
-        // Manifest synced and checkpoint persisted — the flushing file is no
-        // longer needed as a crash-safety net. Delete it so the next flush
-        // cycle can rotate the data file.
-        let flushing_path = self.inner.config.flushing_path();
-        if let Err(e) = tokio::fs::remove_file(&flushing_path).await
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
+        // Manifest synced and checkpoint persisted. The flushing file goes only if nothing needs it: a block stranded SYNCING by a failed flush
+        // has its bytes only there (`flushing_file::unlink_verdict`).
+        if let Err(e) = self.retire_flushing_file().await {
             warn!(error = %e, "failed to remove flushing file after manifest sync");
         }
         Ok(())

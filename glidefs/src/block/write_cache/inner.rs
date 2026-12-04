@@ -556,6 +556,13 @@ pub(crate) struct CacheInner {
     /// file during flush).
     pub(super) flushing_active: AtomicBool,
 
+    /// Evictions so far: SYNCING to NOT_PRESENT, counted after the block's state changed (`flushing_file::unlink_verdict`'s `evicted`).
+    pub(super) evicted_epoch: AtomicU64,
+
+    /// The evictions the `.meta` on disk covers: the value of `evicted_epoch` read before the snapshot of the last durable save
+    /// (`flushing_file::unlink_verdict`'s `checkpointed`). Raised only, by `save_block_states`.
+    pub(super) checkpointed_epoch: AtomicU64,
+
     /// Sparse block state map - LOCK-FREE
     /// Combines block state and presence into a single sparse page table.
     /// State encoding: 0=NotPresent, 1=Clean (transient), 2=Dirty, 3=Syncing
@@ -1238,6 +1245,7 @@ impl CacheInner {
     pub(super) fn transition_syncing_to_not_present(&self, idx: usize) -> bool {
         if self.state_map.transition_syncing_to_not_present(idx) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
+            self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
             false
@@ -1261,6 +1269,7 @@ impl CacheInner {
     pub(super) fn evict_synced(&self, idx: usize, covered: bool) -> bool {
         if self.state_map.evict_synced(idx, covered) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
+            self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
             false
@@ -1271,18 +1280,6 @@ impl CacheInner {
     #[allow(dead_code)]
     pub(super) fn count_present(&self) -> usize {
         self.state_map.count_present()
-    }
-
-    /// True iff any block in the cache is currently SYNCING.
-    ///
-    /// Used by `flush_dirty_inner` to detect a stale rotation: if a
-    /// flushing file is on disk and `flushing_active=true` but no block
-    /// is SYNCING (e.g. every claimed block was promoted back to DIRTY
-    /// or evicted), the flushing file is no longer load-bearing and the
-    /// next flush cycle can safely clean it up before rotating again.
-    pub(super) fn has_any_syncing(&self) -> bool {
-        use crate::block::block_map::SparseBlockState;
-        (0..self.num_blocks).any(|i| self.state_map.get(i) == SparseBlockState::SYNCING)
     }
 
     /// Promote SYNCING blocks from flushing → active file before a guest write.
@@ -1630,6 +1627,9 @@ impl CacheInner {
     /// of a block dirtied in between.
     pub(super) fn save_block_states(&self) -> Result<u64, CacheError> {
         let covered_seq = self.sequence.current();
+        // Read BEFORE the state map is serialized: every eviction counted here changed its block's state before it was counted, so the
+        // snapshot shows it. An eviction counted later is not claimed as covered.
+        let evicted_at_snapshot = self.evicted_epoch.load(Ordering::Acquire);
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.config.metadata_path();
         // Use a unique temp file name to prevent a race between concurrent
@@ -1718,6 +1718,9 @@ impl CacheInner {
                 }
             }
         }
+
+        // The `.meta` naming these evictions is in place: the flushing file is no longer the only way back for them.
+        self.checkpointed_epoch.fetch_max(evicted_at_snapshot, Ordering::AcqRel);
 
         let present_count = entry_count;
         debug!(

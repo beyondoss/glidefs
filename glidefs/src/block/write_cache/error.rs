@@ -65,6 +65,16 @@ pub enum CacheError {
     #[error("Block evicted during flush — retry with backfill")]
     BlockEvicted,
 
+    /// The WAL could not be opened (not because another process holds it). It is left on disk: it holds the dirty marks of writes the guest
+    /// was told are durable (`flushing_file::wal_open_verdict`).
+    #[error("WAL {path} could not be opened and was left in place: {source}")]
+    WalUnreadable { path: std::path::PathBuf, source: std::io::Error },
+
+    /// A fresh cache was asked for over a directory holding an earlier export's unflushed state; nothing was touched
+    /// (`flushing_file::fresh_open_verdict`).
+    #[error("cache directory holds an earlier export's {what} ({path}); not opening a fresh cache over it")]
+    StaleCacheState { what: &'static str, path: std::path::PathBuf },
+
     #[error("Volume manifest error: {0}")]
     VolumeManifest(#[from] crate::block::volume_manifest::VolumeManifestError),
 

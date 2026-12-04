@@ -1,4 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, wal_open_verdict};
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -157,25 +158,24 @@ impl WriteCache<Initializing> {
         // `Wal::open` acquires LOCK_EX|LOCK_NB on the fd. If a previous
         // daemon is still alive (handoff bug), the lock is held and we
         // get WouldBlock — propagate as Locked so the caller (successor
-        // process during handoff) knows to abort cleanly. For any other
-        // error (corrupt file etc.) the existing retry-with-remove path
-        // is preserved.
-        let wal = match Wal::open(&wal_path) {
-            Ok(w) => w,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                return Err(CacheError::Locked(wal_path.clone()));
+        // process during handoff) knows to abort cleanly. Any other error
+        // is refused with a typed error and the file stays where it is: it
+        // holds the dirty marks of writes the guest was told are durable
+        // (`flushing_file::wal_open_verdict`).
+        let wal_opened = Wal::open(&wal_path);
+        let wal_result = match &wal_opened {
+            Ok(_) => WalOpenResult::Opened,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => WalOpenResult::WouldBlock,
+            Err(_) => WalOpenResult::Failed,
+        };
+        let wal = match (wal_open_verdict(wal_result), wal_opened) {
+            (WalOpen::Proceed, Ok(w)) => w,
+            (WalOpen::RefuseLocked, _) => return Err(CacheError::Locked(wal_path.clone())),
+            (_, Err(e)) => {
+                warn!(error = %e, path = %wal_path.display(), "failed to open WAL; leaving it in place and refusing to open the cache");
+                return Err(CacheError::WalUnreadable { path: wal_path.clone(), source: e });
             }
-            Err(e) => {
-                warn!(error = %e, "failed to open WAL, removing and creating new");
-                let _ = std::fs::remove_file(&wal_path);
-                Wal::open(&wal_path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::WouldBlock {
-                        CacheError::Locked(wal_path.clone())
-                    } else {
-                        CacheError::Io(e)
-                    }
-                })?
-            }
+            (_, Ok(_)) => unreachable!("wal_open_verdict refuses only a WAL that failed to open"),
         };
 
         let block_size = config.block_size;
@@ -381,6 +381,8 @@ impl WriteCache<Initializing> {
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
+            evicted_epoch: AtomicU64::new(0),
+            checkpointed_epoch: AtomicU64::new(0),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             ckpt_lock: parking_lot::Mutex::new(()),
@@ -405,6 +407,40 @@ impl WriteCache<Initializing> {
         })
     }
 
+    /// What an earlier export left in `config`'s directory, and the kernel's verdict on opening a fresh cache over it.
+    fn refuse_stale_state(config: &WriteCacheConfig) -> Result<(), CacheError> {
+        use glidefs_kernels::flushing_file::{Fresh, MetaFact, Presence, fresh_open_verdict};
+        let wal_len = match std::fs::metadata(config.wal_path()) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(CacheError::Io(e)),
+        };
+        let flushing = if config.flushing_path().exists() { Presence::Present } else { Presence::Absent };
+        let meta = if !config.metadata_path().exists() {
+            MetaFact::Absent
+        } else {
+            match CacheInner::load_metadata(config) {
+                Ok((map, _, _)) => {
+                    let listed = map.iter_present().any(|(_, st)| {
+                        matches!(
+                            crate::block::block_map::phase_of_raw(st),
+                            glidefs_kernels::flush_kernel::Phase::Dirty | glidefs_kernels::flush_kernel::Phase::Syncing
+                        )
+                    });
+                    if listed { MetaFact::Lists } else { MetaFact::Clear }
+                }
+                Err(_) => MetaFact::Unreadable,
+            }
+        };
+        let (what, path) = match fresh_open_verdict(wal_len, meta, flushing) {
+            Fresh::Proceed => return Ok(()),
+            Fresh::RefuseFlushing => ("flushing file", config.flushing_path()),
+            Fresh::RefuseWal => ("WAL entries", config.wal_path()),
+            Fresh::RefuseMeta => ("unflushed block states", config.metadata_path()),
+        };
+        Err(CacheError::StaleCacheState { what, path })
+    }
+
     /// Create a fresh write cache in Active state (for forks).
     ///
     /// Unlike `open()`, this skips WAL replay and goes directly to Active.
@@ -413,6 +449,11 @@ impl WriteCache<Initializing> {
     pub fn open_fresh_active(config: WriteCacheConfig) -> Result<WriteCache<Active>, CacheError> {
         config.validate()?;
         std::fs::create_dir_all(&config.cache_dir)?;
+
+        // A fresh cache replays nothing, so an earlier export's unflushed state in this directory (a flushing file, a WAL with entries, a
+        // `.meta` listing SYNCING or DIRTY blocks, or one that cannot be read) would be replayed by the next `open()` as DIRTY over stale
+        // cache bytes. Refuse and touch nothing (`flushing_file::fresh_open_verdict`).
+        Self::refuse_stale_state(&config)?;
 
         let data_file =
             super::inner::SyncFile::open(&config.data_path(), true, config.device_size)?;
@@ -476,6 +517,8 @@ impl WriteCache<Initializing> {
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
+            evicted_epoch: AtomicU64::new(0),
+            checkpointed_epoch: AtomicU64::new(0),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             ckpt_lock: parking_lot::Mutex::new(()),

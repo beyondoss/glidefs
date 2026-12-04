@@ -337,7 +337,9 @@ After flush:   {name}.cache          ← active
 9. `compute_flush_batch` reads from `flushing_file` (rayon parallel: pread + CRC32 + BLAKE3 + compress)
 10. Stream GLPK v3 packs to S3
 11. Finalize: CAS SYNCING→NOT_PRESENT (evict), copy skipped blocks flushing→active
-12. `flushing_active.store(false)`, drop flushing_file, `unlink("{name}.flushing")`
+12. Checkpoint (`.meta` + WAL), then ask `flushing_file::unlink_verdict`; on `Unlink`: `flushing_active.store(false)`, drop flushing_file, `unlink("{name}.flushing")`
+
+**The flushing file's unlink** (`flushing_file::unlink_verdict`, executed by `WriteCache::retire_flushing_file`, the only place the running cache unlinks it): the file is the way back for a block a flush claimed (SYNCING: its bytes are only there) and for an eviction the `.meta` on disk does not yet show (recovery re-flushes a block the `.meta` lists as SYNCING or DIRTY, so without the file it would flush zeros over the store's data). It goes only when `syncing_block_count == 0` and `checkpointed_epoch >= evicted_epoch`: `evicted_epoch` counts SYNCING→NOT_PRESENT evictions (`CacheInner::evict_synced`), `checkpointed_epoch` is the eviction count read before the snapshot of the last durable `save_block_states`. Every path asks: the end of a flush, the start of the next (which retries a failed checkpoint before it refuses a cycle with `rotation_blocked`), `sync_manifest`, the failed-flush release, the empty-snapshot cleanup, and takeover recovery. A cycle that cannot retire the file flushes nothing; it never rotates over it. A skipped block (CRC mismatch) is re-dirtied only after its bytes were copied from the flushing file to the active file (`flushing_file::skipped_block`); with no flushing file, or a failed copy, it stays SYNCING for the next cycle's retry.
 
 **CRC baselines and zero-copy**: USER_COPY writes record per-page CRC32C baselines at pwrite time; ublk zero-copy writes never see the bytes, so `commit_after_zc_write_with` invalidates (zeroes) any older baseline for the touched pages instead. A flush that skips any block for CRC mismatch is not a complete cut: `snapshot()` and `flush_to_s3()` re-flush (up to 3 passes) while skips are explained by a write race, and return `CacheError::FlushSkippedBlocks` publishing nothing if skips persist or any skip is unexplained (possible cache-file corruption).
 
@@ -356,6 +358,10 @@ If a crash occurs mid-flush, the flushing file persists on disk. On startup:
 3. Delete flushing file
 
 **Invariant**: after recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3).
+
+**Recovery fails closed** (`flushing_file`): a WAL that cannot be opened (other than `Locked`) or read (an I/O error, not a short last record) is a typed refusal (`CacheError::WalUnreadable`, `Wal::replay` returns the error) and the file stays on disk. A fresh cache (`open_fresh_active`, forks and bless) refuses a directory holding an earlier export's unflushed state: a flushing file, a WAL with entries, or a `.meta` that lists SYNCING or DIRTY blocks or cannot be read (`CacheError::StaleCacheState`). After a handoff, a missing flushing file is not read as "the predecessor's flush completed": `recover_pending_flush_file` reads the `.meta` on disk, evicting a SYNCING block only if it shows the eviction checkpointed (`flushing_file::absent_flushing`) and re-dirtying the rest.
+
+**Clean-read integrity** (`flushing_file::clean_read_verdict`): the clean cache is keyed by content hash, and a hit on the cold read path (`cache::verified_hit`) is served only if its bytes hash (BLAKE3-128) to the key; otherwise the entry is dropped and the block is fetched from the store. Cost: one BLAKE3 over the block per clean-cache hit (the flush hashes each block once at insert; there was no check on read).
 
 ### ublk Interaction
 
