@@ -218,6 +218,21 @@ pub fn gc_action(in_manifest: bool, in_snapshot: bool, complete: bool, blocked: 
     }
 }
 
+/// The first-scan decision of a pass whose scan reads every root or fails whole, and whose markers are listed only after its claim: the layer
+/// pool (`reconcile_layers`: an unreadable descriptor aborts the pass, so no pack-style `complete` flag exists, and the marker listing comes after
+/// the claim). It is [`gc_action`] with those two facts, and takes what such a pass has: whether a descriptor names the layer, whether it carries a
+/// dead mark, whether the grace has elapsed.
+pub open spec fn layer_action_spec(named: bool, marked: bool, grace_elapsed: bool) -> GcAction {
+    action_spec(named, false, true, false, marked, grace_elapsed)
+}
+
+pub fn layer_action(named: bool, marked: bool, grace_elapsed: bool) -> (a: GcAction)
+    ensures
+        a == layer_action_spec(named, marked, grace_elapsed),
+{
+    gc_action(named, false, true, false, marked, grace_elapsed)
+}
+
 /// The delete decision, after the claim, the marker listing and the second scan. `claimed`: this pass's own claim stands.
 pub open spec fn delete_decision_spec(claimed: bool, blocking: bool, in_manifest: bool, in_snapshot: bool, complete: bool) -> FinalAction {
     if (claimed || cfg!(feature = "mut_delete_without_claim")) && (!blocking || cfg!(feature = "mut_delete_ignores_marker")) && !in_manifest
@@ -368,6 +383,8 @@ pub enum WEv {
     Mark,
     Checked(UploadVerdict),
     Failed,
+    /// The bless or the pass commits its owner record (`owner_record::commit`) just before the publish.
+    Committed,
     Published,
     Released,
     /// The publish ends without its manifest (it failed after the pack was stored): the writer removes its marker.
@@ -398,7 +415,8 @@ pub open spec fn writer_step_spec(from: Option<Ph>, ev: WEv) -> WStep {
         } else {
             WStep { to: None, act: MarkAct::Remove }
         },
-        (Some(Ph::Pub), WEv::Published) => WStep { to: Some(Ph::Rel), act: MarkAct::Hold },
+        (Some(Ph::Pub), WEv::Committed) => WStep { to: Some(Ph::Cm), act: MarkAct::Hold },
+        (Some(Ph::Cm), WEv::Published) => WStep { to: Some(Ph::Rel), act: MarkAct::Hold },
         (Some(Ph::Rel), WEv::Released) => if cfg!(feature = "mut_release_keeps_marker") {
             WStep { to: Some(Ph::Rel), act: MarkAct::Hold }
         } else {
@@ -409,6 +427,7 @@ pub open spec fn writer_step_spec(from: Option<Ph>, ev: WEv) -> WStep {
         } else {
             WStep { to: None, act: MarkAct::Remove }
         },
+        (Some(Ph::Cm), WEv::GaveUp) => WStep { to: None, act: MarkAct::Remove },
         _ => WStep { to: from, act: MarkAct::Hold },
     }
 }
@@ -435,7 +454,8 @@ pub fn writer_step(from: Option<Ph>, ev: WEv) -> (r: WStep)
         } else {
             WStep { to: None, act: MarkAct::Remove }
         },
-        (Some(Ph::Pub), WEv::Published) => WStep { to: Some(Ph::Rel), act: MarkAct::Hold },
+        (Some(Ph::Pub), WEv::Committed) => WStep { to: Some(Ph::Cm), act: MarkAct::Hold },
+        (Some(Ph::Cm), WEv::Published) => WStep { to: Some(Ph::Rel), act: MarkAct::Hold },
         (Some(Ph::Rel), WEv::Released) => if cfg!(feature = "mut_release_keeps_marker") {
             WStep { to: Some(Ph::Rel), act: MarkAct::Hold }
         } else {
@@ -446,6 +466,7 @@ pub fn writer_step(from: Option<Ph>, ev: WEv) -> (r: WStep)
         } else {
             WStep { to: None, act: MarkAct::Remove }
         },
+        (Some(Ph::Cm), WEv::GaveUp) => WStep { to: None, act: MarkAct::Remove },
         _ => WStep { to: from, act: MarkAct::Hold },
     }
 }
@@ -753,6 +774,14 @@ pub enum Ph {
     Pub,
     Rel,
     Dm,
+    /// Committed: its publish may land.
+    Cm,
+    /// Dead after its commit: its publish may have landed or be in flight.
+    Dc,
+    /// Fenced by an operator: it can never commit; its marker stands until the operator removes it.
+    Fe,
+    /// In flight with no marker: the marker was removed under a holder that can still publish (reached only if `removable` admits a holder that is not fenced).
+    Cu,
 }
 
 /// One collector's pass and its own claim on the pack key.
@@ -764,6 +793,10 @@ pub struct Col {
     pub os: bool,
     pub om: bool,
     pub complete: bool,
+    /// An operator fenced this pass's owner record: it can never commit its deletes.
+    pub fenced: bool,
+    /// It committed its owner record (its deletes may land); the record stays committed.
+    pub committed: bool,
 }
 
 pub struct PS {
@@ -787,6 +820,10 @@ pub struct PS {
     pub pb: int,
     pub rl: int,
     pub dm: int,
+    pub cm: int,
+    pub dc: int,
+    pub fe: int,
+    pub cu: int,
     pub rm: int,
     /// Every collector's pass, by token (any number; a token with no entry is a collector not yet started).
     pub cols: Map<int, Col>,
@@ -798,7 +835,17 @@ pub enum Ev {
     /// The upload or the claim listing failed: the writer removes its marker.
     WFail,
     /// A publish ends without its manifest: the writer removes its marker.
-    WGiveUp,
+    WGiveUp { from: Ph },
+    /// The bless commits its owner record before it publishes.
+    WCommit,
+    /// An operator fences a writer's owner record (`fence_verdict`): it can never commit.
+    WOFence { from: Ph },
+    /// An operator removes a writer's marker, if `removable` admits its record.
+    WOClear { from: Ph },
+    /// An operator fences a collector's pass record.
+    OFence { w: int },
+    /// An operator removes a collector's claim, if `removable` admits its record.
+    OClear { w: int },
     WPublish,
     WRelease,
     WAbandon { from: Ph },
@@ -825,7 +872,7 @@ pub enum Ev {
 }
 
 pub open spec fn new_col() -> Col {
-    Col { gp: Gp::Idle, claim: false, blk: false, os: false, om: false, complete: true }
+    Col { gp: Gp::Idle, claim: false, blk: false, os: false, om: false, complete: true, fenced: false, committed: false }
 }
 
 pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
@@ -845,6 +892,10 @@ pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
         pb: 0,
         rl: 0,
         dm: 0,
+        cm: 0,
+        dc: 0,
+        fe: 0,
+        cu: 0,
         rm: 0,
         cols: Map::empty(),
     }
@@ -873,6 +924,10 @@ pub open spec fn count(s: PS, from: Ph) -> int {
         Ph::Pub => s.pb,
         Ph::Rel => s.rl,
         Ph::Dm => s.dm,
+        Ph::Cm => s.cm,
+        Ph::Dc => s.dc,
+        Ph::Fe => s.fe,
+        Ph::Cu => s.cu,
     }
 }
 
@@ -882,6 +937,10 @@ pub open spec fn take(s: PS, from: Ph) -> PS {
         Ph::Pub => PS { pb: s.pb - 1, ..s },
         Ph::Rel => PS { rl: s.rl - 1, ..s },
         Ph::Dm => PS { dm: s.dm - 1, ..s },
+        Ph::Cm => PS { cm: s.cm - 1, ..s },
+        Ph::Dc => PS { dc: s.dc - 1, ..s },
+        Ph::Fe => PS { fe: s.fe - 1, ..s },
+        Ph::Cu => PS { cu: s.cu - 1, ..s },
     }
 }
 
@@ -904,8 +963,43 @@ pub open spec fn move_writer(s: PS, from: Option<Ph>, to: Option<Ph>) -> PS {
         Some(Ph::Pub) => PS { pb: s1.pb + 1, ..s1 },
         Some(Ph::Rel) => PS { rl: s1.rl + 1, ..s1 },
         Some(Ph::Dm) => PS { dm: s1.dm + 1, ..s1 },
+        Some(Ph::Cm) => PS { cm: s1.cm + 1, ..s1 },
+        Some(Ph::Dc) => PS { dc: s1.dc + 1, ..s1 },
+        Some(Ph::Fe) => PS { fe: s1.fe + 1, ..s1 },
+        Some(Ph::Cu) => PS { cu: s1.cu + 1, ..s1 },
         None => s1,
     }
+}
+
+/// The owner record a writer at `from` holds: the bless that started it (`Pm`, `Pub`, and a holder dead before its commit); the bless that
+/// committed it (`Cm`, `Rel`, and a holder dead after its commit); the operator's fence (`Fe`).
+pub open spec fn owner_of(from: Ph) -> Owner {
+    match from {
+        Ph::Pm => Owner::Held,
+        Ph::Pub => Owner::Held,
+        Ph::Dm => Owner::Held,
+        Ph::Cm => Owner::Committed,
+        Ph::Rel => Owner::Committed,
+        Ph::Dc => Owner::Committed,
+        Ph::Fe => Owner::Fenced,
+        Ph::Cu => Owner::Committed,
+    }
+}
+
+/// The owner record of a collector's pass: fenced, committed, or held.
+pub open spec fn col_owner(c: Col) -> Owner {
+    if c.fenced {
+        Owner::Fenced
+    } else if c.committed {
+        Owner::Committed
+    } else {
+        Owner::Held
+    }
+}
+
+/// In-flight publishes: the pack is stored and a manifest naming it may land (committed or about to).
+pub open spec fn inflight(s: PS) -> int {
+    s.pb + s.cm + s.cu
 }
 
 /// A writer's event: where it goes is what `writer_step` (the kernel the pack upload and the layer bless call) says.
@@ -936,15 +1030,45 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             s
         },
         Ev::WFail => writer_event(s, Some(Ph::Pm), WEv::Failed),
-        Ev::WGiveUp => writer_event(s, Some(Ph::Pub), WEv::GaveUp),
-        Ev::WPublish => if s.pb > 0 && s.exists {
-            PS { mnf: true, ..writer_event(s, Some(Ph::Pub), WEv::Published) }
+        Ev::WGiveUp { from } => writer_event(s, Some(from), WEv::GaveUp),
+        Ev::WCommit => writer_event(s, Some(Ph::Pub), WEv::Committed),
+        Ev::WPublish => if s.cm > 0 && s.exists {
+            PS { mnf: true, ..writer_event(s, Some(Ph::Cm), WEv::Published) }
+        } else {
+            s
+        },
+        // The operator's abandon, as production takes it: the fence verdict over the writer's owner record (`fence_verdict`), and the writer is
+        // fenced when the record now says so; then the marker is removed only if `removable` admits the record. A committed writer is refused.
+        Ev::WOFence { from } => if count(s, from) > 0 && written(owner_of(from), fence_verdict_spec(owner_of(from))) == Owner::Fenced && owner_of(from) != Owner::Fenced {
+            move_writer(s, Some(from), Some(Ph::Fe))
+        } else {
+            s
+        },
+        Ev::WOClear { from } => if count(s, from) > 0 && removable_spec(owner_of(from)) {
+            // A fenced writer is gone with its marker; a holder that can still publish (a mutant's) stays in flight with none.
+            move_writer(s, Some(from), if from == Ph::Pub || from == Ph::Cm { Some(Ph::Cu) } else { None })
+        } else {
+            s
+        },
+        Ev::OFence { w } => {
+            let c = col(s, w);
+            if written(col_owner(c), fence_verdict_spec(col_owner(c))) == Owner::Fenced {
+                with_col(s, w, Col { fenced: true, ..c })
+            } else {
+                s
+            }
+        },
+        Ev::OClear { w } => if removable_spec(col_owner(col(s, w))) {
+            with_col(s, w, Col { claim: false, ..col(s, w) })
         } else {
             s
         },
         Ev::WRelease => writer_event(s, Some(Ph::Rel), WEv::Released),
-        Ev::WAbandon { from } => if from != Ph::Dm && count(s, from) > 0 {
-            PS { dm: take(s, from).dm + 1, ..take(s, from) }
+        // The holder dies: before its commit it is `Dm` (its record `held`), after it `Dc`; its marker stays.
+        Ev::WAbandon { from } => if (from == Ph::Pm || from == Ph::Pub) && count(s, from) > 0 {
+            move_writer(s, Some(from), Some(Ph::Dm))
+        } else if (from == Ph::Cm || from == Ph::Rel) && count(s, from) > 0 {
+            move_writer(s, Some(from), Some(Ph::Dc))
         } else {
             s
         },
@@ -985,7 +1109,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         },
         // The markers, listed after the claim; the reclaimable ones removed.
         Ev::GList { w } => if col(s, w).gp == Gp::Claimed {
-            let c = Col { gp: Gp::Scan(None), blk: s.pm + s.pb + s.rl + s.dm > 0, os: false, om: false, complete: true, ..col(s, w) };
+            let c = Col { gp: Gp::Scan(None), blk: s.pm + s.pb + s.cm + s.rl + s.dm + s.dc + s.fe > 0, os: false, om: false, complete: true, ..col(s, w) };
             PS { rm: 0, ..with_col(s, w, c) }
         } else {
             s
@@ -1010,8 +1134,11 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         Ev::GFinal { w } => match col(s, w).gp {
             Gp::Scan(prev) => if scan_after_spec(s.kind, prev) == None::<Root> {
                 let c = col(s, w);
-                match delete_decision_spec(c.claim, c.blk, c.om, c.os, c.complete) {
-                    FinalAction::Delete => with_col(s, w, Col { gp: Gp::Pending, ..c }),
+                // The pass commits its owner record before it deletes: a fenced record refuses, and nothing is deleted.
+                let d = delete_decision_spec(c.claim, c.blk, c.om, c.os, c.complete);
+                let d2 = if d == FinalAction::Delete && commit_verdict_spec(col_owner(c)) == OwnerWrite::Refuse { FinalAction::Release } else { d };
+                match d2 {
+                    FinalAction::Delete => with_col(s, w, Col { gp: Gp::Pending, committed: true, ..c }),
                     FinalAction::Release => with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(w, w, false) && c.claim, ..c }),
                 }
             } else {
@@ -1043,7 +1170,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
 
 /// Every pack a manifest, snapshot, committed fork child or in-flight publish names is in the store.
 pub open spec fn no_named_pack_missing(s: PS) -> bool {
-    (s.mnf || s.child || s.src || s.snp || s.pb > 0) ==> s.exists
+    (s.mnf || s.child || s.src || s.snp || inflight(s) > 0) ==> s.exists
 }
 
 pub open spec fn pass(c: Col) -> bool {
@@ -1079,14 +1206,21 @@ pub open spec fn scanned_manifests(c: Col) -> bool {
 /// What holds of one collector's pass whatever the other does: its own claim stands (nobody else removes it), so no writer gets past
 /// its check, and what its clean scans found stays true.
 pub open spec fn col_inv(s: PS, c: Col) -> bool {
+    // A fenced pass can never commit, so it never deletes: none of what rests on its claim is needed. A pass that committed is not fenced.
+    (c.fenced ==> !c.committed && c.gp != Gp::Pending)
+    && (!c.fenced ==> col_inv_live(s, c))
+}
+
+pub open spec fn col_inv_live(s: PS, c: Col) -> bool {
     (pass(c) ==> c.claim)
-    && (scanning(c) && !c.blk ==> s.pb == 0 && s.rl == 0)
+    && (c.gp == Gp::Pending ==> c.committed)
+    && (scanning(c) && !c.blk ==> inflight(s) == 0 && s.rl == 0)
     && (scanned_snapshots(c) && c.complete && !c.os ==> !(s.src && s.src_snap) && !s.snp)
     && (scanned_manifests(c) && c.complete && !c.om ==> !(s.src && !s.src_snap))
     && (scanned_manifests(c) && c.complete && !c.om && !c.os ==> !s.child)
     && (scanned_manifests(c) && c.complete && !c.om && !c.blk ==> !s.mnf)
     // The decision to delete, once taken, stays safe to carry out: nothing names the pack, nothing is in flight, and nothing can start.
-    && (c.gp == Gp::Pending ==> !s.mnf && !s.child && !s.src && !s.snp && s.pb == 0 && c.claim)
+    && (c.gp == Gp::Pending ==> !s.mnf && !s.child && !s.src && !s.snp && inflight(s) == 0 && c.claim)
 }
 
 pub open spec fn inv(s: PS) -> bool {
@@ -1096,7 +1230,9 @@ pub open spec fn inv(s: PS) -> bool {
     && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
-    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
+    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0 && s.cm >= 0 && s.dc >= 0 && s.fe >= 0
+    // No holder is in flight with its marker removed: only a fenced holder's marker is removed (`removable`).
+    && s.cu == 0
     && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
 }
 
@@ -1143,14 +1279,79 @@ proof fn ev_wfail(s: PS)
     }
 }
 
-proof fn ev_wgiveup(s: PS)
+proof fn ev_wgiveup(s: PS, from: Ph)
     requires
         inv(s),
     ensures
-        inv(step(s, Ev::WGiveUp)),
+        inv(step(s, Ev::WGiveUp { from })),
 {
-    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WGiveUp), col(step(s, Ev::WGiveUp), w)) by {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WGiveUp { from }), col(step(s, Ev::WGiveUp { from }), w)) by {
         assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wcommit(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WCommit)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WCommit), col(step(s, Ev::WCommit), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wofence(s: PS, from: Ph)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WOFence { from })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WOFence { from }), col(step(s, Ev::WOFence { from }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_woclear(s: PS, from: Ph)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WOClear { from })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WOClear { from }), col(step(s, Ev::WOClear { from }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_ofence(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::OFence { w })),
+{
+    let s2 = step(s, Ev::OFence { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_oclear(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::OClear { w })),
+{
+    let s2 = step(s, Ev::OClear { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
     }
 }
 
@@ -1362,7 +1563,7 @@ proof fn ev_gdelete(s: PS, w: int)
     let s2 = step(s, Ev::GDelete { w });
     if col(s, w).gp == Gp::Pending {
         assert(col_inv(s, col(s, w)));
-        assert(!s.mnf && !s.child && !s.src && !s.snp && s.pb == 0);
+        assert(!s.mnf && !s.child && !s.src && !s.snp && inflight(s) == 0);
         assert(no_named_pack_missing(s2));
     }
     assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
@@ -1433,7 +1634,12 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
         Ev::WMark => ev_wmark(s),
         Ev::WCheck { large } => ev_wcheck(s, large),
         Ev::WFail => ev_wfail(s),
-        Ev::WGiveUp => ev_wgiveup(s),
+        Ev::WGiveUp { from } => ev_wgiveup(s, from),
+        Ev::WCommit => ev_wcommit(s),
+        Ev::WOFence { from } => ev_wofence(s, from),
+        Ev::WOClear { from } => ev_woclear(s, from),
+        Ev::OFence { w } => ev_ofence(s, w),
+        Ev::OClear { w } => ev_oclear(s, w),
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
@@ -1644,7 +1850,7 @@ pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: bool, token: 
 }
 
 pub open spec fn markers(s: PS) -> int {
-    s.pm + s.pb + s.rl + s.dm + s.rm
+    s.pm + s.pb + s.cm + s.rl + s.dm + s.dc + s.fe + s.rm
 }
 
 /// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
@@ -1655,13 +1861,24 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
         writers_finish(s),
     ensures
         s.rl > 0 ==> markers(step(s, Ev::WRelease)) == markers(s) - 1,
-        s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
+        s.cm > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
         s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
         s.pm > 0 ==> markers(step(s, Ev::WFail)) == markers(s) - 1,
-        s.pb > 0 ==> markers(step(s, Ev::WGiveUp)) == markers(s) - 1,
         (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
             && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,
+{
+}
+
+/// Liveness partners of the abandon's refusals: a fenced writer's marker is removed by the operator, a writer that gives up before its manifest
+/// removes its own, and an uncommitted writer (held, or dead before its commit) is fenced.
+pub proof fn lemma_an_abandoned_marker_is_removed(s: PS)
+    ensures
+        s.fe > 0 ==> markers(step(s, Ev::WOClear { from: Ph::Fe })) == markers(s) - 1,
+        s.pb > 0 ==> markers(step(s, Ev::WGiveUp { from: Ph::Pub })) == markers(s) - 1,
+        s.pm > 0 ==> markers(step(s, Ev::WOFence { from: Ph::Pm })) == markers(s),
+        s.dm > 0 ==> step(s, Ev::WOFence { from: Ph::Dm }).fe == s.fe + 1,
+        s.pb > 0 ==> step(s, Ev::WOFence { from: Ph::Pub }).fe == s.fe + 1,
 {
 }
 

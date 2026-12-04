@@ -402,13 +402,10 @@ async fn reconcile_layers(
     let mut stats = GcStats::default();
 
     for digest in present {
-        // The same first-scan verdict as a pack's: named by a descriptor (`in_manifest`), every descriptor read, no marker looked at yet (the
-        // claim comes first, the marker listing after it), a dead mark and its grace.
-        let action = gc_liveness::gc_action(
+        // The first-scan verdict of a pass that reads every descriptor or fails whole (`gc_liveness::layer_action`): named by a descriptor, a dead
+        // mark and its grace.
+        let action = gc_liveness::layer_action(
             live.contains(&digest),
-            false,
-            true,
-            false,
             state.dead_layers.contains_key(&digest),
             state.is_layer_eligible(&digest, grace_period),
         );
