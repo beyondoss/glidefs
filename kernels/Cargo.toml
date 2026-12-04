@@ -101,6 +101,21 @@ mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
 
+# Today's snapshot PUT: the request replaces whatever the key holds: Verus red on `snapshot_put::thm_a_step_never_replaces`; glidefs `a_published_snapshot_is_never_replaced`.
+mut_s2_snapshot_overwrites = []
+# An identical retry of a published snapshot is refused as a conflict (the liveness partner): Verus red on `snapshot_put::thm_an_identical_retry_is_acknowledged`.
+mut_snapshot_refuses_identical = []
+# Today's startup probe: a rejected create-only write passes, the update condition is never probed: Verus red on `store_probe::thm_a_pass_saw_both_conditions_enforced`; glidefs `storage_compatibility::tests::a_store_that_ignores_if_match_is_refused`.
+mut_s11_probe_create_only = []
+# A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
+mut_probe_unreachable_is_unsupported = []
+# Today's purge: a failed listing, a failed delete and a refusal are lost and the purge reports done: Verus red on `purge_tally::thm_done_means_every_item_was_removed`.
+mut_s4_purge_swallows = []
+# A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.
+mut_purge_refuses_clean = []
+# Today's live count: the signed sum is cast `as u32`: Verus red on `live_total::live_total`.
+mut_s9_live_wraps = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

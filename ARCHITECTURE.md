@@ -430,6 +430,13 @@ explicit snapshot()        →  snapshots/{name}/{seq:020}  ← immutable, accum
 
 Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns results in lexicographic = numeric order without sorting.
 
+### Store writes proven in `kernels/`
+
+* **A published snapshot is never replaced** (`snapshot_put`, driven by `ContentStore::put_snapshot`): the PUT is create-only. A key already holding the same bytes is an idempotent retry (acknowledged with the stored object's ETag); other bytes are `ContentStoreError::SnapshotConflict` and the store keeps what it held.
+* **A purge reports done only when nothing remains** (`purge_tally`, folded by `ContentStore::delete_all_snapshots`): a failed listing, a failed delete or a refused key makes it `ContentStoreError::PurgeIncomplete`; `purge_s3_state` keeps the export definition, so the retry runs again.
+* **A chunk's live-block count is exact or unknown** (`live_total`, called by `pack_index_cache::live_blocks_after`): a count below zero or past `u32::MAX` is `None` (the flush records it unknown for the backfill; the backfill fails), never a wrapped number.
+* **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied. A store that ignores `If-Match` fails startup at once; one that does not answer is waited out.
+
 ### Snapshot Lifecycle
 
 ```

@@ -1,0 +1,244 @@
+//! When a snapshot purge may report done (`ContentStore::delete_all_snapshots`): a tally proven with Verus and folded verbatim by the
+//! purge, over every listing and delete it issues.
+//!
+//! A purge lists the objects under a disk's snapshot and owner-marker prefixes and deletes each. Each listing entry's outcome, and each
+//! failure of a listing, is an [`Item`]; the purge folds them with [`tally_step`] and asks [`purge_verdict`] whether it may report done.
+//!
+//! * [`thm_done_means_every_item_was_removed`]: for every sequence of items, the verdict is `Done` exactly when each item is `Gone` (the
+//!   delete succeeded, or the object was already gone): a failed listing, a failed delete and a refused key each keep the verdict from
+//!   `Done`, whatever order the items arrive in and however many there are.
+//! * Typed kinds: the verdict names the failing kind by rank (a failed listing, then a failed delete, then a refusal).
+//! * Liveness partner [`thm_a_clean_retry_completes`]: the tally starts empty on every call, so a failure in one purge does not poison the
+//!   next; a pass whose items are all `Gone` is `Done` (delete is idempotent, an absent object counts as gone). A retried purge completes
+//!   under axiom `E-s3-available` (the store eventually answers a whole pass without a fault); ranking: the objects still under the
+//!   prefix, which a pass that deletes any of them strictly lowers.
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_s4_purge_swallows` (today: failures are lost, the purge
+//! always reports done), `mut_purge_refuses_clean` (the liveness partner: a pass of only `Gone` items is not done).
+
+use vstd::prelude::*;
+
+verus! {
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    /// The object was deleted, or was already gone.
+    Gone,
+    /// A listing under a purge prefix failed.
+    ListFailed,
+    /// A delete failed (anything but not-found).
+    DeleteFailed,
+    /// The purge gate refused the key (it is a pack's).
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tally {
+    pub list_failed: bool,
+    pub delete_failed: bool,
+    pub refused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing under the prefixes remains: report done.
+    Done,
+    /// A listing failed: objects may remain unseen.
+    ListFailed,
+    /// A delete failed: objects remain.
+    DeleteFailed,
+    /// A key was refused: an object remains by the gate's decision.
+    Refused,
+}
+
+pub open spec fn empty_spec() -> Tally {
+    Tally { list_failed: false, delete_failed: false, refused: false }
+}
+
+#[cfg(not(feature = "mut_s4_purge_swallows"))]
+pub open spec fn step_spec(t: Tally, i: Item) -> Tally {
+    match i {
+        Item::Gone => t,
+        Item::ListFailed => Tally { list_failed: true, ..t },
+        Item::DeleteFailed => Tally { delete_failed: true, ..t },
+        Item::Refused => Tally { refused: true, ..t },
+    }
+}
+
+/// Mutation (today): a failed listing, a failed delete and a refusal are logged and lost.
+#[cfg(feature = "mut_s4_purge_swallows")]
+pub open spec fn step_spec(t: Tally, i: Item) -> Tally {
+    t
+}
+
+#[cfg(not(feature = "mut_purge_refuses_clean"))]
+pub open spec fn verdict_spec(t: Tally) -> Verdict {
+    if t.list_failed {
+        Verdict::ListFailed
+    } else if t.delete_failed {
+        Verdict::DeleteFailed
+    } else if t.refused {
+        Verdict::Refused
+    } else {
+        Verdict::Done
+    }
+}
+
+/// Mutation: a pass that found nothing wrong is not done.
+#[cfg(feature = "mut_purge_refuses_clean")]
+pub open spec fn verdict_spec(t: Tally) -> Verdict {
+    if t.list_failed {
+        Verdict::ListFailed
+    } else {
+        Verdict::DeleteFailed
+    }
+}
+
+pub fn tally_empty() -> (r: Tally)
+    ensures
+        r == empty_spec(),
+{
+    Tally { list_failed: false, delete_failed: false, refused: false }
+}
+
+pub fn tally_step(t: Tally, i: Item) -> (r: Tally)
+    ensures
+        r == step_spec(t, i),
+{
+    #[cfg(not(feature = "mut_s4_purge_swallows"))]
+    {
+        match i {
+            Item::Gone => t,
+            Item::ListFailed => Tally { list_failed: true, ..t },
+            Item::DeleteFailed => Tally { delete_failed: true, ..t },
+            Item::Refused => Tally { refused: true, ..t },
+        }
+    }
+    #[cfg(feature = "mut_s4_purge_swallows")]
+    {
+        t
+    }
+}
+
+pub fn purge_verdict(t: Tally) -> (r: Verdict)
+    ensures
+        r == verdict_spec(t),
+{
+    #[cfg(not(feature = "mut_purge_refuses_clean"))]
+    {
+        if t.list_failed {
+            Verdict::ListFailed
+        } else if t.delete_failed {
+            Verdict::DeleteFailed
+        } else if t.refused {
+            Verdict::Refused
+        } else {
+            Verdict::Done
+        }
+    }
+    #[cfg(feature = "mut_purge_refuses_clean")]
+    {
+        if t.list_failed { Verdict::ListFailed } else { Verdict::DeleteFailed }
+    }
+}
+
+/// The tally after folding `items` in order from the empty tally.
+pub open spec fn tally_of(items: Seq<Item>) -> Tally
+    decreases items.len(),
+{
+    if items.len() == 0 {
+        empty_spec()
+    } else {
+        step_spec(tally_of(items.drop_last()), items.last())
+    }
+}
+
+pub open spec fn occurs(items: Seq<Item>, x: Item) -> bool {
+    exists|k: int| 0 <= k < items.len() && items[k] == x
+}
+
+pub open spec fn absent(items: Seq<Item>, x: Item) -> bool {
+    !occurs(items, x)
+}
+
+/// A tally records exactly the failures among the items folded into it.
+pub open spec fn tally_inv(t: Tally, items: Seq<Item>) -> bool {
+    &&& t.list_failed <==> occurs(items, Item::ListFailed)
+    &&& t.delete_failed <==> occurs(items, Item::DeleteFailed)
+    &&& t.refused <==> occurs(items, Item::Refused)
+}
+
+proof fn lemma_has_extends(items: Seq<Item>, x: Item)
+    requires
+        items.len() > 0,
+    ensures
+        occurs(items, x) <==> (occurs(items.drop_last(), x) || items.last() == x),
+{
+    let init = items.drop_last();
+    if occurs(items, x) && items.last() != x {
+        let k = choose|k: int| 0 <= k < items.len() && items[k] == x;
+        assert(k < init.len());
+        assert(init[k] == x);
+    }
+    if occurs(init, x) {
+        let k = choose|k: int| 0 <= k < init.len() && init[k] == x;
+        assert(items[k] == x);
+    }
+    if items.last() == x {
+        assert(items[items.len() - 1] == x);
+    }
+}
+
+proof fn lemma_the_tally_records_every_failure(items: Seq<Item>)
+    ensures
+        tally_inv(tally_of(items), items),
+    decreases items.len(),
+{
+    if items.len() > 0 {
+        let init = items.drop_last();
+        lemma_the_tally_records_every_failure(init);
+        lemma_has_extends(items, Item::ListFailed);
+        lemma_has_extends(items, Item::DeleteFailed);
+        lemma_has_extends(items, Item::Refused);
+    }
+}
+
+/// The row's whole text: the purge reports done exactly when every item it met was removed (deleted or already gone); no failed listing,
+/// failed delete or refused key is reported as done.
+pub proof fn thm_done_means_every_item_was_removed(items: Seq<Item>)
+    ensures
+        verdict_spec(tally_of(items)) is Done <==> forall|k: int| 0 <= k < items.len() ==> #[trigger] items[k] == Item::Gone,
+{
+    lemma_the_tally_records_every_failure(items);
+    let t = tally_of(items);
+    if verdict_spec(t) is Done {
+        assert forall|k: int| 0 <= k < items.len() implies #[trigger] items[k] == Item::Gone by {
+            match items[k] {
+                Item::Gone => {},
+                Item::ListFailed => { assert(occurs(items, Item::ListFailed)); },
+                Item::DeleteFailed => { assert(occurs(items, Item::DeleteFailed)); },
+                Item::Refused => { assert(occurs(items, Item::Refused)); },
+            }
+        }
+    }
+    if forall|k: int| 0 <= k < items.len() ==> #[trigger] items[k] == Item::Gone {
+        assert(absent(items, Item::ListFailed));
+        assert(absent(items, Item::DeleteFailed));
+        assert(absent(items, Item::Refused));
+    }
+}
+
+/// Liveness partner: a pass whose every item is `Gone` is done, whatever came before it (the tally starts empty), and the empty pass is
+/// done.
+pub proof fn thm_a_clean_retry_completes(items: Seq<Item>)
+    requires
+        forall|k: int| 0 <= k < items.len() ==> #[trigger] items[k] == Item::Gone,
+    ensures
+        verdict_spec(tally_of(items)) is Done,
+        verdict_spec(empty_spec()) is Done,
+{
+    thm_done_means_every_item_was_removed(items);
+    assert(tally_of(Seq::<Item>::empty()) == empty_spec());
+}
+
+} // verus!
