@@ -893,6 +893,13 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     let _ = response_tx.send(Response::Shutdown).await;
                     return Ok(());
                 }
+                // The export was torn down (detach, purge, resize): end the session so it drops its handler, and with it its reference to the
+                // cache. Without this a connected client keeps the cache alive past the teardown and the detach is owed forever.
+                _ = handler.closed().cancelled() => {
+                    debug!("NBD export '{}' closed; ending the session", export_name);
+                    let _ = response_tx.send(Response::Shutdown).await;
+                    return Ok(());
+                }
                 result = reader.read_exact(&mut request_buf) => {
                     match result {
                         Ok(_) => {}

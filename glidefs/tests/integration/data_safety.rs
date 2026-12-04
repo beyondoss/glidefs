@@ -2256,6 +2256,7 @@ async fn test_cold_wake_stress_concurrent_writes() {
 
         // Drain to S3
         router1.drain_export("vol1").await.unwrap();
+        drop(handler);
         router1.shutdown().await.unwrap();
         drop(cache_dir1);
 
@@ -2314,6 +2315,7 @@ async fn test_cold_wake_stress_concurrent_writes() {
             }
         }
 
+        drop(handler2);
         router2.shutdown().await.unwrap();
 
         assert!(
@@ -2598,6 +2600,7 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
 
         // Drain to S3.
         router1.drain_export("vol").await.unwrap();
+        drop(handler1);
         router1.shutdown().await.unwrap();
         drop(cache_dir1);
 
@@ -2721,6 +2724,7 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
             }
         }
 
+        drop(handler2);
         router2.shutdown().await.unwrap();
 
         assert!(

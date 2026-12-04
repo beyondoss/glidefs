@@ -3047,7 +3047,7 @@ async fn soak_fork_chain_churn() {
     let mut kept = Vec::new();
     for (i, (name, model)) in models.iter().enumerate() {
         if i % 2 == 1 {
-            server.router.remove_export(name, true).await.unwrap();
+            server.router.purge_export(name, 0, 0).await.unwrap();
             deleted.push(name.clone());
         } else {
             kept.push((name.clone(), model.clone()));

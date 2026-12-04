@@ -183,7 +183,7 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
 impl From<object_store::Error> for ContentStoreError {
     fn from(e: object_store::Error) -> Self {
         match e {
-            e @ object_store::Error::Precondition { .. } => Self::PreconditionFailed(e),
+            e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => Self::PreconditionFailed(e),
             e => Self::ObjectStore(e),
         }
     }
@@ -317,6 +317,17 @@ impl ContentStore {
         let etag = self.put_manifest(name, data, expected_etag).await?;
         self.end_publish(ticket, &named).await;
         Ok(etag)
+    }
+
+    /// Create a manifest only if none exists (`PutMode::Create`): [`ContentStoreError::PreconditionFailed`] when one does. A purge claims a volume
+    /// that has no manifest this way, so an attach that created one first makes the claim fail.
+    pub async fn put_manifest_if_absent(&self, name: &str, data: Vec<u8>) -> Result<Option<String>, ContentStoreError> {
+        self.check_circuit()?;
+        let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        let path = ObjectPath::from(key);
+        let result = self.object_store.put_opts(&path, PutPayload::from(data), PutOptions::from(PutMode::Create)).await;
+        self.record_s3_result(&result);
+        Ok(result?.e_tag)
     }
 
     /// Delete a manifest from S3 (idempotent). `db` is the store's `db_path`: the key passes `glidefs_kernels::purge_gate::purge_gate` first, which

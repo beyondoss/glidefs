@@ -362,7 +362,7 @@ async fn test_purge_export_deletes_snapshots() {
     assert!(!cs.list_snapshots("vm1").await.unwrap().is_empty());
 
     // Remove with purge
-    router.remove_export("vm1", true).await.unwrap();
+    router.purge_export("vm1", 0, 0).await.unwrap();
 
     // Snapshots should be gone
     assert!(cs.list_snapshots("vm1").await.unwrap().is_empty());
@@ -439,14 +439,14 @@ async fn test_purge_deletes_snapshot_index_entries() {
     assert_eq!(index_keys(&s3).await.len(), 6, "two entries per export");
 
     // Attached purge removes exactly vm1's entries; vm10 and vm2 are untouched.
-    router.remove_export("vm1", true).await.unwrap();
+    router.purge_export("vm1", 0, 0).await.unwrap();
     let keys = index_keys(&s3).await;
     assert!(keys.iter().all(|k| !k.starts_with("vm1@")), "vm1 entries remain: {keys:?}");
     assert_eq!(keys.len(), 4, "siblings keep their entries: {keys:?}");
 
     // Detached (removed without purge, then purged) takes the other path.
-    router.remove_export("vm10", false).await.unwrap();
-    router.remove_export("vm10", true).await.unwrap();
+    router.detach_export("vm10").await.unwrap();
+    router.purge_export("vm10", 0, 0).await.unwrap();
     let keys = index_keys(&s3).await;
     assert!(keys.iter().all(|k| !k.starts_with("vm10@")), "vm10 entries remain: {keys:?}");
     assert_eq!(keys.len(), 2, "vm2 keeps its entries: {keys:?}");
@@ -455,8 +455,8 @@ async fn test_purge_deletes_snapshot_index_entries() {
     // and purging again is a no-op success.
     let orphan = object_store::path::Path::from("test/index/snapshots/vm1@9.json");
     s3.put(&orphan, bytes::Bytes::from_static(b"{}").into()).await.unwrap();
-    router.remove_export("vm1", true).await.unwrap();
-    router.remove_export("vm1", true).await.unwrap();
+    router.purge_export("vm1", 0, 0).await.unwrap();
+    router.purge_export("vm1", 0, 0).await.unwrap();
     let keys = index_keys(&s3).await;
     assert_eq!(keys.len(), 2, "orphan swept, vm2 untouched: {keys:?}");
 }
@@ -636,7 +636,7 @@ async fn test_remove_without_purge_preserves_snapshots() {
     assert_eq!(cs.list_snapshots("vm1").await.unwrap().len(), 1);
 
     // Remove WITHOUT purge
-    router.remove_export("vm1", false).await.unwrap();
+    router.detach_export("vm1").await.unwrap();
 
     // Snapshots should still be in S3
     assert_eq!(
@@ -1612,7 +1612,8 @@ async fn test_fork_parent_deleted_child_survives() {
     router.drain_export("child").await.unwrap();
 
     // Delete parent from router (not purge — leave S3 data for child's inherited packs)
-    router.remove_export("parent", false).await.unwrap();
+    drop(parent);
+    router.detach_export("parent").await.unwrap();
     assert!(router.get_handler("parent").await.is_none());
 
     // Cold-wake child on a fresh router (simulates restart without parent)
