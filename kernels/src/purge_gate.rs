@@ -127,7 +127,7 @@ proof fn not_pack_by_first_slash(db: Seq<u8>, key: Seq<u8>, start: int, i: int, 
 }
 
 /// Whether `s[pos..]` begins with the `lit` (all of it inside `s`).
-fn matches_at(s: &[u8], pos: usize, lit: &[u8]) -> (r: bool)
+pub fn matches_at(s: &[u8], pos: usize, lit: &[u8]) -> (r: bool)
     requires
         pos <= s.len(),
     ensures

@@ -1,5 +1,6 @@
 use futures::StreamExt;
-use object_store::{Error, ObjectStore, PutMode, PutOptions, path::Path};
+use glidefs_kernels::store_probe::{ProbeState, Reply, Step, probe_step};
+use object_store::{Error, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
 use std::sync::Arc;
 use std::time::Duration;
 const TEST_FILE_PREFIX: &str = ".glidefs_compatibility_test_";
@@ -42,8 +43,21 @@ pub async fn wait_for_if_match_support(
     }
 }
 
-/// One compatibility check: does the provider support conditional writes
-/// (`PutMode::Create`), which GlideFS's fencing requires?
+/// What the store said to a conditional write, as `store_probe` reads it.
+fn reply_of(result: &Result<object_store::PutResult, Error>, rejection: fn(&Error) -> bool) -> Reply {
+    match result {
+        Ok(_) => Reply::Accepted,
+        Err(e) if rejection(e) => Reply::Rejected,
+        Err(Error::NotImplemented) => Reply::NotImplemented,
+        Err(e) => {
+            let error_str = e.to_string().to_lowercase();
+            if error_str.contains("501") || error_str.contains("not implemented") { Reply::NotImplemented } else { Reply::Unreachable }
+        }
+    }
+}
+
+/// One compatibility check: does the provider enforce both conditional writes GlideFS's fences use (axiom `E-s3-cond`: create-only and
+/// `If-Match` update)? `store_probe` decides each step from the store's reply.
 async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Result<(), CheckFailure> {
     // Clean up any old test files from previous runs (best effort)
     let prefix_path = Path::from(db_path).child(TEST_FILE_PREFIX);
@@ -57,47 +71,55 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
 
     tracing::info!("Checking storage provider compatibility (conditional writes for fencing)...");
 
-    object_store
+    let initial = object_store
         .put(&test_path, "initial".into())
         .await
         .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
 
-    let result = object_store
-        .put_opts(
-            &test_path,
-            "should_fail".into(),
-            PutOptions::from(PutMode::Create),
-        )
-        .await;
-
+    let outcome = run_probes(object_store, &test_path, initial.e_tag).await;
     let _ = object_store.delete(&test_path).await;
-
-    match result {
-        Err(Error::AlreadyExists { .. }) => {
+    match outcome {
+        Step::Pass => {
             tracing::info!("Storage provider compatibility check passed");
             Ok(())
         }
-        Ok(_) => Err(CheckFailure::Unsupported(anyhow::anyhow!(
-            "Storage provider does not support conditional writes. \
-            PutMode::Create succeeded when it should have failed. \
+        Step::Unsupported => Err(CheckFailure::Unsupported(anyhow::anyhow!(
+            "Storage provider does not enforce conditional writes (create-only and If-Match update). \
             This feature is required for fencing in GlideFS."
         ))),
-        Err(Error::NotImplemented) => Err(CheckFailure::Unsupported(anyhow::anyhow!(
-            "Storage provider does not support conditional writes (PutMode::Create). \
-            This feature is required for fencing in GlideFS."
-        ))),
-        Err(e) => {
-            let error_str = e.to_string().to_lowercase();
-            if error_str.contains("501") || error_str.contains("not implemented") {
-                Err(CheckFailure::Unsupported(anyhow::anyhow!(
-                    "Storage provider does not support conditional writes. \
-                    This feature is required for fencing in GlideFS.\n\n{e}"
-                )))
-            } else {
-                Err(CheckFailure::Unreachable(anyhow::anyhow!(
-                    "Storage provider precondition check failed: {e}"
-                )))
+        Step::Retry | Step::Continue(_) => {
+            Err(CheckFailure::Unreachable(anyhow::anyhow!("Storage provider conditional-write probe got no usable answer")))
+        }
+    }
+}
+
+/// Drive `store_probe` to a terminal step against the scratch object holding `etag`.
+async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Option<String>) -> Step {
+    let mut state = ProbeState::NeedCreate;
+    loop {
+        let reply = match state {
+            ProbeState::NeedCreate => {
+                let r = object_store.put_opts(path, "should_fail".into(), PutOptions::from(PutMode::Create)).await;
+                reply_of(&r, |e| matches!(e, Error::AlreadyExists { .. }))
             }
+            ProbeState::NeedStale => {
+                let update = PutMode::Update(UpdateVersion { e_tag: Some("glidefs-probe-stale-etag".into()), version: None });
+                let r = object_store.put_opts(path, "should_fail".into(), PutOptions::from(update)).await;
+                reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
+            }
+            ProbeState::NeedMatch => match &etag {
+                // A store that returns no ETag cannot serve an If-Match update.
+                None => Reply::NotImplemented,
+                Some(tag) => {
+                    let update = PutMode::Update(UpdateVersion { e_tag: Some(tag.clone()), version: None });
+                    let r = object_store.put_opts(path, "updated".into(), PutOptions::from(update)).await;
+                    reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
+                }
+            },
+        };
+        match probe_step(state, reply) {
+            Step::Continue(next) => state = next,
+            terminal => return terminal,
         }
     }
 }
@@ -116,11 +138,17 @@ mod tests {
         inner: InMemory,
         unreachable_puts: AtomicU32,
         conditional_writes: bool,
+        /// Enforces `PutMode::Create` but ignores `If-Match` updates (the update then overwrites).
+        ignores_if_match: bool,
     }
 
     impl Flaky {
         fn store(unreachable_puts: u32, conditional_writes: bool) -> Arc<dyn ObjectStore> {
-            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(unreachable_puts), conditional_writes })
+            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(unreachable_puts), conditional_writes, ignores_if_match: false })
+        }
+
+        fn create_only() -> Arc<dyn ObjectStore> {
+            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(0), conditional_writes: true, ignores_if_match: true })
         }
     }
 
@@ -138,7 +166,11 @@ mod tests {
                 self.unreachable_puts.store(left - 1, Ordering::SeqCst);
                 return Err(Error::Generic { store: "Flaky", source: "dns error: Temporary failure in name resolution".into() });
             }
-            let opts = if self.conditional_writes { opts } else { PutOptions::default() };
+            let opts = match &opts.mode {
+                PutMode::Update(_) if self.ignores_if_match => PutOptions::default(),
+                _ if !self.conditional_writes => PutOptions::default(),
+                _ => opts,
+            };
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
@@ -187,7 +219,7 @@ mod tests {
         let result =
             tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, "unsupported", QUICK, QUICK)).await;
         assert!(
-            matches!(&result, Ok(Err(e)) if e.to_string().contains("does not support conditional writes")),
+            matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "an unsupported provider must fail at once, without waiting: {result:?}"
         );
     }
@@ -215,5 +247,17 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 0, "test files should be cleaned up");
+    }
+
+    /// `store_probe` (axiom `E-s3-cond`): a store that enforces create-only writes but ignores `If-Match` is refused at once (the old probe
+    /// passed it, and the manifest fence then never fenced).
+    #[tokio::test]
+    async fn a_store_that_ignores_if_match_is_refused() {
+        let store = Flaky::create_only();
+        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, "ifmatch", QUICK, QUICK)).await;
+        assert!(
+            matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
+            "a store that ignores If-Match must fail startup at once: {result:?}"
+        );
     }
 }
