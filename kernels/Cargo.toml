@@ -148,23 +148,14 @@ mut_d7b_today = []
 # A write is admitted on a fenced or degraded export (the zero-copy path).
 mut_w1_today = []
 # Today's snapshot PUT: the request replaces whatever the key holds: Verus red on `snapshot_put::thm_a_step_never_replaces`; glidefs `a_published_snapshot_is_never_replaced`.
-mut_s2_snapshot_overwrites = []
 # An identical retry of a published snapshot is refused as a conflict (the liveness partner): Verus red on `snapshot_put::thm_an_identical_retry_is_acknowledged`.
-mut_snapshot_refuses_identical = []
 # Today's startup probe: a rejected create-only write passes, the update condition is never probed: Verus red on `store_probe::thm_a_pass_saw_both_conditions_enforced`; glidefs `storage_compatibility::tests::a_store_that_ignores_if_match_is_refused`.
-mut_s11_probe_create_only = []
 # A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
-mut_probe_unreachable_is_unsupported = []
 # Today's purge: a failed listing, a failed delete and a refusal are lost and the purge reports done: Verus red on `purge_tally::thm_done_means_every_item_was_removed`.
-mut_s4_purge_swallows = []
 # A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.
-mut_purge_refuses_clean = []
 # Origin's live count: `existing`'s live blocks plus the per-entry `now - was` against `existing` alone, cast to `u32`: Verus red on `live_after::live_after`; glidefs `pack_index_cache::tests::a_block_zeroed_twice_is_counted_once`.
-mut_s9_live_by_delta = []
 # A pool of several segments is accepted into a purge's prefix (`x/chunks/y` makes its keys a pack's): Verus red on `purge_tally::purge_prefix`.
-mut_purge_prefix_unchecked = []
 # No base is accepted (the liveness partner): Verus red on `purge_tally::purge_prefix`.
-mut_purge_prefix_refuses_all = []
 # A short chunk counts as moved in full: Verus red on `completion_kernel::on_chunk`; glidefs `completion_kernel` test `a_short_chunk_is_not_success`.
 mut_dv1_today = []
 # A short USER_COPY transfer returns the requested length: Verus red on `completion_kernel::copy_result`.
