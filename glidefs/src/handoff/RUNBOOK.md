@@ -73,7 +73,7 @@ Recovery options:
 
 ## Symptom: VM I/O EBUSY errors during handoff
 
-`BlockHandler::freeze()` was wired to return EBUSY on writes during the handoff freeze window. This was intentionally **removed** in the current build because EBUSY exposes the handoff to guests. The `frozen` AtomicBool is now metadata-only (used for the `is_frozen()` check, not for gating writes).
+The handler's write gate (`handoff/gate.rs`) gates writes during the handoff freeze window, but a refused write is **held**, not failed: EBUSY would expose the handoff to guests. A held write runs when the gate reopens (an aborted or revived handoff), or is cancelled when the predecessor hands the device over and the kernel requeues it for the successor.
 
 If you see EBUSY during a handoff today, it's either from:
 - A different code path (not handoff) returning EBUSY.

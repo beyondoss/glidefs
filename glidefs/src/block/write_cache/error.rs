@@ -12,6 +12,10 @@ pub enum CacheError {
     #[error("Cache not ready for I/O operations")]
     NotReady,
 
+    /// A handoff froze the flush gate: nothing PUTs to the store until the handoff ends (`handoff_phase::flush_enter`).
+    #[error("a handoff is in progress; the store is not written")]
+    HandoffInProgress,
+
     #[allow(dead_code)]
     #[error("Cache is shutting down")]
     ShuttingDown,

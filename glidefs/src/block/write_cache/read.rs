@@ -34,16 +34,14 @@ enum BlockLocation {
 /// Source of data for a single chunk in a read plan.
 ///
 /// Used by the ublk zero-copy path to determine how to fill each chunk
-/// of a read request without going through an intermediate buffer.
+/// of a read request without going through an intermediate buffer. A plan never names a position in the
+/// data file (it would go stale across a flush rotation): every entry owns its bytes or is zeros, so
+/// the plan is valid under any rotation gate the caller takes after resolving it.
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 pub enum ChunkSource {
     /// Block is all zeros — kernel can `READ_FIXED` from `/dev/zero` (or
     /// equivalent) into the bio.
     Zero,
-    /// Block data lives on the local cache SSD at `file_offset` in the data
-    /// file. Caller issues `IORING_OP_READ_FIXED` against the current data
-    /// file fd directly into the bio — no userspace copy.
-    LocalSsd { file_offset: u64 },
     /// Block data already in memory (clean cache or S3 fetch) — memcpy to
     /// destination via a userspace bounce. Cold path; not hot-path eligible.
     InMemory(Bytes),

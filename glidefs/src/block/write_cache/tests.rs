@@ -2694,7 +2694,7 @@ async fn zc_promote_bails_on_inflight_materialization() {
     // Take a materialization claim: block 0 NP → CLEAN + held promote claim.
     let claim = h
         .cache
-        .claim_block_for_materialization(0)
+        .claim_block_for_materialization_leaked(0)
         .expect("claim should win on a NOT_PRESENT block");
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::CLEAN);
 
@@ -2736,7 +2736,7 @@ async fn uc_write_eviction_check_bails_on_inflight_materialization() {
 
     let claim = h
         .cache
-        .claim_block_for_materialization(0)
+        .claim_block_for_materialization_leaked(0)
         .expect("claim should win on a NOT_PRESENT block");
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::CLEAN);
 
@@ -2765,7 +2765,7 @@ async fn write_materialized_aborts_on_stolen_claim() {
 
     let claim = h
         .cache
-        .claim_block_for_materialization(0)
+        .claim_block_for_materialization_leaked(0)
         .expect("claim should win on a NOT_PRESENT block");
 
     // Steal: a guest write commits while our "fetch" is in flight — the
@@ -2791,7 +2791,7 @@ async fn write_materialized_aborts_on_stolen_claim() {
     // Control: an unstolen claim lands normally.
     let claim2 = h
         .cache
-        .claim_block_for_materialization(1)
+        .claim_block_for_materialization_leaked(1)
         .expect("claim should win on a NOT_PRESENT block");
     let landed = h
         .cache
@@ -2821,7 +2821,7 @@ async fn write_materialized_aborts_when_block_was_reclaimed() {
     // Writer M claims block 0 for materialization and starts a (slow) fetch.
     let claim = h
         .cache
-        .claim_block_for_materialization(0)
+        .claim_block_for_materialization_leaked(0)
         .expect("claim should win on a NOT_PRESENT block");
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::CLEAN);
 
@@ -4185,7 +4185,7 @@ async fn plain_writer_takes_over_a_stale_materialization_claim() {
 
     let claim = h
         .cache
-        .claim_block_for_materialization(0)
+        .claim_block_for_materialization_leaked(0)
         .expect("block 0 is not present");
     // Straggler guest write commits the CLEAN block; a flush rotates it.
     h.cache.write(0, &[0x22; 4096]).unwrap();

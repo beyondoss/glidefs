@@ -1,0 +1,128 @@
+//! The device-I/O kernels called as production calls them: each test is red under the mutant its name says
+//! (`cargo test -p glidefs-kernels --features mut_x --test device_kernels`).
+
+use glidefs_kernels::backfill_kernel::{Probe, Wait, clean_wait, needs_backfill};
+use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
+use glidefs_kernels::ublk_ctrl_kernel::{Add, Ctrl, Scan, add_verdict, ctrl_verdict, scan_verdict};
+
+const QUIESCED: u32 = 2;
+
+#[test]
+fn dv1_a_short_chunk_is_not_success() {
+    // A 128 KiB read in two chunks; the second CQE moved 4 KiB of 64 KiB.
+    let io = on_chunk(start(131072), 65536, 65536);
+    let io = on_chunk(io, 65536, 4096);
+    assert_eq!(finish(io), NEG_EIO);
+}
+
+#[test]
+fn dv1_a_failed_chunk_keeps_its_error_and_a_full_io_completes() {
+    let io = on_chunk(start(8192), 4096, -28);
+    let io = on_chunk(io, 4096, 4096);
+    assert_eq!(finish(io), -28);
+    let io = on_chunk(on_chunk(start(8192), 4096, 4096), 4096, 4096);
+    assert_eq!(finish(io), 8192);
+    // Chunks that do not cover the request are a failed I/O.
+    assert_eq!(finish(on_chunk(start(8192), 4096, 4096)), NEG_EIO);
+}
+
+#[test]
+fn dv3_a_short_user_copy_is_not_success() {
+    assert_eq!(copy_result(4096, 512), NEG_EIO);
+    assert_eq!(copy_result(4096, 4096), 4096);
+    assert_eq!(copy_result(4096, -5), -5);
+}
+
+#[test]
+fn dv7_an_error_read_reply_carries_no_payload() {
+    let r = read_reply(5, 4096, 0);
+    assert_eq!((r.error, r.payload), (5, 0));
+    let r = read_reply(0, 4096, 4096);
+    assert_eq!((r.error, r.payload), (0, 4096));
+    let r = read_reply(0, 4096, 100);
+    assert_eq!((r.error, r.payload), (5, 0));
+}
+
+#[test]
+fn dv6_a_worker_that_did_not_shut_down_reports_failure() {
+    assert_eq!(exit_result(Exit::Shutdown), 0);
+    assert!(exit_result(Exit::RingError) < 0);
+    assert!(exit_result(Exit::Panicked) < 0);
+}
+
+#[test]
+fn dv4_a_device_recorded_for_another_export_is_not_recovered() {
+    assert_eq!(add_verdict(b"glidefs", QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Recover);
+    assert_eq!(add_verdict(b"glidefs", QUIESCED, Some(b"vol-b"), b"vol-a"), Add::Register);
+    assert_eq!(add_verdict(b"glidefs", QUIESCED, None, b"vol-a"), Add::Register);
+    assert_eq!(add_verdict(b"other", QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Register);
+    assert_eq!(add_verdict(b"glidefs", 1, Some(b"vol-a"), b"vol-a"), Add::Register);
+}
+
+#[test]
+fn the_scan_never_touches_a_foreign_or_serving_device() {
+    assert_eq!(scan_verdict(b"loop-ublk", QUIESCED, false, false), Scan::Skip);
+    assert_eq!(scan_verdict(b"glidefs", 1, true, false), Scan::Skip);
+    assert_eq!(scan_verdict(b"glidefs", QUIESCED, false, false), Scan::Kill);
+    assert_eq!(scan_verdict(b"glidefs", QUIESCED, true, true), Scan::Skip);
+    assert_eq!(scan_verdict(b"none", QUIESCED, true, false), Scan::Recover);
+}
+
+#[test]
+fn dv10_busy_is_never_success() {
+    assert_eq!(ctrl_verdict(0, 0, 0), Ctrl::Done);
+    assert_eq!(ctrl_verdict(-16, 0, 0), Ctrl::Failed);
+    assert_eq!(ctrl_verdict(-16, 100, 30_000), Ctrl::Retry);
+    assert_eq!(ctrl_verdict(-16, 30_000, 30_000), Ctrl::Failed);
+}
+
+#[test]
+fn dv12_a_pack_that_names_the_block_is_backfilled() {
+    assert!(needs_backfill(&[Probe::Lacks, Probe::Names]));
+    assert!(needs_backfill(&[Probe::Names, Probe::Lacks]));
+    assert!(needs_backfill(&[Probe::Uncached]));
+    assert!(!needs_backfill(&[Probe::Lacks, Probe::Lacks]));
+    assert!(!needs_backfill(&[]));
+}
+
+#[test]
+fn dv11_a_write_never_proceeds_past_a_clean_block() {
+    // Well past 5 s of 50 us looks.
+    for _ in 0..300_000 {
+        assert_eq!(clean_wait(true), Wait::Again);
+    }
+    assert_eq!(clean_wait(false), Wait::Proceed);
+}
+
+#[test]
+fn dv13_a_session_is_not_aborted_while_its_drain_has_budget() {
+    assert_eq!(session_stop(false, 0, 60_000), Stop::Again);
+    assert_eq!(session_stop(true, 10, 60_000), Stop::Joined);
+    assert_eq!(session_stop(false, 60_000, 60_000), Stop::Abort);
+    // A disconnect that never reached the session has no drain to wait for.
+    assert_eq!(session_stop(false, 0, 0), Stop::Abort);
+}
+
+#[test]
+fn dv14_a_failed_zc_write_gives_its_claims_back() {
+    use glidefs_kernels::claim_kernel::{Fate, zc_write_fate};
+    assert_eq!(zc_write_fate(-5), Fate::Release);
+    assert_eq!(zc_write_fate(-28), Fate::Release);
+    assert_eq!(zc_write_fate(4096), Fate::Keep);
+}
+
+#[test]
+fn dv15_a_failed_cache_write_gives_its_claims_back() {
+    use glidefs_kernels::claim_kernel::{Fate, cache_write_fate};
+    assert_eq!(cache_write_fate(0, 4096), Fate::Release);
+    assert_eq!(cache_write_fate(512, 4096), Fate::Release);
+    assert_eq!(cache_write_fate(4096, 4096), Fate::Keep);
+}
+
+#[test]
+fn a_release_gives_back_only_its_own_claim() {
+    use glidefs_kernels::claim_kernel::{Release, release_verdict};
+    assert_eq!(release_verdict(Some(7), 7), Release::Yes);
+    assert_eq!(release_verdict(Some(8), 7), Release::No);
+    assert_eq!(release_verdict(None, 7), Release::No);
+}

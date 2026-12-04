@@ -475,6 +475,7 @@ async fn test_resize_export_preserves_data() {
     }
 
     // Resize from 10MB (0.01 GB) to 20MB (0.02 GB)
+    drop(handler);
     router.resize_export("vm1", 0.02).await.unwrap();
 
     // Export should have the new size
@@ -617,7 +618,7 @@ async fn test_promote_export_already_readwrite() {
         .unwrap();
 
     // Promote should succeed (idempotent no-op)
-    let result = router.promote_export("vm1").await;
+    let result = router.promote_export("vm1", 0, 0).await;
     assert!(
         result.is_ok(),
         "promote on already-writable export should succeed: {:?}",
@@ -643,7 +644,7 @@ async fn test_promote_export_not_found() {
         .await
         .unwrap();
 
-    let result = router.promote_export("nonexistent").await;
+    let result = router.promote_export("nonexistent", 0, 0).await;
     assert!(result.is_err(), "promote on missing export should fail");
     let err = result.unwrap_err().to_string();
     assert!(
