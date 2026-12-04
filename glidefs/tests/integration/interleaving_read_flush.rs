@@ -387,7 +387,7 @@ async fn wf10_crc_prepass_skips_clean_blocks() {
     assert_eq!(cache.block_state(1), 1); // CLEAN (untouched)
 }
 
-/// Stateright-derived: writer at BeforeCas while flush is rotating.
+/// Writer at BeforeCas while flush is rotating.
 /// The writer's CAS targets NP→CLEAN. The flush's rotation targets
 /// DIRTY→SYNCING. They can't conflict on the same block, but verify
 /// the writer retries correctly when the block state changed.
