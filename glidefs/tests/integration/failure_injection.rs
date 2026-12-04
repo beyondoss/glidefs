@@ -238,7 +238,7 @@ async fn create_reader_from_manifest(
     Arc<SimpleBlockCache>,
     Arc<ExportMetrics>,
 ) {
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
 
     // Fetch VolumeManifest from S3
     let (manifest_bytes, _etag) = content_store
