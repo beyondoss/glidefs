@@ -287,7 +287,6 @@ mod tests {
             device_name: "pull-test".to_string(),
             device_size,
             block_size: 4096,
-            wal_sync: false,
         })
         .unwrap()
         .skip_recovery_for_test();

@@ -376,7 +376,7 @@ pub async fn flush_scheduler(
                                 let _flush_guard = cache.flush_lock().lock().await;
                                 let mut last_err: Option<crate::block::write_cache::CacheError> = None;
                                 for attempt in 0..3u32 {
-                                    match cache.sync_manifest(&content_store, &volume_manifest).await {
+                                    match cache.sync_manifest_locked(&content_store, &volume_manifest).await {
                                         Ok(()) => {
                                             metrics.record_manifest_synced();
                                             last_err = None;
@@ -639,7 +639,6 @@ mod tests {
             device_name: "sched-test".to_string(),
             device_size: device_size(),
             block_size: 128 * 1024,
-            wal_sync: false,
         };
 
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -694,7 +693,6 @@ mod tests {
             device_name: "sched-backoff".to_string(),
             device_size: device_size(),
             block_size: 128 * 1024,
-            wal_sync: false,
         };
 
         let content_store = Arc::new(ContentStore::new(s3, "test"));
@@ -1311,7 +1309,6 @@ mod tests {
             device_name: "sched-backoff".to_string(),
             device_size: device_size(),
             block_size: 128 * 1024,
-            wal_sync: false,
         };
         let recovered = WriteCache::<Initializing>::open(config).unwrap();
         let recovered = recovered.skip_recovery_for_test();

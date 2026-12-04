@@ -250,7 +250,6 @@ async fn build_image(s3: Arc<InMemory>, name: &str, device_blocks: u64, blocks: 
         device_name: name.to_string(),
         device_size,
         block_size: BLOCK,
-        wal_sync: false,
     };
     let cache = WriteCache::open_fresh_active(cfg).expect("open fresh cache");
     let content_store = ContentStore::new(s3 as Arc<dyn ObjectStore>, "test");
@@ -301,7 +300,6 @@ async fn prewarm_index(
         device_name: name.to_string(),
         device_size,
         block_size: BLOCK,
-        wal_sync: false,
     };
     let cache = WriteCache::open_fresh_active(cfg).expect("open fresh reader");
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(256 * 1024 * 1024));
@@ -360,7 +358,6 @@ async fn read_blocks_content(
         device_name: name.to_string(),
         device_size,
         block_size: block_size as usize,
-        wal_sync: false,
     })
     .unwrap();
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -389,7 +386,6 @@ async fn build_image_from_contents(s3: Arc<InMemory>, name: &str, contents: &[Ve
         device_name: name.to_string(),
         device_size,
         block_size: BLOCK,
-        wal_sync: false,
     };
     let cache = WriteCache::open_fresh_active(cfg).expect("open fresh cache");
     let content_store = ContentStore::new(s3 as Arc<dyn ObjectStore>, "test");
@@ -487,7 +483,6 @@ async fn run_trial(
         device_name: name.to_string(),
         device_size,
         block_size: BLOCK,
-        wal_sync: false,
     };
     let cache = WriteCache::open_fresh_active(cfg).expect("open fresh reader");
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(256 * 1024 * 1024));
@@ -608,7 +603,6 @@ async fn run_trial_real(
         device_name: name.to_string(),
         device_size,
         block_size: block_size as usize,
-        wal_sync: false,
     };
     let cache = WriteCache::open_fresh_active(cfg).expect("open fresh reader");
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -664,7 +658,6 @@ async fn run_warm_parallel(
         device_name: name.to_string(),
         device_size,
         block_size: block_size as usize,
-        wal_sync: false,
     })
     .unwrap();
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -853,7 +846,6 @@ async fn prefetch_warm_real() {
         device_name: name.clone(),
         device_size,
         block_size: block_size as usize,
-        wal_sync: false,
     })
     .unwrap();
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -907,7 +899,6 @@ async fn prefetch_warm_real() {
             device_name: format!("{name}-base"),
             device_size,
             block_size: block_size as usize,
-            wal_sync: false,
         })
         .unwrap();
         let clean_a: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -926,7 +917,6 @@ async fn prefetch_warm_real() {
             device_name: format!("{name}-warm"),
             device_size,
             block_size: block_size as usize,
-            wal_sync: false,
         })
         .unwrap();
         let clean_b: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -1017,7 +1007,6 @@ async fn prefetch_precise_warm_real() {
             device_name: format!("{name}-rd"),
             device_size,
             block_size: block_size as usize,
-            wal_sync: false,
         })
         .unwrap();
         let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -1042,7 +1031,6 @@ async fn prefetch_precise_warm_real() {
             device_name: format!("{name}-precise"),
             device_size,
             block_size: block_size as usize,
-            wal_sync: false,
         })
         .unwrap();
         let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -1101,7 +1089,6 @@ async fn prefetch_precise_warm_real() {
                     device_name: format!("{name}-e2e"),
                     device_size,
                     block_size: block_size as usize,
-                    wal_sync: false,
                 })
                 .unwrap();
                 let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
@@ -1370,7 +1357,6 @@ async fn packs_are_positional_by_construction() {
         device_name: "compact".to_string(),
         device_size,
         block_size: BLOCK,
-        wal_sync: false,
     })
     .unwrap();
     let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");

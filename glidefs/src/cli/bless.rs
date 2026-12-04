@@ -329,7 +329,6 @@ pub async fn run_bless_oci(
         device_name: format!("bless-oci-{}", name),
         device_size,
         block_size: BLOCK_SIZE as usize,
-        wal_sync: false,
     };
 
     // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
@@ -609,7 +608,6 @@ pub async fn run_bless_oci_erofs(
         device_name: format!("bless-erofs-{}", name),
         device_size,
         block_size: BLOCK_SIZE as usize,
-        wal_sync: false,
     })?);
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
@@ -996,7 +994,6 @@ mod tests {
                 device_name: "erofs-bless-test".into(),
                 device_size,
                 block_size: BLOCK_SIZE as usize,
-                wal_sync: false,
             })
             .unwrap(),
         );
@@ -1056,7 +1053,7 @@ mod tests {
             WriteCache::open_fresh_active(WriteCacheConfig {
                 cache_dir: cold_temp.path().to_path_buf(),
                 device_name: "erofs-cold".into(),
-                device_size, block_size: BLOCK_SIZE as usize, wal_sync: false,
+                device_size, block_size: BLOCK_SIZE as usize,
             }).unwrap(),
         );
         let cold_clean: Arc<dyn BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));

@@ -102,7 +102,6 @@ async fn test_handler() -> (Arc<BlockHandler>, TempDir) {
         device_name: "bless-api-test".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -231,7 +230,6 @@ async fn create_test_router(
             block_size: 131_072, // 128 KB — matches bless default
             clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: 500,

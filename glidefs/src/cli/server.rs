@@ -151,7 +151,6 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             block_size: nbd_config.block_size(),
             clean_cache,
             pack_index_cache: Some(pack_index_cache),
-            wal_sync: nbd_config.wal_sync(),
             max_s3_uploads: nbd_config.max_s3_uploads(),
             max_s3_downloads: nbd_config.max_s3_downloads(),
             default_flush_threshold: nbd_config.flush_threshold(),

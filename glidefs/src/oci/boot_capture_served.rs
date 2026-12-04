@@ -235,7 +235,6 @@ async fn capture_once(
             device_name: format!("profile-{base_name}-{run}"),
             device_size,
             block_size: block_size as usize,
-            wal_sync: false,
         })
         .ok()?,
     );
