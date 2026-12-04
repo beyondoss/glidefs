@@ -74,6 +74,25 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
     })
 }
 
+/// Delete a bless scratch cache's manifest (idempotent). A failure is logged: the packs it names stay pinned until the next bless of the name
+/// or an operator deletes it, never a wrong answer.
+async fn drop_scratch_manifest(content_store: &ContentStore, db_path: &str, device_name: &str) {
+    if let Err(e) = content_store.delete_manifest(db_path, device_name).await {
+        tracing::warn!(device = %device_name, error = %e, "bless scratch manifest not removed");
+    }
+}
+
+/// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`).
+fn check_base_name(name: &str) -> Result<()> {
+    if !glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
+        anyhow::bail!(
+            "invalid base name {name:?}: 1-128 letters, digits, '-', '_' or '.', starting with a letter or digit, \
+             not ending in .boot-set, .boot-set.meta, .runspec or .hot-set"
+        );
+    }
+    Ok(())
+}
+
 /// Record the boot-set provenance (`.boot-set.meta`) + the run command
 /// (`.runspec`) so a later, decoupled `glidefs profile` can skip an unchanged
 /// base and reconstruct the entrypoint. Best-effort: never fails the bless.
@@ -115,23 +134,22 @@ async fn record_profile_sidecars(
 }
 
 /// Register a freshly-blessed base in the logical image index so it is forkable
-/// by `from: "image:<name>"` from any node (best-effort; the base bytes are
-/// already durable, a missing index entry is backfilled on the next bless).
+/// by `from: "image:<name>"` from any node. A failed write fails the bless.
 async fn register_image_index(
     object_store: &Arc<dyn object_store::ObjectStore>,
     db_path: &str,
     name: &str,
     s3_prefix: &str,
     manifest_key: &str,
-) {
+) -> Result<()> {
     let entry = crate::block::registry::ImageEntry {
         name: name.to_string(),
         pool: s3_prefix.to_string(),
         manifest: manifest_key.to_string(),
     };
-    if let Err(e) = crate::block::registry::put_image_entry(object_store, db_path, &entry).await {
-        tracing::warn!(image = %name, error = %e, "failed to write image index entry");
-    }
+    crate::block::registry::put_image_entry(object_store, db_path, &entry)
+        .await
+        .with_context(|| format!("image index entry for '{name}' not written (the base is published; re-run the bless to register it)"))
 }
 
 pub async fn run_bless(
@@ -140,6 +158,7 @@ pub async fn run_bless(
     s3_prefix: String,
     config_path: PathBuf,
 ) -> Result<()> {
+    check_base_name(&name)?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -188,7 +207,7 @@ pub async fn run_bless(
         .put_manifest(&manifest_key, volume_manifest.serialize()?, None)
         .await
         .context("Failed to upload manifest")?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
+    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     let elapsed = start.elapsed();
 
@@ -234,6 +253,7 @@ pub async fn run_bless_oci(
     profile: bool,
     config_path: PathBuf,
 ) -> Result<()> {
+    check_base_name(&name)?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -280,12 +300,12 @@ pub async fn run_bless_oci(
     // Minimum 64 MiB. The ×4 (vs ×3) covers the logical inflation from aligning
     // large files to the dedup block grid; that padding is holes/zeros which the
     // block store drops, so it costs address space, not stored bytes.
-    let total_compressed: u64 = resolved.layers.iter().map(|l| l.size as u64).sum();
+    let total_compressed: u64 = resolved.layers().iter().map(|l| l.size as u64).sum();
     let estimated = (total_compressed * 4).max(64 * 1024 * 1024);
     let device_size = estimated.next_power_of_two();
 
     info!(
-        layers = resolved.layers.len(),
+        layers = resolved.layers().len(),
         total_compressed,
         device_size,
         "estimated device size"
@@ -301,6 +321,9 @@ pub async fn run_bless_oci(
         block_size: BLOCK_SIZE as usize,
     };
 
+    // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
+    // failed bless must not pin the packs it uploaded.
+    let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
@@ -354,7 +377,7 @@ pub async fn run_bless_oci(
     // produces a byte-for-byte identical ext4 image every time. The UUID feeds
     // the superblock and the directory hash seed, so a random UUID would make
     // the whole pipeline non-reproducible.
-    let uuid = deterministic_uuid(&resolved.manifest_digest);
+    let uuid = deterministic_uuid(&resolved.manifest_digest());
     let ingest_opts = IngestOptions {
         writer_options: vec![
             WriterOption::MaximumDiskSize(device_size as i64),
@@ -382,10 +405,11 @@ pub async fn run_bless_oci(
         profile: profile && !block_capture,
         scratch: bless_scratch_dir(),
     };
-    let (_resolved, mut boot_blocks) = pull_image(
+    let (resolved, mut boot_blocks) = pull_image(
         &registry_client,
         &image,
         &Credentials::Anonymous,
+        resolved,
         Arc::clone(&handler),
         ingest_opts,
         Some(pull_boot),
@@ -396,25 +420,9 @@ pub async fn run_bless_oci(
     // --- Drain to S3 ---
     info!("draining to S3");
 
-    let max_drain_iterations = 100;
-    let mut drained = false;
-    for i in 0..max_drain_iterations {
-        let stats = cache
-            .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-            .await
-            .map_err(|e| anyhow::anyhow!("flush failed: {e}"))?;
-        if stats.blocks_claimed == 0 {
-            info!(iterations = i + 1, "drain complete");
-            drained = true;
-            break;
-        }
-    }
-    if !drained {
-        anyhow::bail!(
-            "drain did not converge after {max_drain_iterations} iterations — \
-             cache still has dirty blocks, refusing to upload incomplete manifest"
-        );
-    }
+    crate::block::router::ExportRouter::drain_for_bless(&name, &cache, &content_store, &pack_index_cache, &volume_manifest)
+        .await
+        .map_err(|e| anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}"))?;
 
     // --- Save manifest as base. Index warming on fork comes from the manifest's
     // pack list. For non-EROFS bases we also store the precise boot block list
@@ -426,10 +434,10 @@ pub async fn run_bless_oci(
         .put_manifest(&manifest_key, manifest_data, None)
         .await
         .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
+    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
-    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config);
+    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
     if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
         if !cmd.trim().is_empty() {
             argv = vec!["/bin/sh".into(), "-c".into(), cmd];
@@ -484,7 +492,7 @@ pub async fn run_bless_oci(
         &env,
         &workdir,
         &[],
-        Some(resolved.manifest_digest.clone()),
+        Some(resolved.manifest_digest().to_string()),
     )
     .await;
 
@@ -492,12 +500,16 @@ pub async fn run_bless_oci(
 
     println!("Blessed '{}' from OCI image successfully:", name);
     println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers.len());
+    println!("  Layers:          {}", resolved.layers().len());
     println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
     println!("  Elapsed:         {:.1}s", elapsed.as_secs_f64());
     println!("  Manifest:        manifests/{}", manifest_key);
 
     Ok(())
+    }
+    .await;
+    drop_scratch_manifest(&content_store, &db_path, &format!("bless-oci-{}", name)).await;
+    outcome
 }
 
 /// Bless an OCI image into a **read-only EROFS** base — the correct format for
@@ -517,6 +529,7 @@ pub async fn run_bless_oci_erofs(
     profile: bool,
     config_path: PathBuf,
 ) -> Result<()> {
+    check_base_name(&name)?;
     use crate::oci::BlockAdapter;
 
     tracing_subscriber::fmt()
@@ -556,14 +569,14 @@ pub async fn run_bless_oci_erofs(
         .await
         .map_err(|e| anyhow::anyhow!("failed to resolve image: {e}"))?;
 
-    let total_compressed: u64 = resolved.layers.iter().map(|l| l.size as u64).sum();
+    let total_compressed: u64 = resolved.layers().iter().map(|l| l.size as u64).sum();
     let device_size = (total_compressed * 4).max(64 * 1024 * 1024).next_power_of_two();
 
     // --- Pull every layer to a decompressed temp file (the EROFS merge needs
     // all layers seekable up front, bottom-to-top). ---
-    info!(layers = resolved.layers.len(), "pulling layers");
-    let mut layer_files: Vec<std::fs::File> = Vec::with_capacity(resolved.layers.len());
-    for (i, layer) in resolved.layers.iter().enumerate() {
+    info!(layers = resolved.layers().len(), "pulling layers");
+    let mut layer_files: Vec<std::fs::File> = Vec::with_capacity(resolved.layers().len());
+    for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, "pulling layer");
         layer_files.push(
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
@@ -577,6 +590,9 @@ pub async fn run_bless_oci_erofs(
     // disk-backed dir so big images don't balloon RAM via tmpfs /tmp. ---
     let scratch = bless_scratch_dir();
     let temp_dir = tempfile::TempDir::new_in(&scratch).context("failed to create temp dir")?;
+    // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
+    // failed bless must not pin the packs it uploaded.
+    let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(WriteCacheConfig {
         cache_dir: temp_dir.path().to_path_buf(),
         device_name: format!("bless-erofs-{}", name),
@@ -623,11 +639,11 @@ pub async fn run_bless_oci_erofs(
     // drain (see below). Deriving the reorder paths statically avoids RUNNING the
     // image a second time just to pick the layout order — one profiled run total.
     // Empty ⇒ default DFS layout. ---
-    let uuid = deterministic_uuid(&resolved.manifest_digest);
+    let uuid = deterministic_uuid(&resolved.manifest_digest());
     let rt = tokio::runtime::Handle::current();
     let handler_for_write = Arc::clone(&handler);
     let scratch2 = scratch.clone();
-    let config_bytes = resolved.config.clone();
+    let config_bytes = resolved.config().to_vec();
     info!(profile, "deriving boot set + merging layers into EROFS");
     let (prefetch_len, boot_paths) =
         tokio::task::spawn_blocking(move || -> Result<(u64, Vec<String>)> {
@@ -669,19 +685,9 @@ pub async fn run_bless_oci_erofs(
 
     // --- Drain to S3 ---
     info!("draining to S3");
-    for i in 0..100 {
-        let stats = cache
-            .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-            .await
-            .map_err(|e| anyhow::anyhow!("flush failed: {e}"))?;
-        if stats.blocks_claimed == 0 {
-            info!(iterations = i + 1, "drain complete");
-            break;
-        }
-        if i == 99 {
-            anyhow::bail!("drain did not converge");
-        }
-    }
+    crate::block::router::ExportRouter::drain_for_bless(&name, &cache, &content_store, &pack_index_cache, &volume_manifest)
+        .await
+        .map_err(|e| anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}"))?;
 
     // --- Save manifest as base ---
     let manifest_key = format!("bases/{}", name);
@@ -690,10 +696,10 @@ pub async fn run_bless_oci_erofs(
         .put_manifest(&manifest_key, manifest_data, None)
         .await
         .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
+    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
-    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config);
+    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
     if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
         if !cmd.trim().is_empty() {
             argv = vec!["/bin/sh".into(), "-c".into(), cmd];
@@ -748,17 +754,21 @@ pub async fn run_bless_oci_erofs(
         &env,
         &workdir,
         &boot_paths,
-        Some(resolved.manifest_digest.clone()),
+        Some(resolved.manifest_digest().to_string()),
     )
     .await;
 
     println!("Blessed '{}' from OCI image as read-only EROFS:", name);
     println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers.len());
+    println!("  Layers:          {}", resolved.layers().len());
     println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
     println!("  Elapsed:         {:.1}s", start.elapsed().as_secs_f64());
     println!("  Manifest:        manifests/{}  (mount read-only)", manifest_key);
     Ok(())
+    }
+    .await;
+    drop_scratch_manifest(&content_store, &db_path, &format!("bless-erofs-{}", name)).await;
+    outcome
 }
 
 /// Bless an OCI image as **content-addressed layers** (layers survive).
@@ -810,12 +820,12 @@ pub async fn run_bless_oci_layered(
         .map_err(|e| anyhow::anyhow!("failed to resolve image: {e}"))?;
 
     // --- Store each layer once (content-addressed) ---
-    let mut layer_digests = Vec::with_capacity(resolved.layers.len());
-    let mut layer_sizes = Vec::with_capacity(resolved.layers.len());
+    let mut layer_digests = Vec::with_capacity(resolved.layers().len());
+    let mut layer_sizes = Vec::with_capacity(resolved.layers().len());
     let mut total_stored: u64 = 0;
     let mut reused = 0usize;
 
-    for (i, layer) in resolved.layers.iter().enumerate() {
+    for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
         let decompressed =
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
@@ -835,7 +845,7 @@ pub async fn run_bless_oci_layered(
     // --- Record the image descriptor ---
     let descriptor = ImageDescriptor {
         image_ref: image_ref.clone(),
-        config_digest: resolved.manifest.config.digest.clone(),
+        config_digest: resolved.manifest().config.digest.clone(),
         layers: layer_digests,
         layer_sizes,
     };
@@ -846,7 +856,7 @@ pub async fn run_bless_oci_layered(
     let elapsed = start.elapsed();
     println!("Blessed '{}' from OCI image (layered) successfully:", name);
     println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers.len());
+    println!("  Layers:          {}", resolved.layers().len());
     println!("  Layers reused:   {} (already stored)", reused);
     println!("  Bytes uploaded:  {:.1} MB", total_stored as f64 / 1e6);
     println!("  Elapsed:         {:.1}s", elapsed.as_secs_f64());

@@ -16,6 +16,14 @@ default = []
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.
 # `mut_owner_check_outside_lock` must fail `test_concurrent_owned_cuts_answer_one_sequence`.
 mut_list_ignores_owner = ["glidefs-kernels/mut_list_ignores_owner"]
+mut_oci6_today = ["glidefs-kernels/mut_oci6_today"]
+mut_oci7_today = ["glidefs-kernels/mut_oci7_today"]
+mut_oci5_today = ["glidefs-kernels/mut_oci5_today"]
+# OCI-1: `pull_image` resolves the tag again (today): the test `a_pull_uses_the_manifest_it_was_given` fails.
+mut_oci1_today = []
+mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]
+# OCI-3: a failed bless leaves its scratch manifest (today); `test_a_failed_bless_removes_its_scratch_manifest` fails.
+mut_oci3_today = []
 mut_attach_stamp_unconditional = ["glidefs-kernels/mut_attach_stamp_unconditional"]
 mut_count_by_deltas = ["glidefs-kernels/mut_count_by_deltas"]
 mut_move_forgets_syncing = ["glidefs-kernels/mut_move_forgets_syncing"]
@@ -71,6 +79,15 @@ mut_f17_today = ["glidefs-kernels/mut_f17_today"]
 mut_f18_today = ["glidefs-kernels/mut_f18_today"]
 mut_f19_today = ["glidefs-kernels/mut_f19_today"]
 mut_owner_check_outside_lock = []
+mut_s9_live_by_delta = ["glidefs-kernels/mut_s9_live_by_delta"]
+mut_purge_prefix_unchecked = ["glidefs-kernels/mut_purge_prefix_unchecked"]
+mut_purge_prefix_refuses_all = ["glidefs-kernels/mut_purge_prefix_refuses_all"]
+mut_s2_snapshot_overwrites = ["glidefs-kernels/mut_s2_snapshot_overwrites"]
+mut_snapshot_refuses_identical = ["glidefs-kernels/mut_snapshot_refuses_identical"]
+mut_s4_purge_swallows = ["glidefs-kernels/mut_s4_purge_swallows"]
+mut_purge_refuses_clean = ["glidefs-kernels/mut_purge_refuses_clean"]
+mut_s11_probe_create_only = ["glidefs-kernels/mut_s11_probe_create_only"]
+mut_probe_unreachable_is_unsupported = ["glidefs-kernels/mut_probe_unreachable_is_unsupported"]
 mut_keep_omits_clock_skew = ["glidefs-kernels/mut_keep_omits_clock_skew"]
 mut_cut_steps_skip_the_lock = ["glidefs-kernels/mut_cut_steps_skip_the_lock"]
 mut_d1_today = ["glidefs-kernels/mut_d1_today"]
@@ -180,6 +197,7 @@ seccompiler = "0.5"
 
 [dev-dependencies]
 trybuild = "1"
+oci-registry = { path = "../oci-registry", features = ["fixture"] }
 tokio = { version = "1.49", features = ["test-util"] }
 futures = "0.3"
 criterion = { version = "0.5", features = ["async_tokio"] }
