@@ -92,6 +92,23 @@ fn snapshot_manifest_cache_key(s3_prefix: &str, manifest_name: &str, sequence: u
     format!("s:{s3_prefix}:{manifest_name}:{sequence}")
 }
 
+tokio::task_local! {
+    /// The export this task is resizing, if any: its own steps are the resize's, not foreign operations (`resize_claim::Op::OwnerStep`).
+    static RESIZING: String;
+}
+
+/// A resize's hold on a name: releases it on drop.
+struct ResizeClaim<'a> {
+    router: &'a ExportRouter,
+    name: String,
+}
+
+impl Drop for ResizeClaim<'_> {
+    fn drop(&mut self) {
+        self.router.resizing.lock().remove(&self.name);
+    }
+}
+
 /// Errors that can occur during export operations.
 #[derive(Error, Debug)]
 pub enum RouterError {
@@ -101,6 +118,10 @@ pub enum RouterError {
 
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
+
+    /// A resize holds the export (`resize_claim`): create, attach, detach, purge and promote of it wait for the resize to end.
+    #[error("Export '{0}' is being resized")]
+    Resizing(String),
 
     #[error("Snapshot {1} of export '{0}' not found")]
     SnapshotNotFound(String, u64),
@@ -465,6 +486,9 @@ pub struct ExportRouter {
     /// `handoff/ARCHITECTURE.md`, "Export-set fence".
     lifecycle: Arc<tokio::sync::RwLock<()>>,
 
+    /// Names a resize holds (`resize_claim`): every other lifecycle operation on one is refused until the resize's claim guard drops.
+    resizing: parking_lot::Mutex<std::collections::HashSet<String>>,
+
     /// Cap on `exports.len()`. See `RouterConfig::max_exports`.
     max_exports: usize,
 
@@ -828,6 +852,7 @@ impl ExportRouter {
             listener_registry: crate::handoff::listener_registry::ListenerRegistry::new(),
             exports: DashMap::new(),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
+            resizing: parking_lot::Mutex::new(std::collections::HashSet::new()),
             max_exports: config.max_exports,
             object_store: config.object_store,
             db_path: config.db_path,
@@ -1171,6 +1196,7 @@ impl ExportRouter {
         my_lease: u64,
     ) -> Result<crate::block::fence::Fence, RouterError> {
         use crate::block::fence::Fence;
+        self.admit_lifecycle(name)?;
 
         let (content_store, volume_manifest, cache) = {
             let entry = self
@@ -1598,6 +1624,7 @@ impl ExportRouter {
         snapshot_sequence: Option<u64>,
     ) -> Result<(), RouterError> {
         let name = config.name.clone();
+        self.admit_lifecycle(&name)?;
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
 
@@ -3579,6 +3606,7 @@ impl ExportRouter {
     /// Promote a readonly export to read-write.
     pub async fn promote_export(&self, name: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
+        self.admit_lifecycle(name)?;
         let mut entry = self
             .exports
             .get_mut(name)
@@ -3596,6 +3624,28 @@ impl ExportRouter {
         Ok(())
     }
 
+    /// Whether a lifecycle operation on `name` may run now: refused while a resize holds the name unless this task is that resize
+    /// (`resize_claim::op_admits`, theorem N4).
+    fn admit_lifecycle(&self, name: &str) -> Result<(), RouterError> {
+        use glidefs_kernels::resize_claim::{Op, op_admits};
+        let claimed = self.resizing.lock().contains(name);
+        let mine = RESIZING.try_with(|n| n == name).unwrap_or(false);
+        let op = if mine { Op::OwnerStep } else { Op::Foreign };
+        if op_admits(op, claimed, mine) { Ok(()) } else { Err(RouterError::Resizing(name.to_string())) }
+    }
+
+    /// Claim `name` for a resize, atomically with the check (`resize_claim::op_admits`, `Op::Claim`). The returned guard releases the claim
+    /// when it drops, on every path out of the resize.
+    fn claim_for_resize(&self, name: &str) -> Result<ResizeClaim<'_>, RouterError> {
+        use glidefs_kernels::resize_claim::{Op, op_admits};
+        let mut claims = self.resizing.lock();
+        if !op_admits(Op::Claim, claims.contains(name), false) {
+            return Err(RouterError::Resizing(name.to_string()));
+        }
+        claims.insert(name.to_string());
+        Ok(ResizeClaim { router: self, name: name.to_string() })
+    }
+
     /// Resize an export (grow only).
     ///
     /// This drains dirty blocks, then recreates the export with the new size.
@@ -3606,6 +3656,14 @@ impl ExportRouter {
     ///
     /// Note: NBD client must reconnect to see the new size.
     pub async fn resize_export(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
+        validate_export_name(name)?;
+        // One lifecycle transition: the name is claimed from before the drain until the resize ends (success or failure), so no create,
+        // attach, detach, purge or promote of it runs between the remove and the recreate (`resize_claim`).
+        let _claim = self.claim_for_resize(name)?;
+        RESIZING.scope(name.to_string(), self.resize_export_claimed(name, new_size_gb)).await
+    }
+
+    async fn resize_export_claimed(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
         validate_export_name(name)?;
         // Get current export info from the per-shard guard.
         let (current_size, readonly, block_size, orig_s3_prefix, transport, compaction_cooldown) = {
@@ -3782,6 +3840,7 @@ impl ExportRouter {
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     pub async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
         validate_export_name(name)?;
+        self.admit_lifecycle(name)?;
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
@@ -5644,6 +5703,33 @@ mod tests {
             &data[..],
             "Fork should read source's data"
         );
+    }
+
+    /// N4: while a resize holds an export no create, attach, detach, purge or promote of it runs (`resize_claim::op_admits`; `mut_n4_today` admits
+    /// them all and this test goes red), a second resize is refused, and the refusal ends with the claim.
+    #[tokio::test]
+    async fn test_no_operation_runs_inside_a_resize() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        {
+            let _claim = router.claim_for_resize("vol1").unwrap();
+            assert!(matches!(router.claim_for_resize("vol1"), Err(RouterError::Resizing(_))), "a second resize is refused");
+            assert!(matches!(router.remove_export("vol1", false).await, Err(RouterError::Resizing(_))), "a detach is refused");
+            assert!(matches!(router.remove_export("vol1", true).await, Err(RouterError::Resizing(_))), "a purge is refused");
+            assert!(matches!(router.promote_export("vol1").await, Err(RouterError::Resizing(_))), "a promote is refused");
+            assert!(matches!(router.enforce_attach_fence("vol1", 1, 1).await, Err(RouterError::Resizing(_))), "an attach is refused");
+            assert!(
+                matches!(router.create_export(test_export_config("vol1"), false, None, None).await, Err(RouterError::Resizing(_))),
+                "a create is refused"
+            );
+            // Another name is untouched.
+            router.create_export(test_export_config("vol2"), false, None, None).await.unwrap();
+        }
+        // The claim released: operations run again, and a resize still works end to end and releases its claim.
+        router.promote_export("vol1").await.unwrap();
+        router.resize_export("vol1", 2.0).await.unwrap();
+        assert!(router.claim_for_resize("vol1").is_ok(), "a finished resize released its claim");
     }
 
     /// N6: a tag naming another defined export is refused (it would replace that export's manifest); a fresh tag is published.

@@ -15,6 +15,7 @@ pub mod manifest_publish;
 pub mod pack_index;
 pub mod pack_liveness;
 pub mod purge_gate;
+pub mod resize_claim;
 pub mod read_locate;
 pub mod seq_counter;
 pub mod snapshot_objects;

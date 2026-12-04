@@ -1070,7 +1070,11 @@ impl ContentStore {
             let path_str = meta.location.to_string();
             // Extract path relative to manifests/
             if let Some(relative) = path_str.strip_prefix(&prefix_str) {
-                if super::manifest::is_manifest_sidecar(relative) {
+                if relative.ends_with(".hot-set")
+                    || relative.ends_with(".boot-set")
+                    || relative.ends_with(".boot-set.meta")
+                    || relative.ends_with(".runspec")
+                {
                     continue;
                 }
                 if !relative.is_empty() {

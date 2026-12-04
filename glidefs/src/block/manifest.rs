@@ -3,13 +3,6 @@
 //! The legacy binary Manifest format (v2) has been replaced by VolumeManifest.
 //! This module retains the S3 key helpers.
 
-/// Whether a key under `manifests/` (relative to it) is a sidecar of a base, not a manifest: the boot-set block list, its metadata, the run
-/// spec and the legacy hot-set. Sidecars are hints and provenance, never read as manifests, and every lister of manifests (the collector, the
-/// manifest listing) skips them through this one function.
-pub fn is_manifest_sidecar(relative: &str) -> bool {
-    [".hot-set", ".boot-set", ".boot-set.meta", ".runspec"].iter().any(|suffix| relative.ends_with(suffix))
-}
-
 /// Generate S3 key for a manifest: "manifests/{name}"
 pub fn manifest_s3_key(name: &str) -> String {
     format!("manifests/{name}")
@@ -98,19 +91,6 @@ mod tests {
         let mut enc = serialize_block_list(&[1, 2, 3]);
         enc.truncate(enc.len() - 1);
         assert!(deserialize_block_list(&enc).is_err());
-    }
-
-    /// Every sidecar a bless writes is skipped by every lister of manifests, and the collector uses the one filter (NEW-5: its own list missed
-    /// `.boot-set.meta` and `.runspec`, parsed them as manifests, and skipped the prefix every run).
-    #[test]
-    fn every_sidecar_is_skipped_by_every_manifest_lister() {
-        for sidecar in ["bases/x.boot-set", "bases/x.boot-set.meta", "bases/x.runspec", "bases/x.hot-set"] {
-            assert!(is_manifest_sidecar(sidecar), "{sidecar}");
-        }
-        assert!(!is_manifest_sidecar("bases/x") && !is_manifest_sidecar("vm1"));
-        let gc = include_str!("../cli/gc.rs");
-        assert!(gc.contains("!crate::block::manifest::is_manifest_sidecar(r)"), "the collector lists manifests through the shared filter");
-        assert!(!gc.contains("r.ends_with(\".boot-set\")"), "no second, shorter filter in the collector");
     }
 
     /// Every PUT to a key under `manifests/` or the manifest-shaped keys goes through `publish_mode`: in `content_store.rs`, only

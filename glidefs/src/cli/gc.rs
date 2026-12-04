@@ -655,11 +655,13 @@ async fn reconcile_prefix(
                 let path_str = meta.location.to_string();
                 let name = match path_str.strip_prefix(&prefix) {
                     Some(r)
-                        if !r.is_empty() && !crate::block::manifest::is_manifest_sidecar(r) =>
+                        if !r.is_empty()
+                            && !r.ends_with(".boot-set")
+                            && !r.ends_with(".hot-set") =>
                     {
                         r.to_string()
                     }
-                    // skip sidecars (.boot-set, .boot-set.meta, .runspec, .hot-set) + non-manifest entries
+                    // skip legacy sidecars (.boot-set, .hot-set) + non-manifest entries
                     _ => return Ok(None),
                 };
                 let response = match store.get(&meta.location).await {

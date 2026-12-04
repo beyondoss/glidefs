@@ -29,6 +29,8 @@ mut_new4_today = []
 mut_new7_today = []
 # manifest_decode: a duplicate chunk entry is admitted and trailing bytes ignored: `volume_manifest::tests::a_malformed_manifest_body_is_refused`.
 mut_new8_today = []
+# resize_claim: every operation is admitted while a resize holds the name (the window between remove and recreate): glidefs `router::tests::test_no_operation_runs_inside_a_resize`.
+mut_n4_today = []
 # Mutations of the snapshot-owner decisions (`snapshot_owner`): `cargo verus verify --features mut_x` (see
 # `scripts/verify-kernels.sh`) must go red under each, and the named glidefs test must fail.
 # `list_snapshots_owned` lists every owner's markers: router `test_owned_snapshot_is_listed_by_owner_and_idempotent`.
