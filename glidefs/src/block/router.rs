@@ -3064,7 +3064,7 @@ impl ExportRouter {
         // --- Drain to S3 ---
         info!("draining to S3");
 
-        Self::drain_cache(name, &cache, &content_store, &self.pack_index_cache, &volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await?;
+        Self::drain_for_bless(name, &cache, &content_store, &self.pack_index_cache, &volume_manifest).await?;
 
         // --- Save manifest as a base. Index warming on fork is driven by the
         // manifest's pack list; non-EROFS bases also store the precise boot block
@@ -3612,6 +3612,18 @@ impl ExportRouter {
 
         info!("Draining export '{}'...", name);
         Self::drain_cache(name, &cache, &content_store, &pack_index_cache, &volume_manifest, crate::block::detach::drained).await
+    }
+
+    /// The bless drain: every OCI bless (the router's, the CLI's ext4 and EROFS) publishes its base only after this returns, so it ends by
+    /// `export_lifecycle::bless_drained` (nothing claimed, dirty or syncing) and by nothing else.
+    pub(crate) async fn drain_for_bless(
+        name: &str,
+        cache: &Arc<WriteCache<Active>>,
+        content_store: &Arc<ContentStore>,
+        pack_index_cache: &Arc<PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
+    ) -> Result<(), RouterError> {
+        Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await
     }
 
     /// Flush a cache to the store pass by pass until `ends` (a kernel: `detach::drained` for a detach, `export_lifecycle::bless_drained` for the

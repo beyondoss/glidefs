@@ -397,25 +397,9 @@ pub async fn run_bless_oci(
     // --- Drain to S3 ---
     info!("draining to S3");
 
-    let max_drain_iterations = 100;
-    let mut drained = false;
-    for i in 0..max_drain_iterations {
-        let stats = cache
-            .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-            .await
-            .map_err(|e| anyhow::anyhow!("flush failed: {e}"))?;
-        if stats.blocks_claimed == 0 {
-            info!(iterations = i + 1, "drain complete");
-            drained = true;
-            break;
-        }
-    }
-    if !drained {
-        anyhow::bail!(
-            "drain did not converge after {max_drain_iterations} iterations — \
-             cache still has dirty blocks, refusing to upload incomplete manifest"
-        );
-    }
+    crate::block::router::ExportRouter::drain_for_bless(&name, &cache, &content_store, &pack_index_cache, &volume_manifest)
+        .await
+        .map_err(|e| anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}"))?;
 
     // --- Save manifest as base. Index warming on fork comes from the manifest's
     // pack list. For non-EROFS bases we also store the precise boot block list
@@ -671,19 +655,9 @@ pub async fn run_bless_oci_erofs(
 
     // --- Drain to S3 ---
     info!("draining to S3");
-    for i in 0..100 {
-        let stats = cache
-            .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-            .await
-            .map_err(|e| anyhow::anyhow!("flush failed: {e}"))?;
-        if stats.blocks_claimed == 0 {
-            info!(iterations = i + 1, "drain complete");
-            break;
-        }
-        if i == 99 {
-            anyhow::bail!("drain did not converge");
-        }
-    }
+    crate::block::router::ExportRouter::drain_for_bless(&name, &cache, &content_store, &pack_index_cache, &volume_manifest)
+        .await
+        .map_err(|e| anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}"))?;
 
     // --- Save manifest as base ---
     let manifest_key = format!("bases/{}", name);
