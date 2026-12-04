@@ -1,6 +1,6 @@
 //! `glidefs_kernels::write_order` as `write_cache` calls it. Red under `mut_x1_today`, `mut_x2_commit_before_data`, `mut_x7_today`.
 
-use glidefs_kernels::write_order::{WEv, WPh, append_needed, append_settles, write_step};
+use glidefs_kernels::write_order::{ObEv, WEv, WPh, append_needed, obligation_after, write_step};
 
 /// X-order (`mut_x2_commit_before_data`): the phases of a write are taken in order and no other event is admitted.
 #[test]
@@ -29,9 +29,13 @@ fn a_write_that_finds_its_block_dirty_appends_while_a_record_is_owed() {
     assert!(!append_needed(false, 0));
 }
 
-/// X-WAL (`mut_x7_today`): only a successful append releases a writer's obligation; a failed one leaves it standing.
+/// X-WAL (`mut_x7_today`): an enter adds an obligation, a successful append's settle releases one, a failed append's settle leaves it standing.
 #[test]
-fn only_a_successful_append_releases_the_obligation() {
-    assert!(append_settles(true));
-    assert!(!append_settles(false));
+fn only_a_successful_append_releases_an_obligation() {
+    assert_eq!(obligation_after(0, ObEv::Enter), 1);
+    assert_eq!(obligation_after(3, ObEv::Enter), 4);
+    assert_eq!(obligation_after(3, ObEv::Settle { ok: true }), 2);
+    assert_eq!(obligation_after(3, ObEv::Settle { ok: false }), 3, "a failed append leaves its obligation");
+    assert_eq!(obligation_after(0, ObEv::Settle { ok: true }), 0);
+    assert_eq!(obligation_after(usize::MAX, ObEv::Enter), usize::MAX);
 }

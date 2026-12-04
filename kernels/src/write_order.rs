@@ -8,9 +8,10 @@
 //! * [`append_needed`]: whether a write appends its own WAL record. A write that finds its block already DIRTY skips the append only when no
 //!   writer's obligation stands (`in_flight == 0`). The count is of writers that entered before the marking CAS (every writer that found the
 //!   block not DIRTY, whether or not its CAS made the block DIRTY) and has not finished its append.
-//! * [`append_settles`]: a writer's obligation is released only by a successful append. A failed append leaves it standing (the production
-//!   counter keeps its increment), so every later write that finds a DIRTY block appends its own record: a block marked DIRTY by a write whose
-//!   append failed is named by the next write's record.
+//! * [`obligation_after`]: the counter of obligations as a step: enter adds one, a successful append's settle releases one, a failed append's
+//!   settle leaves it. Production stores exactly what it returns (`fetch_update`), and the model's counter follows it
+//!   ([`lemma_x_the_counter_follows_obligation_after`]). A failed append leaves the obligation standing, so every later write that finds a DIRTY
+//!   block appends its own record: a block marked DIRTY by a write whose append failed is named by the next write's record.
 //! * The model ([`Sys`], [`step`]): any number of writers (each on one block), and the flush's rotation, eviction, give-back of a claimed block
 //!   (SYNCING to DIRTY, which logs nothing), checkpoint snapshot and WAL truncate. `step` calls `flush_kernel::step_spec` for every block phase and
 //!   `append_needed_spec` for every mark. A write is modelled per block: a range write's one counter increment (taken at its first block that is
@@ -19,8 +20,8 @@
 //! Premises (named axioms, not claims about our code):
 //! * AX-rwlock: the data-file write lock (a rotation) is granted only when no read-lock holder remains, and a holder releases; a writer holds the
 //!   read lock from promote to acknowledgement. The model's `Rotate` is enabled only with every writer idle.
-//! * AX-checkpoint-quiet: a WAL truncate runs only when no record was appended since the snapshot it follows (`durability::checkpoint_verdict`'s
-//!   `quiet`).
+//! The model's `Truncate` is enabled exactly when `durability::checkpoint_spec` says `Truncate` for a saved, durable snapshot with no record appended
+//! since and no handoff (`checkpoint_verdict`'s proven ensures: it truncates only then, and always then).
 //!
 //! Theorems (no bound on writers, blocks or events):
 //! * [`thm_x_a_dirty_block_has_its_data_written`]: a block marked DIRTY has had its data written in the active file.
@@ -32,12 +33,14 @@
 //! * [`thm_x_a_rotation_never_splits_a_write`]: every writer between gate entry and acknowledgement works on the file that is active now.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_x1_today` (a write that finds its block DIRTY never appends),
-//! `mut_x2_commit_before_data` (a mark is admitted before the data landed), `mut_x7_today` (a failed append releases its obligation).
+//! `mut_x2_commit_before_data` (a mark is admitted before the data landed), `mut_x7_today` (a failed append's settle releases its obligation).
 
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use crate::flush_kernel::{Event, Phase};
 #[cfg(verus_only)]
 use crate::flush_kernel::step_spec;
+#[cfg(verus_only)]
+use crate::durability::{Ckpt, checkpoint_spec};
 use vstd::prelude::*;
 
 verus! {
@@ -142,28 +145,49 @@ pub fn append_needed(fresh: bool, in_flight: usize) -> (r: bool)
     fresh
 }
 
-pub open spec fn append_settles_spec(ok: bool) -> bool {
-    ok
+/// What happens to the counter of obligations (writers that entered before their marking CAS and have not settled their append).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObEv {
+    /// A writer found its block not DIRTY and is about to try to mark it.
+    Enter,
+    /// A writer's append returned: `ok` is whether it succeeded.
+    Settle { ok: bool },
 }
 
-/// Whether a writer's obligation is released after its append returned `ok`: only a successful append names the block.
+pub open spec fn obligation_after_spec(owed: int, e: ObEv) -> int {
+    match e {
+        ObEv::Enter => if owed < usize::MAX as int { owed + 1 } else { owed },
+        // Only a successful append names the block, so only it releases an obligation; a failed one leaves it standing.
+        ObEv::Settle { ok } => if ok && owed > 0 { owed - 1 } else { owed },
+    }
+}
+
+/// The counter after `e`. Production stores exactly this (`CacheInner::unlogged_appends`, a `fetch_update`).
 #[cfg(not(feature = "mut_x7_today"))]
-pub fn append_settles(ok: bool) -> (r: bool)
+pub fn obligation_after(owed: usize, e: ObEv) -> (r: usize)
     ensures
-        r == append_settles_spec(ok),
-        r ==> ok,
+        r as int == obligation_after_spec(owed as int, e),
+        (e is Settle && !e->Settle_ok) ==> r == owed,
+        e is Enter ==> r >= owed,
 {
-    ok
+    match e {
+        ObEv::Enter => if owed < usize::MAX { owed + 1 } else { owed },
+        ObEv::Settle { ok } => if ok && owed > 0 { owed - 1 } else { owed },
+    }
 }
 
 /// Mutation (today: a failed append returns with the counter released, the block DIRTY and unlogged).
 #[cfg(feature = "mut_x7_today")]
-pub fn append_settles(ok: bool) -> (r: bool)
+pub fn obligation_after(owed: usize, e: ObEv) -> (r: usize)
     ensures
-        r == append_settles_spec(ok),
-        r ==> ok,
+        r as int == obligation_after_spec(owed as int, e),
+        (e is Settle && !e->Settle_ok) ==> r == owed,
+        e is Enter ==> r >= owed,
 {
-    true
+    match e {
+        ObEv::Enter => if owed < usize::MAX { owed + 1 } else { owed },
+        ObEv::Settle { ok: _ } => if owed > 0 { owed - 1 } else { owed },
+    }
 }
 
 // ---- the model ----
@@ -237,7 +261,7 @@ pub open spec fn enabled(s: Sys, e: Ev) -> bool {
         Ev::Evict { b } => (s.phase)(b) == Phase::Syncing,
         Ev::Requeue { b } => (s.phase)(b) == Phase::Syncing,
         Ev::Snap => true,
-        Ev::Truncate => !s.since_snap,
+        Ev::Truncate => checkpoint_spec(true, 0, 0, !s.since_snap, false) == Ckpt::Truncate,
     }
 }
 
@@ -396,48 +420,19 @@ pub proof fn lemma_x_a_fresh_system_is_in_the_invariant(s: Sys)
     assert(k8(s)); assert(k9(s)); assert(k10(s)); assert(k11(s)); assert(k12(s)); assert(k13(s)); assert(k14(s));
 }
 
-pub proof fn lemma_x_a_step_keeps_the_invariant(s: Sys, e: Ev)
+#[verifier::rlimit(100)]
+proof fn naming(s: Sys, e: Ev)
     requires
         inv(s),
         enabled(s, e),
     ensures
-        inv(step(s, e)),
+        k4(step(s, e)),
+        k5(step(s, e)),
 {
     broadcast use vstd::set::group_set_lemmas;
     let t = step(s, e);
-    match e {
-        Ev::Mark { w } => {
-            let x = (s.w)(w);
-            let fresh = (s.phase)(x.blk) != Phase::Dirty;
-            if x.joined {
-                assert(s.inflight.contains(x.ob));
-                assert(s.inflight.len() != 0);
-            } else {
-                assert(!fresh);
-                if s.inflight.len() == 0 {
-                    assert(!(exists|o: int| #[trigger] s.inflight.contains(o) && (s.ob_blk)(o) == x.blk)) by {
-                        if exists|o: int| #[trigger] s.inflight.contains(o) && (s.ob_blk)(o) == x.blk {
-                            let o = choose|o: int| #[trigger] s.inflight.contains(o) && (s.ob_blk)(o) == x.blk;
-                            assert(s.inflight.len() != 0);
-                        }
-                    }
-                }
-            }
-        },
-        Ev::Count { w } => {
-            let x = (s.w)(w);
-            let joined = (s.phase)(x.blk) != Phase::Dirty;
-            if joined {
-                assert(!s.inflight.contains(s.next_ob));
-            }
-        },
-        Ev::Append { w } => {
-            let x = (s.w)(w);
-            if x.joined {
-                assert(s.inflight.contains(x.ob));
-            }
-        },
-        _ => {},
+    assert(e is Truncate ==> !s.since_snap) by {
+        reveal(checkpoint_spec);
     }
     // k4 and k5, event by event.
     assert forall|b: int| #[trigger] live_phase((t.phase)(b)) implies ((t.meta)(b) || (t.logged)(b) || exists|o: int|
@@ -482,6 +477,8 @@ pub proof fn lemma_x_a_step_keeps_the_invariant(s: Sys, e: Ev)
                 }
             },
             Ev::Truncate => {
+                reveal(checkpoint_spec);
+                assert(!s.since_snap);
                 assert(live_phase((s.phase)(b)));
                 if (s.logged)(b) {
                     assert((s.meta)(b));
@@ -491,6 +488,100 @@ pub proof fn lemma_x_a_step_keeps_the_invariant(s: Sys, e: Ev)
                 assert(live_phase((s.phase)(b)));
             },
         }
+    }
+    assert forall|b: int| #[trigger] (t.logged)(b) && !(t.meta)(b) implies t.since_snap by {
+        match e {
+            Ev::Snap => {
+                assert(live_phase((s.phase)(b)));
+            },
+            _ => {},
+        }
+    }
+    assert(k4(t)); assert(k5(t));
+}
+
+#[verifier::rlimit(100)]
+pub proof fn lemma_x_a_step_keeps_the_invariant(s: Sys, e: Ev)
+    requires
+        inv(s),
+        enabled(s, e),
+    ensures
+        inv(step(s, e)),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let t = step(s, e);
+    assert(e is Truncate ==> !s.since_snap) by {
+        reveal(checkpoint_spec);
+    }
+    match e {
+        Ev::Mark { w } => {
+            let x = (s.w)(w);
+            let fresh = (s.phase)(x.blk) != Phase::Dirty;
+            if x.joined {
+                assert(s.inflight.contains(x.ob));
+                assert(s.inflight.len() != 0);
+            } else {
+                assert(!fresh);
+                assert(live_phase((s.phase)(x.blk)));
+                if s.inflight.len() == 0 {
+                    assert(!(exists|o: int| #[trigger] s.inflight.contains(o) && (s.ob_blk)(o) == x.blk)) by {
+                        if exists|o: int| #[trigger] s.inflight.contains(o) && (s.ob_blk)(o) == x.blk {
+                            let o = choose|o: int| #[trigger] s.inflight.contains(o) && (s.ob_blk)(o) == x.blk;
+                            assert(s.inflight.len() != 0);
+                        }
+                    }
+                }
+            }
+        },
+        Ev::Count { w } => {
+            let x = (s.w)(w);
+            let joined = (s.phase)(x.blk) != Phase::Dirty;
+            if joined {
+                assert(!s.inflight.contains(s.next_ob));
+            }
+        },
+        Ev::Append { w } => {
+            let x = (s.w)(w);
+            if x.joined {
+                assert(s.inflight.contains(x.ob));
+            }
+        },
+        _ => {},
+    }
+    naming(s, e);
+    match e {
+        Ev::Land { w } | Ev::Count { w } | Ev::Mark { w } | Ev::Append { w } | Ev::Fail { w } | Ev::Ack { w } | Ev::Enter { w, .. } => {
+            assert forall|v: int| #[trigger] (t.w)(v).ph != WPh::Idle && (t.w)(v).ph != WPh::Promoted implies (t.landed)((t.w)(v).blk) by {
+                if v != w {
+                    assert((s.w)(v) == (t.w)(v));
+                } else {
+                    assert((s.w)(w).ph == WPh::Written || (s.w)(w).ph == WPh::Counted || (s.w)(w).ph == WPh::Marked
+                        || (s.w)(w).ph == WPh::Promoted || (s.w)(w).ph == WPh::Idle);
+                }
+            }
+        },
+        Ev::Truncate => {
+            reveal(checkpoint_spec);
+            assert(!s.since_snap);
+            assert forall|v: int| #[trigger] (t.w)(v).ph == WPh::Marked && !(t.w)(v).owes implies ((t.logged)((t.w)(v).blk) || (t.meta)((t.w)(v).blk)) by {
+                assert((s.logged)((s.w)(v).blk) || (s.meta)((s.w)(v).blk));
+                if (s.logged)((s.w)(v).blk) {
+                    assert((s.meta)((s.w)(v).blk));
+                }
+            }
+        },
+        Ev::Evict { b } => {
+            assert forall|v: int| #[trigger] (t.w)(v).ph == WPh::Marked && !(t.w)(v).owes implies ((t.logged)((t.w)(v).blk) || (t.meta)((t.w)(v).blk)) by {
+                assert((s.phase)((s.w)(v).blk) == Phase::Dirty);
+                assert((s.w)(v).blk != b);
+            }
+        },
+        Ev::Rotate => {
+            assert forall|v: int| #[trigger] (t.w)(v).ph != WPh::Idle && (t.w)(v).ph != WPh::Promoted implies (t.landed)((t.w)(v).blk) by {
+                assert((s.w)(v).ph == WPh::Idle);
+            }
+        },
+        _ => {},
     }
     if let Ev::Count { w } = e {
         assert forall|v: int| #[trigger] pending((t.w)(v).ph) && (t.w)(v).joined implies (t.w)(v).ob < t.next_ob
@@ -553,16 +644,47 @@ pub proof fn lemma_x_a_step_keeps_the_invariant(s: Sys, e: Ev)
             }
         }
     }
-    assert forall|b: int| #[trigger] (t.logged)(b) && !(t.meta)(b) implies t.since_snap by {
-        match e {
-            Ev::Snap => {
-                assert(live_phase((s.phase)(b)));
-            },
-            _ => {},
-        }
-    }
-    assert(k1(t)); assert(k2(t)); assert(k3(t)); assert(k4(t)); assert(k5(t)); assert(k6(t)); assert(k6b(t)); assert(k7(t));
+    naming(s, e);
+    assert(k1(t)); assert(k2(t)); assert(k3(t)); assert(k6(t)); assert(k6b(t)); assert(k7(t));
     assert(k8(t)); assert(k9(t)); assert(k10(t)); assert(k11(t)); assert(k12(t)); assert(k13(t)); assert(k14(t));
+}
+
+/// The model's counter is `obligation_after`'s: a writer's enter, a successful append's settle and a failed append's settle.
+pub proof fn lemma_x_the_counter_follows_obligation_after(s: Sys, e: Ev)
+    requires
+        inv(s),
+        enabled(s, e),
+        // The counter is a machine word (the exec step saturates; the number of writers is far below it).
+        s.inflight.len() < usize::MAX as int,
+    ensures
+        match e {
+            Ev::Count { w } => (step(s, e).w)(w).joined ==> step(s, e).inflight.len() == obligation_after_spec(s.inflight.len() as int, ObEv::Enter),
+            Ev::Append { w } => (s.w)(w).joined ==> step(s, e).inflight.len() == obligation_after_spec(s.inflight.len() as int, ObEv::Settle { ok: true }),
+            Ev::Fail { w } => step(s, e).inflight.len() == obligation_after_spec(s.inflight.len() as int, ObEv::Settle { ok: false }),
+            _ => true,
+        },
+{
+    broadcast use vstd::set::group_set_lemmas;
+    match e {
+        Ev::Count { w } => {
+            let x = (s.w)(w);
+            if (s.phase)(x.blk) != Phase::Dirty {
+                assert(!s.inflight.contains(s.next_ob)) by {
+                    assert(k7(s));
+                }
+            }
+        },
+        Ev::Append { w } => {
+            let x = (s.w)(w);
+            if x.joined {
+                assert(s.inflight.contains(x.ob)) by {
+                    assert(k6b(s));
+                }
+                assert(s.inflight.len() > 0);
+            }
+        },
+        _ => {},
+    }
 }
 
 pub open spec fn valid_trace(s: Sys, t: Seq<Ev>) -> bool

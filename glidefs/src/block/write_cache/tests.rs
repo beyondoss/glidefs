@@ -5242,7 +5242,7 @@ async fn test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowle
 }
 
 /// A write whose WAL append failed leaves its block DIRTY with no record and its obligation standing: a later write that finds the block DIRTY
-/// appends its own record, so the FLUSH acknowledged after it covers a block recovery can name (`write_order::append_settles`, X-WAL).
+/// appends its own record, so the FLUSH acknowledged after it covers a block recovery can name (`write_order::obligation_after`, X-WAL).
 #[cfg(feature = "test-utils")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_failed_append_leaves_the_obligation_standing() {

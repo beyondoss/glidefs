@@ -1019,20 +1019,23 @@ pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durabilit
     }
 }
 
-/// One writer between its decision to mark a block DIRTY and the end of its WAL append. Entered BEFORE the state-map CAS, so any writer that
-/// observes the DIRTY it made also observes this count (the CAS releases, the observing load acquires).
+/// One writer's obligation, between its decision to mark a block DIRTY and its settled append. Entered BEFORE the state-map CAS, so any writer that
+/// observes the DIRTY it made also observes the count (the CAS releases, the observing load acquires). The counter moves only by
+/// `write_order::obligation_after`. Dropped unsettled (a panic), the obligation stands.
+#[must_use = "an obligation must be settled with the result of the append"]
 pub(super) struct Unlogged<'a>(&'a AtomicUsize);
 
 impl<'a> Unlogged<'a> {
     pub(super) fn enter(count: &'a AtomicUsize) -> Self {
-        count.fetch_add(1, Ordering::AcqRel);
+        use glidefs_kernels::write_order::{ObEv, obligation_after};
+        let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(obligation_after(c, ObEv::Enter)));
         Self(count)
     }
-}
 
-impl Drop for Unlogged<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+    /// The append returned `ok`: a successful one releases the obligation, a failed one leaves it standing.
+    pub(super) fn settle(self, ok: bool) {
+        use glidefs_kernels::write_order::{ObEv, obligation_after};
+        let _ = self.0.fetch_update(Ordering::Release, Ordering::Acquire, |c| Some(obligation_after(c, ObEv::Settle { ok })));
     }
 }
 
@@ -1730,12 +1733,8 @@ impl CacheInner {
                     } else {
                         Ok(())
                     };
-                    // A failed append leaves the obligation standing (`write_order::append_settles`).
-                    if glidefs_kernels::write_order::append_settles(appended.is_ok()) {
-                        drop(unlogged);
-                    } else {
-                        std::mem::forget(unlogged);
-                    }
+                    // A failed append leaves the obligation standing (`write_order::obligation_after`).
+                    unlogged.settle(appended.is_ok());
                     appended?;
                     // _guard drops here, releasing the claim + waking waiters.
                     break;

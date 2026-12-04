@@ -60,14 +60,10 @@ impl WriteCache<Active> {
         } else {
             self.inner.wal.append_batch(&mut batch).and_then(|()| self.inner.wal.flush()).map_err(CacheError::from)
         };
-        // Only a successful append releases the obligation (`write_order::append_settles`): a failed one leaves the block DIRTY with no record,
+        // Only a successful append releases the obligation (`write_order::obligation_after`): a failed one leaves the block DIRTY with no record,
         // so the counter keeps this writer's increment and every later write that finds a DIRTY block appends its own record.
         if let Some(unlogged) = unlogged {
-            if glidefs_kernels::write_order::append_settles(appended.is_ok()) {
-                drop(unlogged);
-            } else {
-                std::mem::forget(unlogged);
-            }
+            unlogged.settle(appended.is_ok());
         }
         appended?;
 
