@@ -348,6 +348,15 @@ mut_oci7_today = []
 mut_oci5_today = []# `promote_base` (area O): an existing base answers AlreadyThere whatever it holds (today): Verus red on `promote_base::thm_a_successful_promote_leaves_the_snapshot_as_the_base`; `kernels/tests/promote_base.rs`.
 mut_oci10_today = []
 
+# `oci_blobs` (area O, OCI-11). Each is red in Verus on the named item and in `kernels/tests/oci_blobs.rs`.
+# No `oci/` blob is ever named, so none is ever reclaimed (today): Verus red on `oci_blobs::blob_named`; the test `an_unnamed_blob_is_reclaimed_and_a_named_one_is_kept`.
+mut_oci11_today = []
+# A manifest names its layers only, not its config: Verus red on `oci_blobs::manifest_digests`; the test `a_manifest_names_its_config_and_every_layer`.
+mut_oci11_ignores_config = []
+# `promote_base` (area O, OCI-8): the bless replaces whatever base is there (today): Verus red on `promote_base::thm_a_bless_never_replaces_another_base`; `kernels/tests/promote_base.rs`.
+mut_oci8_today = []
+# A collector pass over an `oci/` blob scans no root, so a named blob looks unnamed (OCI-11): Verus red on `gc_liveness::thm_g_no_named_pack_is_deleted` (the blob object runs the same steps); `kernels/tests/oci_blobs.rs::a_blob_pass_scans_the_oci_manifests`.
+mut_oci11_blob_scan_skips_manifests = []
 # `write_order` (area X). Each is red in Verus on `write_order` and in `kernels/tests/write_order.rs`.
 # A write that finds its block already DIRTY never appends its record: glidefs `write_cache::tests::test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowledged`.
 mut_x1_today = []
@@ -372,3 +381,4 @@ verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+

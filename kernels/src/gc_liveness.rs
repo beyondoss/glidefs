@@ -102,39 +102,69 @@ pub enum FinalAction {
 
 // ---- The decisions ----
 
-/// The class a pass scans after `prev` (`None`: before any); `None` result: the scans are done.
-pub open spec fn scan_after_spec(prev: Option<Root>) -> Option<Root> {
-    if cfg!(feature = "mut_g3_manifests_first") {
-        match prev {
-            None => Some(Root::Manifests),
-            Some(Root::Manifests) => Some(Root::Snapshots),
-            Some(Root::Snapshots) => None,
-        }
-    } else {
-        match prev {
-            None => Some(Root::Snapshots),
-            Some(Root::Snapshots) => Some(Root::Manifests),
-            Some(Root::Manifests) => None,
-        }
+/// What the object a pass collects is: a chunk pack (roots: every snapshot, then every manifest) or a blob of an export's `oci/` tree
+/// (one root class: the OCI manifests; it has no snapshots). Both run THIS protocol: the writer's marker then its claim check, the
+/// collector's claim, marker listing, scan of its roots in [`scan_after`]'s order and [`delete_decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Pack,
+    Blob,
+}
+
+/// The class a pass over a `kind` object scans after `prev` (`None`: before any); `None` result: the scans are done.
+pub open spec fn scan_after_spec(kind: Kind, prev: Option<Root>) -> Option<Root> {
+    match kind {
+        Kind::Pack => if cfg!(feature = "mut_g3_manifests_first") {
+            match prev {
+                None => Some(Root::Manifests),
+                Some(Root::Manifests) => Some(Root::Snapshots),
+                Some(Root::Snapshots) => None,
+            }
+        } else {
+            match prev {
+                None => Some(Root::Snapshots),
+                Some(Root::Snapshots) => Some(Root::Manifests),
+                Some(Root::Manifests) => None,
+            }
+        },
+        // Today (`mut_oci11_blob_scan_skips_manifests`): the pass reads no root, so every blob looks unnamed.
+        Kind::Blob => if cfg!(feature = "mut_oci11_blob_scan_skips_manifests") {
+            None
+        } else {
+            match prev {
+                Some(Root::Manifests) => None,
+                _ => Some(Root::Manifests),
+            }
+        },
     }
 }
 
-pub fn scan_after(prev: Option<Root>) -> (r: Option<Root>)
+pub fn scan_after(kind: Kind, prev: Option<Root>) -> (r: Option<Root>)
     ensures
-        r == scan_after_spec(prev),
+        r == scan_after_spec(kind, prev),
 {
-    if cfg!(feature = "mut_g3_manifests_first") {
-        match prev {
-            None => Some(Root::Manifests),
-            Some(Root::Manifests) => Some(Root::Snapshots),
-            Some(Root::Snapshots) => None,
-        }
-    } else {
-        match prev {
-            None => Some(Root::Snapshots),
-            Some(Root::Snapshots) => Some(Root::Manifests),
-            Some(Root::Manifests) => None,
-        }
+    match kind {
+        Kind::Pack => if cfg!(feature = "mut_g3_manifests_first") {
+            match prev {
+                None => Some(Root::Manifests),
+                Some(Root::Manifests) => Some(Root::Snapshots),
+                Some(Root::Snapshots) => None,
+            }
+        } else {
+            match prev {
+                None => Some(Root::Snapshots),
+                Some(Root::Snapshots) => Some(Root::Manifests),
+                Some(Root::Manifests) => None,
+            }
+        },
+        Kind::Blob => if cfg!(feature = "mut_oci11_blob_scan_skips_manifests") {
+            None
+        } else {
+            match prev {
+                Some(Root::Manifests) => None,
+                _ => Some(Root::Manifests),
+            }
+        },
     }
 }
 
@@ -357,6 +387,8 @@ pub struct Col {
 }
 
 pub struct PS {
+    /// A pack or a blob of an `oci/` tree: the same steps, the roots of [`scan_after_spec`].
+    pub kind: Kind,
     pub exists: bool,
     pub mnf: bool,
     pub src: bool,
@@ -412,8 +444,9 @@ pub open spec fn new_col() -> Col {
     Col { gp: Gp::Idle, claim: false, blk: false, os: false, om: false, complete: true }
 }
 
-pub open spec fn init_state(src_snap: bool) -> PS {
+pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
     PS {
+        kind,
         exists: false,
         mnf: false,
         src: false,
@@ -542,7 +575,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             s
         },
         Ev::GObs { w, readable } => match col(s, w).gp {
-            Gp::Scan(prev) => match scan_after_spec(prev) {
+            Gp::Scan(prev) => match scan_after_spec(s.kind, prev) {
                 Some(r) => with_col(s, w, Col {
                     gp: Gp::Scan(Some(r)),
                     os: if r == Root::Snapshots { readable && (s.snp || (s.src && s.src_snap)) } else { col(s, w).os },
@@ -559,7 +592,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             _ => s,
         },
         Ev::GFinal { w } => match col(s, w).gp {
-            Gp::Scan(prev) => if scan_after_spec(prev) == None::<Root> {
+            Gp::Scan(prev) => if scan_after_spec(s.kind, prev) == None::<Root> {
                 let c = col(s, w);
                 match delete_decision_spec(c.claim, c.blk, c.om, c.os, c.complete) {
                     FinalAction::Delete => with_col(s, w, Col { gp: Gp::Pending, ..c }),
@@ -641,7 +674,9 @@ pub open spec fn col_inv(s: PS, c: Col) -> bool {
 }
 
 pub open spec fn inv(s: PS) -> bool {
-    no_named_pack_missing(s)
+    // A blob has no snapshot and no fork: its only root class is the OCI manifests.
+    (s.kind == Kind::Blob ==> !s.src && !s.snp && !s.src_snap && !s.child && s.fork == ForkSt::Idle)
+    && no_named_pack_missing(s)
     && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
@@ -855,6 +890,9 @@ proof fn ev_gobs(s: PS, w: int, readable: bool)
     assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
         assert(col_inv(s, col(s, w2)));
         assert(col_inv(s, col(s, w)));
+        if s.kind == Kind::Blob {
+            assert(!s.src && !s.snp && !s.src_snap && !s.child);
+        }
         if w2 != w {
             assert(col(s2, w2) == col(s, w2));
         }
@@ -979,9 +1017,11 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
     }
 }
 
-pub proof fn lemma_the_initial_state_is_in_the_invariant(src_snap: bool)
+pub proof fn lemma_the_initial_state_is_in_the_invariant(kind: Kind, src_snap: bool)
+    requires
+        kind == Kind::Pack || !src_snap,
     ensures
-        inv(init_state(src_snap)),
+        inv(init_state(kind, src_snap)),
 {
 }
 
@@ -1004,10 +1044,21 @@ pub proof fn thm_g_no_named_pack_is_deleted(s: PS, t: Seq<Ev>)
 
 pub proof fn thm_g_from_the_empty_store(src_snap: bool, t: Seq<Ev>)
     ensures
-        no_named_pack_missing(run(init_state(src_snap), t)),
+        no_named_pack_missing(run(init_state(Kind::Pack, src_snap), t)),
 {
-    lemma_the_initial_state_is_in_the_invariant(src_snap);
-    thm_g_no_named_pack_is_deleted(init_state(src_snap), t);
+    lemma_the_initial_state_is_in_the_invariant(Kind::Pack, src_snap);
+    thm_g_no_named_pack_is_deleted(init_state(Kind::Pack, src_snap), t);
+}
+
+/// G for the blobs of an `oci/` tree: the same state machine ([`step`]) on a `Kind::Blob` object, whose one root class is the OCI manifests
+/// ([`scan_after_spec`]); along every sequence of events of any number of collectors and publishers, no blob an OCI manifest or an in-flight
+/// publish names is deleted.
+pub proof fn thm_g_no_named_blob_is_deleted(evs: Seq<Ev>)
+    ensures
+        no_named_pack_missing(run(init_state(Kind::Blob, false), evs)),
+{
+    lemma_the_initial_state_is_in_the_invariant(Kind::Blob, false);
+    thm_g_no_named_pack_is_deleted(init_state(Kind::Blob, false), evs);
 }
 
 // ---- Liveness: every refusal has a partner ----
@@ -1015,9 +1066,9 @@ pub proof fn thm_g_from_the_empty_store(src_snap: bool, t: Seq<Ev>)
 /// The scan order the proof needs.
 pub proof fn lemma_scan_visits_snapshots_before_manifests()
     ensures
-        scan_after_spec(None) == Some(Root::Snapshots),
-        scan_after_spec(Some(Root::Snapshots)) == Some(Root::Manifests),
-        scan_after_spec(Some(Root::Manifests)) == None::<Root>,
+        scan_after_spec(Kind::Pack, None) == Some(Root::Snapshots),
+        scan_after_spec(Kind::Pack, Some(Root::Snapshots)) == Some(Root::Manifests),
+        scan_after_spec(Kind::Pack, Some(Root::Manifests)) == None::<Root>,
 {
 }
 
