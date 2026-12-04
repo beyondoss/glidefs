@@ -36,11 +36,20 @@ fn encode(g: Gate) -> Option<u64> {
 }
 
 /// One handler's gate.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WriteGate {
     word: AtomicU64,
+    /// The kernel's entry rule: a write's (`handoff_phase::enter`) or a flush's (`handoff_phase::flush_enter`).
+    enter_rule: fn(Gate) -> Option<Gate>,
     /// Woken when the gate reopens, so a write held at a frozen gate runs again.
     reopened: tokio::sync::Notify,
+}
+
+impl Default for WriteGate {
+    /// A write gate, serving.
+    fn default() -> Self {
+        Self { word: AtomicU64::new(0), enter_rule: kernel::enter, reopened: tokio::sync::Notify::new() }
+    }
 }
 
 /// A write the gate admitted, counted in flight until this drops.
@@ -61,6 +70,11 @@ impl Drop for WriteGuard<'_> {
 pub struct Refused;
 
 impl WriteGate {
+    /// A cache's flush gate (every path that PUTs to the store enters it), serving.
+    pub fn flush() -> Self {
+        Self { enter_rule: kernel::flush_enter, ..Self::default() }
+    }
+
     /// Run `f` (a kernel step) on the current gate until its answer swaps in; returns the gate `f` saw and its answer, or `None` when `f` refused.
     fn apply(&self, f: impl Fn(Gate) -> Option<Gate>) -> Option<(Gate, Gate)> {
         let mut cur = self.word.load(Ordering::Acquire);
@@ -80,7 +94,7 @@ impl WriteGate {
 
     /// A write's entry: the kernel's `enter`. `Err` when the gate does not admit writes.
     pub fn enter(&self) -> Result<WriteGuard<'_>, Refused> {
-        self.apply(kernel::enter).map(|_| WriteGuard { gate: self }).ok_or(Refused)
+        self.apply(self.enter_rule).map(|_| WriteGuard { gate: self }).ok_or(Refused)
     }
 
     /// A write's entry that waits at a frozen or cut gate: held, not failed, so the guest's request is neither lost nor errored. It runs when
@@ -114,7 +128,7 @@ impl WriteGate {
     /// Whether the gate admits a write now, without counting one: for the zero-copy entries, whose in-flight window the data file's rotation gate
     /// counts (the caller holds it when it asks).
     pub fn admits(&self) -> bool {
-        kernel::enter(decode(self.word.load(Ordering::Acquire))).is_some()
+        (self.enter_rule)(decode(self.word.load(Ordering::Acquire))).is_some()
     }
 
     /// `freeze_all`: a serving gate becomes frozen (a frozen or cut one stays).
@@ -205,6 +219,19 @@ mod tests {
         assert!(!held.is_finished(), "a frozen gate holds the write");
         gate.unfreeze(true);
         tokio::time::timeout(std::time::Duration::from_secs(5), held).await.expect("reopened").unwrap();
+    }
+
+    /// `handoff_phase::flush_enter`: a flush gate admits while serving, and a frozen or cut one admits none.
+    #[test]
+    fn a_frozen_flush_gate_admits_no_flush() {
+        let gate = WriteGate::flush();
+        let g = gate.enter().expect("a serving flush gate admits");
+        gate.freeze();
+        assert!(gate.enter().is_err());
+        assert!(!gate.cut(false), "a flush is in flight");
+        drop(g);
+        assert!(gate.cut(false));
+        assert!(gate.enter().is_err());
     }
 
     /// A zero-copy write in flight keeps a frozen gate from cutting.

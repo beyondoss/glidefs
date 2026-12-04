@@ -25,7 +25,7 @@
 //! generation is refused whatever the revisions, and a token that caught up is
 //! admitted. instd's `recovery_kernel.rs` states the same lemmas over its twin.
 
-pub use glidefs_kernels::fence_kernel::{Attach, Fence, SyncStamp, attach_fence, attach_seize, compose_token, fence_attach, fence_latch, sync_stamp};
+pub use glidefs_kernels::fence_kernel::{Attach, Fence, SyncStamp, adopt_seed, attach_fence, attach_install, attach_seize, compose_token, fence_attach, fence_latch, sync_stamp};
 
 #[cfg(test)]
 mod tests {

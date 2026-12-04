@@ -57,6 +57,11 @@ mut_w3_sync_stamps_held_always = ["glidefs-kernels/mut_w3_sync_stamps_held_alway
 mut_w3_zero_held_never_latches = ["glidefs-kernels/mut_w3_zero_held_never_latches"]
 mut_w3_sync_fences_its_own_token = ["glidefs-kernels/mut_w3_sync_fences_its_own_token"]
 mut_w3_latches_an_equal_token = ["glidefs-kernels/mut_w3_latches_an_equal_token"]
+mut_n9_flush_ungated = ["glidefs-kernels/mut_n9_flush_ungated"]
+mut_n3_install_before_cas = ["glidefs-kernels/mut_n3_install_before_cas"]
+mut_w3_adopts_any_token = ["glidefs-kernels/mut_w3_adopts_any_token"]
+mut_n10_ignores_replay_seq = ["glidefs-kernels/mut_n10_ignores_replay_seq"]
+mut_n10_keeps_copy_on_fetch_error = ["glidefs-kernels/mut_n10_keeps_copy_on_fetch_error"]
 tokio-console = ["dep:console-subscriber"]
 # Enable test utilities (skip_recovery_for_test, etc.) for integration tests
 test-utils = []

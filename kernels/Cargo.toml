@@ -123,6 +123,18 @@ mut_w3_sync_fences_its_own_token = []
 # A writer whose token equals the store's latches fenced (liveness): the same.
 mut_w3_latches_an_equal_token = []
 
+# N9/N3/N10/seed (area W follow-up): each red in Verus on the named item and in a kernel test.
+# A flush or PUT sequence is admitted at a frozen or cut gate: Verus red on `handoff_phase::thm_no_put_after_preds_dead`.
+mut_n9_flush_ungated = []
+# A granted attach installs its token before its stamp's CAS is known: Verus red on `fence_kernel::thm_an_installed_token_was_stamped`.
+mut_n3_install_before_cas = []
+# A handoff successor adopts any token the snapshot carries: the same theorem.
+mut_w3_adopts_any_token = []
+# A takeover ignores the WAL sequence: Verus red on `handoff_phase::thm_a_successor_serves_only_a_current_cache_and_manifest`.
+mut_n10_ignores_replay_seq = []
+# A takeover keeps the pre-handoff manifest after a failed fetch: the same.
+mut_n10_keeps_copy_on_fetch_error = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

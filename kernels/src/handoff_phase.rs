@@ -84,6 +84,30 @@ pub fn enter(g: Gate) -> (r: Option<Gate>)
     }
 }
 
+/// A flush cycle's (or any S3 PUT sequence's) entry on the cache's flush gate: the same rule as a write's, a serving gate admits.
+#[cfg(not(feature = "mut_n9_flush_ungated"))]
+pub open spec fn flush_enter_spec(g: Gate) -> Option<Gate> {
+    enter_spec(g)
+}
+
+/// Mutation: a flush is admitted at a frozen or cut gate (today: the flush supervisor and the snapshot/drain passes run through a handoff).
+#[cfg(feature = "mut_n9_flush_ungated")]
+pub open spec fn flush_enter_spec(g: Gate) -> Option<Gate> {
+    if g.inflight < u64::MAX { Some(Gate { phase: g.phase, inflight: (g.inflight + 1) as u64 }) } else { None }
+}
+
+/// The flush gate's entry: taken by every path that PUTs to the store (`flush_dirty_inner`, the snapshot and drain passes, `sync_manifest`,
+/// the attach stamp), so the predecessor issues no PUT once its gate is cut.
+pub fn flush_enter(g: Gate) -> (r: Option<Gate>)
+    ensures
+        r == flush_enter_spec(g),
+{
+    if cfg!(feature = "mut_n9_flush_ungated") {
+        return if g.inflight < u64::MAX { Some(Gate { phase: g.phase, inflight: g.inflight + 1 }) } else { None };
+    }
+    enter(g)
+}
+
 pub open spec fn exit_spec(g: Gate) -> Gate {
     if g.inflight > 0 { Gate { phase: g.phase, inflight: (g.inflight - 1) as u64 } } else { g }
 }
@@ -191,9 +215,10 @@ pub fn unfreeze(g: Gate, successor_quiet: bool) -> (r: Gate)
     }
 }
 
-/// The predecessor's gate and the successor, in every interleaving the protocol allows.
+/// The predecessor's write gate, its flush gate (every S3 PUT) and the successor, in every interleaving the protocol allows.
 pub struct World {
     pub gate: Gate,
+    pub fgate: Gate,
     /// The successor was told `PREDS_DEAD` and is not known dead: it may be replaying the WAL tail, and from there it is the writer.
     pub succ_replaying: bool,
 }
@@ -203,11 +228,17 @@ pub enum WEvent {
     Enter,
     /// An admitted write completed.
     Exit,
-    /// `freeze_all`.
+    /// A flush cycle (a PUT sequence) entry on the predecessor.
+    FEnter,
+    /// An admitted flush completed.
+    FExit,
+    /// `freeze_all` (the writes and the flushes).
     Freeze,
-    /// `cut_all`.
+    /// `freeze_all`'s drain of the writes.
     Cut,
-    /// `PREDS_DEAD` is sent to the successor: only after the cut (`coordinator::freeze_all` answered for every handler).
+    /// `freeze_all`'s drain of the flushes.
+    FCut,
+    /// `PREDS_DEAD` is sent to the successor: only after every cut (`coordinator::freeze_all` answered for every handler and cache).
     Replay,
     /// The successor died, or was killed and reaped.
     SuccDie,
@@ -216,17 +247,24 @@ pub enum WEvent {
 }
 
 pub open spec fn start() -> World {
-    World { gate: Gate { phase: Phase::Serving, inflight: 0 }, succ_replaying: false }
+    World {
+        gate: Gate { phase: Phase::Serving, inflight: 0 },
+        fgate: Gate { phase: Phase::Serving, inflight: 0 },
+        succ_replaying: false,
+    }
 }
 
 pub open spec fn enabled(w: World, e: WEvent) -> bool {
     match e {
         WEvent::Enter => enter_spec(w.gate) is Some,
         WEvent::Exit => w.gate.inflight > 0,
+        WEvent::FEnter => flush_enter_spec(w.fgate) is Some,
+        WEvent::FExit => w.fgate.inflight > 0,
         WEvent::Freeze => true,
         WEvent::Cut => cut_spec(w.gate) is Some,
-        // PREDS_DEAD follows the cut: the gate is cut.
-        WEvent::Replay => w.gate.phase is Cut,
+        WEvent::FCut => cut_spec(w.fgate) is Some,
+        // PREDS_DEAD follows every cut: both gates are cut.
+        WEvent::Replay => w.gate.phase is Cut && w.fgate.phase is Cut,
         WEvent::SuccDie => true,
         WEvent::Unfreeze => true,
     }
@@ -236,18 +274,26 @@ pub open spec fn step(w: World, e: WEvent) -> World {
     match e {
         WEvent::Enter => World { gate: enter_spec(w.gate)->Some_0, ..w },
         WEvent::Exit => World { gate: exit_spec(w.gate), ..w },
-        WEvent::Freeze => World { gate: freeze_spec(w.gate), ..w },
+        WEvent::FEnter => World { fgate: flush_enter_spec(w.fgate)->Some_0, ..w },
+        WEvent::FExit => World { fgate: exit_spec(w.fgate), ..w },
+        WEvent::Freeze => World { gate: freeze_spec(w.gate), fgate: freeze_spec(w.fgate), ..w },
         WEvent::Cut => World { gate: cut_spec(w.gate)->Some_0, ..w },
+        WEvent::FCut => World { fgate: cut_spec(w.fgate)->Some_0, ..w },
         WEvent::Replay => World { succ_replaying: true, ..w },
         WEvent::SuccDie => World { succ_replaying: false, ..w },
-        WEvent::Unfreeze => World { gate: unfreeze_spec(w.gate, !w.succ_replaying), ..w },
+        WEvent::Unfreeze => World {
+            gate: unfreeze_spec(w.gate, !w.succ_replaying),
+            fgate: unfreeze_spec(w.fgate, !w.succ_replaying),
+            ..w
+        },
     }
 }
 
-/// A replaying successor means the gate is cut, and the gate admits no write. A cut gate has nothing in flight.
+/// A replaying successor means both gates are cut and admit nothing. A cut gate has nothing in flight.
 pub open spec fn inv(w: World) -> bool {
-    &&& w.succ_replaying ==> w.gate.phase is Cut && !admit_spec(w.gate.phase)
+    &&& w.succ_replaying ==> w.gate.phase is Cut && !admit_spec(w.gate.phase) && w.fgate.phase is Cut && !admit_spec(w.fgate.phase)
     &&& w.gate.phase is Cut ==> w.gate.inflight == 0
+    &&& w.fgate.phase is Cut ==> w.fgate.inflight == 0
 }
 
 pub proof fn lemma_the_start_is_in_the_invariant()
@@ -275,6 +321,19 @@ pub proof fn thm_one_writer_through_a_handoff(w: World)
         !admit_spec(w.gate.phase),
         w.gate.inflight == 0,
         enter_spec(w.gate) is None,
+{
+}
+
+/// P.handoff.glidefs-no-put-after-preds-dead: in every reachable state, once the successor was told `PREDS_DEAD` the predecessor's flush gate
+/// is cut: it admits no flush cycle, snapshot or drain pass, manifest sync or attach stamp (every path that PUTs takes that gate), and has none
+/// in flight.
+pub proof fn thm_no_put_after_preds_dead(w: World)
+    requires
+        inv(w),
+        w.succ_replaying,
+    ensures
+        flush_enter_spec(w.fgate) is None,
+        w.fgate.inflight == 0,
 {
 }
 
@@ -308,6 +367,87 @@ pub proof fn lemma_serving_admits(g: Gate)
     ensures
         enter_spec(g) is Some,
 {
+}
+
+/// What the successor's fetch of the volume manifest after the cut found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    /// The store's manifest was read and parsed: the successor's copy is replaced by it.
+    Fetched,
+    /// The store has no manifest.
+    Absent,
+    /// The fetch or the parse failed.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takeover {
+    /// The successor's cache and manifest are the predecessor's final ones: serve.
+    Adopt,
+    /// They may be stale: abort the takeover (the predecessor revives), serve nothing.
+    Refuse,
+}
+
+/// The successor's per-export takeover verdict in spec: its WAL replay reached the predecessor's `last_wal_seq`, and its manifest is the
+/// store's (fetched), or the store has none and the successor's own is empty.
+#[cfg(not(any(feature = "mut_n10_ignores_replay_seq", feature = "mut_n10_keeps_copy_on_fetch_error")))]
+pub open spec fn takeover_spec(replayed_seq: int, snapshot_seq: int, fetch: Fetch, local_manifest_empty: bool) -> Takeover {
+    if replayed_seq >= snapshot_seq && (fetch is Fetched || (fetch is Absent && local_manifest_empty)) {
+        Takeover::Adopt
+    } else {
+        Takeover::Refuse
+    }
+}
+
+/// Mutation: the replay's sequence is never compared with the snapshot's (today: `adopt_snapshot` never compares `last_wal_seq`).
+#[cfg(feature = "mut_n10_ignores_replay_seq")]
+pub open spec fn takeover_spec(replayed_seq: int, snapshot_seq: int, fetch: Fetch, local_manifest_empty: bool) -> Takeover {
+    if fetch is Fetched || (fetch is Absent && local_manifest_empty) { Takeover::Adopt } else { Takeover::Refuse }
+}
+
+/// Mutation: a failed manifest fetch keeps the pre-handoff copy (today: `recover_handoff_devices` warns and goes on).
+#[cfg(feature = "mut_n10_keeps_copy_on_fetch_error")]
+pub open spec fn takeover_spec(replayed_seq: int, snapshot_seq: int, fetch: Fetch, local_manifest_empty: bool) -> Takeover {
+    if replayed_seq >= snapshot_seq { Takeover::Adopt } else { Takeover::Refuse }
+}
+
+/// `HandoffCoordinator::takeover_exports`' verdict for one export, called with the replay's reached sequence, the snapshot's, the manifest
+/// fetch's result and whether the successor's warmed manifest names no pack. Every export, ublk or NBD, takes it.
+pub fn takeover_verdict(replayed_seq: u64, snapshot_seq: u64, fetch: Fetch, local_manifest_empty: bool) -> (r: Takeover)
+    ensures
+        r == takeover_spec(replayed_seq as int, snapshot_seq as int, fetch, local_manifest_empty),
+{
+    if cfg!(feature = "mut_n10_ignores_replay_seq") {
+        return if matches!(fetch, Fetch::Fetched) || (matches!(fetch, Fetch::Absent) && local_manifest_empty) {
+            Takeover::Adopt
+        } else {
+            Takeover::Refuse
+        };
+    }
+    if cfg!(feature = "mut_n10_keeps_copy_on_fetch_error") {
+        return if replayed_seq >= snapshot_seq { Takeover::Adopt } else { Takeover::Refuse };
+    }
+    if replayed_seq >= snapshot_seq && (matches!(fetch, Fetch::Fetched) || (matches!(fetch, Fetch::Absent) && local_manifest_empty)) {
+        Takeover::Adopt
+    } else {
+        Takeover::Refuse
+    }
+}
+
+/// P.handoff.glidefs-a-successor-serves-only-a-current-cache-and-manifest: an export is adopted only when the WAL replay reached the
+/// predecessor's last sequence and the manifest is the store's current one (or the store has none and the successor's is empty); a failed
+/// fetch is never adopted. Liveness partner: a caught-up replay with a fetched manifest is always adopted.
+pub proof fn thm_a_successor_serves_only_a_current_cache_and_manifest(replayed: int, snap: int, fetch: Fetch, empty: bool)
+    ensures
+        takeover_spec(replayed, snap, fetch, empty) is Adopt ==> replayed >= snap && !(fetch is Failed),
+        takeover_spec(replayed, snap, fetch, empty) is Adopt ==> (fetch is Fetched || local_empty_when_absent(fetch, empty)),
+        (replayed >= snap && fetch is Fetched) ==> takeover_spec(replayed, snap, fetch, empty) is Adopt,
+        (replayed >= snap && fetch is Absent && empty) ==> takeover_spec(replayed, snap, fetch, empty) is Adopt,
+{
+}
+
+pub open spec fn local_empty_when_absent(fetch: Fetch, empty: bool) -> bool {
+    fetch is Absent && empty
 }
 
 } // verus!
@@ -360,5 +500,23 @@ mod tests {
     #[test]
     fn a_frozen_idle_gate_cuts() {
         assert_eq!(cut(gate(Phase::Frozen, 0)).map(|g| g.phase), Some(Phase::Cut));
+    }
+
+    /// `thm_no_put_after_preds_dead`: the flush gate refuses at a frozen or cut gate and admits at a serving one.
+    #[test]
+    fn a_frozen_or_cut_flush_gate_admits_no_flush() {
+        assert_eq!(flush_enter(gate(Phase::Serving, 0)), Some(gate(Phase::Serving, 1)));
+        assert_eq!(flush_enter(gate(Phase::Frozen, 0)), None);
+        assert_eq!(flush_enter(gate(Phase::Cut, 0)), None);
+    }
+
+    /// `thm_a_successor_serves_only_a_current_cache_and_manifest`.
+    #[test]
+    fn a_successor_adopts_only_a_current_cache_and_manifest() {
+        assert_eq!(takeover_verdict(9, 10, Fetch::Fetched, false), Takeover::Refuse, "a replay behind the snapshot");
+        assert_eq!(takeover_verdict(10, 10, Fetch::Failed, true), Takeover::Refuse, "a failed manifest fetch");
+        assert_eq!(takeover_verdict(10, 10, Fetch::Absent, false), Takeover::Refuse, "no store manifest but a warmed one");
+        assert_eq!(takeover_verdict(10, 10, Fetch::Fetched, false), Takeover::Adopt);
+        assert_eq!(takeover_verdict(11, 10, Fetch::Absent, true), Takeover::Adopt);
     }
 }

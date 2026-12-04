@@ -378,6 +378,14 @@ impl WriteCache<Initializing> {
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            flush_gate: {
+                let gate = crate::handoff::gate::WriteGate::flush();
+                // A successor warming beside the predecessor flushes nothing until its takeover is done (`thaw_flushes`).
+                if super::inner::successor_passive() {
+                    gate.freeze();
+                }
+                gate
+            },
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
@@ -473,6 +481,14 @@ impl WriteCache<Initializing> {
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            flush_gate: {
+                let gate = crate::handoff::gate::WriteGate::flush();
+                // A successor warming beside the predecessor flushes nothing until its takeover is done (`thaw_flushes`).
+                if super::inner::successor_passive() {
+                    gate.freeze();
+                }
+                gate
+            },
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),

@@ -671,6 +671,11 @@ pub(crate) struct CacheInner {
     /// handler/router.
     pub(crate) fenced: AtomicBool,
 
+    /// The flush gate (`handoff::gate`, the proven `handoff_phase` kernel): every path that PUTs to the store (`flush_dirty_inner`, the snapshot
+    /// and drain passes, `sync_manifest`, the attach stamp) holds a guard from it. The predecessor freezes it when a handoff starts and cuts it
+    /// before PREDS_DEAD, so it issues no PUT once the successor may replay. A successor's starts frozen (passive) until its takeover is done.
+    pub(crate) flush_gate: crate::handoff::gate::WriteGate,
+
     /// Per-page CRC32C checksums captured at pwrite time from the guest's write
     /// buffer. One entry per block, value is per-page CRC array. Upsert via
     /// `insert()` — allocation happens outside the shard lock, lock hold time

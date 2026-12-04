@@ -374,6 +374,22 @@ impl WriteCache<Active> {
         )
     }
 
+    /// A handoff began: nothing PUTs to the store from here (a flush already running finishes; see [`Self::cut_flushes`]).
+    pub fn freeze_flushes(&self) {
+        self.inner.flush_gate.freeze();
+    }
+
+    /// `freeze_all`'s drain of the flush gate: `true` once every flush, snapshot, drain, manifest sync and attach stamp admitted before the
+    /// freeze has finished and the gate is cut, so this process issues no PUT after PREDS_DEAD.
+    pub fn cut_flushes(&self) -> bool {
+        self.inner.flush_gate.cut(false)
+    }
+
+    /// The handoff ended (aborted, or the successor took over): the flush gate reopens, unless it is cut and the successor may be replaying.
+    pub fn unfreeze_flushes(&self, successor_quiet: bool) {
+        self.inner.flush_gate.unfreeze(successor_quiet);
+    }
+
     /// Wait for any in-flight atomic flush cycle (Upload→ManifestSync
     /// →Evict→Checkpoint) to finish. Bounded by atomic flush latency
     /// (no longer the 8s freeze fence). Caller may still wrap in
@@ -1042,6 +1058,9 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         clean_cache: Option<&Arc<dyn BlockCache>>,
     ) -> Result<(FlushStats, u64), CacheError> {
+        // The one gate every flush path takes (the background `flush_packs`, and the snapshot / drain passes `flush_until_no_skips`): while a
+        // handoff has the flush gate frozen or cut, no rotation runs and nothing is PUT.
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let seq_cutpoint = self.inner.sequence.current();
 
         // Guard: if a flushing file exists on disk from a previous flush whose
@@ -1813,12 +1832,16 @@ impl WriteCache<Active> {
         // The freeze window is bounded (~hundreds of ms). Dirty data
         // accumulates briefly; the new daemon resumes flushing once
         // takeover completes.
-        if self.handoff_phase().is_active() {
-            debug!("flush_packs: skipping (handoff in progress)");
-            return Ok((FlushStats::default(), 0));
-        }
-        self.flush_dirty_inner(content_store, pack_index_cache, volume_manifest, clean_cache)
+        match self
+            .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, clean_cache)
             .await
+        {
+            Err(CacheError::HandoffInProgress) => {
+                debug!("flush_packs: skipping (handoff in progress)");
+                Ok((FlushStats::default(), 0))
+            }
+            other => other,
+        }
     }
 
     /// Upload the VolumeManifest (binary GLVM) to S3.
@@ -1832,6 +1855,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let manifest_bytes = volume_manifest.read().serialize()?;
         let expected_etag = self.inner.manifest_etag.lock().clone();
         let new_etag = content_store
@@ -1919,6 +1943,7 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<FlushStats, CacheError> {
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
         let (stats, _seq_cutpoint) = self
@@ -2025,6 +2050,8 @@ impl WriteCache<Active> {
         owner: Option<&str>,
         started: std::time::Instant,
     ) -> Result<SnapshotResult, CacheError> {
+        // The cut PUTs a marker, the manifests and the packs of its flush: it holds the flush gate for all of it.
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
