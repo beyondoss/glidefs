@@ -87,10 +87,11 @@ fn dv12_a_pack_that_names_the_block_is_backfilled() {
 
 #[test]
 fn dv11_a_write_never_proceeds_past_a_clean_block() {
-    assert_eq!(clean_wait(true, 0), Wait::Again);
-    assert_eq!(clean_wait(true, 5_000_000), Wait::Again);
-    assert_eq!(clean_wait(true, u64::MAX), Wait::Again);
-    assert_eq!(clean_wait(false, 9_000_000), Wait::Proceed);
+    // Well past 5 s of 50 us looks.
+    for _ in 0..300_000 {
+        assert_eq!(clean_wait(true), Wait::Again);
+    }
+    assert_eq!(clean_wait(false), Wait::Proceed);
 }
 
 #[test]

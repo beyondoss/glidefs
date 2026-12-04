@@ -203,51 +203,53 @@ pub enum Wait {
     Again,
 }
 
-pub open spec fn clean_wait_spec(is_clean: bool, waited_us: u64) -> Wait {
+pub open spec fn clean_wait_spec(is_clean: bool) -> Wait {
     if is_clean { Wait::Again } else { Wait::Proceed }
 }
 
 /// A write waits for a block another writer holds (`CLEAN`) until the claim resolves, with no timeout of its own: going on without the claim
 /// could land the claimant's stale pre-image over the guest's bytes, and failing the write would give the guest an EIO for a slow store.
-/// `waited_us` is the time spent so far (only a deadline would use it).
 #[cfg(not(feature = "mut_dv11_today"))]
-pub fn clean_wait(is_clean: bool, waited_us: u64) -> (r: Wait)
+pub fn clean_wait(is_clean: bool) -> (r: Wait)
     ensures
-        r == clean_wait_spec(is_clean, waited_us),
+        r == clean_wait_spec(is_clean),
         r is Proceed ==> !is_clean,
 {
     if is_clean { Wait::Again } else { Wait::Proceed }
 }
 
+/// Mutant clock: today's wait gives up after 5 s of 50 us polls (100 000 looks); the mutant counts its own looks.
+#[cfg(feature = "mut_dv11_today")]
+#[verifier::external_body]
+fn expired() -> (b: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    LOOKS.fetch_add(1, Ordering::Relaxed) >= 100_000
+}
+
 /// Mutation (today's `handler.rs:464-473`): after 5 s the wait warns and proceeds.
 #[cfg(feature = "mut_dv11_today")]
-pub fn clean_wait(is_clean: bool, waited_us: u64) -> (r: Wait)
+pub fn clean_wait(is_clean: bool) -> (r: Wait)
     ensures
-        r == clean_wait_spec(is_clean, waited_us),
+        r == clean_wait_spec(is_clean),
         r is Proceed ==> !is_clean,
 {
-    if is_clean && waited_us < 5_000_000 { Wait::Again } else { Wait::Proceed }
+    if is_clean && !expired() { Wait::Again } else { Wait::Proceed }
 }
 
-pub proof fn thm_a_write_never_proceeds_past_a_clean_block(is_clean: bool, waited_us: u64)
+pub proof fn thm_a_write_never_proceeds_past_a_clean_block(is_clean: bool)
     ensures
-        clean_wait_spec(is_clean, waited_us) == Wait::Proceed <==> !is_clean,
+        clean_wait_spec(is_clean) == Wait::Proceed <==> !is_clean,
 {
 }
 
-/// Liveness partner, under the fairness axiom AX-claim-resolves: every claim on a block is resolved (committed, or released: the claimant's
-/// `ClaimedBlocks` guard drops on every exit, and the S3 fetch under a claim has its own bounded timeout that ends in a release) within
-/// `resolves_at_us` of the wait's start, so the block is not `CLEAN` from then on. Then the wait ends: the ranking is `resolves_at_us -
-/// waited_us`, which falls by `step_us` on every `Again`, and the verdict at or past `resolves_at_us` is `Proceed`.
-pub proof fn thm_a_wait_on_a_clean_block_ends(waited_us: u64, resolves_at_us: u64, step_us: u64)
-    requires
-        step_us > 0,
-        waited_us < resolves_at_us,
-        waited_us as int + step_us as int <= u64::MAX as int,
+/// The refusal's partner: the wait ends the moment the block is no longer `CLEAN`. That the claim on a block does resolve (a materialization
+/// claim's guard drops and its fetch has a bounded timeout; a zero-ZC write's claim is committed or released when its I/O completes) is NOT
+/// proved here: it is the open item recorded in the PR, not an axiom of this theorem.
+pub proof fn thm_a_wait_on_a_clean_block_ends_when_the_block_stops_being_clean()
     ensures
-        clean_wait_spec(true, waited_us) == Wait::Again,
-        resolves_at_us as int - (waited_us as int + step_us as int) < resolves_at_us as int - waited_us as int,
-        (waited_us as int + step_us as int >= resolves_at_us as int) ==> clean_wait_spec(false, (waited_us + step_us) as u64) == Wait::Proceed,
+        clean_wait_spec(false) == Wait::Proceed,
+        clean_wait_spec(true) == Wait::Again,
 {
 }
 

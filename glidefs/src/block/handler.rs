@@ -493,10 +493,8 @@ impl BlockHandler {
             // CLEAN-wait branch — only the gate location differs.
             //
             // No deadline (`backfill_kernel::clean_wait`): the write never goes on past a
-            // CLEAN block and never fails because a store fetch is slow. The wait ends because
-            // the claimant always commits or releases: its claim guard drops on every exit
-            // (a panicking winner included) and the fetch under the claim has its own
-            // bounded timeout that ends in a release (AX-claim-resolves).
+            // CLEAN block and never fails because a store fetch is slow. The wait ends when
+            // the claimant commits or releases (see the PR's open item on proving that).
             //
             // A LIVE (merely slow) winner is also ordered by the data_file
             // WRITE lock: its commit (`write_materialized`) takes it, and our
@@ -507,12 +505,10 @@ impl BlockHandler {
             // the block is meanwhile evicted and RE-claimed, `pre_write`'s
             // `set_present` invalidates the winner's claim token, so its stale
             // pre-image aborts there too. See `MaterializationClaim::is_valid`.
-            let clean_started = std::time::Instant::now();
             loop {
                 loop {
                     use backfill_kernel::{clean_wait, Wait};
-                    let waited_us = u64::try_from(clean_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    match clean_wait(self.cache.block_state(idx).is_clean(), waited_us) {
+                    match clean_wait(self.cache.block_state(idx).is_clean()) {
                         Wait::Proceed => break,
                         Wait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
                     }
