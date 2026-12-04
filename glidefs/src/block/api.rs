@@ -1247,6 +1247,7 @@ where
                 Err(RouterError::Manifest(m)) => {
                     error_response(StatusCode::NOT_FOUND, &m)
                 }
+                Err(e @ RouterError::BaseConflict(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -2110,7 +2111,7 @@ mod tests {
             "test/exports/custompool",
         );
         let seed = crate::block::volume_manifest::VolumeManifest::new(10 * 1024 * 1024, 128 * 1024);
-        cs.put_manifest("vol1", seed.serialize().unwrap(), None)
+        cs.seed_manifest("vol1", seed.serialize().unwrap())
             .await
             .unwrap();
 

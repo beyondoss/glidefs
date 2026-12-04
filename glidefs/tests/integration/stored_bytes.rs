@@ -186,7 +186,7 @@ async fn compaction_preserves_count_and_tombstones() {
     assert!(vm.read().chunk_pack_ids(0).unwrap().len() > 16);
 
     let compact_cc: Arc<dyn BlockCache> = cc.clone();
-    let results = compact_if_needed(16, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc)
+    let results = compact_if_needed(16, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
         .await
         .unwrap();
     assert!(!results.is_empty(), "compaction should have run");
@@ -218,8 +218,9 @@ async fn flush_racing_compaction_keeps_count_exact() {
 
         let compact_cc: Arc<dyn BlockCache> = cc.clone();
         let no_idle = HashMap::new();
+        let test_owner = glidefs::block::content_store::PublishOwner::new("test", 0, 0);
         let (compacted, flushed) = tokio::join!(
-            compact_if_needed(16, 0.5, 0, &no_idle, &cs, &pic, &vm, &compact_cc),
+            compact_if_needed(16, 0.5, 0, &no_idle, &cs, &pic, &vm, &compact_cc, &test_owner),
             async {
                 for _ in 0..yields {
                     tokio::task::yield_now().await;
@@ -332,7 +333,7 @@ async fn random_ops_match_model_and_oracle() {
                         if nz { live.insert(b); } else { live.remove(&b); }
                     }
                     if op == 5 {
-                        let _ = compact_if_needed(2, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc).await;
+                        let _ = compact_if_needed(2, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
                     }
                     assert_stored(&cs, &vm, live.len() as u64, &format!("seed {seed} step {step}")).await;
                 }

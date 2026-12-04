@@ -468,15 +468,113 @@ impl WriteCache<Active> {
         let _g = self.inner.flush_lock.lock().await;
     }
 
-    /// Overwrite the manifest ETag the cache will send on the next
-    /// `put_manifest`. Used by the handoff successor after reloading
-    /// the volume manifest from S3 in `recover_handoff_devices`, so
-    /// the next conditional-PUT carries the fresh ETag (avoiding a
-    /// `PreconditionFailed` from the server's perspective). The
-    /// `pub(crate)` visibility lets the handoff coordinator set this
-    /// from a sibling module without exposing `inner`.
-    pub(crate) fn set_manifest_etag(&self, etag: Option<String>) {
-        *self.inner.manifest_etag.lock() = etag;
+    /// Set what the cache holds of the manifest object: the version the handoff successor read when it reloaded the volume manifest from S3
+    /// in `recover_handoff_devices`, so its next publish replaces that version. The `pub(crate)` visibility lets the handoff coordinator set
+    /// this from a sibling module without exposing `inner`.
+    pub(crate) fn set_manifest_seen(&self, seen: crate::block::content_store::ManifestSeen) {
+        *self.inner.manifest_seen.lock() = seen;
+    }
+
+    /// What the cache holds of the manifest object.
+    pub(crate) fn manifest_seen(&self) -> crate::block::content_store::ManifestSeen {
+        self.inner.manifest_seen.lock().clone()
+    }
+
+    /// Publish the live manifest as the export's manifest, replacing the version this writer holds and no other
+    /// (`ContentStore::publish_manifest`), and hold the version the store then has. The writer's composite fence token rides along so a
+    /// strictly newer owner is told apart from a plain conflict. The manifest is serialized and its `pack_epoch` read under one read guard, and
+    /// that epoch is what the store holds once the PUT lands. Callers hold `flush_lock`: the held version is read and written under it.
+    pub(crate) async fn publish_live(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+    ) -> Result<(), CacheError> {
+        match self.publish_live_unlatched(content_store, volume_manifest).await {
+            Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
+            other => other,
+        }
+    }
+
+    /// [`Self::publish_live`] without the fence latch: a refusal comes back as the store's error and nothing is latched. The attach fence's
+    /// seize uses it: a conflict there is answered by a reload and another try, not by fencing the writer.
+    pub(crate) async fn publish_live_unlatched(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+    ) -> Result<(), CacheError> {
+        self.publish_live_as(content_store, volume_manifest, self.manifest_seen()).await
+    }
+
+    /// [`Self::publish_live_unlatched`] replacing the version `seen` names rather than the one the cache holds: the attach fence's seize stamps
+    /// with the mode its verdict names (`Create` when it read no manifest).
+    pub(crate) async fn publish_live_as(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        seen: crate::block::content_store::ManifestSeen,
+    ) -> Result<(), CacheError> {
+        // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
+        // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
+        // stay (`ContentStore::begin_publish`, theorem G).
+        let ticket = content_store.begin_publish();
+        let (bytes, epoch, named) = {
+            let vm = volume_manifest.read();
+            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids())
+        };
+        let held = crate::block::fence::compose_token(
+            *self.inner.current_generation.lock(),
+            *self.inner.current_lease_revision.lock(),
+        );
+        match content_store.publish_manifest(&self.inner.export_name, bytes, &seen, held).await {
+            Ok(now) => {
+                *self.inner.manifest_seen.lock() = now;
+                self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
+                content_store.end_publish(ticket, &named).await;
+                Ok(())
+            }
+            Err(e) => Err(CacheError::ContentStore(e)),
+        }
+    }
+
+    /// Whether the in-memory manifest names packs the stored one does not (a flush appended them and its PUT failed, or a compaction replaced
+    /// packs and its sync has not landed).
+    pub(crate) fn manifest_ahead(
+        &self,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+    ) -> bool {
+        volume_manifest.read().pack_epoch.0 > self.inner.manifest_published_epoch.load(Ordering::Acquire)
+    }
+
+    /// A manifest publish that was fenced is the terminal [`CacheError::Fenced`] (latching `fenced`: the write path rejects further guest
+    /// writes); any other error passes through.
+    fn publish_error(&self, e: crate::block::content_store::ContentStoreError) -> CacheError {
+        match e {
+            crate::block::content_store::ContentStoreError::ManifestFenced { generation, lease_revision } => {
+                let held = *self.inner.current_generation.lock();
+                let held_lease = *self.inner.current_lease_revision.lock();
+                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                warn!(
+                    export = %self.inner.export_name,
+                    held,
+                    held_lease,
+                    superseded_by = generation,
+                    superseded_by_lease = lease_revision,
+                    "manifest sync FENCED: volume taken by a newer token"
+                );
+                CacheError::Fenced { held, superseded_by: generation }
+            }
+            // Another writer's version stands, the manifest was purged, or the backend names no version: this writer's writes can never commit
+            // (`manifest_publish::on_conflict`: Conflict, Gone; `publish_mode`: Refuse). Latch `fenced` so the write path stops acking them
+            // (NEW-5: they were acked and never flushed while the scheduler had stopped); re-attaching reads the current version.
+            e @ (crate::block::content_store::ContentStoreError::PreconditionFailed(_)
+            | crate::block::content_store::ContentStoreError::ManifestGone(_)
+            | crate::block::content_store::ContentStoreError::ManifestUnversioned(_)) => {
+                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                warn!(export = %self.inner.export_name, error = %e, "manifest publish refused: writes fenced");
+                e.into()
+            }
+            e => e.into(),
+        }
     }
 
     /// Replay any WAL entries newer than the current sequence number and
@@ -1705,9 +1803,9 @@ impl WriteCache<Active> {
 
             // Chunk live-block count after this pack applies: absolute, from the
             // merged view of the existing packs plus this pack's entries (a
-            // zero block is a tombstone, not live). Always exact: the merged
-            // view above is never partial.
-            let live_blocks = existing_blocks.as_ref().map(|existing| {
+            // zero block is a tombstone, not live). Exact or unknown: a count
+            // past u32::MAX (`live_after`) stays unknown for the backfill.
+            let live_blocks = existing_blocks.as_ref().and_then(|existing| {
                 crate::block::pack_index_cache::live_blocks_after(
                     existing,
                     blocks_for_pack.iter().map(|(h, off, _)| (*off, *h != zero_hash)),
@@ -1736,9 +1834,11 @@ impl WriteCache<Active> {
 
             // Push upload future — runs concurrently with next chunk's compute.
             let cs = &content_store;
+            let owner = self.publish_owner();
             in_flight.push(Box::pin(async move {
-                let entries = cs
-                    .stream_chunk_pack(chunk_idx, pack_id, blocks_for_pack, blocks_per_chunk)
+                // The id the store used: the content id, or a fresh one if a collector had claimed that key.
+                let (pack_id, entries) = cs
+                    .stream_chunk_pack(chunk_idx, pack_id, blocks_for_pack, blocks_per_chunk, &owner)
                     .await?;
                 Ok((chunk_idx, pack_id, live_blocks, entries))
             }));
@@ -1828,37 +1928,32 @@ impl WriteCache<Active> {
         // `flush_lock` (held by the caller).
         // Whether the manifest in the store names what this flush uploaded (nothing new to name: every block deduped against packs it
         // already names). The eviction below is the kernel's `Evict { covered }` (`flush_kernel::step`): without it no block leaves SYNCING.
-        let mut manifest_covers = !need_sync;
-        if need_sync {
-            let manifest_bytes = volume_manifest.read().serialize()?;
-            let expected_etag = self.inner.manifest_etag.lock().clone();
-            let mut last_err: Option<crate::block::content_store::ContentStoreError> = None;
+        //
+        // The PUT is needed when this flush staged a pack OR the in-memory manifest is ahead of the stored one (an earlier flush appended packs
+        // and its PUT failed: this flush's dedup finds them in the manifest and stages nothing, yet no stored manifest names them,
+        // `glidefs_kernels::manifest_cover::needs_put`, NEW-4). `covered` is then true only when the PUT landed.
+        let needs_put = glidefs_kernels::manifest_cover::needs_put(need_sync, self.manifest_ahead(volume_manifest));
+        let mut put_landed = false;
+        if needs_put {
+            let mut last_err: Option<CacheError> = None;
             for attempt in 0..3u32 {
-                match content_store
-                    .put_manifest(
-                        &self.inner.export_name,
-                        manifest_bytes.clone(),
-                        expected_etag.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(new_etag) => {
-                        *self.inner.manifest_etag.lock() = new_etag;
-                        manifest_covers = true;
+                match self.publish_live(content_store, volume_manifest).await {
+                    Ok(()) => {
+                        put_landed = true;
                         last_err = None;
                         break;
                     }
-                    Err(e @ crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                        // Another writer moved the manifest. A strictly newer
-                        // token is a terminal FENCE; anything else is a
-                        // transient same-token race: return Err and the outer
-                        // flush_dirty_inner re-dirties the SYNCING blocks via
-                        // flushing-file recovery so the next cycle retries.
-                        return Err(self
-                            .fenced_by_newer_token(content_store)
-                            .await
-                            .unwrap_or_else(|| e.into()));
-                    }
+                    // Another writer's version stands (it is never replaced), a strictly newer token owns the volume, the manifest was
+                    // purged, or the backend names no version: none retries here. A plain conflict returns Err and the outer
+                    // flush_dirty_inner re-dirties the SYNCING blocks via flushing-file recovery.
+                    Err(
+                        e @ (CacheError::Fenced { .. }
+                        | CacheError::ContentStore(
+                            crate::block::content_store::ContentStoreError::PreconditionFailed(_)
+                            | crate::block::content_store::ContentStoreError::ManifestGone(_)
+                            | crate::block::content_store::ContentStoreError::ManifestUnversioned(_),
+                        )),
+                    ) => return Err(e),
                     Err(e) => {
                         warn!(
                             error = %e, attempt = attempt + 1,
@@ -1875,9 +1970,10 @@ impl WriteCache<Active> {
                 }
             }
             if let Some(e) = last_err {
-                return Err(e.into());
+                return Err(e);
             }
         }
+        let manifest_covers = glidefs_kernels::manifest_cover::covered(needs_put, put_landed);
 
         #[cfg(feature = "test-utils")]
         self.flush_gate(super::inner::FlushStep::BeforeEvict, flushed_blocks.len()).await;
@@ -1997,6 +2093,15 @@ impl WriteCache<Active> {
         }
     }
 
+    /// Who this export's pack uploads are for: its name under the fence token it holds now.
+    pub fn publish_owner(&self) -> crate::block::content_store::PublishOwner {
+        crate::block::content_store::PublishOwner::new(
+            &self.inner.export_name,
+            *self.inner.current_generation.lock(),
+            *self.inner.current_lease_revision.lock(),
+        )
+    }
+
     /// Upload the VolumeManifest (binary GLVM) to S3.
     ///
     /// Uses conditional PUT (`If-Match`) when we have a known ETag, preventing
@@ -2020,16 +2125,8 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
-        let manifest_bytes = volume_manifest.read().serialize()?;
-        let expected_etag = self.inner.manifest_etag.lock().clone();
-        let new_etag = content_store
-            .put_manifest(
-                &self.inner.export_name,
-                manifest_bytes,
-                expected_etag.as_deref(),
-            )
-            .await?;
-        *self.inner.manifest_etag.lock() = new_etag;
+        // The publish takes its ticket before it serializes and ends it once the manifest is in the store (`publish_live`), before the checkpoint.
+        self.publish_live(content_store, volume_manifest).await?;
         self.checkpoint_locked().await?;
         // Manifest synced and checkpoint persisted. The flushing file goes only if nothing needs it: a block stranded SYNCING by a failed flush
         // has its bytes only there (`flushing_file::unlink_verdict`).
@@ -2113,71 +2210,11 @@ impl WriteCache<Active> {
             // No packs uploaded → atomic flush skipped its internal sync.
             // Push the manifest unconditionally so the export is
             // discoverable by cold readers.
-            let manifest_bytes = volume_manifest.read().serialize()?;
-            let expected_etag = self.inner.manifest_etag.lock().clone();
-            let new_etag = match content_store
-                .put_manifest(
-                    &self.inner.export_name,
-                    manifest_bytes,
-                    expected_etag.as_deref(),
-                )
-                .await
-            {
-                Ok(etag) => etag,
-                // The idle path (nothing dirty, nothing uploaded) reaches the
-                // manifest PUT without the atomic flush's fence check; classify
-                // here so an evacuated source's drain reports `Fenced`, not a
-                // raw ETag mismatch.
-                Err(e @ crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                    return Err(self
-                        .fenced_by_newer_token(content_store)
-                        .await
-                        .unwrap_or_else(|| e.into()));
-                }
-                Err(e) => return Err(e.into()),
-            };
-            *self.inner.manifest_etag.lock() = new_etag;
+            // The idle path (nothing dirty, nothing uploaded) reaches the manifest PUT without the atomic flush's retry loop; a fenced
+            // publish still reports `Fenced`, not a raw ETag mismatch.
+            self.publish_live(content_store, volume_manifest).await?;
         }
         Ok(stats)
-    }
-
-    /// After a manifest `PreconditionFailed`: is the S3 manifest owned by a
-    /// strictly newer composite fence token than the one this writer was
-    /// granted? If so latch `fenced` (the write path rejects further guest
-    /// writes) and return the terminal [`CacheError::Fenced`]. A strictly-newer
-    /// composite covers both a cross-node re-placement (higher generation) and
-    /// a same-node re-fork (same generation, higher lease_revision). `None`
-    /// means a transient same-token race (or an unreadable manifest): retry.
-    async fn fenced_by_newer_token(
-        &self,
-        content_store: &ContentStore,
-    ) -> Option<CacheError> {
-        let (held, held_lease) = self.held_token();
-        let (data, _etag) = content_store
-            .get_manifest(&self.inner.export_name)
-            .await
-            .ok()
-            .flatten()?;
-        let s3_vm = crate::block::volume_manifest::VolumeManifest::deserialize(&data).ok()?;
-        // The proven kernel's latch (`fence_kernel::fence_latch`): the store's token is strictly above ours, `0/0` included.
-        if !crate::block::fence::fence_latch(held, held_lease, s3_vm.generation, s3_vm.lease_revision) {
-            return None;
-        }
-        self.inner
-            .fenced
-            .store(true, std::sync::atomic::Ordering::Release);
-        warn!(
-            export = %self.inner.export_name,
-            held,
-            held_lease,
-            superseded_by = s3_vm.generation,
-            superseded_by_lease = s3_vm.lease_revision,
-            "manifest sync FENCED: volume taken by a newer token"
-        );
-        Some(CacheError::Fenced {
-            held,
-            superseded_by: s3_vm.generation,
-        })
     }
 
     /// Take a point-in-time snapshot.
@@ -2248,7 +2285,7 @@ impl WriteCache<Active> {
             .await?;
 
         let manifest_bytes = volume_manifest.read().serialize()?;
-        let manifest_etag = self.inner.manifest_etag.lock().clone();
+        let manifest_etag = self.manifest_seen().etag().map(str::to_string);
 
         // An owned cut writes only while its request is younger than the bound, checked here under the lock before each write: a closed
         // tag's marker is removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
@@ -2382,3 +2419,4 @@ impl WriteCache<Active> {
         Ok(glidefs_kernels::snapshot_owner::retry_answer(&owned))
     }
 }
+

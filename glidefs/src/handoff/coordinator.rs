@@ -462,7 +462,7 @@ impl HandoffCoordinator {
                 Takeover::Adopt => {
                     if let Some((new_vm, etag)) = fetched {
                         *vm.write() = new_vm;
-                        cache.set_manifest_etag(etag);
+                        cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
                         info!(export = %snap.name, "handoff: reloaded volume manifest from the store");
                     }
                 }

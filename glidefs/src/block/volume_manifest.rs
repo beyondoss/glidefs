@@ -106,6 +106,25 @@ const FLAG_LIVE_COUNTS: u8 = 1;
 ///
 /// Stored as binary GLVM at the same `manifests/{export_name}` S3 key.
 /// Sparse: only chunks with written data appear. Absent = all-zero / unwritten.
+/// A mark of the last change to which packs the manifest names: a process-wide counter, so a manifest replaced wholesale (a reload from the
+/// store carries mark 0) is never mistaken for one ahead of the store. Not part of the manifest: never serialized, always equal.
+#[derive(Debug, Clone, Copy, Eq)]
+pub struct PackEpoch(pub u64);
+
+impl PartialEq for PackEpoch {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+static PACK_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl PackEpoch {
+    fn next() -> Self {
+        Self(PACK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeManifest {
     /// Device size in bytes.
@@ -137,6 +156,9 @@ pub struct VolumeManifest {
     /// only when `> 0` (manifest v9/v10), so generation-only exports stay
     /// byte-identical to v5/v6/v7/v8.
     pub lease_revision: u64,
+    /// The mark of the last change to the packs this manifest names (`append_pack`, `replace_packs_cas`). The cache compares it with the mark of
+    /// the manifest it last stored: a manifest ahead of the stored one is PUT before any block is evicted (`manifest_cover::needs_put`).
+    pub pack_epoch: PackEpoch,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +175,12 @@ pub enum VolumeManifestError {
     CrcMismatch { stored: u32, computed: u32 },
     #[error("chunk {chunk_idx} has {pack_count} packs, exceeds u16::MAX (65535)")]
     PackCountOverflow { chunk_idx: u32, pack_count: usize },
+    #[error("chunk size {0} does not fit the format's u32")]
+    ChunkSizeOverflow(u64),
+    #[error("chunk entry {chunk_idx} is a duplicate or out of order")]
+    ChunkOutOfOrder { chunk_idx: u32 },
+    #[error("{extra} unexpected bytes between the manifest's trailers and its CRC")]
+    TrailingBytes { extra: usize },
 }
 
 impl VolumeManifest {
@@ -166,6 +194,7 @@ impl VolumeManifest {
             prefetch_len: None,
             generation: 0,
             lease_revision: 0,
+            pack_epoch: PackEpoch(0),
         }
     }
 
@@ -237,6 +266,7 @@ impl VolumeManifest {
             .or_insert_with(|| ChunkEntry { packs: Vec::new(), live_blocks: Some(0) });
         entry.packs.push(pack_id);
         entry.live_blocks = live_blocks;
+        self.pack_epoch = PackEpoch::next();
     }
 
     /// Record a chunk's live-block count, computed from `packs`, if it is still
@@ -321,6 +351,7 @@ impl VolumeManifest {
         } else {
             entry.packs = merged;
         }
+        self.pack_epoch = PackEpoch::next();
 
         true
     }
@@ -395,13 +426,17 @@ impl VolumeManifest {
             + fence_trailer
             + live_trailer
             + 4; // +4 for CRC32
+        // The format stores the chunk size in a u32: a size it cannot hold is refused, never truncated (`manifest_decode::chunk_size_fits`).
+        if !glidefs_kernels::manifest_decode::chunk_size_fits(self.chunk_size) {
+            return Err(VolumeManifestError::ChunkSizeOverflow(self.chunk_size));
+        }
         let mut buf = Vec::with_capacity(total);
 
         // Header (32 bytes).
         buf.extend_from_slice(GLVM_MAGIC); // 4
         buf.extend_from_slice(&version.to_le_bytes()); // 2
         buf.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes()); // 4
-        // chunk_size: truncate to u32 (128 MiB fits)
+        // chunk_size: checked above to fit a u32 (128 MiB does)
         buf.extend_from_slice(&(self.chunk_size as u32).to_le_bytes()); // 4
         buf.extend_from_slice(&self.block_size.to_le_bytes()); // 4
         buf.extend_from_slice(&self.size.to_le_bytes()); // 8
@@ -513,6 +548,7 @@ impl VolumeManifest {
         // Parse chunk entries (pack_count is u16 LE).
         let mut chunks = BTreeMap::new();
         let mut pos = GLVM_HEADER_SIZE;
+        let mut prev_chunk: Option<u32> = None;
         for _ in 0..chunk_count {
             if pos + 6 > crc_offset {
                 return Err(VolumeManifestError::TooShort);
@@ -521,6 +557,12 @@ impl VolumeManifest {
             let pack_count =
                 u16::from_le_bytes(data[pos + 4..pos + 6].try_into().unwrap()) as usize;
             pos += 6;
+            // Entries arrive in strictly ascending index order (the writer walks a BTreeMap): a duplicate would overwrite an earlier
+            // entry's pack list silently (`manifest_decode::chunk_admit`).
+            if !glidefs_kernels::manifest_decode::chunk_admit(prev_chunk, chunk_idx) {
+                return Err(VolumeManifestError::ChunkOutOfOrder { chunk_idx });
+            }
+            prev_chunk = Some(chunk_idx);
 
             if pos + pack_count * 8 > crc_offset {
                 return Err(VolumeManifestError::TooShort);
@@ -581,6 +623,11 @@ impl VolumeManifest {
             }
         }
 
+        // The trailers end exactly at the CRC: bytes between are refused, not ignored (`manifest_decode::exact_end`).
+        if !glidefs_kernels::manifest_decode::exact_end(pos, crc_offset) {
+            return Err(VolumeManifestError::TrailingBytes { extra: crc_offset.saturating_sub(pos) });
+        }
+
         Ok(VolumeManifest {
             size: device_size,
             chunk_size,
@@ -589,6 +636,7 @@ impl VolumeManifest {
             prefetch_len,
             generation,
             lease_revision,
+            pack_epoch: PackEpoch(0),
         })
     }
 }
@@ -1175,5 +1223,41 @@ mod tests {
         assert_eq!(m.chunks[&1].live_blocks, None, "stale pack list is ignored");
         m.set_live_blocks_if_unknown(1, &[8], 5);
         assert_eq!(m.chunks[&1].live_blocks, Some(5));
+    }
+
+    /// NEW-7: a chunk size the format cannot hold is refused at write, never truncated (`mut_new7_today`).
+    #[test]
+    fn a_chunk_size_the_format_cannot_hold_is_refused() {
+        let mut m = VolumeManifest::new(8 * 1024 * 1024, 4096);
+        m.chunk_size = u64::from(u32::MAX) + 1;
+        assert!(matches!(m.serialize(), Err(VolumeManifestError::ChunkSizeOverflow(_))));
+        m.chunk_size = DEFAULT_CHUNK_SIZE;
+        assert_eq!(VolumeManifest::deserialize(&m.serialize().unwrap()).unwrap().chunk_size, DEFAULT_CHUNK_SIZE);
+    }
+
+    fn recrc(mut body: Vec<u8>) -> Vec<u8> {
+        let n = body.len() - 4;
+        let crc = crc_fast::crc32_iscsi(&body[..n]);
+        body[n..].copy_from_slice(&crc.to_le_bytes());
+        body
+    }
+
+    /// NEW-8: a CRC-valid manifest with a duplicate chunk entry, or bytes before the CRC the decoder does not read, is refused (`mut_new8_today`).
+    #[test]
+    fn a_malformed_manifest_body_is_refused() {
+        let mut m = VolumeManifest::new(8 * 1024 * 1024 * 1024, 4096);
+        m.append_pack(5, 0xaa, Some(1));
+        m.append_pack(7, 0xbb, Some(1));
+        let good = m.serialize().unwrap();
+        assert!(VolumeManifest::deserialize(&good).is_ok());
+        // The second entry's index patched to the first's: a duplicate.
+        let second = GLVM_HEADER_SIZE + 4 + 2 + 8;
+        let mut dup = good.clone();
+        dup[second..second + 4].copy_from_slice(&5u32.to_le_bytes());
+        assert!(matches!(VolumeManifest::deserialize(&recrc(dup)), Err(VolumeManifestError::ChunkOutOfOrder { chunk_idx: 5 })));
+        // A byte between the last trailer and the CRC.
+        let mut extra = good.clone();
+        extra.insert(extra.len() - 4, 0);
+        assert!(matches!(VolumeManifest::deserialize(&recrc(extra)), Err(VolumeManifestError::TrailingBytes { extra: 1 })));
     }
 }

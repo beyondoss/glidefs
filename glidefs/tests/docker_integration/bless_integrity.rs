@@ -224,7 +224,7 @@ async fn bless_image_to_s3(
     for (chunk_idx, blocks) in chunks {
         let pack_id = content_pack_id(&blocks);
         content_store
-            .stream_chunk_pack(chunk_idx, pack_id, blocks, block_size)
+            .stream_chunk_pack(chunk_idx, pack_id, blocks, block_size, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
             .await
             .expect("pack upload failed");
         volume_manifest.append_pack(chunk_idx, pack_id, None);
@@ -234,7 +234,7 @@ async fn bless_image_to_s3(
     // pack list; no sidecar artifact is written).
     let manifest_key = format!("bases/{}", name);
     content_store
-        .put_manifest(&manifest_key, volume_manifest.serialize().unwrap(), None)
+        .seed_manifest(&manifest_key, volume_manifest.serialize().unwrap())
         .await
         .expect("manifest upload failed");
 

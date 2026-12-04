@@ -1,0 +1,7 @@
+error[E0308]: mismatched types
+ --> tests/ui/resolved_image_from_a_tag.rs:5:28
+  |
+5 |     let _: ResolvedImage = "alpine:latest";
+  |            -------------   ^^^^^^^^^^^^^^^ expected `ResolvedImage`, found `&str`
+  |            |
+  |            expected due to this

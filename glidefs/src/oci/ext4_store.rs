@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 
 use crate::block::block_map::{blake3_128, compress_block, shared_zero_block, Blake3Hash};
-use crate::block::content_store::ContentStore;
+use crate::block::content_store::{ContentStore, PublishOwner};
 use crate::block::pack::{content_pack_id, PackId};
 use crate::block::volume_manifest::VolumeManifest;
 
@@ -65,6 +65,7 @@ pub async fn store_ext4_stream<R: Read>(
     device_size: u64,
     // Block compression level (`block_map::COMPRESSION_LZ4` = LZ4, else zstd level).
     level: i32,
+    owner: &PublishOwner,
 ) -> Result<(VolumeManifest, StoreStats)> {
     let vm_template = VolumeManifest::new(device_size, BLOCK_SIZE);
     let total_blocks = device_size.div_ceil(u64::from(BLOCK_SIZE)) as usize;
@@ -102,6 +103,7 @@ pub async fn store_ext4_stream<R: Read>(
                 in_flight,
                 completed_idx,
                 blocks,
+                owner,
             )
             .await?;
         }
@@ -124,6 +126,7 @@ pub async fn store_ext4_stream<R: Read>(
             in_flight,
             chunk_idx,
             blocks,
+            owner,
         )
         .await?;
     }
@@ -168,6 +171,7 @@ async fn start_chunk_upload(
     prev_in_flight: Option<tokio::task::JoinHandle<Result<ChunkUploadResult>>>,
     chunk_idx: u32,
     blocks: Vec<BlockInfo>,
+    owner: &PublishOwner,
 ) -> Result<Option<tokio::task::JoinHandle<Result<ChunkUploadResult>>>> {
     // Share compressed Bytes across duplicate hashes (avoids redundant allocations)
     // but keep every block offset in the pack index. Two blocks with the same
@@ -202,9 +206,10 @@ async fn start_chunk_upload(
     // Spawn streaming S3 upload — runs concurrently with next chunk's disk reads.
     let live_blocks = pack_blocks.len() as u32;
     let cs = Arc::clone(content_store);
+    let owner = owner.clone();
     let handle = tokio::spawn(async move {
-        let entries = cs
-            .stream_chunk_pack(chunk_idx, pack_id, pack_blocks, BLOCK_SIZE)
+        let (pack_id, entries) = cs
+            .stream_chunk_pack(chunk_idx, pack_id, pack_blocks, BLOCK_SIZE, &owner)
             .await
             .context("Failed to stream chunk pack")?;
         let pack_size = entries.iter().map(|e| u64::from(e.comp_length)).sum::<u64>();
