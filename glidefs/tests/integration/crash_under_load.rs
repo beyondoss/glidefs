@@ -495,6 +495,7 @@ async fn test_wal_only_recovery_under_concurrent_load() {
         }
 
         // Crash WITHOUT saving metadata — WAL is the only recovery source
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 

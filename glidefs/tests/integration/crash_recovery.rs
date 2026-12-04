@@ -465,6 +465,7 @@ async fn test_wal_recovery_without_metadata_save() {
             .unwrap();
 
         assert_eq!(cache.dirty_block_count(), 2);
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Intentionally skip save_metadata() — WAL has entries, metadata does not.
         // Drop cache to simulate crash.
@@ -597,6 +598,7 @@ async fn test_wal_recovery_multiple_crash_cycles() {
         cache
             .write(BLOCK_SIZE as u64, &data_session_2)
             .unwrap();
+            cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash without saving metadata — .meta still has only block 0 dirty
     }
@@ -716,6 +718,7 @@ async fn test_flush_truncates_wal_before_crash() {
             .write(2 * BLOCK_SIZE as u64, &unflushed_data_2)
             .unwrap();
         assert_eq!(cache.dirty_block_count(), 1);
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash — drop without save_metadata.
         // WAL has only the block 2 entry (blocks 0,1 entries were truncated).

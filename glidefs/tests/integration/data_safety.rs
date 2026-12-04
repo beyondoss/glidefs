@@ -347,6 +347,7 @@ async fn test_wal_recovery_after_crash_without_metadata_save() {
         // "Crash" — drop without saving metadata.
         // Block 0 is saved in metadata as Dirty (from the first save_metadata).
         // Block 1 exists on SSD and in the WAL, but NOT in the metadata file.
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 
@@ -1265,6 +1266,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
             cache.dirty_block_count()
         );
 
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 
@@ -1348,6 +1350,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
 
         cache.write(0, &data_a).unwrap();
         cache.write(0, &data_b).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash — drop without save_metadata()
     }

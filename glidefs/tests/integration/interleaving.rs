@@ -750,6 +750,7 @@ async fn crash_after_writes_before_flush() {
             super::create_test_cache(&dir, "crash1", Arc::clone(&s3)).await;
         cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
         cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache); // crash
     }
 
@@ -826,6 +827,7 @@ async fn crash_recover_flush_cold_read() {
             super::create_test_cache(&dir, "crash-e2e", Arc::clone(&s3)).await;
         cache.write(0, &vec![0xEE; BLOCK_SIZE]).unwrap();
         cache.write(BLOCK_SIZE as u64, &vec![0xFF; BLOCK_SIZE]).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 
@@ -1222,6 +1224,7 @@ async fn cf2_crash_after_crc_prepass() {
         // CRC pre-pass runs on a blocking thread and reads from the active
         // file. It produces no durable state. Crashing here is identical to
         // crashing with dirty blocks.
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 

@@ -389,19 +389,20 @@ impl BlockHandler {
     /// path calls it (async, NBD, trim, write-zeroes, and the zero-copy pre-write and commit), so no path admits a write the others refuse.
     /// `Ok(None)` is an empty write (acknowledged, nothing to do); `Ok(Some(sync_after))` is whether a FLUSH must complete before the ack.
     /// `fenced` is the latch the fence kernel sets (`WriteCache::is_fenced`); the token comparison is not repeated here.
-    fn admit_write(&self, offset: u64, length: u64, fua: bool) -> CommandResult<Option<bool>> {
+    fn admit_write(&self, offset: u64, length: u64, fua: bool, allocates: bool) -> CommandResult<Option<bool>> {
         use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
         let in_bounds = offset.checked_add(length).is_some_and(|end| end <= self.device_size());
         let over = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed)) > WRITE_REJECT_THRESHOLD;
         #[allow(clippy::cast_possible_truncation)]
-        let has_new_blocks = over && in_bounds && length > 0 && self.cache.has_new_blocks(offset, length as usize);
+        let has_new_blocks = over && allocates && in_bounds && length > 0 && self.cache.has_new_blocks(offset, length as usize);
         let facts = WriteFacts {
             readonly: self.is_readonly(),
             in_bounds,
             empty: length == 0,
             fenced: self.cache.is_fenced(),
             degraded: self.degraded.load(Ordering::Acquire),
-            ssd_over_threshold: over,
+            // Only an operation that can allocate a block on the SSD is refused for lack of room: a trim or a write-zeroes needs none.
+            ssd_over_threshold: over && allocates,
             has_new_blocks,
             fua,
         };
@@ -1138,7 +1139,7 @@ impl BlockHandler {
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
         let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua)? else {
+        let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua, true)? else {
             return Ok(());
         };
 
@@ -1211,7 +1212,7 @@ impl BlockHandler {
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
         let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, u64::from(length), fua)? else {
+        let Some(sync_after) = self.admit_write(offset, u64::from(length), fua, false)? else {
             return Ok(());
         };
 
@@ -1244,7 +1245,7 @@ impl BlockHandler {
         // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
         // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
         let _in_flight = self.gate.admit().await;
-        let Some(sync_after) = self.admit_write(offset, u64::from(length), fua)? else {
+        let Some(sync_after) = self.admit_write(offset, u64::from(length), fua, false)? else {
             return Ok(());
         };
 
@@ -1377,7 +1378,7 @@ impl BlockHandler {
         if !self.gate.admits() {
             return None;
         }
-        match self.admit_write(offset, length, fua) {
+        match self.admit_write(offset, length, fua, true) {
             Ok(Some(_)) => {}
             Ok(None) => return Some(Ok(self.cache.claim_set())),
             Err(e) => return Some(Err(e)),
@@ -1464,7 +1465,7 @@ impl BlockHandler {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub async fn pre_write(&self, offset: u64, length: u64, fua: bool) -> CommandResult<ClaimSet> {
         let mut claims = self.cache.claim_set();
-        if self.admit_write(offset, length, fua)?.is_none() {
+        if self.admit_write(offset, length, fua, true)?.is_none() {
             return Ok(claims);
         }
 
@@ -1716,7 +1717,7 @@ impl BlockHandler {
     ) -> CommandResult<()> {
         // The admission again, now that the kernel's write has landed: the export may have been fenced or degraded since `pre_write`.
         // The blocks are present by now, so the SSD-space refusal cannot apply.
-        let Some(sync_after) = self.admit_write(offset, length, fua)? else {
+        let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
             return Ok(());
         };
         let start = Instant::now();

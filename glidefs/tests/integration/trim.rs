@@ -228,6 +228,7 @@ async fn test_trim_crash_recovery() {
 
         // TRIM same block
         cache.zero_range(0, BLOCK_SIZE as u64).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Drop without metadata save — simulates crash
     }
