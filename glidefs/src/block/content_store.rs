@@ -38,6 +38,19 @@ pub enum ContentStoreError {
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
 
+    /// A manifest publish the kernel refused: the object exists and the backend returned no ETag to name the version read
+    /// (`manifest_publish::publish_mode`: `Refuse`). Nothing was written.
+    #[error("manifest '{0}' exists and the store returned no ETag for it: refusing to replace a version that cannot be named")]
+    ManifestUnversioned(String),
+
+    /// The manifest was deleted (a purge) after this writer read it: nothing was written.
+    #[error("manifest '{0}' no longer exists: not republishing a deleted volume")]
+    ManifestGone(String),
+
+    /// A strictly newer fence token owns the manifest (`manifest_publish::on_conflict`: `Fenced`).
+    #[error("manifest fenced by generation {generation} lease {lease_revision}")]
+    ManifestFenced { generation: u64, lease_revision: u64 },
+
     #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
     PackClaimed { chunk_idx: u32, pack_id: u64 },
 
@@ -46,6 +59,42 @@ pub enum ContentStoreError {
 
     #[error("purge incomplete: {0}")]
     PurgeIncomplete(&'static str),
+}
+
+/// What a writer last read of a manifest object: absent, at an ETag, or present with no ETag. Built only by [`ManifestSeen::read`], through
+/// `manifest_publish::seen_of`; [`ContentStore::publish_manifest`] decides its PUT from it (`manifest_publish::publish_mode`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManifestSeen {
+    Absent,
+    At(String),
+    Unversioned,
+}
+
+impl ManifestSeen {
+    /// What a read of the object returned: `exists`, and its ETag if the backend gave one.
+    pub fn read(exists: bool, etag: Option<String>) -> Self {
+        match (glidefs_kernels::manifest_publish::seen_of(exists, etag.is_some()), etag) {
+            (glidefs_kernels::manifest_publish::Seen::Versioned, Some(e)) => Self::At(e),
+            (glidefs_kernels::manifest_publish::Seen::Absent, _) => Self::Absent,
+            _ => Self::Unversioned,
+        }
+    }
+
+    pub fn kind(&self) -> glidefs_kernels::manifest_publish::Seen {
+        match self {
+            Self::Absent => glidefs_kernels::manifest_publish::Seen::Absent,
+            Self::At(_) => glidefs_kernels::manifest_publish::Seen::Versioned,
+            Self::Unversioned => glidefs_kernels::manifest_publish::Seen::Unversioned,
+        }
+    }
+
+    /// The ETag held, if any.
+    pub fn etag(&self) -> Option<&str> {
+        match self {
+            Self::At(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// How many pack ids one upload tries before it gives up (a claim retires a key; a fresh id is the same bytes under another name).
@@ -130,6 +179,27 @@ impl<T> StoreObject<T> {
     }
 }
 
+/// What a HEAD of a manifest object returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreHead {
+    Absent,
+    NoEtag,
+    Etag(String),
+}
+
+impl StoreHead {
+    /// Whether a manifest cached at `cached` is the object the store holds now (`manifest_publish::cache_verdict`).
+    pub fn serves(&self, cached: Option<&str>) -> bool {
+        use glidefs_kernels::manifest_publish::{CacheVerdict, Head, cache_verdict};
+        let head = match self {
+            Self::Absent => Head::Absent,
+            Self::NoEtag => Head::NoEtag,
+            Self::Etag(e) => Head::Etag(e.as_bytes()),
+        };
+        cache_verdict(cached.map(str::as_bytes), head) == CacheVerdict::Serve
+    }
+}
+
 /// A snapshot manifest PUT the store acknowledged: its ETag and the manifest as the store now holds it.
 pub struct PutAcked {
     pub etag: Option<String>,
@@ -163,6 +233,30 @@ pub fn fork_entry<T>(obj: StoreObject<T>) -> T {
 /// The fork's intake of a source manifest: only a manifest the store returned or acknowledged.
 pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
     Arc::try_unwrap(obj.inner).unwrap_or_else(|shared| VolumeManifest::clone(&shared))
+}
+
+/// PUT a small JSON object of the store (an export definition, an image or snapshot index entry) create-or-If-Match: HEAD the key, then
+/// `manifest_publish::publish_mode` picks create-only (absent), `If-Match` (at an ETag) or a refusal (no ETag to name). A writer that raced
+/// this one makes the PUT fail with [`ContentStoreError::PreconditionFailed`]; nothing it wrote is replaced unread.
+pub async fn put_json_guarded(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+    json: Vec<u8>,
+) -> Result<(), ContentStoreError> {
+    use glidefs_kernels::manifest_publish::{Mode, publish_mode};
+    let seen = match store.head(path).await {
+        Ok(meta) => ManifestSeen::read(true, meta.e_tag),
+        Err(object_store::Error::NotFound { .. }) => ManifestSeen::Absent,
+        Err(e) => return Err(e.into()),
+    };
+    let opts = match publish_mode(seen.kind()) {
+        Mode::Refuse => return Err(ContentStoreError::ManifestUnversioned(path.to_string())),
+        Mode::CreateOnly => PutOptions::from(PutMode::Create),
+        Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion { e_tag: seen.etag().map(str::to_string), version: None })),
+        Mode::Overwrite => PutOptions::default(),
+    };
+    store.put_opts(path, PutPayload::from(json), opts).await?;
+    Ok(())
 }
 
 /// GET a JSON object of the store (the snapshot index entry).
@@ -286,38 +380,112 @@ impl ContentStore {
         }
     }
 
-    /// Upload a manifest to S3. Returns the S3 ETag if the backend provides one.
-    ///
-    /// When `expected_etag` is `Some`, uses a conditional PUT (`If-Match`) to
-    /// prevent overwriting a manifest that was modified concurrently. Returns
-    /// [`ContentStoreError::PreconditionFailed`] on ETag mismatch.
-    #[instrument(skip(self, data), fields(name = %name, size = data.len()))]
-    pub async fn put_manifest(
+    /// Publish a manifest: replace the version of the object `seen` names, and no other. `seen` is what the writer last read of it (or wrote:
+    /// the ETag a previous publish returned). `manifest_publish::publish_mode` picks the PUT: create-only for an absent object, `If-Match` for
+    /// a versioned one, a refusal ([`ContentStoreError::ManifestUnversioned`]) for an object the backend gave no ETag. When the store refuses
+    /// the PUT, `manifest_publish::on_conflict` decides from a re-read: the store holds the bytes just sent (the PUT landed and its response was
+    /// lost) -> the publish is done and the store's ETag is adopted; a strictly newer token owns it -> [`ContentStoreError::ManifestFenced`];
+    /// the object is gone -> [`ContentStoreError::ManifestGone`]; any other version -> [`ContentStoreError::PreconditionFailed`], nothing
+    /// replaced. `held_token` is the writer's composite fence token (0: unfenced). Returns what the writer now holds.
+    #[instrument(skip(self, data, seen), fields(name = %name, size = data.len()))]
+    pub async fn publish_manifest(
         &self,
         name: &str,
         data: Vec<u8>,
-        expected_etag: Option<&str>,
-    ) -> Result<Option<String>, ContentStoreError> {
+        seen: &ManifestSeen,
+        held_token: u128,
+    ) -> Result<ManifestSeen, ContentStoreError> {
+        use glidefs_kernels::manifest_publish::{Mode, Resolution, on_conflict, publish_mode};
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
-        let payload = PutPayload::from(data);
-        let opts = match expected_etag {
-            Some(etag) => PutOptions::from(PutMode::Update(UpdateVersion {
-                e_tag: Some(etag.to_string()),
+        let opts = match publish_mode(seen.kind()) {
+            Mode::Refuse => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
+            Mode::CreateOnly => PutOptions::from(PutMode::Create),
+            Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion {
+                e_tag: seen.etag().map(str::to_string),
                 version: None,
             })),
-            None => PutOptions::default(),
+            Mode::Overwrite => PutOptions::default(),
         };
-        let result = self.object_store.put_opts(&path, payload, opts).await;
+        // `bytes::Bytes` shares: the PUT and the conflict re-read compare the same allocation.
+        let data = bytes::Bytes::from(data);
+        let result = self.object_store.put_opts(&path, PutPayload::from(data.clone()), opts).await;
         self.record_s3_result(&result);
-        let put_result = result?;
-        debug!("uploaded manifest");
-        Ok(put_result.e_tag)
+        match result {
+            Ok(put) => {
+                debug!("published manifest");
+                Ok(ManifestSeen::read(true, put.e_tag))
+            }
+            Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
+                let (store, store_etag, store_token) = match self.get_manifest(name).await? {
+                    Some((bytes, etag)) => {
+                        let token = VolumeManifest::deserialize(&bytes)
+                            .map(|vm| glidefs_kernels::fence_kernel::compose_token(vm.generation, vm.lease_revision))
+                            .unwrap_or(0);
+                        (Some(bytes), etag, token)
+                    }
+                    None => (None, None, 0),
+                };
+                match on_conflict(store.as_deref(), &data, store_token, held_token) {
+                    Resolution::Adopt => Ok(ManifestSeen::read(true, store_etag)),
+                    Resolution::Gone => Err(ContentStoreError::ManifestGone(name.to_string())),
+                    Resolution::Fenced => {
+                        let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
+                        Err(ContentStoreError::ManifestFenced {
+                            generation: vm.as_ref().map_or(0, |v| v.generation),
+                            lease_revision: vm.as_ref().map_or(0, |v| v.lease_revision),
+                        })
+                    }
+                    Resolution::Conflict => Err(ContentStoreError::PreconditionFailed(e)),
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
-    /// Publish a manifest whose packs this store just uploaded (a bless, a layer): the markers of the packs it names go once it is in the
-    /// store.
+    /// Publish a manifest whose packs this store just uploaded (a bless, a layer): read the object's version, replace exactly it, and the
+    /// markers of the packs the manifest names go once it is in the store (`begin_publish`/`end_publish`, the collector's publish ticket).
+    pub async fn replace_manifest_published(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
+        let ticket = self.begin_publish();
+        let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+        let seen = self.replace_manifest(name, data).await?;
+        self.end_publish(ticket, &named).await;
+        Ok(seen)
+    }
+
+    /// What the store holds of a manifest object now: one HEAD.
+    pub async fn head_manifest_seen(&self, name: &str) -> Result<ManifestSeen, ContentStoreError> {
+        self.check_circuit()?;
+        let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        let result = self.object_store.head(&ObjectPath::from(key)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(meta) => Ok(ManifestSeen::read(true, meta.e_tag)),
+            Err(object_store::Error::NotFound { .. }) => Ok(ManifestSeen::Absent),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Replace a manifest the caller owns by name (a tag, a base, a layer manifest): read the object's version, then publish over exactly it.
+    /// A concurrent writer between the read and the PUT makes the PUT fail, never overwrites.
+    pub async fn replace_manifest(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
+        let seen = self.head_manifest_seen(name).await?;
+        self.publish_manifest(name, data, &seen, 0).await
+    }
+
+    /// The test-only spelling of an arranged manifest PUT that older tests use: no ETag puts whatever the object is ([`Self::seed_manifest`]); an
+    /// ETag replaces that version ([`Self::publish_manifest`]).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn put_manifest(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
+        match expected_etag {
+            None => self.seed_manifest(name, data).await,
+            Some(e) => Ok(self.publish_manifest(name, data, &ManifestSeen::At(e.to_string()), 0).await?.etag().map(str::to_string)),
+        }
+    }
+
+    /// The test-only spelling #166's collector tests use: a manifest put inside the collector's publish ticket (no ETag: whatever the object is).
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn put_manifest_published(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
         let ticket = self.begin_publish();
         let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
@@ -326,15 +494,13 @@ impl ContentStore {
         Ok(etag)
     }
 
-    /// Create a manifest only if none exists (`PutMode::Create`): [`ContentStoreError::PreconditionFailed`] when one does. A purge claims a volume
-    /// that has no manifest this way, so an attach that created one first makes the claim fail.
-    pub async fn put_manifest_if_absent(&self, name: &str, data: Vec<u8>) -> Result<Option<String>, ContentStoreError> {
+    /// Put a manifest whatever the object is. Tests that arrange a store's contents only.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn seed_manifest(&self, name: &str, data: Vec<u8>) -> Result<Option<String>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let path = ObjectPath::from(key);
-        let result = self.object_store.put_opts(&path, PutPayload::from(data), PutOptions::from(PutMode::Create)).await;
-        self.record_s3_result(&result);
-        Ok(result?.e_tag)
+        let put = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), PutOptions::default()).await?;
+        Ok(put.e_tag)
     }
 
     /// Delete a manifest from S3 (idempotent). `db` is the store's `db_path`: the key passes `glidefs_kernels::purge_gate::purge_gate` first, which
@@ -472,7 +638,7 @@ impl ContentStore {
         }
     }
 
-    /// GET a versioned snapshot manifest as the object the store returned. None if not found.
+    /// GET a versioned snapshot manifest as the object the store returned, with its ETag. None if not found.
     pub async fn get_snapshot_object(
         &self,
         name: &str,
@@ -487,7 +653,7 @@ impl ContentStore {
         }
     }
 
-    /// GET a volume or base manifest as the object the store returned. None if not found.
+    /// GET a volume or base manifest as the object the store returned, with its ETag. None if not found.
     pub async fn get_manifest_object(&self, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         match self.get_manifest(name).await? {
             Some((data, version)) => {
@@ -498,8 +664,31 @@ impl ContentStore {
         }
     }
 
+    async fn head_key(&self, key: String) -> Result<StoreHead, ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.head(&ObjectPath::from(key)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(meta) => Ok(match meta.e_tag {
+                Some(e) => StoreHead::Etag(e),
+                None => StoreHead::NoEtag,
+            }),
+            Err(object_store::Error::NotFound { .. }) => Ok(StoreHead::Absent),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// HEAD a volume or base manifest: the version the store holds now.
+    pub async fn head_manifest_etag(&self, name: &str) -> Result<StoreHead, ContentStoreError> {
+        self.head_key(format!("{}/{}", self.base_path, manifest_s3_key(name))).await
+    }
+
+    /// HEAD a versioned snapshot manifest: the version the store holds now.
+    pub async fn head_snapshot_etag(&self, name: &str, sequence: u64) -> Result<StoreHead, ContentStoreError> {
+        self.head_key(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence))).await
+    }
+
     /// Download a versioned snapshot manifest from S3. Returns None if not found.
-    #[instrument(skip(self), fields(name = %name, sequence))]
     pub async fn get_snapshot(
         &self,
         name: &str,
@@ -1602,7 +1791,7 @@ mod tests {
         let object_store = Arc::new(InMemory::new());
         let store = ContentStore::new(Arc::clone(&object_store) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.put_chunk_pack(3, 0xab, vec![1, 2, 3]).await.unwrap();
-        store.put_manifest("vol", b"m".to_vec(), None).await.unwrap();
+        store.seed_manifest("vol", b"m".to_vec()).await.unwrap();
         store.put_snapshot("vol", 7, b"s".to_vec()).await.unwrap();
         store.put_snapshot_owner("vol", "cap-a", 7).await.unwrap();
         let keys: Vec<String> =
@@ -1672,7 +1861,7 @@ mod tests {
         let data = b"serialized manifest bytes".to_vec();
 
         store
-            .put_manifest(name, data.clone(), None)
+            .seed_manifest(name, data.clone())
             .await
             .expect("put_manifest should succeed");
 
@@ -1692,7 +1881,7 @@ mod tests {
         let data = b"manifest data".to_vec();
 
         store
-            .put_manifest(name, data, None)
+            .seed_manifest(name, data)
             .await
             .expect("put should succeed");
 
@@ -1748,7 +1937,7 @@ mod tests {
         let err = store.get_manifest("test").await.unwrap_err();
         assert!(matches!(err, ContentStoreError::CircuitOpen), "get_manifest should fail: {err}");
 
-        let err = store.put_manifest("test", vec![1], None).await.unwrap_err();
+        let err = store.seed_manifest("test", vec![1]).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::CircuitOpen), "put_manifest should fail: {err}");
 
         let err = store.get_chunk_block(0, 1234u64, 0, 10).await.unwrap_err();
@@ -1770,7 +1959,7 @@ mod tests {
         let store = ContentStore::new(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Successful operation should record success
-        store.put_manifest("test", vec![1, 2, 3], None).await.unwrap();
+        store.seed_manifest("test", vec![1, 2, 3]).await.unwrap();
         let _ = store.get_manifest("test").await.unwrap();
 
         // CB should still be closed
@@ -1920,7 +2109,7 @@ mod tests {
         let data = b"binary manifest data".to_vec();
 
         store
-            .put_manifest("test-vm", data.clone(), None)
+            .seed_manifest("test-vm", data.clone())
             .await
             .expect("put_manifest should succeed");
 
@@ -1999,5 +2188,100 @@ mod tests {
                 "data mismatch at chunk_offset {check_offset}"
             );
         }
+    }
+
+    // ---- manifest_publish: a manifest replaces only the version its writer read (theorem M) ----
+
+    fn manifest_at(generation: u64, lease: u64) -> Vec<u8> {
+        let mut vm = VolumeManifest::new(1 << 20, 4096);
+        vm.generation = generation;
+        vm.lease_revision = lease;
+        vm.serialize().unwrap()
+    }
+
+    async fn stored(store: &ContentStore, name: &str) -> Vec<u8> {
+        store.get_manifest(name).await.unwrap().unwrap().0
+    }
+
+    /// A writer that read nothing creates; it cannot replace what is there (`manifest_publish::publish_mode`, `mut_m1_today`).
+    #[tokio::test]
+    async fn a_first_put_never_replaces_an_object() {
+        let store = test_store("db");
+        let theirs = manifest_at(1, 0);
+        store.seed_manifest("vol", theirs.clone()).await.unwrap();
+        let err = store.publish_manifest("vol", manifest_at(2, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PreconditionFailed(_)), "{err}");
+        assert_eq!(stored(&store, "vol").await, theirs, "the object nobody read is untouched");
+        // Where nothing is, the first put creates it and the writer then holds its version.
+        let seen = store.publish_manifest("fresh", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
+        assert!(matches!(seen, ManifestSeen::At(_)));
+        store.publish_manifest("fresh", manifest_at(2, 0), &seen, 0).await.unwrap();
+    }
+
+    /// An object the backend gave no ETag for is refused (`mut_m5_today`).
+    #[tokio::test]
+    async fn a_publish_over_an_object_with_no_etag_is_refused() {
+        let store = test_store("db");
+        let theirs = manifest_at(1, 0);
+        store.seed_manifest("vol", theirs.clone()).await.unwrap();
+        assert_eq!(ManifestSeen::read(true, None), ManifestSeen::Unversioned);
+        let err = store.publish_manifest("vol", manifest_at(2, 0), &ManifestSeen::Unversioned, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ManifestUnversioned(_)), "{err}");
+        assert_eq!(stored(&store, "vol").await, theirs);
+    }
+
+    /// A PUT that landed and whose response was lost is adopted by the retry, not a conflict (`mut_m2_today`).
+    #[tokio::test]
+    async fn a_lost_response_is_adopted_on_the_retry() {
+        let store = test_store("db");
+        let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
+        let next = manifest_at(2, 0);
+        // The PUT lands; the writer never sees the response and still holds `seen`.
+        store.publish_manifest("vol", next.clone(), &seen, 0).await.unwrap();
+        let adopted = store.publish_manifest("vol", next.clone(), &seen, 0).await.expect("the retry adopts its own landed PUT");
+        assert_eq!(adopted, store.head_manifest_seen("vol").await.unwrap(), "the writer now holds the store's version");
+        store.publish_manifest("vol", manifest_at(3, 0), &adopted, 0).await.expect("and its next publish lands");
+    }
+
+    /// Another writer's version is a conflict, never adopted and never replaced (`mut_adopt_foreign`).
+    #[tokio::test]
+    async fn a_foreign_version_is_a_conflict_not_adopted() {
+        let store = test_store("db");
+        let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
+        let theirs = manifest_at(1, 7);
+        store.publish_manifest("vol", theirs.clone(), &seen, 0).await.unwrap();
+        // Same token, other bytes: a conflict. A held token below theirs is fenced.
+        let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PreconditionFailed(_)), "{err}");
+        let held = glidefs_kernels::fence_kernel::compose_token(1, 3);
+        let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, held).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ManifestFenced { generation: 1, lease_revision: 7 }), "{err}");
+        assert_eq!(stored(&store, "vol").await, theirs);
+        // A purged object is gone, not recreated.
+        store.delete_manifest("db", "vol").await.unwrap();
+        let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ManifestGone(_)), "{err}");
+        assert!(store.get_manifest("vol").await.unwrap().is_none());
+    }
+
+    /// A cached manifest is served only at the store's ETag (`mut_cache_serves_unchecked`).
+    #[test]
+    fn a_cached_manifest_is_served_only_at_the_stores_etag() {
+        assert!(StoreHead::Etag("e1".into()).serves(Some("e1")));
+        assert!(!StoreHead::Etag("e2".into()).serves(Some("e1")), "a re-bless or a recreate changes the ETag");
+        assert!(!StoreHead::Absent.serves(Some("e1")));
+        assert!(!StoreHead::NoEtag.serves(Some("e1")));
+        assert!(!StoreHead::Etag("e1".into()).serves(None));
+    }
+
+    /// The store's ETag moves when a base is blessed again, so a cached entry is not served stale.
+    #[tokio::test]
+    async fn a_reblessed_base_changes_its_etag() {
+        let store = test_store("db");
+        store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
+        let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
+        assert!(store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
+        store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
+        assert!(!store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
     }
 }

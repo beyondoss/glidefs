@@ -162,9 +162,9 @@ pub async fn put_image_entry(
         store: "image-index",
         source: Box::new(e),
     })?;
-    object_store
-        .put(&path, bytes::Bytes::from(json).into())
-        .await?;
+    crate::block::content_store::put_json_guarded(object_store.as_ref(), &path, json)
+        .await
+        .map_err(|e| object_store::Error::Generic { store: "image-index", source: Box::new(e) })?;
     Ok(())
 }
 

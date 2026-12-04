@@ -436,6 +436,9 @@ pub fn parse_pack_index(data: &[u8]) -> io::Result<PackIndex> {
     };
 
     let mut entries = Vec::with_capacity(block_count as usize);
+    // Every entry passes the kernel's validator: ascending chunk offsets, data laid end to end from the header, within a u32
+    // (`glidefs_kernels::pack_index::admit`). An index no writer produces is refused, never searched.
+    let mut walk = glidefs_kernels::pack_index::start();
     for i in 0..block_count as usize {
         let base = index_start + i * PACK_INDEX_ENTRY_SIZE;
         let mut hash_bytes = [0u8; 16];
@@ -446,6 +449,12 @@ pub fn parse_pack_index(data: &[u8]) -> io::Result<PackIndex> {
             u32::from_le_bytes(data[base + 20..base + 24].try_into().unwrap());
         let comp_length =
             u32::from_le_bytes(data[base + 24..base + 28].try_into().unwrap());
+        walk = glidefs_kernels::pack_index::admit(walk, chunk_offset, offset, comp_length).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("pack index entry {i} (chunk_offset {chunk_offset}, offset {offset}, comp_length {comp_length}) is out of order or overlaps"),
+            )
+        })?;
         entries.push(PackIndexEntry {
             hash: Blake3Hash::from_bytes(hash_bytes),
             chunk_offset,
@@ -971,5 +980,38 @@ mod tests {
             let data = lz4_decompress(comp).unwrap();
             assert_eq!(blake3_128(&data), entry.hash, "block {i} hash mismatch");
         }
+    }
+
+    /// An index no writer produces is refused, not searched (`glidefs_kernels::pack_index`, `mut_p1_today`).
+    #[test]
+    fn a_pack_index_that_no_writer_produces_is_refused() {
+        let chunk_size = 4096u32;
+        let blocks: Vec<_> = (0..3usize)
+            .map(|i| {
+                let data = test_block_data(i, chunk_size as usize);
+                (blake3_128(&data), (i as u32) * chunk_size, lz4_compress(&data))
+            })
+            .collect();
+        let (pack, entries) = assemble_pack(blocks, chunk_size).unwrap();
+        assert!(parse_pack_index(&pack).is_ok());
+        let index_start = pack.len() - TRAILER_SIZE - entries.len() * PACK_INDEX_ENTRY_SIZE;
+        // Swap two entries' chunk offsets: the index is out of order.
+        let mut unordered = pack.clone();
+        let a = index_start + 16;
+        let b = index_start + PACK_INDEX_ENTRY_SIZE + 16;
+        let (x, y) = (unordered[a..a + 4].to_vec(), unordered[b..b + 4].to_vec());
+        unordered[a..a + 4].copy_from_slice(&y);
+        unordered[b..b + 4].copy_from_slice(&x);
+        assert_eq!(parse_pack_index(&unordered).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // An entry whose data starts inside the header.
+        let mut in_header = pack.clone();
+        in_header[index_start + 20..index_start + 24].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(parse_pack_index(&in_header).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Overlapping ranges: the second entry starts one byte early.
+        let mut overlap = pack.clone();
+        let c = index_start + PACK_INDEX_ENTRY_SIZE + 20;
+        let off = u32::from_le_bytes(overlap[c..c + 4].try_into().unwrap()) - 1;
+        overlap[c..c + 4].copy_from_slice(&off.to_le_bytes());
+        assert_eq!(parse_pack_index(&overlap).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }

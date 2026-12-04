@@ -206,7 +206,7 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
     let (volume_manifest, stats) =
         store_ext4_stream(&content_store, ext4_tmp, device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(LAYER_MANIFEST_NAME, 0, 0)).await?;
     content_store
-        .put_manifest_published(LAYER_MANIFEST_NAME, volume_manifest.serialize()?, None)
+        .replace_manifest_published(LAYER_MANIFEST_NAME, volume_manifest.serialize()?)
         .await
         .context("put layer manifest")?;
 

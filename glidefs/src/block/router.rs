@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_verdict, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, get_json_object};
 use glidefs_kernels::gc_liveness::ForkVerdict;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
@@ -19,7 +19,6 @@ use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState}
 use crate::config::ExportConfig;
 use crate::task::{self, spawn_supervised};
 use std::time::Instant;
-use bytes::Bytes;
 use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::path::Path;
@@ -78,19 +77,11 @@ async fn publish_tag(
     bytes: Vec<u8>,
 ) -> Result<(), RouterError> {
     if tag != name {
-        content_store.put_manifest(tag, bytes, None).await?;
+        content_store.replace_manifest(tag, bytes).await?;
         return Ok(());
     }
     let _flush_guard = cache.flush_lock().lock().await;
-    let live = volume_manifest
-        .read()
-        .serialize()
-        .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
-    let expected = cache.inner.manifest_etag.lock().clone();
-    let new_etag = content_store
-        .put_manifest(tag, live, expected.as_deref())
-        .await?;
-    *cache.inner.manifest_etag.lock() = new_etag;
+    cache.publish_live(content_store, volume_manifest).await?;
     Ok(())
 }
 
@@ -102,6 +93,23 @@ fn snapshot_manifest_cache_key(s3_prefix: &str, manifest_name: &str, sequence: u
     format!("s:{s3_prefix}:{manifest_name}:{sequence}")
 }
 
+tokio::task_local! {
+    /// The export this task is resizing, if any: its own steps are the resize's, not foreign operations (`export_lifecycle::lifecycle_gate`: `mine`).
+    static RESIZING: String;
+}
+
+/// A resize's hold on a name: releases it on drop.
+struct ResizeClaim<'a> {
+    router: &'a ExportRouter,
+    name: String,
+}
+
+impl Drop for ResizeClaim<'_> {
+    fn drop(&mut self) {
+        self.router.resizing.lock().remove(&self.name);
+    }
+}
+
 /// Errors that can occur during export operations.
 #[derive(Error, Debug)]
 pub enum RouterError {
@@ -111,6 +119,10 @@ pub enum RouterError {
 
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
+
+    /// A resize holds the export (`export_lifecycle::lifecycle_gate`): create, attach, detach, purge and promote of it wait for the resize to end.
+    #[error("Export '{0}' is being resized")]
+    Resizing(String),
 
     #[error("base '{0}' already exists and holds a different manifest")]
     BaseConflict(String),
@@ -517,6 +529,9 @@ pub struct ExportRouter {
     /// `handoff/ARCHITECTURE.md`, "Export-set fence".
     lifecycle: Arc<tokio::sync::RwLock<()>>,
 
+    /// Names a resize holds (`export_lifecycle::lifecycle_gate`): every other lifecycle operation on one is refused until the resize's claim guard drops.
+    resizing: parking_lot::Mutex<std::collections::HashSet<String>>,
+
     /// Cap on `exports.len()`. See `RouterConfig::max_exports`.
     max_exports: usize,
 
@@ -872,6 +887,7 @@ impl ExportRouter {
             listener_registry: crate::handoff::listener_registry::ListenerRegistry::new(),
             exports: DashMap::new(),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
+            resizing: parking_lot::Mutex::new(std::collections::HashSet::new()),
             max_exports: config.max_exports,
             object_store: config.object_store,
             db_path: config.db_path,
@@ -949,8 +965,8 @@ impl ExportRouter {
                     let cache_key = base_manifest_cache_key(s3_prefix, &manifest_name);
                     if self.manifest_cache.get(&cache_key).is_none() {
                         match cs.get_manifest_object(&manifest_name).await {
-                            Ok(Some(obj)) => {
-                                self.manifest_cache.insert(cache_key, obj);
+                            Ok(Some(fetched)) => {
+                                self.manifest_cache.insert(cache_key, fetched);
                             }
                             Ok(None) => debug!(manifest = %manifest_name, "prewarm: manifest not found"),
                             Err(e) => warn!(
@@ -1147,9 +1163,20 @@ impl ExportRouter {
     pub async fn save_export(&self, config: &ExportConfig) -> Result<(), RouterError> {
         let path = self.export_json_path(&config.name);
         let json = serde_json::to_vec(config)?;
-        self.object_store
-            .put(&path, Bytes::from(json).into())
-            .await?;
+        // The definition names where the volume's data lives (`s3_prefix`) and what it was forked from: a save never repoints either of an
+        // existing definition (a second create of the name with another pool or source would orphan the first volume's data), and it replaces
+        // only the version it read (create-or-If-Match).
+        if let Some(existing) = self.load_export(&config.name).await?
+            && (existing.s3_prefix() != config.s3_prefix() || (existing.source.is_some() && existing.source != config.source))
+        {
+            return Err(RouterError::Manifest(format!(
+                "export '{}' is already defined with pool '{}' and source {:?}: a save does not repoint it",
+                config.name,
+                existing.s3_prefix(),
+                existing.source
+            )));
+        }
+        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
         debug!("Saved export definition to S3: {}", path);
         Ok(())
     }
@@ -1224,6 +1251,7 @@ impl ExportRouter {
         my_lease: u64,
     ) -> Result<crate::block::fence::Fence, RouterError> {
         use crate::block::fence::Fence;
+        self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Attach)?;
 
         let (content_store, volume_manifest, cache) = {
             let entry = self
@@ -1248,8 +1276,8 @@ impl ExportRouter {
             // The decision is the proven kernel's (`fence_kernel::attach_seize`): grant iff the caller's composite token is at least the
             // stored one, the volume then holds the caller's token (a refusal leaves the stored one), and a grant stamps only a higher token.
             // The `0/0` caller against an unfenced volume is granted with equal tokens: nothing to stamp.
-            let expected_etag = cache.inner.manifest_etag.lock().clone();
-            let d = crate::block::fence::attach_seize(stored_gen, stored_lease, my_gen, my_lease, expected_etag.is_some());
+            let holds_etag = cache.manifest_seen().etag().is_some();
+            let d = crate::block::fence::attach_seize(stored_gen, stored_lease, my_gen, my_lease, holds_etag);
             if d.fence == Fence::Reject {
                 // A refusal installs nothing: the cache keeps the token it held.
                 return Ok(Fence::Reject);
@@ -1271,9 +1299,9 @@ impl ExportRouter {
                 return Ok(Fence::Grant);
             }
 
-            // Seize: stamp the new token into the manifest via the existing If-Match CAS so an older incumbent's next sync is rejected. The
-            // stamp is a PUT, so it holds the flush gate (a predecessor whose gate is cut issues none); it waits at a frozen gate. The in-memory
-            // manifest takes the token only after the PUT won.
+            // Seize: stamp the new token into the manifest, replacing the version the verdict names so an older incumbent's next sync is
+            // rejected. The stamp is a PUT, so it holds the flush gate (a predecessor whose gate is cut issues none); it waits at a frozen
+            // gate. The in-memory manifest takes the token only after the PUT won.
             let _put = cache.inner.flush_gate.admit().await;
             let bytes = {
                 let mut m = volume_manifest.read().clone();
@@ -1285,39 +1313,47 @@ impl ExportRouter {
             // The put mode is the verdict's (`fence_kernel::attach_seize`, `thm_no_attach_after_a_purge_claim`): `Create` when no manifest was
             // read, `IfMatch` on the ETag that was; never an unconditional PUT, which could overwrite a purge's Purging record. A lost race
             // falls to the reload below and the loop re-runs the fence against what is there now.
-            let stamped = match d.stamp {
-                crate::block::fence::PutMode::Create => content_store.put_manifest_if_absent(name, bytes).await,
-                crate::block::fence::PutMode::IfMatch => content_store.put_manifest(name, bytes, expected_etag.as_deref()).await,
+            let stamp_seen = match d.stamp {
+                crate::block::fence::PutMode::Create => ManifestSeen::Absent,
+                crate::block::fence::PutMode::IfMatch => cache.manifest_seen(),
                 #[cfg(feature = "mut_attach_stamp_unconditional")]
-                crate::block::fence::PutMode::Overwrite => content_store.put_manifest(name, bytes, None).await,
+                crate::block::fence::PutMode::Overwrite => {
+                    // Today's stamp: whatever the object is.
+                    content_store.seed_manifest(name, bytes).await.map_err(RouterError::ContentStore)?;
+                    install(true);
+                    return Ok(Fence::Grant);
+                }
             };
-            match stamped {
-                Ok(new_etag) => {
+            match content_store.publish_manifest(name, bytes, &stamp_seen, 0).await {
+                Ok(now) => {
                     {
                         let mut m = volume_manifest.write();
                         m.generation = effective_gen;
                         m.lease_revision = effective_lease;
                     }
-                    *cache.inner.manifest_etag.lock() = new_etag;
+                    cache.set_manifest_seen(now);
                     install(true);
                     info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
                     return Ok(Fence::Grant);
                 }
-                Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                    // A concurrent attach moved the manifest. Reload it (and its
-                    // ETag) and re-run the fence against the fresh token.
+                Err(
+                    crate::block::content_store::ContentStoreError::PreconditionFailed(_)
+                    | crate::block::content_store::ContentStoreError::ManifestGone(_)
+                    | crate::block::content_store::ContentStoreError::ManifestFenced { .. },
+                ) => {
+                    // A concurrent attach moved the manifest (or a purge removed it). Reload it (and its version) and re-run the fence
+                    // against the fresh token.
                     match content_store.get_manifest(name).await {
                         Ok(Some((data, etag))) => {
                             let vm = VolumeManifest::deserialize(&data).map_err(|e| {
                                 RouterError::Manifest(format!("reload manifest: {e}"))
                             })?;
                             *volume_manifest.write() = vm;
-                            *cache.inner.manifest_etag.lock() = etag;
+                            cache.set_manifest_seen(ManifestSeen::read(true, etag));
                         }
                         Ok(None) => {
-                            // Manifest vanished mid-seize; drop the ETag so the
-                            // next attempt creates it.
-                            *cache.inner.manifest_etag.lock() = None;
+                            // Manifest vanished mid-seize; hold it as absent so the next attempt creates it (create-only).
+                            cache.set_manifest_seen(ManifestSeen::Absent);
                         }
                         Err(e) => return Err(e.into()),
                     }
@@ -1355,9 +1391,7 @@ impl ExportRouter {
     pub async fn save_image_entry(&self, entry: &ImageEntry) -> Result<(), RouterError> {
         let path = self.index_image_path(&entry.name);
         let json = serde_json::to_vec(entry)?;
-        self.object_store
-            .put(&path, Bytes::from(json).into())
-            .await?;
+        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
         debug!("Saved image index entry: {}", path);
         Ok(())
     }
@@ -1379,9 +1413,7 @@ impl ExportRouter {
     pub async fn save_snapshot_entry(&self, entry: &SnapshotEntry) -> Result<(), RouterError> {
         let path = self.index_snapshot_path(&entry.id);
         let json = serde_json::to_vec(entry)?;
-        self.object_store
-            .put(&path, Bytes::from(json).into())
-            .await?;
+        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
         debug!("Saved snapshot index entry: {}", path);
         Ok(())
     }
@@ -1743,6 +1775,21 @@ impl ExportRouter {
         Ok(LocalExports { configs, map_unreadable, load_failed })
     }
 
+    /// The cached manifest at `key`, if the store's object still has the ETag it was cached at: `head` is one HEAD of that object, and
+    /// `manifest_publish::cache_verdict` (through [`crate::block::content_store::StoreHead::serves`]) decides. `None` means fetch.
+    async fn served_from_cache(
+        &self,
+        key: &str,
+        head: impl std::future::Future<Output = Result<crate::block::content_store::StoreHead, crate::block::content_store::ContentStoreError>>,
+    ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, crate::block::content_store::ContentStoreError> {
+        let Some(entry) = self.manifest_cache.get(key) else {
+            return Ok(None);
+        };
+        let cached = entry.value().clone();
+        let head = head.await?;
+        Ok(head.serves(cached.version()).then_some(cached))
+    }
+
     /// Create a new export.
     ///
     /// If `readonly` is true, the export will reject writes. Used during live migration to
@@ -1761,6 +1808,7 @@ impl ExportRouter {
         snapshot_sequence: Option<u64>,
     ) -> Result<(), RouterError> {
         let name = config.name.clone();
+        self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
         // A pool is one path segment: `purge_gate`'s proofs (a purge's keys are never a pack's) take `{db}/exports/{pool}` with a slash-free pool.
@@ -1837,16 +1885,26 @@ impl ExportRouter {
             let t_manifest = Instant::now();
             // Every arm yields a `StoreObject`: what the store returned (or acknowledged, for a cached entry), never a manifest this node
             // holds alone. `fork_manifest` is the fork's only intake of it.
+            // A cached entry is served only while the store's object still has the ETag it was fetched at (one HEAD,
+            // `manifest_publish::cache_verdict`): a re-bless replaces a base, and a purge and recreate of a name restarts its snapshot
+            // sequences, so neither key names one object for ever.
+            let mut source_seen: Option<ManifestSeen> = None;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
                 let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
-                if let Some(entry) = self.manifest_cache.get(&snap_key) {
+                let served = self
+                    .served_from_cache(&snap_key, content_store.head_snapshot_etag(manifest_name, seq))
+                    .await
+                    .map_err(|e| {
+                        RouterError::Manifest(format!("snapshot '{}' seq={} fetch error: {}", manifest_name, seq, e))
+                    })?;
+                if let Some(obj) = served {
                     debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
                     manifest_cache_hit = Some(true);
-                    entry.value().clone()
+                    obj
                 } else {
                     manifest_cache_hit = Some(false);
-                    let obj = match content_store.get_snapshot_object(manifest_name, seq).await {
-                        Ok(Some(obj)) => obj,
+                    let fetched = match content_store.get_snapshot_object(manifest_name, seq).await {
+                        Ok(Some(fetched)) => fetched,
                         Ok(None) => {
                             return Err(RouterError::Manifest(format!(
                                 "snapshot '{}' seq={} not found",
@@ -1860,19 +1918,24 @@ impl ExportRouter {
                             )));
                         }
                     };
-                    self.manifest_cache.insert(snap_key, obj.clone());
+                    let obj = fetched.clone();
+                    self.manifest_cache.insert(snap_key, fetched);
                     obj
                 }
             } else if is_base {
                 let cache_key = base_manifest_cache_key(&s3_prefix, manifest_name);
-                if let Some(entry) = self.manifest_cache.get(&cache_key) {
+                let served = self
+                    .served_from_cache(&cache_key, content_store.head_manifest_etag(manifest_name))
+                    .await
+                    .map_err(|e| RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e)))?;
+                if let Some(obj) = served {
                     debug!(manifest = %manifest_name, "base manifest cache hit");
                     manifest_cache_hit = Some(true);
-                    entry.value().clone()
+                    obj
                 } else {
                     manifest_cache_hit = Some(false);
-                    let obj = match content_store.get_manifest_object(manifest_name).await {
-                        Ok(Some(obj)) => obj,
+                    let fetched = match content_store.get_manifest_object(manifest_name).await {
+                        Ok(Some(fetched)) => fetched,
                         Ok(None) => {
                             return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                         }
@@ -1883,13 +1946,17 @@ impl ExportRouter {
                             )));
                         }
                     };
-                    self.manifest_cache.insert(cache_key, obj.clone());
+                    let obj = fetched.clone();
+                    self.manifest_cache.insert(cache_key, fetched);
                     obj
                 }
             } else {
                 // Non-base manifest (mutable) — always fetch from S3
                 match content_store.get_manifest_object(manifest_name).await {
-                    Ok(Some(obj)) => obj,
+                    Ok(Some(fetched)) => {
+                        source_seen = Some(ManifestSeen::read(true, fetched.version().map(str::to_owned)));
+                        fetched
+                    }
                     Ok(None) => {
                         return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                     }
@@ -1951,16 +2018,21 @@ impl ExportRouter {
             // alone, a crash/OOM/reboot restarted it on the normal path below,
             // which finds no `manifests/{name}`, "starts fresh" with an EMPTY
             // manifest and serves an unreadable disk. The PUT also seeds
-            // `manifest_etag`, so later syncs are conditional (If-Match).
+            // `manifest_seen`, so later syncs replace exactly that version.
             // Ordered before `save_export` and device registration (the API
             // runs them after create_export), so any visible export has it.
-            let manifest_bytes = volume_manifest
-                .read()
-                .serialize()
-                .map_err(|e| RouterError::Manifest(format!("serialize fork manifest: {e}")))?;
-            let etag = content_store
-                .put_manifest(&name, manifest_bytes, None)
-                .await?;
+            // What this PUT replaces: nothing for a fork into a new name (create-only: a manifest already at `name` with no export
+            // definition is somebody's volume, never overwritten), and for a fork into the same name the very version the fork read (a
+            // parked volume reconstituted from its own manifest; from a snapshot or base of that name, the version there now).
+            let seen = if manifest_name != name.as_str() {
+                ManifestSeen::Absent
+            } else if let Some(seen) = source_seen {
+                seen
+            } else {
+                content_store.head_manifest_seen(&name).await?
+            };
+            cache.set_manifest_seen(seen);
+            cache.publish_live(&content_store, &volume_manifest).await?;
             // The collector scans the snapshots, then the manifests: a child manifest in the store before its source goes is seen by the
             // manifest scan. The fork commits only if its source is still found at the version it read; else the child is deleted and
             // the fork fails (`gc_liveness::fork_verdict`).
@@ -1986,7 +2058,6 @@ impl ExportRouter {
                     )));
                 }
             }
-            *cache.inner.manifest_etag.lock() = etag;
 
             info!("Export '{}' created from manifest (fork)", name);
             (Arc::new(cache), volume_manifest)
@@ -2045,7 +2116,7 @@ impl ExportRouter {
                         ))
                     })?;
                     let volume_manifest = Arc::new(parking_lot::RwLock::new(vm));
-                    *cache.inner.manifest_etag.lock() = etag;
+                    cache.set_manifest_seen(ManifestSeen::read(true, etag));
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -2347,6 +2418,7 @@ impl ExportRouter {
     /// The response for an owned cut that already exists: its sequence, re-registered in the snapshot index.
     async fn answer_owned_cut(
         &self,
+        content_store: &ContentStore,
         name: &str,
         pool: &str,
         tag: Option<&str>,
@@ -2365,11 +2437,17 @@ impl ExportRouter {
             parent,
         };
         self.save_snapshot_entry(&entry).await?;
+        // Persisted is what the store holds, not an assumption: the cut's manifest is there (a HEAD now) and its index entry was just saved
+        // (`snapshot_objects::snapshot_reported`, the same verdict a fresh cut reports through).
+        let persisted = !matches!(
+            content_store.head_snapshot_etag(name, sequence).await.map_err(RouterError::ContentStore)?,
+            crate::block::content_store::StoreHead::Absent
+        );
         Ok(SnapshotResponse {
             manifest_etag: None,
             sequence,
             snapshot_id,
-            snapshot_persisted: true,
+            snapshot_persisted: glidefs_kernels::snapshot_objects::snapshot_reported(persisted, true),
             tag: tag.map(|t| t.to_string()),
         })
     }
@@ -2468,7 +2546,7 @@ impl ExportRouter {
                 .await
                 .map_err(RouterError::Cache)?
         {
-            return self.answer_owned_cut(name, &pool, tag, Some(owner), sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), sequence).await;
         }
 
         info!("Taking snapshot of export '{}'...", name);
@@ -2479,7 +2557,7 @@ impl ExportRouter {
 
         // A retry of an owned cut answers the sequence the first one persisted (decided under the flush lock).
         if result.already_cut {
-            return self.answer_owned_cut(name, &pool, tag, owner, result.sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, result.sequence).await;
         }
 
         info!(
@@ -2505,6 +2583,7 @@ impl ExportRouter {
         // Uses manifest_bytes captured under the flush lock inside snapshot()
         // to ensure the tag is a consistent point-in-time snapshot.
         if let Some(tag) = tag {
+            self.refuse_tag_of_export(name, tag).await?;
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, result.manifest_bytes.clone()).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
             self.index_image(tag, &pool, tag).await?;
@@ -2567,6 +2646,16 @@ impl ExportRouter {
         })
     }
 
+    /// A tag is a manifest nobody CASes, so it must not be the live manifest of another export of the pool: a tag naming a defined export would
+    /// replace that export's manifest with this one's bytes (N6). The tag of the export's own name is its live manifest and is published
+    /// If-Match under the flush lock instead.
+    async fn refuse_tag_of_export(&self, name: &str, tag: &str) -> Result<(), RouterError> {
+        if tag != name && self.load_export(tag).await?.is_some() {
+            return Err(RouterError::ExportExists(tag.to_string()));
+        }
+        Ok(())
+    }
+
     /// Publish the current VolumeManifest under a tag name (without re-flushing).
     ///
     /// The tag is stored within the export's S3 namespace, so it can be used
@@ -2591,6 +2680,7 @@ impl ExportRouter {
             let pool = s.s3_prefix.clone().unwrap_or_else(|| name.to_string());
             (manifest_bytes, Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
+        self.refuse_tag_of_export(name, tag).await?;
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, manifest_bytes).await?;
         // A tag is a named, forkable manifest — register it in the image index
         // so it resolves via `from: "image:<tag>"`.
@@ -2651,10 +2741,15 @@ impl ExportRouter {
             }
             glidefs_kernels::promote_base::Promote::Publish => {}
         }
-        content_store
-            .put_manifest(&manifest_name, snapshot_bytes, None)
-            .await
-            .map_err(RouterError::ContentStore)?;
+        // Create-only: no base was there at the read above, and one another writer created since is not replaced (`manifest_publish::publish_mode`
+        // for an absent object); losing that race is a conflict, never an overwrite.
+        match content_store.publish_manifest(&manifest_name, snapshot_bytes, &ManifestSeen::Absent, 0).await {
+            Ok(_) => {}
+            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
+                return Err(RouterError::BaseConflict(base_name.to_string()));
+            }
+            Err(e) => return Err(RouterError::ContentStore(e)),
+        }
         // Register the blessed base in the logical image index so it is forkable
         // by `from: "image:<base_name>"` from any node.
         self.index_image(base_name, &pool, &manifest_name).await?;
@@ -3129,7 +3224,7 @@ impl ExportRouter {
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
         content_store
-            .put_manifest(&manifest_key, manifest_data, None)
+            .replace_manifest(&manifest_key, manifest_data)
             .await
             .map_err(RouterError::ContentStore)?;
         // Register the blessed image in the logical index so it is forkable by
@@ -3808,11 +3903,14 @@ impl ExportRouter {
         generation: u64,
         lease_revision: u64,
     ) -> Result<(), RouterError> {
-        use glidefs_kernels::export_lifecycle::{Gate, Mutation, mutation_gate};
+        use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Mutation, lifecycle_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
+        let life_op = if op == Mutation::Purge { LifeOp::Purge } else { LifeOp::Promote };
         for _ in 0..5u32 {
             let held = self.read_holder(name).await;
-            match mutation_gate(op, held.stored, generation, lease_revision) {
+            let (resizing, mine) = self.resize_state(name);
+            match lifecycle_gate(life_op, resizing, mine, held.stored, generation, lease_revision) {
+                Gate::Resizing => return Err(RouterError::Resizing(name.to_string())),
                 Gate::Admit | Gate::Resume => return Ok(()),
                 Gate::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: op_name, generation, lease_revision }),
                 Gate::Unavailable => return Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name }),
@@ -3824,14 +3922,14 @@ impl ExportRouter {
                             m.generation = u64::MAX;
                             m.lease_revision = u64::MAX;
                             let bytes = m.serialize().map_err(|e| RouterError::Manifest(format!("serialize purging record: {e}")))?;
-                            cs.put_manifest(name, bytes, etag.as_deref()).await
+                            cs.publish_manifest(name, bytes, &ManifestSeen::read(true, etag), 0).await
                         }
                         (None, _) => {
                             let mut m = VolumeManifest::new(0, self.block_size as u32);
                             m.generation = u64::MAX;
                             m.lease_revision = u64::MAX;
                             let bytes = m.serialize().map_err(|e| RouterError::Manifest(format!("serialize purging record: {e}")))?;
-                            cs.put_manifest_if_absent(name, bytes).await
+                            cs.publish_manifest(name, bytes, &ManifestSeen::Absent, 0).await
                         }
                     };
                     match claimed {
@@ -3870,6 +3968,34 @@ impl ExportRouter {
         Ok(())
     }
 
+    /// Whether a lifecycle operation on `name` may run now: refused while a resize holds the name unless this task is that resize
+    /// (`export_lifecycle::lifecycle_gate`, theorem N4: one decision per name).
+    fn admit_lifecycle(&self, name: &str, op: glidefs_kernels::export_lifecycle::LifeOp) -> Result<(), RouterError> {
+        use glidefs_kernels::export_lifecycle::{Gate, Stored, lifecycle_gate};
+        let (resizing, mine) = self.resize_state(name);
+        match lifecycle_gate(op, resizing, mine, Stored::Unfenced, 0, 0) {
+            Gate::Resizing => Err(RouterError::Resizing(name.to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a resize holds `name`, and whether this task is that resize.
+    fn resize_state(&self, name: &str) -> (bool, bool) {
+        (self.resizing.lock().contains(name), RESIZING.try_with(|n| n == name).unwrap_or(false))
+    }
+
+    /// Claim `name` for a resize, atomically with the check (`resize_claim::op_admits`, `Op::Claim`). The returned guard releases the claim
+    /// when it drops, on every path out of the resize.
+    fn claim_for_resize(&self, name: &str) -> Result<ResizeClaim<'_>, RouterError> {
+        use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Stored, lifecycle_gate};
+        let mut claims = self.resizing.lock();
+        if lifecycle_gate(LifeOp::Resize, claims.contains(name), false, Stored::Unfenced, 0, 0) == Gate::Resizing {
+            return Err(RouterError::Resizing(name.to_string()));
+        }
+        claims.insert(name.to_string());
+        Ok(ResizeClaim { router: self, name: name.to_string() })
+    }
+
     /// Resize an export (grow only).
     ///
     /// This drains dirty blocks, then recreates the export with the new size.
@@ -3880,6 +4006,14 @@ impl ExportRouter {
     ///
     /// Note: NBD client must reconnect to see the new size.
     pub async fn resize_export(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
+        validate_export_name(name)?;
+        // One lifecycle transition: the name is claimed from before the drain until the resize ends (success or failure), so no create,
+        // attach, detach, purge or promote of it runs between the remove and the recreate (`export_lifecycle::lifecycle_gate`).
+        let _claim = self.claim_for_resize(name)?;
+        RESIZING.scope(name.to_string(), self.resize_export_claimed(name, new_size_gb)).await
+    }
+
+    async fn resize_export_claimed(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
         validate_export_name(name)?;
         // Get current export info from the per-shard guard.
         let (current_size, readonly, block_size, orig_s3_prefix, transport, compaction_cooldown) = {
@@ -4086,6 +4220,10 @@ impl ExportRouter {
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
         validate_export_name(name)?;
+        self.admit_lifecycle(
+            name,
+            if purge { glidefs_kernels::export_lifecycle::LifeOp::Purge } else { glidefs_kernels::export_lifecycle::LifeOp::Detach },
+        )?;
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
@@ -5093,7 +5231,7 @@ mod tests {
 
         // The attach read before the claim and holds no ETag.
         let cache = Arc::clone(&router.exports.get("vol1").unwrap().value().cache);
-        *cache.inner.manifest_etag.lock() = None;
+        cache.set_manifest_seen(ManifestSeen::Absent);
         assert_eq!(router.enforce_attach_fence("vol1", 9, 0).await.unwrap(), crate::block::fence::Fence::Reject);
         assert!(matches!(router.promote_export("vol1", 9, 9).await, Err(RouterError::Fenced { .. })), "the record is still Purging");
     }
@@ -6009,7 +6147,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find(".put_manifest(&name, manifest_bytes, None)").expect("the child's manifest is put in the store");
+        let put = fork.find(".publish_live(&content_store, &volume_manifest)").expect("the child's manifest is put in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -6075,6 +6213,64 @@ mod tests {
             &data[..],
             "Fork should read source's data"
         );
+    }
+
+    /// N4: while a resize holds an export no create, attach, detach, purge or promote of it runs (`resize_claim::op_admits`; `mut_n4_today` admits
+    /// them all and this test goes red), a second resize is refused, and the refusal ends with the claim.
+    #[tokio::test]
+    async fn test_no_operation_runs_inside_a_resize() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        {
+            let _claim = router.claim_for_resize("vol1").unwrap();
+            assert!(matches!(router.claim_for_resize("vol1"), Err(RouterError::Resizing(_))), "a second resize is refused");
+            assert!(matches!(router.remove_export("vol1", false).await, Err(RouterError::Resizing(_))), "a detach is refused");
+            assert!(matches!(router.remove_export("vol1", true).await, Err(RouterError::Resizing(_))), "a purge is refused");
+            assert!(matches!(router.promote_export("vol1", 0, 0).await, Err(RouterError::Resizing(_))), "a promote is refused");
+            assert!(matches!(router.enforce_attach_fence("vol1", 1, 1).await, Err(RouterError::Resizing(_))), "an attach is refused");
+            assert!(
+                matches!(router.create_export(test_export_config("vol1"), false, None, None).await, Err(RouterError::Resizing(_))),
+                "a create is refused"
+            );
+            // Another name is untouched.
+            router.create_export(test_export_config("vol2"), false, None, None).await.unwrap();
+        }
+        // The claim released: operations run again, and a resize still works end to end and releases its claim.
+        router.promote_export("vol1", 0, 0).await.unwrap();
+        router.resize_export("vol1", 2.0).await.unwrap();
+        assert!(router.claim_for_resize("vol1").is_ok(), "a finished resize released its claim");
+    }
+
+    /// N6: a tag naming another defined export is refused (it would replace that export's manifest); a fresh tag is published.
+    #[tokio::test]
+    async fn test_a_tag_naming_another_export_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        router.create_export(test_export_config("vol2"), false, None, None).await.unwrap();
+        router.save_export(&test_export_config("vol2")).await.unwrap();
+        let err = router.tag_export("vol1", "vol2").await.unwrap_err();
+        assert!(matches!(err, RouterError::ExportExists(_)), "{err}");
+        router.tag_export("vol1", "release-1").await.unwrap();
+    }
+
+    /// A save of an export definition never repoints an existing definition's pool, and replaces only the version it read.
+    #[tokio::test]
+    async fn test_save_export_never_repoints_a_definition() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let mut a = test_export_config("vol1");
+        a.s3_prefix = Some("pool-a".to_string());
+        router.save_export(&a).await.unwrap();
+        router.save_export(&a).await.unwrap();
+        let mut b = a.clone();
+        b.s3_prefix = Some("pool-b".to_string());
+        assert!(router.save_export(&b).await.is_err(), "another pool is a repoint");
+        assert_eq!(router.load_export("vol1").await.unwrap().unwrap().s3_prefix(), "pool-a");
+        let mut resized = a.clone();
+        resized.size_gb = a.size_gb + 1.0;
+        router.save_export(&resized).await.unwrap();
     }
 
     #[tokio::test]

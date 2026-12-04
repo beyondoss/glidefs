@@ -2111,7 +2111,7 @@ mod tests {
             "test/exports/custompool",
         );
         let seed = crate::block::volume_manifest::VolumeManifest::new(10 * 1024 * 1024, 128 * 1024);
-        cs.put_manifest("vol1", seed.serialize().unwrap(), None)
+        cs.seed_manifest("vol1", seed.serialize().unwrap())
             .await
             .unwrap();
 

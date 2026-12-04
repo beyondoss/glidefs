@@ -10,6 +10,27 @@ name = "glidefs_kernels"
 
 [features]
 default = []
+
+# manifest_publish: today's put_manifest(None) overwrites an absent object (glidefs `ContentStore::publish_manifest` tests `a_first_put_never_replaces_an_object`).
+mut_m1_today = []
+# A backend that returns no ETag is overwritten, not refused: `a_publish_over_an_object_with_no_etag_is_refused`.
+mut_m5_today = []
+# A writer never adopts its own landed PUT: `a_lost_response_is_adopted_on_the_retry`.
+mut_m2_today = []
+# A conflict adopts another writer's version: `a_foreign_version_is_a_conflict_not_adopted`.
+mut_adopt_foreign = []
+# A cached manifest is served without asking the store: `a_cached_manifest_is_served_only_at_the_stores_etag`.
+mut_cache_serves_unchecked = []
+# pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
+mut_p1_today = []
+# manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.
+mut_new4_today = []
+# manifest_decode: any chunk size is written (truncated to u32): glidefs `volume_manifest::tests::a_chunk_size_the_format_cannot_hold_is_refused`.
+mut_new7_today = []
+# manifest_decode: a duplicate chunk entry is admitted and trailing bytes ignored: `volume_manifest::tests::a_malformed_manifest_body_is_refused`.
+mut_new8_today = []
+# resize_claim: every operation is admitted while a resize holds the name (the window between remove and recreate): glidefs `router::tests::test_no_operation_runs_inside_a_resize`.
+mut_n4_today = []
 # Mutations of the snapshot-owner decisions (`snapshot_owner`): `cargo verus verify --features mut_x` (see
 # `scripts/verify-kernels.sh`) must go red under each, and the named glidefs test must fail.
 # `list_snapshots_owned` lists every owner's markers: router `test_owned_snapshot_is_listed_by_owner_and_idempotent`.

@@ -338,7 +338,7 @@ async fn test_s3_slow_uploads_dont_block_writes() {
     s3.disable();
 
     let manifest_bytes = vm.read().serialize().unwrap();
-    cs.put_manifest("slow-upload", manifest_bytes, None)
+    cs.seed_manifest("slow-upload", manifest_bytes)
         .await
         .unwrap();
 
@@ -398,7 +398,7 @@ async fn test_s3_slow_downloads_bounded_latency() {
         }
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
         let manifest_bytes = vm.read().serialize().unwrap();
-        cs.put_manifest("slow-download", manifest_bytes, None)
+        cs.seed_manifest("slow-download", manifest_bytes)
             .await
             .unwrap();
     }
@@ -533,7 +533,7 @@ async fn test_s3_intermittent_failures_eventual_success() {
     s3.set_fail_every_n(0);
 
     let manifest_bytes = vm.read().serialize().unwrap();
-    cs.put_manifest("intermittent", manifest_bytes, None)
+    cs.seed_manifest("intermittent", manifest_bytes)
         .await
         .unwrap();
 
@@ -594,7 +594,7 @@ async fn test_s3_download_semaphore_exhaustion() {
 
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
         let manifest_bytes = vm.read().serialize().unwrap();
-        cs.put_manifest("sem-exhaust", manifest_bytes, None)
+        cs.seed_manifest("sem-exhaust", manifest_bytes)
             .await
             .unwrap();
     }
@@ -711,7 +711,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
 
     // Verify via cold reader
     let manifest_bytes = vm.read().serialize().unwrap();
-    cs.put_manifest("sem-upload", manifest_bytes, None)
+    cs.seed_manifest("sem-upload", manifest_bytes)
         .await
         .unwrap();
 
@@ -771,12 +771,12 @@ async fn test_s3_manifest_put_fails_after_pack_upload() {
     // Now fail the manifest PUT
     s3.set_fail_all_puts(true);
     let manifest_bytes = vm.read().serialize().unwrap();
-    let result = cs.put_manifest("manifest-fail", manifest_bytes.clone(), None).await;
+    let result = cs.seed_manifest("manifest-fail", manifest_bytes.clone()).await;
     assert!(result.is_err(), "manifest PUT should fail");
 
     // Disable failures and retry
     s3.set_fail_all_puts(false);
-    cs.put_manifest("manifest-fail", manifest_bytes, None)
+    cs.seed_manifest("manifest-fail", manifest_bytes)
         .await
         .unwrap();
 

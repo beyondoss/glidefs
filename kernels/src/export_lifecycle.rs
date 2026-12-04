@@ -18,6 +18,9 @@
 //!   error and is retried while the others serve ([`thm_an_export_serves_only_after_it_was_recovered`]).
 //! * Purge claim ([`thm_no_attach_after_a_purge_claim`]): a purge stamps the Purging record with a conditional PUT before it deletes.
 //!
+//! * N4, [`lifecycle_gate`]: a resize is one lifecycle state of the name: it refuses create, attach, detach, purge, promote and a second resize
+//!   ([`thm_no_operation_runs_inside_a_resize`]; the release ends it: [`lemma_a_resize_that_ends_releases_its_claim`]; `mut_n4_today`).
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_removes_recovered_wal`, `mut_bless_drain_claimed_only`
 //! (a `detach_kernel::drained` mutation), `mut_purge_admits_stale`, `mut_promote_admits_stale`, `mut_detach_forgives_failed_close`,
 //! `mut_lineage_failed_is_none`, `mut_boot_serves_unrecovered`, `mut_detach_forgives_held_cache`.
@@ -287,6 +290,8 @@ pub enum Gate {
     Stale,
     /// The holder could not be read (transient, 503): retry.
     Unavailable,
+    /// A resize holds the name: every other lifecycle op waits for it to end (409, retry).
+    Resizing,
 }
 
 pub open spec fn is_sealed(generation: u64, lease_revision: u64) -> bool {
@@ -829,6 +834,140 @@ pub proof fn lemma_a_recovering_attempt_lowers_the_withheld_count(n: Node, rec: 
         saved,
     ensures
         nstep(n, rec, saved).withheld < n.withheld,
+{
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// N4: a resize is one lifecycle state of the name
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The lifecycle operations on a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifeOp {
+    Create,
+    Attach,
+    Detach,
+    Purge,
+    Promote,
+    /// A resize asks to claim the name.
+    Resize,
+}
+
+/// Whether `op` is refused because a resize holds the name: `resizing` (some resize holds it) and the op is a second resize, or any other
+/// op that is not the holder's own step (`mine`: this task is the resize, whose remove and recreate are a detach and a create).
+pub open spec fn resize_refuses_spec(op: LifeOp, resizing: bool, mine: bool) -> bool {
+    if cfg!(feature = "mut_n4_today") {
+        false
+    } else {
+        resizing && (match op {
+            LifeOp::Resize => true,
+            _ => !mine,
+        })
+    }
+}
+
+/// One decision per name: a resize refuses every lifecycle op (`Gate::Resizing`); otherwise a purge or a promote is the token gate's
+/// ([`gate_spec`]) and create, attach and detach are admitted.
+pub open spec fn lifecycle_gate_spec(op: LifeOp, resizing: bool, mine: bool, stored: Stored, my_generation: u64, my_lease_revision: u64) -> Gate {
+    if resize_refuses_spec(op, resizing, mine) {
+        Gate::Resizing
+    } else {
+        match op {
+            LifeOp::Purge => gate_spec(Mutation::Purge, stored, my_generation, my_lease_revision),
+            LifeOp::Promote => gate_spec(Mutation::Promote, stored, my_generation, my_lease_revision),
+            _ => Gate::Admit,
+        }
+    }
+}
+
+pub fn lifecycle_gate(op: LifeOp, resizing: bool, mine: bool, stored: Stored, my_generation: u64, my_lease_revision: u64) -> (g: Gate)
+    ensures
+        g == lifecycle_gate_spec(op, resizing, mine, stored, my_generation, my_lease_revision),
+{
+    if cfg!(feature = "mut_n4_today") {
+        return match op {
+            LifeOp::Purge => mutation_gate(Mutation::Purge, stored, my_generation, my_lease_revision),
+            LifeOp::Promote => mutation_gate(Mutation::Promote, stored, my_generation, my_lease_revision),
+            _ => Gate::Admit,
+        };
+    }
+    let refuse = resizing && (match op {
+        LifeOp::Resize => true,
+        _ => !mine,
+    });
+    if refuse {
+        return Gate::Resizing;
+    }
+    match op {
+        LifeOp::Purge => mutation_gate(Mutation::Purge, stored, my_generation, my_lease_revision),
+        LifeOp::Promote => mutation_gate(Mutation::Promote, stored, my_generation, my_lease_revision),
+        _ => Gate::Admit,
+    }
+}
+
+/// The name's state: whether a resize holds it, whether an export is registered under it, and whether a foreign op was admitted while the claim stood.
+pub struct RName {
+    pub resizing: bool,
+    pub registered: bool,
+    pub intruded: bool,
+}
+
+pub enum REvent {
+    Claim,
+    /// The resize removes the export (the window opens).
+    Remove,
+    /// The resize recreates it (the window closes).
+    Recreate,
+    /// The resize ends, by success or failure: the guard drops.
+    Release,
+    /// Another operation on the name arrives.
+    Other { op: LifeOp },
+}
+
+pub open spec fn rstep(n: RName, e: REvent) -> RName {
+    match e {
+        REvent::Claim => if !resize_refuses_spec(LifeOp::Resize, n.resizing, false) { RName { resizing: true, intruded: false, ..n } } else { n },
+        REvent::Remove => RName { registered: false, ..n },
+        REvent::Recreate => RName { registered: true, ..n },
+        REvent::Release => RName { resizing: false, ..n },
+        REvent::Other { op } => if !resize_refuses_spec(op, n.resizing, false) {
+            RName { intruded: n.intruded || n.resizing, ..n }
+        } else {
+            n
+        },
+    }
+}
+
+/// While a resize holds the name no other operation was admitted.
+pub open spec fn rinv(n: RName) -> bool {
+    n.resizing ==> !n.intruded
+}
+
+pub proof fn lemma_every_name_event_keeps_the_invariant(n: RName, e: REvent)
+    requires
+        rinv(n),
+    ensures
+        rinv(rstep(n, e)),
+{
+}
+
+/// N4: no create, attach, detach, purge or promote runs inside a resize: from any state in the invariant, whatever events follow, while the
+/// claim stands nothing else was admitted (so none saw the name unregistered between the remove and the recreate).
+pub proof fn thm_no_operation_runs_inside_a_resize(n: RName, e: REvent)
+    requires
+        rinv(n),
+    ensures
+        rstep(n, e).resizing ==> !rstep(n, e).intruded,
+{
+    lemma_every_name_event_keeps_the_invariant(n, e);
+}
+
+/// Liveness: a refusal ends when the claim is released; and the release is the last event of every resize (success or failure), leaving the name unclaimed.
+pub proof fn lemma_a_resize_that_ends_releases_its_claim(n: RName, op: LifeOp, stored: Stored, g: u64, l: u64)
+    ensures
+        !rstep(n, REvent::Release).resizing,
+        lifecycle_gate_spec(op, rstep(n, REvent::Release).resizing, false, stored, g, l) != Gate::Resizing,
 {
 }
 

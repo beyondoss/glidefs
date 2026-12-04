@@ -92,4 +92,27 @@ mod tests {
         enc.truncate(enc.len() - 1);
         assert!(deserialize_block_list(&enc).is_err());
     }
+
+    /// Every PUT to a key under `manifests/` or the manifest-shaped keys goes through `publish_mode`: in `content_store.rs`, only
+    /// `publish_manifest` and `put_json_guarded` (and the test-only `seed_manifest`) call `put_opts`/`put` on a manifest key, and the
+    /// sidecars (hints, not manifests) are the only other writers under `manifests/`.
+    #[test]
+    fn every_manifest_write_goes_through_publish_mode() {
+        let src = include_str!("content_store.rs");
+        let body = |head: &str| -> String {
+            let start = src.find(head).unwrap_or_else(|| panic!("no {head}"));
+            let rest = &src[start..];
+            rest[..rest.find("\n    }\n").unwrap_or(rest.len())].to_string()
+        };
+        assert!(body("pub async fn publish_manifest(").contains("publish_mode("));
+        assert!(body("pub async fn put_json_guarded(").contains("publish_mode("));
+        // No other function builds a manifest key and PUTs it.
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let writers = prod.matches("manifest_s3_key(name)").count();
+        let reads_or_head = ["get_manifest(", "head_manifest(", "head_manifest_seen(", "head_manifest_etag(", "head_fork_source(", "delete_manifest(", "publish_manifest(", "seed_manifest("];
+        let accounted: usize = reads_or_head.iter().map(|f| usize::from(body(&format!("pub async fn {f}")).contains("manifest_s3_key(name)"))).sum();
+        assert_eq!(writers, accounted, "a function builds a manifest key outside the accounted readers and the publish path");
+        let seed = body("pub async fn seed_manifest(");
+        assert!(src[..src.find("pub async fn seed_manifest(").unwrap()].trim_end().ends_with("#[cfg(any(test, feature = \"test-utils\"))]"), "seed_manifest is test-only: {seed}");
+    }
 }
