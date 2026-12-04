@@ -7,6 +7,7 @@
 # the cross-compile workflow's RUSTFLAGS). The host boots the beyond host image (kernel with ublk zero-copy) via proof/aws/up.sh and is torn
 # down by down.sh on every exit path. Per mode (zc, copy = GLIDEFS_FORCE_USER_COPY=1) one daemon runs scripts/multi-device-bench.toml with its
 # cache on the instance-store NVMe; scripts/perf_baseline.py (reusing ublk_bench.py's export API) runs RUNS fio runs per job on a fresh export.
+# A spot reclaim mid-run is survived: complete (mode, job) units are kept, a new host is launched and only the missing units re-run (up to 3 hosts; hosts are recorded in meta).
 # Output (OUT_DIR, default ~/.cache/tmp/pgfs): perf-baseline-<sha9>.tsv (summary), .raw.tsv (one row per run), .meta.txt (host, kernel, node-hours).
 # Env: BEYOND_WT = clean checkout of beyond main with proof/aws (default ~/.cache/wt/pgfs-perf-beyond).
 set -uo pipefail
@@ -29,31 +30,37 @@ S9=${SHA:0:9}
 mkdir -p "$OUT_DIR"
 WORK=$(mktemp -d "$HOME/.cache/tmp/perf-aws.XXXXXX")
 RUN="pgfs-perf-$S9-$(date +%d%H%M)"
-LOGS=$OUT_DIR/perf-baseline-$S9.logs; mkdir -p "$LOGS"
+LOGS=$OUT_DIR/perf-baseline-$S9.logs; rm -rf "$LOGS"; mkdir -p "$LOGS"
 export PROOF_SHARED_VPC=${PROOF_SHARED_VPC-build} PROOF_RUN=$RUN PROOF_NODES=1 PROOF_INSTANCE_TYPES=$TYPE PROOF_TTL_MINUTES=${TTL:-240} PROOF_MARKET=spot
 export AWS_DEFAULT_REGION=us-west-2 AWS_REGION=us-west-2
-T0=$(date +%s); IID=""; DOWN=0
+T0=$(date +%s); AT0=$T0; IID=""; DOWN=0; HOSTSECS=0; ALLJOBS=randwrite_4k_fsync32,randwrite_4k_dsync,seqwrite_128k,mixed_4k_70r30w,randread_4k_cached; [ -n "$JOBS" ] || JOBS=$ALLJOBS
 teardown() {
   [ "$DOWN" = 0 ] || return 0; DOWN=1
   trap '' INT TERM HUP
   setsid bash -c 'cd "$1" && exec proof/aws/down.sh' _ "$BEYOND_WT" >"$LOGS/aws-down.log" 2>&1 </dev/null & wait $!
   local st=""; [ -z "$IID" ] || st=$(aws ec2 describe-instances --instance-ids "$IID" --query 'Reservations[0].Instances[0].State.Name' --output text 2>&1)
-  local secs=$(( $(date +%s) - T0 ))
+  local secs=$(( HOSTSECS + $(date +%s) - AT0 ))
   printf 'teardown verified: %s state=%s; node-hours %s (%ss, 1 node)\n' "${IID:-none}" "${st:-n/a}" "$(awk -v s=$secs 'BEGIN{printf "%.2f", s/3600}')" "$secs" | tee -a "$LOGS/meta.txt"
   printf '%s %s %s %s node-hours=%s\n' "$(date -u +%FT%TZ)" "$RUN" "$TYPE" "${IID:-none}" "$(awk -v s=$secs 'BEGIN{printf "%.2f", s/3600}')" >> "$OUT_DIR/node-hours.log"
   rm -rf "$WORK"
 }
 trap teardown EXIT; trap 'exit 130' INT TERM HUP
 
-echo "== ref $REF = $SHA; launching $TYPE spot ($RUN)" >&2
-(cd "$BEYOND_WT" && proof/aws/up.sh) >"$LOGS/aws-up.log" 2>&1 || { echo "up.sh failed, see $LOGS/aws-up.log" >&2; exit 1; }
-CACHE=$HOME/.cache/beyond-proof/$RUN
-IP=$(jq -r '.[0].public_ip' "$CACHE/nodes.json"); IID=$(jq -r '.[0].id' "$CACHE/nodes.json")
-SSHO=(-i "$CACHE/id_ed25519" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$WORK/kh" -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes)
+
+HOSTS=""
+launch_host() {
+  AT0=$(date +%s); IID=""
+  echo "== launching $TYPE spot ($RUN)" >&2
+  (cd "$BEYOND_WT" && proof/aws/up.sh) >>"$LOGS/aws-up.log" 2>&1 || { echo "up.sh failed, see $LOGS/aws-up.log" >&2; return 1; }
+  CACHE=$HOME/.cache/beyond-proof/$RUN
+  IP=$(jq -r '.[0].public_ip' "$CACHE/nodes.json"); IID=$(jq -r '.[0].id' "$CACHE/nodes.json"); HOSTS="$HOSTS $IID"
+  SSHO=(-i "$CACHE/id_ed25519" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$WORK/kh" -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes)
+  for _ in $(seq 40); do rssh true 2>/dev/null && break; sleep 10; done
+  rssh true 2>/dev/null || { echo "host never accepted ssh" >&2; return 1; }
+  echo "host $IID $IP" >&2
+}
 rssh() { timeout "${RT:-90}" ssh -n "${SSHO[@]}" "ubuntu@$IP" "$@"; }
-for _ in $(seq 40); do rssh true 2>/dev/null && break; sleep 10; done
-rssh true 2>/dev/null || { echo "host never accepted ssh" >&2; exit 1; }
-echo "host $IID $IP" >&2
+end_host() { HOSTSECS=$(( HOSTSECS + $(date +%s) - AT0 )); AT0=$(date +%s); }
 
 git -C "$REPO" archive --format=tgz -o "$WORK/tree.tgz" "$SHA"
 cat >"$WORK/setup.sh" <<'SETUP'
@@ -73,49 +80,92 @@ D=""; for d in /dev/nvme*n1; do m=$(sudo cat /sys/block/$(basename $d)/device/mo
 sudo mkfs.ext4 -q -F "$D"; sudo mkdir -p /var/cache/glidefs-bench; sudo mount "$D" /var/cache/glidefs-bench; sudo chown ubuntu /var/cache/glidefs-bench
 echo "$D" > ~/nvme.dev
 mkdir -p ~/tree ~/out; tar -xzf ~/tree.tgz -C ~/tree
-cp ~/perf_baseline.py ~/perf_summarize.py ~/tree/scripts/ 
+cp ~/perf_baseline.py ~/perf_summarize.py ~/tree/scripts/
 . ~/.cargo/env
 cd ~/tree; export RUSTFLAGS='--cfg=io_uring_skip_arch_check --cfg tokio_unstable' CARGO_INCREMENTAL=0
 cargo build -p glidefs --profile ci --features glidefs/ublk 2>&1 | tail -3
 sudo install -m 0755 target/ci/glidefs /usr/local/bin/glidefs-bench
 sudo modprobe ublk_drv || true
-fio --version
 echo setup-done
 SETUP
-cat >"$WORK/run.sh" <<RUN
+# run.sh <runs> <runtime> <unit>...   unit = mode:job
+cat >"$WORK/run.sh" <<'RUN'
 set -uo pipefail
-cd ~/tree; rm -f ~/out/done
-{ uname -r; echo "fio \$(fio --version)"; echo "nvme \$(cat ~/nvme.dev) \$(sudo cat /sys/block/\$(basename \$(cat ~/nvme.dev))/device/model)"; echo "cpu \$(nproc) \$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"; } > ~/out/host.txt
-for mode in $(echo "$MODES" | tr ',' ' '); do
+RUNS=$1; RUNTIME=$2; shift 2
+cd ~/tree; rm -f ~/out/done ~/out/raw.tsv
+{ uname -r; echo "fio $(fio --version)"; echo "nvme $(cat ~/nvme.dev) $(sudo cat /sys/block/$(basename $(cat ~/nvme.dev))/device/model)"; echo "cpu $(nproc) $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"; } > ~/out/host.txt
+for mode in zc copy; do
+  jobs=""; for u in "$@"; do [ "${u%%:*}" = "$mode" ] && jobs="$jobs,${u#*:}"; done
+  [ -n "$jobs" ] || continue
   sudo rm -rf /var/cache/glidefs-bench/*
-  envs=""; [ "\$mode" = copy ] && envs="GLIDEFS_FORCE_USER_COPY=1"
-  sudo env \$envs RUST_LOG=info glidefs-bench run -c scripts/multi-device-bench.toml >~/out/daemon-\$mode.log 2>&1 &
-  for _ in \$(seq 120); do curl -sf http://127.0.0.1:9113/health/ready >/dev/null && break; sleep 1; done
-  curl -sf http://127.0.0.1:9113/health/ready >/dev/null || { echo "daemon not ready (\$mode)" >&2; tail -20 ~/out/daemon-\$mode.log; echo FAIL > ~/out/done; exit 1; }
-  python3 scripts/perf_baseline.py --mode \$mode --runs $RUNS --runtime $RUNTIME ${JOBS:+--jobs $JOBS} --out ~/out/raw.tsv || { echo FAIL > ~/out/done; exit 1; }
-  sed 's/\\x1b\\[[0-9;]*m//g' ~/out/daemon-\$mode.log | grep -oE 'zero-copy transport|masking kernel ZC|USER_COPY\\+pool|ublk device registered' | sort | uniq -c | sed "s/^/\$mode: /" > ~/out/transport-\$mode.txt
+  envs=""; [ "$mode" = copy ] && envs="GLIDEFS_FORCE_USER_COPY=1"
+  sudo env $envs RUST_LOG=info glidefs-bench run -c scripts/multi-device-bench.toml >~/out/daemon-$mode.log 2>&1 &
+  for _ in $(seq 120); do curl -sf http://127.0.0.1:9113/health/ready >/dev/null && break; sleep 1; done
+  curl -sf http://127.0.0.1:9113/health/ready >/dev/null || { echo "daemon not ready ($mode)" >&2; tail -20 ~/out/daemon-$mode.log; echo FAIL > ~/out/done; exit 1; }
+  python3 scripts/perf_baseline.py --mode $mode --runs $RUNS --runtime $RUNTIME --jobs "${jobs#,}" --out ~/out/raw.tsv || { echo FAIL > ~/out/done; exit 1; }
+  sed 's/\x1b\[[0-9;]*m//g' ~/out/daemon-$mode.log | grep -oE 'zero-copy transport|masking kernel ZC|USER_COPY\+pool|ublk device registered' | sort | uniq -c | sed "s/^/$mode: /" > ~/out/transport-$mode.txt
   sudo pkill -x glidefs-bench; sleep 3
 done
-python3 scripts/perf_summarize.py ~/out/raw.tsv > ~/out/summary.tsv
 echo OK > ~/out/done
 RUN
-scp -q "${SSHO[@]}" "$WORK/tree.tgz" "$WORK/setup.sh" "$WORK/run.sh" "$HERE/perf_baseline.py" "$HERE/perf_summarize.py" "ubuntu@$IP:" || exit 1
-RT=2400 rssh 'bash setup.sh' >"$LOGS/setup.log" 2>&1 || { echo "setup failed: $LOGS/setup.log" >&2; tail -20 "$LOGS/setup.log" >&2; exit 1; }
-rssh 'nohup setsid bash run.sh >~/run.out 2>&1 </dev/null & echo started' >/dev/null || exit 1
-deadline=$(( $(date +%s) + ${PERF_WAIT_MIN:-240} * 60 )); lost=0
-while :; do
-  rssh 'test -f ~/out/done' 2>/dev/null; rc=$?
-  [ $rc = 0 ] && break
-  if [ $rc = 255 ]; then lost=$((lost+1)); else lost=0; fi
-  [ $lost -ge 15 ] && { echo "host unreachable 5 min (spot reclaimed?)" >&2; break; }
-  [ "$(date +%s)" -gt "$deadline" ] && { echo "timed out" >&2; break; }
-  sleep 30
+
+RAW=$LOGS/raw.tsv; : >"$RAW"
+# units whose last run (run=RUNS-1) is in $RAW
+done_units() { awk -F'\t' -v l=$((RUNS-1)) 'NR>1 && $3==l {print $1":"$2}' "$RAW" | sort -u; }
+remaining() { local d; d=$(done_units); for m in ${MODES//,/ }; do for j in ${JOBS//,/ }; do grep -qx "$m:$j" <<<"$d" || echo "$m:$j"; done; done; }
+# merge the host's raw rows for complete units not yet kept
+pull() {
+  rssh 'cat ~/out/raw.tsv' >"$WORK/pull.tsv" 2>/dev/null || return 0
+  [ -s "$WORK/pull.tsv" ] || return 0
+  python3 - "$WORK/pull.tsv" "$RAW" "$RUNS" <<'PY'
+import csv, sys
+src, dst, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
+rows = list(csv.reader(open(src), delimiter="\t")); hdr, rows = rows[0], rows[1:]
+have = set(); old = list(csv.reader(open(dst), delimiter="\t")) if open(dst).read(1) else []
+for r in old[1:]: have.add((r[0], r[1]))
+last = {(r[0], r[1]) for r in rows if int(r[2]) == runs - 1}
+keep = [r for r in rows if (r[0], r[1]) in last and (r[0], r[1]) not in have]
+out = csv.writer(open(dst, "a"), delimiter="\t", lineterminator="\n")
+if not old: out.writerow(hdr)
+out.writerows(keep)
+PY
+}
+
+ATT=0; RESULT=FAIL
+while [ $ATT -lt 3 ]; do
+  ATT=$((ATT+1)); UNITS=$(remaining | tr '\n' ' ')
+  [ -n "${UNITS// /}" ] && true || { RESULT=OK; break; }
+  echo "== attempt $ATT: units: $UNITS" >&2
+  launch_host || { end_host; break; }
+  scp -q "${SSHO[@]}" "$WORK/tree.tgz" "$WORK/setup.sh" "$WORK/run.sh" "$HERE/perf_baseline.py" "$HERE/perf_summarize.py" "ubuntu@$IP:" || { end_host; continue; }
+  if ! RT=2400 rssh 'bash setup.sh' >"$LOGS/setup.$ATT.log" 2>&1; then
+    if grep -qE "Failed to fetch|Temporary failure|Could not resolve|Connection (failed|timed out)|Timeout was reached|Operation too slow" "$LOGS/setup.$ATT.log" || ! rssh true 2>/dev/null; then echo "setup transient failure / host lost, retrying on a new host" >&2; end_host; continue; fi
+    echo "setup failed: $LOGS/setup.$ATT.log" >&2; tail -20 "$LOGS/setup.$ATT.log" >&2; end_host; break
+  fi
+  rssh "nohup setsid bash run.sh $RUNS $RUNTIME $UNITS >~/run.out 2>&1 </dev/null & echo started" >/dev/null || { end_host; continue; }
+  deadline=$(( $(date +%s) + ${PERF_WAIT_MIN:-240} * 60 )); lost=0; fin=""
+  while :; do
+    rssh 'test -f ~/out/done' 2>/dev/null; rc=$?
+    if [ $rc = 0 ]; then fin=$(rssh 'cat ~/out/done' 2>/dev/null); break; fi
+    if [ $rc = 255 ]; then lost=$((lost+1)); else lost=0; pull; fi
+    [ $lost -ge 6 ] && { echo "host unreachable 3 min (spot reclaimed?)" >&2; break; }
+    [ "$(date +%s)" -gt "$deadline" ] && { echo "timed out" >&2; break; }
+    sleep 30
+  done
+  if [ -n "$fin" ]; then
+    pull; rssh 'cat ~/run.out' >"$LOGS/run.$ATT.out" 2>&1 || true
+    for f in host.txt transport-zc.txt transport-copy.txt daemon-zc.log daemon-copy.log; do rssh "cat ~/out/$f" >"$LOGS/$f.$ATT" 2>/dev/null || true; done
+    end_host
+    [ "$fin" = OK ] || { echo "run failed on the host: $LOGS/run.$ATT.out" >&2; break; }
+  else
+    echo "attempt $ATT lost its host $IID" | tee -a "$LOGS/meta.txt" >&2; end_host
+  fi
 done
-rssh 'cat ~/run.out' >"$LOGS/run.out" 2>&1 || true
-for f in host.txt raw.tsv summary.tsv transport-zc.txt transport-copy.txt daemon-zc.log daemon-copy.log done; do rssh "cat ~/out/$f" >"$LOGS/$f" 2>/dev/null || true; done
-if [ "$(cat "$LOGS/done" 2>/dev/null)" = OK ]; then
-  cp "$LOGS/raw.tsv" "$OUT_DIR/perf-baseline-$S9.raw.tsv"; cp "$LOGS/summary.tsv" "$OUT_DIR/perf-baseline-$S9.tsv"
-  { echo "ref=$REF sha=$SHA type=$TYPE instance=$IID"; echo "ami=$(aws ec2 describe-instances --instance-ids "$IID" --query 'Reservations[0].Instances[0].ImageId' --output text)"; cat "$LOGS/host.txt"
-    echo "runs=$RUNS runtime=${RUNTIME}s+2s ramp"; cat "$LOGS/transport-zc.txt" "$LOGS/transport-copy.txt" 2>/dev/null; } > "$OUT_DIR/perf-baseline-$S9.meta.txt"
+[ -n "$(remaining)" ] || RESULT=OK
+if [ "$RESULT" = OK ]; then
+  cp "$RAW" "$OUT_DIR/perf-baseline-$S9.raw.tsv"
+  python3 "$HERE/perf_summarize.py" "$RAW" > "$OUT_DIR/perf-baseline-$S9.tsv"
+  { echo "ref=$REF sha=$SHA type=$TYPE hosts=$HOSTS"; echo "ami=$(aws ec2 describe-instances --instance-ids ${HOSTS##* } --query 'Reservations[0].Instances[0].ImageId' --output text)"
+    cat "$LOGS"/host.txt.* 2>/dev/null | sort -u; echo "runs=$RUNS runtime=${RUNTIME}s+2s ramp"; cat "$LOGS"/transport-*.txt.* 2>/dev/null; } > "$OUT_DIR/perf-baseline-$S9.meta.txt"
   echo "OK: $OUT_DIR/perf-baseline-$S9.tsv"
-else echo "FAILED (see $LOGS/run.out, $LOGS/daemon-*.log)" >&2; exit 1; fi
+else echo "FAILED, missing: $(remaining | tr '\n' ' ') (see $LOGS)" >&2; exit 1; fi
