@@ -52,6 +52,58 @@ pub fn image_key(db_path: &str, name: &str) -> String {
     format!("{}/images/{}", db_path, name)
 }
 
+/// A layered bless's pending-publish marker on a layer it stores or reuses, standing from before the layer is used until the image
+/// descriptor naming it is written: `{db_path}/layer-pending/{hex}/{image}.mk`. The collector does not delete a layer with a marker.
+pub fn layer_marker_key(db_path: &str, digest: &str, image: &str) -> String {
+    format!("{}/layer-pending/{}/{}.mk", db_path, digest_hex(digest), image)
+}
+
+/// A collector's claim on a layer: `{db_path}/layer-claims/{hex}/{token}`, one key per collector token; only its owner removes it.
+pub fn layer_claim_key(db_path: &str, digest: &str, token: u64) -> String {
+    format!("{}/layer-claims/{}/{}", db_path, digest_hex(digest), token)
+}
+
+/// Mark the layer for `image` (idempotent), then read the collector's claim: claimed, the marker is removed and the bless fails to be
+/// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides.
+pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<()> {
+    use futures::StreamExt;
+    use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
+    if cfg!(feature = "mut_g14_today") {
+        // Origin: a layer is reused with no marker and no look at a claim.
+        return Ok(());
+    }
+    let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
+    object_store.put(&marker, PutPayload::from_static(b"")).await.context("put layer marker")?;
+    let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
+    let claim = match object_store.list(Some(&claims_prefix)).next().await {
+        Some(Ok(_)) => Slot::Claimed,
+        None => Slot::Free,
+        Some(Err(e)) => {
+            let _ = object_store.delete(&marker).await;
+            return Err(e).context("read layer claims");
+        }
+    };
+    match upload_verdict(claim, 0, 1) {
+        UploadVerdict::Proceed => Ok(()),
+        _ => {
+            let _ = object_store.delete(&marker).await;
+            anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
+        }
+    }
+}
+
+/// The image descriptor naming these layers is written: remove the markers.
+pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, digests: &[String], image: &str) {
+    for digest in digests {
+        let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
+        if let Err(e) = object_store.delete(&marker).await
+            && !matches!(e, object_store::Error::NotFound { .. })
+        {
+            tracing::warn!(error = %e, layer = %digest, "failed to remove a layer's pending-publish marker");
+        }
+    }
+}
+
 /// Outcome of storing one layer.
 #[derive(Debug, Clone)]
 pub struct StoredLayer {
@@ -152,9 +204,9 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
 
     // Stream the ext4 into content-addressed packs + manifest under layers/{digest}.
     let (volume_manifest, stats) =
-        store_ext4_stream(&content_store, ext4_tmp, device_size, crate::block::block_map::COMPRESSION_BLESS).await?;
+        store_ext4_stream(&content_store, ext4_tmp, device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(LAYER_MANIFEST_NAME, 0, 0)).await?;
     content_store
-        .put_manifest(LAYER_MANIFEST_NAME, volume_manifest.serialize()?, None)
+        .put_manifest_published(LAYER_MANIFEST_NAME, volume_manifest.serialize()?, None)
         .await
         .context("put layer manifest")?;
 
