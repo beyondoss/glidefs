@@ -10,7 +10,7 @@
 //! Mutation (`scripts/verify-kernels.sh --features mut_oci10_today` must go red): an existing base answers `AlreadyThere` whatever it holds (today,
 //! `router.rs:2594-2608`).
 //!
-//! The HTTP bless (`ExportRouter::run_bless_oci_task_inner`) is a second writer of `bases/{name}`: it checks the name is free when the request
+//! Every bless (the HTTP one, `ExportRouter::run_bless_oci_task_inner`, and the CLI's, all through `ContentStore::publish_base`) is a second writer of `bases/{name}`: it checks the name is free when the request
 //! arrives, pulls for minutes, then publishes. A base another node's bless or a promote published meanwhile is the same case as a promote's:
 //! [`bless_verdict`] is [`promote_verdict`] for the bless's bytes (a bless publishes into a free name, is a no-op for identical bytes, and is a
 //! conflict otherwise; it never replaces another writer's base).

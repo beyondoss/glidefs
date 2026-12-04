@@ -91,7 +91,7 @@ pub async fn run_publish(
         for layer in &layers {
             let blob_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, layer.digest));
             held.push(layer.digest.clone());
-            glidefs::oci::blob_pool::hold_blob_for_publish(&object_store, &oci_base, &layer.digest, &tag).await?;
+            glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &layer.digest, &tag, glidefs::oci::blob_pool::HOLD_ATTEMPTS).await?;
             info!(digest = %layer.digest, size = layer.size, "uploading layer blob");
             upload_file(&*object_store, &blob_path, layer.temp_file.path()).await?;
         }
@@ -113,7 +113,7 @@ pub async fn run_publish(
         let config_bytes = serde_json::to_vec(&config_json)?;
         let config_digest = hex_sha256(&config_bytes);
         held.push(config_digest.clone());
-        glidefs::oci::blob_pool::hold_blob_for_publish(&object_store, &oci_base, &config_digest, &tag).await?;
+        glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &config_digest, &tag, glidefs::oci::blob_pool::HOLD_ATTEMPTS).await?;
         let config_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, config_digest));
         object_store
             .put(&config_path, config_bytes.clone().into())

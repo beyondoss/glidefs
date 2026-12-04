@@ -1040,7 +1040,7 @@ async fn scan_roots(
 ) -> (bool, ()) {
     let mut complete = true;
     let mut prev = None;
-    while let Some(root) = gc_liveness::scan_after(prev) {
+    while let Some(root) = gc_liveness::scan_after(gc_liveness::Kind::Pack, prev) {
         if complete {
             complete = match root {
                 gc_liveness::Root::Snapshots => scan_snapshots(content_store, packs, stats).await,
@@ -1813,7 +1813,7 @@ mod tests {
     /// marker stands) and a scan that cannot read a manifest keep everything.
     #[tokio::test]
     async fn test_gc_reclaims_unnamed_oci_blobs_and_keeps_named_ones() {
-        use crate::oci::blob_pool::{blob_claim_key, blob_key, hold_blob_for_publish, release_blobs};
+        use crate::oci::blob_pool::{blob_claim_key, blob_key, hold_blob, hold_blob_for_publish, release_blobs, Hold};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/pfx");
         let oci = "test/exports/pfx/oci";
@@ -1840,7 +1840,7 @@ mod tests {
         // The tag names cfg + layer; the by-digest manifest of the previous publish names old-layer and its config (also cfg here).
         put(format!("{oci}/manifests/latest"), manifest("cfg", &["layer"])).await;
         put(format!("{oci}/manifests/sha256/aaaa"), manifest("cfg", &["old-layer"])).await;
-        hold_blob_for_publish(&s3, oci, "inflight", "next").await.unwrap();
+        hold_blob(&s3, oci, "inflight", "next", 1).await.unwrap();
 
         let mut state = new_gc_state_for_test();
         // A dry run deletes nothing.
@@ -1874,10 +1874,13 @@ mod tests {
         assert!(exists("cfg").await && exists("layer").await);
         // A claim a collector left on a blob stops a publish from reusing it (the retry stores it afresh).
         put(blob_claim_key(oci, "layer", 7), b"7".to_vec()).await;
-        assert!(hold_blob_for_publish(&s3, oci, "layer", "t2").await.is_err());
+        assert!(hold_blob(&s3, oci, "layer", "t2", 1).await.is_err());
+        // With tries left a claim is a retry, and it leaves no marker behind.
+        assert_eq!(hold_blob_for_publish(&s3, oci, "layer", "t2", 0, 3).await.unwrap(), Hold::Retry);
+        assert!(!crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().contains("layer"));
         // A publish that crashed leaves its marker; the operator's abandon removes it and the blob is collectable again.
         s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
-        hold_blob_for_publish(&s3, oci, "layer", "crashed").await.unwrap();
+        hold_blob(&s3, oci, "layer", "crashed", 1).await.unwrap();
         assert_eq!(abandon_bless_markers(&s3, "test", "crashed").await.unwrap(), 1);
         assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().is_empty());
     }
@@ -2686,9 +2689,9 @@ mod tests {
     #[tokio::test]
     async fn test_g3_a_pass_reads_the_snapshots_before_the_manifests() {
         use gc_liveness::Root;
-        assert_eq!(gc_liveness::scan_after(None), Some(Root::Snapshots));
-        assert_eq!(gc_liveness::scan_after(Some(Root::Snapshots)), Some(Root::Manifests));
-        assert_eq!(gc_liveness::scan_after(Some(Root::Manifests)), None);
+        assert_eq!(gc_liveness::scan_after(gc_liveness::Kind::Pack, None), Some(Root::Snapshots));
+        assert_eq!(gc_liveness::scan_after(gc_liveness::Kind::Pack, Some(Root::Snapshots)), Some(Root::Manifests));
+        assert_eq!(gc_liveness::scan_after(gc_liveness::Kind::Pack, Some(Root::Manifests)), None);
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");

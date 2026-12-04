@@ -32,3 +32,13 @@ fn an_unnamed_blob_is_reclaimed_and_a_named_one_is_kept() {
     assert_eq!(blob_delete(true, true, false, true), FinalAction::Release);
     assert_eq!(blob_delete(true, false, false, false), FinalAction::Release);
 }
+
+/// OCI-11 (`mut_oci11_blob_scan_skips_manifests`): a collector pass over an `oci/` blob reads the OCI manifests (theorem G's root scan, with
+/// a blob's one root class), then is done; a pack pass reads snapshots then manifests.
+#[test]
+fn a_blob_pass_scans_the_oci_manifests() {
+    use glidefs_kernels::gc_liveness::{Kind, Root, scan_after};
+    assert_eq!(scan_after(Kind::Blob, None), Some(Root::Manifests));
+    assert_eq!(scan_after(Kind::Blob, Some(Root::Manifests)), None);
+    assert_eq!(scan_after(Kind::Pack, None), Some(Root::Snapshots));
+}

@@ -49,9 +49,18 @@ pub fn blob_claim_key(oci_base: &str, hex: &str, token: u64) -> String {
     format!("{}/claims/{}/{}", oci_base.trim_end_matches('/'), hex, token)
 }
 
-/// Mark the blob for `tag` (idempotent), then read the collectors' claims: a claim stands, the marker is removed and the publish is to be
-/// retried (the collector deletes the blob; the retry uploads it afresh). `gc_liveness::upload_verdict` decides.
-pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str) -> Result<()> {
+/// What one try to hold a blob came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// The marker stands and no claim does: upload.
+    Held,
+    /// A collector's claim stands: the marker is removed; try again after the collector is done with the blob.
+    Retry,
+}
+
+/// Mark the blob for `tag` (idempotent), then read the collectors' claims (theorem G's writer step, `gc_liveness::upload_verdict`): a claim
+/// removes the marker and is `Retry` while tries remain (`attempt` of `max`), then an error. The caller uploads only on `Held`.
+pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, attempt: u32, max: u32) -> Result<Hold> {
     use glidefs_kernels::gc_liveness::{Slot, UploadVerdict, upload_verdict};
     let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
     store.put(&marker, PutPayload::from_static(b"")).await.context("put blob marker")?;
@@ -64,12 +73,28 @@ pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str,
             return Err(e).context("read blob claims");
         }
     };
-    match upload_verdict(claim, 0, 1) {
-        UploadVerdict::Proceed => Ok(()),
-        _ => {
+    match upload_verdict(claim, attempt, max) {
+        UploadVerdict::Proceed => Ok(Hold::Held),
+        verdict => {
             let _ = store.delete(&marker).await;
-            anyhow::bail!("blob {hex} is claimed by a collector: retry the publish once it is gone")
+            if verdict == UploadVerdict::FreshId {
+                Ok(Hold::Retry)
+            } else {
+                anyhow::bail!("blob {hex} stays claimed by a collector: retry the publish once it is gone")
+            }
         }
+    }
+}
+
+/// [`hold_blob_for_publish`] until it holds the blob or runs out of tries.
+pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, max: u32) -> Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        if hold_blob_for_publish(store, oci_base, hex, tag, attempt, max).await? == Hold::Held {
+            return Ok(());
+        }
+        attempt += 1;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
@@ -133,7 +158,7 @@ pub async fn marked_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str) -> Resul
 
 /// Read every manifest under `oci/manifests/` and gather the digests they name through the kernel's `manifest_digests`. `(digests, complete)`:
 /// a manifest that cannot be listed, read or understood makes the scan incomplete.
-pub async fn scan_manifests(store: &Arc<dyn ObjectStore>, oci_base: &str) -> (Vec<Vec<u8>>, bool) {
+async fn read_manifests(store: &Arc<dyn ObjectStore>, oci_base: &str) -> (Vec<Vec<u8>>, bool) {
     let prefix = ObjectPath::from(manifests_prefix(oci_base));
     let mut all: Vec<Vec<u8>> = Vec::new();
     let mut keys = Vec::new();
@@ -161,3 +186,26 @@ pub async fn scan_manifests(store: &Arc<dyn ObjectStore>, oci_base: &str) -> (Ve
     }
     (all, true)
 }
+
+/// One scan of a blob's roots in the kernel's order (`gc_liveness::scan_after(Kind::Blob, ..)`, the order theorem G is proven over for an
+/// `oci/` blob): the digests the roots name and whether every root was read. A root that cannot be read ends the scans.
+pub async fn scan_manifests(store: &Arc<dyn ObjectStore>, oci_base: &str) -> (Vec<Vec<u8>>, bool) {
+    use glidefs_kernels::gc_liveness::{Kind, Root, scan_after};
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    let mut complete = true;
+    let mut prev = None;
+    while let Some(root) = scan_after(Kind::Blob, prev) {
+        if complete {
+            match root {
+                Root::Manifests => (all, complete) = read_manifests(store, oci_base).await,
+                // A blob has no snapshots: `scan_after(Kind::Blob, ..)` never yields this class.
+                Root::Snapshots => {}
+            }
+        }
+        prev = Some(root);
+    }
+    (all, complete)
+}
+
+/// How many times a publish asks to hold a blob a collector has claimed (the collector deletes it, its claim goes, the next try finds none).
+pub const HOLD_ATTEMPTS: u32 = 5;

@@ -3049,38 +3049,12 @@ impl ExportRouter {
         Ok(status)
     }
 
-    /// Publish a blessed base. The name was free when the bless began, minutes ago: a base another node's bless or a promote published since
-    /// is another writer's and is never replaced (`promote_base::bless_verdict`). `existing` is what the store held at the read just before;
-    /// the PUT is create-only for an absent base, so one that lands between that read and the PUT is a conflict too.
-    async fn publish_blessed_base(
-        content_store: &ContentStore,
-        name: &str,
-        manifest_key: &str,
-        manifest_data: Vec<u8>,
-        existing: Option<(Vec<u8>, Option<String>)>,
-    ) -> Result<(), RouterError> {
-        use glidefs_kernels::promote_base::{Promote, bless_verdict};
-        match bless_verdict(existing.as_ref().map(|(b, _)| b.as_slice()), &manifest_data) {
-            Promote::Conflict => Err(RouterError::BaseConflict(name.to_string())),
-            Promote::AlreadyThere => Ok(()),
-            Promote::Publish => {
-                let seen = match &existing {
-                    Some((_, etag)) => ManifestSeen::read(true, etag.clone()),
-                    None => ManifestSeen::Absent,
-                };
-                let ticket = content_store.begin_publish();
-                let named = VolumeManifest::deserialize(&manifest_data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
-                match content_store.publish_manifest(manifest_key, manifest_data, &seen, 0).await {
-                    Ok(_) => {
-                        content_store.end_publish(ticket, &named).await;
-                        Ok(())
-                    }
-                    Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                        Err(RouterError::BaseConflict(name.to_string()))
-                    }
-                    Err(e) => Err(RouterError::ContentStore(e)),
-                }
-            }
+    /// Publish a blessed base: `ContentStore::publish_base` (a base another writer published is never replaced); a conflict is
+    /// `RouterError::BaseConflict`.
+    async fn publish_blessed_base(content_store: &ContentStore, name: &str, manifest_key: &str, manifest_data: Vec<u8>) -> Result<(), RouterError> {
+        match content_store.publish_base(manifest_key, manifest_data).await.map_err(RouterError::ContentStore)?.0 {
+            glidefs_kernels::promote_base::Promote::Conflict => Err(RouterError::BaseConflict(name.to_string())),
+            _ => Ok(()),
         }
     }
 
@@ -3263,8 +3237,7 @@ impl ExportRouter {
             .read()
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
-        let existing = content_store.get_manifest(&manifest_key).await.map_err(RouterError::ContentStore)?;
-        Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data, existing).await?;
+        Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data).await?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
         self.index_image(name, s3_prefix, &manifest_key).await?;
@@ -4723,31 +4696,35 @@ mod tests {
     }
 
     /// OCI-8 (`mut_oci8_today`): the HTTP bless checks the name is free when the request arrives and publishes minutes later. A base another
-    /// node's bless (different bytes: each bless has its own uuid) or a promote published meanwhile is not replaced; the loser is a conflict.
+    /// node's bless (other content) or a promote published meanwhile is not replaced; the loser is a conflict. The same content under another
+    /// fence stamp is already there.
     #[tokio::test]
     async fn a_bless_never_replaces_a_base_another_writer_published() {
         let router = ExportRouter::new_for_test().await;
         let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
-        let bytes = |generation: u64| {
-            let mut vm = VolumeManifest::new(1024 * 1024, 131072);
+        let bytes = |size: u64, generation: u64| {
+            let mut vm = VolumeManifest::new(size, 131072);
             vm.generation = generation;
             vm.serialize().unwrap()
         };
-        let (a, b) = (bytes(1), bytes(2));
-        // Node A published first.
-        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", a.clone(), None).await.unwrap();
-        // Node B read the name as free minutes ago (the create-only PUT loses), or read A's base at the last moment (the verdict refuses): a
-        // conflict either way, and the base is still A's.
-        for read in [None, cs.get_manifest("bases/img").await.unwrap()] {
-            let r = ExportRouter::publish_blessed_base(&cs, "img", "bases/img", b.clone(), read).await;
-            assert!(matches!(r, Err(RouterError::BaseConflict(_))), "got {r:?}");
-            assert_eq!(cs.get_manifest("bases/img").await.unwrap().unwrap().0, a, "another writer's base was replaced");
-        }
-        // The same bytes are already there (a retried bless), and a free name publishes.
-        let read = cs.get_manifest("bases/img").await.unwrap();
-        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", a.clone(), read).await.unwrap();
-        ExportRouter::publish_blessed_base(&cs, "other", "bases/other", b.clone(), None).await.unwrap();
+        let (a, b) = (bytes(1024 * 1024, 1), bytes(2 * 1024 * 1024, 2));
+        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", a.clone()).await.unwrap();
+        let r = ExportRouter::publish_blessed_base(&cs, "img", "bases/img", b.clone()).await;
+        assert!(matches!(r, Err(RouterError::BaseConflict(_))), "got {r:?}");
+        assert_eq!(cs.get_manifest("bases/img").await.unwrap().unwrap().0, a, "another writer's base was replaced");
+        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", bytes(1024 * 1024, 9)).await.unwrap();
+        assert_eq!(cs.get_manifest("bases/img").await.unwrap().unwrap().0, a, "the same content is a no-op");
+        ExportRouter::publish_blessed_base(&cs, "other", "bases/other", b.clone()).await.unwrap();
         assert_eq!(cs.get_manifest("bases/other").await.unwrap().unwrap().0, b);
+    }
+
+    /// OCI-8: every CLI bless publishes its base through `ContentStore::publish_base`, none through a replacing PUT.
+    #[test]
+    fn every_bless_publishes_its_base_through_the_verdict() {
+        let src = include_str!("../cli/bless.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(!prod.contains("replace_manifest_published(&manifest_key"), "a bless replaces its base");
+        assert_eq!(prod.matches("publish_base(&content_store, &name, &manifest_key").count(), 3, "run_bless, run_bless_oci, run_bless_oci_erofs");
     }
 
     fn fast_test_policy() -> SupervisorPolicy {

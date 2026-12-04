@@ -9,6 +9,8 @@
 //! an unnamed one after its grace, lists the markers, reads the manifests again and deletes only if `gc_liveness::delete_decision` says so. A
 //! manifest that cannot be read makes the scan incomplete: nothing is deleted.
 //!
+//! * Interleaving: theorem G's state machine takes a [`gc_liveness::Kind`]; `gc_liveness::thm_g_no_named_blob_is_deleted` is G over a `Kind::Blob`
+//!   object (its one root class is the OCI manifests), and the production steps call `upload_verdict`, `scan_after(Kind::Blob, ..)` and `delete_decision`.
 //! * [`manifest_digests`]: the digests one manifest names are its config digest followed by every layer digest, in order (a missing config
 //!   would let the collector delete the config of a live image).
 //! * [`blob_named`]: a blob is named exactly when some manifest of the scan lists its digest.

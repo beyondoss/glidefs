@@ -28,6 +28,7 @@ mut_oci9_today = []
 mut_oci8_today = ["glidefs-kernels/mut_oci8_today"]
 # OCI-11: the collector never names an `oci/` blob (today) / a manifest names its layers only: `test_gc_reclaims_unnamed_oci_blobs_and_keeps_named_ones` fails.
 mut_oci11_today = ["glidefs-kernels/mut_oci11_today"]
+mut_oci11_blob_scan_skips_manifests = ["glidefs-kernels/mut_oci11_blob_scan_skips_manifests"]
 mut_oci11_ignores_config = ["glidefs-kernels/mut_oci11_ignores_config"]
 mut_x1_today = ["glidefs-kernels/mut_x1_today"]
 mut_x7_today = ["glidefs-kernels/mut_x7_today"]
