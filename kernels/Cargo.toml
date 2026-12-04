@@ -113,6 +113,8 @@ mut_d4_today = []
 mut_d5_today = []
 # A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
 mut_d5b_today = []
+# A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
+mut_d5c_today = []
 # A checkpoint truncates the WAL though its directory fsync failed.
 mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.

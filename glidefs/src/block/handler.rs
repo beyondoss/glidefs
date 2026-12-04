@@ -381,6 +381,7 @@ impl BlockHandler {
     /// The admission of a write of `length` bytes at `offset`: `glidefs_kernels::durability::write_admit` over the facts read now. Every write
     /// path calls it (async, NBD, trim, write-zeroes, and the zero-copy pre-write and commit), so no path admits a write the others refuse.
     /// `Ok(None)` is an empty write (acknowledged, nothing to do); `Ok(Some(sync_after))` is whether a FLUSH must complete before the ack.
+    /// `fenced` is the latch the fence kernel sets (`WriteCache::is_fenced`); the token comparison is not repeated here.
     fn admit_write(&self, offset: u64, length: u64, fua: bool) -> CommandResult<Option<bool>> {
         use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
         let in_bounds = offset.checked_add(length).is_some_and(|end| end <= self.device_size());

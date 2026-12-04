@@ -56,12 +56,17 @@ pub struct Replay {
 /// Corrupt (covered, bad-CRC) WAL records seen by any replay in this process: a counted error, never a silent skip.
 pub static CORRUPT_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Size of one WAL record: `[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]`, all LE,
+/// Size of one V2 WAL record: `[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]`, all LE,
 /// the CRC over the first 32 bytes. `syncs_started` and `syncs_done` are the WAL syncs begun and completed when the record was appended
 /// (the witness `durability::wal_record_verdict` reads); `session` names the `Wal` that appended it, so counters of different opens are
 /// never compared.
 pub const WAL_RECORD_BYTES: usize = 36;
 const WAL_MAGIC: u32 = 0x3257_4c47; // "GLW2"
+
+/// The V2 file header, written when the file is created and kept by every truncate (`WAL_HEADER_BYTES`): the version is in the file, decided by
+/// `durability::wal_format`, never guessed from a record size. A file without it is a previous release's (V1).
+pub const WAL_HEADER: [u8; 8] = *b"GLWAL\0v2";
+pub const WAL_HEADER_BYTES: usize = WAL_HEADER.len();
 
 /// A single WAL entry: records that a chunk was modified.
 ///
@@ -118,10 +123,13 @@ struct Intact {
 /// internal `RwLock<()>` ensures `truncate()` has exclusive access (blocks
 /// concurrent appends during the truncate window).
 pub struct Wal {
-    /// O_APPEND file descriptor for atomic appends.
-    fd: RawFd,
-    /// Owns the fd so it gets closed on drop.
-    _file: File,
+    /// O_APPEND file descriptor for atomic appends: the last of `files`. Swapped (under the write guard) when a previous release's WAL is
+    /// rewritten as V2; a retired descriptor stays open until the `Wal` drops, so a `sync` that read it just before the swap is still valid.
+    fd: std::sync::atomic::AtomicI32,
+    /// Owns every fd this `Wal` has used so they get closed on drop.
+    files: parking_lot::Mutex<Vec<File>>,
+    /// `durability::WalFormat` of the file now: V1 (a previous release's, read-only until the first append or truncate) or V2.
+    format_v2: std::sync::atomic::AtomicBool,
     /// Cross-process lockfile. Held for the lifetime of the `Wal`. The
     /// fd's flock (if we acquired it — see [`Wal::open`] for the
     /// PID-skip case where we don't) is released on close.
@@ -178,6 +186,16 @@ impl Wal {
             .append(true)
             .open(path)?;
         let fd = file.as_raw_fd();
+        // The format is decided by the kernel from the file's length and header; a new file gets the V2 header now.
+        let (len, header_is_v2) = Self::probe_header(&file)?;
+        let format = glidefs_kernels::durability::wal_format(len, header_is_v2);
+        if len == 0 {
+            // SAFETY: `fd` is the valid O_APPEND descriptor just opened; the buffer is a live constant.
+            let w = unsafe { libc::write(fd, WAL_HEADER.as_ptr().cast(), WAL_HEADER.len()) };
+            if w != WAL_HEADER.len() as isize {
+                return Err(io::Error::other("could not write the WAL header"));
+            }
+        }
 
         // 2. Open the sibling lockfile and check ownership.
         let lockfile_path = path.with_extension("wal.lock");
@@ -270,8 +288,9 @@ impl Wal {
         }
 
         Ok(Wal {
-            fd,
-            _file: file,
+            fd: std::sync::atomic::AtomicI32::new(fd),
+            files: parking_lot::Mutex::new(vec![file]),
+            format_v2: std::sync::atomic::AtomicBool::new(format == glidefs_kernels::durability::WalFormat::V2),
             _lockfile: lockfile,
             guard: RwLock::new(()),
             session: {
@@ -284,6 +303,82 @@ impl Wal {
             syncs_done: std::sync::atomic::AtomicU32::new(0),
             path: path.to_path_buf(),
         })
+    }
+
+    fn fd(&self) -> RawFd {
+        self.fd.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The file's length and whether it starts with the V2 header.
+    fn probe_header(file: &File) -> io::Result<(u64, bool)> {
+        use std::os::unix::fs::FileExt;
+        let len = file.metadata()?.len();
+        let mut header = [0u8; WAL_HEADER_BYTES];
+        let header_is_v2 = len >= WAL_HEADER_BYTES as u64 && file.read_exact_at(&mut header, 0).is_ok() && header == WAL_HEADER;
+        Ok((len, header_is_v2))
+    }
+
+    /// Whether the file is V2 now: false for a previous release's WAL not yet rewritten.
+    pub fn is_v2(&self) -> bool {
+        self.format_v2.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Rewrite a previous release's (V1) WAL as V2: its entries, read with that release's decoder, sealed as V2 records after the header, in
+    /// a temp file that is synced and renamed over the WAL, then the descriptor swapped. Under the write guard, so no append or truncate
+    /// interleaves. The caller (the first append) runs only once the previous release's process is gone (handoff cutover) or never held it.
+    fn upgrade_to_v2_locked(&self) -> io::Result<()> {
+        if self.is_v2() {
+            return Ok(());
+        }
+        let entries = v1::replay(&self.path, 0)?;
+        let mut buf = Vec::with_capacity(WAL_HEADER_BYTES + entries.len() * WAL_RECORD_BYTES);
+        buf.extend_from_slice(&WAL_HEADER);
+        let mut records = Vec::with_capacity(entries.len() * WAL_RECORD_BYTES);
+        for e in &entries {
+            serialize_entry(&mut records, e.block_index, e.sequence);
+        }
+        seal_records_without_witness(&mut records);
+        buf.extend_from_slice(&records);
+        let tmp = self.path.with_extension("wal.v2tmp");
+        {
+            use std::io::Write;
+            let mut f = File::create(&tmp)?;
+            f.write_all(&buf)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        if let Some(dir) = self.path.parent().map(File::open).and_then(Result::ok) {
+            let _ = dir.sync_all();
+        }
+        let file = OpenOptions::new().read(true).append(true).open(&self.path)?;
+        self.fd.store(file.as_raw_fd(), std::sync::atomic::Ordering::Release);
+        self.files.lock().push(file);
+        self.format_v2.store(true, std::sync::atomic::Ordering::Release);
+        tracing::info!(entries = entries.len(), "rewrote a previous release's WAL as V2");
+        Ok(())
+    }
+
+    /// Empty the WAL (under the write guard): V2 keeps its header; a V1 file (its entries covered by whatever the caller persisted) becomes an
+    /// empty V2 file.
+    fn reset_locked(&self) -> io::Result<()> {
+        if self.is_v2() {
+            // SAFETY: `fd` is a valid open descriptor; appends are excluded by the caller's write guard.
+            if unsafe { libc::ftruncate(self.fd(), WAL_HEADER_BYTES as libc::off_t) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
+        }
+        // SAFETY: as above.
+        if unsafe { libc::ftruncate(self.fd(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: as above; the buffer is a live constant.
+        let w = unsafe { libc::write(self.fd(), WAL_HEADER.as_ptr().cast(), WAL_HEADER.len()) };
+        if w != WAL_HEADER.len() as isize {
+            return Err(io::Error::other("could not write the WAL header"));
+        }
+        self.format_v2.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Append a pre-serialized batch of WAL entries to the log.
@@ -299,6 +394,10 @@ impl Wal {
             return Ok(());
         }
         debug_assert_eq!(buf.len() % WAL_RECORD_BYTES, 0, "a batch is whole records");
+        if !self.is_v2() {
+            let _w = self.guard.write();
+            self.upgrade_to_v2_locked()?;
+        }
         let _guard = self.guard.read();
         // Sampled under the read guard: `sync` counts itself as begun under the write guard, so no sync begins between this sample and the
         // write below.
@@ -318,7 +417,7 @@ impl Wal {
         // guard taken above excludes concurrent `truncate`. `buf`/`buf.len()`
         // describe a live, initialized slice; the kernel only reads from it.
         let written =
-            unsafe { libc::write(self.fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+            unsafe { libc::write(self.fd(), buf.as_ptr() as *const libc::c_void, buf.len()) };
         if written < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -348,9 +447,9 @@ impl Wal {
         // lifetime; fdatasync/fsync only operate on kernel state for that fd
         // and take no userspace buffer, so they are safe to call concurrently.
         #[cfg(target_os = "linux")]
-        let ret = unsafe { libc::fdatasync(self.fd) };
+        let ret = unsafe { libc::fdatasync(self.fd()) };
         #[cfg(not(target_os = "linux"))]
-        let ret = unsafe { libc::fsync(self.fd) };
+        let ret = unsafe { libc::fsync(self.fd()) };
         if ret != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -374,7 +473,7 @@ impl Wal {
     pub fn len(&self) -> io::Result<u64> {
         // SAFETY: `self.fd` is a valid open descriptor owned by `Wal`; `st` is a zeroed out-parameter fstat fills.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(self.fd, &mut st) } != 0 {
+        if unsafe { libc::fstat(self.fd(), &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(u64::try_from(st.st_size).unwrap_or(0))
@@ -387,15 +486,7 @@ impl Wal {
     pub fn truncate(&self) -> io::Result<()> {
         let _guard = self.guard.write();
 
-        // SAFETY: `self.fd` is a valid open descriptor owned by `Wal` for its
-        // lifetime. The exclusive write guard taken above excludes all
-        // concurrent appends, so no write() races this truncation.
-        let ret = unsafe { libc::ftruncate(self.fd, 0) };
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        Ok(())
+        self.reset_locked()
     }
 
     /// Truncate the WAL to zero length only if `still_covered()` holds while
@@ -410,10 +501,7 @@ impl Wal {
         if !still_covered() {
             return Ok(false);
         }
-        // SAFETY: as in `truncate`: valid fd, appends excluded by the write guard.
-        if unsafe { libc::ftruncate(self.fd, 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        self.reset_locked()?;
         Ok(true)
     }
 
@@ -431,10 +519,7 @@ impl Wal {
         if !still_ok() {
             return Ok(r);
         }
-        // SAFETY: as in `truncate`: valid fd, appends excluded by the write guard.
-        if unsafe { libc::ftruncate(self.fd, 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        self.reset_locked()?;
         Ok(r)
     }
 
@@ -460,16 +545,25 @@ impl Wal {
     ///
     /// A bad record is covered when a later intact record of the same session as the first intact record after it saw more syncs completed
     /// than that first record saw started (`durability::lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one`). A
-    /// file that starts with a record of the earlier 20-byte format is refused: there is one record format.
+    /// WAL without the V2 header is a previous release's: `v1::replay_outcome`.
     pub fn replay_outcome(path: &Path, min_sequence: u64) -> io::Result<Replay> {
         use glidefs_kernels::durability::{Record, Tally, wal_record_verdict};
         use std::collections::HashMap;
         let mut out = Replay::default();
-        let file = match File::open(path) {
+        let mut file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(e),
         };
+        // The version is in the file (`durability::wal_format`): a previous release's WAL is read with that release's decoder and verdict.
+        let (len, header_is_v2) = Self::probe_header(&file)?;
+        if len == 0 {
+            return Ok(out);
+        }
+        if glidefs_kernels::durability::wal_format(len, header_is_v2) == glidefs_kernels::durability::WalFormat::V1 {
+            return v1::replay_outcome(file, min_sequence);
+        }
+        file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64))?;
         let mut reader = io::BufReader::new(file);
 
         // Every record, in file order: intact (with its counters) or bad (complete or short).
@@ -479,13 +573,6 @@ impl Wal {
                 Ok(Some(rec)) => slots.push((true, Some(rec))),
                 Ok(None) => break, // clean EOF
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => slots.push((true, None)),
-                // A record of the earlier 20-byte format at the start of the file: this WAL predates the format, and there is one format.
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                    if slots.is_empty() {
-                        return Err(e);
-                    }
-                    slots.push((true, None));
-                }
                 // A short record is the torn tail; any other read error (EIO) is not: it must not silently drop the entries after it.
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     slots.push((false, None));
@@ -538,8 +625,7 @@ impl Wal {
     /// Try to read one record from the reader. Returns:
     /// - `Ok(Some(record))` on success
     /// - `Ok(None)` on clean EOF (zero bytes remaining)
-    /// - `Err(InvalidData)` on a CRC mismatch (the stride is fixed, so the next record is aligned); `Err(Unsupported)` on a record of the earlier
-    ///   format
+    /// - `Err(InvalidData)` on a CRC mismatch (the stride is fixed, so the next record is aligned)
     /// - `Err(UnexpectedEof)` on a short record
     fn read_entry(reader: &mut impl Read) -> io::Result<Option<Intact>> {
         let mut rec = [0u8; WAL_RECORD_BYTES];
@@ -561,16 +647,6 @@ impl Wal {
         hasher.update(&rec[..32]);
         let stored = u32::from_le_bytes(rec[32..36].try_into().unwrap());
         if stored != hasher.finalize() as u32 {
-            // The earlier format: `[block:u64][seq:u64][crc32:u32]` over 16 bytes. A zero-filled or torn record never passes that check.
-            let magic = u32::from_le_bytes(rec[0..4].try_into().unwrap());
-            let mut legacy = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
-            legacy.update(&rec[..16]);
-            if magic != WAL_MAGIC && u32::from_le_bytes(rec[16..20].try_into().unwrap()) == legacy.finalize() as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the WAL is in the earlier 20-byte record format: flush the export with the earlier release, then remove the WAL",
-                ));
-            }
             return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL record CRC mismatch"));
         }
         let u32_at = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
@@ -581,6 +657,82 @@ impl Wal {
             started: u32_at(24),
             done: u32_at(28),
         }))
+    }
+}
+
+/// The previous release's WAL: 20-byte records `[block_index:u64][sequence:u64][crc32:u32]` with no header, read exactly as that release read
+/// it (a record with a bad CRC is skipped, any other read error ends the replay, nothing is counted). Kept so an upgrade, a handoff from the
+/// previous release's predecessor and a cold boot on its files recover; the first append or truncate rewrites the file as V2. Remove once no
+/// V1 WAL is left.
+mod v1 {
+    use super::{Replay, WalEntry};
+    use std::fs::File;
+    use std::io::{self, Read};
+
+    pub(super) fn replay(path: &std::path::Path, min_sequence: u64) -> io::Result<Vec<WalEntry>> {
+        match File::open(path) {
+            Ok(f) => Ok(replay_outcome(f, min_sequence)?.entries),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn replay_outcome(file: File, min_sequence: u64) -> io::Result<Replay> {
+        let mut reader = io::BufReader::new(file);
+        let mut entries = Vec::new();
+        loop {
+            match read_entry(&mut reader) {
+                Ok(Some(entry)) => {
+                    if entry.sequence > min_sequence {
+                        entries.push(entry);
+                    }
+                }
+                Ok(None) => break, // clean EOF
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    tracing::warn!(recovered = entries.len(), error = %e, "skipping WAL record with bad CRC (previous release's format)");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(recovered = entries.len(), error = %e, "WAL replay stopped at truncated entry (previous release's format)");
+                    break;
+                }
+            }
+        }
+        Ok(Replay { entries, torn_tails: 0, corrupt_records: 0 })
+    }
+
+    fn read_entry(reader: &mut impl Read) -> io::Result<Option<WalEntry>> {
+        let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
+        let mut buf8 = [0u8; 8];
+        match reader.read_exact(&mut buf8) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        hasher.update(&buf8);
+        let block_index = u64::from_le_bytes(buf8);
+        reader.read_exact(&mut buf8)?;
+        hasher.update(&buf8);
+        let sequence = u64::from_le_bytes(buf8);
+        let mut buf4 = [0u8; 4];
+        reader.read_exact(&mut buf4)?;
+        let stored_crc = u32::from_le_bytes(buf4);
+        if stored_crc != hasher.finalize() as u32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL entry CRC mismatch"));
+        }
+        Ok(Some(WalEntry { block_index, sequence }))
+    }
+
+    /// A V1 record, for tests.
+    #[cfg(test)]
+    pub(super) fn serialize(buf: &mut Vec<u8>, block_index: u64, sequence: u64) {
+        let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
+        let (b, q) = (block_index.to_le_bytes(), sequence.to_le_bytes());
+        hasher.update(&b);
+        hasher.update(&q);
+        buf.extend_from_slice(&b);
+        buf.extend_from_slice(&q);
+        buf.extend_from_slice(&(hasher.finalize() as u32).to_le_bytes());
     }
 }
 
@@ -678,7 +830,7 @@ mod tests {
         // Corrupt the CRC of entry 2 (last 4 bytes of entry 2)
         {
             // Each record is WAL_RECORD_BYTES. Record 2 ends at 2 * WAL_RECORD_BYTES.
-            let crc_offset = 2 * WAL_RECORD_BYTES as u64 - 4;
+            let crc_offset = (WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES) as u64 - 4;
             let mut file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -765,7 +917,7 @@ mod tests {
 
         // Corrupt the CRC of entry 1 (the very first entry)
         {
-            let entry_1_end: u64 = WAL_RECORD_BYTES as u64;
+            let entry_1_end: u64 = (WAL_HEADER_BYTES + WAL_RECORD_BYTES) as u64;
             let crc_offset = entry_1_end - 4;
             let mut file = OpenOptions::new()
                 .read(true)
@@ -1009,7 +1161,7 @@ mod tests {
             wal.sync().unwrap();
             append_test_entry(&wal, 4); // 2 completed > 1 started: the sync that began after record 3 covers record 2
         }
-        flip_crc_of_entry(&wal_path, 2 * WAL_RECORD_BYTES as u64);
+        flip_crc_of_entry(&wal_path, (WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES) as u64);
         let before = CORRUPT_RECORDS.load(std::sync::atomic::Ordering::Relaxed);
         let out = Wal::replay_outcome(&wal_path, 0).unwrap();
         assert_eq!((out.corrupt_records, out.torn_tails), (1, 0));
@@ -1032,7 +1184,7 @@ mod tests {
             append_test_entry(&wal, 4); // 1 started, 1 completed
             append_test_entry(&wal, 5); // the same: never covered by a sync that began after record 4
         }
-        flip_crc_of_entry(&wal_path, 4 * WAL_RECORD_BYTES as u64);
+        flip_crc_of_entry(&wal_path, (WAL_HEADER_BYTES + 4 * WAL_RECORD_BYTES) as u64);
         let out = Wal::replay_outcome(&wal_path, 0).unwrap();
         assert_eq!((out.corrupt_records, out.torn_tails), (0, 1));
         let seqs: Vec<u64> = out.entries.iter().map(|e| e.sequence).collect();
@@ -1051,28 +1203,51 @@ mod tests {
                 append_test_entry(&wal, i);
             }
         }
-        OpenOptions::new().write(true).open(&wal_path).unwrap().set_len(2 * WAL_RECORD_BYTES as u64 + 10).unwrap();
+        OpenOptions::new().write(true).open(&wal_path).unwrap().set_len((WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES + 10) as u64).unwrap();
         let out = Wal::replay_outcome(&wal_path, 0).unwrap();
         assert_eq!((out.entries.len(), out.torn_tails, out.corrupt_records), (2, 1, 0));
         assert!(Wal::replay(&wal_path, 0).is_ok());
     }
 
-    /// Records of the earlier 20-byte format are refused, not read as torn.
+    fn write_v1_wal(path: &std::path::Path, seqs: &[u64]) {
+        let mut old = Vec::new();
+        for &i in seqs {
+            v1::serialize(&mut old, i * 10, i);
+        }
+        std::fs::write(path, &old).unwrap();
+    }
+
+    /// Red under `mut_d5c_today`: a previous release's WAL (no header, 20-byte records) is read with that release's decoder, not withheld.
     #[test]
-    fn a_wal_in_the_earlier_record_format_is_refused() {
+    fn a_previous_release_wal_is_read_as_v1() {
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
-        let mut old = Vec::new();
-        for i in 1..=3u64 {
-            let mut h = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
-            let (b, q) = (i.to_le_bytes(), (i * 10).to_le_bytes());
-            h.update(&b);
-            h.update(&q);
-            old.extend_from_slice(&b);
-            old.extend_from_slice(&q);
-            old.extend_from_slice(&(h.finalize() as u32).to_le_bytes());
-        }
-        std::fs::write(&wal_path, &old).unwrap();
-        assert_eq!(Wal::replay_outcome(&wal_path, 0).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        write_v1_wal(&wal_path, &[1, 2, 3]);
+        // That release's verdict, unchanged: a bad record in the middle is skipped, the rest replayed.
+        flip_crc_of_entry(&wal_path, 40);
+        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        let seqs: Vec<u64> = out.entries.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![1, 3]);
+        assert_eq!((out.torn_tails, out.corrupt_records), (0, 0));
+    }
+
+    /// A previous release's WAL is rewritten as V2 by the first append, entries kept, and its header is there from then on.
+    #[test]
+    fn the_first_append_rewrites_a_previous_release_wal_as_v2() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("test.wal");
+        write_v1_wal(&wal_path, &[1, 2]);
+        let wal = Wal::open(&wal_path).unwrap();
+        assert!(!wal.is_v2());
+        append_test_entry(&wal, 3);
+        assert!(wal.is_v2());
+        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        assert_eq!(out.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(&std::fs::read(&wal_path).unwrap()[..WAL_HEADER_BYTES], &WAL_HEADER);
+        // A V2 truncate keeps the header, so the version survives it.
+        wal.truncate().unwrap();
+        assert_eq!(std::fs::read(&wal_path).unwrap(), WAL_HEADER);
+        append_test_entry(&wal, 4);
+        assert_eq!(Wal::replay(&wal_path, 0).unwrap().len(), 1);
     }
 }

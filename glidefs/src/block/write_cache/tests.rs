@@ -135,6 +135,37 @@ async fn test_a_failed_rotation_rename_resets_the_rotation_flags() {
     assert!(cache.inner.flushing_active.load(Ordering::Acquire));
 }
 
+/// Red under `mut_d5c_today`: an export whose WAL is the previous release's (20-byte records, no header: a cold boot on its files, or a handoff
+/// from its predecessor) recovers, its dirty marks replayed, and the next open reads the V2 rewrite.
+#[tokio::test]
+async fn test_a_previous_release_wal_recovers() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    // The previous release's WAL: blocks 0, 1 and 2 dirtied, sequences 1..=3.
+    let mut old = Vec::new();
+    for i in 0..3u64 {
+        let mut h = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
+        let (b, q) = (i.to_le_bytes(), (i + 1).to_le_bytes());
+        h.update(&b);
+        h.update(&q);
+        old.extend_from_slice(&b);
+        old.extend_from_slice(&q);
+        old.extend_from_slice(&(h.finalize() as u32).to_le_bytes());
+    }
+    std::fs::write(config.wal_path(), &old).unwrap();
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+        let cache = cache.finish_recovery().await.unwrap();
+        assert_eq!(cache.dirty_block_count(), 3, "every dirty mark of the previous release's WAL is replayed");
+        let wal = std::fs::read(config.wal_path()).unwrap();
+        assert_eq!(&wal[..crate::block::wal::WAL_HEADER_BYTES], &crate::block::wal::WAL_HEADER, "rewritten as V2");
+        cache.write(3 * 4096, b"after the upgrade").unwrap();
+    }
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    assert_eq!(cache.dirty_block_count(), 4, "the V2 WAL recovers too");
+}
+
 #[tokio::test]
 async fn test_flush() {
     let dir = TempDir::new().unwrap();

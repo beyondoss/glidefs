@@ -515,6 +515,7 @@ impl Default for InFlight {
     fn default() -> Self {
         Self {
             op: 0,
+            op_flags: 0,
             offset: 0,
             length: 0,
             outstanding: 0,

@@ -141,11 +141,15 @@ impl WriteCache<Initializing> {
         if plan.rewrite_wal {
             use crate::block::wal::serialize_entry;
             use std::io::Write as IoWrite;
-            let mut buf = Vec::new();
+            // The rewrite is V2 whatever the format it replays: the header, then the entries as records no sync is witnessed to cover (they are
+            // durable already: synced below, with the rename).
+            let mut records = Vec::new();
             for entry in wal_entries {
-                serialize_entry(&mut buf, entry.block_index, entry.sequence);
+                serialize_entry(&mut records, entry.block_index, entry.sequence);
             }
-            crate::block::wal::seal_records_without_witness(&mut buf);
+            crate::block::wal::seal_records_without_witness(&mut records);
+            let mut buf = crate::block::wal::WAL_HEADER.to_vec();
+            buf.extend_from_slice(&records);
             let tmp_path = wal_path.with_extension("wal.tmp");
             let mut tmp_file = std::fs::File::create(&tmp_path)?;
             tmp_file.write_all(&buf)?;
@@ -399,7 +403,9 @@ impl WriteCache<Initializing> {
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             rotated_synced: AtomicBool::new(false),
-            dir_epoch: AtomicU64::new(0),
+            // The data file, the WAL and its rewrite were created or renamed while opening: durable once the first FLUSH (or checkpoint) syncs
+            // the directory.
+            dir_epoch: AtomicU64::new(1),
             dir_synced_epoch: AtomicU64::new(0),
             #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),
@@ -499,7 +505,9 @@ impl WriteCache<Initializing> {
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             rotated_synced: AtomicBool::new(false),
-            dir_epoch: AtomicU64::new(0),
+            // The data file, the WAL and its rewrite were created or renamed while opening: durable once the first FLUSH (or checkpoint) syncs
+            // the directory.
+            dir_epoch: AtomicU64::new(1),
             dir_synced_epoch: AtomicU64::new(0),
             #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),

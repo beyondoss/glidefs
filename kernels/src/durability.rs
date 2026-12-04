@@ -349,6 +349,34 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
     }
 }
 
+/// The record format of a WAL file. `V1` is the release before this one's: 20-byte records with no header, read with that release's decoder and
+/// verdict unchanged (a bad record is skipped, nothing counted) and rewritten as `V2` on the first append or truncate. `V2` starts with a header
+/// and carries the sync witness the rows below are about; every row states its guarantee for `V2` records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalFormat {
+    V1,
+    V2,
+}
+
+pub open spec fn wal_format_spec(len: u64, header_is_v2: bool) -> WalFormat {
+    if len == 0 || header_is_v2 || cfg!(feature = "mut_d5c_today") { WalFormat::V2 } else { WalFormat::V1 }
+}
+
+/// The format of a WAL file of `len` bytes whose first bytes are, or are not, the V2 header. An empty file is new: V2. A file with the header is
+/// V2. Any other file is a previous release's WAL: V1, never refused, never guessed from the record size (a V2 file's header is written and
+/// synced when the file is created and survives every truncate, so a torn record never hides it).
+/// The row's text: a WAL with no V2 header and at least one byte is read as V1; a WAL with the header, or no bytes, is V2.
+/// `mut_d5c_today` reads a header-less WAL as V2, so every export of a previous release is withheld.
+pub fn wal_format(len: u64, header_is_v2: bool) -> (r: WalFormat)
+    ensures
+        r == wal_format_spec(len, header_is_v2),
+        len == 0 ==> r == WalFormat::V2,
+        header_is_v2 ==> r == WalFormat::V2,
+        (len > 0 && !header_is_v2) ==> r == WalFormat::V1,
+{
+    if len == 0 || header_is_v2 || cfg!(feature = "mut_d5c_today") { WalFormat::V2 } else { WalFormat::V1 }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Record {
     /// An intact record.
@@ -469,6 +497,16 @@ pub proof fn lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_o
         }
         vstd::set_lib::lemma_len_subset(done_by(n, dp, j), started_before(n, sp, f));
     }
+}
+
+/// A previous release's WAL is read, not withheld: a header-less non-empty file is V1.
+pub proof fn thm_d_a_a_previous_release_wal_is_read_as_v1(len: u64, header_is_v2: bool)
+    requires
+        len > 0,
+        !header_is_v2,
+    ensures
+        wal_format_spec(len, header_is_v2) == WalFormat::V1,
+{
 }
 
 /// P.durability.a-corrupt-wal-record-is-covered: replay refuses a bad record only if a completed WAL sync covered it. `i` is the bad record's
@@ -1058,6 +1096,15 @@ mod tests {
         assert_eq!((j.record, j.tally), (Record::TornTail, Tally { torn_tails: 5, corrupt: 0 }));
         let j = wal_record_verdict(true, true, Some(3), Some(9), t0);
         assert_eq!((j.record, j.tally), (Record::Accept, t0));
+    }
+
+    /// Red under `mut_d5c_today`: a WAL with no V2 header is a previous release's and is read, not withheld.
+    #[test]
+    fn a_wal_without_the_v2_header_is_read_as_v1() {
+        assert_eq!(wal_format(0, false), WalFormat::V2);
+        assert_eq!(wal_format(8, true), WalFormat::V2);
+        assert_eq!(wal_format(100, false), WalFormat::V1);
+        assert_eq!(wal_format(5, false), WalFormat::V1);
     }
 
     #[test]
