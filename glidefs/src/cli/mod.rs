@@ -128,9 +128,9 @@ pub enum Commands {
         /// Path to GC state file for grace period tracking
         #[arg(long, default_value = "gc-state.json")]
         state_file: PathBuf,
-        /// Operator-driven: abandon the pending-publish markers of a base whose bless crashed and is never retried (the base is
-        /// named without `bases/`), and the layer claims a crashed collector left. Asserts that no bless of that base and no collector is running;
-        /// collects nothing else.
+        /// Operator-driven: abandon a base whose bless crashed and is never retried (the base is named without `bases/`): fence its bless and
+        /// the collector passes that hold claims, then remove their pending-publish markers and claims. A bless or a collector pass that is
+        /// still live is fenced: its publish fails, its deletes do not happen. Holders that already committed are left alone. Collects nothing else.
         #[arg(long)]
         abandon_bless: Option<String>,
     },

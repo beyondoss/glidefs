@@ -54,9 +54,9 @@ pub fn image_key(db_path: &str, name: &str) -> String {
 }
 
 /// A layered bless's pending-publish marker on a layer it stores or reuses, standing from before the layer is used until the image
-/// descriptor naming it is written: `{db_path}/layer-pending/{hex}/{image}.mk`. The collector does not delete a layer with a marker.
-pub fn layer_marker_key(db_path: &str, digest: &str, image: &str) -> String {
-    format!("{}/layer-pending/{}/{}.mk", db_path, digest_hex(digest), image)
+/// descriptor naming it is written: `{db_path}/layer-pending/{hex}/{image}@{token}.mk` (the token of the bless's lease: its owner record fences it). The collector does not delete a layer with a marker.
+pub fn layer_marker_key(db_path: &str, digest: &str, image: &str, token: u64) -> String {
+    format!("{}/layer-pending/{}/{}@{}.mk", db_path, digest_hex(digest), image, token)
 }
 
 /// A collector's claim on a layer: `{db_path}/layer-claims/{hex}/{token}`, one key per collector token; only its owner removes it.
@@ -68,14 +68,14 @@ pub fn layer_claim_key(db_path: &str, digest: &str, token: u64) -> String {
 /// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides, and `writer_step` (the
 /// writer's kernel step, the pack upload's own) says what happens to the marker. Returns where the writer stands (`Some(Ph::Pub)`: its
 /// marker holds the layer until `release_layers`).
-pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<Option<Ph>> {
+pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str, token: u64) -> Result<Option<Ph>> {
     use futures::StreamExt;
     use glidefs_kernels::gc_liveness::{upload_verdict, writer_step, Slot, UploadVerdict, WEv};
     if cfg!(feature = "mut_g14_today") {
         // Origin: a layer is reused with no marker and no look at a claim.
         return Ok(None);
     }
-    let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
+    let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, token));
     let put = writer_step(None, WEv::Mark);
     crate::effects::store().put_marker(&**object_store, &marker, put.act).await.context("put layer marker")?;
     let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
@@ -100,10 +100,10 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
 
 /// The image descriptor naming these layers is written: remove the markers (each `(digest, where its writer stands)`: the step of a writer
 /// whose manifest is stored is `Published`, then `Released`).
-pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[(String, Option<Ph>)], image: &str) {
+pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[(String, Option<Ph>)], image: &str, token: u64) {
     use glidefs_kernels::gc_liveness::{writer_step, WEv};
     for (digest, phase) in held {
-        let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
+        let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, token));
         let released = writer_step(writer_step(*phase, WEv::Published).to, WEv::Released);
         if released.act != glidefs_kernels::gc_liveness::MarkAct::Remove {
             continue;

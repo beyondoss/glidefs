@@ -394,7 +394,7 @@ async fn reconcile_layers(
     dry_run: bool,
 ) -> Result<(GcStateDelta, GcStats)> {
     let lease_key = format!("{}/gc.layers.lease", db_path.trim_end_matches('/'));
-    let token = if dry_run { 0 } else { acquire_lease(object_store, &lease_key).await? };
+    let (token, record) = if dry_run { (0, ObjectPath::from(String::new())) } else { begin_collector(object_store, &lease_key).await? };
     let live = collect_referenced_layers(object_store, db_path).await?;
     let present = list_layer_digests(object_store, db_path).await?;
 
@@ -450,7 +450,10 @@ async fn reconcile_layers(
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
-            let decision = gc_liveness::delete_decision(own_claim, blocking, live_now, false, true);
+            let mut decision = gc_liveness::delete_decision(own_claim, blocking, live_now, false, true);
+            if decision == FinalAction::Delete && !may_delete(object_store, &record).await {
+                decision = FinalAction::Release;
+            }
             if decision == FinalAction::Delete {
                 let deleted = delete_layer_subtree(object_store, db_path, &digest, decision).await?;
                 info!(layer = %digest, objects = deleted, "deleted orphaned layer");
@@ -667,27 +670,49 @@ async fn list_all_packs(
 // Reconciliation (two-pass, snapshot-count-independent memory)
 // ---------------------------------------------------------------------------
 
-/// Operator-driven: remove the pending-publish markers of a base whose bless crashed and is never retried, the ones the kernel admits.
-/// A marker goes only when `gc_liveness::marker_reclaimable` says its holder cannot publish any more (a later bless of the base published
-/// a manifest with a newer token): the operator's word that no bless runs is not a fact, and a marker removed under a live bless lets a
-/// collector delete the pack that bless goes on to name. It removes no collector claim (`claim_removable`: only the owner does), no layer
-/// marker (a layer bless has no fence to supersede it) and no pack: the next collector pass removes the same markers by the same rule, and
-/// claims, lists markers, rescans and deletes only what nothing names.
-pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str) -> Result<usize> {
+/// Operator-driven: abandon a bless of `base` that crashed and is never retried, and the claims a crashed collector left. Fence, then clear.
+///
+/// Every token that has a marker of this base (pack markers of `bases/{base}`, layer markers `{base}@{token}.mk`, blob markers
+/// `{base}@{token}.mk`) or a claim (a collector's layer and blob claims) is first fenced: its owner record is written `fenced` by compare-and-swap
+/// (`owner_record::fence`, `gc_liveness::fence_verdict`), so its bless can never publish and its collector can never delete. Only the markers and
+/// claims of a token whose record `gc_liveness::removable` admits (`Fenced`) are then removed. A token whose record is `Committed` is not fenced
+/// and nothing of it is removed: its publish or deletes may be in flight. A bless that is still live is fenced and its publish fails with an error;
+/// a collector pass still live deletes nothing. It touches no pack: the next pass claims, lists markers, rescans and deletes only what nothing names.
+pub async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str) -> Result<usize> {
+    use std::collections::BTreeMap;
+    type Items = BTreeMap<u64, Vec<ObjectPath>>;
+    let db = db_path.trim_end_matches('/');
     let owner_volume = format!("bases/{base}");
-    let mut removed = 0usize;
-    if cfg!(feature = "mut_unpublish_removes_foreign") {
-        // Origin: the layer markers and every collector's layer claims go, and so do the base's pack markers, on the operator's word.
-        for prefix in ["layer-pending", "layer-claims"] {
-            let dir = ObjectPath::from(format!("{}/{}/", db_path.trim_end_matches('/'), prefix));
-            let keys: Vec<ObjectPath> = store.list(Some(&dir)).map_ok(|m| m.location).try_collect().await?;
-            for key in keys {
-                #[allow(clippy::disallowed_methods, reason = "the mutant's origin behaviour (never compiled in production)")]
-                store.delete(&key).await?;
-                removed += 1;
-            }
+
+    // The bless's markers by token, over the pack, layer and blob markers of every export prefix.
+    let mut markers: Items = BTreeMap::new();
+    let by_name = |key: &ObjectPath| -> Option<u64> {
+        let name = key.to_string();
+        let file = name.rsplit('/').next()?;
+        let (image, token) = file.strip_suffix(".mk")?.rsplit_once('@')?;
+        if image == base { token.parse().ok() } else { None }
+    };
+    let layer_dir = ObjectPath::from(format!("{db}/layer-pending/"));
+    let layer_markers: Vec<ObjectPath> = store.list(Some(&layer_dir)).map_ok(|m| m.location).try_collect().await?;
+    for key in layer_markers {
+        if let Some(t) = by_name(&key) {
+            markers.entry(t).or_default().push(key);
         }
     }
+    // The claims by collector token, per owner-record scope.
+    let mut claims: Vec<(String, Items)> = Vec::new();
+    let claim_items = |keys: Vec<ObjectPath>| -> Items {
+        let mut items: Items = BTreeMap::new();
+        for key in keys {
+            if let Some(t) = key.to_string().rsplit('/').next().and_then(|t| t.parse::<u64>().ok()) {
+                items.entry(t).or_default().push(key);
+            }
+        }
+        items
+    };
+    let layer_claim_dir = ObjectPath::from(format!("{db}/layer-claims/"));
+    let layer_claims: Vec<ObjectPath> = store.list(Some(&layer_claim_dir)).map_ok(|m| m.location).try_collect().await?;
+    claims.push((collector_records(&format!("{db}/gc.layers.lease")), claim_items(layer_claims)));
     for prefix in discover_s3_prefixes(&**store, db_path).await? {
         let cs = ContentStore::new(Arc::clone(store), &prefix);
         let chunks_prefix = format!("{}/chunks/", prefix);
@@ -701,33 +726,71 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
             }
         }
         for (chunk_idx, pack_id) in packs {
-            let mine = |key: &ObjectPath| {
-                let name = key.to_string();
-                name.rsplit_once(".pack.").and_then(|(_, r)| r.strip_suffix(".mk")).and_then(parse_marker_token).is_some_and(|(volume, _, _)| volume == owner_volume)
-            };
-            if cfg!(feature = "mut_unpublish_removes_foreign") {
-                for (key, _) in cs.list_markers(chunk_idx, pack_id).await? {
-                    if mine(&key) {
-                        #[allow(clippy::disallowed_methods, reason = "the mutant's origin behaviour (never compiled in production)")]
-                        store.delete(&key).await?;
-                        removed += 1;
-                    }
+            for (key, token) in cs.list_markers(chunk_idx, pack_id).await? {
+                if let Some((volume, generation, _)) = parse_marker_token(&token)
+                    && volume == owner_volume
+                {
+                    markers.entry(generation).or_default().push(key);
                 }
+            }
+        }
+        let pending = ObjectPath::from(crate::oci::blob_pool::pending_prefix(&format!("{prefix}/oci")));
+        let blob_markers: Vec<ObjectPath> = store.list(Some(&pending)).map_ok(|m| m.location).try_collect().await?;
+        for key in blob_markers {
+            if let Some(t) = by_name(&key) {
+                markers.entry(t).or_default().push(key);
+            }
+        }
+        let oci_claims = ObjectPath::from(format!("{prefix}/oci/claims/"));
+        let blob_claims: Vec<ObjectPath> = store.list(Some(&oci_claims)).map_ok(|m| m.location).try_collect().await?;
+        claims.push((collector_records(&format!("{prefix}/gc.oci.lease")), claim_items(blob_claims)));
+    }
+
+    let mut removed = 0usize;
+    let mut scopes: Vec<(String, Items)> = vec![(crate::owner_record::bless_records(db_path, base), markers)];
+    scopes.append(&mut claims);
+    for (records, items) in scopes {
+        for (token, keys) in items {
+            let record = crate::owner_record::record_key(&records, token);
+            if let Err(e) = crate::owner_record::fence(store, &record).await {
+                warn!(token, error = %e, "could not fence a token: keeping its markers and claims");
                 continue;
             }
-            let (_, reclaim) = markers_block(&cs, db_path, chunk_idx, pack_id).await?;
-            for m in reclaim.into_iter().filter(|m| mine(&m.key)) {
-                cs.delete_reclaimable_marker(&m.key, m.stamp, m.definition_found, m.token).await?;
-                removed += 1;
+            // What the record says now decides (`gc_liveness::removable`): a committed holder's are kept.
+            let (state, _) = crate::owner_record::read(store, &record).await?;
+            for key in keys {
+                if crate::effects::store().delete_fenced(&**store, &key, state).await.is_ok() {
+                    removed += 1;
+                }
             }
         }
     }
     Ok(removed)
 }
 
+/// The owner records of the collector passes that take the lease at `lease_key`.
+pub fn collector_records(lease_key: &str) -> String {
+    format!("{lease_key}.owners")
+}
+
+/// A collector pass starts: its token from the lease at `lease_key`, and its owner record `held`. Its deletes are preceded by
+/// [`may_delete`]; an operator's abandon fences the record first.
+async fn begin_collector(store: &Arc<dyn object_store::ObjectStore>, lease_key: &str) -> Result<(u64, ObjectPath)> {
+    let token = acquire_lease(store, lease_key).await?;
+    let record = crate::owner_record::record_key(&collector_records(lease_key), token);
+    crate::owner_record::start(store, &record).await?;
+    Ok((token, record))
+}
+
+/// The pass commits before it deletes (`owner_record::commit`): a fenced record (an operator abandoned this pass) refuses, and nothing is
+/// deleted.
+async fn may_delete(store: &Arc<dyn object_store::ObjectStore>, record: &ObjectPath) -> bool {
+    crate::owner_record::commit(store, record).await.is_ok()
+}
+
 /// Take the collector lease at `key`: a counter, advanced by a conditional PUT, so a newer collector always holds a higher token than an
 /// older one. Returns this collector's token.
-pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> Result<u64> {
+pub async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> Result<u64> {
     use gc_liveness::{lease_next, LeaseRead};
     let path = ObjectPath::from(key.to_string());
     for _ in 0..16 {
@@ -846,7 +909,7 @@ async fn reconcile_oci_blobs(
     }
 
     // Claim (own key), list the markers, read the manifests again, and only then delete (`gc_liveness::delete_decision`).
-    let token = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/'))).await?;
+    let (token, record) = begin_collector(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/'))).await?;
     let mut claimed: Vec<(String, bool, bool)> = Vec::new();
     for (hex, action) in to_claim {
         let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
@@ -859,7 +922,10 @@ async fn reconcile_oci_blobs(
     for (hex, own_claim, blocking) in claimed {
         let named_now = blob_named(&second, hex.as_bytes());
         let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
-        let decision = blob_delete(own_claim, blocking, named_now, complete2);
+        let mut decision = blob_delete(own_claim, blocking, named_now, complete2);
+        if decision == FinalAction::Delete && !may_delete(store, &record).await {
+            decision = FinalAction::Release;
+        }
         let deleted = if decision == FinalAction::Delete {
             match crate::effects::store().delete_collected(&**store, &ObjectPath::from(blob_pool::blob_key(&oci_base, &hex)), decision).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
@@ -897,7 +963,7 @@ async fn reconcile_chunk_packs(
     let lease_key = format!("{}/gc.lease", content_store.base_path());
     // This collector's token (unique per pass): its claim keys carry it. Safety does not read the lease: collectors never contend and
     // never remove each other's claims, so any number of them may run at once; the lease only makes tokens unique.
-    let token = if dry_run { 0 } else { acquire_lease(content_store.object_store(), &lease_key).await? };
+    let (token, record) = if dry_run { (0, ObjectPath::from(String::new())) } else { begin_collector(content_store.object_store(), &lease_key).await? };
 
     // The listing: every pack with when its object was written, the claims of earlier passes, and the markers standing.
     let mut packs: HashMap<(u32, PackId), ListedPack> = HashMap::new();
@@ -1027,7 +1093,10 @@ async fn reconcile_chunk_packs(
     for ((chunk_idx, pack_id), own_claim, blocking) in claimed {
         let listed = &second[&(chunk_idx, pack_id)];
         let result: Result<bool> = async {
-            let decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+            let mut decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+            if decision == FinalAction::Delete && !may_delete(content_store.object_store(), &record).await {
+                decision = FinalAction::Release;
+            }
             if decision == FinalAction::Delete {
                 content_store.delete_chunk_pack(chunk_idx, pack_id, decision).await?;
             }
@@ -1872,7 +1941,7 @@ mod tests {
         // The tag names cfg + layer; the by-digest manifest of the previous publish names old-layer and its config (also cfg here).
         put(format!("{oci}/manifests/latest"), manifest("cfg", &["layer"])).await;
         put(format!("{oci}/manifests/sha256/aaaa"), manifest("cfg", &["old-layer"])).await;
-        let inflight = hold_blob(&s3, oci, "inflight", "next", 1).await.unwrap();
+        let inflight = hold_blob(&s3, oci, "inflight", "next", 1, 1).await.unwrap();
 
         let mut state = new_gc_state_for_test();
         // A dry run deletes nothing.
@@ -1896,7 +1965,7 @@ mod tests {
         // The collector's own claim is gone with its delete; none is left to block a writer.
         assert!(s3.head(&ObjectPath::from(blob_claim_key(oci, "orphan", 1))).await.is_err());
         // The publish finishes without a manifest (it failed): its marker goes and the next pass reclaims the blob.
-        release_blobs(&s3, oci, &[("inflight".to_string(), inflight)], "next", false).await;
+        release_blobs(&s3, oci, &[("inflight".to_string(), inflight)], "next", 1, false).await;
         reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert!(!exists("inflight").await, "a failed publish's blob must be reclaimed");
         // The republished tag's old by-digest manifest is deleted: its layer is unnamed and goes.
@@ -1906,16 +1975,17 @@ mod tests {
         assert!(exists("cfg").await && exists("layer").await);
         // A claim a collector left on a blob stops a publish from reusing it (the retry stores it afresh).
         put(blob_claim_key(oci, "layer", 7), b"7".to_vec()).await;
-        assert!(hold_blob(&s3, oci, "layer", "t2", 1).await.is_err());
+        assert!(hold_blob(&s3, oci, "layer", "t2", 2, 1).await.is_err());
         // With tries left a claim is a retry, and it leaves no marker behind.
-        assert_eq!(hold_blob_for_publish(&s3, oci, "layer", "t2", 0, 3).await.unwrap(), Hold::Retry);
+        assert_eq!(hold_blob_for_publish(&s3, oci, "layer", "t2", 2, 0, 3).await.unwrap(), Hold::Retry);
         assert!(!crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().contains("layer"));
-        // A publish that crashed leaves its marker. The operator's abandon does not remove it: a publish has no fence to prove its holder dead, and
-        // a marker removed under a live publish lets a collector delete the blob that publish goes on to name.
+        // A publish that crashed (its record `held`) leaves its marker; the operator's abandon fences it and removes the marker, and the blob is
+        // collectable again.
         s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
-        hold_blob(&s3, oci, "layer", "crashed", 1).await.unwrap();
-        assert_eq!(abandon_bless_markers(&s3, "test", "crashed").await.unwrap(), 0);
-        assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().contains("layer"));
+        hold_blob(&s3, oci, "layer", "crashed", 5, 1).await.unwrap();
+        crate::owner_record::start(&s3, &crate::owner_record::record_key(&crate::owner_record::bless_records("test", "crashed"), 5)).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "crashed").await.unwrap(), 1);
+        assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2570,46 +2640,67 @@ mod tests {
         assert!(cs.list_markers(0, pack).await.unwrap().is_empty());
     }
 
-    /// Operator abandon of a crashed bless: the markers of a bless a later publish superseded go (the base's name, no other); the markers of
-    /// one nothing superseded stay (it might still publish).
+    /// Operator abandon of a crashed bless (its record `held`, markers of every kind under its token): it is fenced, its markers go (the base's
+    /// name and token, no other), and a late commit of that bless fails with a clear error: it publishes nothing.
     #[tokio::test]
-    async fn test_abandoning_a_bless_removes_only_its_superseded_markers() {
+    async fn test_abandoning_a_crashed_bless_fences_it_and_removes_its_markers() {
+        use crate::oci::{blob_pool::hold_blob, layer_store::hold_layer_for_publish};
+        use crate::owner_record::{bless_records, commit, record_key, start};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let record = record_key(&bless_records("test", "x"), 3);
+        start(&s3, &record).await.unwrap();
         let (p1, p2): (PackId, PackId) = (0x3838383838383838, 0x3939393939393939);
         cs.stream_chunk_pack(0, p1, one_block_pack(8), 4096, &owner("bases/x", 3)).await.unwrap();
         cs.stream_chunk_pack(0, p2, one_block_pack(9), 4096, &owner("vm9", 3)).await.unwrap();
-        assert_eq!(abandon_bless_markers(&s3, "test", "x").await.unwrap(), 0, "no later bless published: the holder may still publish");
-        assert_eq!(cs.list_markers(0, p1).await.unwrap().len(), 1);
-        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.generation = 4;
-        cs.put_manifest("bases/x", vm.serialize().unwrap(), None).await.unwrap();
-        let removed = abandon_bless_markers(&s3, "test", "x").await.unwrap();
-        assert_eq!(removed, 1);
+        let layer = format!("sha256:{}", "dd".repeat(32));
+        hold_layer_for_publish(&s3, "test", &layer, "x", 3).await.unwrap();
+        hold_blob(&s3, "test/exports/vm1/oci", "blobhex", "x", 3, 1).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "x").await.unwrap(), 3, "the pack, layer and blob markers of the bless");
         assert!(cs.list_markers(0, p1).await.unwrap().is_empty());
         assert_eq!(cs.list_markers(0, p2).await.unwrap().len(), 1, "another owner's marker stays");
+        let late = commit(&s3, &record).await;
+        assert!(late.unwrap_err().to_string().contains("abandoned"), "the fenced bless gets a clear error and publishes nothing");
     }
 
-    /// F10, red first: the operator's unpublish while a collector is mid-pass (its claim on a layer, its delete decided) and a bless is in
-    /// flight (its layer marker, its pack marker) removes none of them. Today's unpublish removed the claim (a writer then reuses the layer
-    /// the collector deletes) and the in-flight bless's markers (a collector then deletes the pack the bless publishes).
+    /// F10, red first: the operator's unpublish while a bless has committed its publish (its markers stand, its record `committed`) and a
+    /// collector has committed its deletes (its claim stands) removes none of them; a collector that has not committed is fenced, its claim
+    /// goes, and it can no longer commit. Today's unpublish removed all of them (a collector then deleted what the bless names; a writer then
+    /// reused the layer a collector deletes).
     #[tokio::test]
-    async fn test_unpublish_removes_no_claim_and_no_live_blesss_marker() {
-        use crate::oci::layer_store::{hold_layer_for_publish, layer_claim_key, layer_marker_key};
+    async fn test_unpublish_keeps_what_a_committed_holder_may_still_land() {
+        use crate::oci::layer_store::{hold_layer_for_publish, layer_claim_key};
+        use crate::owner_record::{bless_records, commit, record_key, start};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
-        let layer = format!("sha256:{}", "dd".repeat(32));
-        let claim = ObjectPath::from(layer_claim_key("test", &layer, 4));
-        s3.put(&claim, object_store::PutPayload::from_static(b"4")).await.unwrap();
-        let other = format!("sha256:{}", "ee".repeat(32));
-        hold_layer_for_publish(&s3, "test", &other, "img").await.unwrap();
+        // A committed bless: its publish may be in flight.
+        let record = record_key(&bless_records("test", "img"), 5);
+        start(&s3, &record).await.unwrap();
         let pack: PackId = 0x3a3a3a3a3a3a3a3a;
-        cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner("bases/img", 3)).await.unwrap();
-        assert_eq!(abandon_bless_markers(&s3, "test", "img").await.unwrap(), 0);
-        assert!(s3.head(&claim).await.is_ok(), "a collector's claim is removed only by its owner");
-        assert!(s3.head(&ObjectPath::from(layer_marker_key("test", &other, "img"))).await.is_ok(), "an in-flight bless's layer marker stays");
-        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "an in-flight bless's pack marker stays");
-        assert!(hold_layer_for_publish(&s3, "test", &layer, "img2").await.is_err(), "the standing claim still retires the layer for a writer");
+        cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner("bases/img", 5)).await.unwrap();
+        let other = format!("sha256:{}", "ee".repeat(32));
+        hold_layer_for_publish(&s3, "test", &other, "img", 5).await.unwrap();
+        commit(&s3, &record).await.unwrap();
+        // A collector that committed its deletes (token 4) and one that has not (token 6, no record).
+        let layer = format!("sha256:{}", "dd".repeat(32));
+        let committed_claim = ObjectPath::from(layer_claim_key("test", &layer, 4));
+        s3.put(&committed_claim, object_store::PutPayload::from_static(b"4")).await.unwrap();
+        let crec = record_key(&collector_records("test/gc.layers.lease"), 4);
+        start(&s3, &crec).await.unwrap();
+        commit(&s3, &crec).await.unwrap();
+        let live = format!("sha256:{}", "ff".repeat(32));
+        let held_claim = ObjectPath::from(layer_claim_key("test", &live, 6));
+        s3.put(&held_claim, object_store::PutPayload::from_static(b"6")).await.unwrap();
+        let hrec = record_key(&collector_records("test/gc.layers.lease"), 6);
+        start(&s3, &hrec).await.unwrap();
+
+        assert_eq!(abandon_bless_markers(&s3, "test", "img").await.unwrap(), 1, "only the uncommitted collector's claim goes");
+        assert!(s3.head(&committed_claim).await.is_ok(), "a collector that committed its deletes keeps its claim");
+        assert!(s3.head(&held_claim).await.is_err(), "an uncommitted collector is fenced and its claim removed");
+        assert!(commit(&s3, &hrec).await.is_err(), "the fenced collector can no longer commit: it deletes nothing");
+        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "a committed bless's pack marker stays");
+        assert!(s3.head(&ObjectPath::from(crate::oci::layer_store::layer_marker_key("test", &other, "img", 5))).await.is_ok(), "and its layer marker");
+        assert!(hold_layer_for_publish(&s3, "test", &layer, "img2", 7).await.is_err(), "the committed collector's claim still retires its layer");
     }
 
     /// NEW-5: sidecars of a manifest (`.boot-set.meta`, `.runspec`) are not manifests: they do not stop the collector.
@@ -2681,7 +2772,7 @@ mod tests {
         let mut state = GcState::default();
         state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
         // A bless reuses it: marker down.
-        let phase = hold_layer_for_publish(&s3, db, &layer, "img").await.unwrap();
+        let phase = hold_layer_for_publish(&s3, db, &layer, "img", 1).await.unwrap();
         let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "the bless's marker blocks the delete");
         assert!(delta.deleted_layers.is_empty());
@@ -2689,13 +2780,13 @@ mod tests {
         put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "c".into(), layers: vec![layer.clone()], layer_sizes: vec![1] })
             .await
             .unwrap();
-        release_layers(&s3, db, &[(layer.clone(), phase)], "img").await;
+        release_layers(&s3, db, &[(layer.clone(), phase)], "img", 1).await;
         let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "referenced");
         // A claim the collector holds: a bless that finds it retries and leaves no marker.
         s3.put(&ObjectPath::from(layer_claim_key(db, &layer, 5)), object_store::PutPayload::from_static(b"")).await.unwrap();
-        assert!(hold_layer_for_publish(&s3, db, &layer, "img2").await.is_err());
-        assert!(s3.head(&ObjectPath::from(crate::oci::layer_store::layer_marker_key(db, &layer, "img2"))).await.is_err());
+        assert!(hold_layer_for_publish(&s3, db, &layer, "img2", 2).await.is_err());
+        assert!(s3.head(&ObjectPath::from(crate::oci::layer_store::layer_marker_key(db, &layer, "img2", 2))).await.is_err());
     }
 
     /// G-2: a pack a snapshot (no manifest) keeps loses its dead mark; red under `mut_g2_today`.

@@ -172,6 +172,8 @@ mut_delete_ignores_marker = []
 mut_delete_without_claim = []
 # No marker is ever reclaimable: a dead holder's marker stays for ever (the leak).
 mut_marker_never_reclaimed = []
+mut_unpublish_removes_foreign = []
+mut_fence_committed = []
 mut_giveup_keeps_marker = []
 mut_lease_reuses_token = []
 mut_lease_overwrites = []

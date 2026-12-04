@@ -497,6 +497,19 @@ impl StoreFx {
         store.delete_stream(keys).collect().await
     }
 
+    /// DELETE a marker or claim of a token whose owner record `removable` admits (`gc_liveness::removable`: the record is `Fenced`). `NotFound`
+    /// is fine.
+    pub async fn delete_fenced(&self, store: &dyn ObjectStore, path: &ObjectPath, record: glidefs_kernels::gc_liveness::Owner) -> object_store::Result<()> {
+        if !glidefs_kernels::gc_liveness::removable(record) {
+            return Err(store_refused("removing what an unfenced holder owns"));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by removable above")]
+        match store.delete(path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// PUT a cut's owner marker `(owner, sequence)`: only for the cut the owner check decided (`snapshot_owner::owned_cut_plan`: `Cut`). The key
     /// carries the tag and the sequence and the body is empty, so a repeat of the same cut writes what is there.
     pub async fn put_cut_marker(&self, store: &dyn ObjectStore, marker: &ObjectPath, decision: CutDecision) -> object_store::Result<PutResult> {

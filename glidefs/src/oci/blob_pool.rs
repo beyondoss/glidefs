@@ -37,8 +37,8 @@ pub fn manifests_prefix(oci_base: &str) -> String {
 }
 
 /// A publish's pending-publish marker on a blob, standing from before the blob is uploaded until the manifests naming it are written.
-pub fn blob_marker_key(oci_base: &str, hex: &str, tag: &str) -> String {
-    format!("{}/pending/{}/{}.mk", oci_base.trim_end_matches('/'), hex, tag)
+pub fn blob_marker_key(oci_base: &str, hex: &str, tag: &str, token: u64) -> String {
+    format!("{}/pending/{}/{}@{}.mk", oci_base.trim_end_matches('/'), hex, tag, token)
 }
 
 pub fn pending_prefix(oci_base: &str) -> String {
@@ -64,9 +64,9 @@ pub enum Hold {
 
 /// Mark the blob for `tag` (idempotent), then read the collectors' claims (theorem G's writer step, `gc_liveness::upload_verdict`): a claim
 /// removes the marker and is `Retry` while tries remain (`attempt` of `max`), then an error. The caller uploads only on `Held`.
-pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, attempt: u32, max: u32) -> Result<Hold> {
+pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, token: u64, attempt: u32, max: u32) -> Result<Hold> {
     use glidefs_kernels::gc_liveness::{Slot, UploadVerdict, WEv, upload_verdict, writer_step};
-    let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
+    let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag, token));
     let put = writer_step(None, WEv::Mark);
     crate::effects::store().put_marker(&**store, &marker, put.act).await.context("put blob marker")?;
     let claims = ObjectPath::from(format!("{}/claims/{}", oci_base.trim_end_matches('/'), hex));
@@ -94,10 +94,10 @@ pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str,
 }
 
 /// [`hold_blob_for_publish`] until it holds the blob or runs out of tries.
-pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, max: u32) -> Result<Option<Ph>> {
+pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, token: u64, max: u32) -> Result<Option<Ph>> {
     let mut attempt = 0u32;
     loop {
-        if let Hold::Held(phase) = hold_blob_for_publish(store, oci_base, hex, tag, attempt, max).await? {
+        if let Hold::Held(phase) = hold_blob_for_publish(store, oci_base, hex, tag, token, attempt, max).await? {
             return Ok(phase);
         }
         attempt += 1;
@@ -107,10 +107,10 @@ pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, 
 
 /// The publish is over: remove its markers, by the writer's step (`published`: its manifests are written, so the step is `Published` then
 /// `Released`; else it gave up). Each entry is `(blob, where its writer stands)`. Idempotent.
-pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, held: &[(String, Option<Ph>)], tag: &str, published: bool) {
+pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, held: &[(String, Option<Ph>)], tag: &str, token: u64, published: bool) {
     use glidefs_kernels::gc_liveness::{WEv, writer_step};
     for (hex, phase) in held {
-        let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
+        let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag, token));
         let act = if published { writer_step(writer_step(*phase, WEv::Published).to, WEv::Released).act } else { writer_step(*phase, WEv::GaveUp).act };
         if act != glidefs_kernels::gc_liveness::MarkAct::Remove {
             continue;

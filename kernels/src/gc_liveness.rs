@@ -37,7 +37,7 @@
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`, `mut_lease_reuses_token` and `mut_lease_overwrites` (the lease's token not above what was read; its write not conditional),
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`, `mut_unpublish_removes_foreign` (an operator removes a committed holder's markers and claims) and `mut_fence_committed` (an abandon fences a committed holder: `o_inv`), `mut_lease_reuses_token` and `mut_lease_overwrites` (the lease's token not above what was read; its write not conditional),
 //! `mut_check_ignores_verdict` (the writer's step proceeds past a claim:
 //! `writer_step`, the kernel the upload, the layer bless and the model's writers all take), `mut_failed_keeps_marker`, `mut_giveup_keeps_marker` and `mut_release_keeps_marker`
 //! (the liveness partners: a failed upload and a release leave their marker behind).
@@ -524,6 +524,203 @@ pub proof fn lemma_a_readable_lease_yields_a_token(r: LeaseRead)
         r != LeaseRead::Counter(u64::MAX),
     ensures
         lease_next_spec(r) is Some,
+{
+}
+
+// ---- The owner record: fence, then clear ----
+
+/// The record of one token (a bless's or a collector's, its lease token): the one object its commit and an operator's abandon both write,
+/// by compare-and-swap, so exactly one of them wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// No record (the holder never wrote it, or it is gone).
+    Absent,
+    /// The holder runs and has not committed: its publish (a bless) or its deletes (a collector) have not begun.
+    Held,
+    /// The holder committed: its publish or its deletes may land.
+    Committed,
+    /// An operator fenced it: it can never commit.
+    Fenced,
+}
+
+/// What to write to the record, and how: `Create` (only if absent), `Update` (only if it is still what was read), or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerWrite {
+    Create(Owner),
+    Update(Owner),
+    /// Nothing to write: it already says what is wanted.
+    Already,
+    /// Refused.
+    Refuse,
+}
+
+/// A holder starts: it creates its record `Held` (create-only). A record already there (a fence that came first) refuses it.
+pub open spec fn start_verdict_spec(o: Owner) -> OwnerWrite {
+    match o {
+        Owner::Absent => OwnerWrite::Create(Owner::Held),
+        _ => OwnerWrite::Refuse,
+    }
+}
+
+pub fn start_verdict(o: Owner) -> (w: OwnerWrite)
+    ensures
+        w == start_verdict_spec(o),
+{
+    match o {
+        Owner::Absent => OwnerWrite::Create(Owner::Held),
+        _ => OwnerWrite::Refuse,
+    }
+}
+
+/// A holder commits (before the publish or the deletes it guards): only from `Held`, by `Update`. A fenced or missing record refuses it, and
+/// it does nothing.
+pub open spec fn commit_verdict_spec(o: Owner) -> OwnerWrite {
+    match o {
+        Owner::Held => OwnerWrite::Update(Owner::Committed),
+        Owner::Committed => OwnerWrite::Already,
+        _ => OwnerWrite::Refuse,
+    }
+}
+
+pub fn commit_verdict(o: Owner) -> (w: OwnerWrite)
+    ensures
+        w == commit_verdict_spec(o),
+{
+    match o {
+        Owner::Held => OwnerWrite::Update(Owner::Committed),
+        Owner::Committed => OwnerWrite::Already,
+        _ => OwnerWrite::Refuse,
+    }
+}
+
+/// An operator's abandon fences a holder: a missing record is created `Fenced`, a `Held` one updated to it, a `Fenced` one is already. A
+/// `Committed` one is refused: its publish or deletes may be in flight, and nothing here says they are not.
+pub open spec fn fence_verdict_spec(o: Owner) -> OwnerWrite {
+    match o {
+        Owner::Absent => OwnerWrite::Create(Owner::Fenced),
+        Owner::Held => OwnerWrite::Update(Owner::Fenced),
+        Owner::Fenced => OwnerWrite::Already,
+        Owner::Committed => if cfg!(feature = "mut_fence_committed") { OwnerWrite::Update(Owner::Fenced) } else { OwnerWrite::Refuse },
+    }
+}
+
+pub fn fence_verdict(o: Owner) -> (w: OwnerWrite)
+    ensures
+        w == fence_verdict_spec(o),
+{
+    match o {
+        Owner::Absent => OwnerWrite::Create(Owner::Fenced),
+        Owner::Held => OwnerWrite::Update(Owner::Fenced),
+        Owner::Fenced => OwnerWrite::Already,
+        Owner::Committed => if cfg!(feature = "mut_fence_committed") { OwnerWrite::Update(Owner::Fenced) } else { OwnerWrite::Refuse },
+    }
+}
+
+/// Whether the markers and claims of the token whose record is `o` may be removed by an operator: only once it is `Fenced` (it can never
+/// commit, so its publish or its deletes can never land). `mut_unpublish_removes_foreign`: the operator removes them on its own word, whatever
+/// the record says.
+pub open spec fn removable_spec(o: Owner) -> bool {
+    o == Owner::Fenced || cfg!(feature = "mut_unpublish_removes_foreign")
+}
+
+pub fn removable(o: Owner) -> (r: bool)
+    ensures
+        r == removable_spec(o),
+{
+    let fenced = match o {
+        Owner::Fenced => true,
+        _ => false,
+    };
+    fenced || cfg!(feature = "mut_unpublish_removes_foreign")
+}
+
+/// The record after a write that won.
+pub open spec fn written(o: Owner, w: OwnerWrite) -> Owner {
+    match w {
+        OwnerWrite::Create(n) => if o == Owner::Absent { n } else { o },
+        OwnerWrite::Update(n) => if o != Owner::Absent { n } else { o },
+        _ => o,
+    }
+}
+
+/// Events of one token's holder and the operator. `Effect`: the holder's publish or delete lands.
+pub enum OEv {
+    Start,
+    Commit,
+    Effect,
+    Fence,
+    Clear,
+}
+
+pub struct OState {
+    pub rec: Owner,
+    pub effect_done: bool,
+    pub cleared: bool,
+}
+
+pub open spec fn o_enabled(s: OState, e: OEv) -> bool {
+    match e {
+        OEv::Start => true,
+        OEv::Commit => true,
+        // The holder acts only on a record it committed.
+        OEv::Effect => s.rec == Owner::Committed,
+        OEv::Fence => true,
+        // The operator clears only what the kernel says may go.
+        OEv::Clear => removable_spec(s.rec),
+    }
+}
+
+pub open spec fn o_step(s: OState, e: OEv) -> OState {
+    match e {
+        OEv::Start => OState { rec: written(s.rec, start_verdict_spec(s.rec)), ..s },
+        OEv::Commit => OState { rec: written(s.rec, commit_verdict_spec(s.rec)), ..s },
+        OEv::Effect => OState { effect_done: true, ..s },
+        OEv::Fence => OState { rec: written(s.rec, fence_verdict_spec(s.rec)), ..s },
+        OEv::Clear => OState { cleared: true, ..s },
+    }
+}
+
+/// Safety: a record that was ever `Committed` is never `Fenced` (and the reverse), so once the operator has cleared a token's markers
+/// and claims, its holder's publish or deletes have not landed and never will: `Effect` needs `Committed`, and a `Fenced` record is never
+/// `Committed` again.
+pub open spec fn o_inv(s: OState) -> bool {
+    &&& s.cleared ==> s.rec == Owner::Fenced && !s.effect_done
+    &&& s.effect_done ==> s.rec == Owner::Committed
+}
+
+pub proof fn lemma_no_publish_after_clear(s: OState, e: OEv)
+    requires
+        o_inv(s),
+        o_enabled(s, e),
+    ensures
+        o_inv(o_step(s, e)),
+{
+}
+
+pub proof fn lemma_the_empty_state_is_safe()
+    ensures
+        o_inv(OState { rec: Owner::Absent, effect_done: false, cleared: false }),
+{
+}
+
+/// Liveness partners of the refusals: an abandon of a holder that has not committed fences it and then may clear (whatever the record held
+/// or lacked), a holder that starts commits and then may act, and a fenced record clears.
+pub proof fn lemma_an_uncommitted_holder_is_fenced_and_cleared(o: Owner)
+    requires
+        o != Owner::Committed,
+    ensures
+        fence_verdict_spec(o) != OwnerWrite::Refuse,
+        removable_spec(written(o, fence_verdict_spec(o))),
+{
+}
+
+pub proof fn lemma_a_started_holder_commits()
+    ensures
+        start_verdict_spec(Owner::Absent) == OwnerWrite::Create(Owner::Held),
+        commit_verdict_spec(Owner::Held) == OwnerWrite::Update(Owner::Committed),
+        written(Owner::Absent, start_verdict_spec(Owner::Absent)) == Owner::Held,
+        written(Owner::Held, commit_verdict_spec(Owner::Held)) == Owner::Committed,
+        o_enabled(OState { rec: Owner::Committed, effect_done: false, cleared: false }, OEv::Effect),
 {
 }
 
@@ -1520,5 +1717,24 @@ mod writer_and_lease_tests {
         assert_eq!(lease_next(LeaseRead::Counter(41)), Some(LeaseNext { token: 42, mode: Mode::Conditional }));
         assert_eq!(lease_next(LeaseRead::Counter(u64::MAX)), None);
         assert_eq!(lease_next(LeaseRead::Unreadable), None);
+    }
+
+    /// The owner record: a holder starts, commits; an operator fences a held or missing record, not a committed one; only a fenced record's
+    /// markers and claims are removable. Red under `mut_fence_committed` and `mut_unpublish_removes_foreign`.
+    #[test]
+    fn the_owner_record_fences_before_it_clears() {
+        assert_eq!(start_verdict(Owner::Absent), OwnerWrite::Create(Owner::Held));
+        assert_eq!(start_verdict(Owner::Fenced), OwnerWrite::Refuse);
+        assert_eq!(commit_verdict(Owner::Held), OwnerWrite::Update(Owner::Committed));
+        assert_eq!(commit_verdict(Owner::Fenced), OwnerWrite::Refuse);
+        assert_eq!(commit_verdict(Owner::Absent), OwnerWrite::Refuse);
+        assert_eq!(fence_verdict(Owner::Absent), OwnerWrite::Create(Owner::Fenced));
+        assert_eq!(fence_verdict(Owner::Held), OwnerWrite::Update(Owner::Fenced));
+        assert_eq!(fence_verdict(Owner::Fenced), OwnerWrite::Already);
+        assert_eq!(fence_verdict(Owner::Committed), OwnerWrite::Refuse);
+        assert!(removable(Owner::Fenced));
+        for o in [Owner::Absent, Owner::Held, Owner::Committed] {
+            assert!(!removable(o), "{o:?}");
+        }
     }
 }

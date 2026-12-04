@@ -86,11 +86,12 @@ pub async fn run_publish(
     // written, or the publish fails: the collector reclaims blobs no manifest names (`glidefs_kernels::oci_blobs`), never one in flight.
     let oci_base = format!("{}/oci", base);
     let mut held: Vec<(String, glidefs::oci::blob_pool::Phase)> = Vec::new();
+    let (token, record) = glidefs::owner_record::begin_bless(&object_store, &db_path, &tag).await?;
     let published: Result<String> = async {
         // Upload layer blobs to S3 via streaming multipart upload.
         for layer in &layers {
             let blob_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, layer.digest));
-            let phase = glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &layer.digest, &tag, glidefs::oci::blob_pool::HOLD_ATTEMPTS).await?;
+            let phase = glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &layer.digest, &tag, token, glidefs::oci::blob_pool::HOLD_ATTEMPTS).await?;
             held.push((layer.digest.clone(), phase));
             info!(digest = %layer.digest, size = layer.size, "uploading layer blob");
             upload_file(&*object_store, &blob_path, layer.temp_file.path()).await?;
@@ -112,7 +113,7 @@ pub async fn run_publish(
         });
         let config_bytes = serde_json::to_vec(&config_json)?;
         let config_digest = hex_sha256(&config_bytes);
-        let phase = glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &config_digest, &tag, glidefs::oci::blob_pool::HOLD_ATTEMPTS).await?;
+        let phase = glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &config_digest, &tag, token, glidefs::oci::blob_pool::HOLD_ATTEMPTS).await?;
         held.push((config_digest.clone(), phase));
         let config_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, config_digest));
         #[allow(clippy::disallowed_methods, reason = "out of scope: content-addressed: the key is the digest of the bytes, so a repeat PUT stores the same bytes (idempotent by construction)")]
@@ -144,6 +145,9 @@ pub async fn run_publish(
         let manifest_bytes = serde_json::to_vec(&manifest_json)?;
         let manifest_digest = hex_sha256(&manifest_bytes);
 
+        // Committed before the manifests that name the blobs: an operator's abandon fences the record first, and a fenced publish writes nothing.
+        glidefs::owner_record::commit(&object_store, &record).await?;
+
         // Upload manifest by tag and by digest.
         let tag_path = ObjectPath::from(format!("{}/manifests/{}", oci_base, tag));
         let digest_path =
@@ -159,7 +163,7 @@ pub async fn run_publish(
         Ok(manifest_digest)
     }
     .await;
-    glidefs::oci::blob_pool::release_blobs(&object_store, &oci_base, &held, &tag, published.is_ok()).await;
+    glidefs::oci::blob_pool::release_blobs(&object_store, &oci_base, &held, &tag, token, published.is_ok()).await;
     let manifest_digest = published?;
 
     let elapsed = start.elapsed();

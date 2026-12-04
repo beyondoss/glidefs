@@ -7,6 +7,7 @@ pub mod config;
 pub mod effects;
 pub mod block;
 pub mod oci;
+pub mod owner_record;
 pub mod sd_notify;
 pub mod task;
 

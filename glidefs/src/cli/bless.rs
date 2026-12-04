@@ -210,7 +210,7 @@ pub async fn run_bless(
     // --- Stream image: read blocks, upload each chunk as it completes ---
     // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
     // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
-    let bless_token = super::gc::acquire_lease(&object_store, &format!("{}/bless-lease/bases/{}", db_path, name)).await?;
+    let (bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
     let (mut volume_manifest, stats) = store_ext4_stream(
         &content_store,
         file,
@@ -223,6 +223,8 @@ pub async fn run_bless(
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
+    // Committed before the publish: an operator's abandon fences the record first, and a fenced bless publishes nothing.
+    crate::owner_record::commit(&object_store, &bless_record).await?;
     publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
@@ -836,10 +838,11 @@ pub async fn run_bless_oci_layered(
     let mut total_stored: u64 = 0;
     let mut reused = 0usize;
     let mut held = Vec::with_capacity(resolved.layers().len());
+    let (bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
 
     for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
-        let phase = crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name)
+        let phase = crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name, bless_token)
             .await
             .with_context(|| format!("hold layer {}", layer.digest))?;
         held.push((layer.digest.clone(), phase));
@@ -865,10 +868,11 @@ pub async fn run_bless_oci_layered(
         layers: layer_digests,
         layer_sizes,
     };
+    crate::owner_record::commit(&object_store, &bless_record).await?;
     put_image_descriptor(&object_store, &db_path, &name, &descriptor)
         .await
         .context("write image descriptor")?;
-    crate::oci::layer_store::release_layers(&object_store, &db_path, &held, &name).await;
+    crate::oci::layer_store::release_layers(&object_store, &db_path, &held, &name, bless_token).await;
 
     let elapsed = start.elapsed();
     println!("Blessed '{}' from OCI image (layered) successfully:", name);
