@@ -19,6 +19,7 @@ pub mod live_after;
 pub mod manifest_names;
 pub mod oci_layer;
 pub mod handoff_phase;
+pub mod flushing_file;
 pub mod pack_liveness;
 pub mod promote_base;
 pub mod purge_gate;

@@ -1,4 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, recovered_phase, wal_open_verdict};
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -52,6 +53,12 @@ impl WriteCache<Initializing> {
         // A handoff successor opens while its predecessor is alive: no power was lost, so every record marks (its tail replay and the freeze's
         // FLUSH finish the job). Any other open may follow a power loss: only records below a durable marker mark their blocks.
         let in_successor_passive_mode = super::inner::successor_passive();
+        // The `.meta`'s phases before the WAL marks anything: recovery's copy-or-keep choice reads them (`flushing_file::recopy_verdict`).
+        let meta_phases: std::collections::HashMap<usize, u8> = if config.flushing_path().exists() {
+            state_map.iter_present().collect()
+        } else {
+            std::collections::HashMap::new()
+        };
         let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, !in_successor_passive_mode) {
             Ok(replay) => {
                 if !replay.entries.is_empty() {
@@ -105,10 +112,15 @@ impl WriteCache<Initializing> {
             if block_index < num_blocks {
                 let old = state_map.get(block_index);
                 if old != SparseBlockState::DIRTY {
-                    // Transition to Dirty from whatever current state is (NOT_PRESENT included: no CLEAN on the way)
+                    // The kernel gives the phase (NOT_PRESENT included: no CLEAN on the way): a write the WAL names after the `.meta` makes
+                    // the block DIRTY (`flushing_file::recovered_phase`, `marked`).
                     let current = state_map.get(block_index);
-                    if current != SparseBlockState::DIRTY {
-                        let _ = state_map.cas(block_index, current, SparseBlockState::DIRTY);
+                    let target = crate::block::block_map::raw_of_phase(recovered_phase(
+                        crate::block::block_map::phase_of_raw(current),
+                        true,
+                    ));
+                    if current != target {
+                        let _ = state_map.cas(block_index, current, target);
                     }
                 }
             }
@@ -183,29 +195,31 @@ impl WriteCache<Initializing> {
         // `Wal::open` acquires LOCK_EX|LOCK_NB on the fd. If a previous
         // daemon is still alive (handoff bug), the lock is held and we
         // get WouldBlock — propagate as Locked so the caller (successor
-        // process during handoff) knows to abort cleanly. For any other
-        // error (corrupt file etc.) the existing retry-with-remove path
-        // is preserved.
-        let wal = match Wal::open(&wal_path) {
-            Ok(w) => w,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                return Err(CacheError::Locked(wal_path.clone()));
+        // process during handoff) knows to abort cleanly. Any other error
+        // is refused with a typed error and the file stays where it is: it
+        // holds the dirty marks of writes the guest was told are durable
+        // (`flushing_file::wal_open_verdict`).
+        let wal_opened = Wal::open(&wal_path);
+        let wal_result = match &wal_opened {
+            Ok(_) => WalOpenResult::Opened,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => WalOpenResult::WouldBlock,
+            Err(_) => WalOpenResult::Failed,
+        };
+        let wal = match (wal_open_verdict(wal_result), wal_opened) {
+            (WalOpen::Proceed, Ok(w)) => w,
+            (WalOpen::RefuseLocked, _) => return Err(CacheError::Locked(wal_path.clone())),
+            (_, Err(e)) => {
+                warn!(error = %e, path = %wal_path.display(), "failed to open WAL; leaving it in place and refusing to open the cache");
+                return Err(CacheError::WalUnreadable { path: wal_path.clone(), source: e });
             }
-            Err(e) => {
-                warn!(error = %e, "failed to open WAL, removing and creating new");
-                let _ = std::fs::remove_file(&wal_path);
-                Wal::open(&wal_path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::WouldBlock {
-                        CacheError::Locked(wal_path.clone())
-                    } else {
-                        CacheError::Io(e)
-                    }
-                })?
-            }
+            (_, Ok(_)) => unreachable!("wal_open_verdict refuses only a WAL that failed to open"),
         };
 
         let block_size = config.block_size;
         let (zbb, zbh) = shared_zero_block(block_size);
+        // Read the boundary before the file is opened for writing (a crash recovery needs the previous run's value).
+        let marker_boundary = Self::read_rotation_boundary(&config);
+        let rotation_file = Self::open_rotation_file(&config)?;
 
         // Crash recovery: if a flushing file exists, we crashed mid-flush.
         //
@@ -222,6 +236,8 @@ impl WriteCache<Initializing> {
         // case, WAL entries (seq > persisted_max_seq) identify post-rotation
         // writes; other DIRTY blocks are pre-rotation and need recovery
         // from the flushing file.
+        // Copies from the flushing file not covered by a data-file sync (the cache's `copied_epoch` starts here).
+        let recovery_copied = 0u64;
         if !plan.copy_back && flushing_exists {
             // **Handoff successor passive mode**: the flushing file
             // belongs to the still-running predecessor's in-flight
@@ -252,46 +268,37 @@ impl WriteCache<Initializing> {
             let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
             let block_size = config.block_size;
 
-            // Identify blocks with post-rotation writes.
-            let post_rotation_blocks: HashSet<usize> = if rotation_seq > 0 {
-                // Metadata is from after rotation. DIRTY blocks in metadata
-                // are post-rotation writes. WAL entries (post-checkpoint)
-                // may have CAS'd additional SYNCING→DIRTY blocks.
-                let mut set: HashSet<usize> = state_map
-                    .iter_present()
-                    .filter(|&(_, state)| state == SparseBlockState::DIRTY)
-                    .map(|(idx, _)| idx)
-                    .collect();
-                for entry in wal_entries {
-                    let idx = entry.block_index as usize;
-                    if idx < num_blocks {
-                        set.insert(idx);
-                    }
-                }
-                set
-            } else {
-                // Metadata is from before rotation. ALL dirty blocks in
-                // metadata were pre-rotation. Only WAL entries identify
-                // post-rotation writes.
-                wal_entries
-                    .iter()
-                    .map(|e| e.block_index as usize)
-                    .filter(|&idx| idx < num_blocks)
-                    .collect()
+            // The boundary: the durable rotation marker; a `.meta` written during the rotation by a release without the marker; else nothing
+            // says which writes the flushing file holds, and recovery refuses.
+            let boundary = match marker_boundary {
+                Some(r) => r,
+                None if rotation_seq > 0 => rotation_seq,
+                None => return Err(CacheError::RotationBoundaryLost(flushing_path.clone())),
             };
-
+            let mut wal_latest: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+            for e in wal_entries {
+                let idx = e.block_index as usize;
+                if idx < num_blocks {
+                    let slot = wal_latest.entry(idx).or_insert(0);
+                    *slot = (*slot).max(e.sequence);
+                }
+            }
             let mut recovered = 0usize;
             let mut skipped = 0usize;
             for (idx, state) in state_map.iter_present() {
-                let is_dirty = state == SparseBlockState::DIRTY
-                    || state == SparseBlockState::SYNCING;
-                if is_dirty {
-                    if post_rotation_blocks.contains(&idx) {
-                        // Post-rotation write: active file is authoritative,
-                        // even if it contains all zeros (guest trim/write_zeroes).
-                        skipped += 1;
-                    } else {
-                        // Pre-rotation data: recover from flushing file.
+                use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
+                // The kernel decides: copy the block's bytes from the flushing file, or keep the active file's (a write after the rotation).
+                let meta_state = meta_phases.get(&idx).copied().unwrap_or(SparseBlockState::NOT_PRESENT);
+                match recopy_verdict(
+                    crate::block::block_map::phase_of_raw(state),
+                    wal_latest.get(&idx).copied(),
+                    crate::block::block_map::phase_of_raw(meta_state),
+                    persisted_max_seq,
+                    boundary,
+                ) {
+                    Recopy::Skip => continue,
+                    Recopy::KeepActive => skipped += 1,
+                    Recopy::CopyFromFlushing => {
                         let offset = idx as u64 * block_size as u64;
                         let valid_bytes = std::cmp::min(
                             block_size as u64,
@@ -304,9 +311,9 @@ impl WriteCache<Initializing> {
                             recovered += 1;
                         }
                     }
-                    // Convert SYNCING → DIRTY for subsequent processing.
-                    let _ = state_map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY);
                 }
+                // Convert SYNCING → DIRTY for subsequent processing.
+                let _ = state_map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY);
             }
             drop(flushing_file);
             // The copied blocks are the only copy of data the guest was told is durable: sync them and the directory, then unlink.
@@ -314,14 +321,16 @@ impl WriteCache<Initializing> {
             info!(
                 recovered_blocks = recovered,
                 skipped_blocks = skipped,
-                post_rotation_blocks = post_rotation_blocks.len(),
+                wal_listed_blocks = wal_latest.len(),
                 "flush recovery complete"
             );
         } else {
             // No flushing file — convert any SYNCING → DIRTY from metadata.
             for (idx, state) in state_map.iter_present().collect::<Vec<_>>() {
                 if state == SparseBlockState::SYNCING {
-                    let _ = state_map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY);
+                    // `flushing_file::recovered_phase`: the `.meta` lists the block as in flight, so it is flushed again from the active file.
+                    let target = crate::block::block_map::raw_of_phase(recovered_phase(crate::block::block_map::phase_of_raw(state), false));
+                    let _ = state_map.cas(idx, SparseBlockState::SYNCING, target);
                 }
             }
         }
@@ -332,7 +341,8 @@ impl WriteCache<Initializing> {
         // go through S3, which is safe.
         for (idx, state) in state_map.iter_present().collect::<Vec<_>>() {
             if state == SparseBlockState::CLEAN {
-                let _ = state_map.cas(idx, SparseBlockState::CLEAN, SparseBlockState::NOT_PRESENT);
+                let target = crate::block::block_map::raw_of_phase(recovered_phase(crate::block::block_map::phase_of_raw(state), false));
+                let _ = state_map.cas(idx, SparseBlockState::CLEAN, target);
             }
         }
 
@@ -417,6 +427,11 @@ impl WriteCache<Initializing> {
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
+            evicted_epoch: AtomicU64::new(0),
+            rotation_file,
+            checkpointed_epoch: AtomicU64::new(0),
+            copied_epoch: AtomicU64::new(recovery_copied),
+            synced_epoch: AtomicU64::new(0),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             rotated_synced: AtomicBool::new(false),
@@ -448,6 +463,55 @@ impl WriteCache<Initializing> {
         })
     }
 
+    /// The rotation marker's boundary, if the file holds one.
+    fn read_rotation_boundary(config: &WriteCacheConfig) -> Option<u64> {
+        let bytes = std::fs::read(config.rotation_path()).ok()?;
+        Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
+    }
+
+    /// Open (creating, with the directory synced) the rotation marker file.
+    fn open_rotation_file(config: &WriteCacheConfig) -> Result<std::fs::File, CacheError> {
+        let path = config.rotation_path();
+        let existed = path.exists();
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        if !existed && let Ok(d) = std::fs::File::open(&config.cache_dir) {
+            let _ = d.sync_all();
+        }
+        Ok(f)
+    }
+
+    /// What an earlier export left in `config`'s directory, and the kernel's verdict on opening a fresh cache over it.
+    fn refuse_stale_state(config: &WriteCacheConfig) -> Result<(), CacheError> {
+        use glidefs_kernels::flushing_file::{Fresh, MetaFact, Presence, fresh_open_verdict};
+        // The entries the WAL holds (not its length: the file may carry a header), counted by the replay itself; a WAL that cannot be read is
+        // a refusal.
+        let wal_entries = Wal::replay(&config.wal_path(), 0).map_err(CacheError::Io)?.len() as u64;
+        let flushing = if config.flushing_path().exists() { Presence::Present } else { Presence::Absent };
+        let meta = if !config.metadata_path().exists() {
+            MetaFact::Absent
+        } else {
+            match CacheInner::load_metadata(config) {
+                Ok((map, _, _)) => {
+                    let listed = map.iter_present().any(|(_, st)| {
+                        matches!(
+                            crate::block::block_map::phase_of_raw(st),
+                            glidefs_kernels::flush_kernel::Phase::Dirty | glidefs_kernels::flush_kernel::Phase::Syncing
+                        )
+                    });
+                    if listed { MetaFact::Lists } else { MetaFact::Clear }
+                }
+                Err(_) => MetaFact::Unreadable,
+            }
+        };
+        let (what, path) = match fresh_open_verdict(wal_entries, meta, flushing) {
+            Fresh::Proceed => return Ok(()),
+            Fresh::RefuseFlushing => ("flushing file", config.flushing_path()),
+            Fresh::RefuseWal => ("WAL entries", config.wal_path()),
+            Fresh::RefuseMeta => ("unflushed block states", config.metadata_path()),
+        };
+        Err(CacheError::StaleCacheState { what, path })
+    }
+
     /// Create a fresh write cache in Active state (for forks).
     ///
     /// Unlike `open()`, this skips WAL replay and goes directly to Active.
@@ -456,6 +520,11 @@ impl WriteCache<Initializing> {
     pub fn open_fresh_active(config: WriteCacheConfig) -> Result<WriteCache<Active>, CacheError> {
         config.validate()?;
         std::fs::create_dir_all(&config.cache_dir)?;
+
+        // A fresh cache replays nothing, so an earlier export's unflushed state in this directory (a flushing file, a WAL with entries, a
+        // `.meta` listing SYNCING or DIRTY blocks, or one that cannot be read) would be replayed by the next `open()` as DIRTY over stale
+        // cache bytes. Refuse and touch nothing (`flushing_file::fresh_open_verdict`).
+        Self::refuse_stale_state(&config)?;
 
         let data_file =
             super::inner::SyncFile::open(&config.data_path(), true, config.device_size)?;
@@ -473,6 +542,7 @@ impl WriteCache<Initializing> {
         })?;
         let export_name = config.device_name.clone();
         let (zbb, zbh) = shared_zero_block(block_size);
+        let rotation_file = Self::open_rotation_file(&config)?;
 
         let inner = Arc::new(CacheInner {
             config,
@@ -529,6 +599,11 @@ impl WriteCache<Initializing> {
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
+            evicted_epoch: AtomicU64::new(0),
+            rotation_file,
+            checkpointed_epoch: AtomicU64::new(0),
+            copied_epoch: AtomicU64::new(0),
+            synced_epoch: AtomicU64::new(0),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             rotated_synced: AtomicBool::new(false),

@@ -39,6 +39,29 @@ pub trait BlockCache: Send + Sync {
     async fn close(&self) {}
 }
 
+/// The clean cache's copy of `key`, served only if its bytes hash to `key` (`flushing_file::clean_read_verdict`). The cache is addressed by
+/// content, so a hit that does not hash to its key is corrupt (a damaged SSD tier, a lost-and-reused region): it is dropped from the cache and
+/// answered as a miss, and the caller reads the block from the store. One BLAKE3 over the block per hit.
+pub async fn verified_hit(cache: &dyn BlockCache, key: &Blake3Hash) -> Option<Bytes> {
+    use glidefs_kernels::flushing_file::{CleanRead, Digest, clean_read_verdict};
+    let data = cache.get(key).await?;
+    let digest = |h: &Blake3Hash| {
+        let b = h.as_bytes();
+        Digest {
+            lo: u64::from_le_bytes(b[0..8].try_into().expect("8 bytes")),
+            hi: u64::from_le_bytes(b[8..16].try_into().expect("8 bytes")),
+        }
+    };
+    match clean_read_verdict(digest(key), digest(&super::block_map::blake3_128(&data))) {
+        CleanRead::Serve => Some(data),
+        CleanRead::Discard => {
+            tracing::warn!(expected = ?key, "clean cache returned bytes that do not hash to their key; dropping the entry and reading the store");
+            cache.remove(key);
+            None
+        }
+    }
+}
+
 // ============================================================================
 // FoyerBlockCache — production hybrid cache (memory + SSD)
 // ============================================================================

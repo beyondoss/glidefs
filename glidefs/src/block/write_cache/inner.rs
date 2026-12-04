@@ -556,6 +556,24 @@ pub(crate) struct CacheInner {
     /// file during flush).
     pub(super) flushing_active: AtomicBool,
 
+    /// Evictions so far: SYNCING to NOT_PRESENT, counted after the block's state changed (`flushing_file::unlink_verdict`'s `evicted`).
+    pub(super) evicted_epoch: AtomicU64,
+
+    /// The rotation marker file (`WriteCacheConfig::rotation_path`): the boundary sequence is written and synced here before every rotation's
+    /// rename.
+    pub(super) rotation_file: std::fs::File,
+
+    /// The evictions the `.meta` on disk covers: the value of `evicted_epoch` read before the snapshot of the last durable save
+    /// (`flushing_file::unlink_verdict`'s `checkpointed`). Raised only, by `save_block_states`.
+    pub(super) checkpointed_epoch: AtomicU64,
+
+    /// Copies from the flushing file to the active file so far (a promote, a failed flush's give-back, a skipped block, recovery), counted after
+    /// the write (`flushing_file::unlink_verdict`'s `copied`).
+    pub(super) copied_epoch: AtomicU64,
+
+    /// The copies the last data-file `fsync` covers: `copied_epoch` read before it. Raised only, by `sync_data`.
+    pub(super) synced_epoch: AtomicU64,
+
     /// Sparse block state map - LOCK-FREE
     /// Combines block state and presence into a single sparse page table.
     /// State encoding: 0=NotPresent, 1=Clean (transient), 2=Dirty, 3=Syncing
@@ -1316,6 +1334,7 @@ impl CacheInner {
     pub(super) fn transition_syncing_to_not_present(&self, idx: usize) -> bool {
         if self.state_map.transition_syncing_to_not_present(idx) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
+            self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
             false
@@ -1339,28 +1358,25 @@ impl CacheInner {
     pub(super) fn evict_synced(&self, idx: usize, covered: bool) -> bool {
         if self.state_map.evict_synced(idx, covered) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
+            self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
             true
         } else {
             false
         }
     }
 
+    /// `fsync` the active file, then record the copies it covers (`copied_epoch` read before the sync: a copy landing during it is not claimed).
+    pub(super) fn sync_data(&self) -> std::io::Result<()> {
+        let copied = self.copied_epoch.load(Ordering::Acquire);
+        self.data_file.read().sync_all()?;
+        self.synced_epoch.fetch_max(copied, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Count present blocks (for metrics/logging).
     #[allow(dead_code)]
     pub(super) fn count_present(&self) -> usize {
         self.state_map.count_present()
-    }
-
-    /// True iff any block in the cache is currently SYNCING.
-    ///
-    /// Used by `flush_dirty_inner` to detect a stale rotation: if a
-    /// flushing file is on disk and `flushing_active=true` but no block
-    /// is SYNCING (e.g. every claimed block was promoted back to DIRTY
-    /// or evicted), the flushing file is no longer load-bearing and the
-    /// next flush cycle can safely clean it up before rotating again.
-    pub(super) fn has_any_syncing(&self) -> bool {
-        use crate::block::block_map::SparseBlockState;
-        (0..self.num_blocks).any(|i| self.state_map.get(i) == SparseBlockState::SYNCING)
     }
 
     /// Promote SYNCING blocks from flushing → active file before a guest write.
@@ -1630,6 +1646,8 @@ impl CacheInner {
                     }
 
                     df.write_all_at(&buf[..valid], offset)?;
+                    // A copy from the flushing file, not synced: the file stays until a data-file sync covers it (`flushing_file::unlink_verdict`).
+                    self.copied_epoch.fetch_add(1, Ordering::AcqRel);
 
                     #[cfg(feature = "test-utils")]
                     {
@@ -1644,6 +1662,11 @@ impl CacheInner {
                     // have raced (state→NOT_PRESENT) — in that case CAS fails
                     // harmlessly; the pwrite we already landed is still
                     // correct in the active file.
+                    // The block turns DIRTY here, before the write path's own `transition_to_dirty` (which then sees it DIRTY and logs
+                    // nothing): this is the write's WAL record. Without it a crash before the next checkpoint finds a block written after a
+                    // rotation with no record newer than the rotation (`flushing_file::recopy_verdict` reads the record's sequence).
+                    // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`.
+                    let mut dirtied = false;
                     if state == SparseBlockState::SYNCING {
                         if self
                             .state_map
@@ -1651,6 +1674,7 @@ impl CacheInner {
                             .is_ok()
                         {
                             self.count_move(SparseBlockState::SYNCING, SparseBlockState::DIRTY);
+                            dirtied = true;
                         }
                     } else if self
                         .state_map
@@ -1658,6 +1682,13 @@ impl CacheInner {
                         .is_ok()
                     {
                         self.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
+                        dirtied = true;
+                    }
+                    if dirtied {
+                        let mut batch = Vec::new();
+                        crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
+                        self.wal.append_batch(&mut batch)?;
+                        self.wal.flush()?;
                     }
                     // _guard drops here, releasing the claim + waking waiters.
                     break;
@@ -1712,6 +1743,9 @@ impl CacheInner {
     /// the wait for the data file's lock (a caller that holds the WAL guard must not block behind a queued writer); `None` waits.
     pub(super) fn save_block_states(&self, data_lock_wait: Option<std::time::Duration>) -> Result<(u64, u64), CacheError> {
         let covered_seq = self.sequence.current();
+        // Read BEFORE the state map is serialized: every eviction counted here changed its block's state before it was counted, so the
+        // snapshot shows it. An eviction counted later is not claimed as covered.
+        let evicted_at_snapshot = self.evicted_epoch.load(Ordering::Acquire);
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.config.metadata_path();
         // Use a unique temp file name to prevent a race between concurrent
@@ -1791,6 +1825,9 @@ impl CacheInner {
         if let Err(e) = self.sync_cache_dir(rename_epoch) {
             warn!(error = %e, "dir fsync after metadata rename failed: the WAL is kept and every FLUSH retries it");
         }
+
+        // The `.meta` naming these evictions is in place: the flushing file is no longer the only way back for them.
+        self.checkpointed_epoch.fetch_max(evicted_at_snapshot, Ordering::AcqRel);
 
         let present_count = entry_count;
         debug!(

@@ -779,7 +779,7 @@ impl WriteCache<Active> {
         let named = resolved.is_some();
         let comp = resolved.map_or(0, |(_, _, _, c)| c);
         let cached_data = match resolved {
-            Some((_, hash, _, c)) if c != 0 => clean_cache.get(&hash).await,
+            Some((_, hash, _, c)) if c != 0 => super::super::cache::verified_hit(clean_cache, &hash).await,
             _ => None,
         };
         match read_locate::cold_location(named, comp, cached_data.is_some()) {

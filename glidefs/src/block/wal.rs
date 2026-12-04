@@ -666,11 +666,18 @@ impl Wal {
                     slots.push((true, None));
                 }
                 // A short record is the torn tail; any other read error (EIO) is not: it must not silently drop the entries after it.
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    slots.push((false, None));
-                    break;
+                // Decided by `flushing_file::replay_read_verdict`.
+                Err(e) => {
+                    use glidefs_kernels::flushing_file::{ReadFailure, Replay as Rp, replay_read_verdict};
+                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof { ReadFailure::ShortRecord } else { ReadFailure::Io };
+                    match replay_read_verdict(failure) {
+                        Rp::StopAtTornTail => {
+                            slots.push((false, None));
+                            break;
+                        }
+                        Rp::FailRead => return Err(e),
+                    }
                 }
-                Err(e) => return Err(e),
             }
         }
 
@@ -825,8 +832,15 @@ mod v1 {
                     continue;
                 }
                 Err(e) => {
-                    tracing::warn!(recovered = entries.len(), error = %e, "WAL replay stopped at truncated entry (previous release's format)");
-                    break;
+                    use glidefs_kernels::flushing_file::{ReadFailure, Replay as Rp, replay_read_verdict};
+                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof { ReadFailure::ShortRecord } else { ReadFailure::Io };
+                    match replay_read_verdict(failure) {
+                        Rp::StopAtTornTail => {
+                            tracing::warn!(recovered = entries.len(), error = %e, "WAL replay stopped at truncated entry (previous release's format)");
+                            break;
+                        }
+                        Rp::FailRead => return Err(e),
+                    }
                 }
             }
         }
@@ -879,6 +893,31 @@ mod tests {
         let mut buf = Vec::new();
         serialize_entry(&mut buf, seq * 10, seq);
         wal.append_batch(&mut buf).unwrap();
+    }
+
+    /// F-DUR10 (`mut_f10_today`): an I/O error mid-read is not a torn tail. A directory opens for reading and fails the read with EISDIR.
+    #[test]
+    fn test_replay_fails_on_an_io_error_instead_of_dropping_the_rest() {
+        let dir = TempDir::new().unwrap();
+        let err = Wal::replay(dir.path(), 0).expect_err("an I/O error is not a torn tail");
+        assert_ne!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A torn last record still replays the prefix.
+    #[test]
+    fn test_replay_keeps_the_prefix_before_a_torn_record() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("torn.wal");
+        {
+            let wal = Wal::open(&wal_path).unwrap();
+            append_test_entry(&wal, 1);
+            append_test_entry(&wal, 2);
+        }
+        let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        f.write_all(&[7u8; 11]).unwrap();
+        drop(f);
+        let entries = Wal::replay(&wal_path, 0).unwrap();
+        assert_eq!(entries.len(), 2);
     }
 
     #[test]
