@@ -1789,23 +1789,27 @@ impl ExportRouter {
             // The collector scans the snapshots, then the manifests: a child manifest in the store before its source goes is seen by the
             // manifest scan. The fork commits only if its source is still found at the version it read; else the child is deleted and
             // the fork fails (`gc_liveness::fork_verdict`).
-            let fork_source = match snapshot_sequence {
-                Some(seq) => ForkSource::Snapshot(manifest_name, seq),
-                None => ForkSource::Manifest(manifest_name),
-            };
-            let recheck = match content_store.head_fork_source(fork_source).await {
-                Ok(head) => head,
-                Err(e) => {
-                    let _ = content_store.delete_manifest(&self.db_path, &name).await;
-                    return Err(e.into());
+            // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the source in place with a copy that
+            // names the same packs: there is no second object to race, and the "child" must never be rolled back (it is the volume).
+            if manifest_name != name {
+                let fork_source = match snapshot_sequence {
+                    Some(seq) => ForkSource::Snapshot(manifest_name, seq),
+                    None => ForkSource::Manifest(manifest_name),
+                };
+                let recheck = match content_store.head_fork_source(fork_source).await {
+                    Ok(head) => head,
+                    Err(e) => {
+                        let _ = content_store.delete_manifest(&self.db_path, &name).await;
+                        return Err(e.into());
+                    }
+                };
+                if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback {
+                    content_store.delete_manifest(&self.db_path, &name).await?;
+                    return Err(RouterError::Manifest(format!(
+                        "fork source '{}' changed or vanished while '{}' was created from it",
+                        manifest_name, name
+                    )));
                 }
-            };
-            if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback {
-                content_store.delete_manifest(&self.db_path, &name).await?;
-                return Err(RouterError::Manifest(format!(
-                    "fork source '{}' changed or vanished while '{}' was created from it",
-                    manifest_name, name
-                )));
             }
             *cache.inner.manifest_etag.lock() = etag;
 

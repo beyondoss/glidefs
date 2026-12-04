@@ -610,33 +610,39 @@ CRC32 trailer detects torn writes. On recovery, replay stops at the first corrup
 
 Pack IDs are read directly from binary manifests via `VolumeManifest::all_pack_ids()` — no extra S3 fetches beyond the manifests themselves.
 
-Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus): no pack is deleted while any manifest, snapshot, committed fork child or in-flight publish names it; a pack nothing names is reclaimed within its grace. Every decision below is a kernel fn the production path calls with runtime values.
+Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus, no clock): no pack is deleted while any manifest, snapshot, committed fork child or in-flight publish names it; a pack nothing names, with no blocking marker, is deleted within three passes. Every decision below is a kernel fn the production path calls with runtime values. The grace period is a tuning input only: safety is proven for any grace, `--grace-period 0` included.
 
 ```
-For each export prefix in S3 (16-wide parallel), one pass:
+Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedup hit, multipart):
+  1. PUT the marker  chunks/{c}/{pack}.pack.{volume}@{gen}.{lease}.mk      (before the first byte of the pack)
+  2. upload the pack; if it already existed (AlreadyExists) or the upload is multipart, GET/HEAD the collector's claim
+     {pack}.pack.claim: gc_liveness::upload_verdict: claimed -> remove the marker, fail the flush (retry uploads afresh)
+  3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
+     (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
 
-  List   chunks/{chunk_idx:04}/: every *.pack (with its write time) and every *.pack.gc (arbitration slot)
-  Scan   in the order gc_liveness::scan_after gives: every snapshots/{name}/{seq}, then every manifests/{name}
-         each names listed packs; a root that cannot be read ends the scans and the pass is incomplete
-  Decide per pack with gc_liveness::gc_action(in_manifest, in_snapshot, complete, slot, marked, grace_elapsed):
-    Hold     (incomplete scan)            keep everything, change nothing
-    Keep     (named)                      clear its slot, void its dead mark (gc_liveness::revive: a snapshot-named pack too)
-    Mark     (unnamed, unmarked)          dead mark = pass start
-    Wait     (unnamed, mark younger than the grace at the pass's start)
-    Restart  (unnamed, a slot exists)     clear the slot, restart the grace from now
-    Claim    (unnamed, ripe, no slot)     create the slot `Claimed` (create-if-absent); only if that create won
-                                          (gc_liveness::delete_gate) delete the pack, then the slot
+Collector, per export prefix, one pass:
+  List     every *.pack, *.pack.claim, *.pack.*.mk under chunks/
+  Scan 1   snapshots, then manifests (gc_liveness::scan_after): picks the unnamed packs; gc_liveness::gc_action decides
+           Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Unclaim (an old claim) | Claim
+  Claim    PUT {pack}.pack.claim, create-if-absent
+  Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
+           volume has neither manifest nor definition; gc_liveness::marker_reclaimable) is removed, any other blocks
+  Scan 2   snapshots, then manifests again, after the claim and the marker listing
+  Delete   gc_liveness::delete_decision: only if the claim was won, no marker blocks, no root names the pack and every root was read;
+           then the claim is dropped (always, if won)
 ```
 
-**The slot** (`{pack}.pack.gc`, `PutMode::Create`) arbitrates the collector's delete against a writer's dedup hit. A writer whose small-pack `PutMode::Create` returns `AlreadyExists`, and every multipart upload, creates the slot `Live` (one extra PUT, only on that path; a second `GET` only when the create lost) and proceeds when it won or finds `Live`; it finds `Claimed` and the flush fails (`ContentStoreError::PackClaimed`): the retry finds the pack gone and uploads it afresh (`gc_liveness::dedup_verdict`). The collector never claims a pack whose slot exists. A collector that dies after claiming leaves the slot `Claimed`; the next pass clears it (`Restart`) and the pack waits out a fresh grace.
+Why it holds: a writer's marker is down before its claim read, the collector's claim is down before its marker listing, so one sees the other (a writer that proceeded has its marker listed, a writer that did not retries); a publish that finished and released its marker before the listing is in a manifest the second scan reads. Axiom `E-fence`: a publisher superseded by a newer holder, or whose volume is purged, cannot publish a manifest; a single collector runs at a time (a second collector's claim makes this one release, never delete). A manifest that vanishes between listing and read is deleted, not unreadable; a volume whose first manifest is still in flight has its packs' markers, and a marker is never reclaimed as "gone" while the volume's definition exists (bases and layers have none: theirs are reclaimed only by their publish). A bless or layer upload that crashes leaves its markers until a rerun publishes them.
 
-**Dead marks** record the pass start and the write time of the pack object they were made of (`{ts}@{written}`): a pack written since (re-created after a delete, uploaded over) has no valid mark. Ripeness is read at the pass's start, so a publish that began before it has finished before the manifest scan reads (axiom `publish_within_grace`: a flush's manifest publish completes within the grace). Plain-timestamp marks (state files from before) count for any object. `--grace-period 0` is the operator's choice to drop that protection: unproven.
+**Dead marks** (`{ts}@{written}`, the write time of the pack object they were made of) only order the grace tuning; a kept pack's mark is void whichever root names it.
 
-**Forks** (`ExportRouter::create_export`): the fork reads its source (a snapshot, a base or a volume manifest, with its ETag), PUTs the child manifest, then HEADs the source; `gc_liveness::fork_verdict` commits only if the source is found at the version read, else the child manifest is deleted and the fork fails. With the scan order (snapshots first, manifests last) a child committed before the manifest scan is seen by it, and a source gone before the snapshot scan was gone before the recheck. This is one extra HEAD on every fork.
+**Forks** (`ExportRouter::create_export`): the fork reads its source (a snapshot, a base or a volume manifest, with its ETag), PUTs the child manifest, then HEADs the source; `gc_liveness::fork_verdict` commits only if the source is found at the version read, else the child manifest is deleted and the fork fails. With the scan order (snapshots first, manifests last) a child committed before the manifest scan is seen by it, and a source gone before the snapshot scan was gone before the recheck.
 
-**Memory**: O(listed packs) for the pass's pack table (flags per pack), plus one manifest per in-flight read; snapshots are read one at a time, 16-wide, and every snapshot is read each pass (no early exit: a kept snapshot-named pack must be seen to void its mark).
+**Layers** (`reconcile_layers`): the same protocol at layer granularity: a layered bless writes `layer-pending/{hex}/{image}.mk` before it stores or reuses a layer and reads `layer-claims/{hex}`; it removes the markers after the image descriptor is written. The collector claims a dead layer, lists its markers, reads the descriptors again, and deletes through `delete_decision`.
 
-**Grace period**: dead packs are not deleted at first sight. GC records the dead mark in a local JSON state file (`gc-state.json`); a pack is eligible only after the grace (default 24h) has passed since the mark at the pass's start.
+**Costs**: +1 PUT and +1 DELETE per uploaded pack (the marker), +1 GET/HEAD of the claim on a dedup hit or multipart upload, +1 HEAD per fork, a second scan of the roots when packs are claimed; memory O(listed packs); every snapshot is read each pass.
+
+**Grace period**: dead packs are not deleted at first sight. GC records the dead mark in a local JSON state file (`gc-state.json`, fsynced with its directory) and a pack is eligible once the grace has passed since the mark; a lost state file only restarts the marks.
 
 **Snapshot lifecycle**: GC never creates or deletes snapshots. Snapshot retention is the orchestrator's responsibility — `DELETE /api/exports/{name}/snapshots/{seq}`. Once a snapshot is deleted, its exclusive packs become orphaned and eligible for GC after the grace period.
 

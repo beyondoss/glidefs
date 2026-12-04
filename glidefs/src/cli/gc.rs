@@ -21,7 +21,7 @@ use object_store::path::Path as ObjectPath;
 use tracing::{info, warn};
 
 use crate::block::content_store::ContentStore;
-use glidefs_kernels::gc_liveness::{self, GcAction, Slot};
+use glidefs_kernels::gc_liveness::{self, ClaimOutcome, FinalAction, GcAction, Slot};
 use crate::block::pack::PackId;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::config::Settings;
@@ -62,12 +62,16 @@ impl GcState {
         let tmp = tempfile::NamedTempFile::new_in(dir)
             .with_context(|| format!("failed to create temp file in {}", dir.display()))?;
         std::fs::write(tmp.path(), &json)?;
+        // The bytes are on disk before the rename names them, and the rename is on disk before we return: a crash leaves the old state
+        // or the new one, never an empty file (which `load` refuses and would stop the collector until an operator removed it).
+        tmp.as_file().sync_all()?;
         tmp.persist(path).with_context(|| {
             format!(
                 "failed to atomically rename GC state to {}",
                 path.display()
             )
         })?;
+        std::fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
 
@@ -386,10 +390,31 @@ async fn reconcile_layers(
             if !try_claim_delete_slot(budget) {
                 continue;
             }
-            let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
-            info!(layer = %digest, objects = deleted, "deleted orphaned layer");
-            stats.layers_deleted += 1;
-            delta.deleted_layers.push(digest);
+            // Claim, list the pending-publish markers, read the descriptors again, and only then delete: a bless that reused the layer
+            // after our first read has its marker down (and reads our claim after it); one that wrote its descriptor and removed its
+            // marker before our listing is seen by the second read (`gc_liveness::delete_decision`, the pack path's own decision).
+            let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest));
+            let outcome = match object_store
+                .put_opts(&claim_path, object_store::PutPayload::from_static(b""), object_store::PutOptions::from(object_store::PutMode::Create))
+                .await
+            {
+                Ok(_) => ClaimOutcome::Won,
+                Err(object_store::Error::AlreadyExists { .. }) => ClaimOutcome::Lost,
+                Err(e) => return Err(e).context("claim layer"),
+            };
+            let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
+            let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
+            let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
+            let decision = gc_liveness::delete_decision(outcome, blocking, live_now, false, true);
+            if decision == FinalAction::Delete {
+                let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
+                info!(layer = %digest, objects = deleted, "deleted orphaned layer");
+                stats.layers_deleted += 1;
+                delta.deleted_layers.push(digest.clone());
+            }
+            if outcome == ClaimOutcome::Won {
+                let _ = object_store.delete(&claim_path).await;
+            }
         } else if !state.dead_layers.contains_key(&digest) {
             delta
                 .newly_dead_layers
@@ -595,20 +620,6 @@ async fn list_all_packs(
 // Reconciliation (two-pass, snapshot-count-independent memory)
 // ---------------------------------------------------------------------------
 
-/// Parse a pack path relative to the chunks prefix.
-/// Returns `(chunk_idx, pack_id)` or None if the path doesn't match.
-fn parse_pack_path(rel: &str) -> Option<(u32, PackId)> {
-    let slash_pos = rel.find('/')?;
-    let chunk_idx = rel[..slash_pos].parse::<u32>().ok()?;
-    let filename = &rel[slash_pos + 1..];
-    let hex_str = filename.strip_suffix(".pack")?;
-    if hex_str.len() != 16 {
-        return None;
-    }
-    let pack_id = u64::from_str_radix(hex_str, 16).ok()?;
-    Some((chunk_idx, pack_id))
-}
-
 /// Reconcile a single S3 prefix: find and delete orphaned packs.
 ///
 /// Two-pass algorithm with memory independent of snapshot count:
@@ -632,12 +643,12 @@ async fn reconcile_prefix(
 ) -> Result<(GcStateDelta, GcStats)> {
     let mut stats = GcStats::default();
     let mut delta = GcStateDelta::default();
-    // Every mark's age is read at the pass's start: a publish that began before it has finished before the manifest scan reads.
     let pass_start = Utc::now();
 
-    // The listing: every pack with when its object was written, and every arbitration slot.
+    // The listing: every pack with when its object was written, the claims of earlier passes, and the markers standing.
     let mut packs: HashMap<(u32, PackId), ListedPack> = HashMap::new();
-    let mut slots: HashSet<(u32, PackId)> = HashSet::new();
+    let mut claims_seen: HashSet<(u32, PackId)> = HashSet::new();
+    let mut marked_packs: HashSet<(u32, PackId)> = HashSet::new();
     let base = content_store.base_path();
     let chunks_prefix_str = format!("{}/chunks/", base);
     let chunks_prefix = ObjectPath::from(chunks_prefix_str.clone());
@@ -648,76 +659,60 @@ async fn reconcile_prefix(
         let Some(rel) = path_str.strip_prefix(&chunks_prefix_str) else {
             continue;
         };
-        if let Some(pack_rel) = rel.strip_suffix(".gc") {
-            if let Some(key) = parse_pack_path(pack_rel) {
-                slots.insert(key);
+        match classify_chunk_key(rel) {
+            Some(ChunkKey::Pack(key)) => {
+                stats.known_packs += 1;
+                packs.insert(key, ListedPack { written: meta.last_modified, in_manifest: false, in_snapshot: false });
             }
-            continue;
+            Some(ChunkKey::Claim(key)) => {
+                claims_seen.insert(key);
+            }
+            Some(ChunkKey::Marker(key)) => {
+                marked_packs.insert(key);
+            }
+            None => {}
         }
-        let Some(key) = parse_pack_path(rel) else {
-            continue;
-        };
-        stats.known_packs += 1;
-        packs.insert(key, ListedPack { written: meta.last_modified, in_manifest: false, in_snapshot: false });
     }
 
-    // The scans, in the order the kernel gives: every snapshot, then every manifest. A root that cannot be read ends the scan of its
-    // class and leaves the pass incomplete: every pack is then kept.
-    let mut complete = true;
-    let mut prev = None;
-    while let Some(root) = gc_liveness::scan_after(prev) {
-        if complete {
-            match root {
-                gc_liveness::Root::Snapshots => {
-                    complete = scan_snapshots(content_store, &mut packs, &mut stats).await;
-                }
-                gc_liveness::Root::Manifests => {
-                    complete = scan_manifests(content_store, &mut packs, &mut stats).await;
-                }
-            }
-        }
-        prev = Some(root);
-    }
+    // First scan: which unnamed packs are worth claiming. Snapshots then manifests, in the kernel's order; a root that cannot be read ends
+    // the scans and the pass is incomplete.
+    let (complete, _) = scan_roots(content_store, &mut packs, &mut stats).await;
     if !complete {
         warn!("a manifest or snapshot could not be read — keeping every pack in the prefix");
     }
 
-    // The decision for each pack.
-    let mut claims: Vec<(u32, PackId, GcAction)> = Vec::new();
+    let db = base.rsplit_once("/exports/").map(|(db, _)| db.to_string()).unwrap_or_default();
+    let mut to_claim: Vec<(u32, PackId)> = Vec::new();
     for (&(chunk_idx, pack_id), listed) in &packs {
         let key = pack_key(chunk_idx, pack_id);
-        // A mark counts only for the object it was made of: a pack written since (re-created after a delete, or uploaded over) restarts.
+        // A mark counts only for the object it was made of.
         let marked_at = state.dead_packs.get(&key).and_then(|v| mark_of_object(v, listed.written));
         let marked = marked_at.is_some();
+        // The grace is a tuning input: safety does not read it.
         let grace_elapsed = match marked_at {
             Some(ts) => pass_start.signed_duration_since(ts).to_std().unwrap_or(Duration::ZERO) >= grace_period,
             None => grace_period.is_zero(),
         };
-        let slot = if slots.contains(&(chunk_idx, pack_id)) {
-            match content_store.read_pack_slot(chunk_idx, pack_id).await {
-                Ok(slot) => slot,
-                // Unreadable: the pack's slot is taken (the safe reading).
-                Err(_) => Slot::Claimed,
+        let claim = if claims_seen.contains(&(chunk_idx, pack_id)) { Slot::Claimed } else { Slot::Free };
+        // A marker blocks unless its holder was superseded or its volume is gone; only unnamed packs with markers are looked into.
+        let blocked = if marked_packs.contains(&(chunk_idx, pack_id)) && !listed.in_manifest && !listed.in_snapshot {
+            match markers_block(content_store, &db, chunk_idx, pack_id).await {
+                Ok((blocking, _)) => blocking,
+                Err(_) => true,
             }
         } else {
-            Slot::Free
+            marked_packs.contains(&(chunk_idx, pack_id))
         };
-        let action = gc_liveness::gc_action(listed.in_manifest, listed.in_snapshot, complete, slot, marked, grace_elapsed);
+        let action = gc_liveness::gc_action(listed.in_manifest, listed.in_snapshot, complete, blocked, claim, marked, grace_elapsed);
         match action {
-            GcAction::Hold | GcAction::Wait => {
-                if action == GcAction::Wait {
-                    stats.dead_found += 1;
-                }
-            }
+            GcAction::Hold => {}
+            GcAction::Wait => stats.dead_found += 1,
             GcAction::Keep => {
                 if listed.in_manifest {
                     stats.live_packs += 1;
                 }
                 if gc_liveness::revive(listed.in_manifest, listed.in_snapshot, marked) {
                     delta.revived_packs.push(key);
-                }
-                if slot != Slot::Free && !dry_run && content_store.clear_pack_slot(chunk_idx, pack_id).await.is_err() {
-                    warn!(chunk_idx, pack_id, "failed to clear a kept pack's slot");
                 }
             }
             GcAction::Mark => {
@@ -727,65 +722,179 @@ async fn reconcile_prefix(
                 }
                 delta.newly_dead_packs.push((key, mark_value(pass_start, listed.written)));
             }
-            GcAction::Restart => {
+            GcAction::Unclaim => {
                 stats.dead_found += 1;
-                if !dry_run && content_store.clear_pack_slot(chunk_idx, pack_id).await.is_err() {
-                    warn!(chunk_idx, pack_id, "failed to clear a pack's slot");
-                    continue;
+                if !dry_run && content_store.clear_claim(chunk_idx, pack_id).await.is_err() {
+                    warn!(chunk_idx, pack_id, "failed to clear an old claim");
                 }
-                if state.dead_packs.contains_key(&key) {
-                    delta.revived_packs.push(key.clone());
-                }
-                delta.newly_dead_packs.push((key, mark_value(pass_start, listed.written)));
             }
             GcAction::Claim => {
                 stats.dead_found += 1;
                 stats.eligible_for_deletion += 1;
                 if try_claim_delete_slot(budget) {
-                    claims.push((chunk_idx, pack_id, action));
+                    to_claim.push((chunk_idx, pack_id));
                 }
             }
         }
     }
 
-    // Claim, then delete: the pack goes only if our create of its slot won (`gc_liveness::delete_gate`); then the slot goes too.
     if dry_run {
-        for &(chunk_idx, pack_id, _) in &claims {
+        for &(chunk_idx, pack_id) in &to_claim {
             info!(chunk_idx, pack_id, "would delete orphaned pack (dry-run)");
         }
-        stats.packs_deleted += claims.len();
-    } else {
-        let results: Vec<((u32, PackId), Result<bool>)> = futures::stream::iter(claims.iter().copied())
-            .map(|(chunk_idx, pack_id, action)| async move {
-                let result = async {
-                    let outcome = content_store.claim_pack_slot(chunk_idx, pack_id).await?;
-                    if !gc_liveness::delete_gate(action, outcome) {
-                        return Ok(false);
-                    }
-                    content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
-                    content_store.clear_pack_slot(chunk_idx, pack_id).await?;
-                    Ok(true)
-                }
-                .await;
-                ((chunk_idx, pack_id), result.map_err(|e: crate::block::content_store::ContentStoreError| anyhow::anyhow!(e)))
-            })
-            .buffer_unordered(32)
-            .collect()
-            .await;
-        for ((chunk_idx, pack_id), result) in results {
-            match result {
-                Ok(true) => {
-                    delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
-                    stats.packs_deleted += 1;
-                }
-                Ok(false) => info!(chunk_idx, pack_id, "pack not deleted: a writer holds its slot"),
-                Err(e) => warn!(chunk_idx, pack_id, error = %e, "failed to delete pack"),
+        stats.packs_deleted += to_claim.len();
+        stats.prefixes_scanned += 1;
+        return Ok((delta, stats));
+    }
+
+    // Claim every chosen pack, then list its markers (removing those whose holder cannot publish): from here a writer that finds the
+    // pack stored sees the claim and retries.
+    let mut claimed: Vec<((u32, PackId), ClaimOutcome, bool)> = Vec::new();
+    for &(chunk_idx, pack_id) in &to_claim {
+        let outcome = match content_store.claim_pack(chunk_idx, pack_id).await {
+            Ok(o) => o,
+            Err(e) => {
+                warn!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
+                continue;
             }
+        };
+        let blocking = match markers_block(content_store, &db, chunk_idx, pack_id).await {
+            Ok((blocking, reclaim)) => {
+                for key in reclaim {
+                    let _ = content_store.delete_marker(&key).await;
+                }
+                blocking
+            }
+            Err(_) => true,
+        };
+        claimed.push(((chunk_idx, pack_id), outcome, blocking));
+    }
+
+    // Second scan, after the claims and the marker listing: the delete rests on this one.
+    let mut second: HashMap<(u32, PackId), ListedPack> = claimed
+        .iter()
+        .map(|&(key, _, _)| (key, ListedPack { written: pass_start, in_manifest: false, in_snapshot: false }))
+        .collect();
+    let (complete2, _) = if second.is_empty() {
+        (true, ())
+    } else {
+        scan_roots(content_store, &mut second, &mut GcStats::default()).await
+    };
+    for ((chunk_idx, pack_id), outcome, blocking) in claimed {
+        let listed = &second[&(chunk_idx, pack_id)];
+        let result: Result<bool> = async {
+            let decision = gc_liveness::delete_decision(outcome, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+            if decision == FinalAction::Delete {
+                content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
+            }
+            // Only a claim we won is ours to drop.
+            if outcome == ClaimOutcome::Won {
+                content_store.clear_claim(chunk_idx, pack_id).await?;
+            }
+            Ok(decision == FinalAction::Delete)
+        }
+        .await
+        .map_err(|e: anyhow::Error| e);
+        match result {
+            Ok(true) => {
+                delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
+                stats.packs_deleted += 1;
+            }
+            Ok(false) => info!(chunk_idx, pack_id, "pack not deleted: a marker, a root or another collector holds it"),
+            Err(e) => warn!(chunk_idx, pack_id, error = %e, "failed to delete pack"),
         }
     }
 
     stats.prefixes_scanned += 1;
     Ok((delta, stats))
+}
+
+/// Scan every snapshot, then every manifest, in the order the kernel gives; set the flags of the packs each names. Returns
+/// `(complete, ())`: `false` if any root could not be read (the scans then stop).
+async fn scan_roots(
+    content_store: &ContentStore,
+    packs: &mut HashMap<(u32, PackId), ListedPack>,
+    stats: &mut GcStats,
+) -> (bool, ()) {
+    let mut complete = true;
+    let mut prev = None;
+    while let Some(root) = gc_liveness::scan_after(prev) {
+        if complete {
+            complete = match root {
+                gc_liveness::Root::Snapshots => scan_snapshots(content_store, packs, stats).await,
+                gc_liveness::Root::Manifests => scan_manifests(content_store, packs, stats).await,
+            };
+        }
+        prev = Some(root);
+    }
+    (complete, ())
+}
+
+enum ChunkKey {
+    Pack((u32, PackId)),
+    Claim((u32, PackId)),
+    Marker((u32, PackId)),
+}
+
+/// What a key under `chunks/` is: `{chunk}/{pack}.pack`, `{chunk}/{pack}.pack.claim`, `{chunk}/{pack}.pack.{owner}.mk`.
+fn classify_chunk_key(rel: &str) -> Option<ChunkKey> {
+    let (chunk, file) = rel.split_once('/')?;
+    let chunk_idx = chunk.parse::<u32>().ok()?;
+    let (hex, rest) = file.split_once(".pack")?;
+    if hex.len() != 16 {
+        return None;
+    }
+    let key = (chunk_idx, u64::from_str_radix(hex, 16).ok()?);
+    match rest {
+        "" => Some(ChunkKey::Pack(key)),
+        ".claim" => Some(ChunkKey::Claim(key)),
+        r if r.starts_with('.') && r.ends_with(".mk") => Some(ChunkKey::Marker(key)),
+        _ => None,
+    }
+}
+
+/// Whether a marker on the pack blocks its deletion, and the markers that do not (their holder cannot publish: a newer fence token holds
+/// the volume, or the volume is gone): `gc_liveness::marker_reclaimable` decides each.
+async fn markers_block(
+    content_store: &ContentStore,
+    db: &str,
+    chunk_idx: u32,
+    pack_id: PackId,
+) -> Result<(bool, Vec<ObjectPath>)> {
+    let mut blocking = false;
+    let mut reclaim = Vec::new();
+    for (key, token) in content_store.list_markers(chunk_idx, pack_id).await? {
+        let reclaimable = match parse_marker_token(&token) {
+            Some((volume, generation, lease)) => {
+                let stamp = match content_store.get_manifest(&volume).await? {
+                    Some((data, _)) => VolumeManifest::deserialize(&data).ok().map(|vm| (vm.generation, vm.lease_revision)),
+                    None => None,
+                };
+                // A manifest that exists but does not parse is unreadable: it blocks. A base or layer name has no definition: absent
+                // manifest there means "not published yet", never "gone".
+                let unparsed = stamp.is_none() && content_store.get_manifest(&volume).await?.is_some();
+                let definition_found = unparsed || volume.contains('/') || {
+                    let def = ObjectPath::from(format!("{}/exports/{}/export.json", db, volume));
+                    content_store.object_store().head(&def).await.is_ok()
+                };
+                !unparsed && gc_liveness::marker_reclaimable(stamp, definition_found, (generation, lease))
+            }
+            None => false,
+        };
+        if reclaimable {
+            reclaim.push(key);
+        } else {
+            blocking = true;
+        }
+    }
+    Ok((blocking, reclaim))
+}
+
+/// `{volume}@{generation:x}.{lease:x}` with `/` written `~`.
+fn parse_marker_token(token: &str) -> Option<(String, u64, u64)> {
+    let (volume, fence) = token.rsplit_once('@')?;
+    let (g, l) = fence.split_once('.')?;
+    Some((volume.replace('~', "/"), u64::from_str_radix(g, 16).ok()?, u64::from_str_radix(l, 16).ok()?))
 }
 
 /// A dead mark's value: when it was made and the write time of the pack object it was made of (`{ts}@{written}`).
@@ -828,7 +937,7 @@ async fn scan_manifests(
                 let meta = result.map_err(|e| anyhow::anyhow!("failed to list manifests: {}", e))?;
                 let path_str = meta.location.to_string();
                 let name = match path_str.strip_prefix(&prefix) {
-                    Some(r) if !r.is_empty() && !r.ends_with(".boot-set") && !r.ends_with(".hot-set") => r.to_string(),
+                    Some(r) if !r.is_empty() && !crate::block::content_store::is_manifest_sidecar(r) => r.to_string(),
                     // skip legacy sidecars (.boot-set, .hot-set) + non-manifest entries
                     _ => return Ok(None),
                 };
@@ -1997,51 +2106,184 @@ mod tests {
         vec![(crate::block::block_map::Blake3Hash([tag; 16]), 0u32, bytes::Bytes::from(vec![tag; 64]))]
     }
 
-    /// G-1, the writer side: a collector's claim makes a dedup hit retry (`dedup_verdict`); red under `mut_g1_today`.
+    fn owner(volume: &str, generation: u64) -> crate::block::content_store::PublishOwner {
+        crate::block::content_store::PublishOwner::new(volume, generation, 0)
+    }
+
+    /// G-1, the writer side: a collector's claim makes a dedup hit retry and leaves no marker (`upload_verdict`); red under `mut_g1_today`.
     #[tokio::test]
     async fn test_g1_a_claimed_pack_makes_a_dedup_hit_retry() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x1010101010101010;
-        cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096).await.unwrap();
-        assert_eq!(cs.claim_pack_slot(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Won);
-        assert_eq!(cs.claim_pack_slot(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Lost, "one claim wins");
-        let hit = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096).await;
+        cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
+        assert_eq!(cs.claim_pack(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Won);
+        assert_eq!(cs.claim_pack(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Lost, "one claim wins");
+        let hit = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm2", 1)).await;
         assert!(
             matches!(hit, Err(crate::block::content_store::ContentStoreError::PackClaimed { .. })),
             "a dedup hit on a claimed pack must retry, got {hit:?}"
         );
-        // The collector deletes the pack and its slot: the retry uploads it afresh, no slot.
+        let markers = cs.list_markers(0, pack).await.unwrap();
+        assert_eq!(markers.len(), 1, "the retrying writer's marker is gone, the first writer's stands: {markers:?}");
+        // The collector deletes the pack and drops its claim: the retry uploads it afresh.
         cs.delete_chunk_pack(0, pack).await.unwrap();
-        cs.clear_pack_slot(0, pack).await.unwrap();
-        cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096).await.unwrap();
-        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Free);
+        cs.clear_claim(0, pack).await.unwrap();
+        cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm2", 1)).await.unwrap();
+        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 2);
     }
 
-    /// G-1, the collector side: a ripe unnamed pack whose writer holds its slot is not deleted; the pass clears the slot and restarts the
-    /// grace (`gc_action` Restart); red under `mut_g1_today` through the writer test above and by the Verus theorem.
+    /// The marker blocks the delete at grace ZERO, and goes once the manifest naming the pack is published (`delete_decision`); red under
+    /// `mut_delete_ignores_marker`.
     #[tokio::test]
-    async fn test_g1_a_dedup_hit_holds_a_ripe_pack_and_restarts_its_grace() {
+    async fn test_a_pending_publish_marker_blocks_the_delete_until_its_manifest_is_published() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x2020202020202020;
-        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
-        // The writer's upload finds the pack stored: it takes the slot.
-        cs.stream_chunk_pack(0, pack, one_block_pack(2), 4096).await.unwrap();
-        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Live);
+        cs.stream_chunk_pack(0, pack, one_block_pack(2), 4096, &owner("vm1", 1)).await.unwrap();
+        // The volume's manifest (token 1) exists and names nothing yet.
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.generation = 1;
+        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
         let mut state = new_gc_state_for_test();
-        inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
-        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
-        assert_eq!(report.packs_deleted(), 0, "a pack a writer holds is not deleted, ripe or not");
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "a pack with a live holder's marker is not deleted, at any grace");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
-        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Free, "the pass clears the slot");
-        assert!(!state.is_pack_eligible(0, pack, Duration::from_secs(3600)), "and restarts the grace");
-        // Nothing names it and nobody holds it: once the grace passes, it goes.
-        inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(2));
-        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        // The manifest naming it is published: the marker goes with it, the manifest keeps the pack.
+        vm.append_pack(0, pack, None);
+        cs.put_manifest_published("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        assert!(cs.list_markers(0, pack).await.unwrap().is_empty());
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "named by the manifest");
+        // Nothing names it and no marker stands: it goes, at grace zero.
+        let vm2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        cs.put_manifest("vm1", vm2.serialize().unwrap(), None).await.unwrap();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 1);
-        assert!(!list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
-        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Free, "the delete leaves no slot behind");
+        assert!(cs.read_claim(0, pack).await.unwrap() == Slot::Free, "the delete leaves no claim behind");
+    }
+
+    /// A marker whose holder is superseded (a newer fence token on the volume's manifest) or whose volume is gone is reclaimed with the
+    /// pack; one whose volume has a definition and no manifest yet (its first manifest in flight) is not.
+    #[tokio::test]
+    async fn test_a_marker_is_reclaimed_only_when_its_holder_cannot_publish() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let mut state = new_gc_state_for_test();
+        // Superseded: marker under token 1, the manifest carries token 2.
+        let p1: PackId = 0x3131313131313131;
+        cs.stream_chunk_pack(0, p1, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.generation = 2;
+        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        // Gone: no manifest, no definition.
+        let p2: PackId = 0x3232323232323232;
+        cs.stream_chunk_pack(0, p2, one_block_pack(4), 4096, &owner("vmgone", 1)).await.unwrap();
+        // First manifest in flight: the definition exists, the manifest does not.
+        let p3: PackId = 0x3333333333333333;
+        cs.stream_chunk_pack(0, p3, one_block_pack(5), 4096, &owner("vmnew", 1)).await.unwrap();
+        s3.put(&ObjectPath::from("test/exports/vmnew/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 2, "the superseded holder's pack and the gone volume's pack go");
+        let left = list_all_packs(&cs).await.unwrap();
+        assert!(!left.contains(&(0, p1)) && !left.contains(&(0, p2)) && left.contains(&(0, p3)));
+        assert!(cs.list_markers(0, p1).await.unwrap().is_empty() && cs.list_markers(0, p2).await.unwrap().is_empty());
+    }
+
+    /// A claim an earlier collector left is dropped by the next pass; the pack then goes as any unnamed pack.
+    #[tokio::test]
+    async fn test_a_stale_claim_is_cleared_and_the_pack_reclaimed() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x3434343434343434;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        assert_eq!(cs.claim_pack(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Won);
+        let mut state = new_gc_state_for_test();
+        for pass in 0..2 {
+            reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+            assert_eq!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), pass == 0, "pass {pass}");
+        }
+    }
+
+    /// NEW-5: sidecars of a manifest (`.boot-set.meta`, `.runspec`) are not manifests: they do not stop the collector.
+    #[tokio::test]
+    async fn test_new5_manifest_sidecars_do_not_stop_the_collector() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x3535353535353535;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        for name in ["bases/x.boot-set.meta", "bases/x.runspec", "bases/x.boot-set", "bases/x.hot-set"] {
+            s3.put(&ObjectPath::from(format!("test/exports/vm1/manifests/{name}")), object_store::PutPayload::from_static(b"not a manifest"))
+                .await
+                .unwrap();
+        }
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.manifest_errors(), 0);
+        assert_eq!(report.packs_deleted(), 1, "an unnamed pack goes: the sidecars were skipped, not parsed");
+    }
+
+    /// NEW-12: the state file is written whole and durable: it loads back after a save over an older one.
+    #[test]
+    fn test_new12_the_state_file_is_saved_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gc-state.json");
+        let mut state = GcState::default();
+        state.dead_packs.insert(pack_key(0, 1), Utc::now().to_rfc3339());
+        state.save(&path).unwrap();
+        state.dead_packs.insert(pack_key(0, 2), Utc::now().to_rfc3339());
+        state.save(&path).unwrap();
+        assert_eq!(GcState::load(&path).unwrap().dead_packs.len(), 2);
+    }
+
+    /// The delete decision on the real kernel: only a won claim, no blocking marker, no root naming the pack and a complete scan delete;
+    /// red under `mut_delete_without_claim`, `mut_delete_ignores_marker`, `mut_delete_ignores_snapshots`, `mut_g4_skip_unreadable`.
+    #[test]
+    fn test_the_delete_decision_needs_every_condition() {
+        use gc_liveness::{delete_decision, ClaimOutcome::{Lost, Won}, FinalAction::{Delete, Release}};
+        assert_eq!(delete_decision(Won, false, false, false, true), Delete);
+        assert_eq!(delete_decision(Lost, false, false, false, true), Release, "a claim another holds");
+        assert_eq!(delete_decision(Won, true, false, false, true), Release, "a marker");
+        assert_eq!(delete_decision(Won, false, true, false, true), Release, "a manifest");
+        assert_eq!(delete_decision(Won, false, false, true, true), Release, "a snapshot");
+        assert_eq!(delete_decision(Won, false, false, false, false), Release, "an unreadable root");
+    }
+
+    /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; red under `mut_never_claims`.
+    #[test]
+    fn test_an_unnamed_pack_is_claimed() {
+        assert_eq!(gc_liveness::gc_action(false, false, true, false, Slot::Free, true, true), GcAction::Claim);
+    }
+
+    /// NEW-14: a layer a layered bless reused is not deleted before its image descriptor is written (the bless's marker stands), and a
+    /// layer the collector claimed makes the bless retry; red under `mut_delete_ignores_marker` and `mut_g1_today`.
+    #[tokio::test]
+    async fn test_new14_a_reused_layer_survives_until_its_descriptor_is_written() {
+        use crate::oci::layer_store::{hold_layer_for_publish, layer_base_path, layer_claim_key, put_image_descriptor, release_layers, ImageDescriptor};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let db = "test";
+        let layer = format!("sha256:{}", "cc".repeat(32));
+        // The layer is stored and unreferenced, its mark old: ripe at any grace.
+        s3.put(&ObjectPath::from(format!("{}/m", layer_base_path(db, &layer))), object_store::PutPayload::from_static(b"x")).await.unwrap();
+        let budget = AtomicUsize::new(100);
+        let mut state = GcState::default();
+        state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
+        // A bless reuses it: marker down.
+        hold_layer_for_publish(&s3, db, &layer, "img").await.unwrap();
+        let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
+        assert_eq!(stats.layers_deleted, 0, "the bless's marker blocks the delete");
+        assert!(delta.deleted_layers.is_empty());
+        // The descriptor is written, the marker released: the layer is referenced.
+        put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "c".into(), layers: vec![layer.clone()], layer_sizes: vec![1] })
+            .await
+            .unwrap();
+        release_layers(&s3, db, std::slice::from_ref(&layer), "img").await;
+        let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
+        assert_eq!(stats.layers_deleted, 0, "referenced");
+        // A claim the collector holds: a bless that finds it retries and leaves no marker.
+        s3.put(&ObjectPath::from(layer_claim_key(db, &layer)), object_store::PutPayload::from_static(b"")).await.unwrap();
+        assert!(hold_layer_for_publish(&s3, db, &layer, "img2").await.is_err());
+        assert!(s3.head(&ObjectPath::from(crate::oci::layer_store::layer_marker_key(db, &layer, "img2"))).await.is_err());
     }
 
     /// G-2: a pack a snapshot (no manifest) keeps loses its dead mark; red under `mut_g2_today`.

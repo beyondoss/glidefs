@@ -180,12 +180,12 @@ pub async fn run_bless(
 
     // --- Stream image: read blocks, upload each chunk as it completes ---
     let (volume_manifest, stats) =
-        store_ext4_stream(&content_store, file, device_size, crate::block::block_map::COMPRESSION_BLESS).await?;
+        store_ext4_stream(&content_store, file, device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), 0, 0)).await?;
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
     content_store
-        .put_manifest(&manifest_key, volume_manifest.serialize()?, None)
+        .put_manifest_published(&manifest_key, volume_manifest.serialize()?, None)
         .await
         .context("Failed to upload manifest")?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
@@ -424,7 +424,7 @@ pub async fn run_bless_oci(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     let manifest_etag = content_store
-        .put_manifest(&manifest_key, manifest_data, None)
+        .put_manifest_published(&manifest_key, manifest_data, None)
         .await
         .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
@@ -689,7 +689,7 @@ pub async fn run_bless_oci_erofs(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     let manifest_etag = content_store
-        .put_manifest(&manifest_key, manifest_data, None)
+        .put_manifest_published(&manifest_key, manifest_data, None)
         .await
         .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
@@ -819,6 +819,9 @@ pub async fn run_bless_oci_layered(
 
     for (i, layer) in resolved.layers.iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
+        crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name)
+            .await
+            .with_context(|| format!("hold layer {}", layer.digest))?;
         let decompressed =
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
                 .await
@@ -844,6 +847,7 @@ pub async fn run_bless_oci_layered(
     put_image_descriptor(&object_store, &db_path, &name, &descriptor)
         .await
         .context("write image descriptor")?;
+    crate::oci::layer_store::release_layers(&object_store, &db_path, &descriptor.layers, &name).await;
 
     let elapsed = start.elapsed();
     println!("Blessed '{}' from OCI image (layered) successfully:", name);
@@ -904,11 +908,11 @@ mod tests {
         ));
 
         let (volume_manifest, stats) =
-            store_ext4_stream(&content_store, std::io::Cursor::new(image_data.to_vec()), device_size, crate::block::block_map::COMPRESSION_BLESS)
+            store_ext4_stream(&content_store, std::io::Cursor::new(image_data.to_vec()), device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), 0, 0))
                 .await?;
 
         content_store
-            .put_manifest(&format!("bases/{}", name), volume_manifest.serialize()?, None)
+            .put_manifest_published(&format!("bases/{}", name), volume_manifest.serialize()?, None)
             .await?;
 
         Ok(stats)

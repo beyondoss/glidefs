@@ -118,6 +118,7 @@ async fn dead_block_ratio(
 /// 6. Update manifest: replace_packs(chunk_idx, [new_pack_id])
 /// 7. Update PackIndexCache with new base pack entries
 /// 8. Return old pack_ids for deletion by caller
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_chunk(
     chunk_idx: u32,
     pack_ids: &[PackId],
@@ -126,6 +127,7 @@ pub async fn compact_chunk(
     pack_index_cache: &Arc<PackIndexCache>,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     _clean_cache: &Arc<dyn BlockCache>,
+    owner: &crate::block::content_store::PublishOwner,
 ) -> Result<CompactionResult, CacheError> {
     info!(
         chunk_idx,
@@ -278,7 +280,7 @@ pub async fn compact_chunk(
     blocks_for_pack.sort_by_key(|&(_, co, _)| co);
     let base_pack_id = crate::block::pack::content_pack_id(&blocks_for_pack);
     let index_entries = content_store
-        .stream_chunk_pack(chunk_idx, base_pack_id, blocks_for_pack, blocks_per_chunk)
+        .stream_chunk_pack(chunk_idx, base_pack_id, blocks_for_pack, blocks_per_chunk, owner)
         .await?;
 
     // Derive pack size from index entries (for logging/stats only).
@@ -328,6 +330,7 @@ pub async fn compact_chunk(
 ///
 /// Called inline after flush. Returns the list of old pack IDs that were replaced
 /// (the caller is responsible for deleting them, respecting snapshot references).
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_if_needed(
     threshold: usize,
     dead_ratio_threshold: f32,
@@ -337,6 +340,7 @@ pub async fn compact_if_needed(
     pack_index_cache: &Arc<PackIndexCache>,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     clean_cache: &Arc<dyn BlockCache>,
+    owner: &crate::block::content_store::PublishOwner,
 ) -> Result<Vec<CompactionResult>, CacheError> {
     // Pass 1: collect chunks exceeding pack-count threshold (existing behavior)
     // Pass 2: collect chunks with 2+ packs for dead-ratio evaluation
@@ -447,6 +451,7 @@ pub async fn compact_if_needed(
                         pic,
                         vm,
                         cc,
+                        owner,
                     )
                     .await;
                     (chunk_idx, result)

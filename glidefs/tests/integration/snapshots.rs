@@ -865,7 +865,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    )
+    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
     .await
     .unwrap();
 
@@ -998,7 +998,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
         tokio::spawn(async move {
             let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
-            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc)
+            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
                 .await
                 .unwrap();
             // Sync the compacted manifest to S3
@@ -1401,7 +1401,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    )
+    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
     .await
     .unwrap();
 
@@ -1425,7 +1425,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    )
+    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
     .await;
     assert!(
         result.is_err(),

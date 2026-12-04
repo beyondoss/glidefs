@@ -1539,9 +1539,10 @@ impl WriteCache<Active> {
 
             // Push upload future — runs concurrently with next chunk's compute.
             let cs = &content_store;
+            let owner = self.publish_owner();
             in_flight.push(Box::pin(async move {
                 let entries = cs
-                    .stream_chunk_pack(chunk_idx, pack_id, blocks_for_pack, blocks_per_chunk)
+                    .stream_chunk_pack(chunk_idx, pack_id, blocks_for_pack, blocks_per_chunk, &owner)
                     .await?;
                 Ok((chunk_idx, pack_id, live_blocks, entries))
             }));
@@ -1612,8 +1613,13 @@ impl WriteCache<Active> {
         // Whether the manifest in the store names what this flush uploaded (nothing new to name: every block deduped against packs it
         // already names). The eviction below is the kernel's `Evict { covered }` (`flush_kernel::step`): without it no block leaves SYNCING.
         let mut manifest_covers = !need_sync;
+        // The markers of every pack this manifest names (taken before it is serialized, removed once it is in the store).
+        let mut publish_ticket = Some(content_store.begin_publish());
         if need_sync {
-            let manifest_bytes = volume_manifest.read().serialize()?;
+            let (manifest_bytes, named) = {
+                let vm = volume_manifest.read();
+                (vm.serialize()?, vm.all_pack_ids())
+            };
             let expected_etag = self.inner.manifest_etag.lock().clone();
             let mut last_err: Option<crate::block::content_store::ContentStoreError> = None;
             for attempt in 0..3u32 {
@@ -1629,6 +1635,9 @@ impl WriteCache<Active> {
                         *self.inner.manifest_etag.lock() = new_etag;
                         manifest_covers = true;
                         last_err = None;
+                        if let Some(t) = publish_ticket.take() {
+                            content_store.end_publish(t, &named).await;
+                        }
                         break;
                     }
                     Err(e @ crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
@@ -1790,6 +1799,15 @@ impl WriteCache<Active> {
             .await
     }
 
+    /// Who this export's pack uploads are for: its name under the fence token it holds now.
+    pub fn publish_owner(&self) -> crate::block::content_store::PublishOwner {
+        crate::block::content_store::PublishOwner::new(
+            &self.inner.export_name,
+            *self.inner.current_generation.lock(),
+            *self.inner.current_lease_revision.lock(),
+        )
+    }
+
     /// Upload the VolumeManifest (binary GLVM) to S3.
     ///
     /// Uses conditional PUT (`If-Match`) when we have a known ETag, preventing
@@ -1801,7 +1819,11 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        let manifest_bytes = volume_manifest.read().serialize()?;
+        let ticket = content_store.begin_publish();
+        let (manifest_bytes, named) = {
+            let vm = volume_manifest.read();
+            (vm.serialize()?, vm.all_pack_ids())
+        };
         let expected_etag = self.inner.manifest_etag.lock().clone();
         let new_etag = content_store
             .put_manifest(
@@ -1811,6 +1833,7 @@ impl WriteCache<Active> {
             )
             .await?;
         *self.inner.manifest_etag.lock() = new_etag;
+        content_store.end_publish(ticket, &named).await;
         self.checkpoint().await?;
         // Manifest synced and checkpoint persisted — the flushing file is no
         // longer needed as a crash-safety net. Delete it so the next flush
@@ -1897,7 +1920,11 @@ impl WriteCache<Active> {
             // No packs uploaded → atomic flush skipped its internal sync.
             // Push the manifest unconditionally so the export is
             // discoverable by cold readers.
-            let manifest_bytes = volume_manifest.read().serialize()?;
+            let ticket = content_store.begin_publish();
+            let (manifest_bytes, named) = {
+                let vm = volume_manifest.read();
+                (vm.serialize()?, vm.all_pack_ids())
+            };
             let expected_etag = self.inner.manifest_etag.lock().clone();
             let new_etag = match content_store
                 .put_manifest(
@@ -1921,6 +1948,7 @@ impl WriteCache<Active> {
                 Err(e) => return Err(e.into()),
             };
             *self.inner.manifest_etag.lock() = new_etag;
+            content_store.end_publish(ticket, &named).await;
         }
         Ok(stats)
     }
@@ -2170,3 +2198,4 @@ impl WriteCache<Active> {
         Ok(glidefs_kernels::snapshot_owner::retry_answer(&owned))
     }
 }
+
