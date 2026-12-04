@@ -21,6 +21,7 @@ pub mod pack_index;
 pub mod gc_liveness;
 pub mod live_after;
 pub mod manifest_names;
+pub mod oci_blobs;
 pub mod oci_layer;
 pub mod handoff_phase;
 pub mod flushing_file;
