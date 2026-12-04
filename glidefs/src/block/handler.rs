@@ -1115,23 +1115,23 @@ impl BlockHandler {
 
     /// Acquire the per-block write locks covering `[start_block, end_block]`.
     ///
-    /// Shards are acquired in ascending order so two writers whose ranges share
+    /// Shards are acquired in ascending order (`write_guard::next_shard`) so two writers whose ranges share
     /// a block serialize on that block's shard without any lock-ordering
-    /// deadlock. Single-block writes (the ublk common case) take exactly one
+    /// deadlock (`thm_x_no_wait_cycle`). Single-block writes (the ublk common case) take exactly one
     /// lock. The guards must be held across the entire read-modify-write.
     async fn lock_write_range(
         &self,
         start_block: u64,
         end_block: u64,
     ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
-        let mut shards: Vec<usize> = (start_block..=end_block)
-            .map(|b| glidefs_kernels::write_guard::shard_of(b, WRITE_LOCK_SHARDS))
-            .collect();
-        shards.sort_unstable();
-        shards.dedup();
-        let mut guards = Vec::with_capacity(shards.len());
-        for shard in shards {
+        // The proven order (`write_guard::next_shard`): the range's shards, lowest first, each once, with no allocation or sort. Every writer
+        // takes shards in ascending order, so no wait cycle exists (`thm_x_no_wait_cycle`).
+        let blocks = end_block - start_block + 1;
+        let mut guards = Vec::with_capacity(blocks.min(WRITE_LOCK_SHARDS as u64) as usize);
+        let mut from = 0;
+        while let Some(shard) = glidefs_kernels::write_guard::next_shard(start_block, end_block, WRITE_LOCK_SHARDS, from) {
             guards.push(self.block_write_locks[shard].lock().await);
+            from = shard + 1;
         }
         guards
     }
@@ -1978,6 +1978,25 @@ pub(crate) mod tests {
         assert_eq!(guards.len(), 2);
         drop(guards);
         assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
+    }
+
+    /// Red under `mut_x8_block_order`: a writer takes its shards lowest first, so one waiting on its lowest shard holds none of the higher ones (a
+    /// writer whose range wraps the array and one that covers it cannot each hold what the other waits for).
+    #[tokio::test]
+    async fn a_writer_waiting_on_its_lowest_shard_holds_no_higher_one() {
+        let (handler, _temp) = test_handler().await;
+        let handler = Arc::new(handler);
+        let top = WRITE_LOCK_SHARDS as u64 - 1;
+        // Another writer holds shard 0; this one's range (the last block, then the first block of the next lap) needs shards 0 and `top`.
+        let held = handler.block_write_locks[0].lock().await;
+        let h = handler.clone();
+        let waiter = tokio::spawn(async move { h.lock_write_range(top, top + 1).await.len() });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the waiter needs shard 0");
+        let free = handler.block_write_locks[top as usize].try_lock().is_ok();
+        assert!(free, "a writer waiting on shard 0 must not hold shard {top}");
+        drop(held);
+        assert_eq!(waiter.await.unwrap(), 2);
     }
 
     #[tokio::test]
