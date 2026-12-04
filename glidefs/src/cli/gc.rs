@@ -21,7 +21,7 @@ use object_store::path::Path as ObjectPath;
 use tracing::{info, warn};
 
 use crate::block::content_store::ContentStore;
-use glidefs_kernels::pack_liveness;
+use glidefs_kernels::gc_liveness::{self, GcAction, Slot};
 use crate::block::pack::PackId;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::config::Settings;
@@ -101,7 +101,7 @@ impl GcState {
 
     fn is_key_eligible(map: &HashMap<String, String>, key: &str, grace_period: Duration) -> bool {
         if let Some(ts_str) = map.get(key)
-            && let Ok(ts) = ts_str.parse::<DateTime<Utc>>()
+            && let Ok(ts) = ts_str.split('@').next().unwrap_or(ts_str).parse::<DateTime<Utc>>()
         {
             let age = Utc::now().signed_duration_since(ts);
             return age.to_std().unwrap_or(Duration::ZERO) >= grace_period;
@@ -132,11 +132,12 @@ struct GcStateDelta {
 
 impl GcState {
     fn apply_delta(&mut self, delta: GcStateDelta) {
-        for (key, ts) in delta.newly_dead_packs {
-            self.dead_packs.entry(key).or_insert(ts);
-        }
+        // A revived pack's mark is void; a pack marked in the same pass (restarted) takes its new timestamp.
         for key in delta.revived_packs {
             self.dead_packs.remove(&key);
+        }
+        for (key, ts) in delta.newly_dead_packs {
+            self.dead_packs.entry(key).or_insert(ts);
         }
         for key in delta.deleted_packs {
             self.dead_packs.remove(&key);
@@ -631,36 +632,203 @@ async fn reconcile_prefix(
 ) -> Result<(GcStateDelta, GcStats)> {
     let mut stats = GcStats::default();
     let mut delta = GcStateDelta::default();
-    let mut manifest_failed = false;
+    // Every mark's age is read at the pass's start: a publish that began before it has finished before the manifest scan reads.
+    let pass_start = Utc::now();
 
-    // Pass 1a: Stream live manifests 16-wide parallel, collect live (chunk_idx, pack_id) pairs.
-    // This is bounded by the volume's current pack count, not snapshot count.
-    let mut live_packs: HashSet<(u32, PackId)> = HashSet::new();
-
+    // The listing: every pack with when its object was written, and every arbitration slot.
+    let mut packs: HashMap<(u32, PackId), ListedPack> = HashMap::new();
+    let mut slots: HashSet<(u32, PackId)> = HashSet::new();
     let base = content_store.base_path();
-    let manifests_prefix_str = format!("{}/manifests/", base);
-    let manifests_prefix = ObjectPath::from(manifests_prefix_str.clone());
+    let chunks_prefix_str = format!("{}/chunks/", base);
+    let chunks_prefix = ObjectPath::from(chunks_prefix_str.clone());
+    let mut stream = content_store.object_store().list(Some(&chunks_prefix));
+    while let Some(result) = stream.next().await {
+        let meta = result?;
+        let path_str = meta.location.to_string();
+        let Some(rel) = path_str.strip_prefix(&chunks_prefix_str) else {
+            continue;
+        };
+        if let Some(pack_rel) = rel.strip_suffix(".gc") {
+            if let Some(key) = parse_pack_path(pack_rel) {
+                slots.insert(key);
+            }
+            continue;
+        }
+        let Some(key) = parse_pack_path(rel) else {
+            continue;
+        };
+        stats.known_packs += 1;
+        packs.insert(key, ListedPack { written: meta.last_modified, in_manifest: false, in_snapshot: false });
+    }
 
+    // The scans, in the order the kernel gives: every snapshot, then every manifest. A root that cannot be read ends the scan of its
+    // class and leaves the pass incomplete: every pack is then kept.
+    let mut complete = true;
+    let mut prev = None;
+    while let Some(root) = gc_liveness::scan_after(prev) {
+        if complete {
+            match root {
+                gc_liveness::Root::Snapshots => {
+                    complete = scan_snapshots(content_store, &mut packs, &mut stats).await;
+                }
+                gc_liveness::Root::Manifests => {
+                    complete = scan_manifests(content_store, &mut packs, &mut stats).await;
+                }
+            }
+        }
+        prev = Some(root);
+    }
+    if !complete {
+        warn!("a manifest or snapshot could not be read — keeping every pack in the prefix");
+    }
+
+    // The decision for each pack.
+    let mut claims: Vec<(u32, PackId)> = Vec::new();
+    for (&(chunk_idx, pack_id), listed) in &packs {
+        let key = pack_key(chunk_idx, pack_id);
+        // A mark counts only for the object it was made of: a pack written since (re-created after a delete, or uploaded over) restarts.
+        let marked_at = state.dead_packs.get(&key).and_then(|v| mark_of_object(v, listed.written));
+        let marked = marked_at.is_some();
+        let grace_elapsed = match marked_at {
+            Some(ts) => pass_start.signed_duration_since(ts).to_std().unwrap_or(Duration::ZERO) >= grace_period,
+            None => grace_period.is_zero(),
+        };
+        let slot = if slots.contains(&(chunk_idx, pack_id)) {
+            match content_store.read_pack_slot(chunk_idx, pack_id).await {
+                Ok(slot) => slot,
+                // Unreadable: the pack's slot is taken (the safe reading).
+                Err(_) => Slot::Claimed,
+            }
+        } else {
+            Slot::Free
+        };
+        let action = gc_liveness::gc_action(listed.in_manifest, listed.in_snapshot, complete, slot, marked, grace_elapsed);
+        match action {
+            GcAction::Hold | GcAction::Wait => {
+                if action == GcAction::Wait {
+                    stats.dead_found += 1;
+                }
+            }
+            GcAction::Keep => {
+                if listed.in_manifest {
+                    stats.live_packs += 1;
+                }
+                if gc_liveness::revive(listed.in_manifest, listed.in_snapshot, marked) {
+                    delta.revived_packs.push(key);
+                }
+                if slot != Slot::Free && !dry_run && content_store.clear_pack_slot(chunk_idx, pack_id).await.is_err() {
+                    warn!(chunk_idx, pack_id, "failed to clear a kept pack's slot");
+                }
+            }
+            GcAction::Mark => {
+                stats.dead_found += 1;
+                if state.dead_packs.contains_key(&key) {
+                    delta.revived_packs.push(key.clone());
+                }
+                delta.newly_dead_packs.push((key, mark_value(pass_start, listed.written)));
+            }
+            GcAction::Restart => {
+                stats.dead_found += 1;
+                if !dry_run && content_store.clear_pack_slot(chunk_idx, pack_id).await.is_err() {
+                    warn!(chunk_idx, pack_id, "failed to clear a pack's slot");
+                    continue;
+                }
+                if state.dead_packs.contains_key(&key) {
+                    delta.revived_packs.push(key.clone());
+                }
+                delta.newly_dead_packs.push((key, mark_value(pass_start, listed.written)));
+            }
+            GcAction::Claim => {
+                stats.dead_found += 1;
+                stats.eligible_for_deletion += 1;
+                if try_claim_delete_slot(budget) {
+                    claims.push((chunk_idx, pack_id));
+                }
+            }
+        }
+    }
+
+    // Claim, then delete: the pack goes only if our create of its slot won (`gc_liveness::delete_gate`); then the slot goes too.
+    if dry_run {
+        for &(chunk_idx, pack_id) in &claims {
+            info!(chunk_idx, pack_id, "would delete orphaned pack (dry-run)");
+        }
+        stats.packs_deleted += claims.len();
+    } else {
+        let results: Vec<((u32, PackId), Result<bool>)> = futures::stream::iter(claims.iter().copied())
+            .map(|(chunk_idx, pack_id)| async move {
+                let result = async {
+                    let outcome = content_store.claim_pack_slot(chunk_idx, pack_id).await?;
+                    if !gc_liveness::delete_gate(GcAction::Claim, outcome) {
+                        return Ok(false);
+                    }
+                    content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
+                    content_store.clear_pack_slot(chunk_idx, pack_id).await?;
+                    Ok(true)
+                }
+                .await;
+                ((chunk_idx, pack_id), result.map_err(|e: crate::block::content_store::ContentStoreError| anyhow::anyhow!(e)))
+            })
+            .buffer_unordered(32)
+            .collect()
+            .await;
+        for ((chunk_idx, pack_id), result) in results {
+            match result {
+                Ok(true) => {
+                    delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
+                    stats.packs_deleted += 1;
+                }
+                Ok(false) => info!(chunk_idx, pack_id, "pack not deleted: a writer holds its slot"),
+                Err(e) => warn!(chunk_idx, pack_id, error = %e, "failed to delete pack"),
+            }
+        }
+    }
+
+    stats.prefixes_scanned += 1;
+    Ok((delta, stats))
+}
+
+/// A dead mark's value: when it was made and the write time of the pack object it was made of (`{ts}@{written}`).
+fn mark_value(at: DateTime<Utc>, written: DateTime<Utc>) -> String {
+    format!("{}@{}", at.to_rfc3339(), written.to_rfc3339())
+}
+
+/// The time of a mark made of this very object. A plain timestamp (a mark from before objects were recorded) counts for any object.
+fn mark_of_object(value: &str, written: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    match value.split_once('@') {
+        Some((at, of)) => (of.parse::<DateTime<Utc>>().ok()? == written).then(|| at.parse().ok()).flatten(),
+        None => value.parse().ok(),
+    }
+}
+
+/// A pack the pass listed, and what the scans found naming it.
+struct ListedPack {
+    written: DateTime<Utc>,
+    in_manifest: bool,
+    in_snapshot: bool,
+}
+
+/// Scan every live manifest 16-wide; mark the listed packs each names. `false`: a manifest could not be read (a manifest that vanished
+/// between the listing and its read is deleted, not unreadable).
+async fn scan_manifests(
+    content_store: &ContentStore,
+    packs: &mut HashMap<(u32, PackId), ListedPack>,
+    stats: &mut GcStats,
+) -> bool {
+    let manifests_prefix_str = format!("{}/manifests/", content_store.base_path());
+    let manifests_prefix = ObjectPath::from(manifests_prefix_str.clone());
     let store = std::sync::Arc::clone(content_store.object_store());
-    let prefix_for_map = manifests_prefix_str.clone();
-    let mut manifest_results = content_store
+    let mut results = content_store
         .object_store()
         .list(Some(&manifests_prefix))
         .map(move |result| {
             let store = std::sync::Arc::clone(&store);
-            let prefix = prefix_for_map.clone();
+            let prefix = manifests_prefix_str.clone();
             async move {
-                let meta = result
-                    .map_err(|e| anyhow::anyhow!("failed to list manifests: {}", e))?;
+                let meta = result.map_err(|e| anyhow::anyhow!("failed to list manifests: {}", e))?;
                 let path_str = meta.location.to_string();
                 let name = match path_str.strip_prefix(&prefix) {
-                    Some(r)
-                        if !r.is_empty()
-                            && !r.ends_with(".boot-set")
-                            && !r.ends_with(".hot-set") =>
-                    {
-                        r.to_string()
-                    }
+                    Some(r) if !r.is_empty() && !r.ends_with(".boot-set") && !r.ends_with(".hot-set") => r.to_string(),
                     // skip legacy sidecars (.boot-set, .hot-set) + non-manifest entries
                     _ => return Ok(None),
                 };
@@ -670,223 +838,88 @@ async fn reconcile_prefix(
                         warn!(manifest = %name, "manifest disappeared during GC");
                         return Ok(None);
                     }
-                    Err(e) => {
-                        return Err(anyhow::anyhow!(
-                            "failed to fetch manifest {}: {}",
-                            name,
-                            e
-                        ))
-                    }
+                    Err(e) => return Err(anyhow::anyhow!("failed to fetch manifest {}: {}", name, e)),
                 };
                 let data = response
                     .bytes()
                     .await
                     .map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
                 match VolumeManifest::deserialize(&data) {
-                    Ok(vm) => Ok(Some((name, vm.all_pack_ids()))),
-                    Err(e) => Err(anyhow::anyhow!(
-                        "failed to parse volume manifest {}: {}",
-                        name,
-                        e
-                    )),
+                    Ok(vm) => Ok(Some(vm.all_pack_ids())),
+                    Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
                 }
             }
         })
         .buffer_unordered(16);
-
-    while let Some(result) = manifest_results.next().await {
+    while let Some(result) = results.next().await {
         match result {
-            Ok(Some((_name, pack_ids))) => {
-                live_packs.extend(pack_ids);
+            Ok(Some(pack_ids)) => {
+                for id in pack_ids {
+                    if let Some(listed) = packs.get_mut(&id) {
+                        listed.in_manifest = true;
+                    }
+                }
                 stats.manifests_scanned += 1;
             }
-            Ok(None) => {} // manifest disappeared, already warned above
+            Ok(None) => {}
             Err(e) => {
-                warn!("{} — treating all packs in prefix as live", e);
+                warn!("{}", e);
                 stats.manifest_errors += 1;
-                manifest_failed = true;
+                return false;
             }
         }
     }
+    true
+}
 
-    if manifest_failed {
-        warn!("skipping GC for prefix due to manifest errors — no packs will be deleted");
-        return Ok((delta, stats));
-    }
-
-    stats.live_packs += live_packs.len();
-
-    // Pass 1b: Stream S3 pack list, classify against live manifests.
-    // Packs in live set → revive if previously dead.
-    // Packs NOT in live set → maybe_dead (needs snapshot check).
-    let mut maybe_dead: HashSet<(u32, PackId)> = HashSet::new();
-
-    let base = content_store.base_path();
-    let chunks_prefix_str = format!("{}/chunks/", base);
-    let chunks_prefix = ObjectPath::from(chunks_prefix_str.clone());
-    let mut stream = content_store.object_store().list(Some(&chunks_prefix));
-
-    while let Some(result) = stream.next().await {
-        let meta = result?;
-        let path_str = meta.location.to_string();
-        let Some(rel) = path_str.strip_prefix(&chunks_prefix_str) else {
-            continue;
-        };
-        let Some((chunk_idx, pack_id)) = parse_pack_path(rel) else {
-            continue;
-        };
-
-        stats.known_packs += 1;
-
-        // A pack a live manifest names is kept, whichever disk's manifest it is: a disk forked from a snapshot disk names its packs in its
-        // own manifest, so deleting the snapshot disk never makes them dead (`pack_liveness::pack_verdict`).
-        if pack_liveness::pack_verdict(live_packs.contains(&(chunk_idx, pack_id)), false, false) == pack_liveness::Verdict::Keep {
-            // Definitely live — revive if previously marked dead
-            let key = pack_key(chunk_idx, pack_id);
-            if state.dead_packs.contains_key(&key) {
-                delta.revived_packs.push(key);
-            }
-        } else {
-            maybe_dead.insert((chunk_idx, pack_id));
-        }
-    }
-
-    // Drop the live set — no longer needed, free memory before pass 2.
-    drop(live_packs);
-
-    if maybe_dead.is_empty() {
-        stats.prefixes_scanned += 1;
-        return Ok((delta, stats));
-    }
-
-    info!(
-        maybe_dead = maybe_dead.len(),
-        "pass 1 complete, checking snapshot manifests"
-    );
-
-    // Pass 2: Check snapshot manifests 16-wide parallel.
-    // Each task: fetch → deserialize → return pack_ids.
-    // Consumer removes from maybe_dead, early-exits when empty.
-    // Any unrecoverable error aborts the prefix (delete nothing).
-    let snap_prefix_str = format!("{}/snapshots/", base);
-    let snap_prefix = ObjectPath::from(snap_prefix_str);
-
+/// Scan every snapshot manifest 16-wide, one at a time held; mark the listed packs each names. `false`: one could not be read.
+async fn scan_snapshots(
+    content_store: &ContentStore,
+    packs: &mut HashMap<(u32, PackId), ListedPack>,
+    stats: &mut GcStats,
+) -> bool {
+    let snap_prefix = ObjectPath::from(format!("{}/snapshots/", content_store.base_path()));
     let store = std::sync::Arc::clone(content_store.object_store());
-    let mut snap_results = content_store
+    let mut results = content_store
         .object_store()
         .list(Some(&snap_prefix))
         .map(move |result| {
             let store = std::sync::Arc::clone(&store);
             async move {
-                let path = result
-                    .map_err(|e| anyhow::anyhow!("failed to list snapshots: {}", e))?
-                    .location;
+                let path = result.map_err(|e| anyhow::anyhow!("failed to list snapshots: {}", e))?.location;
                 let response = match store.get(&path).await {
                     Ok(r) => r,
+                    // Deleted between the listing and the read.
                     Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                    Err(e) => {
-                        return Err(anyhow::anyhow!(
-                            "failed to fetch snapshot manifest {}: {}",
-                            path,
-                            e
-                        ));
-                    }
+                    Err(e) => return Err(anyhow::anyhow!("failed to fetch snapshot manifest {}: {}", path, e)),
                 };
-                let data = response.bytes().await.map_err(|e| {
-                    anyhow::anyhow!(
-                        "failed to read snapshot manifest {} bytes: {}",
-                        path,
-                        e
-                    )
-                })?;
-                let vm = VolumeManifest::deserialize(&data).map_err(|e| {
-                    anyhow::anyhow!("corrupt snapshot manifest {}: {}", path, e)
-                })?;
+                let data = response
+                    .bytes()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to read snapshot manifest {} bytes: {}", path, e))?;
+                let vm = VolumeManifest::deserialize(&data).map_err(|e| anyhow::anyhow!("corrupt snapshot manifest {}: {}", path, e))?;
                 Ok(Some(vm.all_pack_ids()))
             }
         })
         .buffer_unordered(16);
-
-    while let Some(result) = snap_results.next().await {
+    while let Some(result) = results.next().await {
         match result {
             Ok(Some(pack_ids)) => {
                 for id in pack_ids {
-                    maybe_dead.remove(&id);
+                    if let Some(listed) = packs.get_mut(&id) {
+                        listed.in_snapshot = true;
+                    }
                 }
                 stats.snapshots_checked += 1;
-                if maybe_dead.is_empty() {
-                    break; // All candidates accounted for, remaining futures dropped
-                }
             }
-            Ok(None) => {} // NotFound — snapshot deleted between list and get, skip
+            Ok(None) => {}
             Err(e) => {
-                warn!("{} — treating remaining maybe_dead as live", e);
-                stats.prefixes_scanned += 1;
-                return Ok((delta, stats));
+                warn!("{}", e);
+                return false;
             }
         }
     }
-    // Snapshot manifests are never held simultaneously — each task's
-    // HashSet is consumed and dropped on the consumer side.
-
-    // Whatever survives pass 2 is truly dead.
-    let now_ts = Utc::now().to_rfc3339();
-    stats.dead_found += maybe_dead.len();
-
-    let mut eligible: Vec<(u32, PackId)> = Vec::new();
-    for &(chunk_idx, pack_id) in &maybe_dead {
-        let key = pack_key(chunk_idx, pack_id);
-        let is_new = !state.dead_packs.contains_key(&key);
-        if is_new {
-            delta.newly_dead_packs.push((key, now_ts.clone()));
-        }
-
-        let grace_elapsed = state.is_pack_eligible(chunk_idx, pack_id, grace_period)
-            || (grace_period.is_zero() && is_new);
-        // Nothing live names this pack (pass 1 and pass 2): the kernel reclaims it once its grace period has elapsed.
-        if pack_liveness::pack_verdict(false, false, grace_elapsed) == pack_liveness::Verdict::Reclaim {
-            stats.eligible_for_deletion += 1;
-            if try_claim_delete_slot(budget) {
-                eligible.push((chunk_idx, pack_id));
-            }
-        }
-    }
-
-    // Delete eligible packs (already capped at max_deletes, parallel)
-    if dry_run {
-        for &(chunk_idx, pack_id) in &eligible {
-            info!(chunk_idx, pack_id, "would delete orphaned pack (dry-run)");
-        }
-        stats.packs_deleted += eligible.len();
-    } else {
-        let delete_results: Vec<((u32, PackId), Result<(), _>)> =
-            futures::stream::iter(eligible.iter().copied())
-                .map(|(chunk_idx, pack_id)| {
-                    let cs = &content_store;
-                    async move {
-                        let result = cs.delete_chunk_pack(chunk_idx, pack_id).await;
-                        ((chunk_idx, pack_id), result)
-                    }
-                })
-                .buffer_unordered(32)
-                .collect()
-                .await;
-
-        for ((chunk_idx, pack_id), result) in delete_results {
-            match result {
-                Ok(()) => {
-                    delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
-                    stats.packs_deleted += 1;
-                }
-                Err(e) => {
-                    warn!(chunk_idx, pack_id, error = %e, "failed to delete pack");
-                }
-            }
-        }
-    }
-
-    stats.prefixes_scanned += 1;
-    Ok((delta, stats))
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,6 +1817,8 @@ mod tests {
         inner: InMemory,
         /// S3 keys where get() should return a non-NotFound error.
         fault_keys: Mutex<HashSet<String>>,
+        /// Every key a get() asked for, in order.
+        gets: Mutex<Vec<String>>,
     }
 
     impl FaultyGetStore {
@@ -1791,6 +1826,7 @@ mod tests {
             Self {
                 inner: InMemory::new(),
                 fault_keys: Mutex::new(HashSet::new()),
+                gets: Mutex::new(Vec::new()),
             }
         }
 
@@ -1829,6 +1865,7 @@ mod tests {
             location: &ObjectPath,
             options: GetOptions,
         ) -> ObjectStoreResult<GetResult> {
+            self.gets.lock().unwrap().push(location.to_string());
             if self
                 .fault_keys
                 .lock()
@@ -1952,6 +1989,119 @@ mod tests {
             packs.contains(&(chunk_idx, pack_snap_only)),
             "snapshot-pinned pack must survive when snapshot read fails"
         );
+    }
+
+    // ---- Theorem G (kernels/src/gc_liveness.rs): each test calls the production path that calls the kernel fn, and is red under its mutant ----
+
+    fn one_block_pack(tag: u8) -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
+        vec![(crate::block::block_map::Blake3Hash([tag; 16]), 0u32, bytes::Bytes::from(vec![tag; 64]))]
+    }
+
+    /// G-1, the writer side: a collector's claim makes a dedup hit retry (`dedup_verdict`); red under `mut_g1_today`.
+    #[tokio::test]
+    async fn test_g1_a_claimed_pack_makes_a_dedup_hit_retry() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x1010101010101010;
+        cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096).await.unwrap();
+        assert_eq!(cs.claim_pack_slot(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Won);
+        assert_eq!(cs.claim_pack_slot(0, pack).await.unwrap(), gc_liveness::ClaimOutcome::Lost, "one claim wins");
+        let hit = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096).await;
+        assert!(
+            matches!(hit, Err(crate::block::content_store::ContentStoreError::PackClaimed { .. })),
+            "a dedup hit on a claimed pack must retry, got {hit:?}"
+        );
+        // The collector deletes the pack and its slot: the retry uploads it afresh, no slot.
+        cs.delete_chunk_pack(0, pack).await.unwrap();
+        cs.clear_pack_slot(0, pack).await.unwrap();
+        cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096).await.unwrap();
+        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Free);
+    }
+
+    /// G-1, the collector side: a ripe unnamed pack whose writer holds its slot is not deleted; the pass clears the slot and restarts the
+    /// grace (`gc_action` Restart); red under `mut_g1_today` through the writer test above and by the Verus theorem.
+    #[tokio::test]
+    async fn test_g1_a_dedup_hit_holds_a_ripe_pack_and_restarts_its_grace() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x2020202020202020;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        // The writer's upload finds the pack stored: it takes the slot.
+        cs.stream_chunk_pack(0, pack, one_block_pack(2), 4096).await.unwrap();
+        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Live);
+        let mut state = new_gc_state_for_test();
+        inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "a pack a writer holds is not deleted, ripe or not");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
+        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Free, "the pass clears the slot");
+        assert!(!state.is_pack_eligible(0, pack, Duration::from_secs(3600)), "and restarts the grace");
+        // Nothing names it and nobody holds it: once the grace passes, it goes.
+        inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(2));
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 1);
+        assert!(!list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
+        assert_eq!(cs.read_pack_slot(0, pack).await.unwrap(), Slot::Free, "the delete leaves no slot behind");
+    }
+
+    /// G-2: a pack a snapshot (no manifest) keeps loses its dead mark; red under `mut_g2_today`.
+    #[tokio::test]
+    async fn test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x3030303030303030;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        let mut snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        snap.append_pack(0, pack, None);
+        cs.put_snapshot("vm1", 1, snap.serialize().unwrap()).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0);
+        assert!(!state.dead_packs.contains_key(&pack_key(0, pack)), "a snapshot-kept pack's old mark is void");
+    }
+
+    /// G-4: a manifest that cannot be read keeps every pack of the prefix; red under `mut_g4_skip_unreadable`.
+    #[tokio::test]
+    async fn test_g4_a_manifest_that_cannot_be_read_keeps_every_pack() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x4040404040404040;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.append_pack(0, pack, None);
+        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        faulty.fail_on_get("test/exports/vm1/manifests/vm1");
+        let mut state = new_gc_state_for_test();
+        inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(0), 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "an unreadable manifest names nothing the collector may assume");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
+    }
+
+    /// G-3, the scan order: the pass reads every snapshot before any manifest; red under `mut_g3_manifests_first`.
+    #[tokio::test]
+    async fn test_g3_a_pass_reads_the_snapshots_before_the_manifests() {
+        use gc_liveness::Root;
+        assert_eq!(gc_liveness::scan_after(None), Some(Root::Snapshots));
+        assert_eq!(gc_liveness::scan_after(Some(Root::Snapshots)), Some(Root::Manifests));
+        assert_eq!(gc_liveness::scan_after(Some(Root::Manifests)), None);
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x5050505050505050;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.append_pack(0, pack, None);
+        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        cs.put_snapshot("vm1", 1, vm.serialize().unwrap()).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        let gets = faulty.gets.lock().unwrap().clone();
+        let snap = gets.iter().position(|k| k.contains("/snapshots/")).expect("the snapshot is read");
+        let manifest = gets.iter().position(|k| k.contains("/manifests/")).expect("the manifest is read");
+        assert!(snap < manifest, "snapshots first, manifests last: {gets:?}");
     }
 
     /// Verify that GC on a shared prefix cannot delete packs referenced by

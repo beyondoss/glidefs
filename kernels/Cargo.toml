@@ -101,6 +101,18 @@ mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
 
+# Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
+# A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
+mut_g1_today = []
+# Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
+mut_g2_today = []
+# A fork commits without re-reading its source.
+mut_g3_no_recheck = []
+# A pass scans the manifests before the snapshots.
+mut_g3_manifests_first = []
+# An unreadable root names nothing: the pass decides on an incomplete scan.
+mut_g4_skip_unreadable = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

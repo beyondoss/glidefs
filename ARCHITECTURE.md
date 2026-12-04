@@ -451,23 +451,7 @@ Step 3 is best-effort. If the versioned snapshot upload fails, the base manifest
 
 ### GC and Snapshot Packs
 
-After compaction, old pack_ids are removed from the live manifest via `replace_packs`. If a snapshot was taken before compaction, that snapshot's manifest still references the old pack_ids. GC handles this with a two-pass algorithm that keeps memory independent of snapshot count:
-
-```
-GC reconcile_prefix():
-  Pass 1a: Load live manifests/{name}        → live_packs via all_pack_ids()
-  Pass 1b: Stream .pack files from S3        → classify:
-           in live_packs? → revive if previously dead
-           not in live_packs? → maybe_dead set
-           drop(live_packs)                  ← free memory before pass 2
-
-  Pass 2:  Stream snapshot manifests one at a time:
-           for each: remove referenced packs from maybe_dead, then drop manifest
-           early exit if maybe_dead empties
-           if any snapshot fails to load → abort, delete nothing
-
-  Survivors in maybe_dead are truly dead → grace period check → delete
-```
+After compaction, old pack_ids are removed from the live manifest via `replace_packs`. If a snapshot was taken before compaction, that snapshot's manifest still references the old pack_ids. GC reads every snapshot, then every manifest, and decides each listed pack with `gc_liveness::gc_action` (see "Garbage Collection" below): a pack any snapshot or manifest names is kept and its dead mark voided.
 
 **Deleting a snapshot unpins its exclusive packs** — packs not referenced by any other snapshot or the current manifest become orphaned and eligible for GC after the grace period. Snapshot lifecycle is managed by the orchestrator, not GC.
 
@@ -626,40 +610,37 @@ CRC32 trailer detects torn writes. On recovery, replay stops at the first corrup
 
 Pack IDs are read directly from binary manifests via `VolumeManifest::all_pack_ids()` — no extra S3 fetches beyond the manifests themselves.
 
-Two-pass algorithm with memory independent of snapshot count:
+Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus): no pack is deleted while any manifest, snapshot, committed fork child or in-flight publish names it; a pack nothing names is reclaimed within its grace. Every decision below is a kernel fn the production path calls with runtime values.
 
 ```
-For each export prefix in S3 (16-wide parallel):
+For each export prefix in S3 (16-wide parallel), one pass:
 
-  Pass 1a — Build live set from live manifests only:
-    Load manifests/{name} → live_packs HashSet<(chunk_idx, pack_id)>
-    (bounded by current volume pack count, not snapshot count)
-
-  Pass 1b — Stream S3 pack list, classify against live set:
-    Stream chunks/{chunk_idx:04}/*.pack
-    In live_packs? → revive if previously marked dead in state file
-    Not in live_packs? → add to maybe_dead HashSet
-    drop(live_packs)  ← free memory before pass 2
-
-  Pass 2 — Stream snapshot manifests one at a time:
-    For each snapshots/{name}/{seq}:
-      Deserialize → remove referenced packs from maybe_dead → drop manifest
-      Early exit if maybe_dead empties
-      If any snapshot fails to load → abort prefix, delete nothing
-
-  Survivors in maybe_dead are truly dead:
-    Mark newly-dead with first-seen timestamp in state file
-    Check grace period eligibility
-    Delete up to max_deletes (32-wide parallel)
+  List   chunks/{chunk_idx:04}/: every *.pack (with its write time) and every *.pack.gc (arbitration slot)
+  Scan   in the order gc_liveness::scan_after gives: every snapshots/{name}/{seq}, then every manifests/{name}
+         each names listed packs; a root that cannot be read ends the scans and the pass is incomplete
+  Decide per pack with gc_liveness::gc_action(in_manifest, in_snapshot, complete, slot, marked, grace_elapsed):
+    Hold     (incomplete scan)            keep everything, change nothing
+    Keep     (named)                      clear its slot, void its dead mark (gc_liveness::revive: a snapshot-named pack too)
+    Mark     (unnamed, unmarked)          dead mark = pass start
+    Wait     (unnamed, mark younger than the grace at the pass's start)
+    Restart  (unnamed, a slot exists)     clear the slot, restart the grace from now
+    Claim    (unnamed, ripe, no slot)     create the slot `Claimed` (create-if-absent); only if that create won
+                                          (gc_liveness::delete_gate) delete the pack, then the slot
 ```
 
-**Memory**: O(live_manifest_packs + maybe_dead + max_deletes). Snapshot manifests are never held simultaneously — each is deserialized, used to shrink `maybe_dead`, and dropped. 1,000 snapshots use the same memory as 1.
+**The slot** (`{pack}.pack.gc`, `PutMode::Create`) arbitrates the collector's delete against a writer's dedup hit. A writer whose small-pack `PutMode::Create` returns `AlreadyExists`, and every multipart upload, creates the slot `Live` (one extra PUT, only on that path; a second `GET` only when the create lost) and proceeds when it won or finds `Live`; it finds `Claimed` and the flush fails (`ContentStoreError::PackClaimed`): the retry finds the pack gone and uploads it afresh (`gc_liveness::dedup_verdict`). The collector never claims a pack whose slot exists. A collector that dies after claiming leaves the slot `Claimed`; the next pass clears it (`Restart`) and the pack waits out a fresh grace.
 
-**Grace period**: Dead packs are not deleted immediately. GC records the first-seen-dead timestamp in a local JSON state file (`gc-state.json`). Packs are only eligible for deletion after the grace period (default 24h). This prevents races where a flush uploads a pack but the manifest hasn't been committed yet.
+**Dead marks** record the pass start and the write time of the pack object they were made of (`{ts}@{written}`): a pack written since (re-created after a delete, uploaded over) has no valid mark. Ripeness is read at the pass's start, so a publish that began before it has finished before the manifest scan reads (axiom `publish_within_grace`: a flush's manifest publish completes within the grace). Plain-timestamp marks (state files from before) count for any object. `--grace-period 0` is the operator's choice to drop that protection: unproven.
+
+**Forks** (`ExportRouter::create_export`): the fork reads its source (a snapshot, a base or a volume manifest, with its ETag), PUTs the child manifest, then HEADs the source; `gc_liveness::fork_verdict` commits only if the source is found at the version read, else the child manifest is deleted and the fork fails. With the scan order (snapshots first, manifests last) a child committed before the manifest scan is seen by it, and a source gone before the snapshot scan was gone before the recheck. This is one extra HEAD on every fork.
+
+**Memory**: O(listed packs) for the pass's pack table (flags per pack), plus one manifest per in-flight read; snapshots are read one at a time, 16-wide, and every snapshot is read each pass (no early exit: a kept snapshot-named pack must be seen to void its mark).
+
+**Grace period**: dead packs are not deleted at first sight. GC records the dead mark in a local JSON state file (`gc-state.json`); a pack is eligible only after the grace (default 24h) has passed since the mark at the pass's start.
 
 **Snapshot lifecycle**: GC never creates or deletes snapshots. Snapshot retention is the orchestrator's responsibility — `DELETE /api/exports/{name}/snapshots/{seq}`. Once a snapshot is deleted, its exclusive packs become orphaned and eligible for GC after the grace period.
 
-**Safety controls**: `--dry-run` reports without deleting. `--max-deletes` caps deletions per run (default 100,000). Corrupt or unreadable manifests cause the entire prefix to be skipped — no packs deleted when uncertain. (`cli/gc.rs`)
+**Safety controls**: `--dry-run` reports without deleting. `--max-deletes` caps deletions per run (default 100,000). Corrupt or unreadable manifests or snapshots make the pass incomplete: `gc_action` returns `Hold` for every pack — no packs deleted when uncertain. (`cli/gc.rs`)
 
 ## Background Subsystems
 
@@ -976,7 +957,7 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 
 | File | Purpose |
 |------|---------|
-| `cli/gc.rs` | GC: two-pass algorithm (live manifests → stream S3 → stream snapshots), grace period, max-delete cap |
+| `cli/gc.rs` | GC: list packs, scan snapshots then manifests, decide each pack with `gc_liveness::gc_action`, claim-then-delete through the pack's slot, grace period, max-delete cap |
 | `cli/bless.rs` | Base image preparation: raw disk / OCI → GLPK packs + GLVM manifest (ext4, or read-only EROFS with `--erofs`) |
 | `circuit_breaker.rs` | Lock-free S3 circuit breaker (`AtomicU64` packed state) |
 | `config.rs` | `Settings`, `ExportConfig`, `CacheConfig`, `StorageConfig` |

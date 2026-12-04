@@ -12,6 +12,8 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument};
 
+use glidefs_kernels::gc_liveness::{dedup_verdict, ClaimOutcome, DedupVerdict, Slot};
+
 use super::volume_manifest::VolumeManifest;
 use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_s3_key};
 
@@ -34,7 +36,14 @@ pub enum ContentStoreError {
 
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
+
+    #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
+    PackClaimed { chunk_idx: u32, pack_id: u64 },
 }
+
+const SLOT_LIVE: &[u8] = b"live";
+const SLOT_CLAIMED: &[u8] = b"claimed";
+
 
 /// An object the store returned from a GET, or acknowledged on a PUT, and nothing else: its field is private to this module and only
 /// [`ContentStore::get_manifest_object`], [`ContentStore::get_snapshot_object`], [`ContentStore::put_snapshot`]'s [`PutAcked`] and
@@ -44,11 +53,18 @@ pub enum ContentStoreError {
 #[derive(Clone, Debug)]
 pub struct StoreObject<T> {
     inner: T,
+    /// The ETag of the object as the store returned it (`None`: the store gave none, or the object was built from an index entry).
+    version: Option<String>,
 }
 
 impl<T> StoreObject<T> {
     pub fn get(&self) -> &T {
         &self.inner
+    }
+
+    /// The ETag the store returned with the object: what a fork compares its source against after it PUTs the child.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 }
 
@@ -57,6 +73,24 @@ pub struct PutAcked {
     pub etag: Option<String>,
     /// `None` only if the bytes just acknowledged do not decode (a manifest the store holds and a fork could not use).
     pub manifest: Option<StoreObject<Arc<VolumeManifest>>>,
+}
+
+/// What a fork copied its child manifest from.
+#[derive(Clone, Copy, Debug)]
+pub enum ForkSource<'a> {
+    Manifest(&'a str),
+    Snapshot(&'a str, u64),
+}
+
+/// The fork's verdict after its child manifest is PUT: `Commit` only when the source is still found at the version the fork read
+/// (`glidefs_kernels::gc_liveness::fork_verdict`). A source with no ETag on either side never matches: the fork fails closed.
+pub fn fork_source_verdict(
+    read_version: Option<&str>,
+    now: &Option<Option<String>>,
+) -> glidefs_kernels::gc_liveness::ForkVerdict {
+    let found = now.is_some();
+    let same = matches!((read_version, now), (Some(read), Some(Some(head))) if read == head.as_str());
+    glidefs_kernels::gc_liveness::fork_verdict(found, same)
 }
 
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
@@ -78,7 +112,7 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
         Ok(result) => {
             let data = result.bytes().await?;
             let v = serde_json::from_slice(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-            Ok(Some(StoreObject { inner: v }))
+            Ok(Some(StoreObject { inner: v, version: None }))
         }
         Err(object_store::Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
@@ -288,7 +322,7 @@ impl ContentStore {
         self.record_s3_result(&result);
         let put_result = result?;
         debug!(sequence, "uploaded snapshot manifest");
-        let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm) });
+        let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm), version: put_result.e_tag.clone() });
         Ok(PutAcked { etag: put_result.e_tag, manifest })
     }
 
@@ -298,10 +332,10 @@ impl ContentStore {
         name: &str,
         sequence: u64,
     ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
-        match self.get_snapshot(name, sequence).await? {
-            Some(data) => {
+        match self.get_snapshot_versioned(name, sequence).await? {
+            Some((data, version)) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject { inner: Arc::new(vm) }))
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
@@ -310,9 +344,9 @@ impl ContentStore {
     /// GET a volume or base manifest as the object the store returned. None if not found.
     pub async fn get_manifest_object(&self, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         match self.get_manifest(name).await? {
-            Some((data, _etag)) => {
+            Some((data, version)) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject { inner: Arc::new(vm) }))
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
@@ -325,6 +359,15 @@ impl ContentStore {
         name: &str,
         sequence: u64,
     ) -> Result<Option<Vec<u8>>, ContentStoreError> {
+        Ok(self.get_snapshot_versioned(name, sequence).await?.map(|(bytes, _)| bytes))
+    }
+
+    /// Download a versioned snapshot manifest and its ETag. None if not found.
+    async fn get_snapshot_versioned(
+        &self,
+        name: &str,
+        sequence: u64,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
@@ -332,9 +375,26 @@ impl ContentStore {
         self.record_s3_result(&result);
         match result {
             Ok(response) => {
+                let etag = response.meta.e_tag.clone();
                 let bytes = response.bytes().await?;
-                Ok(Some(bytes.to_vec()))
+                Ok(Some((bytes.to_vec(), etag)))
             }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
+    pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
+        self.check_circuit()?;
+        let key = match source {
+            ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
+            ForkSource::Snapshot(name, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)),
+        };
+        let result = self.object_store.head(&ObjectPath::from(key)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(meta) => Ok(Some(meta.e_tag)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -1003,11 +1063,13 @@ impl ContentStore {
                     debug!("uploaded chunk pack (single PUT)");
                 }
                 Err(object_store::Error::AlreadyExists { .. }) => {
-                    // Content-addressed dedup: identical pack already in S3.
+                    // Content-addressed dedup: identical pack already in S3. The collector may have marked it dead long ago: hold it
+                    // through the arbitration slot until our manifest names it (`gc_liveness::dedup_verdict`).
                     debug!("chunk pack already exists (dedup hit)");
                     if let Some(cb) = &self.circuit_breaker {
                         cb.record_success();
                     }
+                    self.hold_pack_for_publish(chunk_idx, pack_id).await?;
                 }
                 Err(_) => {
                     self.record_s3_result(&result);
@@ -1022,6 +1084,8 @@ impl ContentStore {
             // limit — the pack can't fan out into unbounded connections.
             use super::pack::{BoundedMultipart, stream_pack_to_writer};
 
+            // A multipart upload overwrites whatever is there and cannot tell a dedup hit: it always holds the pack through the slot.
+            self.hold_pack_for_publish(chunk_idx, pack_id).await?;
             let upload = self
                 .object_store
                 .put_multipart_opts(&path, PutMultipartOptions::default())
@@ -1148,6 +1212,70 @@ impl ContentStore {
         })?;
 
         Ok(index.entries)
+    }
+
+    /// The pack's arbitration slot: `{pack}.pack.gc` (see `glidefs_kernels::gc_liveness`).
+    fn pack_slot_path(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> ObjectPath {
+        ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack.gc", self.base_path, chunk_idx, pack_id))
+    }
+
+    /// Create the slot with `body` if absent. `true`: this call created it.
+    async fn create_pack_slot(&self, chunk_idx: u32, pack_id: super::pack::PackId, body: &'static [u8]) -> Result<bool, ContentStoreError> {
+        let result = self
+            .object_store
+            .put_opts(&self.pack_slot_path(chunk_idx, pack_id), PutPayload::from_static(body), PutOptions::from(PutMode::Create))
+            .await;
+        match &result {
+            Ok(_) => {
+                self.record_s3_result(&result);
+                Ok(true)
+            }
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                if let Some(cb) = &self.circuit_breaker {
+                    cb.record_success();
+                }
+                Ok(false)
+            }
+            Err(_) => {
+                self.record_s3_result(&result);
+                result?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// The slot's content: absent is `Free`; anything but `live` reads as `Claimed` (the safe reading).
+    pub async fn read_pack_slot(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Slot, ContentStoreError> {
+        match self.object_store.get(&self.pack_slot_path(chunk_idx, pack_id)).await {
+            Ok(r) => Ok(if r.bytes().await?.as_ref() == SLOT_LIVE { Slot::Live } else { Slot::Claimed }),
+            Err(object_store::Error::NotFound { .. }) => Ok(Slot::Free),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Delete the slot (idempotent).
+    pub async fn clear_pack_slot(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<(), ContentStoreError> {
+        match self.object_store.delete(&self.pack_slot_path(chunk_idx, pack_id)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The collector's claim: create the slot `Claimed` if absent. `Won` only if this call created it.
+    pub async fn claim_pack_slot(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<ClaimOutcome, ContentStoreError> {
+        self.check_circuit()?;
+        Ok(if self.create_pack_slot(chunk_idx, pack_id, SLOT_CLAIMED).await? { ClaimOutcome::Won } else { ClaimOutcome::Lost })
+    }
+
+    /// A writer whose upload found the pack stored (or is about to upload over it): create the slot `Live`, or read what is there. The pack
+    /// stays until the writer's manifest names it, or the flush fails (`PackClaimed`) and its retry uploads the pack afresh.
+    async fn hold_pack_for_publish(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<(), ContentStoreError> {
+        let won = self.create_pack_slot(chunk_idx, pack_id, SLOT_LIVE).await?;
+        let observed = if won { None } else { Some(self.read_pack_slot(chunk_idx, pack_id).await?) };
+        match dedup_verdict(won, observed) {
+            DedupVerdict::Proceed => Ok(()),
+            DedupVerdict::Retry => Err(ContentStoreError::PackClaimed { chunk_idx, pack_id }),
+        }
     }
 
     /// Delete a chunk pack from S3 (idempotent).
@@ -1392,6 +1520,38 @@ mod tests {
     /// trailer via `WriteMultipart`. This test verifies that `get_pack_index`
     /// can parse the footer and that `get_chunk_block` returns data that
     /// decompresses to the original block content.
+    /// G-3: a fork commits only if its source is still found at the version it read (`gc_liveness::fork_verdict`); red under
+    /// `mut_g3_no_recheck`.
+    #[tokio::test]
+    async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
+        use glidefs_kernels::gc_liveness::ForkVerdict;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
+        let vm = VolumeManifest::new(1024 * 1024, 4096);
+        cs.put_manifest("src", vm.serialize().unwrap(), None).await.unwrap();
+        cs.put_snapshot("src", 1, vm.serialize().unwrap()).await.unwrap();
+        for source in [ForkSource::Manifest("src"), ForkSource::Snapshot("src", 1)] {
+            let read = match source {
+                ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
+                ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
+            };
+            let head = cs.head_fork_source(source).await.unwrap();
+            assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Commit, "{source:?} unchanged");
+        }
+        // The manifest is rewritten after the fork read it: the version differs.
+        let read = cs.get_manifest_object("src").await.unwrap().unwrap();
+        let mut changed = VolumeManifest::new(1024 * 1024, 4096);
+        changed.append_pack(0, 0xAB, None);
+        cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a rewritten source");
+        // The snapshot is deleted after the fork read it: not found.
+        let read = cs.get_snapshot_object("src", 1).await.unwrap().unwrap();
+        store.delete(&ObjectPath::from(format!("test/exports/p/{}", snapshot_s3_key("src", 1)))).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Snapshot("src", 1)).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a vanished source");
+    }
+
     #[tokio::test]
     async fn test_stream_chunk_pack_round_trip() {
         use crate::block::block_map::{blake3_128, lz4_compress, lz4_decompress};

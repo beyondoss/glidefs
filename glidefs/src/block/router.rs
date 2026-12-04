@@ -5,7 +5,8 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, StoreObject, fork_entry, fork_manifest, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_verdict, get_json_object};
+use glidefs_kernels::gc_liveness::ForkVerdict;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
 use crate::block::pack_index_cache::PackIndexCache;
@@ -1724,6 +1725,8 @@ impl ExportRouter {
                     }
                 }
             };
+            // What the fork read, for its recheck after the child manifest is PUT.
+            let source_version = source.version().map(str::to_owned);
             let fork_vm = fork_manifest(source);
             t_manifest_fetch_ms = t_manifest.elapsed().as_millis();
 
@@ -1783,6 +1786,27 @@ impl ExportRouter {
             let etag = content_store
                 .put_manifest(&name, manifest_bytes, None)
                 .await?;
+            // The collector scans the snapshots, then the manifests: a child manifest in the store before its source goes is seen by the
+            // manifest scan. The fork commits only if its source is still found at the version it read; else the child is deleted and
+            // the fork fails (`gc_liveness::fork_verdict`).
+            let fork_source = match snapshot_sequence {
+                Some(seq) => ForkSource::Snapshot(manifest_name, seq),
+                None => ForkSource::Manifest(manifest_name),
+            };
+            let recheck = match content_store.head_fork_source(fork_source).await {
+                Ok(head) => head,
+                Err(e) => {
+                    let _ = content_store.delete_manifest(&self.db_path, &name).await;
+                    return Err(e.into());
+                }
+            };
+            if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback {
+                content_store.delete_manifest(&self.db_path, &name).await?;
+                return Err(RouterError::Manifest(format!(
+                    "fork source '{}' changed or vanished while '{}' was created from it",
+                    manifest_name, name
+                )));
+            }
             *cache.inner.manifest_etag.lock() = etag;
 
             info!("Export '{}' created from manifest (fork)", name);
