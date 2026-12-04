@@ -818,7 +818,26 @@ impl WriteCache<Active> {
     /// sub-block write targets a NOT_PRESENT block, the handler fetches
     /// the complete block via this method, overlays the sub-block data,
     /// and writes the full block to avoid sparse holes.
+    ///
+    /// The fetch takes the block's materialization claim and is the claim's next kernel step (`MaterializationClaim::advance`,
+    /// `glidefs_kernels::preimage::mat_step`: claim, then fetch, then land; red under `mut_x9_fetch_before_claim`): a pre-image is fetched only
+    /// under the claim that pins the block, so it cannot go stale before it lands.
     pub async fn resolve_block_for_backfill(
+        &self,
+        claim: &super::flush::MaterializationClaim<'_>,
+        clean_cache: &dyn BlockCache,
+        pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
+        volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
+        content_store: &ContentStore,
+        metrics: Option<&super::super::metrics::ExportMetrics>,
+    ) -> Result<Bytes, CacheError> {
+        claim.advance(glidefs_kernels::preimage::MEv::Fetch)?;
+        self.resolve_block(claim.block_idx(), clean_cache, pack_index_cache, volume_manifest, content_store, metrics).await
+    }
+
+    /// Test-only: resolve a block with no claim, to probe what a read of a CLEAN or DIRTY block returns.
+    #[cfg(feature = "test-utils")]
+    pub async fn resolve_block_unclaimed(
         &self,
         block_index: usize,
         clean_cache: &dyn BlockCache,

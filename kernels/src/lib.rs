@@ -26,6 +26,7 @@ pub mod oci_layer;
 pub mod handoff_phase;
 pub mod flushing_file;
 pub mod pack_liveness;
+pub mod preimage;
 pub mod promote_base;
 pub mod purge_gate;
 pub mod purge_tally;

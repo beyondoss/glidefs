@@ -3003,6 +3003,7 @@ async fn write_materialized_aborts_on_stolen_claim() {
 
     // Our stale pre-image must NOT land.
     let stale = vec![0x11_u8; block_size];
+    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
     let landed = h.cache.write_materialized(0, &stale, &claim).unwrap();
     assert!(!landed, "write_materialized must abort on a stolen claim");
     drop(claim);
@@ -3020,6 +3021,7 @@ async fn write_materialized_aborts_on_stolen_claim() {
         .cache
         .claim_block_for_materialization_leaked(1)
         .expect("claim should win on a NOT_PRESENT block");
+    claim2.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
     let landed = h
         .cache
         .write_materialized(block_size as u64, &vec![0x22_u8; block_size], &claim2)
@@ -3070,6 +3072,7 @@ async fn write_materialized_aborts_when_block_was_reclaimed() {
 
     // M's fetch finally completes. Its pre-image is stale — it must not land.
     let stale = vec![0x11_u8; block_size];
+    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
     let landed = h.cache.write_materialized(0, &stale, &claim).unwrap();
     assert!(
         !landed,
@@ -4544,6 +4547,7 @@ async fn plain_writer_takes_over_a_stale_materialization_claim() {
 
     // The fetch finishes: its commit aborts (taken over) and dropping the
     // claim must not release anyone else's claim.
+    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
     let landed = h
         .cache
         .write_materialized(0, &vec![0u8; block_size], &claim)
@@ -4687,9 +4691,9 @@ async fn every_move_of_a_block_keeps_the_counters_equal_the_phases() {
     assert!(cache.inner.requeue_syncing(1));
     agree("a requeue");
     assert!(cache.inner.transition_dirty_to_syncing(1));
-    assert!(cache.inner.evict_synced(1, true));
+    assert!({ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
     agree("a covered eviction");
-    assert!(!cache.inner.evict_synced(1, true));
+    assert!(!{ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
     agree("a refused eviction");
 }
 
@@ -4937,7 +4941,7 @@ async fn test_an_absent_flushing_file_does_not_mean_the_flush_completed() {
     cache.inner.save_metadata().unwrap();
     assert!(cache.inner.transition_dirty_to_syncing(0));
     assert!(cache.inner.transition_dirty_to_syncing(1));
-    assert!(cache.inner.evict_synced(1, true));
+    assert!({ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
     cache.inner.save_metadata().unwrap();
     // The successor's map (loaded at warming) is stale for block 1: SYNCING again.
     cache.inner.state_map.cas(1, SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING).unwrap();
@@ -5268,4 +5272,26 @@ async fn test_a_failed_append_leaves_the_obligation_standing() {
         SparseBlockState::DIRTY,
         "block 5's acknowledged, flushed write has no WAL record: recovery reads it from the store"
     );
+}
+
+
+/// Red under `mut_x9_fetch_before_claim`: a materialization is claim, then fetch under the claim, then land; the claim applies `preimage::mat_step`
+/// at each, and a step out of order is refused.
+#[tokio::test]
+async fn a_materialization_takes_its_steps_in_the_kernels_order() {
+    use glidefs_kernels::preimage::{Aph, MEv};
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+    let claim = h.cache.claim_block_for_materialization_leaked(0).unwrap();
+    // Taking the claim was the first step: a land before the fetch is refused, and so is a second claim.
+    assert!(matches!(claim.advance(MEv::Land), Err(CacheError::MaterializationOrder)));
+    assert!(matches!(claim.advance(MEv::Claim), Err(CacheError::MaterializationOrder)));
+    claim.advance(MEv::Fetch).unwrap();
+    assert!(matches!(claim.advance(MEv::Fetch), Err(CacheError::MaterializationOrder)));
+    // A fetch with no claim (the ABA: the pre-image could go stale before the block is pinned) is refused.
+    claim.set_phase_for_test(Aph::Idle);
+    assert!(matches!(claim.advance(MEv::Fetch), Err(CacheError::MaterializationOrder)), "a fetch needs the claim");
+    claim.set_phase_for_test(Aph::Fetched);
+    assert!(matches!(claim.advance(MEv::Claim), Err(CacheError::MaterializationOrder)), "a claim after the fetch pins a stale pre-image");
+    claim.advance(MEv::Land).unwrap();
 }

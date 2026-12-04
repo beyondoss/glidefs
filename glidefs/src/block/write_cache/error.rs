@@ -66,6 +66,9 @@ pub enum CacheError {
     #[error("flush could not rotate (an earlier flushing file is in the way); not publishing")]
     FlushBlocked,
 
+    #[error("a materialization step was taken out of order")]
+    MaterializationOrder,
+
     #[error("Block evicted during flush — retry with backfill")]
     BlockEvicted,
 

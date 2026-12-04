@@ -251,10 +251,12 @@ pub struct BlockHandler {
     /// i.e. multiple `backfill_and_write` calls run on the same block at once.
     /// Without serialization, two backfill→merge→write sequences to the same
     /// block race: each reads/reconstructs the full block and writes it, and the
-    /// later pwrite clobbers the other's pages (a data-loss class proven by the
-    /// stateright model — `stateright-model/src/faithful.rs`). Holding the
+    /// later pwrite clobbers the other's pages (a data-loss class the
+    /// stateright model — `stateright-model/src/faithful.rs` — found). Holding the
     /// block's shard lock across the whole read-modify-write serializes
-    /// same-block writes while leaving DIFFERENT-block writes fully parallel
+    /// same-block writes (`write_guard::thm_x_two_writers_inside_a_block_are_one`)
+    /// without a wait cycle (`thm_x_no_wait_cycle`: shards are taken lowest first,
+    /// `write_guard::next_shard`) while leaving DIFFERENT-block writes fully parallel
     /// (sharded by block index). The shard count >> queue count, so collisions
     /// between unrelated blocks are rare.
     block_write_locks: Box<[tokio::sync::Mutex<()>]>,
@@ -565,9 +567,9 @@ impl BlockHandler {
                 // parks the sibling's backfill until our commit transitions
                 // the block CLEAN→DIRTY — its present-check then skips the
                 // stale pwrite entirely. Losing the claim sends us back to
-                // the CLEAN-wait. (Found by the stateright faithful model:
-                // a full-block writer racing a claim-first sub-block
-                // backfill rolled the block back to the stale S3 image.)
+                // the CLEAN-wait. (A full-block writer racing a claim-first
+                // sub-block backfill rolled the block back to the stale S3 image;
+                // `preimage::thm_x_a_stale_preimage_never_lands` holds it now.)
                 let block_start = block * block_size_u64;
                 let zero_start = offset.max(block_start);
                 let zero_end = (offset + len).min(block_start + block_size_u64);
@@ -605,7 +607,7 @@ impl BlockHandler {
             };
             // Fetch prior data from S3 while holding the claim.
             let block_data = match self.cache.resolve_block_for_backfill(
-                idx,
+                &claim,
                 self.clean_cache.as_ref(),
                 &self.pack_index_cache,
                 &self.volume_manifest,
@@ -817,8 +819,7 @@ impl BlockHandler {
                     // nothing else orders that pwrite against ours (stale
                     // image clobbers our committed data). Losing the CAS
                     // re-enters the retry loop, whose CLEAN-wait parks until
-                    // the claim holder commits. (Found by the stateright
-                    // faithful model.)
+                    // the claim holder commits. (`preimage::thm_x_a_stale_preimage_never_lands`.)
                     // The set gives the block back on an error return or a dropped future; after the write
                     // it is DIRTY and the release is a no-op.
                     let mut claims = self.cache.claim_set();
@@ -868,7 +869,7 @@ impl BlockHandler {
 
                 // Fetch prior data from S3 while holding the claim.
                 let prior = match self.cache.resolve_block_for_backfill(
-                    idx,
+                    &claim,
                     self.clean_cache.as_ref(),
                     &self.pack_index_cache,
                     &self.volume_manifest,
@@ -1115,23 +1116,23 @@ impl BlockHandler {
 
     /// Acquire the per-block write locks covering `[start_block, end_block]`.
     ///
-    /// Shards are acquired in ascending order so two writers whose ranges share
+    /// Shards are acquired in ascending order (`write_guard::next_shard`) so two writers whose ranges share
     /// a block serialize on that block's shard without any lock-ordering
-    /// deadlock. Single-block writes (the ublk common case) take exactly one
+    /// deadlock (`thm_x_no_wait_cycle`). Single-block writes (the ublk common case) take exactly one
     /// lock. The guards must be held across the entire read-modify-write.
     async fn lock_write_range(
         &self,
         start_block: u64,
         end_block: u64,
     ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
-        let mut shards: Vec<usize> = (start_block..=end_block)
-            .map(|b| glidefs_kernels::write_guard::shard_of(b, WRITE_LOCK_SHARDS))
-            .collect();
-        shards.sort_unstable();
-        shards.dedup();
-        let mut guards = Vec::with_capacity(shards.len());
-        for shard in shards {
+        // The proven order (`write_guard::next_shard`): the range's shards, lowest first, each once, with no allocation or sort. Every writer
+        // takes shards in ascending order, so no wait cycle exists (`thm_x_no_wait_cycle`).
+        let blocks = end_block - start_block + 1;
+        let mut guards = Vec::with_capacity(blocks.min(WRITE_LOCK_SHARDS as u64) as usize);
+        let mut from = 0;
+        while let Some(shard) = glidefs_kernels::write_guard::next_shard(start_block, end_block, WRITE_LOCK_SHARDS, from) {
             guards.push(self.block_write_locks[shard].lock().await);
+            from = shard + 1;
         }
         guards
     }
@@ -1157,7 +1158,7 @@ impl BlockHandler {
         // read-modify-write. ublk dispatches one guest's sub-block writes to a
         // single block across multiple queues concurrently; without this lock
         // two backfill→merge→write sequences race and clobber each other's pages
-        // (stateright-verified — stateright-model/src/faithful.rs). Different
+        // (`write_guard::thm_x_two_writers_inside_a_block_are_one`; the stateright model, `stateright-model/src/faithful.rs`, found it). Different
         // blocks hash to different shards and stay parallel. Held to end of write.
         //
         // Bypassed under `backfill_sync`: those tests deliberately pause a writer
@@ -1970,14 +1971,37 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_range_past_the_lock_array_locks_shards_of_the_array() {
         let (handler, _temp) = test_handler().await;
-        let guards = handler.lock_write_range(5000, 5002).await;
+        // Bounded: a lock order that retakes a shard it holds would wait on itself; that fails the test instead of hanging it.
+        let deadline = std::time::Duration::from_secs(5);
+        let guards = tokio::time::timeout(deadline, handler.lock_write_range(5000, 5002)).await.expect("lock_write_range deadlocked on itself");
         assert_eq!(guards.len(), 3);
         drop(guards);
         // A range that wraps the array locks both of its shards, in ascending order, and one block locks one shard.
-        let guards = handler.lock_write_range(WRITE_LOCK_SHARDS as u64 - 1, WRITE_LOCK_SHARDS as u64).await;
+        let guards = tokio::time::timeout(deadline, handler.lock_write_range(WRITE_LOCK_SHARDS as u64 - 1, WRITE_LOCK_SHARDS as u64))
+            .await
+            .expect("lock_write_range deadlocked on itself");
         assert_eq!(guards.len(), 2);
         drop(guards);
         assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
+    }
+
+    /// Red under `mut_x8_block_order`: a writer takes its shards lowest first, so one waiting on its lowest shard holds none of the higher ones (a
+    /// writer whose range wraps the array and one that covers it cannot each hold what the other waits for).
+    #[tokio::test]
+    async fn a_writer_waiting_on_its_lowest_shard_holds_no_higher_one() {
+        let (handler, _temp) = test_handler().await;
+        let handler = Arc::new(handler);
+        let top = WRITE_LOCK_SHARDS as u64 - 1;
+        // Another writer holds shard 0; this one's range (the last block, then the first block of the next lap) needs shards 0 and `top`.
+        let held = handler.block_write_locks[0].lock().await;
+        let h = handler.clone();
+        let waiter = tokio::spawn(async move { h.lock_write_range(top, top + 1).await.len() });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the waiter needs shard 0");
+        let free = handler.block_write_locks[top as usize].try_lock().is_ok();
+        assert!(free, "a writer waiting on shard 0 must not hold shard {top}");
+        drop(held);
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("the waiter never got its shards").unwrap(), 2);
     }
 
     #[tokio::test]

@@ -139,6 +139,8 @@ impl WriteCache<Active> {
         let Some(end) = self.admit_write(offset, data.len() as u64)? else {
             return Ok(true);
         };
+        // The landing is the last step of the materialization: only after its fetch (`preimage::mat_step`).
+        claim.advance(glidefs_kernels::preimage::MEv::Land)?;
         let block_size = self.inner.config.block_size as u64;
         let start_block = offset / block_size;
         let end_block = (end - 1) / block_size;
