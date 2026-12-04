@@ -6,8 +6,8 @@
 //!   gets a fresh live token; a guest write that makes the block present invalidates the token (the slot stays held); a release removes the
 //!   slot only when the token is its own; a steal replaces a materialization's token. Production's map applies exactly the slot this returns.
 //! * [`slot_live`]: whether a token is the slot's live one (`with_claim`).
-//! * [`mat_step`]: the order of one materialization, claim then fetch then land (`MaterializationClaim`: the fetch takes the claim, so the
-//!   order is the types'; this table is the one the model takes).
+//! * [`mat_step`]: the order of one materialization, claim then fetch then land (`MaterializationClaim::advance` applies it at the claim, at the
+//!   fetch under it and at the landing, and refuses a step out of order; the model takes the same table).
 //! * The model ([`Sys`], [`step`]): any number of blocks and actors (each a full-block write or a sub-block write that materializes first), the
 //!   guest write's gate entry, data landing and commit, and the flush's rotation, upload, eviction and finish. `step` calls `claim_after_spec`
 //!   for every slot change, `preimage_lands_spec` for every landing decision, `mat_step_spec` for every materialization phase and
@@ -17,6 +17,8 @@
 //! * AX-rwlock: the data-file write lock is granted only when no read-lock holder remains, and a holder releases. A writer holds the read lock
 //!   from its gate entry to its commit; a pre-image's landing (`write_materialized`), the flush's rotation and its eviction batch each hold the
 //!   write lock, so each is enabled only with every writer outside the gate.
+//! * FA-rwlock-fair: once a write lock waits (a landing, a rotation, an eviction batch), no new writer enters the gate.
+//! * FA-writer-progress: a writer inside the gate takes its next step.
 //! * AX-token-width: a claim token (a `fetch_add` of one) does not wrap.
 //!
 //! Theorems (no bound on blocks, actors or events):
@@ -29,7 +31,8 @@
 //! a promote that is not one atomic step; a write here is one version of a whole block, and its promote is atomic, so an eviction under a writer
 //! is not observable and `Evict`'s gate on `quiet` (the production `Drained` token) is an enabling condition, not a theorem.
 //!
-//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_x9_fetch_before_claim` (a fetch is admitted before the claim),
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_x9_fetch_before_claim` (a fetch is admitted before the claim; glidefs
+//! `write_cache::tests::a_materialization_takes_its_steps_in_the_kernels_order`),
 //! `mut_x4_preimage_ignores_token` (see `write_guard`).
 
 #[cfg_attr(not(verus_only), allow(unused_imports))]
@@ -762,17 +765,164 @@ pub proof fn thm_x_a_stale_preimage_never_lands(s: Sys, i: int)
     assert(content(s, x.b) == (s.s3)(x.b));
 }
 
-/// LIVENESS of the gate waits (the landing, the rotation, the eviction): a writer inside has a step that takes it toward the exit, so, once no
-/// new writer enters (AX-rwlock's writer preference, FA-rwlock-fair) and every inside writer steps (FA-writer-progress), the gate empties.
-pub proof fn lemma_x_a_a_writer_inside_has_an_enabled_step_toward_the_exit(s: Sys, i: int)
-    requires
-        inside((s.a)(i).ph),
-    ensures
-        (s.a)(i).ph == Aph::In ==> enabled(s, Ev::WLand { i }),
-        (s.a)(i).ph == Aph::Landed ==> enabled(s, Ev::Commit { i }),
-        (s.a)(i).ph == Aph::In ==> (step(s, Ev::WLand { i }).a)(i).ph == Aph::Landed,
-        (s.a)(i).ph == Aph::Landed ==> (step(s, Ev::Commit { i }).a)(i).ph == Aph::Idle,
+/// Steps a writer inside the gate still has to take to leave it.
+pub open spec fn steps_left(p: Aph) -> nat {
+    match p {
+        Aph::In => 2,
+        Aph::Landed => 1,
+        _ => 0,
+    }
+}
+
+/// The steps the writers `ws` still have to take.
+pub open spec fn remaining(s: Sys, ws: Seq<int>) -> nat
+    decreases ws.len(),
 {
+    if ws.len() == 0 {
+        0
+    } else {
+        steps_left((s.a)(ws[0]).ph) + remaining(s, ws.drop_first())
+    }
+}
+
+/// `ws` lists, once each, every writer inside the gate.
+pub open spec fn lists_the_inside(s: Sys, ws: Seq<int>) -> bool {
+    ws.no_duplicates() && forall|i: int| inside(#[trigger] (s.a)(i).ph) ==> ws.contains(i)
+}
+
+/// A writer's step that leaves every other actor as it was lowers `remaining` by what that writer gave up.
+proof fn lemma_remaining_after_a_writer_step(s: Sys, t: Sys, ws: Seq<int>, i: int)
+    requires
+        ws.no_duplicates(),
+        ws.contains(i),
+        forall|j: int| j != i ==> (#[trigger] (t.a)(j)) == (s.a)(j),
+    ensures
+        remaining(t, ws) + steps_left((s.a)(i).ph) == remaining(s, ws) + steps_left((t.a)(i).ph),
+    decreases ws.len(),
+{
+    if ws[0] == i {
+        assert forall|j: int| ws.drop_first().contains(j) implies j != i by {
+            assert(ws.no_duplicates());
+        }
+        lemma_remaining_unchanged(s, t, ws.drop_first());
+    } else {
+        lemma_drop_contains(ws, i);
+        assert(ws.drop_first().no_duplicates());
+        lemma_remaining_after_a_writer_step(s, t, ws.drop_first(), i);
+        assert((t.a)(ws[0]) == (s.a)(ws[0]));
+    }
+}
+
+proof fn lemma_remaining_unchanged(s: Sys, t: Sys, ws: Seq<int>)
+    requires
+        forall|j: int| ws.contains(j) ==> (#[trigger] (t.a)(j)) == (s.a)(j),
+    ensures
+        remaining(t, ws) == remaining(s, ws),
+    decreases ws.len(),
+{
+    if ws.len() > 0 {
+        assert(ws.contains(ws[0]));
+        assert forall|j: int| ws.drop_first().contains(j) implies (t.a)(j) == (s.a)(j) by {
+            assert(ws.contains(j));
+        }
+        lemma_remaining_unchanged(s, t, ws.drop_first());
+    }
+}
+
+/// LIVENESS of the gate waits (the landing, the rotation, the eviction), a ranking. Premises: FA-rwlock-fair (once a write lock waits, no new
+/// writer enters, so the writers inside are `ws`, fixed) and FA-writer-progress (a writer inside takes its next step). Then:
+/// * the gate is empty exactly when `remaining` is zero;
+/// * while it is not, some writer inside has an enabled step, and every such step strictly lowers `remaining`, by one, and changes no other
+///   writer; so after at most `remaining` fair steps the gate is empty and the waiting write lock is granted.
+pub proof fn lemma_x_a_the_gate_empties_in_remaining_steps(s: Sys, ws: Seq<int>)
+    requires
+        lists_the_inside(s, ws),
+    ensures
+        remaining(s, ws) == 0 <==> quiet(s),
+        remaining(s, ws) > 0 ==> exists|i: int| ws.contains(i) && (enabled(s, Ev::WLand { i }) || enabled(s, Ev::Commit { i })),
+        forall|i: int| ws.contains(i) && (enabled(s, Ev::WLand { i }) || enabled(s, Ev::Commit { i })) ==> {
+            let e = if enabled(s, Ev::WLand { i }) { Ev::WLand { i } } else { Ev::Commit { i } };
+            remaining(step(s, e), ws) + 1 == remaining(s, ws)
+        },
+{
+    lemma_remaining_zero_iff_quiet(s, ws);
+    if remaining(s, ws) > 0 {
+        lemma_some_writer_has_steps(s, ws);
+    }
+    assert forall|i: int| ws.contains(i) && (enabled(s, Ev::WLand { i }) || enabled(s, Ev::Commit { i })) implies {
+        let e = if enabled(s, Ev::WLand { i }) { Ev::WLand { i } } else { Ev::Commit { i } };
+        remaining(step(s, e), ws) + 1 == remaining(s, ws)
+    } by {
+        let e = if enabled(s, Ev::WLand { i }) { Ev::WLand { i } } else { Ev::Commit { i } };
+        let t = step(s, e);
+        assert forall|j: int| j != i implies (#[trigger] (t.a)(j)) == (s.a)(j) by {}
+        lemma_remaining_after_a_writer_step(s, t, ws, i);
+    }
+}
+
+proof fn lemma_remaining_zero_iff_quiet(s: Sys, ws: Seq<int>)
+    requires
+        lists_the_inside(s, ws),
+    ensures
+        remaining(s, ws) == 0 <==> quiet(s),
+{
+    lemma_rem_sum_zero(s, ws);
+    if quiet(s) {
+        assert forall|i: int| ws.contains(i) implies !inside((s.a)(i).ph) by {}
+    }
+    if remaining(s, ws) == 0 {
+        assert forall|i: int| !inside(#[trigger] (s.a)(i).ph) by {
+            if inside((s.a)(i).ph) { assert(ws.contains(i)); }
+        }
+    }
+}
+
+proof fn lemma_drop_contains(ws: Seq<int>, i: int)
+    requires
+        ws.contains(i),
+        ws[0] != i,
+    ensures
+        ws.drop_first().contains(i),
+{
+    let k = choose|k: int| 0 <= k < ws.len() && ws[k] == i;
+    assert(k > 0);
+    assert(ws.drop_first()[k - 1] == i);
+}
+
+/// The sum over `ws` is zero iff no writer of `ws` is inside.
+proof fn lemma_rem_sum_zero(s: Sys, ws: Seq<int>)
+    ensures
+        (remaining(s, ws) == 0) <==> (forall|i: int| ws.contains(i) ==> !inside((s.a)(i).ph)),
+    decreases ws.len(),
+{
+    if ws.len() > 0 {
+        let rest = ws.drop_first();
+        lemma_rem_sum_zero(s, rest);
+        assert(ws.contains(ws[0]));
+        assert forall|i: int| rest.contains(i) implies ws.contains(i) by {}
+        assert(forall|i: int| ws.contains(i) ==> i == ws[0] || rest.contains(i)) by {
+            assert forall|i: int| ws.contains(i) implies i == ws[0] || rest.contains(i) by {
+                let k = choose|k: int| 0 <= k < ws.len() && ws[k] == i;
+                if k > 0 { assert(rest[k - 1] == i); }
+            }
+        }
+    }
+}
+
+proof fn lemma_some_writer_has_steps(s: Sys, ws: Seq<int>)
+    requires
+        remaining(s, ws) > 0,
+    ensures
+        exists|i: int| ws.contains(i) && (enabled(s, Ev::WLand { i }) || enabled(s, Ev::Commit { i })),
+    decreases ws.len(),
+{
+    if steps_left((s.a)(ws[0]).ph) == 0 {
+        lemma_some_writer_has_steps(s, ws.drop_first());
+        let i = choose|i: int| ws.drop_first().contains(i) && (enabled(s, Ev::WLand { i }) || enabled(s, Ev::Commit { i }));
+        assert(ws.contains(i));
+    } else {
+        assert(ws.contains(ws[0]));
+    }
 }
 
 } // verus!

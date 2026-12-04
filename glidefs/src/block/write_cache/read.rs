@@ -819,8 +819,9 @@ impl WriteCache<Active> {
     /// the complete block via this method, overlays the sub-block data,
     /// and writes the full block to avoid sparse holes.
     ///
-    /// The fetch takes the block's materialization claim: a pre-image is fetched only under the claim that pins the block, so it cannot go
-    /// stale before it lands (`glidefs_kernels::preimage::mat_step`: claim, then fetch, then land; red under `mut_x9_fetch_before_claim`).
+    /// The fetch takes the block's materialization claim and is the claim's next kernel step (`MaterializationClaim::advance`,
+    /// `glidefs_kernels::preimage::mat_step`: claim, then fetch, then land; red under `mut_x9_fetch_before_claim`): a pre-image is fetched only
+    /// under the claim that pins the block, so it cannot go stale before it lands.
     pub async fn resolve_block_for_backfill(
         &self,
         claim: &super::flush::MaterializationClaim<'_>,
@@ -830,6 +831,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         metrics: Option<&super::super::metrics::ExportMetrics>,
     ) -> Result<Bytes, CacheError> {
+        claim.advance(glidefs_kernels::preimage::MEv::Fetch)?;
         self.resolve_block(claim.block_idx(), clean_cache, pack_index_cache, volume_manifest, content_store, metrics).await
     }
 

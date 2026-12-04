@@ -796,7 +796,15 @@ impl WriteCache<Active> {
         // The CLEAN goes into `claims`, which gives it back (owner-checked) if the write that holds it ends
         // without committing, whatever happens to this guard.
         let token = claims.claim_materialization(block_idx)?;
-        Some(MaterializationClaim { cache_inner: &self.inner, block_idx, token })
+        let claim = MaterializationClaim {
+            cache_inner: &self.inner,
+            block_idx,
+            token,
+            phase: std::sync::atomic::AtomicU8::new(MaterializationClaim::phase_u8(glidefs_kernels::preimage::Aph::Idle)),
+        };
+        // The claim is the first step of a materialization (`preimage::mat_step`).
+        claim.advance(glidefs_kernels::preimage::MEv::Claim).ok()?;
+        Some(claim)
     }
 
     /// Test helper: a materialization claim whose CLEAN is never given back.
@@ -816,9 +824,50 @@ pub struct MaterializationClaim<'a> {
     pub(super) cache_inner: &'a super::inner::CacheInner,
     pub(super) block_idx: usize,
     pub(super) token: super::inner::ClaimToken,
+    /// Where the materialization is (`glidefs_kernels::preimage::Aph`); every transition is `preimage::mat_step`.
+    phase: std::sync::atomic::AtomicU8,
 }
 
 impl MaterializationClaim<'_> {
+    fn phase_u8(p: glidefs_kernels::preimage::Aph) -> u8 {
+        use glidefs_kernels::preimage::Aph;
+        match p {
+            Aph::Idle => 0,
+            Aph::Claimed => 1,
+            Aph::Fetched => 2,
+            Aph::Ready => 3,
+            _ => 4,
+        }
+    }
+
+    fn phase_of(v: u8) -> glidefs_kernels::preimage::Aph {
+        use glidefs_kernels::preimage::Aph;
+        match v {
+            0 => Aph::Idle,
+            1 => Aph::Claimed,
+            2 => Aph::Fetched,
+            3 => Aph::Ready,
+            _ => Aph::Landed,
+        }
+    }
+
+    /// Take step `e` of the materialization: the kernel's table says whether it is next (`preimage::mat_step`: claim, then fetch under the
+    /// claim, then land); an out-of-order step is refused and changes nothing.
+    pub(super) fn advance(&self, e: glidefs_kernels::preimage::MEv) -> Result<(), CacheError> {
+        use std::sync::atomic::Ordering::AcqRel;
+        let cur = self.phase.load(std::sync::atomic::Ordering::Acquire);
+        let Some(next) = glidefs_kernels::preimage::mat_step(Self::phase_of(cur), e) else {
+            return Err(CacheError::MaterializationOrder);
+        };
+        self.phase.compare_exchange(cur, Self::phase_u8(next), AcqRel, std::sync::atomic::Ordering::Acquire).map(|_| ()).map_err(|_| CacheError::MaterializationOrder)
+    }
+
+    /// Test-only: put the claim in `p`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_phase_for_test(&self, p: glidefs_kernels::preimage::Aph) {
+        self.phase.store(Self::phase_u8(p), std::sync::atomic::Ordering::Release);
+    }
+
     /// The block this claim owns.
     #[inline]
     pub fn block_idx(&self) -> usize {

@@ -364,7 +364,7 @@ mut_x5_preimage_ignores_clean = []
 mut_x6_shard_out_of_range = []
 # A range's shards are taken in block order, not ascending (a wrapping range takes a high shard before a low one): glidefs `handler::tests::a_writer_waiting_on_its_lowest_shard_holds_no_higher_one`.
 mut_x8_block_order = []
-# A fetch of a block's pre-image is admitted before the claim (the ABA: a sibling's newer write is uploaded and evicted during the fetch): `kernels/tests/preimage.rs`.
+# A fetch of a block's pre-image is admitted before the claim (the ABA: a sibling's newer write is uploaded and evicted during the fetch): glidefs `write_cache::tests::a_materialization_takes_its_steps_in_the_kernels_order`, `kernels/tests/preimage.rs`.
 mut_x9_fetch_before_claim = []
 
 [dependencies]
