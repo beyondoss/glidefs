@@ -65,6 +65,13 @@ impl CutoverStrategy for CrhStrategy {
     }
 
     async fn successor_takeover(&self, ctx: &mut SuccessorTakeoverCtx) -> Result<usize> {
+        // Every export, ublk or NBD, replays its WAL tail and reloads its manifest, and is adopted only when both are current: an NBD export
+        // used to skip this and serve the cache and manifest it warmed before the predecessor's last writes.
+        ctx.coord
+            .takeover_exports(&ctx.exports)
+            .await
+            .context("CRH successor takeover: an export's cache or manifest is not current")?;
+
         #[cfg(all(target_os = "linux", feature = "ublk"))]
         {
             // Collect (dev_id, export_name) pairs from the snapshot.

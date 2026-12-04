@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Wire-format version. Bump when adding *non-extensible* changes.
 /// Capability-bit additions (extensible) don't require a bump.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default handoff socket path. Configurable via CLI / config in case
 /// multiple daemons share a host. This is the `AF_UNIX SOCK_SEQPACKET`
@@ -113,6 +113,10 @@ pub struct ExportSnapshot {
     /// If this export has a ublk device, its kernel dev_id. None if
     /// only served via NBD/HTTP.
     pub ublk_dev_id: Option<i32>,
+    /// The fencing token this export's attach holds (`generation`, `lease_revision`): the successor seeds its cache with it, so its manifest
+    /// syncs are stamped (a successor holding `0/0` against a fenced volume is refused, and was once allowed to lower the stored token).
+    pub generation: u64,
+    pub lease_revision: u64,
 }
 
 /// Reasons a handoff aborts. Recorded in tracing and the failure metric.
@@ -261,13 +265,13 @@ mod tests {
     fn roundtrip_all_messages() {
         let messages = vec![
             HandoffMessage::Hello {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 capabilities: Capabilities::current(),
                 successor_pid: 12345,
                 dry_run: false,
             },
             HandoffMessage::HelloAck {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 capabilities: Capabilities::current(),
                 strategy: "crh".to_string(),
                 exports: vec![ExportSnapshot {
@@ -276,6 +280,8 @@ mod tests {
                     readonly: false,
                     last_wal_seq: 42,
                     ublk_dev_id: Some(5),
+                    generation: 7,
+                    lease_revision: 3,
                 }],
                 predecessor_pid: 12344,
                 listener_kinds: vec![],

@@ -86,9 +86,7 @@ impl WriteCache<Initializing> {
             if block_index < num_blocks {
                 let old = state_map.get(block_index);
                 if old != SparseBlockState::DIRTY {
-                    // Ensure block is present first (allocates page if needed)
-                    state_map.set_present(block_index);
-                    // Transition to Dirty from whatever current state is
+                    // Transition to Dirty from whatever current state is (NOT_PRESENT included: no CLEAN on the way)
                     let current = state_map.get(block_index);
                     if current != SparseBlockState::DIRTY {
                         let _ = state_map.cas(block_index, current, SparseBlockState::DIRTY);
@@ -344,6 +342,8 @@ impl WriteCache<Initializing> {
             flushing_file: parking_lot::Mutex::new(None),
             state_map,
             promote_claim: super::inner::PromoteClaimBitmap::new(),
+            clean_owners: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            next_owner: AtomicU64::new(1),
             num_blocks,
             dirty_block_count: AtomicU64::new(counts.dirty),
             syncing_block_count: AtomicU64::new(counts.syncing),
@@ -378,6 +378,14 @@ impl WriteCache<Initializing> {
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            flush_gate: {
+                let gate = crate::handoff::gate::WriteGate::flush();
+                // A successor warming beside the predecessor flushes nothing until its takeover is done (`thaw_flushes`).
+                if super::inner::successor_passive() {
+                    gate.freeze();
+                }
+                gate
+            },
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),
@@ -445,6 +453,8 @@ impl WriteCache<Initializing> {
             flushing_file: parking_lot::Mutex::new(None),
             state_map,
             promote_claim: super::inner::PromoteClaimBitmap::new(),
+            clean_owners: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            next_owner: AtomicU64::new(1),
             num_blocks,
             dirty_block_count: AtomicU64::new(0),
             syncing_block_count: AtomicU64::new(0),
@@ -473,6 +483,14 @@ impl WriteCache<Initializing> {
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            flush_gate: {
+                let gate = crate::handoff::gate::WriteGate::flush();
+                // A successor warming beside the predecessor flushes nothing until its takeover is done (`thaw_flushes`).
+                if super::inner::successor_passive() {
+                    gate.freeze();
+                }
+                gate
+            },
             page_crcs: dashmap::DashMap::new(),
             pages_per_block: block_size / 4096,
             flushing_active: AtomicBool::new(false),

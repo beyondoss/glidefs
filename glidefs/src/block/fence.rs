@@ -25,7 +25,7 @@
 //! generation is refused whatever the revisions, and a token that caught up is
 //! admitted. instd's `recovery_kernel.rs` states the same lemmas over its twin.
 
-pub use glidefs_kernels::fence_kernel::{Attach, Fence, PutMode, attach_fence, attach_seize, compose_token, fence_attach};
+pub use glidefs_kernels::fence_kernel::{Attach, Fence, PutMode, SyncStamp, adopt_seed, attach_fence, attach_install, attach_seize, compose_token, fence_attach, fence_latch, sync_stamp};
 
 #[cfg(test)]
 mod tests {
@@ -94,6 +94,48 @@ mod tests {
         assert_eq!((d.fence, d.seize), (Fence::Grant, false));
         let d = attach_seize(5, 3, 5, 4, true);
         assert_eq!((d.fence, d.seize), (Fence::Grant, true));
+    }
+
+    /// P.volume.glidefs-the-stored-token-never-falls (Verus: `fence_kernel::thm_the_stored_token_never_falls`): a sync stamps the writer's token
+    /// only when it is at least the stored one; a restarted writer holding `0/0` (or any token below) against a fenced volume is refused.
+    #[test]
+    fn a_sync_never_lowers_the_stored_token() {
+        for sg in POINTS {
+            for sr in POINTS {
+                for g in POINTS {
+                    for r in POINTS {
+                        let up = g > sg || (g == sg && r >= sr);
+                        match sync_stamp(sg, sr, g, r) {
+                            SyncStamp::Stamp { generation, lease_revision } => {
+                                assert!(up, "stamped a lower token: stored ({sg},{sr}) held ({g},{r})");
+                                assert_eq!((generation, lease_revision), (g, r));
+                            }
+                            SyncStamp::Fenced => assert!(!up, "refused a caught-up token: stored ({sg},{sr}) held ({g},{r})"),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(sync_stamp(5, 3, 0, 0), SyncStamp::Fenced, "a restarted writer holding 0/0 against a stamped volume is refused");
+        assert_eq!(sync_stamp(0, 0, 0, 0), SyncStamp::Stamp { generation: 0, lease_revision: 0 }, "an unfenced volume syncs unfenced");
+    }
+
+    /// P.volume.glidefs-a-lost-race-writer-below-the-store-is-fenced (Verus: `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`):
+    /// the store's token strictly above the held one latches the writer, a `0/0` holder included; an equal or lower store token does not.
+    #[test]
+    fn a_writer_below_the_store_latches_even_holding_zero() {
+        for hg in POINTS {
+            for hr in POINTS {
+                for g in POINTS {
+                    for r in POINTS {
+                        let above = g > hg || (g == hg && r > hr);
+                        assert_eq!(fence_latch(hg, hr, g, r), above, "held ({hg},{hr}) store ({g},{r})");
+                    }
+                }
+            }
+        }
+        assert!(fence_latch(0, 0, 5, 1), "an unattached writer against a fenced volume latches");
+        assert!(!fence_latch(0, 0, 0, 0));
     }
 
     #[test]
