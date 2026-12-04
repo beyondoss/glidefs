@@ -1389,6 +1389,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
         cache.write(0, &data_a).unwrap();
         cache.write(0, &data_b).unwrap();
         cache.write(0, &data_c).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash
     }
