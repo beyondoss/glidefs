@@ -1552,7 +1552,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                             offset,
                             u64::from(length),
                         ) {
-                            Ok(()) => {
+                            Ok(promoted) => {
                                 let action = ZcAction::Chunks(vec![ZcChunk {
                                     op: ZcChunkOp::WriteFixed {
                                         fd,
@@ -1563,7 +1563,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                 }]);
                                 return ZcDispatch::Inline {
                                     action,
-                                    keepalive: Some(Box::new(crate::block::handler::ZcWriteHold::new(claims, gate))),
+                                    keepalive: Some(Box::new(crate::block::handler::ZcWriteHold::new(claims, gate, promoted))),
                                 };
                             }
                             Err(crate::block::error::CommandError::BlockEvicted) => {
@@ -1765,11 +1765,12 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
             keepalive.and_then(|k| k.downcast_ref::<crate::block::handler::ZcWriteHold>());
         let res = if result < 0 {
             result
-        } else if let Some(hold) = hold {
+        } else if let Some((hold, landed)) = hold.and_then(|h| h.landed().map(|l| (h, l))) {
             match self
                 .handler
                 .commit_after_zc_write_with(
                     hold.gate(),
+                    landed,
                     offset,
                     u64::from(length),
                     glidefs_kernels::durability::decode_io(self.transport, op_flags).fua,

@@ -112,7 +112,7 @@ async fn test_every_cache_write_path_refuses_when_fenced() {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     {
         let df = cache.inner.data_file.read();
-        assert!(fenced(cache.commit_after_zc_write_with(&df, 0, 4096)));
+        assert!(fenced(cache.commit_after_zc_write_with(&df, cache.zc_promote_for_write_with(&df, 0, 4096).unwrap().kernel_landed(), 0, 4096)));
         drop(df);
         assert!(fenced(cache.pwrite_and_commit(0, b"x")));
     }
@@ -3941,9 +3941,9 @@ async fn zc_overwrite_of_user_copy_page_does_not_leave_stale_crc() {
 
     {
         let df = h.cache.inner.data_file.read();
-        h.cache.zc_promote_for_write_with(&df, 0, 4096).unwrap();
+        let promoted = h.cache.zc_promote_for_write_with(&df, 0, 4096).unwrap();
         df.write_all_at(&vec![0xBBu8; 4096], 0).unwrap(); // kernel WRITE_FIXED
-        h.cache.commit_after_zc_write_with(&df, 0, 4096).unwrap();
+        h.cache.commit_after_zc_write_with(&df, promoted.kernel_landed(), 0, 4096).unwrap();
     }
 
     let (stats, _) = h
@@ -5154,4 +5154,52 @@ fn recovery_copies_exactly_the_blocks_written_before_the_rotation() {
     assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 25, 20), Recopy::KeepActive);
     assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 15, 20), Recopy::CopyFromFlushing);
     assert_eq!(recopy_verdict(Phase::NotPresent, Some(10), Phase::NotPresent, 0, 20), Recopy::Skip);
+}
+
+/// Writer A marks block 5 DIRTY and takes its sequence number, then parks before its WAL append. Writer B writes the same block (the
+/// zero-copy path takes no block lock), finds it already DIRTY, and so appends nothing. B's write is acknowledged and a FLUSH acknowledges
+/// it durable. The disk now (the crash image) must hold a record that recovery turns into block 5's dirty mark; with B's append skipped it
+/// holds none, and recovery reads block 5 from the store: B's acknowledged, flushed write is gone (`write_order` X-WAL).
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowledged() {
+    use super::inner::FlushStep;
+    let cd = CrashDir::new().await;
+    let cache = Arc::new(cd.open().await);
+    let (sp, mut events, proceed) = super::inner::FlushSyncPoints::new();
+    *cache.inner.flush_sync.lock() = Some(Arc::new(sp.only(&[FlushStep::WriterMarkedBeforeAppend]).once()));
+    let a = tokio::task::spawn_blocking({
+        let cache = Arc::clone(&cache);
+        move || cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).unwrap()
+    });
+    assert_eq!(events.recv().await.unwrap().step, FlushStep::WriterMarkedBeforeAppend);
+    // B: same block, A parked between its mark and its append.
+    let b = tokio::task::spawn_blocking({
+        let cache = Arc::clone(&cache);
+        move || {
+            cache.write((5 * CK_BS) as u64, &vec![0x66; CK_BS]).unwrap();
+            cache.flush().unwrap(); // B is acknowledged and durable
+        }
+    });
+    // The crash image: copy the directory while A is still parked.
+    tokio::time::timeout(std::time::Duration::from_secs(20), b)
+        .await
+        .expect("B completes while A is parked")
+        .unwrap();
+    let image = TempDir::new().unwrap();
+    let st = std::process::Command::new("cp")
+        .args(["-a", "--no-target-directory"])
+        .arg(cd.dir.path())
+        .arg(image.path())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    proceed.send(()).unwrap();
+    a.await.unwrap();
+    let crashed = WriteCache::<Initializing>::open(test_config(image.path())).unwrap().finish_recovery().await.unwrap();
+    assert_eq!(
+        crashed.inner.state_map.get(5),
+        SparseBlockState::DIRTY,
+        "block 5's acknowledged, flushed write has no WAL record: recovery reads it from the store"
+    );
 }

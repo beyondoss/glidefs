@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as IoWrite};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use tracing::{debug, info, warn};
 
 use crate::block::block_map::{Blake3Hash, SequenceNumber, SparseBlockState, SparseStateMap};
@@ -558,6 +558,9 @@ pub(crate) struct CacheInner {
 
     /// Evictions so far: SYNCING to NOT_PRESENT, counted after the block's state changed (`flushing_file::unlink_verdict`'s `evicted`).
     pub(super) evicted_epoch: AtomicU64,
+    /// Writers that are making (or about to make) a block DIRTY and have not finished appending its WAL record (`write_order::append_needed`:
+    /// a write that finds its block DIRTY appends nothing only when this is zero).
+    pub(super) unlogged_appends: AtomicUsize,
 
     /// The rotation marker file (`WriteCacheConfig::rotation_path`): the boundary sequence is written and synced here before every rotation's
     /// rename.
@@ -999,6 +1002,23 @@ pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durabilit
     }) {
         Recover::Go(plan) => Ok(plan),
         Recover::Refuse => Err(CacheError::Io(std::io::Error::other("copy-back refused"))),
+    }
+}
+
+/// One writer between its decision to mark a block DIRTY and the end of its WAL append. Entered BEFORE the state-map CAS, so any writer that
+/// observes the DIRTY it made also observes this count (the CAS releases, the observing load acquires).
+pub(super) struct Unlogged<'a>(&'a AtomicUsize);
+
+impl<'a> Unlogged<'a> {
+    pub(super) fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Unlogged<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1670,6 +1690,8 @@ impl CacheInner {
                     // rotation with no record newer than the rotation (`flushing_file::recopy_verdict` reads the record's sequence).
                     // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`.
                     let mut dirtied = false;
+                    // Counted from before the CAS to the end of the append (`write_order::append_needed`).
+                    let _unlogged = Unlogged::enter(&self.unlogged_appends);
                     if state == SparseBlockState::SYNCING {
                         if self
                             .state_map
