@@ -348,6 +348,14 @@ mut_oci7_today = []
 mut_oci5_today = []# `promote_base` (area O): an existing base answers AlreadyThere whatever it holds (today): Verus red on `promote_base::thm_a_successful_promote_leaves_the_snapshot_as_the_base`; `kernels/tests/promote_base.rs`.
 mut_oci10_today = []
 
+# `oci_blobs` (area O, OCI-11). Each is red in Verus on the named item and in `kernels/tests/oci_blobs.rs`.
+# No `oci/` blob is ever named, so none is ever reclaimed (today): Verus red on `oci_blobs::blob_named`; the test `an_unnamed_blob_is_reclaimed_and_a_named_one_is_kept`.
+mut_oci11_today = []
+# A manifest names its layers only, not its config: Verus red on `oci_blobs::manifest_digests`; the test `a_manifest_names_its_config_and_every_layer`.
+mut_oci11_ignores_config = []
+# `promote_base` (area O, OCI-8): the bless replaces whatever base is there (today): Verus red on `promote_base::thm_a_bless_never_replaces_another_base`; `kernels/tests/promote_base.rs`.
+mut_oci8_today = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"
@@ -357,3 +365,4 @@ verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+

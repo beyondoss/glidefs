@@ -35,7 +35,7 @@ use crate::parse_object_store::parse_url_opts;
 pub struct GcState {
     /// Pack key ("{chunk_idx:04}/{pack_id:016x}") -> first-seen-dead ISO 8601 timestamp.
     pub(crate) dead_packs: HashMap<String, String>,
-    /// Layer digest (hex) -> first-seen-dead ISO 8601 timestamp. A layer is dead
+    /// Layer digest (hex) -> first-seen-dead ISO 8601 timestamp; also a dead `oci/` blob, under `oci/{prefix path}/{hex}`. A layer is dead
     /// when no `images/*` descriptor references it. `#[serde(default)]` so old
     /// state files (without this field) still load.
     #[serde(default)]
@@ -135,6 +135,17 @@ struct GcStateDelta {
     deleted_layers: Vec<String>,
 }
 
+impl GcStateDelta {
+    fn merge(&mut self, other: GcStateDelta) {
+        self.newly_dead_packs.extend(other.newly_dead_packs);
+        self.revived_packs.extend(other.revived_packs);
+        self.deleted_packs.extend(other.deleted_packs);
+        self.newly_dead_layers.extend(other.newly_dead_layers);
+        self.revived_layers.extend(other.revived_layers);
+        self.deleted_layers.extend(other.deleted_layers);
+    }
+}
+
 impl GcState {
     fn apply_delta(&mut self, delta: GcStateDelta) {
         // A revived pack's mark is void; a pack marked in the same pass (restarted) takes its new timestamp.
@@ -179,6 +190,10 @@ struct GcStats {
     dead_layers_found: usize,
     eligible_layers: usize,
     layers_deleted: usize,
+    // The `oci/` blobs of an export (published OCI images).
+    live_oci_blobs: usize,
+    oci_blobs_dead_found: usize,
+    oci_blobs_deleted: usize,
 }
 
 impl GcStats {
@@ -196,6 +211,9 @@ impl GcStats {
         self.dead_layers_found += other.dead_layers_found;
         self.eligible_layers += other.eligible_layers;
         self.layers_deleted += other.layers_deleted;
+        self.live_oci_blobs += other.live_oci_blobs;
+        self.oci_blobs_dead_found += other.oci_blobs_dead_found;
+        self.oci_blobs_deleted += other.oci_blobs_deleted;
     }
 }
 
@@ -717,7 +735,119 @@ pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, ke
 /// Snapshot manifests are never held simultaneously.
 /// The shared `budget` is decremented atomically as deletes are claimed, so
 /// the total across concurrent prefixes never exceeds the global cap.
+/// One export prefix: its packs, then the blobs of its `oci/` tree.
 async fn reconcile_prefix(
+    content_store: &ContentStore,
+    state: &GcState,
+    grace_period: Duration,
+    budget: &AtomicUsize,
+    dry_run: bool,
+) -> Result<(GcStateDelta, GcStats)> {
+    let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run).await?;
+    let (blob_delta, blob_stats) = reconcile_oci_blobs(content_store.object_store(), content_store.base_path(), state, grace_period, budget, dry_run).await?;
+    delta.merge(blob_delta);
+    stats.merge(blob_stats);
+    Ok((delta, stats))
+}
+
+/// Reconcile `{base}/oci/blobs/sha256/`: a blob is live iff some `oci/manifests/` manifest names it (`glidefs_kernels::oci_blobs`, theorem G's
+/// decisions with this naming). An unnamed blob is marked dead (in `dead_layers`, under `oci/{base}/{hex}`) and, once the grace is over and no
+/// publisher's marker stands, claimed, re-checked against the manifests and deleted. A manifest that cannot be read keeps every blob.
+async fn reconcile_oci_blobs(
+    store: &Arc<dyn object_store::ObjectStore>,
+    base: &str,
+    state: &GcState,
+    grace_period: Duration,
+    budget: &AtomicUsize,
+    dry_run: bool,
+) -> Result<(GcStateDelta, GcStats)> {
+    use crate::oci::blob_pool;
+    use glidefs_kernels::oci_blobs::{blob_action, blob_delete, blob_named};
+    let mut delta = GcStateDelta::default();
+    let mut stats = GcStats::default();
+    let oci_base = format!("{}/oci", base.trim_end_matches('/'));
+    let present = blob_pool::list_blobs(store, &oci_base).await?;
+    if present.is_empty() {
+        return Ok((delta, stats));
+    }
+    let markers = blob_pool::marked_blobs(store, &oci_base).await?;
+    let (all, complete) = blob_pool::scan_manifests(store, &oci_base).await;
+    if !complete {
+        warn!(prefix = %base, "an oci manifest could not be read: keeping every oci blob in the prefix");
+    }
+    let state_key = |hex: &str| format!("oci/{base}/{hex}");
+    let mut to_claim: Vec<String> = Vec::new();
+    for hex in present {
+        let key = state_key(&hex);
+        let named = blob_named(&all, hex.as_bytes());
+        let marked = state.dead_layers.contains_key(&key);
+        let grace_elapsed = if marked { state.is_layer_eligible(&key, grace_period) } else { grace_period.is_zero() };
+        match blob_action(named, complete, markers.contains(&hex), marked, grace_elapsed) {
+            GcAction::Hold => {}
+            GcAction::Keep => {
+                stats.live_oci_blobs += 1;
+                if marked {
+                    delta.revived_layers.push(key);
+                }
+            }
+            GcAction::Mark => {
+                stats.oci_blobs_dead_found += 1;
+                delta.newly_dead_layers.push((key, Utc::now().to_rfc3339()));
+            }
+            GcAction::Wait => stats.oci_blobs_dead_found += 1,
+            GcAction::Claim => {
+                stats.oci_blobs_dead_found += 1;
+                if dry_run {
+                    stats.oci_blobs_deleted += 1;
+                } else if try_claim_delete_slot(budget) {
+                    to_claim.push(hex);
+                }
+            }
+        }
+    }
+    if to_claim.is_empty() {
+        return Ok((delta, stats));
+    }
+
+    // Claim (own key), list the markers, read the manifests again, and only then delete (`gc_liveness::delete_decision`).
+    let token = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/'))).await?;
+    let mut claimed: Vec<(String, bool, bool)> = Vec::new();
+    for hex in to_claim {
+        let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
+        let own_claim = store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await.is_ok();
+        let prefix = ObjectPath::from(format!("{oci_base}/pending/{hex}"));
+        let blocking = store.list(Some(&prefix)).next().await.is_some();
+        claimed.push((hex, own_claim, blocking));
+    }
+    let (second, complete2) = blob_pool::scan_manifests(store, &oci_base).await;
+    for (hex, own_claim, blocking) in claimed {
+        let named_now = blob_named(&second, hex.as_bytes());
+        let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
+        let deleted = if blob_delete(own_claim, blocking, named_now, complete2) == FinalAction::Delete {
+            match store.delete(&ObjectPath::from(blob_pool::blob_key(&oci_base, &hex))).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
+                Err(e) => {
+                    warn!(blob = %hex, error = %e, "failed to delete an unnamed oci blob");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if deleted {
+            info!(blob = %hex, prefix = %base, "deleted unnamed oci blob");
+            stats.oci_blobs_deleted += 1;
+            delta.deleted_layers.push(state_key(&hex));
+        }
+        // Only the owner removes a claim.
+        if own_claim && gc_liveness::claim_removable(token, token, false) {
+            let _ = store.delete(&claim_path).await;
+        }
+    }
+    Ok((delta, stats))
+}
+
+async fn reconcile_chunk_packs(
     content_store: &ContentStore,
     state: &GcState,
     grace_period: Duration,
@@ -1212,6 +1342,12 @@ impl GcTestReport {
     pub fn deleted_count(&self) -> usize {
         self.stats.packs_deleted
     }
+    pub fn oci_blobs_deleted(&self) -> usize {
+        self.stats.oci_blobs_deleted
+    }
+    pub fn live_oci_blobs(&self) -> usize {
+        self.stats.live_oci_blobs
+    }
 }
 
 #[cfg(test)]
@@ -1655,6 +1791,75 @@ mod tests {
 
         assert!(count(&s3, &layer_base_path(db, &keep)).await > 0, "referenced layer kept");
         assert_eq!(count(&s3, &layer_base_path(db, &orphan)).await, 0, "orphan reaped");
+    }
+
+    /// OCI-11 (`mut_oci11_today`, `mut_oci11_ignores_config`): the `oci/` blobs of an export are reclaimed when no manifest names them (a failed
+    /// publish's uploads, a republished tag's old layers once its by-digest manifest is gone) and kept while any does; a publish in flight (its
+    /// marker stands) and a scan that cannot read a manifest keep everything.
+    #[tokio::test]
+    async fn test_gc_reclaims_unnamed_oci_blobs_and_keeps_named_ones() {
+        use crate::oci::blob_pool::{blob_claim_key, blob_key, hold_blob_for_publish, release_blobs};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/pfx");
+        let oci = "test/exports/pfx/oci";
+        let put = |key: String, body: Vec<u8>| {
+            let s3 = Arc::clone(&s3);
+            async move { s3.put(&ObjectPath::from(key), body.into()).await.unwrap() }
+        };
+        let manifest = |config: &str, layers: &[&str]| {
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "config": {"digest": format!("sha256:{config}"), "size": 1},
+                "layers": layers.iter().map(|l| serde_json::json!({"digest": format!("sha256:{l}"), "size": 1})).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let exists = |hex: &str| {
+            let s3 = Arc::clone(&s3);
+            let key = blob_key(oci, hex);
+            async move { s3.head(&ObjectPath::from(key)).await.is_ok() }
+        };
+        for hex in ["cfg", "layer", "old-layer", "orphan", "inflight"] {
+            put(blob_key(oci, hex), vec![1]).await;
+        }
+        // The tag names cfg + layer; the by-digest manifest of the previous publish names old-layer and its config (also cfg here).
+        put(format!("{oci}/manifests/latest"), manifest("cfg", &["layer"])).await;
+        put(format!("{oci}/manifests/sha256/aaaa"), manifest("cfg", &["old-layer"])).await;
+        hold_blob_for_publish(&s3, oci, "inflight", "next").await.unwrap();
+
+        let mut state = new_gc_state_for_test();
+        // A dry run deletes nothing.
+        let dry = reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, true).await.unwrap();
+        assert_eq!(dry.oci_blobs_deleted(), 1, "the dry run reports the orphan");
+        assert!(exists("orphan").await);
+        // A manifest nobody can read keeps every blob.
+        put(format!("{oci}/manifests/broken"), b"not json".to_vec()).await;
+        let held = reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(held.oci_blobs_deleted(), 0);
+        assert!(exists("orphan").await, "an unreadable manifest must keep every blob");
+        s3.delete(&ObjectPath::from(format!("{oci}/manifests/broken"))).await.unwrap();
+        // The real pass: the orphan goes; named blobs (config included) and the in-flight one stay.
+        let report = reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.oci_blobs_deleted(), 1);
+        assert!(!exists("orphan").await, "an unnamed blob must be reclaimed");
+        for hex in ["cfg", "layer", "old-layer", "inflight"] {
+            assert!(exists(hex).await, "{hex} is named or in flight");
+        }
+        assert_eq!(report.live_oci_blobs(), 3);
+        // The collector's own claim is gone with its delete; none is left to block a writer.
+        assert!(s3.head(&ObjectPath::from(blob_claim_key(oci, "orphan", 1))).await.is_err());
+        // The publish finishes without a manifest (it failed): its marker goes and the next pass reclaims the blob.
+        release_blobs(&s3, oci, &["inflight".to_string()], "next").await;
+        reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert!(!exists("inflight").await, "a failed publish's blob must be reclaimed");
+        // The republished tag's old by-digest manifest is deleted: its layer is unnamed and goes.
+        s3.delete(&ObjectPath::from(format!("{oci}/manifests/sha256/aaaa"))).await.unwrap();
+        reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert!(!exists("old-layer").await);
+        assert!(exists("cfg").await && exists("layer").await);
+        // A claim a collector left on a blob stops a publish from reusing it (the retry stores it afresh).
+        put(blob_claim_key(oci, "layer", 7), b"7".to_vec()).await;
+        assert!(hold_blob_for_publish(&s3, oci, "layer", "t2").await.is_err());
     }
 
     #[tokio::test]
