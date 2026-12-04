@@ -4977,9 +4977,11 @@ async fn test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sid
         for i in 0..3u64 {
             cache.write(i * 4096, &vec![0x10 + i as u8; 4096]).unwrap(); // before the rotation: blocks 0, 1, 2
         }
+        cache.flush().unwrap(); // the guest's FLUSH covers the writes before the rotation
         assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 3);
         cache.write(4096, &vec![0x77; 4096]).unwrap(); // after: block 1 again
         cache.write(5 * 4096, &vec![0x55; 4096]).unwrap(); // after: block 5
+        cache.flush().unwrap(); // and the one after covers the rest
         assert!(config.flushing_path().exists());
     }
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
