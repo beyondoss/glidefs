@@ -1534,13 +1534,17 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                 //    lifetime to the deferred path.
                 if let Some(gate) = self.handler.try_zc_inflight_enter() {
                     if let Some(pre_res) = self.handler.pre_write_sync(offset, u64::from(length), fua) {
-                        if let Err(e) = pre_res {
-                            tracing::warn!(?e, offset, length, "ZC pre_write_sync failed");
-                            return ZcDispatch::Inline {
-                                action: ZcAction::Complete(-libc::EIO),
-                                keepalive: None,
-                            };
-                        }
+                        // The claims ride with the gate in the keepalive; any other exit drops them.
+                        let claims = match pre_res {
+                            Ok(claims) => claims,
+                            Err(e) => {
+                                tracing::warn!(?e, offset, length, "ZC pre_write_sync failed");
+                                return ZcDispatch::Inline {
+                                    action: ZcAction::Complete(-libc::EIO),
+                                    keepalive: None,
+                                };
+                            }
+                        };
                         use std::os::unix::io::AsRawFd;
                         let fd = (*gate).as_raw_fd_for_ublk_zc();
                         match self.handler.zc_promote_for_write_with(
@@ -1559,7 +1563,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                 }]);
                                 return ZcDispatch::Inline {
                                     action,
-                                    keepalive: Some(Box::new(gate)),
+                                    keepalive: Some(Box::new(crate::block::handler::ZcWriteHold::new(claims, gate))),
                                 };
                             }
                             Err(crate::block::error::CommandError::BlockEvicted) => {
@@ -1608,9 +1612,8 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                     // TransitionDirty`; running it after WRITE_FIXED would
                     // re-copy stale flushing-file data over the new bytes.
                     match handler.zc_prepare_write(offset, u64::from(length), fua).await {
-                        Ok(gate) => {
-                            use std::os::unix::io::AsRawFd;
-                            let fd = (*gate).as_raw_fd_for_ublk_zc();
+                        Ok(hold) => {
+                            let fd = hold.gate().as_raw_fd_for_ublk_zc();
                             let action = ZcAction::Chunks(vec![ZcChunk {
                                 op: ZcChunkOp::WriteFixed {
                                     fd,
@@ -1619,7 +1622,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                 buf_offset: 0,
                                 length,
                             }]);
-                            guard.commit(action, Some(Box::new(gate)));
+                            guard.commit(action, Some(Box::new(hold)));
                         }
                         Err(e) => {
                             tracing::warn!(?e, offset, length, "ZC prepare_write failed");
@@ -1755,43 +1758,41 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         result: i32,
         keepalive: Option<&(dyn std::any::Any + Send)>,
     ) -> i32 {
-        if result < 0 {
-            return result;
-        }
-        // Downcast the keepalive back to the rotation-gate guard so we can
-        // pass the held `&SyncFile` to the commit path without re-acquiring
-        // `data_file.read()` (which would deadlock against a queued
-        // rotation writer).
-        let df: Option<&crate::block::write_cache::SyncFile> = keepalive
-            .and_then(|k| {
-                k.downcast_ref::<parking_lot::lock_api::ArcRwLockReadGuard<
-                    parking_lot::RawRwLock,
-                    crate::block::write_cache::SyncFile,
-                >>()
-            })
-            .map(|g| &**g);
-        let Some(df) = df else {
-            tracing::error!(
-                offset,
-                length,
-                "ZC after_write: missing rotation-gate keepalive"
-            );
-            return -libc::EIO;
+        // The keepalive is the write's `ZcWriteHold` (gate + claims). It drops at `finalize` after this returns, on
+        // every outcome; `settle` tells its claims whether the write committed (`claim_kernel::zc_write_fate`), so a
+        // failed write gives its CLEAN blocks back.
+        let hold: Option<&crate::block::handler::ZcWriteHold> =
+            keepalive.and_then(|k| k.downcast_ref::<crate::block::handler::ZcWriteHold>());
+        let res = if result < 0 {
+            result
+        } else if let Some(hold) = hold {
+            match self
+                .handler
+                .commit_after_zc_write_with(
+                    hold.gate(),
+                    offset,
+                    u64::from(length),
+                    glidefs_kernels::durability::decode_io(self.transport, op_flags).fua,
+                )
+            {
+                Ok(()) => {
+                    #[allow(clippy::cast_possible_wrap)]
+                    let r = length as i32;
+                    r
+                }
+                Err(e) => {
+                    tracing::warn!(?e, offset, length, "ZC commit_after_zc_write failed");
+                    -libc::EIO
+                }
+            }
+        } else {
+            tracing::error!(offset, length, "ZC after_write: missing write hold (rotation gate and claims)");
+            -libc::EIO
         };
-        match self
-            .handler
-            .commit_after_zc_write_with(df, offset, u64::from(length), glidefs_kernels::durability::decode_io(self.transport, op_flags).fua)
-        {
-            Ok(()) => {
-                #[allow(clippy::cast_possible_wrap)]
-                let r = length as i32;
-                r
-            }
-            Err(e) => {
-                tracing::warn!(?e, offset, length, "ZC commit_after_zc_write failed");
-                -libc::EIO
-            }
+        if let Some(hold) = hold {
+            hold.claims().settle(res);
         }
+        res
     }
 }
 

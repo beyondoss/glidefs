@@ -22,6 +22,7 @@ use super::state::Active;
 use super::volume_manifest::VolumeManifest;
 use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
+use super::write_cache::ClaimSet;
 use bytes::{Bytes, BytesMut};
 use glidefs_kernels::backfill_kernel;
 use parking_lot::Mutex;
@@ -134,29 +135,32 @@ pub struct BlockDevice {
 /// Overwrites to already-present blocks are allowed (no new SSD space).
 const WRITE_REJECT_THRESHOLD: f64 = 0.95;
 
-/// Blocks a write claimed (NOT_PRESENT to CLEAN) before its data lands. Dropping the guard gives them back
-/// (CLEAN to NOT_PRESENT); [`ClaimedBlocks::keep`] is the only way to keep them, so every early return and
-/// every failure releases them.
-struct ClaimedBlocks<'a> {
-    cache: &'a WriteCache<Active>,
-    blocks: smallvec::SmallVec<[usize; 8]>,
+/// What a ZC write holds from `pre_write` to the end of its I/O: its claims, then the rotation gate (the
+/// claims are given back first, under the gate). It rides in the inflight slot's keepalive and drops at
+/// `finalize` on success, failure and abort alike.
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+pub struct ZcWriteHold {
+    claims: ClaimSet,
+    gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
 }
 
-impl ClaimedBlocks<'_> {
-    /// The write took the claims over: nothing to release.
-    fn keep(mut self) {
-        self.blocks.clear();
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+impl ZcWriteHold {
+    pub fn new(
+        claims: ClaimSet,
+        gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
+    ) -> Self {
+        Self { claims, gate }
+    }
+
+    pub fn gate(&self) -> &crate::block::write_cache::SyncFile {
+        &self.gate
+    }
+
+    pub fn claims(&self) -> &ClaimSet {
+        &self.claims
     }
 }
-
-impl Drop for ClaimedBlocks<'_> {
-    fn drop(&mut self) {
-        for &i in &self.blocks {
-            self.cache.unclaim_block(i);
-        }
-    }
-}
-
 
 /// Transport-agnostic: used by both NBD and ublk frontends.
 pub struct BlockHandler {
@@ -197,22 +201,10 @@ pub struct BlockHandler {
     /// safe way back to a known-good state.
     degraded: AtomicBool,
 
-    /// Set during graceful daemon handoff (CRH): the predecessor flips this
-    /// to `true` before it drops the UblkServer / NBD listeners. While set,
-    /// mutating ops (write/trim/write_zeroes/flush) return
-    /// `CommandError::Frozen`; reads still work.
-    ///
-    /// Why this exists separately from `degraded`: freeze is a transient,
-    /// recoverable state tied to a specific handoff window. After the
-    /// kernel transitions devices to QUIESCED, no new ops reach this
-    /// handler from the guest anyway — `frozen` is defense-in-depth for
-    /// any path that bypasses the worker pool drop (e.g. API-driven
-    /// drain calls during handoff). The successor process never sees
-    /// `frozen=true`; it builds a fresh BlockHandler on its own.
-    ///
-    /// Cleared by `unfreeze()` on the predecessor if S crashes before
-    /// ALIVE and P revives — keeps the API symmetric.
-    frozen: AtomicBool,
+    /// The write gate through a graceful daemon handoff (`handoff::gate`, the proven `handoff_phase` kernel): `freeze_all` freezes it, drains the
+    /// writes in flight and cuts it; a frozen or cut gate admits no write (`write`, `trim`, `write_zeroes` and the zero-copy entries wait at it);
+    /// reads still work. Reopened by `unfreeze` when the handoff fails.
+    gate: crate::handoff::gate::WriteGate,
 
     /// I/O metrics for this export
     metrics: Arc<ExportMetrics>,
@@ -297,7 +289,7 @@ impl BlockHandler {
             device_size: AtomicU64::new(device_size),
             readonly: AtomicBool::new(readonly),
             degraded: AtomicBool::new(false),
-            frozen: AtomicBool::new(false),
+            gate: crate::handoff::gate::WriteGate::default(),
             metrics,
             readahead: Mutex::new(SequentialDetector::new()),
             ssd_utilization,
@@ -408,42 +400,36 @@ impl BlockHandler {
         }
     }
 
-    /// Helper for the mutating public ops: short-circuit to `IoError` if
-    /// degraded, `Frozen` if frozen for handoff. Reads should call
-    /// `check_not_degraded` directly — frozen handlers serve reads.
-    /// Inlined so the happy path is two atomic loads.
-    #[inline]
-    fn check_writable(&self) -> CommandResult<()> {
-        if self.degraded.load(Ordering::Acquire) {
-            return Err(CommandError::IoError);
-        }
-        if self.frozen.load(Ordering::Acquire) {
-            return Err(CommandError::Frozen);
-        }
-        Ok(())
-    }
-
-    /// True iff this handler has been frozen for handoff.
+    /// True iff this handler's gate no longer admits writes (frozen or cut for a handoff).
     #[inline]
     pub fn is_frozen(&self) -> bool {
-        self.frozen.load(Ordering::Acquire)
+        !matches!(self.gate.phase(), glidefs_kernels::handoff_phase::Phase::Serving)
     }
 
-    /// Freeze this handler. After this returns, all mutating ops on this
-    /// handler return `CommandError::Frozen`. Reads continue to work.
-    ///
-    /// Used by the handoff predecessor immediately before it drops the
-    /// UblkServer / NBD listeners. Idempotent.
+    /// `freeze_all` step 1: stop admitting writes. Idempotent.
     pub fn freeze(&self) {
-        if !self.frozen.swap(true, Ordering::AcqRel) {
+        if !self.is_frozen() {
+            self.gate.freeze();
             tracing::info!("BlockHandler frozen for handoff");
         }
     }
 
-    /// Reverse `freeze()`. Used by the predecessor's revival path if the
-    /// successor crashes before sending `ALIVE`. Idempotent.
-    pub fn unfreeze(&self) {
-        if self.frozen.swap(false, Ordering::AcqRel) {
+    /// `freeze_all` step 2: `true` once every write admitted before the freeze has completed and the gate is cut, so the WAL gets no more
+    /// appends from this handler. A zero-copy write in flight holds the data file's rotation gate (`zc_inflight_enter`), so a busy gate counts as one
+    /// more in flight.
+    pub fn cut_for_handoff(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        let zc_busy = self.cache.inner().zc_busy();
+        #[cfg(not(all(target_os = "linux", feature = "ublk")))]
+        let zc_busy = false;
+        self.gate.cut(zc_busy)
+    }
+
+    /// Reopen the gate after a handoff that failed. `successor_quiet`: `PREDS_DEAD` was not sent, or the successor was killed and reaped.
+    pub fn unfreeze(&self, successor_quiet: bool) {
+        let was = self.is_frozen();
+        self.gate.unfreeze(successor_quiet);
+        if was && !self.is_frozen() {
             tracing::info!("BlockHandler unfrozen (handoff aborted)");
         }
     }
@@ -506,7 +492,7 @@ impl BlockHandler {
     /// Used by trim/write_zeroes: fetch complete blocks from foyer/S3 so
     /// the zero operation only destroys data in the zeroed sub-range, not
     /// in the rest of the block.
-    async fn backfill_blocks_in_range(&self, offset: u64, len: u64) -> CommandResult<()> {
+    async fn backfill_blocks_in_range(&self, offset: u64, len: u64, claims: &mut ClaimSet) -> CommandResult<()> {
         let block_size = self.cache.block_size();
         let block_size_u64 = block_size as u64;
         let start_block = offset / block_size_u64;
@@ -562,7 +548,7 @@ impl BlockHandler {
                 let zero_start = offset.max(block_start);
                 let zero_end = (offset + len).min(block_start + block_size_u64);
                 if zero_end - zero_start >= block_size_u64 {
-                    if self.cache.try_claim_block(idx) {
+                    if claims.claim(idx) {
                         continue 'block_loop;
                     }
                     // Another writer claimed between our present-check and
@@ -590,7 +576,7 @@ impl BlockHandler {
             // bytes (both found by the stateright faithful model). Losers
             // skip: their caller's promote/CLEAN-wait orders them behind
             // this materialization.
-            let Some(claim) = self.cache.claim_block_for_materialization(idx) else {
+            let Some(claim) = self.cache.claim_block_for_materialization(idx, claims) else {
                 continue;
             };
             // Fetch prior data from S3 while holding the claim.
@@ -624,6 +610,7 @@ impl BlockHandler {
             // `claim` frees the promote claim: CLEAN + free claim = zeros
             // are the block's legitimate content.
             if block_data.iter().all(|&b| b == 0) {
+                // The block stays CLEAN for the caller's write: `claims` holds it and gives it back if that write fails.
                 drop(claim);
                 continue;
             }
@@ -808,13 +795,14 @@ impl BlockHandler {
                     // re-enters the retry loop, whose CLEAN-wait parks until
                     // the claim holder commits. (Found by the stateright
                     // faithful model.)
-                    if !self.cache.try_claim_block(idx) {
+                    // The set gives the block back on an error return or a dropped future; after the write
+                    // it is DIRTY and the release is a no-op.
+                    let mut claims = self.cache.claim_set();
+                    if !claims.claim(idx) {
                         continue 'block_retry;
                     }
-                    if let Err(e) = self.cache.write(write_start, &data[data_offset..data_offset + write_len]) {
-                        self.cache.unclaim_block(idx);
-                        return Err(e.into());
-                    }
+                    self.cache.write(write_start, &data[data_offset..data_offset + write_len])?;
+                    claims.settle(0);
                     break 'block_retry;
                 }
 
@@ -845,7 +833,8 @@ impl BlockHandler {
                 // guest-write promotes park on CLEAN instead of racing our
                 // merged pwrite (both found by the stateright faithful
                 // model).
-                let Some(claim) = self.cache.claim_block_for_materialization(idx) else {
+                let mut claims = self.cache.claim_set();
+                let Some(claim) = self.cache.claim_block_for_materialization(idx, &mut claims) else {
                     // Another writer/materializer owns it. Re-enter outer
                     // match to wait for their write to complete.
                     continue 'block_retry;
@@ -1130,8 +1119,10 @@ impl BlockHandler {
     /// the write touches blocks not yet present on SSD.
     pub async fn write(&self, offset: u64, data: &[u8], fua: bool) -> CommandResult<()> {
         let start = Instant::now();
-        // Deliberately not `check_writable`: the freeze gate would answer EBUSY, which guests treat as a hard I/O error. The kernel's
-        // `UBLK_F_USER_RECOVERY` transition queues bios across a graceful handoff instead.
+        // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
+        // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
+        // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
+        let _in_flight = self.gate.admit().await;
         let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua)? else {
             return Ok(());
         };
@@ -1201,22 +1192,18 @@ impl BlockHandler {
     /// methods (fallocate on Linux, static buffer fallback elsewhere).
     /// Returns error if the export is readonly.
     pub async fn trim(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
+        // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
+        // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
+        // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
+        let _in_flight = self.gate.admit().await;
         let Some(sync_after) = self.admit_write(offset, u64::from(length), fua)? else {
             return Ok(());
         };
 
-        self.backfill_blocks_in_range(offset, u64::from(length)).await?;
+        let mut claims = self.cache.claim_set();
+        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims).await?;
         self.cache.zero_range(offset, u64::from(length))?;
+        claims.settle(0);
 
         if let Some(ref tracer) = self.write_tracer {
             tracer.record(offset, u64::from(length), super::write_trace::TraceOp::Trim);
@@ -1238,22 +1225,18 @@ impl BlockHandler {
     ///
     /// Returns error if the export is readonly.
     pub async fn write_zeroes(&self, offset: u64, length: u32, fua: bool) -> CommandResult<()> {
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
+        // The handoff gate (`handoff::gate`, the proven `handoff_phase` kernel): a frozen or cut handler admits no write (this one waits, held
+        // not failed, until the gate reopens or the device is handed over and the kernel requeues it), and the freeze's cut waits for
+        // this one (`_in_flight`) to complete before the successor may replay the WAL. Then the admission (`durability::write_admit`).
+        let _in_flight = self.gate.admit().await;
         let Some(sync_after) = self.admit_write(offset, u64::from(length), fua)? else {
             return Ok(());
         };
 
-        self.backfill_blocks_in_range(offset, u64::from(length)).await?;
+        let mut claims = self.cache.claim_set();
+        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims).await?;
         self.cache.zero_range(offset, u64::from(length))?;
+        claims.settle(0);
 
         if let Some(ref tracer) = self.write_tracer {
             tracer.record(
@@ -1288,16 +1271,7 @@ impl BlockHandler {
     ///
     /// S3 sync happens asynchronously in the background via the sync worker.
     pub fn flush(&self) -> CommandResult<()> {
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
+        // Not a write: it syncs what the gate already admitted, so a frozen handler still flushes (`freeze_all` flushes after its cut).
         self.check_not_degraded()?;
         self.cache.flush().map_err(CommandError::from)
     }
@@ -1383,12 +1357,17 @@ impl BlockHandler {
     /// Used by the ZC inline fast path to keep the loop thread out of
     /// the async runtime entirely when no S3 traffic is needed.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pre_write_sync(&self, offset: u64, length: u64, fua: bool) -> Option<CommandResult<()>> {
+    pub fn pre_write_sync(&self, offset: u64, length: u64, fua: bool) -> Option<CommandResult<ClaimSet>> {
+        // Under the caller's rotation-gate guard (see `cut_for_handoff`): the handoff gate's answer: `None` (take the async path, which waits at the gate) when it admits no write.
+        if !self.gate.admits() {
+            return None;
+        }
         match self.admit_write(offset, length, fua) {
             Ok(Some(_)) => {}
-            Ok(None) => return Some(Ok(())),
+            Ok(None) => return Some(Ok(self.cache.claim_set())),
             Err(e) => return Some(Err(e)),
         }
+
         // Walk the block range. If any block is NOT_PRESENT *and* the
         // write doesn't cover the whole block, async backfill from S3 is
         // required — bail. Otherwise everything pre_write does is
@@ -1397,9 +1376,10 @@ impl BlockHandler {
         let start_block = offset / block_size;
         let end_block = (offset + length - 1) / block_size;
         // Claims taken during the scan. Every exit but a successful `pre_write` releases them (the
-        // guard's Drop): a later block that forces the deferred fallback, and a `pre_write` that
-        // fails, must not leave a block CLEAN, or siblings park on our abandoned claim.
-        let mut claimed = ClaimedBlocks { cache: &self.cache, blocks: smallvec::SmallVec::new() };
+        // set's Drop): a later block that forces the deferred fallback, and a `pre_write` that
+        // fails, must not leave a block CLEAN, or siblings park on our abandoned claim. On success
+        // the set goes to the caller, which keeps it until the write's I/O ends.
+        let mut claimed = self.cache.claim_set();
         for block in start_block..=end_block {
             #[allow(clippy::cast_possible_truncation)]
             let idx = block as usize;
@@ -1433,16 +1413,15 @@ impl BlockHandler {
             // means someone else owns the block right now — fall back to
             // the deferred path, whose backfill CLEAN-wait parks until
             // their commit. (Found by the stateright faithful model.)
-            if !self.cache.try_claim_block(idx) {
+            if !claimed.claim(idx) {
                 return None;
             }
-            claimed.blocks.push(idx);
         }
-        // Kept only when `pre_write` succeeds; on failure the guard drops and releases every claim.
+        // On failure the set drops here and releases every claim; on success it is handed on.
         Some(
             self.cache
-                .pre_write(offset, length)
-                .map(|()| claimed.keep())
+                .pre_write(offset, length, &mut claimed)
+                .map(|()| claimed)
                 .map_err(CommandError::from),
         )
     }
@@ -1468,15 +1447,16 @@ impl BlockHandler {
     /// Validates the request (readonly, SSD-full, bounds), then marks blocks
     /// present and clears CRC32. Call BEFORE the data write.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub async fn pre_write(&self, offset: u64, length: u64, fua: bool) -> CommandResult<()> {
+    pub async fn pre_write(&self, offset: u64, length: u64, fua: bool) -> CommandResult<ClaimSet> {
+        let mut claims = self.cache.claim_set();
         if self.admit_write(offset, length, fua)?.is_none() {
-            return Ok(());
+            return Ok(claims);
         }
 
         // Backfill NOT_PRESENT blocks before the io_uring pwrite lands.
         // Phase 2 (pwrite_and_commit) is synchronous and can't fetch from S3.
-        self.backfill_blocks_in_range(offset, length).await?;
-        self.cache.pre_write(offset, length)?;
+        self.backfill_blocks_in_range(offset, length, &mut claims).await?;
+        self.cache.pre_write(offset, length, &mut claims)?;
 
         // Guard against a flush completing between backfill and
         // pwrite_and_commit. If any block was SYNCING during backfill
@@ -1497,14 +1477,15 @@ impl BlockHandler {
                     self.backfill_blocks_in_range(
                         block * block_size,
                         block_size,
+                        &mut claims,
                     )
                     .await?;
-                    self.cache.pre_write(block * block_size, block_size)?;
+                    self.cache.pre_write(block * block_size, block_size, &mut claims)?;
                 }
             }
         }
 
-        Ok(())
+        Ok(claims)
     }
 
     /// Phase 2 of ublk zero-copy write: pwrite data + commit metadata atomically.
@@ -1611,22 +1592,25 @@ impl BlockHandler {
         offset: u64,
         length: u64,
         fua: bool,
-    ) -> CommandResult<
-        parking_lot::lock_api::ArcRwLockReadGuard<
-            parking_lot::RawRwLock,
-            crate::block::write_cache::SyncFile,
-        >,
-    > {
+    ) -> CommandResult<ZcWriteHold> {
         // Bounded: a retry only happens when a flush eviction actually raced
         // this write. A handful absorbs even pathological flush churn; the cap
         // prevents an unbounded spin if something is wedged — we'd rather fail
         // the IO loudly (-EIO) than hang the queue.
         const MAX_BACKFILL_RETRIES: usize = 16;
         for attempt in 0..MAX_BACKFILL_RETRIES {
-            self.pre_write(offset, length, fua).await?;
+            // Held (not failed) while the handoff gate is frozen or cut; see `cut_for_handoff` for the re-check under the rotation gate below.
+            // Order: handoff gate first, then claims, so a frozen volume never takes a claim.
+            self.gate.wait_admits().await;
+            let claims = self.pre_write(offset, length, fua).await?;
             let gate = self.zc_inflight_enter();
+            // Under the rotation gate just taken (see `cut_for_handoff`): a write the handoff gate refuses never reaches the kernel.
+            if !self.gate.admits() {
+                drop(gate);
+                continue;
+            }
             match self.zc_promote_for_write_with(&gate, offset, length) {
-                Ok(()) => return Ok(gate),
+                Ok(()) => return Ok(ZcWriteHold::new(claims, gate)),
                 Err(CommandError::BlockEvicted) => {
                     // A flush evicted a block in the backfill→gate gap. Drop
                     // the gate (so rotation can proceed) and re-backfill.
@@ -1922,7 +1906,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_zero_copy_writes_are_refused_when_fenced_or_degraded() {
         let (handler, _temp) = test_handler().await;
-        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Ok(()))));
+        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Ok(_))));
         handler.cache.inner().fenced.store(true, Ordering::Release);
         assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Err(CommandError::IoError))));
         assert!(matches!(handler.pre_write(0, 4096, false).await, Err(CommandError::IoError)));
@@ -2011,23 +1995,27 @@ pub(crate) mod tests {
         assert!(matches!(handler.flush(), Err(CommandError::IoError)));
     }
 
-    /// DV-9: a claim the inline ZC `pre_write` took is released by every exit but a successful `pre_write`.
+    /// DV-9/DV-14: a claim a write took is given back unless the write committed.
     #[tokio::test]
-    async fn dv9_claimed_blocks_are_released_unless_the_write_keeps_them() {
+    async fn dv9_claimed_blocks_are_released_unless_the_write_commits() {
         let (handler, _temp) = test_handler().await;
-        assert!(handler.cache.try_claim_block(3));
-        assert!(handler.cache.block_state(3).is_clean());
         {
-            let mut claimed = ClaimedBlocks { cache: &handler.cache, blocks: smallvec::SmallVec::new() };
-            claimed.blocks.push(3);
-            // dropped: a failed `pre_write`, or a later block forcing the deferred path
+            let mut claims = handler.cache.claim_set();
+            assert!(claims.claim(3));
+            assert!(handler.cache.block_state(3).is_clean());
+            // dropped: a failed `pre_write`, a failed ZC write, or a later block forcing the deferred path
         }
-        assert!(!handler.cache.block_state(3).is_clean(), "a dropped guard leaves no block CLEAN");
-        assert!(handler.cache.try_claim_block(4));
-        let mut claimed = ClaimedBlocks { cache: &handler.cache, blocks: smallvec::SmallVec::new() };
-        claimed.blocks.push(4);
-        claimed.keep();
-        assert!(handler.cache.block_state(4).is_clean(), "a kept claim is not released");
+        assert!(!handler.cache.block_state(3).is_clean(), "a dropped set leaves no block CLEAN");
+        let mut claims = handler.cache.claim_set();
+        assert!(claims.claim(4));
+        claims.settle(4096);
+        drop(claims);
+        assert!(handler.cache.block_state(4).is_clean(), "a committed write's claim is not released");
+        let mut claims = handler.cache.claim_set();
+        assert!(claims.claim(5));
+        claims.settle(-5);
+        drop(claims);
+        assert!(!handler.cache.block_state(5).is_clean(), "a failed write's claim is released");
     }
 
     #[tokio::test]

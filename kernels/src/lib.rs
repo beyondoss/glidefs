@@ -5,13 +5,16 @@
 pub mod attach_kernel;
 pub mod backfill_kernel;
 pub mod block_counters;
+pub mod claim_kernel;
 pub mod completion_kernel;
 pub mod cut_hold;
 pub mod cut_publish;
 pub mod detach_kernel;
 pub mod durability;
+pub mod export_lifecycle;
 pub mod fence_kernel;
 pub mod flush_kernel;
+pub mod handoff_phase;
 pub mod pack_liveness;
 pub mod purge_gate;
 pub mod read_locate;

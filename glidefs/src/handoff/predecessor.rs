@@ -108,7 +108,7 @@ pub async fn run_predecessor(
     tracing::info!(strategy = strategy_name, "handoff: selected cutover strategy");
 
     // Spawn the successor.
-    let successor = spawn_successor(successor_binary, socket_path, config_path, dry_run)?;
+    let mut successor = spawn_successor(successor_binary, socket_path, config_path, dry_run)?;
     tracing::info!(pid = successor.id().unwrap_or(0), dry_run, "handoff: successor spawned");
 
     // Accept the successor's connection. SEQPACKET is connection-
@@ -143,6 +143,7 @@ pub async fn run_predecessor(
         &*strategy,
         timeouts,
         started,
+        &mut successor,
     )
     .await;
 
@@ -170,6 +171,7 @@ async fn run_protocol(
     strategy: &dyn CutoverStrategy,
     timeouts: HandoffTimeouts,
     started: Instant,
+    successor: &mut tokio::process::Child,
 ) -> Result<HandoffOutcome> {
     // Wait for HELLO from successor over the accepted connection.
     let msg = match tokio::time::timeout(
@@ -361,7 +363,7 @@ async fn run_protocol(
         // On freeze failure we are still SERVING; abort the handoff.
         let reason = AbortReason::FreezeFailed { detail: format!("{e:#}") };
         send_one(sock, &HandoffMessage::Abort(reason.clone())).await.ok();
-        // Unfreeze so we can keep serving.
+        // Unfreeze so we can keep serving. PREDS_DEAD was not sent, so the successor is quiet.
         coord.unfreeze_all().await;
         return Ok(HandoffOutcome::Aborted {
             reason: format!("{:?}", reason),
@@ -381,10 +383,11 @@ async fn run_protocol(
         // The cutover failed. We may already have dropped the UblkServer
         // (kernel devices QUIESCED). Try to revive.
         tracing::error!(error = %e, "handoff: predecessor cutover failed; attempting revival");
+        // PREDS_DEAD was not sent, so the successor is quiet (`HandoffCoordinator::successor_quiet`). Reopen the gates before the devices are recovered, so the recovered I/O is admitted.
+        coord.unfreeze_all().await;
         if let Err(rev) = coord.revive_after_failed_handoff().await {
             return Err(anyhow!("cutover failed AND revival failed: cutover={e:#} revival={rev:#}"));
         }
-        coord.unfreeze_all().await;
         return Ok(HandoffOutcome::RevivedFromFailedHandoff {
             duration: started.elapsed(),
         });
@@ -393,6 +396,8 @@ async fn run_protocol(
     #[cfg(feature = "test-fault-injection")]
     crate::handoff::fault::inject("p_crash_after_cutover");
 
+    // Noted before the send: once the message may have left, the successor may replay.
+    coord.note_preds_dead_sent();
     send_one(sock, &HandoffMessage::PredsDead).await.context("send PREDS_DEAD")?;
     tracing::info!("handoff: PREDS_DEAD sent; awaiting ALIVE");
 
@@ -403,22 +408,18 @@ async fn run_protocol(
             // Socket EOF / error after PREDS_DEAD — successor likely
             // crashed. Revive.
             tracing::error!(error = %e, "handoff: socket error after PREDS_DEAD; reviving");
-            coord
-                .revive_after_failed_handoff()
+            revive_with_successor_reaped(&coord, successor)
                 .await
                 .context("revival after successor socket-error")?;
-            coord.unfreeze_all().await;
             return Ok(HandoffOutcome::RevivedFromFailedHandoff {
                 duration: started.elapsed(),
             });
         }
         Err(_) => {
             tracing::error!("handoff: timeout waiting for ALIVE; reviving");
-            coord
-                .revive_after_failed_handoff()
+            revive_with_successor_reaped(&coord, successor)
                 .await
                 .context("revival after ALIVE timeout")?;
-            coord.unfreeze_all().await;
             return Ok(HandoffOutcome::RevivedFromFailedHandoff {
                 duration: started.elapsed(),
             });
@@ -429,16 +430,14 @@ async fn run_protocol(
         HandoffMessage::Alive { recovered_count } => recovered_count,
         HandoffMessage::Abort(r) => {
             tracing::error!(reason = ?r, "handoff: successor aborted after PREDS_DEAD; reviving");
-            coord.revive_after_failed_handoff().await?;
-            coord.unfreeze_all().await;
+            revive_with_successor_reaped(&coord, successor).await?;
             return Ok(HandoffOutcome::RevivedFromFailedHandoff {
                 duration: started.elapsed(),
             });
         }
         other => {
             tracing::error!(?other, "handoff: unexpected message after PREDS_DEAD; reviving");
-            coord.revive_after_failed_handoff().await?;
-            coord.unfreeze_all().await;
+            revive_with_successor_reaped(&coord, successor).await?;
             return Ok(HandoffOutcome::RevivedFromFailedHandoff {
                 duration: started.elapsed(),
             });
@@ -481,6 +480,22 @@ async fn run_protocol(
         recovered_count,
         duration,
     })
+}
+
+/// Revive after PREDS_DEAD was sent: the successor may be replaying the WAL tail (a slow one is still alive at the ALIVE timeout), so it is
+/// killed and reaped first, and only then do the gates reopen (`handoff_phase::unfreeze` reopens a cut gate only for a quiet successor) and the
+/// devices come back. Two writers never serve one volume.
+async fn revive_with_successor_reaped(
+    coord: &crate::handoff::HandoffCoordinator,
+    successor: &mut tokio::process::Child,
+) -> Result<(), crate::block::router::RouterError> {
+    // SIGKILL and wait: `Ok`, or already reaped, both mean it is gone. A successor that cannot be reaped leaves the gates cut: this process
+    // does not serve beside a successor that may be replaying.
+    if successor.kill().await.is_ok() || matches!(successor.try_wait(), Ok(Some(_))) {
+        coord.note_successor_reaped();
+    }
+    coord.unfreeze_all().await;
+    coord.revive_after_failed_handoff().await.map(|_| ())
 }
 
 fn spawn_successor(

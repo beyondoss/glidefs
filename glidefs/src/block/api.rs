@@ -322,6 +322,22 @@ fn device_error_response(name: &str, e: &RouterError) -> Response<BoxBody> {
     }
 }
 
+/// The fence token a purge or a promote carries: `?generation=` and `?lease_revision=` (each absent or unparsable is 0, the lowest token, which
+/// only an unfenced volume admits).
+fn request_token<B>(req: &Request<B>) -> (u64, u64) {
+    let mut token = (0u64, 0u64);
+    if let Some(q) = req.uri().query() {
+        for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+            match k.as_ref() {
+                "generation" => token.0 = v.parse().unwrap_or(0),
+                "lease_revision" => token.1 = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    token
+}
+
 fn error_response(status: StatusCode, message: &str) -> Response<BoxBody> {
     json_response(status, &ApiResponse::error(message))
 }
@@ -901,10 +917,14 @@ where
                     StatusCode::OK,
                     &ExportInfoResponse::from(export),
                 ),
-                None => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
+                // Boot withheld it (`boot_fate`): a typed error, never a 404 that reads as "gone".
+                None => match router.withheld_answer(name) {
+                    Some((glidefs_kernels::export_lifecycle::Fate::Withhold410, msg)) => {
+                        error_response(StatusCode::GONE, &format!("lineage_lost: {msg}"))
+                    }
+                    Some((_, msg)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {msg}")),
+                    None => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                },
             }
         }
 
@@ -1165,7 +1185,8 @@ where
 
         // POST /api/exports/{name}/promote - Promote readonly to read-write
         (Method::POST, ["api", "exports", name, "promote"]) => {
-            match router.promote_export(name).await {
+            let (generation, lease_revision) = request_token(&req);
+            match router.promote_export(name, generation, lease_revision).await {
                 Ok(()) => json_response(
                     StatusCode::OK,
                     &ApiResponse::success(format!("Export '{}' promoted to read-write", name)),
@@ -1178,6 +1199,8 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}'", name),
                 ),
+                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
+                Err(e @ RouterError::HolderUnreadable { .. }) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -1251,7 +1274,9 @@ where
                 .unwrap_or(false);
 
             let _set = router.export_set_changing().await;
-            match router.remove_export(name, purge).await {
+            let (generation, lease_revision) = request_token(&req);
+            let removed = if purge { router.purge_export(name, generation, lease_revision).await } else { router.detach_export(name).await };
+            match removed {
                 Ok(()) => json_response(
                     StatusCode::OK,
                     &ApiResponse::success(format!("Export '{}' removed", name)),
@@ -1264,6 +1289,8 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}'", name),
                 ),
+                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
+                Err(e @ RouterError::HolderUnreadable { .. }) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -2838,6 +2865,38 @@ mod tests {
             None,
         )
         .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Theorem W (`export_lifecycle::mutation_gate`, `mut_purge_admits_stale`, `mut_promote_admits_stale`): a purge or promote carrying a token
+    /// below the store's is refused (409) and changes nothing; at the store's token it is admitted.
+    #[tokio::test]
+    async fn test_a_stale_token_cannot_purge_or_promote() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let resp = request(
+            &router,
+            Method::PUT,
+            "/api/exports/vol1",
+            Some(r#"{"size_gb": 0.01, "generation": 5, "lease_revision": 2}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        for url in ["/api/exports/vol1?purge=true", "/api/exports/vol1?purge=true&generation=5&lease_revision=1", "/api/exports/vol1?purge=true&generation=4&lease_revision=9"] {
+            let resp = request(&router, Method::DELETE, url, None).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{url}");
+        }
+        for url in ["/api/exports/vol1/promote", "/api/exports/vol1/promote?generation=5&lease_revision=1"] {
+            let resp = request(&router, Method::POST, url, None).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{url}");
+        }
+        let resp = request(&router, Method::GET, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the refused purge deleted nothing");
+
+        let resp = request(&router, Method::POST, "/api/exports/vol1/promote?generation=5&lease_revision=2", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=5&lease_revision=2", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
 

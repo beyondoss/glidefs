@@ -379,6 +379,17 @@ impl WriteCache<Active> {
         .await;
     }
 
+    /// The fencing token this writer holds: `(generation, lease_revision)`, `0/0` until an attach or a handoff snapshot gives it one.
+    pub fn held_token(&self) -> (u64, u64) {
+        (*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock())
+    }
+
+    /// A handoff successor adopts the token the predecessor held (carried by `ExportSnapshot`).
+    pub fn seed_held_token(&self, generation: u64, lease_revision: u64) {
+        *self.inner.current_generation.lock() = generation;
+        *self.inner.current_lease_revision.lock() = lease_revision;
+    }
+
     /// Read the current handoff phase.
     pub fn handoff_phase(&self) -> super::inner::HandoffPhase {
         super::inner::HandoffPhase::from_u8(
@@ -386,6 +397,22 @@ impl WriteCache<Active> {
                 .handoff_phase
                 .load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+
+    /// A handoff began: nothing PUTs to the store from here (a flush already running finishes; see [`Self::cut_flushes`]).
+    pub fn freeze_flushes(&self) {
+        self.inner.flush_gate.freeze();
+    }
+
+    /// `freeze_all`'s drain of the flush gate: `true` once every flush, snapshot, drain, manifest sync and attach stamp admitted before the
+    /// freeze has finished and the gate is cut, so this process issues no PUT after PREDS_DEAD.
+    pub fn cut_flushes(&self) -> bool {
+        self.inner.flush_gate.cut(false)
+    }
+
+    /// The handoff ended (aborted, or the successor took over): the flush gate reopens, unless it is cut and the successor may be replaying.
+    pub fn unfreeze_flushes(&self, successor_quiet: bool) {
+        self.inner.flush_gate.unfreeze(successor_quiet);
     }
 
     /// Wait for any in-flight atomic flush cycle (Upload→ManifestSync
@@ -445,7 +472,7 @@ impl WriteCache<Active> {
             }
             let old = self.inner.state_map.get(idx);
             if old != SparseBlockState::DIRTY {
-                self.inner.state_map.set_present(idx);
+                // To DIRTY from whatever the block is (a restart-time replay: no CLEAN is made on the way).
                 let current = self.inner.state_map.get(idx);
                 if current != SparseBlockState::DIRTY
                     && self
@@ -585,47 +612,6 @@ impl WriteCache<Active> {
         self.inner.is_present(block_idx)
     }
 
-    /// Try to claim a NOT_PRESENT block (CAS NOT_PRESENT → CLEAN).
-    /// Returns true if this call won the transition, false if already
-    /// present OR if the block's promote claim is currently held.
-    ///
-    /// The CAS is linearized THROUGH the promote claim: a promote holder
-    /// captures the block state, preads the flushing file, and pwrites the
-    /// copy into the active file — if a writer could claim the state
-    /// (NP→CLEAN) and land guest data between that capture and the pwrite,
-    /// the promote's stale flushing-file copy would clobber the committed
-    /// newer write (the promote-side CAS "fails harmlessly", but its pwrite
-    /// has already landed — found by the stateright faithful model). Taking
-    /// the promote claim for the duration of the CAS makes "who materializes
-    /// this block" a single linearization point: a promoter in flight ⇒ the
-    /// claim fails and the caller waits/retries; a won claim ⇒ no promoter
-    /// can start (promote re-reads state under its claim and CLEAN is not
-    /// promotable).
-    #[inline]
-    pub fn try_claim_block(&self, block_idx: usize) -> bool {
-        let Some(token) = self.inner.promote_claim.try_claim_promote(block_idx) else {
-            return false;
-        };
-        let won = self.inner.try_set_present(block_idx);
-        self.inner.promote_claim.release_token(block_idx, token);
-        won
-    }
-
-    /// Revert a claim taken by [`try_claim_block`] (CAS CLEAN → NOT_PRESENT).
-    ///
-    /// For the claim-first backfill error path: a claimed block whose S3
-    /// fetch failed must not stay CLEAN — sibling writers park on the
-    /// CLEAN-wait expecting a CLEAN→DIRTY transition that would never come.
-    /// Returns true if this call performed the transition.
-    #[inline]
-    pub fn unclaim_block(&self, block_idx: usize) -> bool {
-        use crate::block::block_map::SparseBlockState;
-        self.inner
-            .state_map
-            .cas(block_idx, SparseBlockState::CLEAN, SparseBlockState::NOT_PRESENT)
-            .is_ok()
-    }
-
     /// Claim a NOT_PRESENT block for MATERIALIZATION (S3 backfill), holding
     /// the block's promote claim until the returned guard drops.
     ///
@@ -651,13 +637,21 @@ impl WriteCache<Active> {
     pub fn claim_block_for_materialization(
         &self,
         block_idx: usize,
+        claims: &mut super::claim::ClaimSet,
     ) -> Option<MaterializationClaim<'_>> {
-        let token = self.inner.promote_claim.try_claim_token(block_idx)?;
-        if !self.inner.try_set_present(block_idx) {
-            self.inner.promote_claim.release_token(block_idx, token);
-            return None;
-        }
+        // The CLEAN goes into `claims`, which gives it back (owner-checked) if the write that holds it ends
+        // without committing, whatever happens to this guard.
+        let token = claims.claim_materialization(block_idx)?;
         Some(MaterializationClaim { cache_inner: &self.inner, block_idx, token })
+    }
+
+    /// Test helper: a materialization claim whose CLEAN is never given back.
+    #[cfg(test)]
+    pub(crate) fn claim_block_for_materialization_leaked(&self, block_idx: usize) -> Option<MaterializationClaim<'_>> {
+        let mut claims = self.claim_set();
+        let claim = self.claim_block_for_materialization(block_idx, &mut claims);
+        std::mem::forget(claims);
+        claim
     }
 }
 
@@ -1091,6 +1085,9 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         clean_cache: Option<&Arc<dyn BlockCache>>,
     ) -> Result<(FlushStats, u64), CacheError> {
+        // The one gate every flush path takes (the background `flush_packs`, and the snapshot / drain passes `flush_until_no_skips`): while a
+        // handoff has the flush gate frozen or cut, no rotation runs and nothing is PUT.
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let seq_cutpoint = self.inner.sequence.current();
 
         // Guard: if a flushing file exists on disk from a previous flush whose
@@ -1661,17 +1658,37 @@ impl WriteCache<Active> {
         let need_sync = !staged_appends.is_empty();
         if need_sync {
             let mut vm = volume_manifest.write();
-            for (chunk_idx, pack_id, live) in staged_appends {
-                total_stats.touched_chunks.insert(chunk_idx);
-                vm.append_pack(chunk_idx, pack_id, live);
+            // The token the manifest carries after this sync is the proven kernel's (`fence_kernel::sync_stamp`): our composite fencing token
+            // (generation + lease_revision) when it is at least the stored one, so a strictly-older incumbent's sync is rejected and a fresh
+            // node learns the owner token; a refusal when the stored token is higher (a restarted writer holding `0/0`, or one a newer holder
+            // fenced) latches fenced and syncs nothing: it never lowers the stored token. 0/0 against 0/0 = un-fenced (zero churn: the
+            // manifest stays v5/v6); a generation-only token (lease_revision 0) stays v7/v8.
+            let (held_gen, held_lease) = self.held_token();
+            match crate::block::fence::sync_stamp(vm.generation, vm.lease_revision, held_gen, held_lease) {
+                crate::block::fence::SyncStamp::Stamp { generation, lease_revision } => {
+                    for (chunk_idx, pack_id, live) in staged_appends {
+                        total_stats.touched_chunks.insert(chunk_idx);
+                        vm.append_pack(chunk_idx, pack_id, live);
+                    }
+                    vm.generation = generation;
+                    vm.lease_revision = lease_revision;
+                }
+                crate::block::fence::SyncStamp::Fenced => {
+                    let superseded_by = vm.generation;
+                    drop(vm);
+                    self.inner
+                        .fenced
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    warn!(
+                        export = %self.inner.export_name,
+                        held = held_gen,
+                        held_lease,
+                        superseded_by,
+                        "manifest sync FENCED: the stored token is above the one this writer holds"
+                    );
+                    return Err(CacheError::Fenced { held: held_gen, superseded_by });
+                }
             }
-            // Stamp our composite fencing token (generation + lease_revision)
-            // into every synced manifest so a strictly-older incumbent's sync is
-            // rejected (and so a fresh node learns the owner token). 0/0 =
-            // un-fenced (zero churn: the manifest stays v5/v6); a generation-only
-            // token (lease_revision 0) stays v7/v8.
-            vm.generation = *self.inner.current_generation.lock();
-            vm.lease_revision = *self.inner.current_lease_revision.lock();
         }
 
         #[cfg(feature = "test-utils")]
@@ -1859,12 +1876,16 @@ impl WriteCache<Active> {
         // The freeze window is bounded (~hundreds of ms). Dirty data
         // accumulates briefly; the new daemon resumes flushing once
         // takeover completes.
-        if self.handoff_phase().is_active() {
-            debug!("flush_packs: skipping (handoff in progress)");
-            return Ok((FlushStats::default(), 0));
-        }
-        self.flush_dirty_inner(content_store, pack_index_cache, volume_manifest, clean_cache)
+        match self
+            .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, clean_cache)
             .await
+        {
+            Err(CacheError::HandoffInProgress) => {
+                debug!("flush_packs: skipping (handoff in progress)");
+                Ok((FlushStats::default(), 0))
+            }
+            other => other,
+        }
     }
 
     /// Upload the VolumeManifest (binary GLVM) to S3.
@@ -1889,6 +1910,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let manifest_bytes = volume_manifest.read().serialize()?;
         let expected_etag = self.inner.manifest_etag.lock().clone();
         let new_etag = content_store
@@ -1976,6 +1998,7 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<FlushStats, CacheError> {
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
         let (stats, _seq_cutpoint) = self
@@ -2024,21 +2047,15 @@ impl WriteCache<Active> {
         &self,
         content_store: &ContentStore,
     ) -> Option<CacheError> {
-        let held = *self.inner.current_generation.lock();
-        let held_lease = *self.inner.current_lease_revision.lock();
-        let held_token = crate::block::fence::compose_token(held, held_lease);
-        if held_token == 0 {
-            return None;
-        }
+        let (held, held_lease) = self.held_token();
         let (data, _etag) = content_store
             .get_manifest(&self.inner.export_name)
             .await
             .ok()
             .flatten()?;
         let s3_vm = crate::block::volume_manifest::VolumeManifest::deserialize(&data).ok()?;
-        let s3_token =
-            crate::block::fence::compose_token(s3_vm.generation, s3_vm.lease_revision);
-        if s3_token <= held_token {
+        // The proven kernel's latch (`fence_kernel::fence_latch`): the store's token is strictly above ours, `0/0` included.
+        if !crate::block::fence::fence_latch(held, held_lease, s3_vm.generation, s3_vm.lease_revision) {
             return None;
         }
         self.inner
@@ -2088,6 +2105,8 @@ impl WriteCache<Active> {
         owner: Option<&str>,
         started: std::time::Instant,
     ) -> Result<SnapshotResult, CacheError> {
+        // The cut PUTs a marker, the manifests and the packs of its flush: it holds the flush gate for all of it.
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).

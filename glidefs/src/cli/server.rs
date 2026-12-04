@@ -178,9 +178,19 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     // (per the local device maps), not every export.json in the shared bucket.
     // Anything else attaches on demand by name (resolve-by-name).
     info!("Recovering this node's exports from local device map...");
+    // Per export (`export_lifecycle::boot_fate`): an export whose recovery failed, or whose static definition could not be saved, is not served;
+    // it is recorded with its typed error (410 lost lineage, 503 otherwise) and retried below, and every other export serves.
+    let mut recovered = 0usize;
     let discovered_count = match router.discover_local_exports().await {
-        Ok(discovered) => {
+        Ok(local) => {
             use futures::stream::{self, StreamExt};
+            let discovered = local.configs;
+            for (name, message) in local.load_failed {
+                router.withhold_unreadable(&name, message);
+            }
+            if local.map_unreadable > 0 {
+                warn!("{} local device map(s) unreadable: exports they list cannot be recovered until the map is readable", local.map_unreadable);
+            }
             let total = discovered.len();
             info!("Found {} local export(s), recovering in parallel...", total);
 
@@ -189,26 +199,15 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
                 .map(|c| format!("{}/exports/{}", &db_path_for_prewarm, c.s3_prefix()))
                 .collect();
 
-            let count: usize = stream::iter(discovered)
+            let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(discovered)
                 .map(|config| {
                     let router = Arc::clone(&router);
-                    async move {
-                        let name = config.name.clone();
-                        match router.create_export(config, false, None, None).await {
-                            Ok(()) => {
-                                info!("Restored export '{}'", name);
-                                1
-                            }
-                            Err(e) => {
-                                warn!("Failed to restore export '{}': {}", name, e);
-                                0
-                            }
-                        }
-                    }
+                    async move { router.boot_recover(config, false).await }
                 })
                 .buffer_unordered(16)
-                .fold(0usize, |acc, n| async move { acc + n })
+                .collect()
                 .await;
+            let count = fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
             info!("Discovered {}/{} export(s) from S3", count, total);
 
             for prefix in &s3_prefixes {
@@ -218,14 +217,15 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             count
         }
         Err(e) => {
-            warn!("Failed to discover exports from S3: {} (continuing with config)", e);
+            warn!("Failed to discover this node's exports: {}", e);
             0
         }
     };
+    recovered += discovered_count;
 
     // Load static exports from config.
     let exports = nbd_config.get_exports();
-    if exports.is_empty() && discovered_count == 0 {
+    if exports.is_empty() && discovered_count == 0 && router.withheld_count() == 0 {
         return Err(anyhow::anyhow!(
             "No exports configured or discovered. Add exports to your config file or use the API to create them."
         ));
@@ -233,29 +233,30 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
 
     {
         use futures::stream::{self, StreamExt};
-        let errors: Vec<_> = stream::iter(exports)
+        let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(exports)
             .map(|config| {
                 let router = Arc::clone(&router);
                 async move {
-                    let name = config.name.clone();
-                    info!("Loading static export '{}' ({}GB)", name, config.size_gb);
-                    router
-                        .create_export(config.clone(), false, None, None)
-                        .await
-                        .with_context(|| format!("Failed to create export '{}'", name))?;
-                    if let Err(e) = router.save_export(&config).await {
-                        warn!("Failed to persist export '{}' to S3: {}", name, e);
-                    }
-                    Ok(())
+                    info!("Loading static export '{}' ({}GB)", config.name, config.size_gb);
+                    router.boot_recover(config, true).await
                 }
             })
             .buffer_unordered(16)
-            .filter_map(|r: Result<()>| async { r.err() })
             .collect()
             .await;
-        if let Some(first) = errors.into_iter().next() {
-            return Err(first);
-        }
+        recovered += fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
+    }
+    info!("{} export(s) serving, {} withheld", recovered, router.withheld_count());
+
+    // FA-supervisor-retry: a withheld export is attempted again on a timer until it serves.
+    if router.withheld_count() > 0 {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move {
+            while router.withheld_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                router.retry_withheld().await;
+            }
+        });
     }
 
     // Prefetch chunk metadata from S3.
