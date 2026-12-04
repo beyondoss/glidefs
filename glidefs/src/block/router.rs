@@ -1290,24 +1290,37 @@ impl ExportRouter {
             let holds_etag = cache.manifest_seen().etag().is_some();
             let d = crate::block::fence::attach_seize(stored_gen, stored_lease, my_gen, my_lease, holds_etag);
             if d.fence == Fence::Reject {
+                // A refusal installs nothing: the cache keeps the token it held.
                 return Ok(Fence::Reject);
             }
             let (effective_gen, effective_lease) = (d.holder_generation, d.holder_lease_revision);
-            *cache.inner.current_generation.lock() = effective_gen;
-            *cache.inner.current_lease_revision.lock() = effective_lease;
 
-            // No seize needed: an equal-token re-attach (which includes a fully non-participating 0/0 caller) doesn't change the stored value.
+            // The token is installed in the cache (and the fenced latch cleared) only after the proven kernel says so
+            // (`fence_kernel::attach_install`): a grant with nothing to stamp (an equal-token re-attach, which includes a fully
+            // non-participating 0/0 caller), or one whose stamp won its `If-Match` CAS. A lost or failed CAS installs nothing.
+            let install = |put_won: bool| {
+                if crate::block::fence::attach_install(d.fence, d.seize, put_won) {
+                    *cache.inner.current_generation.lock() = effective_gen;
+                    *cache.inner.current_lease_revision.lock() = effective_lease;
+                    cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
+                }
+            };
             if !d.seize {
+                install(false);
                 return Ok(Fence::Grant);
             }
 
-            // Seize: stamp the new token into the manifest via the existing
-            // If-Match CAS so an older incumbent's next sync is rejected.
-            {
-                let mut m = volume_manifest.write();
+            // Seize: stamp the new token into the manifest, replacing the version the verdict names so an older incumbent's next sync is
+            // rejected. The stamp is a PUT, so it holds the flush gate (a predecessor whose gate is cut issues none); it waits at a frozen
+            // gate. The in-memory manifest takes the token only after the PUT won.
+            let _put = cache.inner.flush_gate.admit().await;
+            let bytes = {
+                let mut m = volume_manifest.read().clone();
                 m.generation = effective_gen;
                 m.lease_revision = effective_lease;
-            }
+                m.serialize()
+                    .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?
+            };
             // The put mode is the verdict's (`fence_kernel::attach_seize`, `thm_no_attach_after_a_purge_claim`): `Create` when no manifest was
             // read, `IfMatch` on the ETag that was; never an unconditional PUT, which could overwrite a purge's Purging record. A lost race
             // falls to the reload below and the loop re-runs the fence against what is there now.
@@ -1317,24 +1330,28 @@ impl ExportRouter {
                 #[cfg(feature = "mut_attach_stamp_unconditional")]
                 crate::block::fence::PutMode::Overwrite => {
                     // Today's stamp: whatever the object is.
-                    let (bytes, _) = {
-                        let vm = volume_manifest.read();
-                        (vm.serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?, ())
-                    };
                     content_store.seed_manifest(name, bytes).await.map_err(RouterError::ContentStore)?;
+                    install(true);
                     return Ok(Fence::Grant);
                 }
             };
-            match cache.publish_live_as(&content_store, &volume_manifest, stamp_seen).await {
-                Ok(()) => {
+            match content_store.publish_manifest(name, bytes, &stamp_seen, 0).await {
+                Ok(now) => {
+                    {
+                        let mut m = volume_manifest.write();
+                        m.generation = effective_gen;
+                        m.lease_revision = effective_lease;
+                    }
+                    cache.set_manifest_seen(now);
+                    install(true);
                     info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
                     return Ok(Fence::Grant);
                 }
-                Err(CacheError::ContentStore(
+                Err(
                     crate::block::content_store::ContentStoreError::PreconditionFailed(_)
                     | crate::block::content_store::ContentStoreError::ManifestGone(_)
                     | crate::block::content_store::ContentStoreError::ManifestFenced { .. },
-                )) => {
+                ) => {
                     // A concurrent attach moved the manifest (or a purge removed it). Reload it (and its version) and re-run the fence
                     // against the fresh token.
                     match content_store.get_manifest(name).await {

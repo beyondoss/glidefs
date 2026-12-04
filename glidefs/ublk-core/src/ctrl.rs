@@ -586,22 +586,26 @@ impl UblkJsonManager {
 
         if let Some(parent_dir) = json_path.parent() {
             std::fs::create_dir_all(parent_dir)?;
-            // Chmod after create: 0o777 is intentional (world-accessible device
-            // metadata directory) and must bypass the process umask. Anchored
-            // to the inode via O_NOFOLLOW to avoid a symlink-swap window.
-            Self::set_dir_permission(parent_dir, 0o777)?;
+            // The run dir is root's: other users may read it but never write it. The JSON names the
+            // export a recovered device is bound to, so whoever can write it could point a device at
+            // another export. Anchored to the inode via O_NOFOLLOW to avoid a symlink-swap window.
+            Self::set_dir_permission(parent_dir, 0o755)?;
         }
 
-        // Open with mode 0o700 at creation time so the file is never
-        // world-readable, even briefly.
-        let mut run_file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o700)
-            .open(json_path)?;
-
-        run_file.write_all(self.json.to_string().as_bytes())?;
+        // Write a sibling temp file (mode 0o600 from creation, never world-readable even briefly), fsync
+        // it, then rename over the JSON: a reader or a crash sees the old file or the whole new one.
+        let tmp_path = json_path.with_extension("json.tmp");
+        {
+            let mut tmp = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            tmp.write_all(self.json.to_string().as_bytes())?;
+            tmp.sync_all()?;
+        }
+        fs::rename(&tmp_path, json_path)?;
         Ok(0)
     }
 
@@ -857,6 +861,9 @@ pub struct UblkCtrl {
     inner: RwLock<UblkCtrlInner>,
 }
 
+/// How long `start_user_recover` waits for a device that is still `-EBUSY` (its previous daemon's ring not yet closed).
+const START_RECOVER_BUSY_BUDGET_MS: u32 = 30_000;
+
 pub(crate) struct UblkCtrlInner {
     pub(crate) name: Option<String>,
     file: fs::File,
@@ -876,6 +883,10 @@ pub(crate) struct UblkCtrlInner {
     queue_tids: Vec<i32>,
     queue_selected_cpus: Vec<usize>,
     pub(crate) nr_queues_configured: u16,
+    /// A command that waits out a busy device (`START_USER_RECOVERY`) sets its budget and what it has
+    /// waited; every other command runs with a budget of 0, so `-EBUSY` fails it.
+    busy_waited_ms: u32,
+    busy_budget_ms: u32,
 }
 
 /// Affinity management helpers
@@ -1227,6 +1238,8 @@ impl UblkCtrlInner {
             dev_info,
             json_manager: UblkJsonManager::new(dev_info.dev_id),
             cmd_token: 0,
+            busy_waited_ms: 0,
+            busy_budget_ms: 0,
             queue_tids,
             queue_selected_cpus,
             nr_queues_configured: 0,
@@ -1270,6 +1283,8 @@ impl UblkCtrlInner {
             dev_info,
             json_manager: UblkJsonManager::new(dev_info.dev_id),
             cmd_token: 0,
+            busy_waited_ms: 0,
+            busy_budget_ms: 0,
             queue_tids,
             queue_selected_cpus,
             nr_queues_configured: 0,
@@ -1512,11 +1527,11 @@ impl UblkCtrlInner {
     }
 
     /// Convert uring result to UblkError
-    fn ublk_err_to_result(res: i32) -> Result<i32, UblkError> {
-        if res >= 0 || res == -libc::EBUSY {
-            Ok(res)
-        } else {
-            Err(UblkError::UringIOError(res))
+    fn ublk_err_to_result(&self, res: i32) -> Result<i32, UblkError> {
+        match glidefs_kernels::ublk_ctrl_kernel::ctrl_verdict(res, self.busy_waited_ms, self.busy_budget_ms) {
+            glidefs_kernels::ublk_ctrl_kernel::Ctrl::Done => Ok(res),
+            // A busy device is an error for the caller; `start_user_recover` asks the kernel again whether to wait.
+            _ => Err(UblkError::UringIOError(res)),
         }
     }
 
@@ -1545,7 +1560,7 @@ impl UblkCtrlInner {
             }
         }
 
-        Self::ublk_err_to_result(res)
+        self.ublk_err_to_result(res)
     }
 
     fn ublk_ctrl_cmd(&mut self, data: &UblkCtrlCmdData) -> Result<i32, UblkError> {
@@ -1574,7 +1589,7 @@ impl UblkCtrlInner {
             }
         }
 
-        Self::ublk_err_to_result(res)
+        self.ublk_err_to_result(res)
     }
 
     /// Prepare ADD_DEV command data
@@ -2514,18 +2529,27 @@ impl UblkCtrl {
     /// Start user recover for this device
     ///
     pub fn start_user_recover(&self) -> Result<i32, UblkError> {
-        let mut count = 0u32;
-        let unit = 100_u32;
+        use glidefs_kernels::ublk_ctrl_kernel::{ctrl_verdict, Ctrl};
+        let unit: u32 = 100;
+        let budget: u32 = START_RECOVER_BUSY_BUDGET_MS;
+        let mut waited: u32 = 0;
 
         loop {
-            let res = self.get_inner_mut().__start_user_recover();
-            if let Ok(r) = res {
-                if r == -libc::EBUSY {
+            let res = {
+                let mut inner = self.get_inner_mut();
+                inner.busy_waited_ms = waited;
+                inner.busy_budget_ms = budget;
+                let r = inner.__start_user_recover();
+                inner.busy_waited_ms = 0;
+                inner.busy_budget_ms = 0;
+                r
+            };
+            // A busy device is waited out while the budget lasts; any other result (or the budget spent) is the answer.
+            if let Err(UblkError::UringIOError(code)) = &res {
+                if ctrl_verdict(*code, waited, budget) == Ctrl::Retry {
                     std::thread::sleep(std::time::Duration::from_millis(u64::from(unit)));
-                    count += unit;
-                    if count < 30000 {
-                        continue;
-                    }
+                    waited = waited.saturating_add(unit);
+                    continue;
                 }
             }
             return res;

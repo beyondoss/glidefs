@@ -22,6 +22,9 @@ use crate::block::state::Active;
 use crate::block::write_cache::{HandoffPhase, WriteCache};
 use crate::handoff::protocol::ExportSnapshot;
 
+/// How long `freeze_all` waits for the writes admitted before the freeze to complete before it fails the handoff.
+const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// All graceful-handoff entry points the predecessor/successor state
 /// machines and `CutoverStrategy` impls need.
 ///
@@ -29,6 +32,10 @@ use crate::handoff::protocol::ExportSnapshot;
 /// is encouraged when the coordinator needs to be shared across tasks.
 pub struct HandoffCoordinator {
     router: Arc<ExportRouter>,
+    /// PREDS_DEAD was sent: from here the successor may be replaying the WAL tail.
+    preds_dead_sent: std::sync::atomic::AtomicBool,
+    /// The successor was killed and reaped.
+    successor_reaped: std::sync::atomic::AtomicBool,
 }
 
 impl HandoffCoordinator {
@@ -36,7 +43,28 @@ impl HandoffCoordinator {
     /// for per-export state; the coordinator just adds handoff-specific
     /// orchestration on top.
     pub fn new(router: Arc<ExportRouter>) -> Self {
-        Self { router }
+        Self {
+            router,
+            preds_dead_sent: std::sync::atomic::AtomicBool::new(false),
+            successor_reaped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// PREDS_DEAD went to the successor.
+    pub fn note_preds_dead_sent(&self) {
+        self.preds_dead_sent.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The successor was killed and reaped: it replays nothing from here.
+    pub fn note_successor_reaped(&self) {
+        self.successor_reaped.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the successor cannot be replaying: PREDS_DEAD was not sent, or the successor was reaped (the `successor_quiet` of
+    /// `handoff_phase::unfreeze`).
+    fn successor_quiet(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        !self.preds_dead_sent.load(Acquire) || self.successor_reaped.load(Acquire)
     }
 
     /// Borrow the underlying router. Used where existing code paths
@@ -101,12 +129,15 @@ impl HandoffCoordinator {
             };
             let state = state.value();
             let last_wal_seq = state.cache.last_persisted_seq();
+            let (generation, lease_revision) = state.cache.held_token();
             out.push(ExportSnapshot {
                 name: name.clone(),
                 size_bytes: state.handler.device_size(),
                 readonly: state.readonly,
                 last_wal_seq,
                 ublk_dev_id: dev_id_map.get(&name).copied(),
+                generation,
+                lease_revision,
             });
         }
 
@@ -174,7 +205,7 @@ impl HandoffCoordinator {
         }
 
         let router = &self.router;
-        stream::iter(to_warm)
+        let failed: Vec<String> = stream::iter(to_warm)
             .map(|snap| async move {
                 let attach = async {
                     let config = router.resolve_export(&snap.name).await.ok()??;
@@ -185,7 +216,27 @@ impl HandoffCoordinator {
             .buffer_unordered(16)
             .filter_map(|failed| async move { failed })
             .collect()
-            .await
+            .await;
+
+        // The successor is the same writer as the predecessor: it holds the token the predecessor held, so its syncs are stamped and a volume a
+        // newer holder took still refuses it (`fence_kernel::sync_stamp`).
+        // The token is adopted only when it is the one the store carries (`fence_kernel::adopt_seed`): a fenced predecessor's lower token or a
+        // token the store never saw refuses the export, so the handoff aborts and the predecessor keeps serving.
+        let mut failed = failed;
+        for snap in snapshot {
+            if let Some(state) = self.router.exports_map().get(&snap.name) {
+                let (stored_gen, stored_lease) = {
+                    let m = state.volume_manifest.read();
+                    (m.generation, m.lease_revision)
+                };
+                if crate::block::fence::adopt_seed(stored_gen, stored_lease, snap.generation, snap.lease_revision) {
+                    state.cache.seed_held_token(snap.generation, snap.lease_revision);
+                } else if !failed.contains(&snap.name) {
+                    failed.push(snap.name.clone());
+                }
+            }
+        }
+        failed
     }
 
     /// Set the per-export handoff phase on every WriteCache.
@@ -197,8 +248,15 @@ impl HandoffCoordinator {
             .iter()
             .map(|e| Arc::clone(&e.value().cache))
             .collect();
+        let successor_quiet = self.successor_quiet();
         for c in caches {
             c.set_handoff_phase(phase).await;
+            // The flush gate follows the phase: any handoff phase freezes it; Idle reopens it (a cut gate only for a quiet successor).
+            if matches!(phase, HandoffPhase::Idle) {
+                c.unfreeze_flushes(successor_quiet);
+            } else {
+                c.freeze_flushes();
+            }
         }
     }
 
@@ -236,33 +294,41 @@ impl HandoffCoordinator {
             // Pause the per-export checkpoint truncate so the WAL
             // stays intact for the successor's tail-replay window.
             cache.set_handoff_phase(HandoffPhase::Freezing).await;
+            // No flush, snapshot, drain or manifest sync starts from here; the cut below waits for the ones running.
+            cache.freeze_flushes();
         }
 
         use futures::stream::{self, StreamExt};
 
-        // Wait for any in-flight atomic flush to complete. Phase=Freezing
-        // is set before this acquire so any *new* flush_packs call sees
-        // is_active() and short-circuits — only one cycle (the one
-        // already inside the lock when WARMING began) can be in flight.
-        // Generous 30s timeout: a stuck network upload shouldn't hang
-        // handoff forever, but atomic flush typically finishes in ~1s.
-        stream::iter(states.iter().map(|(name, _, cache)| (name.clone(), Arc::clone(cache))))
-            .for_each_concurrent(16, |(name, cache)| async move {
-                if (tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    cache.wait_for_inflight_flush(),
-                )
-                .await)
-                    .is_err()
-                {
-                    tracing::warn!(
-                        export = %name,
-                        "handoff: in-flight atomic flush did not complete within 30s; \
-                         proceeding with cutover (successor will recover via flushing file + S3)"
-                    );
+        // CUT: every write admitted before the freeze completes before the WAL is fsynced and the successor replays it (the proven
+        // `handoff_phase::cut`). A write that does not finish in time fails the freeze (the caller aborts and reopens the gates): the successor
+        // never replays under a predecessor that can still append.
+        let cut_errs: Vec<_> = stream::iter(states.iter().map(|(name, handler, cache)| (name.clone(), Arc::clone(handler), Arc::clone(cache))))
+            .map(|(name, handler, cache)| async move {
+                let deadline = tokio::time::Instant::now() + CUT_WAIT;
+                loop {
+                    // Both gates, every pass: the writes (WAL appends) and the flushes (every PUT) admitted before the freeze are done.
+                    let writes_cut = handler.cut_for_handoff();
+                    let flushes_cut = cache.cut_flushes();
+                    if writes_cut && flushes_cut {
+                        return None;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Some(name);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
             })
+            .buffer_unordered(16)
+            .filter_map(|r| async move { r })
+            .collect()
             .await;
+        if let Some(name) = cut_errs.into_iter().next() {
+            return Err(RouterError::ShutdownIncomplete {
+                incomplete_count: 1,
+                details: format!("writes or flushes still in flight on '{name}' after {}s; handoff not cut (nothing proceeds past a flush in flight)", CUT_WAIT.as_secs()),
+            });
+        }
 
         let errs: Vec<_> = stream::iter(states.into_iter())
             .map(|(name, _handler, cache)| async move {
@@ -289,7 +355,9 @@ impl HandoffCoordinator {
     /// Reverse [`Self::freeze_all`]. Called on the predecessor's
     /// revival path if the successor crashes between PREDS_DEAD and
     /// ALIVE.
+    /// A cut gate reopens only while the successor is quiet: PREDS_DEAD was not sent, or the successor was killed and reaped.
     pub async fn unfreeze_all(&self) {
+        let successor_quiet = self.successor_quiet();
         let states: Vec<(Arc<BlockHandler>, Arc<WriteCache<Active>>)> = self
             .router
             .exports_map()
@@ -300,8 +368,9 @@ impl HandoffCoordinator {
             })
             .collect();
         for (h, c) in states {
-            h.unfreeze();
+            h.unfreeze(successor_quiet);
             c.set_handoff_phase(HandoffPhase::Idle).await;
+            c.unfreeze_flushes(successor_quiet);
         }
         info!("handoff: handlers unfrozen (handoff aborted)");
     }
@@ -324,135 +393,94 @@ impl HandoffCoordinator {
         Ok(())
     }
 
-    /// Successor-side: recover the QUIESCED devices the predecessor
-    /// left behind. Called from `CrhStrategy::successor_takeover`.
+    /// Successor-side, every exported volume whatever its transport (ublk or NBD): replay the WAL tail, resolve the flushing file, reload the
+    /// manifest from the store, and adopt the export only when the proven verdict says the cache and manifest are current
+    /// (`handoff_phase::takeover_verdict`: the replay reached the predecessor's `last_wal_seq`, the manifest is the store's). Any export refused,
+    /// or any step failing, fails the takeover: the successor sends Abort and the predecessor revives, so nothing stale is served.
+    ///
+    /// The WAL replay and flush-file recovery were deferred in `WriteCache::open` (passive mode): touching the active data file or the flushing
+    /// file while the predecessor was still uploading would race writes and corrupt blocks.
+    pub async fn takeover_exports(&self, exports: &[ExportSnapshot]) -> Result<(), RouterError> {
+        use glidefs_kernels::handoff_phase::{Fetch, Takeover, takeover_verdict};
+        let incomplete = |details: String| RouterError::ShutdownIncomplete { incomplete_count: 1, details };
+        for snap in exports {
+            let Some(state) = self.router.exports_map().get(&snap.name) else {
+                return Err(incomplete(format!("takeover: '{}' is not in the successor's router", snap.name)));
+            };
+            let cache = Arc::clone(&state.value().cache);
+            let cs = Arc::clone(&state.value().content_store);
+            let vm = Arc::clone(&state.value().volume_manifest);
+            drop(state);
+
+            let replay_cache = Arc::clone(&cache);
+            match tokio::task::spawn_blocking(move || replay_cache.replay_wal_tail()).await {
+                Ok(Ok(n)) => {
+                    if n > 0 {
+                        info!(export = %snap.name, replayed = n, "handoff: tail-replayed WAL entries");
+                    }
+                }
+                Ok(Err(e)) => return Err(incomplete(format!("WAL tail replay failed for '{}': {e}", snap.name))),
+                Err(e) => return Err(incomplete(format!("spawn_blocking failed: {e}"))),
+            }
+            let flush_cache = Arc::clone(&cache);
+            match tokio::task::spawn_blocking(move || flush_cache.recover_pending_flush_file()).await {
+                Ok(Ok(n)) => {
+                    if n > 0 {
+                        info!(export = %snap.name, acted_on = n, "handoff: post-takeover flush-file recovery");
+                    }
+                }
+                Ok(Err(e)) => {
+                    return Err(incomplete(format!("post-takeover flush-file recovery failed for '{}': {e}", snap.name)));
+                }
+                Err(e) => return Err(incomplete(format!("spawn_blocking failed: {e}"))),
+            }
+
+            // The manifest loaded at WARMING predates the predecessor's freeze: it may have synced packs since. Reload it, and read the verdict
+            // from what the reload found.
+            let (fetch, fetched) = match cs.get_manifest(&snap.name).await {
+                Ok(Some((data, etag))) => match crate::block::volume_manifest::VolumeManifest::deserialize(&data) {
+                    Ok(new_vm) => (Fetch::Fetched, Some((new_vm, etag))),
+                    Err(e) => {
+                        tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                        (Fetch::Failed, None)
+                    }
+                },
+                Ok(None) => (Fetch::Absent, None),
+                Err(e) => {
+                    tracing::warn!(export = %snap.name, error = %e, "handoff: the manifest fetch failed");
+                    (Fetch::Failed, None)
+                }
+            };
+            let local_manifest_empty = vm.read().all_pack_ids().is_empty();
+            match takeover_verdict(cache.last_persisted_seq(), snap.last_wal_seq, fetch, local_manifest_empty) {
+                Takeover::Adopt => {
+                    if let Some((new_vm, etag)) = fetched {
+                        *vm.write() = new_vm;
+                        cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
+                        info!(export = %snap.name, "handoff: reloaded volume manifest from the store");
+                    }
+                }
+                Takeover::Refuse => {
+                    return Err(incomplete(format!(
+                        "takeover refused for '{}': replayed seq {} of {}, manifest {:?}",
+                        snap.name,
+                        cache.last_persisted_seq(),
+                        snap.last_wal_seq,
+                        fetch
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Successor-side: recover the QUIESCED devices the predecessor left behind. Called from `CrhStrategy::successor_takeover`, after
+    /// [`Self::takeover_exports`] adopted every export.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub async fn recover_handoff_devices(
         &self,
         ids: &[(i32, String)],
     ) -> Result<usize, RouterError> {
-        // Tail-replay WALs for every export we're about to recover.
-        // Done before the ublk-level recovery so the BlockHandler's
-        // view of state_map is current by the time the kernel reissues
-        // bios at us.
-        //
-        // Then resolve any flushing-file the predecessor was uploading
-        // when handoff started (`recover_pending_flush_file`). We
-        // deferred this in `WriteCache::open` (passive mode) because
-        // touching the active data file or the flushing file while the
-        // predecessor was still uploading would race writes and
-        // corrupt blocks.
-        for (_, export_name) in ids {
-            if let Some(state) = self.router.exports_map().get(export_name) {
-                let cache = Arc::clone(&state.value().cache);
-                let cache_for_recovery = Arc::clone(&cache);
-                match tokio::task::spawn_blocking(move || cache.replay_wal_tail()).await {
-                    Ok(Ok(n)) => {
-                        if n > 0 {
-                            tracing::info!(
-                                export = %export_name,
-                                replayed = n,
-                                "handoff: tail-replayed WAL entries"
-                            );
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        return Err(RouterError::ShutdownIncomplete {
-                            incomplete_count: 1,
-                            details: format!(
-                                "WAL tail replay failed for '{export_name}': {e}"
-                            ),
-                        });
-                    }
-                    Err(e) => {
-                        return Err(RouterError::ShutdownIncomplete {
-                            incomplete_count: 1,
-                            details: format!("spawn_blocking failed: {e}"),
-                        });
-                    }
-                }
-
-                match tokio::task::spawn_blocking(move || {
-                    cache_for_recovery.recover_pending_flush_file()
-                })
-                .await
-                {
-                    Ok(Ok(n)) => {
-                        if n > 0 {
-                            tracing::info!(
-                                export = %export_name,
-                                acted_on = n,
-                                "handoff: post-takeover flush-file recovery"
-                            );
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        return Err(RouterError::ShutdownIncomplete {
-                            incomplete_count: 1,
-                            details: format!(
-                                "post-takeover flush-file recovery failed for '{export_name}': {e}"
-                            ),
-                        });
-                    }
-                    Err(e) => {
-                        return Err(RouterError::ShutdownIncomplete {
-                            incomplete_count: 1,
-                            details: format!("spawn_blocking failed: {e}"),
-                        });
-                    }
-                }
-
-                // **Reload the volume manifest from S3.** The successor
-                // loaded the manifest at WARMING-time, which is BEFORE
-                // the predecessor's freeze fence. The predecessor may
-                // have completed a `sync_manifest` call between then
-                // and PREDS_DEAD, registering new packs. Without a
-                // reload, the successor's in-memory manifest doesn't
-                // know about those packs — reads of blocks resolved
-                // through the manifest return zero (visible as fio
-                // "verify: bad magic header 0"), and the successor's
-                // own next manifest sync hits an ETag PreconditionFailed.
-                let cs = Arc::clone(&state.value().content_store);
-                let vm = Arc::clone(&state.value().volume_manifest);
-                let cache_for_etag = Arc::clone(&state.value().cache);
-                match cs.get_manifest(export_name).await {
-                    Ok(Some((data, etag))) => {
-                        match crate::block::volume_manifest::VolumeManifest::deserialize(&data) {
-                            Ok(new_vm) => {
-                                *vm.write() = new_vm;
-                                cache_for_etag.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
-                                tracing::info!(
-                                    export = %export_name,
-                                    "handoff: reloaded volume manifest from S3"
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    export = %export_name,
-                                    error = %e,
-                                    "handoff: failed to deserialize reloaded manifest \
-                                     — keeping pre-handoff in-memory copy (some pack \
-                                     references may be missing until next successful sync)"
-                                );
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        // No manifest in S3 — predecessor never flushed.
-                        // Our pre-handoff in-memory manifest is empty too. OK.
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            export = %export_name,
-                            error = %e,
-                            "handoff: failed to fetch reloaded manifest from S3 \
-                             — keeping pre-handoff in-memory copy"
-                        );
-                    }
-                }
-            }
-        }
-
         let mut server = self.router.ublk_server_mutex().lock().await;
         let exports = self.router.exports_map();
         let get_handler = |name: &str| -> Option<Arc<BlockHandler>> {
@@ -524,6 +552,8 @@ mod tests {
             readonly: false,
             last_wal_seq: 0,
             ublk_dev_id: None,
+            generation: 0,
+            lease_revision: 0,
         }
     }
 

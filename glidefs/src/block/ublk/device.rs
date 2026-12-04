@@ -1279,7 +1279,7 @@ pub(super) async fn io_task(
         // until the queue ends. All other tags' `io_task`s return
         // immediately so their executor slots are freed.
         if let Some((ticket, ready)) = zc_ticket {
-            return run_zero_copy(ticket, q.dev.dev_info.dev_id, q.get_qid(), ready).await;
+            return run_zero_copy(ticket, q.dev.dev_info.dev_id, q.get_qid(), ready, handler).await;
         }
         return Ok(());
     }
@@ -1526,13 +1526,17 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                 //    lifetime to the deferred path.
                 if let Some(gate) = self.handler.try_zc_inflight_enter() {
                     if let Some(pre_res) = self.handler.pre_write_sync(offset, u64::from(length)) {
-                        if let Err(e) = pre_res {
-                            tracing::warn!(?e, offset, length, "ZC pre_write_sync failed");
-                            return ZcDispatch::Inline {
-                                action: ZcAction::Complete(-libc::EIO),
-                                keepalive: None,
-                            };
-                        }
+                        // The claims ride with the gate in the keepalive; any other exit drops them.
+                        let claims = match pre_res {
+                            Ok(claims) => claims,
+                            Err(e) => {
+                                tracing::warn!(?e, offset, length, "ZC pre_write_sync failed");
+                                return ZcDispatch::Inline {
+                                    action: ZcAction::Complete(-libc::EIO),
+                                    keepalive: None,
+                                };
+                            }
+                        };
                         use std::os::unix::io::AsRawFd;
                         let fd = (*gate).as_raw_fd_for_ublk_zc();
                         match self.handler.zc_promote_for_write_with(
@@ -1551,7 +1555,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                 }]);
                                 return ZcDispatch::Inline {
                                     action,
-                                    keepalive: Some(Box::new(gate)),
+                                    keepalive: Some(Box::new(crate::block::handler::ZcWriteHold::new(claims, gate))),
                                 };
                             }
                             Err(crate::block::error::CommandError::BlockEvicted) => {
@@ -1600,9 +1604,8 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                     // TransitionDirty`; running it after WRITE_FIXED would
                     // re-copy stale flushing-file data over the new bytes.
                     match handler.zc_prepare_write(offset, u64::from(length)).await {
-                        Ok(gate) => {
-                            use std::os::unix::io::AsRawFd;
-                            let fd = (*gate).as_raw_fd_for_ublk_zc();
+                        Ok(hold) => {
+                            let fd = hold.gate().as_raw_fd_for_ublk_zc();
                             let action = ZcAction::Chunks(vec![ZcChunk {
                                 op: ZcChunkOp::WriteFixed {
                                     fd,
@@ -1611,7 +1614,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                 buf_offset: 0,
                                 length,
                             }]);
-                            guard.commit(action, Some(Box::new(gate)));
+                            guard.commit(action, Some(Box::new(hold)));
                         }
                         Err(e) => {
                             tracing::warn!(?e, offset, length, "ZC prepare_write failed");
@@ -1677,12 +1680,8 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                         Ok(plan) => {
                             // Re-acquire gate for the data plane.
                             let gate = handler.zc_inflight_enter();
-                            let fd = (*gate).as_raw_fd_for_ublk_zc();
                             let action = build_read_chunks_in_file(
-                                &handler,
                                 &plan,
-                                &*gate,
-                                fd,
                                 dev_zero_fd,
                                 scratch_fd,
                                 scratch_slot_offset,
@@ -1749,43 +1748,36 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         result: i32,
         keepalive: Option<&(dyn std::any::Any + Send)>,
     ) -> i32 {
-        if result < 0 {
-            return result;
-        }
-        // Downcast the keepalive back to the rotation-gate guard so we can
-        // pass the held `&SyncFile` to the commit path without re-acquiring
-        // `data_file.read()` (which would deadlock against a queued
-        // rotation writer).
-        let df: Option<&crate::block::write_cache::SyncFile> = keepalive
-            .and_then(|k| {
-                k.downcast_ref::<parking_lot::lock_api::ArcRwLockReadGuard<
-                    parking_lot::RawRwLock,
-                    crate::block::write_cache::SyncFile,
-                >>()
-            })
-            .map(|g| &**g);
-        let Some(df) = df else {
-            tracing::error!(
-                offset,
-                length,
-                "ZC after_write: missing rotation-gate keepalive"
-            );
-            return -libc::EIO;
+        // The keepalive is the write's `ZcWriteHold` (gate + claims). It drops at `finalize` after this returns, on
+        // every outcome; `settle` tells its claims whether the write committed (`claim_kernel::zc_write_fate`), so a
+        // failed write gives its CLEAN blocks back.
+        let hold: Option<&crate::block::handler::ZcWriteHold> =
+            keepalive.and_then(|k| k.downcast_ref::<crate::block::handler::ZcWriteHold>());
+        let res = if result < 0 {
+            result
+        } else if let Some(hold) = hold {
+            match self
+                .handler
+                .commit_after_zc_write_with(hold.gate(), offset, u64::from(length), false)
+            {
+                Ok(()) => {
+                    #[allow(clippy::cast_possible_wrap)]
+                    let r = length as i32;
+                    r
+                }
+                Err(e) => {
+                    tracing::warn!(?e, offset, length, "ZC commit_after_zc_write failed");
+                    -libc::EIO
+                }
+            }
+        } else {
+            tracing::error!(offset, length, "ZC after_write: missing write hold (rotation gate and claims)");
+            -libc::EIO
         };
-        match self
-            .handler
-            .commit_after_zc_write_with(df, offset, u64::from(length), false)
-        {
-            Ok(()) => {
-                #[allow(clippy::cast_possible_wrap)]
-                let r = length as i32;
-                r
-            }
-            Err(e) => {
-                tracing::warn!(?e, offset, length, "ZC commit_after_zc_write failed");
-                -libc::EIO
-            }
+        if let Some(hold) = hold {
+            hold.claims().settle(res);
         }
+        res
     }
 }
 
@@ -1910,9 +1902,6 @@ fn try_zc_read_hot_path(
 
 /// Translate a `ReadPlan` into one or more `READ_FIXED` chunks.
 ///
-/// - `ChunkSource::LocalSsd { file_offset }`: direct `READ_FIXED` from
-///   the cache fd at `file_offset` into the bio. Hot path; no userspace
-///   touch of the data.
 /// - `ChunkSource::InMemory(data)`: pwrite the slice into this tag's
 ///   scratch slot (memfd, per-tag isolated), then `READ_FIXED` from
 ///   `scratch_fd` at `slot_offset + within_slot_offset`. Critically,
@@ -1923,10 +1912,7 @@ fn try_zc_read_hot_path(
 ///   mode the prior cache-file-pwrite version produced.
 /// - `ChunkSource::Zero`: `READ_FIXED` from `/dev/zero` into the bio.
 fn build_read_chunks_in_file(
-    _handler: &BlockHandler,
     plan: &crate::block::write_cache::ReadPlan,
-    _df: &crate::block::write_cache::SyncFile,
-    data_fd: std::os::fd::RawFd,
     dev_zero_fd: std::os::fd::RawFd,
     scratch_fd: std::os::fd::RawFd,
     scratch_slot_offset: u64,
@@ -1946,10 +1932,6 @@ fn build_read_chunks_in_file(
         #[allow(clippy::cast_possible_truncation)]
         let slice_len = entry.slice_len as u32;
         let chunk_op = match &entry.source {
-            ChunkSource::LocalSsd { file_offset } => ZcChunkOp::ReadFixed {
-                fd: data_fd,
-                src_offset: *file_offset,
-            },
             ChunkSource::InMemory(data) => {
                 // Land just the needed slice into this tag's scratch slot.
                 let slice = &data[entry.slice_start..entry.slice_start + entry.slice_len];
@@ -2137,6 +2119,7 @@ pub(super) async fn run_zero_copy(
     dev_id: u32,
     qid: u16,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
+    handler: &BlockHandler,
 ) -> Result<(), UblkError> {
     // Drop guard: if this future is cancelled (worker pool shutdown during
     // handoff cutover, panic during normal shutdown, etc.) tell the ZC
@@ -2177,8 +2160,31 @@ pub(super) async fn run_zero_copy(
 
     // Kernel `STOP_DEV` aborts in-flight FETCHes → the worker observes the
     // ABORT CQEs, releases the queue's slot and fires `done`.
-    let _ = ticket.done.await;
-    Ok(())
+    // A worker that stopped for any cause but a requested shutdown (a ring error or a panic) reports a
+    // negative result: its in-flight tags were never committed, so the export is degraded (every
+    // operation returns EIO) rather than left hanging with a clean-looking end.
+    match ticket.done.await {
+        Ok(0) => Ok(()),
+        Ok(r) => {
+            tracing::error!(dev_id, qid, worker = ticket.worker_idx, result = r, "ZC worker failed; its queue is lost");
+            handler.mark_degraded("ublk ZC worker failed");
+            Err(UblkError::OtherError(r))
+        }
+        Err(_) => {
+            tracing::error!(dev_id, qid, worker = ticket.worker_idx, "ZC worker dropped its queue without a result");
+            handler.mark_degraded("ublk ZC worker dropped its queue");
+            Err(UblkError::OtherError(-libc::EIO))
+        }
+    }
+}
+
+/// A `pread`/`pwrite` return as the completion kernel takes it: the byte count, or `-errno` for a failure.
+fn syscall_ret(ret: isize) -> i64 {
+    if ret < 0 {
+        -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
+    } else {
+        ret as i64
+    }
 }
 
 /// `UBLK_F_USER_COPY` variant of `io_task`.
@@ -2280,16 +2286,17 @@ async fn io_task_user_copy(
                             pos as libc::off_t,
                         )
                     };
-                    if ret < 0 {
-                        let err = std::io::Error::last_os_error();
+                    let copied = glidefs_kernels::completion_kernel::copy_result(length, syscall_ret(ret));
+                    if copied < 0 {
                         tracing::error!(
-                            ?err,
                             qid,
                             tag,
                             length,
-                            "USER_COPY pread WRITE-data failed"
+                            ret,
+                            result = copied,
+                            "USER_COPY pread WRITE-data failed or came up short"
                         );
-                        -err.raw_os_error().unwrap_or(libc::EIO)
+                        copied
                     } else {
                         handle_io(op, offset, length, fua, buf, handler).await
                     }
@@ -2305,19 +2312,18 @@ async fn io_task_user_copy(
                                 pos as libc::off_t,
                             )
                         };
-                        if ret < 0 {
-                            let err = std::io::Error::last_os_error();
+                        let copied = glidefs_kernels::completion_kernel::copy_result(res as u32, syscall_ret(ret));
+                        if copied < 0 {
                             tracing::error!(
-                                ?err,
                                 qid,
                                 tag,
                                 res,
-                                "USER_COPY pwrite READ-data failed"
+                                ret,
+                                result = copied,
+                                "USER_COPY pwrite READ-data failed or came up short"
                             );
-                            -err.raw_os_error().unwrap_or(libc::EIO)
-                        } else {
-                            res
                         }
+                        copied
                     } else {
                         res
                     }
