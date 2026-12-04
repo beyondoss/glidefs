@@ -366,7 +366,12 @@ def record(a, zc):
         ev = Events(dm)
         secs, errors = driver(a, dev, ev, a.threads)
         dm.mark("end")
-        os.sync()                 # the control: after a clean sync everything acked must read back
+        # The control: after a FLUSH acked once the workload ended, everything acked must read back. sync(2) is not
+        # that FLUSH: with no filesystem on the device and no dirty page-cache pages it sends the device nothing, and a
+        # volatile-cache device may lose the writes since the last FLUSH (the contract the oracle checks everywhere else).
+        cfd = os.open(dev, os.O_RDWR | os.O_DIRECT)
+        os.fsync(cfd)
+        os.close(cfd)
         dm.mark("synced")
         meta = {"zc": zc, "zc_logged": zc_seen, "secs": secs, "ops": a.ops, "iops": a.ops / secs, "errors": errors,
                 "nblocks": a.nblocks, "threads": a.threads, "seed": a.seed, "s3_ops": st.n,

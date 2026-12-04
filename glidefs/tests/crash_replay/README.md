@@ -57,7 +57,7 @@ The harness owns every ublk device on the host while it runs (`ublk_cleanup --fi
   is inside a rotation window, and per failing block the write that had to survive, what made it durable, what read
   back); `RECOVERY_FAIL` (glidefs would not start or read on the replayed cache); `INVALID` (the replayed fs would not
   mount, or an infrastructure error: not counted as either).
-* **Controls.** Each run ends with `sync` and a final point whose oracle requires *every* acked write: it must PASS
+* **Controls.** Each run ends with an `fsync` of the device (a FLUSH; `sync(2)` sends the device none when no filesystem or dirty page is on it) and a final point whose oracle requires *every* acked write: it must PASS
   (`control` in the summary). Before the daemon serves a state the harness checks that it picked the transport asked
   for and that the ublk queue has `fua=1`, `write_cache=write back`; a stale quiesced device would otherwise be
   recovered with another run's transport.

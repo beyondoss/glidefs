@@ -84,7 +84,9 @@ echo $? >~/logs/run.rc
 EOF
 scp -q "${SSHO[@]}" "$WORK/tree.tgz" "$WORK/setup.sh" "$WORK/run.sh" "ubuntu@$IP:" || exit 1
 timeout 1800 ssh -n "${SSHO[@]}" "ubuntu@$IP" 'bash setup.sh' >"$OUT/setup.log" 2>&1 || { echo "setup failed, see $OUT/setup.log" >&2; exit 1; }
-rssh "rm -rf ~/cr-out ~/logs/run.rc; nohup setsid bash run.sh $(printf '%q ' "$@") >/dev/null 2>&1 </dev/null & echo started" >/dev/null || exit 1
+ARGS=""
+[ $# -eq 0 ] || ARGS=$(printf '%q ' "$@")  # printf '%q' with no args prints '' (an empty argument: argparse exits 2)
+rssh "rm -rf ~/cr-out ~/logs/run.rc; nohup setsid bash run.sh $ARGS >/dev/null 2>&1 </dev/null & echo started" >/dev/null || exit 1
 deadline=$(($(date +%s) + ${CR_WAIT_MIN:-180} * 60))
 while ! rssh 'test -f ~/logs/run.rc' 2>/dev/null; do
   [ "$(date +%s)" -lt "$deadline" ] || { echo "timed out waiting for the run" >&2; break; }
