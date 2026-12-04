@@ -592,11 +592,7 @@ impl WriteCache<Active> {
     /// Returns true if this call performed the transition.
     #[inline]
     pub fn unclaim_block(&self, block_idx: usize) -> bool {
-        use crate::block::block_map::SparseBlockState;
-        self.inner
-            .state_map
-            .cas(block_idx, SparseBlockState::CLEAN, SparseBlockState::NOT_PRESENT)
-            .is_ok()
+        self.inner.state_map.drop_clean(block_idx)
     }
 
     /// Claim a NOT_PRESENT block for MATERIALIZATION (S3 backfill), holding

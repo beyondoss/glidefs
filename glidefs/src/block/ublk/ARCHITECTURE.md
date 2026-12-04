@@ -179,6 +179,10 @@ Host-level budget (`K` ZC workers, default `min(cpus, 32)`): `K` threads + the s
 
 A completion the guest sees comes from `glidefs_kernels::completion_kernel`, never from a count of the chunks submitted. `zc.rs` keeps each tag's chunk lengths and puts the chunk index in bits 48..62 of the CQE user data; every data CQE is folded with `on_chunk(len, res)` and the I/O ends with `finish`: the length only if every chunk moved every byte, else the first error (`-EIO` for a short chunk). USER_COPY's `pread`/`pwrite` return goes through `copy_result`. A ZC worker that exits for any cause but a requested shutdown (SQ push failure, `io_uring_enter` failure, a panic caught around the loop) calls every queue's `done` with `exit_result`'s negative result; `run_zero_copy` then marks the export degraded and returns the error.
 
+### CLEAN claims of a ZC write
+
+`pre_write` makes the blocks a write covers CLEAN before the kernel moves the data; the commit in `after_write` makes them DIRTY. The blocks a write made CLEAN live in a `handler::ClaimSet` that travels with the rotation gate in the inflight slot's keepalive (`ZcWriteHold`); `after_write` settles it with the write's result (`claim_kernel::zc_write_fate`) and `finalize` drops it on every outcome, which gives the blocks of a failed write back (CLEAN to NOT_PRESENT). Otherwise a failed write would leave its block CLEAN and every later writer of it would wait for a commit that never comes.
+
 ### Recovery binding
 
 `probe_quiesced_glidefs` and `recover_quiesced_devices` call `ublk_ctrl_kernel::add_verdict` / `scan_verdict` with the device's name, state and the `export_name` its run-dir JSON records: a parked device is recovered onto an export only when it is glidefs's (`glidefs` or `none`), QUIESCED and records that export. The run dir is 0755 and the JSON is written via a temp file and rename. `UblkCtrl::start_user_recover` waits out `-EBUSY` for at most 30 s through `ublk_ctrl_kernel::ctrl_verdict`; for every other control command `-EBUSY` is an error.

@@ -1140,15 +1140,16 @@ impl CacheInner {
     /// — the steady-state overwrite path (block already present) stays
     /// lock-free.
     #[inline]
-    pub(super) fn set_present(&self, block_num: usize) {
+    pub(super) fn set_present(&self, block_num: usize) -> bool {
         if block_num >= self.num_blocks {
-            return;
+            return false;
         }
         if self.state_map.is_present(block_num) {
-            return;
+            return false;
         }
         self.promote_claim.invalidate(block_num);
-        self.state_map.set_present(block_num);
+        // True when this call made the block CLEAN (the caller then owns that CLEAN until the block is written).
+        self.state_map.try_set_present(block_num)
     }
 
     /// Try to claim a NOT_PRESENT block (CAS NOT_PRESENT → CLEAN).

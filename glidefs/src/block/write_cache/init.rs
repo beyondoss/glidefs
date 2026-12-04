@@ -37,6 +37,12 @@ impl WriteCache<Initializing> {
         let num_blocks = config.num_blocks();
         let (state_map, persisted_max_seq, rotation_seq) =
             CacheInner::load_metadata(&config)?;
+        // A restart ends every I/O that held a CLEAN claim (a ZC write in flight, a backfill): give those blocks
+        // back, or their writers would wait for a commit that can never come (`backfill_kernel::clean_wait`).
+        let restart_released = state_map.drop_all_clean();
+        if restart_released > 0 {
+            info!(blocks = restart_released, "released CLEAN claims left by the previous process");
+        }
         let present_count = state_map.count_present();
 
         let wal_path = config.wal_path();

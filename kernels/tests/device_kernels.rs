@@ -102,3 +102,11 @@ fn dv13_a_session_is_not_aborted_while_its_drain_has_budget() {
     // A disconnect that never reached the session has no drain to wait for.
     assert_eq!(session_stop(false, 0, 0), Stop::Abort);
 }
+
+#[test]
+fn dv14_a_failed_zc_write_gives_its_claims_back() {
+    use glidefs_kernels::claim_kernel::{Fate, zc_write_fate};
+    assert_eq!(zc_write_fate(-5), Fate::Release);
+    assert_eq!(zc_write_fate(-28), Fate::Release);
+    assert_eq!(zc_write_fate(4096), Fate::Keep);
+}

@@ -666,6 +666,20 @@ impl SparseStateMap {
             .is_ok()
     }
 
+    /// Give a CLEAN block back: CLEAN → NOT_PRESENT (`flush_kernel::Event::Drop`). Returns true if this call did it (the block was CLEAN).
+    #[inline]
+    pub fn drop_clean(&self, idx: usize) -> bool {
+        self.cas(idx, SparseBlockState::CLEAN, block_phase::next(SparseBlockState::CLEAN, Event::Drop))
+            .is_ok()
+    }
+
+    /// Give back every CLEAN block (a restart: no I/O that claimed one survives it, and a CLEAN block is equal to the store, so reads go
+    /// there). Returns how many.
+    pub fn drop_all_clean(&self) -> usize {
+        let clean: Vec<usize> = self.iter_with_state(SparseBlockState::CLEAN).collect();
+        clean.into_iter().filter(|&i| self.drop_clean(i)).count()
+    }
+
     /// A flush failed and this claimed block's data was copied back to the active file: SYNCING → DIRTY (`flush_kernel::Event::Requeue`).
     #[inline]
     pub fn requeue_syncing(&self, idx: usize) -> bool {

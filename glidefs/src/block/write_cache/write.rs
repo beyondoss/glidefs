@@ -415,11 +415,15 @@ impl WriteCache<Active> {
     /// invariant explanation.
     ///
     /// After pre_write, call `pwrite_and_commit()` to write data and mark
-    /// dirty under one lock. If the data write fails, the pre_write changes
-    /// are harmless: blocks are marked present (not dirty) — recovery handles
-    /// this.
+    /// dirty under one lock. Returns the blocks this call made CLEAN: if the
+    /// data write fails they must be given back (CLEAN to NOT_PRESENT), or
+    /// writers park on the CLEAN-wait forever (`handler::ClaimSet`).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pre_write(&self, offset: u64, len: u64) -> Result<(), CacheError> {
+    pub fn pre_write(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> Result<smallvec::SmallVec<[usize; 8]>, CacheError> {
         let end = offset.checked_add(len).ok_or_else(|| {
             CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
         })?;
@@ -430,21 +434,23 @@ impl WriteCache<Active> {
             ));
         }
         if len == 0 {
-            return Ok(());
+            return Ok(smallvec::SmallVec::new());
         }
 
         let block_size = self.inner.config.block_size as u64;
         let start_block = offset / block_size;
         let end_block = (end - 1) / block_size;
 
+        // The blocks this call made CLEAN: the caller owns those CLEANs until its data write lands.
+        let mut made_clean = smallvec::SmallVec::new();
         for block in start_block..=end_block {
             let idx = block as usize;
-            if idx < self.inner.num_blocks {
-                self.inner.set_present(idx);
+            if idx < self.inner.num_blocks && self.inner.set_present(idx) {
+                made_clean.push(idx);
             }
         }
 
-        Ok(())
+        Ok(made_clean)
     }
 
     /// Combined pwrite + dirty-marking under one data_file read lock.

@@ -134,29 +134,99 @@ pub struct BlockDevice {
 /// Overwrites to already-present blocks are allowed (no new SSD space).
 const WRITE_REJECT_THRESHOLD: f64 = 0.95;
 
-/// Blocks a write claimed (NOT_PRESENT to CLEAN) before its data lands. Dropping the guard gives them back
-/// (CLEAN to NOT_PRESENT); [`ClaimedBlocks::keep`] is the only way to keep them, so every early return and
-/// every failure releases them.
-struct ClaimedBlocks<'a> {
-    cache: &'a WriteCache<Active>,
+/// The CLEAN blocks one write holds (NOT_PRESENT to CLEAN, taken before its data lands).
+///
+/// A CLEAN block means "claimed, data not committed": every later writer of it waits for the commit
+/// (`backfill_kernel::clean_wait`, no deadline). So a CLEAN block must never outlive the I/O that made it,
+/// and this is the only way the write paths make one: `claim` (a won `try_claim_block`) and `adopt` (a block
+/// `pre_write` or a zero-prior materialization left CLEAN). The fields are private; dropping the set gives
+/// the blocks back (CLEAN to NOT_PRESENT, a no-op for a block the commit made DIRTY) unless
+/// [`ClaimSet::settle`] was told by the completion kernel (`claim_kernel::zc_write_fate`) that the write
+/// committed. A set lives in the write's future, or in the ZC write's keepalive until `finalize` drops it
+/// on every outcome.
+///
+/// ```compile_fail,E0451
+/// // A claim set cannot be built from outside, nor can a block be pushed into it without `claim`/`adopt`.
+/// let _ = glidefs::block::handler::ClaimSet { blocks: Default::default() };
+/// ```
+#[must_use = "dropping a ClaimSet releases its blocks"]
+pub struct ClaimSet {
+    cache: Arc<WriteCache<Active>>,
     blocks: smallvec::SmallVec<[usize; 8]>,
+    /// Set by `settle` when the write committed: the blocks are DIRTY and are not touched on drop.
+    committed: std::cell::Cell<bool>,
 }
 
-impl ClaimedBlocks<'_> {
-    /// The write took the claims over: nothing to release.
-    fn keep(mut self) {
-        self.blocks.clear();
+impl ClaimSet {
+    fn new(cache: &Arc<WriteCache<Active>>) -> Self {
+        Self {
+            cache: Arc::clone(cache),
+            blocks: smallvec::SmallVec::new(),
+            committed: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Win `idx` (NOT_PRESENT to CLEAN) for this write, or lose it.
+    fn claim(&mut self, idx: usize) -> bool {
+        let won = self.cache.try_claim_block(idx);
+        if won {
+            self.blocks.push(idx);
+        }
+        won
+    }
+
+    /// Take over a CLEAN this write left or found itself holding.
+    fn adopt(&mut self, idx: usize) {
+        self.blocks.push(idx);
+    }
+
+    fn adopt_all(&mut self, blocks: impl IntoIterator<Item = usize>) {
+        self.blocks.extend(blocks);
+    }
+
+    /// The write ended with `result` (the guest-visible result): the blocks stay only if it committed.
+    pub fn settle(&self, result: i32) {
+        use glidefs_kernels::claim_kernel::{Fate, zc_write_fate};
+        self.committed.set(zc_write_fate(result) == Fate::Keep);
     }
 }
 
-impl Drop for ClaimedBlocks<'_> {
+impl Drop for ClaimSet {
     fn drop(&mut self) {
-        for &i in &self.blocks {
-            self.cache.unclaim_block(i);
+        if !self.committed.get() {
+            for &i in &self.blocks {
+                self.cache.unclaim_block(i);
+            }
         }
     }
 }
 
+/// What a ZC write holds from `pre_write` to the end of its I/O: its claims, then the rotation gate (the
+/// claims are given back first, under the gate). It rides in the inflight slot's keepalive and drops at
+/// `finalize` on success, failure and abort alike.
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+pub struct ZcWriteHold {
+    claims: ClaimSet,
+    gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
+}
+
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+impl ZcWriteHold {
+    pub fn new(
+        claims: ClaimSet,
+        gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
+    ) -> Self {
+        Self { claims, gate }
+    }
+
+    pub fn gate(&self) -> &crate::block::write_cache::SyncFile {
+        &self.gate
+    }
+
+    pub fn claims(&self) -> &ClaimSet {
+        &self.claims
+    }
+}
 
 /// Transport-agnostic: used by both NBD and ublk frontends.
 pub struct BlockHandler {
@@ -476,7 +546,7 @@ impl BlockHandler {
     /// Used by trim/write_zeroes: fetch complete blocks from foyer/S3 so
     /// the zero operation only destroys data in the zeroed sub-range, not
     /// in the rest of the block.
-    async fn backfill_blocks_in_range(&self, offset: u64, len: u64) -> CommandResult<()> {
+    async fn backfill_blocks_in_range(&self, offset: u64, len: u64, claims: &mut ClaimSet) -> CommandResult<()> {
         let block_size = self.cache.block_size();
         let block_size_u64 = block_size as u64;
         let start_block = offset / block_size_u64;
@@ -532,7 +602,7 @@ impl BlockHandler {
                 let zero_start = offset.max(block_start);
                 let zero_end = (offset + len).min(block_start + block_size_u64);
                 if zero_end - zero_start >= block_size_u64 {
-                    if self.cache.try_claim_block(idx) {
+                    if claims.claim(idx) {
                         continue 'block_loop;
                     }
                     // Another writer claimed between our present-check and
@@ -594,6 +664,8 @@ impl BlockHandler {
             // `claim` frees the promote claim: CLEAN + free claim = zeros
             // are the block's legitimate content.
             if block_data.iter().all(|&b| b == 0) {
+                // The block stays CLEAN for the caller's write: the set gives it back if that write fails.
+                claims.adopt(idx);
                 drop(claim);
                 continue;
             }
@@ -778,13 +850,14 @@ impl BlockHandler {
                     // re-enters the retry loop, whose CLEAN-wait parks until
                     // the claim holder commits. (Found by the stateright
                     // faithful model.)
-                    if !self.cache.try_claim_block(idx) {
+                    // The set gives the block back on an error return or a dropped future; after the write
+                    // it is DIRTY and the release is a no-op.
+                    let mut claims = ClaimSet::new(&self.cache);
+                    if !claims.claim(idx) {
                         continue 'block_retry;
                     }
-                    if let Err(e) = self.cache.write(write_start, &data[data_offset..data_offset + write_len]) {
-                        self.cache.unclaim_block(idx);
-                        return Err(e.into());
-                    }
+                    self.cache.write(write_start, &data[data_offset..data_offset + write_len])?;
+                    claims.settle(0);
                     break 'block_retry;
                 }
 
@@ -1217,8 +1290,10 @@ impl BlockHandler {
             return Ok(());
         }
 
-        self.backfill_blocks_in_range(offset, u64::from(length)).await?;
+        let mut claims = ClaimSet::new(&self.cache);
+        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims).await?;
         self.cache.zero_range(offset, u64::from(length))?;
+        claims.settle(0);
 
         if let Some(ref tracer) = self.write_tracer {
             tracer.record(offset, u64::from(length), super::write_trace::TraceOp::Trim);
@@ -1263,8 +1338,10 @@ impl BlockHandler {
             return Ok(());
         }
 
-        self.backfill_blocks_in_range(offset, u64::from(length)).await?;
+        let mut claims = ClaimSet::new(&self.cache);
+        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims).await?;
         self.cache.zero_range(offset, u64::from(length))?;
+        claims.settle(0);
 
         if let Some(ref tracer) = self.write_tracer {
             tracer.record(
@@ -1394,7 +1471,7 @@ impl BlockHandler {
     /// Used by the ZC inline fast path to keep the loop thread out of
     /// the async runtime entirely when no S3 traffic is needed.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pre_write_sync(&self, offset: u64, length: u64) -> Option<CommandResult<()>> {
+    pub fn pre_write_sync(&self, offset: u64, length: u64) -> Option<CommandResult<ClaimSet>> {
         if self.is_readonly() {
             return Some(Err(CommandError::ReadOnly));
         }
@@ -1402,7 +1479,7 @@ impl BlockHandler {
             return Some(Err(CommandError::InvalidArgument));
         }
         if length == 0 {
-            return Some(Ok(()));
+            return Some(Ok(ClaimSet::new(&self.cache)));
         }
         let util = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed));
         #[allow(clippy::cast_possible_truncation)]
@@ -1419,9 +1496,10 @@ impl BlockHandler {
         let start_block = offset / block_size;
         let end_block = (offset + length - 1) / block_size;
         // Claims taken during the scan. Every exit but a successful `pre_write` releases them (the
-        // guard's Drop): a later block that forces the deferred fallback, and a `pre_write` that
-        // fails, must not leave a block CLEAN, or siblings park on our abandoned claim.
-        let mut claimed = ClaimedBlocks { cache: &self.cache, blocks: smallvec::SmallVec::new() };
+        // set's Drop): a later block that forces the deferred fallback, and a `pre_write` that
+        // fails, must not leave a block CLEAN, or siblings park on our abandoned claim. On success
+        // the set goes to the caller, which keeps it until the write's I/O ends.
+        let mut claimed = ClaimSet::new(&self.cache);
         for block in start_block..=end_block {
             #[allow(clippy::cast_possible_truncation)]
             let idx = block as usize;
@@ -1455,16 +1533,18 @@ impl BlockHandler {
             // means someone else owns the block right now — fall back to
             // the deferred path, whose backfill CLEAN-wait parks until
             // their commit. (Found by the stateright faithful model.)
-            if !self.cache.try_claim_block(idx) {
+            if !claimed.claim(idx) {
                 return None;
             }
-            claimed.blocks.push(idx);
         }
-        // Kept only when `pre_write` succeeds; on failure the guard drops and releases every claim.
+        // On failure the set drops here and releases every claim; on success it is handed on.
         Some(
             self.cache
                 .pre_write(offset, length)
-                .map(|()| claimed.keep())
+                .map(|made_clean| {
+                    claimed.adopt_all(made_clean);
+                    claimed
+                })
                 .map_err(CommandError::from),
         )
     }
@@ -1490,7 +1570,8 @@ impl BlockHandler {
     /// Validates the request (readonly, SSD-full, bounds), then marks blocks
     /// present and clears CRC32. Call BEFORE the data write.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub async fn pre_write(&self, offset: u64, length: u64) -> CommandResult<()> {
+    pub async fn pre_write(&self, offset: u64, length: u64) -> CommandResult<ClaimSet> {
+        let mut claims = ClaimSet::new(&self.cache);
         if self.is_readonly() {
             return Err(CommandError::ReadOnly);
         }
@@ -1500,7 +1581,7 @@ impl BlockHandler {
         }
 
         if length == 0 {
-            return Ok(());
+            return Ok(claims);
         }
 
         let util = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed));
@@ -1512,8 +1593,8 @@ impl BlockHandler {
 
         // Backfill NOT_PRESENT blocks before the io_uring pwrite lands.
         // Phase 2 (pwrite_and_commit) is synchronous and can't fetch from S3.
-        self.backfill_blocks_in_range(offset, length).await?;
-        self.cache.pre_write(offset, length)?;
+        self.backfill_blocks_in_range(offset, length, &mut claims).await?;
+        claims.adopt_all(self.cache.pre_write(offset, length)?);
 
         // Guard against a flush completing between backfill and
         // pwrite_and_commit. If any block was SYNCING during backfill
@@ -1534,14 +1615,15 @@ impl BlockHandler {
                     self.backfill_blocks_in_range(
                         block * block_size,
                         block_size,
+                        &mut claims,
                     )
                     .await?;
-                    self.cache.pre_write(block * block_size, block_size)?;
+                    claims.adopt_all(self.cache.pre_write(block * block_size, block_size)?);
                 }
             }
         }
 
-        Ok(())
+        Ok(claims)
     }
 
     /// Phase 2 of ublk zero-copy write: pwrite data + commit metadata atomically.
@@ -1647,22 +1729,17 @@ impl BlockHandler {
         &self,
         offset: u64,
         length: u64,
-    ) -> CommandResult<
-        parking_lot::lock_api::ArcRwLockReadGuard<
-            parking_lot::RawRwLock,
-            crate::block::write_cache::SyncFile,
-        >,
-    > {
+    ) -> CommandResult<ZcWriteHold> {
         // Bounded: a retry only happens when a flush eviction actually raced
         // this write. A handful absorbs even pathological flush churn; the cap
         // prevents an unbounded spin if something is wedged — we'd rather fail
         // the IO loudly (-EIO) than hang the queue.
         const MAX_BACKFILL_RETRIES: usize = 16;
         for attempt in 0..MAX_BACKFILL_RETRIES {
-            self.pre_write(offset, length).await?;
+            let claims = self.pre_write(offset, length).await?;
             let gate = self.zc_inflight_enter();
             match self.zc_promote_for_write_with(&gate, offset, length) {
-                Ok(()) => return Ok(gate),
+                Ok(()) => return Ok(ZcWriteHold::new(claims, gate)),
                 Err(CommandError::BlockEvicted) => {
                     // A flush evicted a block in the backfill→gate gap. Drop
                     // the gate (so rotation can proceed) and re-backfill.
@@ -2019,23 +2096,27 @@ pub(crate) mod tests {
         assert!(matches!(handler.flush(), Err(CommandError::IoError)));
     }
 
-    /// DV-9: a claim the inline ZC `pre_write` took is released by every exit but a successful `pre_write`.
+    /// DV-9/DV-14: a claim a write took is given back unless the write committed.
     #[tokio::test]
-    async fn dv9_claimed_blocks_are_released_unless_the_write_keeps_them() {
+    async fn dv9_claimed_blocks_are_released_unless_the_write_commits() {
         let (handler, _temp) = test_handler().await;
-        assert!(handler.cache.try_claim_block(3));
-        assert!(handler.cache.block_state(3).is_clean());
         {
-            let mut claimed = ClaimedBlocks { cache: &handler.cache, blocks: smallvec::SmallVec::new() };
-            claimed.blocks.push(3);
-            // dropped: a failed `pre_write`, or a later block forcing the deferred path
+            let mut claims = ClaimSet::new(&handler.cache);
+            assert!(claims.claim(3));
+            assert!(handler.cache.block_state(3).is_clean());
+            // dropped: a failed `pre_write`, a failed ZC write, or a later block forcing the deferred path
         }
-        assert!(!handler.cache.block_state(3).is_clean(), "a dropped guard leaves no block CLEAN");
-        assert!(handler.cache.try_claim_block(4));
-        let mut claimed = ClaimedBlocks { cache: &handler.cache, blocks: smallvec::SmallVec::new() };
-        claimed.blocks.push(4);
-        claimed.keep();
-        assert!(handler.cache.block_state(4).is_clean(), "a kept claim is not released");
+        assert!(!handler.cache.block_state(3).is_clean(), "a dropped set leaves no block CLEAN");
+        let mut claims = ClaimSet::new(&handler.cache);
+        assert!(claims.claim(4));
+        claims.settle(4096);
+        drop(claims);
+        assert!(handler.cache.block_state(4).is_clean(), "a committed write's claim is not released");
+        let mut claims = ClaimSet::new(&handler.cache);
+        assert!(claims.claim(5));
+        claims.settle(-5);
+        drop(claims);
+        assert!(!handler.cache.block_state(5).is_clean(), "a failed write's claim is released");
     }
 
     #[tokio::test]
