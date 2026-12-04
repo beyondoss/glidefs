@@ -4780,18 +4780,19 @@ async fn test_a_flush_aborted_at_any_await_point_leaves_a_state_the_next_flush_c
         for i in 0..3u8 {
             h.cache.write(i as u64 * 4096, &vec![0x90 + i; 4096]).unwrap();
         }
-        let (sp, mut events, _proceed) = FlushSyncPoints::new();
-        *h.cache.inner().flush_sync.lock() = Some(Arc::new(sp.only(&[step]).once()));
+        let (sp, mut events, proceed) = FlushSyncPoints::new();
+        *h.cache.inner().flush_sync.lock() = Some(Arc::new(sp));
         let hc = Arc::clone(&h);
         let task = tokio::spawn(async move {
             hc.cache.flush_packs(&hc.content_store, &hc.pack_index_cache, &hc.volume_manifest, None).await
         });
-        // Events of the steps that do not gate pass straight through; wait for the one that does.
+        // Every flush step gates: release the ones before the target, stop at it.
         loop {
             let ev = events.recv().await.expect("the flush reached the gate");
             if ev.step == step {
                 break;
             }
+            proceed.send(()).unwrap();
         }
         task.abort();
         let _ = task.await;
