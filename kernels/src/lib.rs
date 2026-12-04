@@ -13,6 +13,7 @@ pub mod detach_kernel;
 pub mod export_lifecycle;
 pub mod fence_kernel;
 pub mod flush_kernel;
+pub mod gc_liveness;
 pub mod live_after;
 pub mod manifest_names;
 pub mod oci_layer;

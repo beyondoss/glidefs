@@ -12,6 +12,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument};
 
+use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
 use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
 use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
 use super::volume_manifest::VolumeManifest;
@@ -37,12 +38,67 @@ pub enum ContentStoreError {
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
 
+    #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
+    PackClaimed { chunk_idx: u32, pack_id: u64 },
+
     #[error("snapshot {0} is already published with other bytes")]
     SnapshotConflict(String),
 
     #[error("purge incomplete: {0}")]
     PurgeIncomplete(&'static str),
 }
+
+/// How many pack ids one upload tries before it gives up (a claim retires a key; a fresh id is the same bytes under another name).
+const MAX_PACK_ID_ATTEMPTS: u32 = 8;
+
+/// The id an upload uses on its `attempt`-th try: the content id itself first, then fresh ones.
+pub fn fresh_pack_id(pack_id: super::pack::PackId, attempt: u32) -> super::pack::PackId {
+    pack_id.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// Who a pack upload is for: the volume (or base, or layer pool) whose manifest will name it, under the fence token it holds. Its marker
+/// (`{pack}.pack.{volume}@{gen}.{lease}.mk`) stands from before the upload until that manifest is published.
+#[derive(Clone, Debug)]
+pub struct PublishOwner {
+    pub volume: String,
+    pub generation: u64,
+    pub lease: u64,
+}
+
+impl PublishOwner {
+    pub fn new(volume: &str, generation: u64, lease: u64) -> Self {
+        Self { volume: volume.to_string(), generation, lease }
+    }
+
+    /// The marker's owner segment: the volume name in hex (one safe path segment whatever the name holds), `@`, the fence token.
+    pub fn token(&self) -> String {
+        let hex: String = self.volume.bytes().map(|b| format!("{b:02x}")).collect();
+        format!("{hex}@{:x}.{:x}", self.generation, self.lease)
+    }
+}
+
+/// Markers of uploads whose manifest is not yet published; taken before the manifest is serialized, removed once it is in the store.
+#[derive(Debug)]
+pub struct PublishTicket {
+    keys: Vec<(ObjectPath, u32, u64)>,
+    home: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+}
+
+impl PublishTicket {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+impl Drop for PublishTicket {
+    /// A ticket dropped without `end_publish` (the publish failed or returned early) gives its markers back.
+    fn drop(&mut self) {
+        if !self.keys.is_empty() {
+            self.home.lock().append(&mut self.keys);
+        }
+    }
+}
+
 
 /// An object the store returned from a GET, or acknowledged on a PUT, and nothing else: its field is private to this module and only
 /// [`ContentStore::get_manifest_object`], [`ContentStore::get_snapshot_object`], [`ContentStore::put_snapshot`]'s [`PutAcked`] and
@@ -59,11 +115,18 @@ pub enum ContentStoreError {
 #[derive(Clone, Debug)]
 pub struct StoreObject<T> {
     inner: T,
+    /// The ETag of the object as the store returned it (`None`: the store gave none, or the object was built from an index entry).
+    version: Option<String>,
 }
 
 impl<T> StoreObject<T> {
     pub fn get(&self) -> &T {
         &self.inner
+    }
+
+    /// The ETag the store returned with the object: what a fork compares its source against after it PUTs the child.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
     }
 }
 
@@ -72,6 +135,24 @@ pub struct PutAcked {
     pub etag: Option<String>,
     /// `None` only if the bytes just acknowledged do not decode (a manifest the store holds and a fork could not use).
     pub manifest: Option<StoreObject<Arc<VolumeManifest>>>,
+}
+
+/// What a fork copied its child manifest from.
+#[derive(Clone, Copy, Debug)]
+pub enum ForkSource<'a> {
+    Manifest(&'a str),
+    Snapshot(&'a str, u64),
+}
+
+/// The fork's verdict after its child manifest is PUT: `Commit` only when the source is still found at the version the fork read
+/// (`glidefs_kernels::gc_liveness::fork_verdict`). A source with no ETag on either side never matches: the fork fails closed.
+pub fn fork_source_verdict(
+    read_version: Option<&str>,
+    now: &Option<Option<String>>,
+) -> glidefs_kernels::gc_liveness::ForkVerdict {
+    let found = now.is_some();
+    let same = matches!((read_version, now), (Some(read), Some(Some(head))) if read == head.as_str());
+    glidefs_kernels::gc_liveness::fork_verdict(found, same)
 }
 
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
@@ -93,7 +174,7 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
         Ok(result) => {
             let data = result.bytes().await?;
             let v = serde_json::from_slice(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-            Ok(Some(StoreObject { inner: v }))
+            Ok(Some(StoreObject { inner: v, version: None }))
         }
         Err(object_store::Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
@@ -132,6 +213,8 @@ pub struct ContentStore {
     upload_semaphore: Option<Arc<Semaphore>>,
     /// Global S3 download concurrency limit shared across all exports (read path).
     download_semaphore: Option<Arc<Semaphore>>,
+    /// Markers of this store's uploads not yet released by a published manifest.
+    pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
 }
 
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
@@ -148,6 +231,7 @@ impl ContentStore {
             circuit_breaker: None,
             upload_semaphore: None,
             download_semaphore: None,
+            pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
@@ -230,6 +314,16 @@ impl ContentStore {
         let put_result = result?;
         debug!("uploaded manifest");
         Ok(put_result.e_tag)
+    }
+
+    /// Publish a manifest whose packs this store just uploaded (a bless, a layer): the markers of the packs it names go once it is in the
+    /// store.
+    pub async fn put_manifest_published(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
+        let ticket = self.begin_publish();
+        let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+        let etag = self.put_manifest(name, data, expected_etag).await?;
+        self.end_publish(ticket, &named).await;
+        Ok(etag)
     }
 
     /// Create a manifest only if none exists (`PutMode::Create`): [`ContentStoreError::PreconditionFailed`] when one does. A purge claims a volume
@@ -364,7 +458,7 @@ impl ContentStore {
                 PutAction::Ack => {
                     let etag = acked_etag.take().unwrap_or(existing_etag.take());
                     debug!(sequence, "snapshot manifest is published");
-                    let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm) });
+                    let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm), version: etag.clone() });
                     return Ok(PutAcked { etag, manifest });
                 }
                 PutAction::Conflict => return Err(ContentStoreError::SnapshotConflict(format!("{name}@{sequence}"))),
@@ -384,10 +478,10 @@ impl ContentStore {
         name: &str,
         sequence: u64,
     ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
-        match self.get_snapshot(name, sequence).await? {
-            Some(data) => {
+        match self.get_snapshot_versioned(name, sequence).await? {
+            Some((data, version)) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject { inner: Arc::new(vm) }))
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
@@ -396,9 +490,9 @@ impl ContentStore {
     /// GET a volume or base manifest as the object the store returned. None if not found.
     pub async fn get_manifest_object(&self, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         match self.get_manifest(name).await? {
-            Some((data, _etag)) => {
+            Some((data, version)) => {
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject { inner: Arc::new(vm) }))
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
@@ -411,6 +505,15 @@ impl ContentStore {
         name: &str,
         sequence: u64,
     ) -> Result<Option<Vec<u8>>, ContentStoreError> {
+        Ok(self.get_snapshot_versioned(name, sequence).await?.map(|(bytes, _)| bytes))
+    }
+
+    /// Download a versioned snapshot manifest and its ETag. None if not found.
+    async fn get_snapshot_versioned(
+        &self,
+        name: &str,
+        sequence: u64,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
@@ -418,9 +521,26 @@ impl ContentStore {
         self.record_s3_result(&result);
         match result {
             Ok(response) => {
+                let etag = response.meta.e_tag.clone();
                 let bytes = response.bytes().await?;
-                Ok(Some(bytes.to_vec()))
+                Ok(Some((bytes.to_vec(), etag)))
             }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
+    pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
+        self.check_circuit()?;
+        let key = match source {
+            ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
+            ForkSource::Snapshot(name, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)),
+        };
+        let result = self.object_store.head(&ObjectPath::from(key)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(meta) => Ok(Some(meta.e_tag)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -1071,14 +1191,58 @@ impl ContentStore {
         pack_id: super::pack::PackId,
         blocks: Vec<(super::block_map::Blake3Hash, u32, bytes::Bytes)>,
         chunk_size: u32,
-    ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
+        owner: &PublishOwner,
+    ) -> Result<(super::pack::PackId, Vec<super::pack::PackIndexEntry>), ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
-        let path = ObjectPath::from(key);
+        // A key a collector has claimed is retired: the pack goes under a fresh id (same bytes), and the caller names that id.
+        let mut attempt = 0u32;
+        loop {
+            let id = fresh_pack_id(pack_id, attempt);
+            let path = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, id));
+            // The marker goes down BEFORE the first byte of the pack: from here until the manifest naming the pack is published, no
+            // collector deletes it (`gc_liveness`). Whatever happens next, a failed upload removes it.
+            let marker = self.put_marker(chunk_idx, id, owner).await?;
+            let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(e);
+                }
+            };
+            // The marker is down and the pack is stored: the claims on the key tell whether a collector may delete it
+            // (`gc_liveness::upload_verdict`: a claim made after this listing lists our marker and leaves the pack).
+            let claim = match self.claims_standing(chunk_idx, id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(e);
+                }
+            };
+            match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {
+                UploadVerdict::Proceed => {
+                    self.pending_markers.lock().push((marker, chunk_idx, id));
+                    return Ok((id, entries));
+                }
+                UploadVerdict::FreshId => {
+                    // The pack at the claimed key stays for the collector; our marker goes.
+                    let _ = self.object_store.delete(&marker).await;
+                    attempt += 1;
+                }
+                UploadVerdict::GiveUp => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(ContentStoreError::PackClaimed { chunk_idx, pack_id: id });
+                }
+            }
+        }
+    }
 
+    /// Upload the pack's bytes at `path`: one PUT (small, `PutMode::Create`: an existing identical pack is a dedup hit) or multipart.
+    async fn upload_pack(
+        &self,
+        blocks: &[(super::block_map::Blake3Hash, u32, bytes::Bytes)],
+        chunk_size: u32,
+        path: &ObjectPath,
+    ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
         // Estimate pack size: header + compressed data + index + trailer.
         let data_bytes: usize = blocks.iter().map(|(_, _, c)| c.len()).sum();
         let estimated_size = super::pack::PACK_HEADER_SIZE
@@ -1088,10 +1252,8 @@ impl ContentStore {
 
         if estimated_size < Self::MULTIPART_CUTOFF {
             // Small pack: assemble in memory, single PUT with PutMode::Create.
-            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> = blocks
-                .into_iter()
-                .map(|(h, co, b)| (h, co, b.to_vec()))
-                .collect();
+            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> =
+                blocks.iter().map(|(h, co, b)| (*h, *co, b.to_vec())).collect();
             let (pack_bytes, entries) =
                 super::pack::assemble_pack(owned_blocks, chunk_size).map_err(|e| {
                     ContentStoreError::ObjectStore(object_store::Error::Generic {
@@ -1110,7 +1272,7 @@ impl ContentStore {
                 ),
                 None => None,
             };
-            let result = self.object_store.put_opts(&path, payload, opts).await;
+            let result = self.object_store.put_opts(path, payload, opts).await;
             match &result {
                 Ok(_) => {
                     self.record_s3_result(&result);
@@ -1138,13 +1300,13 @@ impl ContentStore {
 
             let upload = self
                 .object_store
-                .put_multipart_opts(&path, PutMultipartOptions::default())
+                .put_multipart_opts(path, PutMultipartOptions::default())
                 .await;
             self.record_s3_result(&upload);
             let upload = upload?;
 
             let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
-            let entries = stream_pack_to_writer(blocks, chunk_size, &mut writer)
+            let entries = stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer)
                 .await
                 .map_err(|e| {
                     ContentStoreError::ObjectStore(object_store::Error::Generic {
@@ -1262,6 +1424,130 @@ impl ContentStore {
         })?;
 
         Ok(index.entries)
+    }
+
+    fn pack_prefix(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> String {
+        format!("{}/chunks/{:04}/{:016x}.pack.", self.base_path, chunk_idx, pack_id)
+    }
+
+    /// A collector's claim on a pack key: `{pack}.pack.claim.{token}`, one key per collector token, so collectors never contend and no
+    /// collector removes another's.
+    fn claim_path(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {
+        ObjectPath::from(format!("{}claim.{}", self.pack_prefix(chunk_idx, pack_id), token))
+    }
+
+    /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
+    async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
+        let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
+        let result = self.object_store.put(&path, PutPayload::from_static(b"")).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(path)
+    }
+
+    /// The claims standing on the key (any collector's, crashed or not): `Claimed` if there is one.
+    pub async fn claims_standing(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Slot, ContentStoreError> {
+        Ok(if self.list_claims(chunk_idx, pack_id).await?.is_empty() { Slot::Free } else { Slot::Claimed })
+    }
+
+    /// The claims on a pack key: `(key, collector token)`.
+    pub async fn list_claims(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, u64)>, ContentStoreError> {
+        let prefix = format!("{}claim.", self.pack_prefix(chunk_idx, pack_id));
+        let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
+        let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(self.pack_prefix(chunk_idx, pack_id).trim_end_matches('.').to_string()));
+        let mut out = Vec::new();
+        while let Some(meta) = stream.next().await {
+            let key = meta?.location;
+            let name = key.to_string();
+            match name.strip_prefix(&prefix) {
+                Some(rest) => out.push((key.clone(), rest.parse().unwrap_or(0))),
+                None if name.as_str() > prefix.as_str() => break,
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// The collector's own claim on the key. Always its own key, so it never loses to another collector.
+    pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.put(&self.claim_path(chunk_idx, pack_id, token), PutPayload::from(token.to_string())).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(())
+    }
+
+    /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
+    /// owner removes a claim.
+    pub async fn clear_own_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
+        if !glidefs_kernels::gc_liveness::claim_removable(token, token, false) {
+            return Ok(());
+        }
+        match self.object_store.delete(&self.claim_path(chunk_idx, pack_id, token)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The markers standing on a pack: `(key, owner token)`.
+    pub async fn list_markers(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, String)>, ContentStoreError> {
+        let prefix = self.pack_prefix(chunk_idx, pack_id);
+        let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
+        // The directory listing is sorted: start just before this pack's keys and stop at the first key past them.
+        let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(prefix.trim_end_matches('.').to_string()));
+        let mut out = Vec::new();
+        while let Some(meta) = stream.next().await {
+            let key = meta?.location;
+            let name = key.to_string();
+            match name.strip_prefix(&prefix) {
+                Some(rest) => {
+                    if let Some(owner) = rest.strip_suffix(".mk") {
+                        out.push((key.clone(), owner.to_string()));
+                    }
+                }
+                None if name.as_str() > prefix.as_str() => break,
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete a marker (idempotent).
+    pub async fn delete_marker(&self, key: &ObjectPath) -> Result<(), ContentStoreError> {
+        match self.object_store.delete(key).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Take the markers of every upload so far, BEFORE the manifest that will name those packs is serialized.
+    pub fn begin_publish(&self) -> PublishTicket {
+        PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock()), home: Arc::clone(&self.pending_markers) }
+    }
+
+    /// A manifest is in the store: remove the markers of the packs it names (`named`: every `(chunk, pack)` of the manifest as it was
+    /// serialized). A marker whose pack the manifest does not name (an upload that finished after the manifest was serialized, a
+    /// compaction's pack) stays for the publish that does. A marker that cannot be removed now goes back for the next publish.
+    pub async fn end_publish(&self, mut ticket: PublishTicket, named: &[(u32, u64)]) {
+        if ticket.keys.is_empty() {
+            return;
+        }
+        let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut ticket.keys).into_iter().partition(|(_, c, p)| named.contains(&(*c, *p)));
+        self.pending_markers.lock().extend(keep);
+        // One bulk request (S3 multi-delete takes up to 1000 keys) for every marker this manifest releases.
+        let keys = futures::stream::iter(done.iter().map(|(k, _, _)| Ok(k.clone()))).boxed();
+        let results: Vec<_> = self.object_store.delete_stream(keys).collect().await;
+        let deleted: std::collections::HashSet<ObjectPath> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+        if let Some(e) = results.iter().find_map(|r| r.as_ref().err()) {
+            tracing::warn!(error = %e, "failed to remove a pending-publish marker; the next publish retries");
+        }
+        // Whatever was not confirmed gone goes back for the next publish (a delete is idempotent).
+        for (key, c, p) in done {
+            if !deleted.contains(&key) {
+                self.pending_markers.lock().push((key, c, p));
+            }
+        }
     }
 
     /// Delete a chunk pack from S3 (idempotent).
@@ -1519,6 +1805,38 @@ mod tests {
     /// trailer via `WriteMultipart`. This test verifies that `get_pack_index`
     /// can parse the footer and that `get_chunk_block` returns data that
     /// decompresses to the original block content.
+    /// G-3: a fork commits only if its source is still found at the version it read (`gc_liveness::fork_verdict`); red under
+    /// `mut_g3_no_recheck`.
+    #[tokio::test]
+    async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
+        use glidefs_kernels::gc_liveness::ForkVerdict;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
+        let vm = VolumeManifest::new(1024 * 1024, 4096);
+        cs.put_manifest("src", vm.serialize().unwrap(), None).await.unwrap();
+        cs.put_snapshot("src", 1, vm.serialize().unwrap()).await.unwrap();
+        for source in [ForkSource::Manifest("src"), ForkSource::Snapshot("src", 1)] {
+            let read = match source {
+                ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
+                ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
+            };
+            let head = cs.head_fork_source(source).await.unwrap();
+            assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Commit, "{source:?} unchanged");
+        }
+        // The manifest is rewritten after the fork read it: the version differs.
+        let read = cs.get_manifest_object("src").await.unwrap().unwrap();
+        let mut changed = VolumeManifest::new(1024 * 1024, 4096);
+        changed.append_pack(0, 0xAB, None);
+        cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a rewritten source");
+        // The snapshot is deleted after the fork read it: not found.
+        let read = cs.get_snapshot_object("src", 1).await.unwrap().unwrap();
+        store.delete(&ObjectPath::from(format!("test/exports/p/{}", snapshot_s3_key("src", 1)))).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Snapshot("src", 1)).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a vanished source");
+    }
+
     #[tokio::test]
     async fn test_stream_chunk_pack_round_trip() {
         use crate::block::block_map::{blake3_128, lz4_compress, lz4_decompress};
@@ -1543,9 +1861,10 @@ mod tests {
 
         // Upload via the streaming production path.
         let entries: Vec<PackIndexEntry> = store
-            .stream_chunk_pack(0, pack_id, blocks, chunk_size)
+            .stream_chunk_pack(0, pack_id, blocks, chunk_size, &PublishOwner::new("t", 0, 0))
             .await
-            .expect("stream_chunk_pack should succeed");
+            .expect("stream_chunk_pack should succeed")
+            .1;
 
         assert_eq!(entries.len(), 3);
         // Entries must be sorted by chunk_offset (stream_pack_to_writer sorts).
@@ -1648,9 +1967,10 @@ mod tests {
 
         // Upload via streaming path
         let entries = store
-            .stream_chunk_pack(0, pack_id, blocks, block_size)
+            .stream_chunk_pack(0, pack_id, blocks, block_size, &PublishOwner::new("t", 0, 0))
             .await
-            .expect("stream_chunk_pack should succeed with 2048 blocks");
+            .expect("stream_chunk_pack should succeed with 2048 blocks")
+            .1;
         assert_eq!(entries.len(), block_count as usize);
 
         // Read back via suffix-based index parse — this was the bug:

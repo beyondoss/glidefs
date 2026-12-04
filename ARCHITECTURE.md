@@ -459,23 +459,7 @@ Step 3 is best-effort. If the versioned snapshot upload fails, the base manifest
 
 ### GC and Snapshot Packs
 
-After compaction, old pack_ids are removed from the live manifest via `replace_packs`. If a snapshot was taken before compaction, that snapshot's manifest still references the old pack_ids. GC handles this with a two-pass algorithm that keeps memory independent of snapshot count:
-
-```
-GC reconcile_prefix():
-  Pass 1a: Load live manifests/{name}        → live_packs via all_pack_ids()
-  Pass 1b: Stream .pack files from S3        → classify:
-           in live_packs? → revive if previously dead
-           not in live_packs? → maybe_dead set
-           drop(live_packs)                  ← free memory before pass 2
-
-  Pass 2:  Stream snapshot manifests one at a time:
-           for each: remove referenced packs from maybe_dead, then drop manifest
-           early exit if maybe_dead empties
-           if any snapshot fails to load → abort, delete nothing
-
-  Survivors in maybe_dead are truly dead → grace period check → delete
-```
+After compaction, old pack_ids are removed from the live manifest via `replace_packs`. If a snapshot was taken before compaction, that snapshot's manifest still references the old pack_ids. GC reads every snapshot, then every manifest, and decides each listed pack with `gc_liveness::gc_action` (see "Garbage Collection" below): a pack any snapshot or manifest names is kept and its dead mark voided.
 
 **Deleting a snapshot unpins its exclusive packs** — packs not referenced by any other snapshot or the current manifest become orphaned and eligible for GC after the grace period. Snapshot lifecycle is managed by the orchestrator, not GC.
 
@@ -635,40 +619,44 @@ CRC32 trailer detects torn writes. On recovery, replay stops at the first corrup
 
 Pack IDs are read directly from binary manifests via `VolumeManifest::all_pack_ids()` — no extra S3 fetches beyond the manifests themselves.
 
-Two-pass algorithm with memory independent of snapshot count:
+Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus, no clock): no pack is deleted while any manifest, snapshot, committed fork child or in-flight publish names it, for any grace (`--grace-period 0` included) and any number of collectors interleaved in any way (the model is a map from collector token to pass; a collector's decision to delete and its DELETE are separate events); a pack nothing names, with no blocking marker, is deleted within two passes. Every decision below is a kernel fn the production path calls with runtime values.
 
 ```
-For each export prefix in S3 (16-wide parallel):
+Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedup hit, multipart):
+  1. PUT the marker  chunks/{c}/{pack}.pack.{hex(volume)}@{gen}.{lease}.mk      (before the first byte of the pack)
+  2. upload the pack, then LIST {pack}.pack.claim.*: gc_liveness::upload_verdict: any claim on the key -> the key is retired for
+     this writer: its marker is removed and the same bytes go under a fresh id (PackId + attempt * golden), which the caller names
+  3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
+     (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
 
-  Pass 1a — Build live set from live manifests only:
-    Load manifests/{name} → live_packs HashSet<(chunk_idx, pack_id)>
-    (bounded by current volume pack count, not snapshot count)
-
-  Pass 1b — Stream S3 pack list, classify against live set:
-    Stream chunks/{chunk_idx:04}/*.pack
-    In live_packs? → revive if previously marked dead in state file
-    Not in live_packs? → add to maybe_dead HashSet
-    drop(live_packs)  ← free memory before pass 2
-
-  Pass 2 — Stream snapshot manifests one at a time:
-    For each snapshots/{name}/{seq}:
-      Deserialize → remove referenced packs from maybe_dead → drop manifest
-      Early exit if maybe_dead empties
-      If any snapshot fails to load → abort prefix, delete nothing
-
-  Survivors in maybe_dead are truly dead:
-    Mark newly-dead with first-seen timestamp in state file
-    Check grace period eligibility
-    Delete up to max_deletes (32-wide parallel)
+Collector, per export prefix, one pass (it first takes a token from the collector lease `{prefix}/gc.lease`, a counter advanced by a
+conditional PUT, so tokens are unique):
+  List     every *.pack and *.pack.*.mk under chunks/
+  Scan 1   snapshots, then manifests (gc_liveness::scan_after): picks the unnamed packs; gc_liveness::gc_action decides
+           Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Claim
+  Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector
+  Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
+           volume has neither manifest nor definition; gc_liveness::marker_reclaimable) is removed, any other blocks
+  Scan 2   snapshots, then manifests again, after the claim and the marker listing
+  Delete   gc_liveness::delete_decision: only if the own claim stands, no marker blocks, no root names the pack and every root was
+           read; then the collector drops its own claim (gc_liveness::claim_removable: only the owner removes a claim)
 ```
 
-**Memory**: O(live_manifest_packs + maybe_dead + max_deletes). Snapshot manifests are never held simultaneously — each is deserialized, used to shrink `maybe_dead`, and dropped. 1,000 snapshots use the same memory as 1.
+Why it holds: a writer's marker is down before it lists the claims, a collector's claim is down before it lists the markers, so one sees the other (a writer that proceeded has its marker listed, a writer that did not uses a fresh id); a publish that finished and released its marker before the listing is in a manifest the second scan reads. No collector ever removes another's claim, so a collector that is paused (or crashed) between its claim and its delete still holds the key: no writer revives it meanwhile, and its late delete finds nothing named. Claims of different collectors are different keys: they never make a collector lose, release or wait, so concurrent collectors need no coordination and the collector lease serves only to make tokens unique (liveness and leak bounds, never safety). A claim a crashed collector leaves retires its pack key (writers use a fresh id) and costs one small object; it blocks no collector, and its pack is reclaimed like any unnamed pack by the next collector pass (`lemma_a_pack_claimed_by_a_dead_collector_is_reclaimed`): the only residual is one claim tombstone per pack claimed by a collector that crashed mid-pass. It is never cleared by anyone else: the rule "the current lease holder clears a superseded token's claim after it has itself deleted the pack" is unsafe with a plain DELETE (a collector paused after its decision still holds an unchecked delete, and the cleared key is revived under it: the proof is red on it, `mut_clears_stale_claim`); it would need a conditional DELETE. The leak is bounded by one object per pack of each crashed pass (at most `--max-deletes`). A layer's path is its digest (`layer_store.rs:46`, shared by every image that uses the layer, `layer_store.rs:16`, and read from the descriptor's digests, e.g. `bin/boot_profile.rs:249`), so a layer key has no fresh id: a layer claim a crashed collector left stops that layer's bless until `glidefs gc --abandon-bless <image>` (operator-driven; it also removes the bless's layer markers and, asserting no collector is running, the layer claims). Axiom `E-fence`: a publisher superseded by a newer holder, or whose volume is purged, cannot publish a manifest. If S3's conditional `DeleteObject` (If-Match on the ETag) is available it could replace nothing here: safety does not depend on it (the `object_store` crate has no conditional delete, and not every provider has one). A manifest that vanishes between listing and read is deleted, not unreadable; a volume whose first manifest is still in flight has its packs' markers, and a marker is never reclaimed as "gone" while the volume's definition exists (bases and layers have none: theirs are reclaimed by a later bless's publish, or by the operator). A bless takes a fence token from `bless-lease/bases/{name}` and stamps it into the base manifest's generation: once a later bless of the base publishes, a crashed bless's markers are reclaimable. A bless that crashed and is never retried (and whose base is never removed) keeps its markers until `glidefs gc --abandon-bless <base>` (operator-driven: it asserts no bless of that base is running; it removes that base's markers only, no pack and no claim).
 
-**Grace period**: Dead packs are not deleted immediately. GC records the first-seen-dead timestamp in a local JSON state file (`gc-state.json`). Packs are only eligible for deletion after the grace period (default 24h). This prevents races where a flush uploads a pack but the manifest hasn't been committed yet.
+**Dead marks** (`{ts}@{written}`, the write time of the pack object they were made of) only order the grace tuning; a kept pack's mark is void whichever root names it.
+
+**Forks** (`ExportRouter::create_export`): the fork reads its source (a snapshot, a base or a volume manifest, with its ETag), PUTs the child manifest, then HEADs the source; `gc_liveness::fork_verdict` commits only if the source is found at the version read, else the child manifest is deleted and the fork fails. With the scan order (snapshots first, manifests last) a child committed before the manifest scan is seen by it, and a source gone before the snapshot scan was gone before the recheck.
+
+**Layers** (`reconcile_layers`): the same protocol at layer granularity: a layered bless writes `layer-pending/{hex}/{image}.mk` before it stores or reuses a layer and lists `layer-claims/{hex}/*` (a claim fails the bless, to be rerun: a layer's path is its digest, so it has no fresh id); it removes the markers after the image descriptor is written. The collector claims a dead layer under its own token key, lists its markers, reads the descriptors again, and deletes through `delete_decision`.
+
+**Costs**: +1 PUT and +1 LIST (claims) per uploaded pack, one bulk DELETE (S3 multi-delete, up to 1000 keys) per manifest publish, +1 HEAD per fork, one lease PUT per pass, a second scan of the roots when packs are claimed; memory O(listed packs); every snapshot is read each pass.
+
+**Grace period**: dead packs are not deleted at first sight. GC records the dead mark in a local JSON state file (`gc-state.json`, fsynced with its directory) and a pack is eligible once the grace has passed since the mark; a lost state file only restarts the marks.
 
 **Snapshot lifecycle**: GC never creates or deletes snapshots. Snapshot retention is the orchestrator's responsibility — `DELETE /api/exports/{name}/snapshots/{seq}`. Once a snapshot is deleted, its exclusive packs become orphaned and eligible for GC after the grace period.
 
-**Safety controls**: `--dry-run` reports without deleting. `--max-deletes` caps deletions per run (default 100,000). Corrupt or unreadable manifests cause the entire prefix to be skipped — no packs deleted when uncertain. (`cli/gc.rs`)
+**Safety controls**: `--dry-run` reports without deleting. `--max-deletes` caps deletions per run (default 100,000). Corrupt or unreadable manifests or snapshots make the pass incomplete: `gc_action` returns `Hold` for every pack — no packs deleted when uncertain. (`cli/gc.rs`)
 
 ## Background Subsystems
 
@@ -987,7 +975,7 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 
 | File | Purpose |
 |------|---------|
-| `cli/gc.rs` | GC: two-pass algorithm (live manifests → stream S3 → stream snapshots), grace period, max-delete cap |
+| `cli/gc.rs` | GC: list packs, scan snapshots then manifests, decide each pack with `gc_liveness::gc_action`, claim-then-delete through the pack's slot, grace period, max-delete cap |
 | `cli/bless.rs` | Base image preparation: raw disk / OCI → GLPK packs + GLVM manifest (ext4, or read-only EROFS with `--erofs`) |
 | `circuit_breaker.rs` | Lock-free S3 circuit breaker (`AtomicU64` packed state) |
 | `config.rs` | `Settings`, `ExportConfig`, `CacheConfig`, `StorageConfig` |

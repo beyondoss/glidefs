@@ -1609,7 +1609,7 @@ async fn ms1_manifest_sync_retry_after_failure() {
     let s3 = Arc::new(FailNthPut {
         inner: object_store::memory::InMemory::new(),
         put_count: AtomicU32::new(0),
-        fail_on: 1, // fail the first put_opts (manifest upload attempt 1)
+        fail_on: 2, // puts: the pack's marker (0), the pack (1), then the first manifest upload attempt (2)
     });
 
     let dir = TempDir::new().unwrap();
