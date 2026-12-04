@@ -41,6 +41,13 @@ pub enum ContentStoreError {
 /// [`get_json_object`] build one. A fork reads its index entry and its manifest only as `StoreObject`s ([`fork_entry`], [`fork_manifest`]),
 /// and the manifest cache holds only `StoreObject`s, so a fork on any node reads nothing a node holds alone (compile-fail:
 /// `glidefs/tests/ui/*.rs`, run by `tests/store_object.rs`).
+///
+/// Code outside this module cannot build one (the field is private, E0451):
+///
+/// ```compile_fail,E0451
+/// use glidefs::block::content_store::StoreObject;
+/// let _ = StoreObject { inner: 1u8 };
+/// ```
 #[derive(Clone, Debug)]
 pub struct StoreObject<T> {
     inner: T,
