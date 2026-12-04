@@ -348,6 +348,21 @@ mut_oci7_today = []
 mut_oci5_today = []# `promote_base` (area O): an existing base answers AlreadyThere whatever it holds (today): Verus red on `promote_base::thm_a_successful_promote_leaves_the_snapshot_as_the_base`; `kernels/tests/promote_base.rs`.
 mut_oci10_today = []
 
+# `write_order` (area X). Each is red in Verus on `write_order` and in `kernels/tests/write_order.rs`.
+# A write that finds its block already DIRTY never appends its record: glidefs `write_cache::tests::test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowledged`.
+mut_x1_today = []
+# A write whose WAL append failed releases its obligation (today): glidefs `write_cache::tests::test_a_failed_append_leaves_the_obligation_standing`.
+mut_x7_today = []
+# A mark is admitted before the data landed.
+mut_x2_commit_before_data = []
+# A rotation is admitted with a writer between gate entry and acknowledgement.
+# A materialized pre-image lands whatever the claim's token says: glidefs `write_cache::tests::write_materialized_aborts_when_block_was_reclaimed`.
+mut_x4_preimage_ignores_token = []
+# A materialized pre-image lands whatever the block's state is (a committed guest write is overwritten): glidefs `write_cache::tests::write_materialized_aborts_on_stolen_claim`.
+mut_x5_preimage_ignores_clean = []
+# The block index is the lock index, unreduced: `kernels/tests/write_guard.rs`.
+mut_x6_shard_out_of_range = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

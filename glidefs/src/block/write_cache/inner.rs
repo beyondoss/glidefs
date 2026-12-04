@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as IoWrite};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use tracing::{debug, info, warn};
 
 use crate::block::block_map::{Blake3Hash, SequenceNumber, SparseBlockState, SparseStateMap};
@@ -435,6 +435,16 @@ impl PromoteClaimBitmap {
         }
     }
 
+    /// Run `f(live)` holding the claim map across it, `live` being whether `token` is still the live, un-invalidated claim on `idx`: the
+    /// caller decides (`write_guard::preimage_lands`) and, if it lands, writes inside the same critical section.
+    ///
+    /// `f` must not re-enter the claim map (the mutex is not reentrant).
+    pub(super) fn with_claim<R>(&self, idx: usize, token: ClaimToken, f: impl FnOnce(bool) -> R) -> R {
+        let g = self.in_flight.lock();
+        let live = matches!(g.get(&idx), Some(slot) if slot.valid && slot.token == token);
+        f(live)
+    }
+
     /// Invalidate the live claim on `idx`, if any. Called by every
     /// `NOT_PRESENT → CLEAN` transition that bypasses the claim, BEFORE the
     /// state flips — so a holder that reads `CLEAN` and then finds its token
@@ -559,6 +569,9 @@ pub(crate) struct CacheInner {
 
     /// Evictions so far: SYNCING to NOT_PRESENT, counted after the block's state changed (`flushing_file::unlink_verdict`'s `evicted`).
     pub(super) evicted_epoch: AtomicU64,
+    /// Writers that are making (or about to make) a block DIRTY and have not finished appending its WAL record (`write_order::append_needed`:
+    /// a write that finds its block DIRTY appends nothing only when this is zero).
+    pub(super) unlogged_appends: AtomicUsize,
 
     /// The rotation marker file (`WriteCacheConfig::rotation_path`): the boundary sequence is written and synced here before every rotation's
     /// rename.
@@ -994,6 +1007,26 @@ pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durabilit
     }) {
         Recover::Go(plan) => Ok(plan),
         Recover::Refuse => Err(CacheError::Io(std::io::Error::other("copy-back refused"))),
+    }
+}
+
+/// One writer's obligation, between its decision to mark a block DIRTY and its settled append. Entered BEFORE the state-map CAS, so any writer that
+/// observes the DIRTY it made also observes the count (the CAS releases, the observing load acquires). The counter moves only by
+/// `write_order::obligation_after`. Dropped unsettled (a panic), the obligation stands.
+#[must_use = "an obligation must be settled with the result of the append"]
+pub(super) struct Unlogged<'a>(&'a AtomicUsize);
+
+impl<'a> Unlogged<'a> {
+    pub(super) fn enter(count: &'a AtomicUsize) -> Self {
+        use glidefs_kernels::write_order::{ObEv, obligation_after};
+        let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(obligation_after(c, ObEv::Enter)));
+        Self(count)
+    }
+
+    /// The append returned `ok`: a successful one releases the obligation, a failed one leaves it standing.
+    pub(super) fn settle(self, ok: bool) {
+        use glidefs_kernels::write_order::{ObEv, obligation_after};
+        let _ = self.0.fetch_update(Ordering::Release, Ordering::Acquire, |c| Some(obligation_after(c, ObEv::Settle { ok })));
     }
 }
 
@@ -1666,6 +1699,8 @@ impl CacheInner {
                     // rotation with no record newer than the rotation (`flushing_file::recopy_verdict` reads the record's sequence).
                     // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`.
                     let mut dirtied = false;
+                    // Counted from before the CAS to the end of the append (`write_order::append_needed`).
+                    let unlogged = Unlogged::enter(&self.unlogged_appends);
                     if state == SparseBlockState::SYNCING {
                         if self
                             .state_map
@@ -1683,12 +1718,16 @@ impl CacheInner {
                         self.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
                         dirtied = true;
                     }
-                    if dirtied {
+                    let appended = if dirtied {
                         let mut batch = Vec::new();
                         crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
-                        self.wal.append_batch(&mut batch)?;
-                        self.wal.flush()?;
-                    }
+                        self.wal.append_batch(&mut batch).and_then(|()| self.wal.flush())
+                    } else {
+                        Ok(())
+                    };
+                    // A failed append leaves the obligation standing (`write_order::obligation_after`).
+                    unlogged.settle(appended.is_ok());
+                    appended?;
                     // _guard drops here, releasing the claim + waking waiters.
                     break;
                 }
