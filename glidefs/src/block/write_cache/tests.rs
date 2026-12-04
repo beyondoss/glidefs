@@ -4786,8 +4786,13 @@ async fn test_a_flush_aborted_at_any_await_point_leaves_a_state_the_next_flush_c
         let task = tokio::spawn(async move {
             hc.cache.flush_packs(&hc.content_store, &hc.pack_index_cache, &hc.volume_manifest, None).await
         });
-        let ev = events.recv().await.expect("the flush reached the gate");
-        assert_eq!(ev.step, step);
+        // Events of the steps that do not gate pass straight through; wait for the one that does.
+        loop {
+            let ev = events.recv().await.expect("the flush reached the gate");
+            if ev.step == step {
+                break;
+            }
+        }
         task.abort();
         let _ = task.await;
         *h.cache.inner().flush_sync.lock() = None;
