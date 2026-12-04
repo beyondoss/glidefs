@@ -34,4 +34,6 @@ pub mod snapshot_objects;
 pub mod snapshot_owner;
 pub mod snapshot_put;
 pub mod store_probe;
+pub mod write_guard;
+pub mod write_order;
 pub mod ublk_ctrl_kernel;

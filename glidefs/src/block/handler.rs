@@ -142,6 +142,8 @@ const WRITE_REJECT_THRESHOLD: f64 = 0.95;
 pub struct ZcWriteHold {
     claims: ClaimSet,
     gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
+    /// The promote the write did under the gate (`write_order`): taken once, by the commit after the kernel's data write.
+    promoted: std::cell::Cell<Option<crate::block::write_cache::Promoted>>,
 }
 
 #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -149,8 +151,14 @@ impl ZcWriteHold {
     pub fn new(
         claims: ClaimSet,
         gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
+        promoted: crate::block::write_cache::Promoted,
     ) -> Self {
-        Self { claims, gate }
+        Self { claims, gate, promoted: std::cell::Cell::new(Some(promoted)) }
+    }
+
+    /// The data write completed: the token the commit needs. None if already taken.
+    pub fn landed(&self) -> Option<crate::block::write_cache::Landed> {
+        self.promoted.take().map(crate::block::write_cache::Promoted::kernel_landed)
     }
 
     pub fn gate(&self) -> &crate::block::write_cache::SyncFile {
@@ -1117,7 +1125,7 @@ impl BlockHandler {
         end_block: u64,
     ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
         let mut shards: Vec<usize> = (start_block..=end_block)
-            .map(|b| (b as usize) & (WRITE_LOCK_SHARDS - 1))
+            .map(|b| glidefs_kernels::write_guard::shard_of(b, WRITE_LOCK_SHARDS))
             .collect();
         shards.sort_unstable();
         shards.dedup();
@@ -1574,7 +1582,7 @@ impl BlockHandler {
         df: &crate::block::write_cache::SyncFile,
         offset: u64,
         length: u64,
-    ) -> CommandResult<()> {
+    ) -> CommandResult<crate::block::write_cache::Promoted> {
         self.cache
             .zc_promote_for_write_with(df, offset, length)
             .map_err(|e| match e {
@@ -1637,7 +1645,7 @@ impl BlockHandler {
                 continue;
             }
             match self.zc_promote_for_write_with(&gate, offset, length) {
-                Ok(()) => return Ok(ZcWriteHold::new(claims, gate)),
+                Ok(promoted) => return Ok(ZcWriteHold::new(claims, gate, promoted)),
                 Err(CommandError::BlockEvicted) => {
                     // A flush evicted a block in the backfill→gate gap. Drop
                     // the gate (so rotation can proceed) and re-backfill.
@@ -1725,6 +1733,7 @@ impl BlockHandler {
     pub fn commit_after_zc_write_with(
         &self,
         df: &crate::block::write_cache::SyncFile,
+        landed: crate::block::write_cache::Landed,
         offset: u64,
         length: u64,
         fua: bool,
@@ -1737,7 +1746,7 @@ impl BlockHandler {
         let start = Instant::now();
         self.metrics.record_guest_write(length);
         self.cache
-            .commit_after_zc_write_with(df, offset, length)
+            .commit_after_zc_write_with(df, landed, offset, length)
             .map_err(|e| match e {
                 CacheError::BlockEvicted => CommandError::BlockEvicted,
                 other => {
@@ -1938,8 +1947,9 @@ pub(crate) mod tests {
         assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Err(CommandError::IoError))));
         assert!(matches!(handler.pre_write(0, 4096, false).await, Err(CommandError::IoError)));
         let gate = handler.zc_inflight_enter();
+        let landed = handler.zc_promote_for_write_with(&gate, 0, 4096).unwrap().kernel_landed();
         assert!(matches!(
-            handler.commit_after_zc_write_with(&gate, 0, 4096, false),
+            handler.commit_after_zc_write_with(&gate, landed, 0, 4096, false),
             Err(CommandError::IoError)
         ));
         drop(gate);
@@ -1949,10 +1959,25 @@ pub(crate) mod tests {
         handler.mark_degraded("test");
         assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Err(CommandError::IoError))));
         let gate = handler.zc_inflight_enter();
+        let landed = handler.zc_promote_for_write_with(&gate, 0, 4096).unwrap().kernel_landed();
         assert!(matches!(
-            handler.commit_after_zc_write_with(&gate, 0, 4096, true),
+            handler.commit_after_zc_write_with(&gate, landed, 0, 4096, true),
             Err(CommandError::IoError)
         ));
+    }
+
+    /// Red under `mut_x6_shard_out_of_range`: a block past the lock array's length locks a shard of the array (and a range locks each of its shards once).
+    #[tokio::test]
+    async fn a_range_past_the_lock_array_locks_shards_of_the_array() {
+        let (handler, _temp) = test_handler().await;
+        let guards = handler.lock_write_range(5000, 5002).await;
+        assert_eq!(guards.len(), 3);
+        drop(guards);
+        // A range that wraps the array locks both of its shards, in ascending order, and one block locks one shard.
+        let guards = handler.lock_write_range(WRITE_LOCK_SHARDS as u64 - 1, WRITE_LOCK_SHARDS as u64).await;
+        assert_eq!(guards.len(), 2);
+        drop(guards);
+        assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
     }
 
     #[tokio::test]
