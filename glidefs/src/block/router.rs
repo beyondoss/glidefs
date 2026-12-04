@@ -2919,6 +2919,29 @@ impl ExportRouter {
         credentials: oci_registry::Credentials,
         insecure: bool,
     ) -> Result<(), RouterError> {
+        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure).await;
+        // The scratch cache's manifest `manifests/bless-oci-{name}` is no root once the base is published, and a failed bless must not pin
+        // the packs it uploaded: removed on every exit (idempotent).
+        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        if cfg!(feature = "mut_oci3_today") {
+            // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
+            return outcome;
+        }
+        if let Err(e) = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await {
+            warn!(name = %name, error = %e, "bless scratch manifest not removed");
+        }
+        outcome
+    }
+
+    async fn run_bless_oci_task_inner(
+        &self,
+        s3_prefix: &str,
+        name: &str,
+        oci_image: &str,
+        credentials: oci_registry::Credentials,
+        insecure: bool,
+    ) -> Result<(), RouterError> {
         use crate::block::handler::BlockHandler;
         use crate::block::metrics::ExportMetrics;
         use crate::block::pack::DEFAULT_FLUSH_THRESHOLD;
@@ -4471,6 +4494,19 @@ mod tests {
             assert!(validate_export_name(n).is_err(), "{n}");
         }
         assert!(validate_export_name("ubuntu-22.04").is_ok());
+    }
+
+    /// OCI-3 (`mut_oci3_today`): a bless that fails leaves no `manifests/bless-oci-{name}` behind in the pool (it would be a live root pinning
+    /// the packs the bless uploaded).
+    #[tokio::test]
+    async fn test_a_failed_bless_removes_its_scratch_manifest() {
+        let router = ExportRouter::new_for_test().await;
+        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
+        cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.unwrap();
+        assert!(cs.head_manifest("bless-oci-img").await.unwrap());
+        let r = router.run_bless_oci_task("pfx", "img", "127.0.0.1:1/never/there:tag", oci_registry::Credentials::Anonymous, true).await;
+        assert!(r.is_err(), "the registry is unreachable");
+        assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest was left in the pool");
     }
 
     fn fast_test_policy() -> SupervisorPolicy {

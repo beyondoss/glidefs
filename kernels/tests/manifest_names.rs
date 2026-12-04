@@ -31,3 +31,15 @@ fn the_character_rules_hold() {
     assert!(export_name_admitted("a".repeat(128).as_bytes()));
     assert!(!export_name_admitted("a".repeat(129).as_bytes()));
 }
+
+/// OCI-3 (`mut_oci3_today`): the keys a bless's scratch cache owns (`bless-oci-{x}`, `bless-erofs-{x}`) are not admitted names, so a disk cannot
+/// be named like the manifest the bless deletes on exit.
+#[test]
+fn a_bless_scratch_key_is_not_a_name() {
+    for n in ["bless-oci-ubuntu", "bless-erofs-x", "bless-oci-", "bless-erofs-a.b"] {
+        assert!(!export_name_admitted(n.as_bytes()), "{n}");
+    }
+    for n in ["bless", "bless-", "bless-oc", "bless-ocix", "my-bless-oci-x", "bless-erof-x"] {
+        assert!(export_name_admitted(n.as_bytes()), "{n}");
+    }
+}

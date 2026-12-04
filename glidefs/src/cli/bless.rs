@@ -74,6 +74,14 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
     })
 }
 
+/// Delete a bless scratch cache's manifest (idempotent). A failure is logged: the packs it names stay pinned until the next bless of the name
+/// or an operator deletes it, never a wrong answer.
+async fn drop_scratch_manifest(content_store: &ContentStore, db_path: &str, device_name: &str) {
+    if let Err(e) = content_store.delete_manifest(db_path, device_name).await {
+        tracing::warn!(device = %device_name, error = %e, "bless scratch manifest not removed");
+    }
+}
+
 /// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`).
 fn check_base_name(name: &str) -> Result<()> {
     if !glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
@@ -315,6 +323,9 @@ pub async fn run_bless_oci(
         wal_sync: false,
     };
 
+    // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
+    // failed bless must not pin the packs it uploaded.
+    let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
@@ -497,6 +508,10 @@ pub async fn run_bless_oci(
     println!("  Manifest:        manifests/{}", manifest_key);
 
     Ok(())
+    }
+    .await;
+    drop_scratch_manifest(&content_store, &db_path, &format!("bless-oci-{}", name)).await;
+    outcome
 }
 
 /// Bless an OCI image into a **read-only EROFS** base — the correct format for
@@ -577,6 +592,9 @@ pub async fn run_bless_oci_erofs(
     // disk-backed dir so big images don't balloon RAM via tmpfs /tmp. ---
     let scratch = bless_scratch_dir();
     let temp_dir = tempfile::TempDir::new_in(&scratch).context("failed to create temp dir")?;
+    // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
+    // failed bless must not pin the packs it uploaded.
+    let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(WriteCacheConfig {
         cache_dir: temp_dir.path().to_path_buf(),
         device_name: format!("bless-erofs-{}", name),
@@ -750,6 +768,10 @@ pub async fn run_bless_oci_erofs(
     println!("  Elapsed:         {:.1}s", start.elapsed().as_secs_f64());
     println!("  Manifest:        manifests/{}  (mount read-only)", manifest_key);
     Ok(())
+    }
+    .await;
+    drop_scratch_manifest(&content_store, &db_path, &format!("bless-erofs-{}", name)).await;
+    outcome
 }
 
 /// Bless an OCI image as **content-addressed layers** (layers survive).
