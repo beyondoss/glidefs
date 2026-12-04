@@ -8,11 +8,11 @@
 //! * [`manifest_sidecar`]: `true` exactly when the key (relative to `manifests/`) ends in a sidecar suffix. The collector and the lister both
 //!   call it, so they cannot disagree about a root.
 //! * [`lemma_an_admitted_name_is_never_a_scratch_key`]: no admitted name is `bless-oci-{x}` or `bless-erofs-{x}`, the keys a bless's scratch
-//!   cache flushes its manifest under (`mut_oci3_today`: admitted, so a disk could be named like the scratch key the bless deletes).
+//!   cache flushes its manifest under (red under `mut_oci5_today` too: the same row, one name check).
 //! * [`lemma_an_admitted_name_is_never_skipped_as_a_root`]: an admitted name, bare or under a directory (`bases/`), is not a sidecar.
 //!
-//! Mutation (`scripts/verify-kernels.sh --features mut_oci5_today` must go red): the name check does not look at the suffixes (today's
-//! `validate_export_name`), so a name that ends in a sidecar suffix is admitted and skipped as a root.
+//! Mutation (`scripts/verify-kernels.sh --features mut_oci5_today` must go red): the name check is origin's `validate_export_name` (character
+//! rules only), so a name that ends in a sidecar suffix is admitted and skipped as a root, and a scratch key is admitted.
 
 use vstd::prelude::*;
 
@@ -74,7 +74,7 @@ pub open spec fn alnum(c: u8) -> bool {
     (48u8 <= c <= 57u8) || (65u8 <= c <= 90u8) || (97u8 <= c <= 122u8)
 }
 
-/// The suffix clause of the name check (today it is absent: `router.rs:619-633`).
+/// The suffix clause of the name check (today it is absent: `router.rs:619-633` applies the character rules only).
 #[cfg(not(feature = "mut_oci5_today"))]
 pub open spec fn suffix_clause(n: Seq<u8>) -> bool {
     !sidecar_spec(n)
@@ -85,13 +85,13 @@ pub open spec fn suffix_clause(n: Seq<u8>) -> bool {
     true
 }
 
-/// The scratch-prefix clause of the name check (today it is absent).
-#[cfg(not(feature = "mut_oci3_today"))]
+/// The scratch-prefix clause of the name check (today it is absent too).
+#[cfg(not(feature = "mut_oci5_today"))]
 pub open spec fn scratch_clause(n: Seq<u8>) -> bool {
     !scratch_spec(n)
 }
 
-#[cfg(feature = "mut_oci3_today")]
+#[cfg(feature = "mut_oci5_today")]
 pub open spec fn scratch_clause(n: Seq<u8>) -> bool {
     true
 }
@@ -220,7 +220,7 @@ pub fn export_name_admitted(n: &[u8]) -> (ok: bool)
         }
         i += 1;
     }
-    (cfg!(feature = "mut_oci5_today") || !manifest_sidecar(n)) && (cfg!(feature = "mut_oci3_today") || !bless_scratch_name(n))
+    cfg!(feature = "mut_oci5_today") || (!manifest_sidecar(n) && !bless_scratch_name(n))
 }
 
 /// A suffix with no `/` ends `d + n` only if it ends `n`, when `d` is empty or ends in `/`.

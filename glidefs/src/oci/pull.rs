@@ -61,14 +61,14 @@ pub async fn pull_image(
     };
 
     debug!(
-        layers = resolved.layers.len(),
-        digest = resolved.manifest_digest,
+        layers = resolved.layers().len(),
+        digest = resolved.manifest_digest(),
         "resolved image, pulling layers"
     );
 
     // Download all layers to seekable temp files (decompressed).
-    let mut layer_files = Vec::with_capacity(resolved.layers.len());
-    for (i, layer) in resolved.layers.iter().enumerate() {
+    let mut layer_files = Vec::with_capacity(resolved.layers().len());
+    for (i, layer) in resolved.layers().iter().enumerate() {
         debug!(
             layer = i,
             digest = layer.digest,
@@ -85,7 +85,7 @@ pub async fn pull_image(
     // contiguously (unlike EROFS), so it instead REPORTS where it placed them and
     // the server precisely warms those scattered device blocks at open.
     let writer_options = options.writer_options.clone();
-    let config = resolved.config.clone();
+    let config = resolved.config().to_vec();
     let boot_blocks = tokio::task::spawn_blocking(move || -> io::Result<Vec<u64>> {
         let rt = tokio::runtime::Handle::current();
         let adapter = super::BlockAdapter::new(&handler, rt);
@@ -307,14 +307,9 @@ mod tests {
         ));
         let client = oci_registry::RegistryClient::new();
         let image: Reference = "127.0.0.1:1/never/there:tag".parse().unwrap();
-        let resolved = ResolvedImage {
-            manifest: Default::default(),
-            manifest_digest: "sha256:given".to_string(),
-            config: b"{}".to_vec(),
-            layers: vec![],
-        };
+        let resolved = ResolvedImage::fixture("sha256:given", b"{}".to_vec(), vec![]);
         match pull_image(&client, &image, &Credentials::Anonymous, resolved, handler, IngestOptions::default(), None).await {
-            Ok((r, _)) => assert_eq!(r.manifest_digest, "sha256:given"),
+            Ok((r, _)) => assert_eq!(r.manifest_digest(), "sha256:given"),
             Err(PullError::Registry(e)) => panic!("the tag was resolved again: {e}"),
             Err(_) => {}
         }

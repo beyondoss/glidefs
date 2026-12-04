@@ -301,12 +301,12 @@ pub async fn run_bless_oci(
     // Minimum 64 MiB. The ×4 (vs ×3) covers the logical inflation from aligning
     // large files to the dedup block grid; that padding is holes/zeros which the
     // block store drops, so it costs address space, not stored bytes.
-    let total_compressed: u64 = resolved.layers.iter().map(|l| l.size as u64).sum();
+    let total_compressed: u64 = resolved.layers().iter().map(|l| l.size as u64).sum();
     let estimated = (total_compressed * 4).max(64 * 1024 * 1024);
     let device_size = estimated.next_power_of_two();
 
     info!(
-        layers = resolved.layers.len(),
+        layers = resolved.layers().len(),
         total_compressed,
         device_size,
         "estimated device size"
@@ -379,7 +379,7 @@ pub async fn run_bless_oci(
     // produces a byte-for-byte identical ext4 image every time. The UUID feeds
     // the superblock and the directory hash seed, so a random UUID would make
     // the whole pipeline non-reproducible.
-    let uuid = deterministic_uuid(&resolved.manifest_digest);
+    let uuid = deterministic_uuid(&resolved.manifest_digest());
     let ingest_opts = IngestOptions {
         writer_options: vec![
             WriterOption::MaximumDiskSize(device_size as i64),
@@ -439,7 +439,7 @@ pub async fn run_bless_oci(
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
-    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config);
+    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
     if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
         if !cmd.trim().is_empty() {
             argv = vec!["/bin/sh".into(), "-c".into(), cmd];
@@ -494,7 +494,7 @@ pub async fn run_bless_oci(
         &env,
         &workdir,
         &[],
-        Some(resolved.manifest_digest.clone()),
+        Some(resolved.manifest_digest().to_string()),
     )
     .await;
 
@@ -502,7 +502,7 @@ pub async fn run_bless_oci(
 
     println!("Blessed '{}' from OCI image successfully:", name);
     println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers.len());
+    println!("  Layers:          {}", resolved.layers().len());
     println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
     println!("  Elapsed:         {:.1}s", elapsed.as_secs_f64());
     println!("  Manifest:        manifests/{}", manifest_key);
@@ -571,14 +571,14 @@ pub async fn run_bless_oci_erofs(
         .await
         .map_err(|e| anyhow::anyhow!("failed to resolve image: {e}"))?;
 
-    let total_compressed: u64 = resolved.layers.iter().map(|l| l.size as u64).sum();
+    let total_compressed: u64 = resolved.layers().iter().map(|l| l.size as u64).sum();
     let device_size = (total_compressed * 4).max(64 * 1024 * 1024).next_power_of_two();
 
     // --- Pull every layer to a decompressed temp file (the EROFS merge needs
     // all layers seekable up front, bottom-to-top). ---
-    info!(layers = resolved.layers.len(), "pulling layers");
-    let mut layer_files: Vec<std::fs::File> = Vec::with_capacity(resolved.layers.len());
-    for (i, layer) in resolved.layers.iter().enumerate() {
+    info!(layers = resolved.layers().len(), "pulling layers");
+    let mut layer_files: Vec<std::fs::File> = Vec::with_capacity(resolved.layers().len());
+    for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, "pulling layer");
         layer_files.push(
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
@@ -642,11 +642,11 @@ pub async fn run_bless_oci_erofs(
     // drain (see below). Deriving the reorder paths statically avoids RUNNING the
     // image a second time just to pick the layout order — one profiled run total.
     // Empty ⇒ default DFS layout. ---
-    let uuid = deterministic_uuid(&resolved.manifest_digest);
+    let uuid = deterministic_uuid(&resolved.manifest_digest());
     let rt = tokio::runtime::Handle::current();
     let handler_for_write = Arc::clone(&handler);
     let scratch2 = scratch.clone();
-    let config_bytes = resolved.config.clone();
+    let config_bytes = resolved.config().to_vec();
     info!(profile, "deriving boot set + merging layers into EROFS");
     let (prefetch_len, boot_paths) =
         tokio::task::spawn_blocking(move || -> Result<(u64, Vec<String>)> {
@@ -702,7 +702,7 @@ pub async fn run_bless_oci_erofs(
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
-    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config);
+    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
     if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
         if !cmd.trim().is_empty() {
             argv = vec!["/bin/sh".into(), "-c".into(), cmd];
@@ -757,13 +757,13 @@ pub async fn run_bless_oci_erofs(
         &env,
         &workdir,
         &boot_paths,
-        Some(resolved.manifest_digest.clone()),
+        Some(resolved.manifest_digest().to_string()),
     )
     .await;
 
     println!("Blessed '{}' from OCI image as read-only EROFS:", name);
     println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers.len());
+    println!("  Layers:          {}", resolved.layers().len());
     println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
     println!("  Elapsed:         {:.1}s", start.elapsed().as_secs_f64());
     println!("  Manifest:        manifests/{}  (mount read-only)", manifest_key);
@@ -823,12 +823,12 @@ pub async fn run_bless_oci_layered(
         .map_err(|e| anyhow::anyhow!("failed to resolve image: {e}"))?;
 
     // --- Store each layer once (content-addressed) ---
-    let mut layer_digests = Vec::with_capacity(resolved.layers.len());
-    let mut layer_sizes = Vec::with_capacity(resolved.layers.len());
+    let mut layer_digests = Vec::with_capacity(resolved.layers().len());
+    let mut layer_sizes = Vec::with_capacity(resolved.layers().len());
     let mut total_stored: u64 = 0;
     let mut reused = 0usize;
 
-    for (i, layer) in resolved.layers.iter().enumerate() {
+    for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
         let decompressed =
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
@@ -848,7 +848,7 @@ pub async fn run_bless_oci_layered(
     // --- Record the image descriptor ---
     let descriptor = ImageDescriptor {
         image_ref: image_ref.clone(),
-        config_digest: resolved.manifest.config.digest.clone(),
+        config_digest: resolved.manifest().config.digest.clone(),
         layers: layer_digests,
         layer_sizes,
     };
@@ -859,7 +859,7 @@ pub async fn run_bless_oci_layered(
     let elapsed = start.elapsed();
     println!("Blessed '{}' from OCI image (layered) successfully:", name);
     println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers.len());
+    println!("  Layers:          {}", resolved.layers().len());
     println!("  Layers reused:   {} (already stored)", reused);
     println!("  Bytes uploaded:  {:.1} MB", total_stored as f64 / 1e6);
     println!("  Elapsed:         {:.1}s", elapsed.as_secs_f64());

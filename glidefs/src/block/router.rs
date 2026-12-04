@@ -2993,12 +2993,12 @@ impl ExportRouter {
         // Estimate device size: compressed × 4, next power-of-2, min 64 MiB.
         // The ×4 (vs ×3) leaves headroom for block-grid alignment padding, which
         // inflates the logical ext4 with holes/zeros the block store drops.
-        let total_compressed: u64 = resolved.layers.iter().map(|l| l.size as u64).sum();
+        let total_compressed: u64 = resolved.layers().iter().map(|l| l.size as u64).sum();
         let estimated = (total_compressed * 4).max(64 * 1024 * 1024);
         let device_size = estimated.next_power_of_two();
 
         info!(
-            layers = resolved.layers.len(),
+            layers = resolved.layers().len(),
             total_compressed,
             device_size,
             "estimated device size"
@@ -3123,7 +3123,7 @@ impl ExportRouter {
         info!(
             name = %name,
             s3_prefix = %s3_prefix,
-            layers = resolved.layers.len(),
+            layers = resolved.layers().len(),
             device_size,
             elapsed_secs = elapsed.as_secs_f64(),
             "bless OCI complete"

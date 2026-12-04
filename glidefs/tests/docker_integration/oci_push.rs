@@ -263,19 +263,19 @@ async fn test_push_image_roundtrip() {
 
     // Resolve the pushed image.
     let resolved = client.resolve(&image, &auth).await.unwrap();
-    assert_eq!(resolved.layers.len(), 1, "single-layer image");
+    assert_eq!(resolved.layers().len(), 1, "single-layer image");
     assert_eq!(
-        resolved.layers[0].media_type,
+        resolved.layers()[0].media_type,
         "application/vnd.oci.image.layer.v1.tar+gzip"
     );
 
     // Config should have exactly 1 diff_id.
-    let config: serde_json::Value = serde_json::from_slice(&resolved.config).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&resolved.config()).unwrap();
     let diff_ids = config["rootfs"]["diff_ids"].as_array().unwrap();
     assert_eq!(diff_ids.len(), 1, "config should have 1 diff_id");
 
     // Pull layer and verify file content.
-    let entries = pull_and_parse_layer(&client, &image, &resolved.layers[0], &auth).await;
+    let entries = pull_and_parse_layer(&client, &image, resolved.layers()[0], &auth).await;
 
     let hello = entries.iter().find(|(p, _)| p == "hello.txt");
     assert!(hello.is_some(), "hello.txt missing from tar; entries: {:?}", entries.iter().map(|(p, _)| p).collect::<Vec<_>>());
@@ -324,16 +324,16 @@ async fn test_push_delta_image_roundtrip() {
 
     // Resolve: should have 2 layers.
     let resolved = client.resolve(&image, &auth).await.unwrap();
-    assert_eq!(resolved.layers.len(), 2, "delta image should have 2 layers");
+    assert_eq!(resolved.layers().len(), 2, "delta image should have 2 layers");
 
     // Config should have 2 diff_ids.
-    let config: serde_json::Value = serde_json::from_slice(&resolved.config).unwrap();
+    let config: serde_json::Value = serde_json::from_slice(&resolved.config()).unwrap();
     let diff_ids = config["rootfs"]["diff_ids"].as_array().unwrap();
     assert_eq!(diff_ids.len(), 2, "config should have 2 diff_ids");
 
     // Layer 0 (base): should contain a.txt and b.txt with original content.
     let base_entries =
-        pull_and_parse_layer(&client, &image, &resolved.layers[0], &auth).await;
+        pull_and_parse_layer(&client, &image, resolved.layers()[0], &auth).await;
     let a_base = base_entries.iter().find(|(p, _)| p == "a.txt");
     assert!(a_base.is_some(), "base layer missing a.txt");
     assert_eq!(a_base.unwrap().1, b"aaa");
@@ -343,7 +343,7 @@ async fn test_push_delta_image_roundtrip() {
 
     // Layer 1 (delta): should contain modified a.txt, added c.txt, whiteout for b.txt.
     let delta_entries =
-        pull_and_parse_layer(&client, &image, &resolved.layers[1], &auth).await;
+        pull_and_parse_layer(&client, &image, resolved.layers()[1], &auth).await;
     let a_delta = delta_entries.iter().find(|(p, _)| p == "a.txt");
     assert!(a_delta.is_some(), "delta layer missing a.txt");
     assert_eq!(a_delta.unwrap().1, b"aaa-modified");
