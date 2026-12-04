@@ -1776,7 +1776,9 @@ impl ContentStore {
         let released: Vec<(ObjectPath, MarkAct)> = done
             .iter()
             .map(|(k, _, _, phase)| {
-                let published = writer_step(*phase, WEv::Published);
+                // The fenced manifest PUT is the commit and the publish (a superseded holder's PUT fails): then the release.
+                let committed = writer_step(*phase, WEv::Committed);
+                let published = writer_step(committed.to, WEv::Published);
                 (k.clone(), writer_step(published.to, WEv::Released).act)
             })
             .collect();

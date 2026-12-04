@@ -111,7 +111,13 @@ pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, held: &
     use glidefs_kernels::gc_liveness::{WEv, writer_step};
     for (hex, phase) in held {
         let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag, token));
-        let act = if published { writer_step(writer_step(*phase, WEv::Published).to, WEv::Released).act } else { writer_step(*phase, WEv::GaveUp).act };
+        let act = if published {
+            // Called once the publish committed its owner record and wrote its manifests: Committed, Published, then Released.
+            let committed = writer_step(*phase, WEv::Committed);
+            writer_step(writer_step(committed.to, WEv::Published).to, WEv::Released).act
+        } else {
+            writer_step(*phase, WEv::GaveUp).act
+        };
         if act != glidefs_kernels::gc_liveness::MarkAct::Remove {
             continue;
         }

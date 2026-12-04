@@ -104,7 +104,9 @@ pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, 
     use glidefs_kernels::gc_liveness::{writer_step, WEv};
     for (digest, phase) in held {
         let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, token));
-        let released = writer_step(writer_step(*phase, WEv::Published).to, WEv::Released);
+        // Called once the bless committed its owner record and wrote the descriptor: Committed, Published, then Released.
+        let committed = writer_step(*phase, WEv::Committed);
+        let released = writer_step(writer_step(committed.to, WEv::Published).to, WEv::Released);
         if released.act != glidefs_kernels::gc_liveness::MarkAct::Remove {
             continue;
         }
