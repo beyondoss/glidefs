@@ -2771,7 +2771,12 @@ impl ExportRouter {
             pool: pool.to_string(),
             manifest: manifest.to_string(),
         };
-        self.save_image_entry(&entry).await.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"))
+        let saved = self.save_image_entry(&entry).await.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"));
+        if cfg!(feature = "mut_oci9_today") {
+            // Today (`router.rs:2640`): the failure is only logged and the base is published.
+            return Ok(());
+        }
+        saved
     }
 
     /// Check if a manifest exists in S3 (HEAD request, no data transfer).
@@ -3045,6 +3050,15 @@ impl ExportRouter {
         Ok(status)
     }
 
+    /// Publish a blessed base: `ContentStore::publish_base` (a base another writer published is never replaced); a conflict is
+    /// `RouterError::BaseConflict`.
+    async fn publish_blessed_base(content_store: &ContentStore, name: &str, manifest_key: &str, manifest_data: Vec<u8>) -> Result<(), RouterError> {
+        match content_store.publish_base(manifest_key, manifest_data).await.map_err(RouterError::ContentStore)?.0 {
+            glidefs_kernels::promote_base::Promote::Conflict => Err(RouterError::BaseConflict(name.to_string())),
+            _ => Ok(()),
+        }
+    }
+
     /// Background bless task body. Adapted from `cli/bless.rs:run_bless_oci`.
     async fn run_bless_oci_task(
         &self,
@@ -3224,10 +3238,7 @@ impl ExportRouter {
             .read()
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
-        content_store
-            .replace_manifest(&manifest_key, manifest_data)
-            .await
-            .map_err(RouterError::ContentStore)?;
+        Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data).await?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
         self.index_image(name, s3_prefix, &manifest_key).await?;
@@ -4704,6 +4715,38 @@ mod tests {
         assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest was left in the pool");
     }
 
+    /// OCI-8 (`mut_oci8_today`): the HTTP bless checks the name is free when the request arrives and publishes minutes later. A base another
+    /// node's bless (other content) or a promote published meanwhile is not replaced; the loser is a conflict. The same content under another
+    /// fence stamp is already there.
+    #[tokio::test]
+    async fn a_bless_never_replaces_a_base_another_writer_published() {
+        let router = ExportRouter::new_for_test().await;
+        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
+        let bytes = |size: u64, generation: u64| {
+            let mut vm = VolumeManifest::new(size, 131072);
+            vm.generation = generation;
+            vm.serialize().unwrap()
+        };
+        let (a, b) = (bytes(1024 * 1024, 1), bytes(2 * 1024 * 1024, 2));
+        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", a.clone()).await.unwrap();
+        let r = ExportRouter::publish_blessed_base(&cs, "img", "bases/img", b.clone()).await;
+        assert!(matches!(r, Err(RouterError::BaseConflict(_))), "got {r:?}");
+        assert_eq!(cs.get_manifest("bases/img").await.unwrap().unwrap().0, a, "another writer's base was replaced");
+        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", bytes(1024 * 1024, 9)).await.unwrap();
+        assert_eq!(cs.get_manifest("bases/img").await.unwrap().unwrap().0, a, "the same content is a no-op");
+        ExportRouter::publish_blessed_base(&cs, "other", "bases/other", b.clone()).await.unwrap();
+        assert_eq!(cs.get_manifest("bases/other").await.unwrap().unwrap().0, b);
+    }
+
+    /// OCI-8: every CLI bless publishes its base through `ContentStore::publish_base`, none through a replacing PUT.
+    #[test]
+    fn every_bless_publishes_its_base_through_the_verdict() {
+        let src = include_str!("../cli/bless.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(!prod.contains("replace_manifest_published(&manifest_key"), "a bless replaces its base");
+        assert_eq!(prod.matches("publish_base(&content_store, &name, &manifest_key").count(), 3, "run_bless, run_bless_oci, run_bless_oci_erofs");
+    }
+
     fn fast_test_policy() -> SupervisorPolicy {
         SupervisorPolicy {
             max_consecutive_panics: 3,
@@ -5994,6 +6037,8 @@ mod tests {
     struct IndexFailingStore {
         inner: object_store::memory::InMemory,
         fail_index: std::sync::atomic::AtomicBool,
+        /// The image index's PUTs fail while set (`index/images/`).
+        fail_images: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Display for IndexFailingStore {
@@ -6010,7 +6055,9 @@ mod tests {
             payload: object_store::PutPayload,
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
-            if location.as_ref().contains("index/snapshots/") && self.fail_index.load(Ordering::SeqCst) {
+            let down = (location.as_ref().contains("index/snapshots/") && self.fail_index.load(Ordering::SeqCst))
+                || (location.as_ref().contains("index/images/") && self.fail_images.load(Ordering::SeqCst));
+            if down {
                 return Err(object_store::Error::Generic {
                     store: "IndexFailingStore",
                     source: Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "simulated index PUT outage")),
@@ -6055,6 +6102,7 @@ mod tests {
         let store = Arc::new(IndexFailingStore {
             inner: object_store::memory::InMemory::new(),
             fail_index: std::sync::atomic::AtomicBool::new(false),
+            fail_images: std::sync::atomic::AtomicBool::new(false),
         });
         let (dir_a, dir_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let node_a = create_test_router_on(&dir_a, store.clone()).await;
@@ -6081,6 +6129,38 @@ mod tests {
 
         let src = node_b.resolve_source(&FromRef::Snapshot(retry.snapshot_id.clone())).await.unwrap();
         assert_eq!(src.snapshot_sequence, Some(first.sequence), "the second node resolves the snapshot from the store alone");
+    }
+
+    /// OCI-9: a base whose `image:<name>` index entry could not be written is not published as a success. The base's manifest is durable, the
+    /// promote answers an error, a second node cannot resolve the image, and the retry (the base now holds the snapshot's bytes: `AlreadyThere`)
+    /// writes the entry, after which the second node resolves it. (A bless publishes through the same `index_image`, whose error it returns.)
+    #[tokio::test]
+    async fn test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it() {
+        use crate::block::registry::FromRef;
+        let store = Arc::new(IndexFailingStore {
+            inner: object_store::memory::InMemory::new(),
+            fail_index: std::sync::atomic::AtomicBool::new(false),
+            fail_images: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (dir_a, dir_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_on(&dir_a, store.clone()).await;
+        let node_b = create_test_router_on(&dir_b, store.clone()).await;
+        node_a.create_export(test_export_config("source"), false, None, None).await.unwrap();
+        node_a.get_handler("source").await.unwrap().write(0, &vec![0xAB; 128 * 1024], false).await.unwrap();
+        let snap = node_a.snapshot_export("source", None).await.unwrap();
+
+        store.fail_images.store(true, Ordering::SeqCst);
+        let failed = node_a.promote_snapshot_to_base("source", snap.sequence, "img").await;
+        assert!(failed.is_err(), "an index write that failed must fail the promote, got {failed:?}");
+        assert!(node_a.head_manifest("source", "bases/img").await.unwrap(), "the base's bytes are durable");
+        assert!(
+            matches!(node_b.resolve_source(&FromRef::Image("img".into())).await, Err(RouterError::SourceNotFound(_))),
+            "the second node cannot resolve an image with no index entry"
+        );
+
+        store.fail_images.store(false, Ordering::SeqCst);
+        assert!(!node_a.promote_snapshot_to_base("source", snap.sequence, "img").await.unwrap(), "the retry finds the same bytes already there");
+        node_b.resolve_source(&FromRef::Image("img".into())).await.unwrap();
     }
 
     /// P.snapshot.a-sandbox-created-from-a-filesystem-snapshot-has-the-files-the-snapshot-captured-after-the-source-is-gone: the clone, taken on the

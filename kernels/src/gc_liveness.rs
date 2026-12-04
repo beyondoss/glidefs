@@ -39,7 +39,7 @@
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
 //! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`, `mut_lease_reuses_token` and `mut_lease_overwrites` (the lease's token not above what was read; its write not conditional),
 //! `mut_check_ignores_verdict` (the writer's step proceeds past a claim:
-//! `writer_step`, the kernel the upload, the layer bless and the model's writers all take), `mut_failed_keeps_marker` and `mut_release_keeps_marker`
+//! `writer_step`, the kernel the upload, the layer bless and the model's writers all take), `mut_failed_keeps_marker`, `mut_giveup_keeps_marker` and `mut_release_keeps_marker`
 //! (the liveness partners: a failed upload and a release leave their marker behind).
 
 #[cfg(verus_only)]
@@ -106,39 +106,69 @@ pub enum FinalAction {
 
 // ---- The decisions ----
 
-/// The class a pass scans after `prev` (`None`: before any); `None` result: the scans are done.
-pub open spec fn scan_after_spec(prev: Option<Root>) -> Option<Root> {
-    if cfg!(feature = "mut_g3_manifests_first") {
-        match prev {
-            None => Some(Root::Manifests),
-            Some(Root::Manifests) => Some(Root::Snapshots),
-            Some(Root::Snapshots) => None,
-        }
-    } else {
-        match prev {
-            None => Some(Root::Snapshots),
-            Some(Root::Snapshots) => Some(Root::Manifests),
-            Some(Root::Manifests) => None,
-        }
+/// What the object a pass collects is: a chunk pack (roots: every snapshot, then every manifest) or a blob of an export's `oci/` tree
+/// (one root class: the OCI manifests; it has no snapshots). Both run THIS protocol: the writer's marker then its claim check, the
+/// collector's claim, marker listing, scan of its roots in [`scan_after`]'s order and [`delete_decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Pack,
+    Blob,
+}
+
+/// The class a pass over a `kind` object scans after `prev` (`None`: before any); `None` result: the scans are done.
+pub open spec fn scan_after_spec(kind: Kind, prev: Option<Root>) -> Option<Root> {
+    match kind {
+        Kind::Pack => if cfg!(feature = "mut_g3_manifests_first") {
+            match prev {
+                None => Some(Root::Manifests),
+                Some(Root::Manifests) => Some(Root::Snapshots),
+                Some(Root::Snapshots) => None,
+            }
+        } else {
+            match prev {
+                None => Some(Root::Snapshots),
+                Some(Root::Snapshots) => Some(Root::Manifests),
+                Some(Root::Manifests) => None,
+            }
+        },
+        // Today (`mut_oci11_blob_scan_skips_manifests`): the pass reads no root, so every blob looks unnamed.
+        Kind::Blob => if cfg!(feature = "mut_oci11_blob_scan_skips_manifests") {
+            None
+        } else {
+            match prev {
+                Some(Root::Manifests) => None,
+                _ => Some(Root::Manifests),
+            }
+        },
     }
 }
 
-pub fn scan_after(prev: Option<Root>) -> (r: Option<Root>)
+pub fn scan_after(kind: Kind, prev: Option<Root>) -> (r: Option<Root>)
     ensures
-        r == scan_after_spec(prev),
+        r == scan_after_spec(kind, prev),
 {
-    if cfg!(feature = "mut_g3_manifests_first") {
-        match prev {
-            None => Some(Root::Manifests),
-            Some(Root::Manifests) => Some(Root::Snapshots),
-            Some(Root::Snapshots) => None,
-        }
-    } else {
-        match prev {
-            None => Some(Root::Snapshots),
-            Some(Root::Snapshots) => Some(Root::Manifests),
-            Some(Root::Manifests) => None,
-        }
+    match kind {
+        Kind::Pack => if cfg!(feature = "mut_g3_manifests_first") {
+            match prev {
+                None => Some(Root::Manifests),
+                Some(Root::Manifests) => Some(Root::Snapshots),
+                Some(Root::Snapshots) => None,
+            }
+        } else {
+            match prev {
+                None => Some(Root::Snapshots),
+                Some(Root::Snapshots) => Some(Root::Manifests),
+                Some(Root::Manifests) => None,
+            }
+        },
+        Kind::Blob => if cfg!(feature = "mut_oci11_blob_scan_skips_manifests") {
+            None
+        } else {
+            match prev {
+                Some(Root::Manifests) => None,
+                _ => Some(Root::Manifests),
+            }
+        },
     }
 }
 
@@ -340,6 +370,8 @@ pub enum WEv {
     Failed,
     Published,
     Released,
+    /// The publish ends without its manifest (it failed after the pack was stored): the writer removes its marker.
+    GaveUp,
 }
 
 /// Where the writer goes (`None`: it has no marker, before its first step or after its last) and what it does to its marker.
@@ -372,6 +404,11 @@ pub open spec fn writer_step_spec(from: Option<Ph>, ev: WEv) -> WStep {
         } else {
             WStep { to: None, act: MarkAct::Remove }
         },
+        (Some(Ph::Pub), WEv::GaveUp) => if cfg!(feature = "mut_giveup_keeps_marker") {
+            WStep { to: Some(Ph::Pub), act: MarkAct::Hold }
+        } else {
+            WStep { to: None, act: MarkAct::Remove }
+        },
         _ => WStep { to: from, act: MarkAct::Hold },
     }
 }
@@ -401,6 +438,11 @@ pub fn writer_step(from: Option<Ph>, ev: WEv) -> (r: WStep)
         (Some(Ph::Pub), WEv::Published) => WStep { to: Some(Ph::Rel), act: MarkAct::Hold },
         (Some(Ph::Rel), WEv::Released) => if cfg!(feature = "mut_release_keeps_marker") {
             WStep { to: Some(Ph::Rel), act: MarkAct::Hold }
+        } else {
+            WStep { to: None, act: MarkAct::Remove }
+        },
+        (Some(Ph::Pub), WEv::GaveUp) => if cfg!(feature = "mut_giveup_keeps_marker") {
+            WStep { to: Some(Ph::Pub), act: MarkAct::Hold }
         } else {
             WStep { to: None, act: MarkAct::Remove }
         },
@@ -528,6 +570,8 @@ pub struct Col {
 }
 
 pub struct PS {
+    /// A pack or a blob of an `oci/` tree: the same steps, the roots of [`scan_after_spec`].
+    pub kind: Kind,
     pub exists: bool,
     pub mnf: bool,
     pub src: bool,
@@ -556,6 +600,8 @@ pub enum Ev {
     WCheck { large: bool },
     /// The upload or the claim listing failed: the writer removes its marker.
     WFail,
+    /// A publish ends without its manifest: the writer removes its marker.
+    WGiveUp,
     WPublish,
     WRelease,
     WAbandon { from: Ph },
@@ -585,8 +631,9 @@ pub open spec fn new_col() -> Col {
     Col { gp: Gp::Idle, claim: false, blk: false, os: false, om: false, complete: true }
 }
 
-pub open spec fn init_state(src_snap: bool) -> PS {
+pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
     PS {
+        kind,
         exists: false,
         mnf: false,
         src: false,
@@ -692,6 +739,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             s
         },
         Ev::WFail => writer_event(s, Some(Ph::Pm), WEv::Failed),
+        Ev::WGiveUp => writer_event(s, Some(Ph::Pub), WEv::GaveUp),
         Ev::WPublish => if s.pb > 0 && s.exists {
             PS { mnf: true, ..writer_event(s, Some(Ph::Pub), WEv::Published) }
         } else {
@@ -746,7 +794,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             s
         },
         Ev::GObs { w, readable } => match col(s, w).gp {
-            Gp::Scan(prev) => match scan_after_spec(prev) {
+            Gp::Scan(prev) => match scan_after_spec(s.kind, prev) {
                 Some(r) => with_col(s, w, Col {
                     gp: Gp::Scan(Some(r)),
                     os: if r == Root::Snapshots { readable && (s.snp || (s.src && s.src_snap)) } else { col(s, w).os },
@@ -763,7 +811,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             _ => s,
         },
         Ev::GFinal { w } => match col(s, w).gp {
-            Gp::Scan(prev) => if scan_after_spec(prev) == None::<Root> {
+            Gp::Scan(prev) => if scan_after_spec(s.kind, prev) == None::<Root> {
                 let c = col(s, w);
                 match delete_decision_spec(c.claim, c.blk, c.om, c.os, c.complete) {
                     FinalAction::Delete => with_col(s, w, Col { gp: Gp::Pending, ..c }),
@@ -845,7 +893,9 @@ pub open spec fn col_inv(s: PS, c: Col) -> bool {
 }
 
 pub open spec fn inv(s: PS) -> bool {
-    no_named_pack_missing(s)
+    // A blob has no snapshot and no fork: its only root class is the OCI manifests.
+    (s.kind == Kind::Blob ==> !s.src && !s.snp && !s.src_snap && !s.child && s.fork == ForkSt::Idle)
+    && no_named_pack_missing(s)
     && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
@@ -892,6 +942,17 @@ proof fn ev_wfail(s: PS)
         inv(step(s, Ev::WFail)),
 {
     assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFail), col(step(s, Ev::WFail), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wgiveup(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WGiveUp)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WGiveUp), col(step(s, Ev::WGiveUp), w)) by {
         assert(col_inv(s, col(s, w)));
     }
 }
@@ -1070,6 +1131,9 @@ proof fn ev_gobs(s: PS, w: int, readable: bool)
     assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
         assert(col_inv(s, col(s, w2)));
         assert(col_inv(s, col(s, w)));
+        if s.kind == Kind::Blob {
+            assert(!s.src && !s.snp && !s.src_snap && !s.child);
+        }
         if w2 != w {
             assert(col(s2, w2) == col(s, w2));
         }
@@ -1172,6 +1236,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
         Ev::WMark => ev_wmark(s),
         Ev::WCheck { large } => ev_wcheck(s, large),
         Ev::WFail => ev_wfail(s),
+        Ev::WGiveUp => ev_wgiveup(s),
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
@@ -1195,9 +1260,11 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
     }
 }
 
-pub proof fn lemma_the_initial_state_is_in_the_invariant(src_snap: bool)
+pub proof fn lemma_the_initial_state_is_in_the_invariant(kind: Kind, src_snap: bool)
+    requires
+        kind == Kind::Pack || !src_snap,
     ensures
-        inv(init_state(src_snap)),
+        inv(init_state(kind, src_snap)),
 {
 }
 
@@ -1220,10 +1287,21 @@ pub proof fn thm_g_no_named_pack_is_deleted(s: PS, t: Seq<Ev>)
 
 pub proof fn thm_g_from_the_empty_store(src_snap: bool, t: Seq<Ev>)
     ensures
-        no_named_pack_missing(run(init_state(src_snap), t)),
+        no_named_pack_missing(run(init_state(Kind::Pack, src_snap), t)),
 {
-    lemma_the_initial_state_is_in_the_invariant(src_snap);
-    thm_g_no_named_pack_is_deleted(init_state(src_snap), t);
+    lemma_the_initial_state_is_in_the_invariant(Kind::Pack, src_snap);
+    thm_g_no_named_pack_is_deleted(init_state(Kind::Pack, src_snap), t);
+}
+
+/// G for the blobs of an `oci/` tree: the same state machine ([`step`]) on a `Kind::Blob` object, whose one root class is the OCI manifests
+/// ([`scan_after_spec`]); along every sequence of events of any number of collectors and publishers, no blob an OCI manifest or an in-flight
+/// publish names is deleted.
+pub proof fn thm_g_no_named_blob_is_deleted(evs: Seq<Ev>)
+    ensures
+        no_named_pack_missing(run(init_state(Kind::Blob, false), evs)),
+{
+    lemma_the_initial_state_is_in_the_invariant(Kind::Blob, false);
+    thm_g_no_named_pack_is_deleted(init_state(Kind::Blob, false), evs);
 }
 
 // ---- Liveness: every refusal has a partner ----
@@ -1231,9 +1309,9 @@ pub proof fn thm_g_from_the_empty_store(src_snap: bool, t: Seq<Ev>)
 /// The scan order the proof needs.
 pub proof fn lemma_scan_visits_snapshots_before_manifests()
     ensures
-        scan_after_spec(None) == Some(Root::Snapshots),
-        scan_after_spec(Some(Root::Snapshots)) == Some(Root::Manifests),
-        scan_after_spec(Some(Root::Manifests)) == None::<Root>,
+        scan_after_spec(Kind::Pack, None) == Some(Root::Snapshots),
+        scan_after_spec(Kind::Pack, Some(Root::Snapshots)) == Some(Root::Manifests),
+        scan_after_spec(Kind::Pack, Some(Root::Manifests)) == None::<Root>,
 {
 }
 
@@ -1383,6 +1461,7 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
         s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
         s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
         s.pm > 0 ==> markers(step(s, Ev::WFail)) == markers(s) - 1,
+        s.pb > 0 ==> markers(step(s, Ev::WGiveUp)) == markers(s) - 1,
         (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
             && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,
@@ -1430,6 +1509,7 @@ mod writer_and_lease_tests {
         // A step that does not apply where the writer is changes nothing.
         assert_eq!(writer_step(held.to, WEv::Released), WStep { to: held.to, act: MarkAct::Hold });
         assert_eq!(writer_step(None, WEv::Failed), WStep { to: None, act: MarkAct::Hold });
+        assert_eq!(writer_step(held.to, WEv::GaveUp), WStep { to: None, act: MarkAct::Remove });
     }
 
     /// The lease: absent is created at 1, a counter is advanced past what was read by a conditional write, an unreadable or exhausted one

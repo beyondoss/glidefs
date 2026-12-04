@@ -447,6 +447,48 @@ impl ContentStore {
         Ok(seen)
     }
 
+    /// Publish a blessed base (`bases/{name}`), whose packs this store just uploaded, without replacing another writer's base. A bless
+    /// reads its base minutes after it started: the name may have been taken since by another node's bless or a promote.
+    /// `promote_base::bless_verdict` decides from what the store holds now (a base is compared by content: its fence stamp, the generation
+    /// and lease a bless takes, is not part of it): a free name is a create-only PUT (a base that lands between the read and the PUT is a
+    /// conflict too), the same content is already there, any other content is a conflict and nothing is written. The markers of the packs
+    /// the manifest names go once it is in the store. Returns the verdict and the version the store holds of the base afterwards.
+    pub async fn publish_base(&self, name: &str, data: Vec<u8>) -> Result<(glidefs_kernels::promote_base::Promote, Option<String>), ContentStoreError> {
+        use glidefs_kernels::promote_base::{Promote, bless_verdict};
+        fn content(bytes: &[u8]) -> Vec<u8> {
+            match VolumeManifest::deserialize(bytes) {
+                Ok(mut vm) => {
+                    vm.generation = 0;
+                    vm.lease_revision = 0;
+                    vm.serialize().unwrap_or_else(|_| bytes.to_vec())
+                }
+                Err(_) => bytes.to_vec(),
+            }
+        }
+        let existing = self.get_manifest(name).await?;
+        let existing_content = existing.as_ref().map(|(b, _)| content(b));
+        match bless_verdict(existing_content.as_deref(), &content(&data)) {
+            Promote::Conflict => Ok((Promote::Conflict, None)),
+            Promote::AlreadyThere => Ok((Promote::AlreadyThere, existing.and_then(|(_, etag)| etag))),
+            Promote::Publish => {
+                let seen = match &existing {
+                    Some((_, etag)) => ManifestSeen::read(true, etag.clone()),
+                    None => ManifestSeen::Absent,
+                };
+                let ticket = self.begin_publish();
+                let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+                match self.publish_manifest(name, data, &seen, 0).await {
+                    Ok(done) => {
+                        self.end_publish(ticket, &named).await;
+                        Ok((Promote::Publish, done.etag().map(str::to_string)))
+                    }
+                    Err(ContentStoreError::PreconditionFailed(_)) => Ok((Promote::Conflict, None)),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
     /// What the store holds of a manifest object now: one HEAD.
     pub async fn head_manifest_seen(&self, name: &str) -> Result<ManifestSeen, ContentStoreError> {
         self.check_circuit()?;
@@ -2287,6 +2329,19 @@ mod tests {
         assert!(!StoreHead::Absent.serves(Some("e1")));
         assert!(!StoreHead::NoEtag.serves(Some("e1")));
         assert!(!StoreHead::Etag("e1".into()).serves(None));
+    }
+
+    /// OCI-8 (`mut_oci8_today`), the path every CLI bless takes: a base is published into a free name, the same content under another fence stamp
+    /// is already there, and other content under a taken name is a conflict that leaves the base as it was.
+    #[tokio::test]
+    async fn a_bless_publishes_a_base_without_replacing_another_writers() {
+        use glidefs_kernels::promote_base::Promote;
+        let store = test_store("db");
+        let (first, other) = (manifest_at(1, 0), VolumeManifest::new(2 << 20, 4096).serialize().unwrap());
+        assert_eq!(store.publish_base("bases/x", first.clone()).await.unwrap().0, Promote::Publish);
+        assert_eq!(store.publish_base("bases/x", other).await.unwrap().0, Promote::Conflict);
+        assert_eq!(store.get_manifest("bases/x").await.unwrap().unwrap().0, first, "another writer's base was replaced");
+        assert_eq!(store.publish_base("bases/x", manifest_at(9, 3)).await.unwrap().0, Promote::AlreadyThere);
     }
 
     /// The store's ETag moves when a base is blessed again, so a cached entry is not served stale.

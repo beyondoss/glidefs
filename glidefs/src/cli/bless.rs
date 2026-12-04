@@ -133,6 +133,16 @@ async fn record_profile_sidecars(
     }
 }
 
+/// Publish a blessed base through `ContentStore::publish_base`: a base another writer published under the name is never replaced (a bless
+/// of other content under a taken name fails; the same content is already there). Returns the base's version in the store.
+async fn publish_base(content_store: &ContentStore, name: &str, manifest_key: &str, data: Vec<u8>) -> Result<Option<String>> {
+    use glidefs_kernels::promote_base::Promote;
+    match content_store.publish_base(manifest_key, data).await.context("failed to upload manifest")? {
+        (Promote::Conflict, _) => anyhow::bail!("base '{name}' already exists with different content: bless under a new name or delete it first"),
+        (_, etag) => Ok(etag),
+    }
+}
+
 /// Register a freshly-blessed base in the logical image index so it is forkable
 /// by `from: "image:<name>"` from any node. A failed write fails the bless.
 async fn register_image_index(
@@ -213,10 +223,7 @@ pub async fn run_bless(
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
-    content_store
-        .replace_manifest_published(&manifest_key, volume_manifest.serialize()?)
-        .await
-        .context("Failed to upload manifest")?;
+    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     let elapsed = start.elapsed();
@@ -440,12 +447,7 @@ pub async fn run_bless_oci(
     // ext4 can't reorder it into a contiguous prefix the way EROFS does. ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
-    let manifest_etag = content_store
-        .replace_manifest_published(&manifest_key, manifest_data)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?
-        .etag()
-        .map(str::to_string);
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -704,12 +706,7 @@ pub async fn run_bless_oci_erofs(
     // --- Save manifest as base ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
-    let manifest_etag = content_store
-        .replace_manifest_published(&manifest_key, manifest_data)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?
-        .etag()
-        .map(str::to_string);
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -935,9 +932,7 @@ mod tests {
             store_ext4_stream(&content_store, std::io::Cursor::new(image_data.to_vec()), device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), 0, 0))
                 .await?;
 
-        content_store
-            .replace_manifest_published(&format!("bases/{}", name), volume_manifest.serialize()?)
-            .await?;
+        content_store.publish_base(&format!("bases/{}", name), volume_manifest.serialize()?).await?;
 
         Ok(stats)
     }
