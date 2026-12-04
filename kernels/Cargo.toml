@@ -118,6 +118,12 @@ mut_f12_today = []
 mut_f14_today = []
 # Clean-cache bytes are served without a hash check: `thm_f_a_clean_cache_hit_serves_only_bytes_that_hash_to_its_key`.
 mut_f15_today = []
+# The flushing file is unlinked with a copy from it not yet synced (recovery's copy-back, a failed flush's give-back): `thm_f_the_flushing_file_stays_until_its_copies_are_synced`.
+mut_f16_today = []
+# Recovery ignores the WAL's marks: a write acknowledged after the last `.meta` is read from the store: `thm_f_every_block_is_recoverable`.
+mut_f17_today = []
+# Recovery copies a block the WAL names after the rotation over from the flushing file: `thm_f_recovery_never_copies_over_a_write_after_the_rotation`.
+mut_f18_today = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

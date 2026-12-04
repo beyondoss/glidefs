@@ -536,15 +536,21 @@ impl WriteCache<Active> {
             }
             flushing_file.read_exact_at(&mut buf[..valid_bytes], offset)?;
             df_guard.write_all_at(&buf[..valid_bytes], offset)?;
+            self.inner.copied_epoch.fetch_add(1, Ordering::AcqRel);
             // SYNCING -> DIRTY with both counters (`flush_kernel::Event::Requeue`).
             self.inner.requeue_syncing(*idx);
             recovered += 1;
         }
         drop(df_guard);
         drop(flushing_file);
-        // Every block was copied back and re-dirtied: the kernel's verdict, as on every unlink (here no block is SYNCING).
+        // Every block was copied back and re-dirtied. The copies are in the page cache only: sync the active file, then the kernel's verdict
+        // decides the unlink, as on every path (here no block is SYNCING).
+        self.inner.sync_data()?;
         if matches!(self.flushing_file_verdict(), glidefs_kernels::flushing_file::Unlink::Unlink) {
             std::fs::remove_file(&flushing_path)?;
+            if let Ok(d) = std::fs::File::open(&self.inner.config.cache_dir) {
+                let _ = d.sync_all();
+            }
         }
         tracing::info!(
             recovered,
@@ -1083,8 +1089,8 @@ impl WriteCache<Active> {
                 Ok(glidefs_kernels::flushing_file::Unlink::Unlink) => {
                     info!("removed the flushing file nothing needs");
                 }
-                Ok(glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed) => {
-                    debug!("flush: flushing file still exists (an eviction is not in the .meta yet), skipping");
+                Ok(glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed | glidefs_kernels::flushing_file::Unlink::KeepUnsynced) => {
+                    debug!("flush: flushing file still exists (an eviction is not in the .meta yet, or a copy is not synced), skipping");
                     return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
                 }
                 Ok(glidefs_kernels::flushing_file::Unlink::KeepStranded) => {
@@ -1092,6 +1098,13 @@ impl WriteCache<Active> {
                     // back (upload and SSD copy both failed). Retry the copy; once nothing is stranded the flushing file goes and this flush
                     // proceeds, otherwise they stay SYNCING in it and this flush fails (never drops them).
                     use crate::block::block_map::SparseBlockState;
+                    // The handle can be gone while the file and SYNCING blocks remain: reopen it, so a held block is never held for good.
+                    if self.inner.flushing_file.lock().is_none() {
+                        match super::inner::SyncFile::open(&self.inner.config.flushing_path(), false, self.inner.config.device_size) {
+                            Ok(f) => *self.inner.flushing_file.lock() = Some(Arc::new(f)),
+                            Err(e) => warn!(error = %e, "could not reopen the flushing file"),
+                        }
+                    }
                     let claimed: Vec<usize> = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).collect();
                     let (recovered, stranded) = self.requeue_claimed(&claimed);
                     if !stranded.is_empty() {
@@ -1209,7 +1222,10 @@ impl WriteCache<Active> {
                 Some(ff) => {
                     let mut buf = vec![0u8; valid_bytes];
                     match ff.read_exact_at(&mut buf, offset).and_then(|()| df.write_all_at(&buf, offset)) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            self.inner.copied_epoch.fetch_add(1, Ordering::AcqRel);
+                            true
+                        }
                         Err(e) => {
                             warn!(block = idx, error = %e, "copy from the flushing file to the active file failed");
                             false
@@ -1233,7 +1249,9 @@ impl WriteCache<Active> {
         let syncing = self.inner.syncing_block_count.load(Ordering::Acquire);
         let checkpointed = self.inner.checkpointed_epoch.load(Ordering::Acquire);
         let evicted = self.inner.evicted_epoch.load(Ordering::Acquire);
-        glidefs_kernels::flushing_file::unlink_verdict(syncing, evicted, checkpointed)
+        let synced = self.inner.synced_epoch.load(Ordering::Acquire);
+        let copied = self.inner.copied_epoch.load(Ordering::Acquire);
+        glidefs_kernels::flushing_file::unlink_verdict(syncing, evicted, checkpointed, copied, synced)
     }
 
     /// Retire the flushing file as far as the kernel allows, and report its verdict. `Unlink`: the rotation ends and the file is removed
@@ -1242,7 +1260,16 @@ impl WriteCache<Active> {
     /// rotation stay with the SYNCING blocks. The only place the flushing file is unlinked while the cache runs.
     async fn retire_flushing_file(&self) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
         use glidefs_kernels::flushing_file::Unlink;
-        let verdict = self.flushing_file_verdict();
+        let mut verdict = self.flushing_file_verdict();
+        if matches!(verdict, Unlink::KeepUnsynced) {
+            // A copy from the flushing file is in the page cache only: sync the active file, then ask again.
+            let inner = Arc::clone(&self.inner);
+            match crate::task::spawn_blocking_named("sync-data", move || inner.sync_data()).await {
+                Ok(Ok(())) => verdict = self.flushing_file_verdict(),
+                Ok(Err(e)) => return Err(e),
+                Err(e) => return Err(std::io::Error::other(e)),
+            }
+        }
         if !matches!(verdict, Unlink::KeepStranded) {
             // Clear flushing_active and rotation_seq BEFORE dropping the handle so resolve_read_plan re-enables LocalSsd only after the
             // cleanup is complete.
@@ -1424,6 +1451,8 @@ impl WriteCache<Active> {
                                     } else if let Err(e) = df.write_all_at(&buf, offset) {
                                         warn!(block = idx, error = %e, "pwrite to active file failed during skipped-block recovery — block left SYNCING");
                                         outcome = Copy::Failed;
+                                    } else {
+                                        self.inner.copied_epoch.fetch_add(1, Ordering::AcqRel);
                                     }
                                 }
                             }

@@ -238,7 +238,7 @@ mod block_phase {
         }
     }
 
-    fn raw(p: Phase) -> u8 {
+    pub(super) fn raw(p: Phase) -> u8 {
         match p {
             Phase::NotPresent => S::NOT_PRESENT,
             Phase::Clean => S::CLEAN,
@@ -253,6 +253,11 @@ mod block_phase {
     }
 }
 use glidefs_kernels::flush_kernel::Event;
+
+/// The raw block state of a kernel phase.
+pub fn raw_of_phase(p: glidefs_kernels::flush_kernel::Phase) -> u8 {
+    block_phase::raw(p)
+}
 
 /// The kernel's phase of a raw block state (a persisted `.meta` entry, a map read).
 pub fn phase_of_raw(raw: u8) -> glidefs_kernels::flush_kernel::Phase {

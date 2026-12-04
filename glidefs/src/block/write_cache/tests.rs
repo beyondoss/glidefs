@@ -4681,14 +4681,62 @@ async fn test_a_corrupt_clean_cache_entry_is_never_served() {
 
 // ---- The decisions themselves, called as production calls them ----
 
-/// F-DUR2/F-DUR3 (`mut_f2_today`, `mut_f3_today`): the unlink verdict.
+/// F-DUR2/F-DUR3/F-DUR16 (`mut_f2_today`, `mut_f3_today`, `mut_f16_today`): the unlink verdict.
 #[test]
-fn the_unlink_verdict_asks_for_every_block_and_every_eviction() {
+fn the_unlink_verdict_asks_for_every_block_every_eviction_and_every_copy() {
     use glidefs_kernels::flushing_file::{Unlink, unlink_verdict};
-    assert_eq!(unlink_verdict(0, 0, 0), Unlink::Unlink);
-    assert_eq!(unlink_verdict(0, 5, 5), Unlink::Unlink);
-    assert_eq!(unlink_verdict(3, 5, 5), Unlink::KeepStranded, "mut_f3_today unlinks with blocks stranded");
-    assert_eq!(unlink_verdict(0, 5, 4), Unlink::KeepUncheckpointed, "mut_f2_today unlinks with an eviction not in the .meta");
+    assert_eq!(unlink_verdict(0, 0, 0, 0, 0), Unlink::Unlink);
+    assert_eq!(unlink_verdict(0, 5, 5, 7, 7), Unlink::Unlink);
+    assert_eq!(unlink_verdict(3, 5, 5, 0, 0), Unlink::KeepStranded, "mut_f3_today unlinks with blocks stranded");
+    assert_eq!(unlink_verdict(0, 5, 4, 0, 0), Unlink::KeepUncheckpointed, "mut_f2_today unlinks with an eviction not in the .meta");
+    assert_eq!(unlink_verdict(0, 5, 5, 7, 6), Unlink::KeepUnsynced, "mut_f16_today unlinks with a copy not synced");
+}
+
+/// F-DUR16 (`mut_f16_today`): recovery's copy-back and the failed flush's give-back are synced before the flushing file goes: after a crash and
+/// reopen the blocks are still there, and the flushing file is gone once the data is synced.
+#[tokio::test]
+async fn test_recovery_syncs_its_copies_before_it_unlinks_the_flushing_file() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        for i in 0..3u64 {
+            cache.write(i * 4096, &vec![0x40 + i as u8; 4096]).unwrap();
+        }
+        assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 3);
+        cache.inner.save_metadata().unwrap();
+        assert!(config.flushing_path().exists());
+    }
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    assert!(!config.flushing_path().exists(), "the copies were synced, so the flushing file went");
+    for i in 0..3u64 {
+        let got = cache.read_local_only(i * 4096, 4096).unwrap();
+        assert!(got.iter().all(|&b| b == 0x40 + i as u8), "block {i} was recovered from the flushing file");
+    }
+}
+
+/// F-DUR17 (`mut_f17_today`): recovery sends a block the WAL names after the `.meta` to the flush, whatever the `.meta` says.
+#[test]
+fn recovery_flushes_a_block_the_wal_names_after_the_meta() {
+    use glidefs_kernels::flush_kernel::Phase;
+    use glidefs_kernels::flushing_file::recovered_phase;
+    assert_eq!(recovered_phase(Phase::NotPresent, true), Phase::Dirty);
+    assert_eq!(recovered_phase(Phase::NotPresent, false), Phase::NotPresent);
+    assert_eq!(recovered_phase(Phase::Clean, false), Phase::NotPresent);
+    assert_eq!(recovered_phase(Phase::Syncing, false), Phase::Dirty);
+    assert_eq!(recovered_phase(Phase::Dirty, false), Phase::Dirty);
+}
+
+/// F-DUR16b (`mut_f18_today`): recovery copies from the flushing file only a block no write after the rotation touched.
+#[test]
+fn recovery_never_copies_over_a_write_after_the_rotation() {
+    use glidefs_kernels::flush_kernel::Phase;
+    use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
+    assert_eq!(recopy_verdict(Phase::Syncing, false, true), Recopy::CopyFromFlushing);
+    assert_eq!(recopy_verdict(Phase::Syncing, true, true), Recopy::KeepActive, "mut_f18_today copies over the WAL-named write");
+    assert_eq!(recopy_verdict(Phase::Dirty, false, true), Recopy::KeepActive);
+    assert_eq!(recopy_verdict(Phase::Dirty, false, false), Recopy::CopyFromFlushing);
+    assert_eq!(recopy_verdict(Phase::NotPresent, false, false), Recopy::Skip);
 }
 
 /// F-DUR11 (`mut_f11_today`): a skipped SYNCING block with no flushing file is held, never re-dirtied.
@@ -4718,4 +4766,45 @@ fn only_a_short_record_is_a_torn_tail() {
     use glidefs_kernels::flushing_file::{ReadFailure, Replay, replay_read_verdict};
     assert_eq!(replay_read_verdict(ReadFailure::ShortRecord), Replay::StopAtTornTail);
     assert_eq!(replay_read_verdict(ReadFailure::Io), Replay::FailRead);
+}
+
+/// Cancellation: the router aborts a flush task mid-flush (`forget_export`, purge teardown, a lost concurrent create). Every await point of the
+/// flush is a model step (`flushing_file::fstep`: Rotate, Sync, Evict, Snapshot, Commit, Unlink are separate events), so an abort leaves a state in
+/// the kernel's invariant: whatever the step, reads return what the guest wrote and the next flush completes and retires the flushing file.
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn test_a_flush_aborted_at_any_await_point_leaves_a_state_the_next_flush_completes() {
+    use super::inner::{FlushStep, FlushSyncPoints};
+    for step in [FlushStep::AfterRotation, FlushStep::AfterCompute, FlushStep::BeforeEvict, FlushStep::AfterEvict] {
+        let h = Arc::new(V2Harness::new().await);
+        for i in 0..3u8 {
+            h.cache.write(i as u64 * 4096, &vec![0x90 + i; 4096]).unwrap();
+        }
+        let (sp, mut events, _proceed) = FlushSyncPoints::new();
+        *h.cache.inner().flush_sync.lock() = Some(Arc::new(sp.only(&[step]).once()));
+        let hc = Arc::clone(&h);
+        let task = tokio::spawn(async move {
+            hc.cache.flush_packs(&hc.content_store, &hc.pack_index_cache, &hc.volume_manifest, None).await
+        });
+        let ev = events.recv().await.expect("the flush reached the gate");
+        assert_eq!(ev.step, step);
+        task.abort();
+        let _ = task.await;
+        *h.cache.inner().flush_sync.lock() = None;
+
+        for i in 0..3u8 {
+            let got = h.read(i as u64 * 4096, 4096).await;
+            assert!(got.iter().all(|&b| b == 0x90 + i), "{step:?}: block {i} reads back after the abort");
+        }
+        // The next flushes complete (a held block is given back first, an unchecked eviction is checkpointed first) and retire the file.
+        for _ in 0..3 {
+            let _ = h.try_flush().await;
+        }
+        assert_eq!(h.cache.dirty_block_count() + h.cache.syncing_block_count(), 0, "{step:?}: nothing is left in flight");
+        assert!(!h.cache.inner().config.flushing_path().exists(), "{step:?}: the flushing file is retired");
+        for i in 0..3u8 {
+            let got = h.read(i as u64 * 4096, 4096).await;
+            assert!(got.iter().all(|&b| b == 0x90 + i), "{step:?}: block {i} reads back from the store");
+        }
+    }
 }

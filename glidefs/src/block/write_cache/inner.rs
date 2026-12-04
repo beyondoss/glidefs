@@ -563,6 +563,13 @@ pub(crate) struct CacheInner {
     /// (`flushing_file::unlink_verdict`'s `checkpointed`). Raised only, by `save_block_states`.
     pub(super) checkpointed_epoch: AtomicU64,
 
+    /// Copies from the flushing file to the active file so far (a promote, a failed flush's give-back, a skipped block, recovery), counted after
+    /// the write (`flushing_file::unlink_verdict`'s `copied`).
+    pub(super) copied_epoch: AtomicU64,
+
+    /// The copies the last data-file `fsync` covers: `copied_epoch` read before it. Raised only, by `sync_data`.
+    pub(super) synced_epoch: AtomicU64,
+
     /// Sparse block state map - LOCK-FREE
     /// Combines block state and presence into a single sparse page table.
     /// State encoding: 0=NotPresent, 1=Clean (transient), 2=Dirty, 3=Syncing
@@ -1276,6 +1283,14 @@ impl CacheInner {
         }
     }
 
+    /// `fsync` the active file, then record the copies it covers (`copied_epoch` read before the sync: a copy landing during it is not claimed).
+    pub(super) fn sync_data(&self) -> std::io::Result<()> {
+        let copied = self.copied_epoch.load(Ordering::Acquire);
+        self.data_file.read().sync_all()?;
+        self.synced_epoch.fetch_max(copied, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Count present blocks (for metrics/logging).
     #[allow(dead_code)]
     pub(super) fn count_present(&self) -> usize {
@@ -1549,6 +1564,8 @@ impl CacheInner {
                     }
 
                     df.write_all_at(&buf[..valid], offset)?;
+                    // A copy from the flushing file, not synced: the file stays until a data-file sync covers it (`flushing_file::unlink_verdict`).
+                    self.copied_epoch.fetch_add(1, Ordering::AcqRel);
 
                     #[cfg(feature = "test-utils")]
                     {

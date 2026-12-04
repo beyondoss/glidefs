@@ -17,15 +17,22 @@
 //! * [`clean_read_verdict`]: bytes from the clean cache are served only when they hash to the key they were stored under.
 //!
 //! The model ([`Fl`], [`fstep`]) composes the flush's steps over every block (no bound): Write, Rotate, Sync, Evict, Requeue, Snapshot and Commit
-//! of a checkpoint, and Unlink. [`inv_a`], [`inv_b`], [`inv_c`] are its inductive invariants; [`thm_f_every_block_is_recoverable`] is the theorem.
-//! Not modelled: CLEAN blocks (a claimed `NOT_PRESENT` block mid-materialization; the write buffer carries none across a rotation), and the
-//! WAL's own replay ordering (`durability::recover_plan`).
+//! of a checkpoint, SyncData, Unlink, and the crash that loses memory (and any byte not synced, E-fsync) and may undo an unlink (E-dir-fsync) and
+//! the recovery that follows. [`inv_a1`], [`inv_a2`], [`inv_b`], [`inv_c`], [`inv_s`], [`inv_w`], [`inv_q`] are its inductive invariants (`inv`); [`thm_f_every_block_is_recoverable`] is the theorem, over every finite sequence of events with crashes and recoveries.
+//! Assumed, not proven here: every `Write` is covered (acknowledged and then FLUSHed or FUA, `durability`'s theorem); the rotated file's bytes are
+//! synced with the guest's FLUSH (`durability::flush_plan`); recovery's source for each block is the one `recopy_verdict` names, and a block
+//! written after the rotation has its bytes where the model puts them (`Write` clears `ff`) only if the WAL entries older than the rotation
+//! are told from the newer by a `rotation_seq` that reached the `.meta` before the crash (finding: the rotation is not checkpointed before the
+//! upload, `flush.rs` `rotate_data_file_inner`, so a crash between them reads a pre-rotation write as a post-rotation one; reported, not fixed here).
+//! Not modelled: CLEAN blocks (a claimed `NOT_PRESENT` block mid-materialization; the write buffer carries none across a rotation).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): the behaviour of origin/main for each suspect.
 //! `mut_f2_today` (the file is unlinked with evictions not yet in the `.meta`), `mut_f3_today` (unlinked with blocks stranded SYNCING),
 //! `mut_f6_today` (an unreadable WAL is removed and recreated), `mut_f10_today` (an I/O error mid-WAL is a torn tail), `mut_f11_today` (a skipped
 //! block with no flushing file is re-dirtied), `mut_f12_today` (a fresh cache ignores an earlier export's unflushed state), `mut_f14_today`
-//! (an absent flushing file evicts every SYNCING block), `mut_f15_today` (clean-cache bytes are served without a hash check).
+//! (an absent flushing file evicts every SYNCING block), `mut_f15_today` (clean-cache bytes are served without a hash check), `mut_f16_today`
+//! (the file is unlinked with a copy from it not yet synced), `mut_f17_today` (recovery ignores the WAL's marks), `mut_f18_today` (recovery
+//! copies over a write the WAL names after the rotation).
 
 #[cfg(verus_only)]
 use crate::flush_kernel::{step_spec, Event};
@@ -46,16 +53,22 @@ pub enum Unlink {
     KeepStranded,
     /// An eviction is not yet in the `.meta` on disk: recovery would need the file.
     KeepUncheckpointed,
+    /// A block was copied from the file to the active file and that copy is not yet synced: the file still holds the durable bytes.
+    KeepUnsynced,
 }
 
 /// `syncing`: blocks in SYNCING (`syncing_block_count`). `evicted`: evictions so far (`evicted_epoch`). `checkpointed`: the evictions the last
-/// durable `.meta` covers (`checkpointed_epoch`: the eviction count read before that checkpoint's snapshot).
-#[cfg(not(any(feature = "mut_f2_today", feature = "mut_f3_today")))]
-pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64) -> Unlink {
+/// durable `.meta` covers (`checkpointed_epoch`: the eviction count read before that checkpoint's snapshot). `copied`: copies from the flushing
+/// file to the active file so far (`copied_epoch`: a failed flush's give-back, recovery's copy-back). `synced`: the copies the last data-file sync
+/// covers (`synced_epoch`: the copy count read before that `fsync`).
+#[cfg(not(any(feature = "mut_f2_today", feature = "mut_f3_today", feature = "mut_f16_today")))]
+pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64, copied: u64, synced: u64) -> Unlink {
     if syncing > 0 {
         Unlink::KeepStranded
     } else if checkpointed < evicted {
         Unlink::KeepUncheckpointed
+    } else if synced < copied {
+        Unlink::KeepUnsynced
     } else {
         Unlink::Unlink
     }
@@ -64,26 +77,20 @@ pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64) -> U
 /// Today's `flush.rs:1048-1073` (a file no rotation owns is unlinked) and `:1719-1735` (the flags are cleared whether or not the checkpoint
 /// succeeded): the checkpoint is never asked.
 #[cfg(feature = "mut_f2_today")]
-pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64) -> Unlink {
-    if syncing > 0 { Unlink::KeepStranded } else { Unlink::Unlink }
+pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64, copied: u64, synced: u64) -> Unlink {
+    if syncing > 0 { Unlink::KeepStranded } else if synced < copied { Unlink::KeepUnsynced } else { Unlink::Unlink }
 }
 
 /// Today's `flush.rs:1814-1823` (`sync_manifest` unlinks after its own checkpoint): stranded blocks are never asked.
 #[cfg(feature = "mut_f3_today")]
-pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64) -> Unlink {
-    if checkpointed < evicted { Unlink::KeepUncheckpointed } else { Unlink::Unlink }
+pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64, copied: u64, synced: u64) -> Unlink {
+    if checkpointed < evicted { Unlink::KeepUncheckpointed } else if synced < copied { Unlink::KeepUnsynced } else { Unlink::Unlink }
 }
 
-pub fn unlink_verdict(syncing: u64, evicted: u64, checkpointed: u64) -> (r: Unlink)
-    ensures
-        r == unlink_spec(syncing, evicted, checkpointed),
-{
-    if cfg!(feature = "mut_f2_today") {
-        return if syncing > 0 { Unlink::KeepStranded } else { Unlink::Unlink };
-    }
-    if cfg!(feature = "mut_f3_today") {
-        return if checkpointed < evicted { Unlink::KeepUncheckpointed } else { Unlink::Unlink };
-    }
+/// Today's `init.rs:262-292` (recovery's copy-back unlinks the flushing file with nothing synced) and `flush.rs:1230` (the failed-flush
+/// give-back unlinks it after an unsynced copy): the copies are never asked about.
+#[cfg(feature = "mut_f16_today")]
+pub open spec fn unlink_spec(syncing: u64, evicted: u64, checkpointed: u64, copied: u64, synced: u64) -> Unlink {
     if syncing > 0 {
         Unlink::KeepStranded
     } else if checkpointed < evicted {
@@ -93,28 +100,56 @@ pub fn unlink_verdict(syncing: u64, evicted: u64, checkpointed: u64) -> (r: Unli
     }
 }
 
-/// F-liveness (stranded): once the stranded blocks are given back (the copy to the active file succeeds: the fairness axiom is that a
-/// readable device is eventually read, each flush cycle retrying the copy) and every eviction is checkpointed, the file is unlinked.
-pub proof fn lemma_f_stranded_blocks_given_back_release_the_file(evicted: u64, checkpointed: u64)
+pub fn unlink_verdict(syncing: u64, evicted: u64, checkpointed: u64, copied: u64, synced: u64) -> (r: Unlink)
+    ensures
+        r == unlink_spec(syncing, evicted, checkpointed, copied, synced),
+{
+    if cfg!(feature = "mut_f2_today") {
+        return if syncing > 0 { Unlink::KeepStranded } else if synced < copied { Unlink::KeepUnsynced } else { Unlink::Unlink };
+    }
+    if cfg!(feature = "mut_f3_today") {
+        return if checkpointed < evicted { Unlink::KeepUncheckpointed } else if synced < copied { Unlink::KeepUnsynced } else { Unlink::Unlink };
+    }
+    if cfg!(feature = "mut_f16_today") {
+        return if syncing > 0 { Unlink::KeepStranded } else if checkpointed < evicted { Unlink::KeepUncheckpointed } else { Unlink::Unlink };
+    }
+    if syncing > 0 {
+        Unlink::KeepStranded
+    } else if checkpointed < evicted {
+        Unlink::KeepUncheckpointed
+    } else if synced < copied {
+        Unlink::KeepUnsynced
+    } else {
+        Unlink::Unlink
+    }
+}
+
+/// F-liveness (stranded), under FA-flushing-file-readable (a readable flushing file is eventually read: each flush cycle reopens the file and
+/// retries the copy; the rank is the number of blocks SYNCING, which each successful copy lowers by one): once the stranded blocks are given back,
+/// every eviction is checkpointed and every copy synced, the file is unlinked.
+pub proof fn lemma_f_stranded_blocks_given_back_release_the_file(evicted: u64, checkpointed: u64, copied: u64, synced: u64)
     requires
         checkpointed >= evicted,
+        synced >= copied,
     ensures
-        unlink_spec(0, evicted, checkpointed) == Unlink::Unlink,
+        unlink_spec(0, evicted, checkpointed, copied, synced) == Unlink::Unlink,
 {
 }
 
-/// F-liveness (uncheckpointed): a checkpoint whose snapshot began after the last eviction (`started >= evicted`; the flush retries the
-/// checkpoint before it refuses a cycle) sets `checkpointed = started`, and then no block stranded means the file is unlinked.
-pub proof fn lemma_f_a_checkpoint_after_the_last_eviction_releases_the_file(evicted: u64, started: u64)
+/// F-liveness (uncheckpointed / unsynced), under FA-checkpoint-and-fsync-eventually-succeed (the flush retries the checkpoint, and `retire` retries
+/// the data-file sync, before it refuses a cycle): a checkpoint whose snapshot began after the last eviction (`started >= evicted`) and a sync that
+/// began after the last copy (`sync_started >= copied`) release the file.
+pub proof fn lemma_f_a_checkpoint_and_a_sync_after_the_last_change_release_the_file(evicted: u64, started: u64, copied: u64, sync_started: u64)
     requires
         started >= evicted,
+        sync_started >= copied,
     ensures
-        unlink_spec(0, evicted, started) == Unlink::Unlink,
+        unlink_spec(0, evicted, started, copied, sync_started) == Unlink::Unlink,
 {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// The model
+// What recovery makes of a block
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// A phase `.meta` lists as needing a flush: recovery flushes such a block again.
@@ -122,32 +157,74 @@ pub open spec fn stale(p: Phase) -> bool {
     p == Phase::Syncing || p == Phase::Dirty
 }
 
-/// The write cache of one volume, blocks indexed by any integer. A block's "latest bytes" are what the guest last wrote.
+/// The phase recovery gives a block: DIRTY when the `.meta` lists it SYNCING or DIRTY, or the WAL names a write to it after that `.meta`
+/// (`marked`); NOT_PRESENT otherwise (a CLEAN block's pwrite may not have landed, so it reads the store).
+#[cfg(not(feature = "mut_f17_today"))]
+pub open spec fn recovered_spec(meta: Phase, marked: bool) -> Phase {
+    if stale(meta) || marked { Phase::Dirty } else { Phase::NotPresent }
+}
+
+/// Mutation (`mut_f17_today`): the WAL's marks are ignored, so a write acknowledged after the last `.meta` is read from the store.
+#[cfg(feature = "mut_f17_today")]
+pub open spec fn recovered_spec(meta: Phase, marked: bool) -> Phase {
+    if stale(meta) { Phase::Dirty } else { Phase::NotPresent }
+}
+
+pub fn recovered_phase(meta: Phase, marked: bool) -> (r: Phase)
+    ensures
+        r == recovered_spec(meta, marked),
+{
+    match meta {
+        Phase::Syncing | Phase::Dirty => Phase::Dirty,
+        Phase::NotPresent | Phase::Clean => if marked && !cfg!(feature = "mut_f17_today") { Phase::Dirty } else { Phase::NotPresent },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The model: every block, every sequence of events, crashes and recoveries included
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The write cache of one volume, blocks indexed by any integer. A block's "latest bytes" are what the guest last wrote (acknowledged and covered
+/// by a FLUSH or FUA: `durability`'s theorem). `av` is the file as the kernel's page cache shows it; `ad` is what survives a power loss (E-fsync:
+/// only a synced byte does). In-memory state (`phase`, the counters) is lost by a crash; on-disk state (`meta`, the files, `ad`, `ff`) is not.
 pub struct Fl {
-    /// The in-memory phase.
+    /// The in-memory phase (meaningful while `up`).
     pub phase: spec_fn(int) -> Phase,
     /// The phase the `.meta` on disk lists.
     pub meta: spec_fn(int) -> Phase,
     /// The phases the checkpoint in progress snapshotted (it commits them to `meta`).
     pub snap: spec_fn(int) -> Phase,
-    /// The active file holds the block's latest bytes.
-    pub active: spec_fn(int) -> bool,
-    /// The flushing file holds the block's latest bytes.
+    /// The active file holds the block's latest bytes, in the page cache / durably.
+    pub av: spec_fn(int) -> bool,
+    pub ad: spec_fn(int) -> bool,
+    /// The flushing file holds the block's latest bytes (durably: the rotated file is synced with the guest's FLUSH).
     pub ff: spec_fn(int) -> bool,
     /// The manifest in the store names the block's latest content.
     pub store: spec_fn(int) -> bool,
+    /// The sequence of the WAL entry of the block's latest write (0: none).
+    pub wseq: spec_fn(int) -> int,
     /// The flushing file exists on disk.
     pub has_f: bool,
+    /// The cache is running (not crashed).
+    pub up: bool,
     /// Evictions so far (SYNCING to NOT_PRESENT).
     pub evicted: u64,
     /// `evicted` when the checkpoint in progress took its snapshot.
     pub snap_epoch: u64,
     /// The evictions the `.meta` on disk covers.
     pub ckpt: u64,
+    /// Copies from the flushing file to the active file so far; the copies the last data-file sync covers.
+    pub copied: u64,
+    pub synced: u64,
+    /// The newest WAL sequence; the sequence the checkpoint in progress covers; the sequence the `.meta` on disk covers (WAL entries above it are
+    /// replayed as DIRTY).
+    pub seq: int,
+    pub snap_seq: int,
+    pub meta_seq: int,
 }
 
 pub enum FEvent {
-    /// The guest's write to block `b` is acknowledged.
+    /// The guest's write to block `b` is acknowledged and covered.
     Write { b: int },
     /// A flush rotates: the active file becomes the flushing file, every DIRTY block is claimed.
     Rotate,
@@ -160,8 +237,15 @@ pub enum FEvent {
     Snapshot,
     /// The checkpoint's `.meta` is durable.
     Commit,
+    /// The active file is synced (`fsync`).
+    SyncData,
     /// The flushing file is unlinked; `syncing` is the block counter.
     Unlink { syncing: u64 },
+    /// Power loss: memory is gone; an unlink not yet durable may be undone (`resurrect`: E-dir-fsync does not hold for it).
+    Crash { resurrect: bool },
+    /// Recovery: the `.meta` and the WAL give each block its phase, and a block that needs flushing and whose bytes are only in the flushing file
+    /// is copied from it (the copy is not synced).
+    Recover,
 }
 
 pub open spec fn none_syncing(f: Fl) -> bool {
@@ -173,16 +257,31 @@ pub open spec fn counts_match(f: Fl, syncing: u64) -> bool {
     syncing == 0 <==> none_syncing(f)
 }
 
+/// The WAL names a write to the block that the `.meta` on disk does not cover.
+pub open spec fn marked(f: Fl, b: int) -> bool {
+    (f.wseq)(b) > f.meta_seq
+}
+
+/// Recovery flushes the block again.
+pub open spec fn needs(f: Fl, b: int) -> bool {
+    recovered_spec((f.meta)(b), marked(f, b)) == Phase::Dirty
+}
+
 pub open spec fn enabled(f: Fl, e: FEvent) -> bool {
     match e {
-        FEvent::Rotate => !f.has_f,
-        FEvent::Sync { b } => (f.phase)(b) == Phase::Syncing,
-        // An eviction names `covered` only when the store holds the claimed content. (2^64 evictions are unreachable.)
-        FEvent::Evict { b, covered } => (covered ==> (f.store)(b)) && f.evicted < u64::MAX,
-        // The copy can only read what the flushing file holds.
-        FEvent::Requeue { b } => (f.phase)(b) == Phase::Syncing ==> (f.has_f && (f.ff)(b)),
-        FEvent::Unlink { syncing } => f.has_f && counts_match(f, syncing) && unlink_spec(syncing, f.evicted, f.ckpt) == Unlink::Unlink,
-        _ => true,
+        FEvent::Crash { resurrect } => resurrect ==> !f.has_f,
+        FEvent::Recover => !f.up,
+        _ => f.up && match e {
+            FEvent::Rotate => !f.has_f && f.synced >= f.copied,
+            FEvent::Sync { b } => (f.phase)(b) == Phase::Syncing,
+            // An eviction names `covered` only when the store holds the claimed content. (2^64 evictions or copies are unreachable.)
+            FEvent::Evict { b, covered } => (covered ==> (f.store)(b)) && f.evicted < u64::MAX,
+            // The copy can only read what the flushing file holds.
+            FEvent::Requeue { b } => ((f.phase)(b) == Phase::Syncing ==> (f.has_f && (f.ff)(b))) && f.copied < u64::MAX,
+            FEvent::Unlink { syncing } => f.has_f && counts_match(f, syncing)
+                && unlink_spec(syncing, f.evicted, f.ckpt, f.copied, f.synced) == Unlink::Unlink,
+            _ => true,
+        },
     }
 }
 
@@ -190,15 +289,19 @@ pub open spec fn fstep(f: Fl, e: FEvent) -> Fl {
     match e {
         FEvent::Write { b } => Fl {
             phase: |i: int| if i == b { step_spec((f.phase)(i), Event::Write) } else { (f.phase)(i) },
-            active: |i: int| if i == b { true } else { (f.active)(i) },
+            av: |i: int| if i == b { true } else { (f.av)(i) },
+            ad: |i: int| if i == b { true } else { (f.ad)(i) },
             ff: |i: int| if i == b { false } else { (f.ff)(i) },
             store: |i: int| if i == b { false } else { (f.store)(i) },
+            wseq: |i: int| if i == b { f.seq + 1 } else { (f.wseq)(i) },
+            seq: f.seq + 1,
             ..f
         },
         FEvent::Rotate => Fl {
             phase: |i: int| step_spec((f.phase)(i), Event::Claim),
-            ff: |i: int| (f.active)(i),
-            active: |i: int| false,
+            ff: |i: int| (f.ad)(i),
+            av: |i: int| false,
+            ad: |i: int| false,
             has_f: true,
             ..f
         },
@@ -215,72 +318,133 @@ pub open spec fn fstep(f: Fl, e: FEvent) -> Fl {
             let p = (f.phase)(b);
             Fl {
                 phase: |i: int| if i == b { step_spec(p, Event::Requeue) } else { (f.phase)(i) },
-                active: |i: int| if i == b && p == Phase::Syncing { true } else { (f.active)(i) },
+                av: |i: int| if i == b && p == Phase::Syncing { true } else { (f.av)(i) },
+                copied: if p == Phase::Syncing { (f.copied + 1) as u64 } else { f.copied },
                 ..f
             }
         },
-        FEvent::Snapshot => Fl { snap: f.phase, snap_epoch: f.evicted, ..f },
-        FEvent::Commit => Fl { meta: f.snap, ckpt: f.snap_epoch, ..f },
+        FEvent::Snapshot => Fl { snap: f.phase, snap_epoch: f.evicted, snap_seq: f.seq, ..f },
+        FEvent::Commit => Fl { meta: f.snap, ckpt: f.snap_epoch, meta_seq: f.snap_seq, ..f },
+        FEvent::SyncData => Fl { ad: f.av, synced: f.copied, ..f },
         FEvent::Unlink { syncing } => Fl { has_f: false, ..f },
+        FEvent::Crash { resurrect } => Fl { up: false, av: f.ad, has_f: f.has_f || resurrect, ..f },
+        FEvent::Recover => Fl {
+            up: true,
+            phase: |i: int| recovered_spec((f.meta)(i), marked(f, i)),
+            av: |i: int| (f.ad)(i) || (needs(f, i) && f.has_f && (f.ff)(i)),
+            snap: f.meta,
+            snap_epoch: 0,
+            snap_seq: f.meta_seq,
+            evicted: 0,
+            ckpt: 0,
+            copied: if f.has_f { 1 } else { 0 },
+            synced: 0,
+            ..f
+        },
     }
 }
 
-/// A DIRTY block's bytes are in the active file; a SYNCING block's are in the flushing file, which exists; no block is CLEAN (not modelled).
-pub open spec fn inv_a(f: Fl) -> bool {
+/// A SYNCING block's bytes are in the flushing file, which exists; no block is CLEAN (not modelled).
+pub open spec fn inv_a1(f: Fl) -> bool {
     forall|b: int| {
-        &&& (#[trigger] (f.phase)(b) == Phase::Dirty ==> (f.active)(b))
-        &&& ((f.phase)(b) == Phase::Syncing ==> f.has_f && (f.ff)(b))
+        &&& ((#[trigger] (f.phase)(b) == Phase::Syncing) ==> f.has_f && (f.ff)(b))
         &&& (f.phase)(b) != Phase::Clean
     }
 }
 
-/// The checkpoint counters: `ckpt <= snap_epoch <= evicted`; a block evicted since the snapshot, or since the commit, is counted; and with no
-/// flushing file every eviction is committed.
+/// A DIRTY block's bytes are in the active file, durably or in the flushing file which exists.
+pub open spec fn inv_a2(f: Fl) -> bool {
+    forall|b: int| #[trigger] (f.phase)(b) == Phase::Dirty ==> (f.av)(b) && ((f.ad)(b) || (f.has_f && (f.ff)(b)))
+}
+
+pub open spec fn inv_a(f: Fl) -> bool {
+    inv_a1(f) && inv_a2(f)
+}
+
+/// The checkpoint counters and sequences: `ckpt <= snap_epoch <= evicted`; a block evicted since the snapshot, or since the commit, is counted;
+/// and with no flushing file every eviction is committed.
 pub open spec fn inv_b(f: Fl) -> bool {
     &&& f.ckpt <= f.snap_epoch && f.snap_epoch <= f.evicted
-    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && stale((f.snap)(b)) ==> f.evicted > f.snap_epoch
-    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && stale((f.meta)(b)) ==> f.evicted > f.ckpt
+    &&& 0 <= f.meta_seq && f.meta_seq <= f.snap_seq && f.snap_seq <= f.seq
+    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && (stale((f.snap)(b)) || (f.wseq)(b) > f.snap_seq) ==> f.evicted > f.snap_epoch
+    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && (stale((f.meta)(b)) || (f.wseq)(b) > f.meta_seq) ==> f.evicted > f.ckpt
     &&& !f.has_f ==> f.ckpt >= f.evicted
 }
 
-/// A NOT_PRESENT block reads the store's latest; one the `.meta` still lists as needing a flush has its bytes in the flushing file.
+/// A NOT_PRESENT block reads the store's latest; one the `.meta` (or the WAL past it) still sends to the flush has its bytes in the flushing file.
 pub open spec fn inv_c(f: Fl) -> bool {
     forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent ==> {
         &&& (f.store)(b)
-        &&& (stale((f.meta)(b)) ==> f.has_f && (f.ff)(b))
-        &&& (stale((f.snap)(b)) ==> (f.ff)(b))
+        &&& ((stale((f.meta)(b)) || (f.wseq)(b) > f.meta_seq) ==> f.has_f && (f.ff)(b))
+        &&& ((stale((f.snap)(b)) || (f.wseq)(b) > f.snap_seq) ==> (f.ff)(b))
     }
 }
 
-/// After a crash, recovery finds the block's latest bytes: in the active file, in the flushing file (which exists), or in the store with a
-/// `.meta` that does not send the block back to the flush.
-pub open spec fn recoverable(f: Fl, b: int) -> bool {
-    (f.active)(b) || (f.has_f && (f.ff)(b)) || ((f.store)(b) && !stale((f.meta)(b)))
+/// The copies counters: every byte copied from the flushing file and not yet synced is counted, and no copy is uncounted while there is no file.
+pub open spec fn inv_s(f: Fl) -> bool {
+    &&& f.synced <= f.copied
+    &&& forall|b: int| #[trigger] (f.av)(b) && !(f.ad)(b) ==> f.copied > f.synced
 }
 
-/// A volume nothing has been written to: every block NOT_PRESENT with the store's content, no flushing file, nothing evicted.
+/// A block in flight (DIRTY or SYNCING) is sent to the flush by the `.meta` or the WAL past it, and by the snapshot or the WAL past it.
+pub open spec fn inv_w(f: Fl) -> bool {
+    forall|b: int| {
+        &&& ((#[trigger] (f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing) ==> stale((f.meta)(b)) || (f.wseq)(b) > f.meta_seq)
+        &&& ((f.phase)(b) == Phase::Dirty || (f.phase)(b) == Phase::Syncing) ==> stale((f.snap)(b)) || (f.wseq)(b) > f.snap_seq
+    }
+}
+
+/// No write has a sequence past the newest.
+pub open spec fn inv_q(f: Fl) -> bool {
+    forall|b: int| #[trigger] (f.wseq)(b) <= f.seq
+}
+
+pub open spec fn inv_up(f: Fl) -> bool {
+    inv_a(f) && inv_b(f) && inv_c(f) && inv_s(f) && inv_w(f) && inv_q(f)
+}
+
+/// What a crash leaves, whatever the memory held: every block recovery flushes again has its bytes durably in the active file or in the flushing
+/// file (which exists); every other block is in the store.
+pub open spec fn disk_ok(f: Fl) -> bool {
+    &&& 0 <= f.meta_seq && f.meta_seq <= f.seq
+    &&& forall|b: int| #[trigger] (f.wseq)(b) <= f.seq
+    &&& forall|b: int| #[trigger] needs(f, b) ==> ((f.ad)(b) || (f.has_f && (f.ff)(b)))
+}
+
+pub open spec fn disk_reads(f: Fl) -> bool {
+    forall|b: int| !#[trigger] needs(f, b) ==> (f.store)(b)
+}
+
+pub open spec fn inv(f: Fl) -> bool {
+    if f.up { inv_up(f) } else { disk_ok(f) && disk_reads(f) }
+}
+
+/// A volume nothing has been written to: every block NOT_PRESENT with the store's content, no flushing file, nothing evicted, copied or written.
 pub open spec fn fresh(f: Fl) -> bool {
-    &&& forall|b: int| #[trigger] (f.phase)(b) == Phase::NotPresent && !stale((f.meta)(b)) && !stale((f.snap)(b)) && (f.store)(b)
-    &&& !f.has_f && f.evicted == 0 && f.snap_epoch == 0 && f.ckpt == 0
+    &&& forall|b: int| #![trigger (f.phase)(b)] #![trigger (f.av)(b)] #![trigger (f.wseq)(b)] #![trigger (f.store)(b)]
+        (f.phase)(b) == Phase::NotPresent && !stale((f.meta)(b)) && !stale((f.snap)(b)) && (f.store)(b) && (f.wseq)(b) == 0
+        && !(f.av)(b) && !(f.ad)(b) && !(f.ff)(b)
+    &&& !f.has_f && f.up && f.evicted == 0 && f.snap_epoch == 0 && f.ckpt == 0 && f.copied == 0 && f.synced == 0
+    &&& f.seq == 0 && f.snap_seq == 0 && f.meta_seq == 0
 }
 
 pub proof fn lemma_f_a_fresh_volume_is_in_the_invariants(f: Fl)
     requires
         fresh(f),
     ensures
-        inv_a(f),
-        inv_b(f),
-        inv_c(f),
+        inv(f),
 {
 }
 
-/// F-DUR3: `inv_a` holds after every step. Unlinking with a block SYNCING (its bytes only in the file) breaks it.
+/// F-DUR3: `inv_a1` holds after every step of a running cache. Unlinking with a block SYNCING (its bytes only in the file) breaks it.
 pub proof fn thm_f_the_flushing_file_stays_while_a_block_is_stranded(f: Fl, e: FEvent)
     requires
-        inv_a(f),
+        f.up,
+        inv_up(f),
         enabled(f, e),
+        !(e is Crash),
     ensures
-        inv_a(fstep(f, e)),
+        inv_a1(fstep(f, e)),
 {
     let w = fstep(f, e);
     match e {
@@ -293,24 +457,47 @@ pub proof fn thm_f_the_flushing_file_stays_while_a_block_is_stranded(f: Fl, e: F
     }
 }
 
-/// F-DUR2: `inv_b` holds after every step. Unlinking with an eviction not yet in the `.meta` breaks `!has_f ==> ckpt >= evicted`.
+/// F-DUR16: `inv_a2` holds after every step of a running cache. Unlinking with a copy from the flushing file not yet synced (a failed flush's
+/// give-back, recovery's copy-back) leaves a DIRTY block whose only bytes are in the page cache.
+pub proof fn thm_f_the_flushing_file_stays_until_its_copies_are_synced(f: Fl, e: FEvent)
+    requires
+        f.up,
+        inv_up(f),
+        enabled(f, e),
+        !(e is Crash),
+    ensures
+        inv_a2(fstep(f, e)),
+{
+    let w = fstep(f, e);
+    match e {
+        FEvent::Unlink { syncing } => {
+            assert forall|b: int| #[trigger] (w.phase)(b) == Phase::Dirty implies (w.av)(b) && ((w.ad)(b) || (w.has_f && (w.ff)(b))) by {
+                assert(!((f.av)(b) && !(f.ad)(b)));
+            }
+        },
+        _ => {},
+    }
+}
+
+/// F-DUR2: `inv_b` holds after every step of a running cache. Unlinking with an eviction not yet in the `.meta` breaks `!has_f ==> ckpt >= evicted`.
 pub proof fn thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta(f: Fl, e: FEvent)
     requires
-        inv_a(f),
-        inv_b(f),
+        f.up,
+        inv_up(f),
         enabled(f, e),
+        !(e is Crash),
     ensures
         inv_b(fstep(f, e)),
 {
     let w = fstep(f, e);
     match e {
         FEvent::Evict { b, covered } => {
-            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && stale((w.snap)(i)) implies w.evicted > w.snap_epoch by {
+            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && (stale((w.snap)(i)) || (w.wseq)(i) > w.snap_seq) implies w.evicted > w.snap_epoch by {
                 if i != b {
                     assert((f.phase)(i) == Phase::NotPresent);
                 }
             }
-            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && stale((w.meta)(i)) implies w.evicted > w.ckpt by {
+            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent && (stale((w.meta)(i)) || (w.wseq)(i) > w.meta_seq) implies w.evicted > w.ckpt by {
                 if i != b {
                     assert((f.phase)(i) == Phase::NotPresent);
                 }
@@ -320,42 +507,26 @@ pub proof fn thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta(f
     }
 }
 
-/// `inv_c` holds after every step.
+/// `inv_c` holds after every step of a running cache.
 pub proof fn lemma_f_every_step_keeps_inv_c(f: Fl, e: FEvent)
     requires
-        inv_a(f),
-        inv_b(f),
-        inv_c(f),
+        f.up,
+        inv_up(f),
         enabled(f, e),
+        !(e is Crash),
     ensures
         inv_c(fstep(f, e)),
 {
     let w = fstep(f, e);
     match e {
         FEvent::Evict { b, covered } => {
-            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent implies (w.store)(i) && (stale((w.meta)(i)) ==> w.has_f && (w.ff)(i)) && (stale((w.snap)(i)) ==> (w.ff)(i)) by {
+            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent implies {
+                &&& (w.store)(i)
+                &&& ((stale((w.meta)(i)) || (w.wseq)(i) > w.meta_seq) ==> w.has_f && (w.ff)(i))
+                &&& ((stale((w.snap)(i)) || (w.wseq)(i) > w.snap_seq) ==> (w.ff)(i))
+            } by {
                 if i != b {
                     assert((f.phase)(i) == Phase::NotPresent);
-                }
-            }
-        },
-        FEvent::Commit => {
-            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent implies (w.store)(i) && (stale((w.meta)(i)) ==> w.has_f && (w.ff)(i)) && (stale((w.snap)(i)) ==> (w.ff)(i)) by {
-                assert((f.phase)(i) == Phase::NotPresent ==> (f.store)(i) && (stale((f.snap)(i)) ==> (f.ff)(i)));
-                if stale((w.meta)(i)) {
-                    assert(stale((f.snap)(i)));
-                    assert(f.evicted > f.snap_epoch);
-                }
-            }
-        },
-        FEvent::Unlink { syncing } => {
-            assert forall|i: int| #[trigger] (w.phase)(i) == Phase::NotPresent implies (w.store)(i) && (stale((w.meta)(i)) ==> w.has_f && (w.ff)(i)) && (stale((w.snap)(i)) ==> (w.ff)(i)) by {
-                assert((f.phase)(i) == Phase::NotPresent ==> (f.store)(i));
-                if stale((f.meta)(i)) {
-                    assert(f.evicted > f.ckpt);
-                }
-                if stale((f.snap)(i)) {
-                    assert(f.evicted > f.snap_epoch);
                 }
             }
         },
@@ -363,17 +534,216 @@ pub proof fn lemma_f_every_step_keeps_inv_c(f: Fl, e: FEvent)
     }
 }
 
-/// The theorem (no bound on the blocks): in every reachable state a crash and recovery finds every block's latest bytes.
-pub proof fn thm_f_every_block_is_recoverable(f: Fl, b: int)
+/// `inv_s` and `inv_w` hold after every step of a running cache.
+pub proof fn lemma_f_every_step_keeps_inv_s_and_inv_w(f: Fl, e: FEvent)
     requires
-        inv_a(f),
-        inv_c(f),
+        f.up,
+        inv_up(f),
+        enabled(f, e),
+        !(e is Crash),
     ensures
-        recoverable(f, b),
+        inv_s(fstep(f, e)),
+        inv_w(fstep(f, e)),
+        inv_q(fstep(f, e)),
 {
-    let p = (f.phase)(b);
-    assert(p != Phase::Clean);
-    assert(p == Phase::Dirty || p == Phase::Syncing || p == Phase::NotPresent);
+}
+
+/// A crash of a running cache leaves a disk recovery can use: nothing a block needs is only in memory.
+pub proof fn lemma_f_a_crash_leaves_a_recoverable_disk(f: Fl, resurrect: bool)
+    requires
+        f.up,
+        inv_up(f),
+        resurrect ==> !f.has_f,
+    ensures
+        disk_ok(fstep(f, FEvent::Crash { resurrect })),
+        disk_reads(fstep(f, FEvent::Crash { resurrect })),
+{
+    let w = fstep(f, FEvent::Crash { resurrect });
+    assert forall|b: int| #[trigger] (w.wseq)(b) <= w.seq by {
+        assert((f.wseq)(b) <= f.seq);
+    }
+    assert forall|b: int| #[trigger] needs(w, b) implies ((w.ad)(b) || (w.has_f && (w.ff)(b))) by {
+        let p = (f.phase)(b);
+        assert(needs(f, b));
+        assert(p != Phase::Clean);
+        if p == Phase::NotPresent {
+            assert(stale((f.meta)(b)) || marked(f, b));
+        }
+    }
+    assert forall|b: int| !#[trigger] needs(w, b) implies (w.store)(b) by {
+        let p = (f.phase)(b);
+        assert(!needs(f, b));
+        assert(p != Phase::Clean);
+        assert(p != Phase::Dirty && p != Phase::Syncing);
+    }
+}
+
+/// A crash of a crashed cache (before or after a recovery that did not finish) keeps the disk usable.
+pub proof fn lemma_f_a_second_crash_keeps_the_disk_recoverable(f: Fl, resurrect: bool)
+    requires
+        !f.up,
+        disk_ok(f),
+        disk_reads(f),
+        resurrect ==> !f.has_f,
+    ensures
+        disk_ok(fstep(f, FEvent::Crash { resurrect })),
+        disk_reads(fstep(f, FEvent::Crash { resurrect })),
+{
+    let w = fstep(f, FEvent::Crash { resurrect });
+    assert forall|b: int| #[trigger] needs(w, b) implies ((w.ad)(b) || (w.has_f && (w.ff)(b))) by {
+        assert(needs(f, b));
+    }
+    assert forall|b: int| !#[trigger] needs(w, b) implies (w.store)(b) by {
+        assert(!needs(f, b));
+    }
+}
+
+/// Recovery re-establishes every invariant from a usable disk: a block the `.meta` or the WAL sends to the flush is DIRTY with its bytes in the
+/// active file (copied from the flushing file if need be, not yet synced, so the flushing file stays: `copied > synced`), every other block is
+/// NOT_PRESENT and in the store.
+pub proof fn lemma_f_recovery_re_establishes_the_invariants(f: Fl)
+    requires
+        !f.up,
+        disk_ok(f),
+        disk_reads(f),
+    ensures
+        inv_up(fstep(f, FEvent::Recover)),
+{
+    let w = fstep(f, FEvent::Recover);
+    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::Dirty implies (w.av)(b) && ((w.ad)(b) || (w.has_f && (w.ff)(b))) by {
+        assert(needs(f, b));
+    }
+    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent implies {
+        &&& (w.store)(b)
+        &&& ((stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq) ==> w.has_f && (w.ff)(b))
+        &&& ((stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq) ==> (w.ff)(b))
+    } by {
+        assert(!needs(f, b));
+    }
+    assert forall|b: int| #[trigger] (w.av)(b) && !(w.ad)(b) implies w.copied > w.synced by {
+        assert(needs(f, b));
+    }
+    assert forall|b: int| (#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) implies stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq by {
+        assert(needs(f, b));
+    }
+    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent && (stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq) implies w.evicted > w.snap_epoch by {
+        assert(!needs(f, b));
+    }
+    assert forall|b: int| #[trigger] (w.phase)(b) == Phase::NotPresent && (stale((w.meta)(b)) || (w.wseq)(b) > w.meta_seq) implies w.evicted > w.ckpt by {
+        assert(!needs(f, b));
+    }
+    assert forall|b: int| #[trigger] (w.phase)(b) != Phase::Clean && ((w.phase)(b) == Phase::Syncing ==> w.has_f && (w.ff)(b)) by {
+        assert((w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::NotPresent);
+    }
+    assert forall|b: int| (#[trigger] (w.phase)(b) == Phase::Dirty || (w.phase)(b) == Phase::Syncing) implies stale((w.snap)(b)) || (w.wseq)(b) > w.snap_seq by {
+        assert(needs(f, b));
+    }
+}
+
+/// Every event keeps the invariant `inv`: a running cache's steps keep `inv_up`; a crash leaves a usable disk; recovery gives `inv_up` back.
+pub proof fn lemma_every_event_keeps_inv(f: Fl, e: FEvent)
+    requires
+        inv(f),
+        enabled(f, e),
+    ensures
+        inv(fstep(f, e)),
+{
+    match e {
+        FEvent::Crash { resurrect } => {
+            if f.up {
+                lemma_f_a_crash_leaves_a_recoverable_disk(f, resurrect);
+            } else {
+                lemma_f_a_second_crash_keeps_the_disk_recoverable(f, resurrect);
+            }
+        },
+        FEvent::Recover => {
+            lemma_f_recovery_re_establishes_the_invariants(f);
+        },
+        _ => {
+            thm_f_the_flushing_file_stays_while_a_block_is_stranded(f, e);
+            thm_f_the_flushing_file_stays_until_its_copies_are_synced(f, e);
+            thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta(f, e);
+            lemma_f_every_step_keeps_inv_c(f, e);
+            lemma_f_every_step_keeps_inv_s_and_inv_w(f, e);
+        },
+    }
+}
+
+pub open spec fn valid_trace(f: Fl, t: Seq<FEvent>) -> bool
+    decreases t.len(),
+{
+    if t.len() == 0 { true } else { enabled(f, t[0]) && valid_trace(fstep(f, t[0]), t.drop_first()) }
+}
+
+pub open spec fn run(f: Fl, t: Seq<FEvent>) -> Fl
+    decreases t.len(),
+{
+    if t.len() == 0 { f } else { run(fstep(f, t[0]), t.drop_first()) }
+}
+
+pub proof fn lemma_every_trace_keeps_inv(f: Fl, t: Seq<FEvent>)
+    requires
+        inv(f),
+        valid_trace(f, t),
+    ensures
+        inv(run(f, t)),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        lemma_every_event_keeps_inv(f, t[0]);
+        lemma_every_trace_keeps_inv(fstep(f, t[0]), t.drop_first());
+    }
+}
+
+/// A crash and then a recovery, `n` times over.
+pub open spec fn cycles(f: Fl, n: nat) -> Fl
+    decreases n,
+{
+    if n == 0 { f } else { cycles(fstep(fstep(f, FEvent::Crash { resurrect: false }), FEvent::Recover), (n - 1) as nat) }
+}
+
+pub proof fn lemma_any_number_of_crashes_and_recoveries_keep_inv(f: Fl, n: nat)
+    requires
+        inv(f),
+    ensures
+        inv(cycles(f, n)),
+    decreases n,
+{
+    if n > 0 {
+        let c = fstep(f, FEvent::Crash { resurrect: false });
+        lemma_every_event_keeps_inv(f, FEvent::Crash { resurrect: false });
+        lemma_every_event_keeps_inv(c, FEvent::Recover);
+        lemma_any_number_of_crashes_and_recoveries_keep_inv(fstep(c, FEvent::Recover), (n - 1) as nat);
+    }
+}
+
+/// What recovery finds for block `b` in the state a crash leaves: if it sends the block to the flush, the bytes are durably in the active file or
+/// in the flushing file (which exists); otherwise the store holds them.
+pub open spec fn recoverable(f: Fl, b: int) -> bool {
+    (needs(f, b) ==> ((f.ad)(b) || (f.has_f && (f.ff)(b)))) && (!needs(f, b) ==> (f.store)(b))
+}
+
+/// The theorem (no bound on the blocks, the writes, flushes, checkpoints, crashes or recoveries): from a fresh volume, in the state after any
+/// sequence of events (writes, rotations, uploads, evictions, give-backs, checkpoints, syncs, unlinks, power losses with an undone unlink, and
+/// recoveries, the last of which may itself be cut short by a crash at any point: `Recover` leaves the flushing file and an unsynced copy, and
+/// a `Crash` there is an ordinary crash of a state in `inv`), a crash finds every block's latest bytes, and so does the crash after any number of
+/// further recoveries and crashes.
+pub proof fn thm_f_every_block_is_recoverable(f0: Fl, t: Seq<FEvent>, b: int)
+    requires
+        fresh(f0),
+        valid_trace(f0, t),
+    ensures
+        recoverable(fstep(run(f0, t), FEvent::Crash { resurrect: false }), b),
+        forall|n: nat| recoverable(fstep(cycles(run(f0, t), n), FEvent::Crash { resurrect: false }), b),
+{
+    lemma_f_a_fresh_volume_is_in_the_invariants(f0);
+    lemma_every_trace_keeps_inv(f0, t);
+    let f = run(f0, t);
+    lemma_every_event_keeps_inv(f, FEvent::Crash { resurrect: false });
+    assert forall|n: nat| recoverable(fstep(cycles(f, n), FEvent::Crash { resurrect: false }), b) by {
+        lemma_any_number_of_crashes_and_recoveries_keep_inv(f, n);
+        lemma_every_event_keeps_inv(cycles(f, n), FEvent::Crash { resurrect: false });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -462,14 +832,92 @@ pub proof fn thm_f_a_skipped_block_is_re_dirtied_only_with_its_bytes_in_the_acti
 {
 }
 
-/// F-DUR11 liveness: the copy is asked for whenever the flushing file is there and nothing has been tried, and a re-dirtied block is
-/// never held: an outcome `Copied` ends in `MarkDirty`. (A `Hold` ends when the next flush cycle retries the copy: `unlink_spec` keeps the file.)
+/// F-DUR11 liveness, under FA-flushing-file-readable (a flushing file on disk that the device can read is eventually read; each flush cycle
+/// reopens it when the handle is gone, so `Absent` is never permanent while the file exists, and retries the copy; the rank is the number of
+/// SYNCING blocks, which each successful copy lowers by one): the copy is asked for whenever the file is present and nothing has been tried, a
+/// copied block ends in `MarkDirty`, and a held block (`Absent`, or a failed copy) is held only until the next cycle's retry.
 pub proof fn lemma_f_a_present_flushing_file_is_copied_from_and_the_copy_completes(p: Phase)
     requires
         p == Phase::Syncing,
     ensures
         skipped_spec(p, Presence::Present, Copy::NotTried) == Skip::CopyFromFlushing,
         skipped_spec(p, Presence::Present, Copy::Copied) == Skip::MarkDirty,
+        skipped_spec(p, Presence::Absent, Copy::NotTried) == Skip::Hold,
+        skipped_spec(p, Presence::Present, Copy::Failed) == Skip::Hold,
+{
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Recovery's copy-back from the flushing file
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recopy {
+    /// The block needs no flush (not DIRTY or SYNCING after the `.meta` and the WAL): nothing to copy.
+    Skip,
+    /// A write after the rotation put the block's newest bytes in the active file: keep them.
+    KeepActive,
+    /// The block's bytes are only in the flushing file: copy them to the active file.
+    CopyFromFlushing,
+}
+
+/// `map`: the block's phase after the `.meta` and the WAL replay. `wal_marked`: the WAL names a write to it after the `.meta`. `rotated`: the
+/// `.meta` was written during a rotation (`rotation_seq > 0`), so a DIRTY block in it was written after the rotation.
+#[cfg(not(feature = "mut_f18_today"))]
+pub open spec fn recopy_spec(map: Phase, wal_marked: bool, rotated: bool) -> Recopy {
+    if !(map == Phase::Dirty || map == Phase::Syncing) {
+        Recopy::Skip
+    } else if wal_marked || (rotated && map == Phase::Dirty) {
+        Recopy::KeepActive
+    } else {
+        Recopy::CopyFromFlushing
+    }
+}
+
+/// Mutation (`mut_f18_today`): a block the WAL names after the rotation is copied over from the flushing file too, replacing its newer bytes.
+#[cfg(feature = "mut_f18_today")]
+pub open spec fn recopy_spec(map: Phase, wal_marked: bool, rotated: bool) -> Recopy {
+    if !(map == Phase::Dirty || map == Phase::Syncing) {
+        Recopy::Skip
+    } else if rotated && map == Phase::Dirty {
+        Recopy::KeepActive
+    } else {
+        Recopy::CopyFromFlushing
+    }
+}
+
+pub fn recopy_verdict(map: Phase, wal_marked: bool, rotated: bool) -> (r: Recopy)
+    ensures
+        r == recopy_spec(map, wal_marked, rotated),
+{
+    match map {
+        Phase::Dirty | Phase::Syncing => {},
+        _ => return Recopy::Skip,
+    }
+    if (wal_marked && !cfg!(feature = "mut_f18_today")) || (rotated && matches!(map, Phase::Dirty)) {
+        Recopy::KeepActive
+    } else {
+        Recopy::CopyFromFlushing
+    }
+}
+
+/// F-DUR16b: recovery copies a block from the flushing file only when it needs a flush and no write after the rotation put newer bytes in the
+/// active file.
+pub proof fn thm_f_recovery_never_copies_over_a_write_after_the_rotation(map: Phase, wal_marked: bool, rotated: bool)
+    ensures
+        recopy_spec(map, wal_marked, rotated) == Recopy::CopyFromFlushing ==> {
+            &&& (map == Phase::Dirty || map == Phase::Syncing)
+            &&& !wal_marked
+            &&& !(rotated && map == Phase::Dirty)
+        },
+{
+}
+
+/// F-DUR16b liveness (validator completeness): a SYNCING block the WAL does not name is always copied, so no block that only the flushing file
+/// holds is left behind.
+pub proof fn lemma_f_a_syncing_block_nothing_names_is_copied(rotated: bool)
+    ensures
+        recopy_spec(Phase::Syncing, false, rotated) == Recopy::CopyFromFlushing,
 {
 }
 
@@ -516,14 +964,16 @@ pub fn absent_flushing(meta: Phase) -> (r: Absent)
 /// flush gave back is never evicted, and an evicted one is never re-flushed from zeros. (The WAL's own marks are `durability::recover_plan`'s.)
 pub proof fn thm_f_an_absent_flushing_file_never_means_done(f: Fl, b: int)
     requires
-        inv_a(f),
-        inv_c(f),
+        disk_ok(f),
+        disk_reads(f),
         !f.has_f,
     ensures
         absent_spec((f.meta)(b)) == Absent::ToNotPresent ==> !stale((f.meta)(b)),
-        absent_spec((f.meta)(b)) == Absent::ToDirty ==> (f.active)(b),
+        absent_spec((f.meta)(b)) == Absent::ToDirty ==> (f.ad)(b),
 {
-    thm_f_every_block_is_recoverable(f, b);
+    if stale((f.meta)(b)) {
+        assert(needs(f, b));
+    }
 }
 
 /// F-DUR14 liveness: neither outcome refuses; both are progress (a DIRTY block is flushed by the scheduler, a NOT_PRESENT one is read from the
@@ -640,10 +1090,11 @@ pub fn replay_read_verdict(e: ReadFailure) -> (r: Replay)
     }
 }
 
-/// F-DUR10: a replay drops the rest of the file only at a short record; an I/O error never silently drops later entries.
+/// F-DUR10: a replay stops at a read failure only at a short record, and an I/O error always fails the replay (it never silently drops later entries).
 pub proof fn thm_f_an_io_error_is_never_a_torn_tail(e: ReadFailure)
     ensures
         replay_read_spec(e) == Replay::StopAtTornTail ==> e == ReadFailure::ShortRecord,
+        e == ReadFailure::Io ==> replay_read_spec(e) == Replay::FailRead,
 {
 }
 
@@ -674,10 +1125,10 @@ pub enum Fresh {
 }
 
 #[cfg(not(feature = "mut_f12_today"))]
-pub open spec fn fresh_open_spec(wal_len: u64, meta: MetaFact, flushing: Presence) -> Fresh {
+pub open spec fn fresh_open_spec(wal_entries: u64, meta: MetaFact, flushing: Presence) -> Fresh {
     if flushing == Presence::Present {
         Fresh::RefuseFlushing
-    } else if wal_len > 0 {
+    } else if wal_entries > 0 {
         Fresh::RefuseWal
     } else if meta == MetaFact::Lists || meta == MetaFact::Unreadable {
         Fresh::RefuseMeta
@@ -688,13 +1139,13 @@ pub open spec fn fresh_open_spec(wal_len: u64, meta: MetaFact, flushing: Presenc
 
 /// Today's `init.rs:413`: nothing is looked at.
 #[cfg(feature = "mut_f12_today")]
-pub open spec fn fresh_open_spec(wal_len: u64, meta: MetaFact, flushing: Presence) -> Fresh {
+pub open spec fn fresh_open_spec(wal_entries: u64, meta: MetaFact, flushing: Presence) -> Fresh {
     Fresh::Proceed
 }
 
-pub fn fresh_open_verdict(wal_len: u64, meta: MetaFact, flushing: Presence) -> (r: Fresh)
+pub fn fresh_open_verdict(wal_entries: u64, meta: MetaFact, flushing: Presence) -> (r: Fresh)
     ensures
-        r == fresh_open_spec(wal_len, meta, flushing),
+        r == fresh_open_spec(wal_entries, meta, flushing),
 {
     if cfg!(feature = "mut_f12_today") {
         return Fresh::Proceed;
@@ -703,7 +1154,7 @@ pub fn fresh_open_verdict(wal_len: u64, meta: MetaFact, flushing: Presence) -> (
         Presence::Present => return Fresh::RefuseFlushing,
         Presence::Absent => {},
     }
-    if wal_len > 0 {
+    if wal_entries > 0 {
         return Fresh::RefuseWal;
     }
     match meta {
@@ -712,12 +1163,12 @@ pub fn fresh_open_verdict(wal_len: u64, meta: MetaFact, flushing: Presence) -> (
     }
 }
 
-/// F-DUR12: a fresh cache is opened only over a directory with no flushing file, an empty WAL and no `.meta` that lists unflushed blocks (or
+/// F-DUR12: a fresh cache is opened only over a directory with no flushing file, a WAL with no entries and no `.meta` that lists unflushed blocks (or
 /// that cannot be read): the next `open()` can never replay an earlier export's stale entries over stale cache bytes.
-pub proof fn thm_f_a_fresh_cache_never_opens_over_unflushed_state(wal_len: u64, meta: MetaFact, flushing: Presence)
+pub proof fn thm_f_a_fresh_cache_never_opens_over_unflushed_state(wal_entries: u64, meta: MetaFact, flushing: Presence)
     ensures
-        fresh_open_spec(wal_len, meta, flushing) == Fresh::Proceed ==> {
-            &&& wal_len == 0
+        fresh_open_spec(wal_entries, meta, flushing) == Fresh::Proceed ==> {
+            &&& wal_entries == 0
             &&& flushing == Presence::Absent
             &&& meta != MetaFact::Lists
             &&& meta != MetaFact::Unreadable

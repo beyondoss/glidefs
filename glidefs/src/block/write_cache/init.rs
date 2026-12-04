@@ -1,5 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, wal_open_verdict};
+use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, recovered_phase, wal_open_verdict};
 use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -89,10 +89,15 @@ impl WriteCache<Initializing> {
                 if old != SparseBlockState::DIRTY {
                     // Ensure block is present first (allocates page if needed)
                     state_map.set_present(block_index);
-                    // Transition to Dirty from whatever current state is
+                    // The kernel gives the phase: a write the WAL names after the `.meta` makes the block DIRTY
+                    // (`flushing_file::recovered_phase`, `marked`).
                     let current = state_map.get(block_index);
-                    if current != SparseBlockState::DIRTY {
-                        let _ = state_map.cas(block_index, current, SparseBlockState::DIRTY);
+                    let target = crate::block::block_map::raw_of_phase(recovered_phase(
+                        crate::block::block_map::phase_of_raw(current),
+                        true,
+                    ));
+                    if current != target {
+                        let _ = state_map.cas(block_index, current, target);
                     }
                 }
             }
@@ -197,6 +202,8 @@ impl WriteCache<Initializing> {
         // writes; other DIRTY blocks are pre-rotation and need recovery
         // from the flushing file.
         let flushing_path = config.flushing_path();
+        // Copies from the flushing file not covered by a data-file sync (the cache's `copied_epoch` starts here).
+        let mut recovery_copied = 0u64;
         if flushing_path.exists() && in_successor_passive_mode {
             // **Handoff successor passive mode**: the flushing file
             // belongs to the still-running predecessor's in-flight
@@ -227,46 +234,21 @@ impl WriteCache<Initializing> {
             let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
             let block_size = config.block_size;
 
-            // Identify blocks with post-rotation writes.
-            let post_rotation_blocks: HashSet<usize> = if rotation_seq > 0 {
-                // Metadata is from after rotation. DIRTY blocks in metadata
-                // are post-rotation writes. WAL entries (post-checkpoint)
-                // may have CAS'd additional SYNCING→DIRTY blocks.
-                let mut set: HashSet<usize> = state_map
-                    .iter_present()
-                    .filter(|&(_, state)| state == SparseBlockState::DIRTY)
-                    .map(|(idx, _)| idx)
-                    .collect();
-                for entry in &wal_entries {
-                    let idx = entry.block_index as usize;
-                    if idx < num_blocks {
-                        set.insert(idx);
-                    }
-                }
-                set
-            } else {
-                // Metadata is from before rotation. ALL dirty blocks in
-                // metadata were pre-rotation. Only WAL entries identify
-                // post-rotation writes.
-                wal_entries
-                    .iter()
-                    .map(|e| e.block_index as usize)
-                    .filter(|&idx| idx < num_blocks)
-                    .collect()
-            };
-
+            let rotated = rotation_seq > 0;
+            let wal_marked: HashSet<usize> = wal_entries
+                .iter()
+                .map(|e| e.block_index as usize)
+                .filter(|&idx| idx < num_blocks)
+                .collect();
             let mut recovered = 0usize;
             let mut skipped = 0usize;
             for (idx, state) in state_map.iter_present() {
-                let is_dirty = state == SparseBlockState::DIRTY
-                    || state == SparseBlockState::SYNCING;
-                if is_dirty {
-                    if post_rotation_blocks.contains(&idx) {
-                        // Post-rotation write: active file is authoritative,
-                        // even if it contains all zeros (guest trim/write_zeroes).
-                        skipped += 1;
-                    } else {
-                        // Pre-rotation data: recover from flushing file.
+                use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
+                // The kernel decides: copy the block's bytes from the flushing file, or keep the active file's (a write after the rotation).
+                match recopy_verdict(crate::block::block_map::phase_of_raw(state), wal_marked.contains(&idx), rotated) {
+                    Recopy::Skip => continue,
+                    Recopy::KeepActive => skipped += 1,
+                    Recopy::CopyFromFlushing => {
                         let offset = idx as u64 * block_size as u64;
                         let valid_bytes = std::cmp::min(
                             block_size as u64,
@@ -279,23 +261,41 @@ impl WriteCache<Initializing> {
                             recovered += 1;
                         }
                     }
-                    // Convert SYNCING → DIRTY for subsequent processing.
-                    let _ = state_map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY);
                 }
+                // Convert SYNCING → DIRTY for subsequent processing.
+                let _ = state_map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY);
             }
             drop(flushing_file);
-            std::fs::remove_file(&flushing_path)?;
+            // The copies are in the page cache only. The flushing file is the only durable copy of those blocks until the active file is
+            // synced, so it goes only on the kernel's verdict (`flushing_file::unlink_verdict`): after the data-file sync, and with the
+            // directory synced after the unlink. A crash in between re-runs this recovery over the same file (idempotent).
+            let copied = recovered as u64;
+            let synced = if data_file.sync_all().is_ok() { copied } else { 0 };
+            match glidefs_kernels::flushing_file::unlink_verdict(0, 0, 0, copied, synced) {
+                glidefs_kernels::flushing_file::Unlink::Unlink => {
+                    std::fs::remove_file(&flushing_path)?;
+                    if let Ok(d) = std::fs::File::open(&config.cache_dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                _ => {
+                    warn!("recovery's copies are not synced: the flushing file stays until a sync covers them");
+                    recovery_copied = 1;
+                }
+            }
             info!(
                 recovered_blocks = recovered,
                 skipped_blocks = skipped,
-                post_rotation_blocks = post_rotation_blocks.len(),
+                post_rotation_blocks = wal_marked.len(),
                 "flush recovery complete"
             );
         } else {
             // No flushing file — convert any SYNCING → DIRTY from metadata.
             for (idx, state) in state_map.iter_present().collect::<Vec<_>>() {
                 if state == SparseBlockState::SYNCING {
-                    let _ = state_map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY);
+                    // `flushing_file::recovered_phase`: the `.meta` lists the block as in flight, so it is flushed again from the active file.
+                    let target = crate::block::block_map::raw_of_phase(recovered_phase(crate::block::block_map::phase_of_raw(state), false));
+                    let _ = state_map.cas(idx, SparseBlockState::SYNCING, target);
                 }
             }
         }
@@ -306,7 +306,8 @@ impl WriteCache<Initializing> {
         // go through S3, which is safe.
         for (idx, state) in state_map.iter_present().collect::<Vec<_>>() {
             if state == SparseBlockState::CLEAN {
-                let _ = state_map.cas(idx, SparseBlockState::CLEAN, SparseBlockState::NOT_PRESENT);
+                let target = crate::block::block_map::raw_of_phase(recovered_phase(crate::block::block_map::phase_of_raw(state), false));
+                let _ = state_map.cas(idx, SparseBlockState::CLEAN, target);
             }
         }
 
@@ -383,6 +384,8 @@ impl WriteCache<Initializing> {
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),
             checkpointed_epoch: AtomicU64::new(0),
+            copied_epoch: AtomicU64::new(recovery_copied),
+            synced_epoch: AtomicU64::new(0),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             ckpt_lock: parking_lot::Mutex::new(()),
@@ -410,11 +413,9 @@ impl WriteCache<Initializing> {
     /// What an earlier export left in `config`'s directory, and the kernel's verdict on opening a fresh cache over it.
     fn refuse_stale_state(config: &WriteCacheConfig) -> Result<(), CacheError> {
         use glidefs_kernels::flushing_file::{Fresh, MetaFact, Presence, fresh_open_verdict};
-        let wal_len = match std::fs::metadata(config.wal_path()) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(CacheError::Io(e)),
-        };
+        // The entries the WAL holds (not its length: the file may carry a header), counted by the replay itself; a WAL that cannot be read is
+        // a refusal.
+        let wal_entries = Wal::replay(&config.wal_path(), 0).map_err(CacheError::Io)?.len() as u64;
         let flushing = if config.flushing_path().exists() { Presence::Present } else { Presence::Absent };
         let meta = if !config.metadata_path().exists() {
             MetaFact::Absent
@@ -432,7 +433,7 @@ impl WriteCache<Initializing> {
                 Err(_) => MetaFact::Unreadable,
             }
         };
-        let (what, path) = match fresh_open_verdict(wal_len, meta, flushing) {
+        let (what, path) = match fresh_open_verdict(wal_entries, meta, flushing) {
             Fresh::Proceed => return Ok(()),
             Fresh::RefuseFlushing => ("flushing file", config.flushing_path()),
             Fresh::RefuseWal => ("WAL entries", config.wal_path()),
@@ -519,6 +520,8 @@ impl WriteCache<Initializing> {
             flushing_active: AtomicBool::new(false),
             evicted_epoch: AtomicU64::new(0),
             checkpointed_epoch: AtomicU64::new(0),
+            copied_epoch: AtomicU64::new(0),
+            synced_epoch: AtomicU64::new(0),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
             ckpt_lock: parking_lot::Mutex::new(()),
