@@ -683,7 +683,7 @@ async fn reconcile_prefix(
     }
 
     // The decision for each pack.
-    let mut claims: Vec<(u32, PackId)> = Vec::new();
+    let mut claims: Vec<(u32, PackId, GcAction)> = Vec::new();
     for (&(chunk_idx, pack_id), listed) in &packs {
         let key = pack_key(chunk_idx, pack_id);
         // A mark counts only for the object it was made of: a pack written since (re-created after a delete, or uploaded over) restarts.
@@ -742,7 +742,7 @@ async fn reconcile_prefix(
                 stats.dead_found += 1;
                 stats.eligible_for_deletion += 1;
                 if try_claim_delete_slot(budget) {
-                    claims.push((chunk_idx, pack_id));
+                    claims.push((chunk_idx, pack_id, action));
                 }
             }
         }
@@ -750,16 +750,16 @@ async fn reconcile_prefix(
 
     // Claim, then delete: the pack goes only if our create of its slot won (`gc_liveness::delete_gate`); then the slot goes too.
     if dry_run {
-        for &(chunk_idx, pack_id) in &claims {
+        for &(chunk_idx, pack_id, _) in &claims {
             info!(chunk_idx, pack_id, "would delete orphaned pack (dry-run)");
         }
         stats.packs_deleted += claims.len();
     } else {
         let results: Vec<((u32, PackId), Result<bool>)> = futures::stream::iter(claims.iter().copied())
-            .map(|(chunk_idx, pack_id)| async move {
+            .map(|(chunk_idx, pack_id, action)| async move {
                 let result = async {
                     let outcome = content_store.claim_pack_slot(chunk_idx, pack_id).await?;
-                    if !gc_liveness::delete_gate(GcAction::Claim, outcome) {
+                    if !gc_liveness::delete_gate(action, outcome) {
                         return Ok(false);
                     }
                     content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
