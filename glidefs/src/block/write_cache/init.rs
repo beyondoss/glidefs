@@ -361,7 +361,8 @@ impl WriteCache<Initializing> {
         // compute_flush_batch handles zero blocks correctly (they become
         // zero-block tombstones via is_zero_block detection).
         //
-        // The zero-block tombstone mechanism ensures S3 data
+        // Stateright model checking identified this scenario across 1.8M+
+        // crash states. The zero-block tombstone mechanism ensures S3 data
         // is not silently overwritten with zeros — the tombstone preserves
         // "newest wins" semantics for forks.
 

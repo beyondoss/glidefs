@@ -1607,8 +1607,8 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                     // writes). It returns the held gate; we submit WRITE_FIXED
                     // and forward the gate as keepalive so it outlives the
                     // kernel I/O (and `after_write`'s commit). Promote runs
-                    // BEFORE the kernel data write to keep the phase order
-                    // `Promote* → PwriteData → WalAppend →
+                    // BEFORE the kernel data write to satisfy the stateright
+                    // phase order `Promote* → PwriteData → WalAppend →
                     // TransitionDirty`; running it after WRITE_FIXED would
                     // re-copy stale flushing-file data over the new bytes.
                     match handler.zc_prepare_write(offset, u64::from(length), fua).await {
