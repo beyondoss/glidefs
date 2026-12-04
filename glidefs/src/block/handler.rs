@@ -22,6 +22,7 @@ use super::state::Active;
 use super::volume_manifest::VolumeManifest;
 use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
+use super::write_cache::ClaimSet;
 use bytes::{Bytes, BytesMut};
 use glidefs_kernels::backfill_kernel;
 use parking_lot::Mutex;
@@ -133,73 +134,6 @@ pub struct BlockDevice {
 /// Reject writes to new blocks when SSD utilization exceeds this ratio.
 /// Overwrites to already-present blocks are allowed (no new SSD space).
 const WRITE_REJECT_THRESHOLD: f64 = 0.95;
-
-/// The CLEAN blocks one write holds (NOT_PRESENT to CLEAN, taken before its data lands).
-///
-/// A CLEAN block means "claimed, data not committed": every later writer of it waits for the commit
-/// (`backfill_kernel::clean_wait`, no deadline). So a CLEAN block must never outlive the I/O that made it,
-/// and this is the only way the write paths make one: `claim` (a won `try_claim_block`) and `adopt` (a block
-/// `pre_write` or a zero-prior materialization left CLEAN). The fields are private; dropping the set gives
-/// the blocks back (CLEAN to NOT_PRESENT, a no-op for a block the commit made DIRTY) unless
-/// [`ClaimSet::settle`] was told by the completion kernel (`claim_kernel::zc_write_fate`) that the write
-/// committed. A set lives in the write's future, or in the ZC write's keepalive until `finalize` drops it
-/// on every outcome.
-///
-/// ```compile_fail,E0451
-/// // A claim set cannot be built from outside, nor can a block be pushed into it without `claim`/`adopt`.
-/// let _ = glidefs::block::handler::ClaimSet { blocks: Default::default() };
-/// ```
-#[must_use = "dropping a ClaimSet releases its blocks"]
-pub struct ClaimSet {
-    cache: Arc<WriteCache<Active>>,
-    blocks: smallvec::SmallVec<[usize; 8]>,
-    /// Set by `settle` when the write committed: the blocks are DIRTY and are not touched on drop.
-    committed: std::cell::Cell<bool>,
-}
-
-impl ClaimSet {
-    fn new(cache: &Arc<WriteCache<Active>>) -> Self {
-        Self {
-            cache: Arc::clone(cache),
-            blocks: smallvec::SmallVec::new(),
-            committed: std::cell::Cell::new(false),
-        }
-    }
-
-    /// Win `idx` (NOT_PRESENT to CLEAN) for this write, or lose it.
-    fn claim(&mut self, idx: usize) -> bool {
-        let won = self.cache.try_claim_block(idx);
-        if won {
-            self.blocks.push(idx);
-        }
-        won
-    }
-
-    /// Take over a CLEAN this write left or found itself holding.
-    fn adopt(&mut self, idx: usize) {
-        self.blocks.push(idx);
-    }
-
-    fn adopt_all(&mut self, blocks: impl IntoIterator<Item = usize>) {
-        self.blocks.extend(blocks);
-    }
-
-    /// The write ended with `result` (the guest-visible result): the blocks stay only if it committed.
-    pub fn settle(&self, result: i32) {
-        use glidefs_kernels::claim_kernel::{Fate, zc_write_fate};
-        self.committed.set(zc_write_fate(result) == Fate::Keep);
-    }
-}
-
-impl Drop for ClaimSet {
-    fn drop(&mut self) {
-        if !self.committed.get() {
-            for &i in &self.blocks {
-                self.cache.unclaim_block(i);
-            }
-        }
-    }
-}
 
 /// What a ZC write holds from `pre_write` to the end of its I/O: its claims, then the rotation gate (the
 /// claims are given back first, under the gate). It rides in the inflight slot's keepalive and drops at
@@ -630,7 +564,7 @@ impl BlockHandler {
             // bytes (both found by the stateright faithful model). Losers
             // skip: their caller's promote/CLEAN-wait orders them behind
             // this materialization.
-            let Some(claim) = self.cache.claim_block_for_materialization(idx) else {
+            let Some(claim) = self.cache.claim_block_for_materialization(idx, claims) else {
                 continue;
             };
             // Fetch prior data from S3 while holding the claim.
@@ -664,8 +598,7 @@ impl BlockHandler {
             // `claim` frees the promote claim: CLEAN + free claim = zeros
             // are the block's legitimate content.
             if block_data.iter().all(|&b| b == 0) {
-                // The block stays CLEAN for the caller's write: the set gives it back if that write fails.
-                claims.adopt(idx);
+                // The block stays CLEAN for the caller's write: `claims` holds it and gives it back if that write fails.
                 drop(claim);
                 continue;
             }
@@ -852,7 +785,7 @@ impl BlockHandler {
                     // faithful model.)
                     // The set gives the block back on an error return or a dropped future; after the write
                     // it is DIRTY and the release is a no-op.
-                    let mut claims = ClaimSet::new(&self.cache);
+                    let mut claims = self.cache.claim_set();
                     if !claims.claim(idx) {
                         continue 'block_retry;
                     }
@@ -888,7 +821,8 @@ impl BlockHandler {
                 // guest-write promotes park on CLEAN instead of racing our
                 // merged pwrite (both found by the stateright faithful
                 // model).
-                let Some(claim) = self.cache.claim_block_for_materialization(idx) else {
+                let mut claims = self.cache.claim_set();
+                let Some(claim) = self.cache.claim_block_for_materialization(idx, &mut claims) else {
                     // Another writer/materializer owns it. Re-enter outer
                     // match to wait for their write to complete.
                     continue 'block_retry;
@@ -1290,7 +1224,7 @@ impl BlockHandler {
             return Ok(());
         }
 
-        let mut claims = ClaimSet::new(&self.cache);
+        let mut claims = self.cache.claim_set();
         self.backfill_blocks_in_range(offset, u64::from(length), &mut claims).await?;
         self.cache.zero_range(offset, u64::from(length))?;
         claims.settle(0);
@@ -1338,7 +1272,7 @@ impl BlockHandler {
             return Ok(());
         }
 
-        let mut claims = ClaimSet::new(&self.cache);
+        let mut claims = self.cache.claim_set();
         self.backfill_blocks_in_range(offset, u64::from(length), &mut claims).await?;
         self.cache.zero_range(offset, u64::from(length))?;
         claims.settle(0);
@@ -1479,7 +1413,7 @@ impl BlockHandler {
             return Some(Err(CommandError::InvalidArgument));
         }
         if length == 0 {
-            return Some(Ok(ClaimSet::new(&self.cache)));
+            return Some(Ok(self.cache.claim_set()));
         }
         let util = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed));
         #[allow(clippy::cast_possible_truncation)]
@@ -1499,7 +1433,7 @@ impl BlockHandler {
         // set's Drop): a later block that forces the deferred fallback, and a `pre_write` that
         // fails, must not leave a block CLEAN, or siblings park on our abandoned claim. On success
         // the set goes to the caller, which keeps it until the write's I/O ends.
-        let mut claimed = ClaimSet::new(&self.cache);
+        let mut claimed = self.cache.claim_set();
         for block in start_block..=end_block {
             #[allow(clippy::cast_possible_truncation)]
             let idx = block as usize;
@@ -1540,11 +1474,8 @@ impl BlockHandler {
         // On failure the set drops here and releases every claim; on success it is handed on.
         Some(
             self.cache
-                .pre_write(offset, length)
-                .map(|made_clean| {
-                    claimed.adopt_all(made_clean);
-                    claimed
-                })
+                .pre_write(offset, length, &mut claimed)
+                .map(|()| claimed)
                 .map_err(CommandError::from),
         )
     }
@@ -1571,7 +1502,7 @@ impl BlockHandler {
     /// present and clears CRC32. Call BEFORE the data write.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub async fn pre_write(&self, offset: u64, length: u64) -> CommandResult<ClaimSet> {
-        let mut claims = ClaimSet::new(&self.cache);
+        let mut claims = self.cache.claim_set();
         if self.is_readonly() {
             return Err(CommandError::ReadOnly);
         }
@@ -1594,7 +1525,7 @@ impl BlockHandler {
         // Backfill NOT_PRESENT blocks before the io_uring pwrite lands.
         // Phase 2 (pwrite_and_commit) is synchronous and can't fetch from S3.
         self.backfill_blocks_in_range(offset, length, &mut claims).await?;
-        claims.adopt_all(self.cache.pre_write(offset, length)?);
+        self.cache.pre_write(offset, length, &mut claims)?;
 
         // Guard against a flush completing between backfill and
         // pwrite_and_commit. If any block was SYNCING during backfill
@@ -1618,7 +1549,7 @@ impl BlockHandler {
                         &mut claims,
                     )
                     .await?;
-                    claims.adopt_all(self.cache.pre_write(block * block_size, block_size)?);
+                    self.cache.pre_write(block * block_size, block_size, &mut claims)?;
                 }
             }
         }
@@ -2101,18 +2032,18 @@ pub(crate) mod tests {
     async fn dv9_claimed_blocks_are_released_unless_the_write_commits() {
         let (handler, _temp) = test_handler().await;
         {
-            let mut claims = ClaimSet::new(&handler.cache);
+            let mut claims = handler.cache.claim_set();
             assert!(claims.claim(3));
             assert!(handler.cache.block_state(3).is_clean());
             // dropped: a failed `pre_write`, a failed ZC write, or a later block forcing the deferred path
         }
         assert!(!handler.cache.block_state(3).is_clean(), "a dropped set leaves no block CLEAN");
-        let mut claims = ClaimSet::new(&handler.cache);
+        let mut claims = handler.cache.claim_set();
         assert!(claims.claim(4));
         claims.settle(4096);
         drop(claims);
         assert!(handler.cache.block_state(4).is_clean(), "a committed write's claim is not released");
-        let mut claims = ClaimSet::new(&handler.cache);
+        let mut claims = handler.cache.claim_set();
         assert!(claims.claim(5));
         claims.settle(-5);
         drop(claims);

@@ -181,7 +181,7 @@ A completion the guest sees comes from `glidefs_kernels::completion_kernel`, nev
 
 ### CLEAN claims of a ZC write
 
-`pre_write` makes the blocks a write covers CLEAN before the kernel moves the data; the commit in `after_write` makes them DIRTY. The blocks a write made CLEAN live in a `handler::ClaimSet` that travels with the rotation gate in the inflight slot's keepalive (`ZcWriteHold`); `after_write` settles it with the write's result (`claim_kernel::zc_write_fate`) and `finalize` drops it on every outcome, which gives the blocks of a failed write back (CLEAN to NOT_PRESENT). Otherwise a failed write would leave its block CLEAN and every later writer of it would wait for a commit that never comes.
+`pre_write` makes the blocks a write covers CLEAN before the kernel moves the data; the commit in `after_write` makes them DIRTY. The blocks a write made CLEAN live in a `write_cache::claim::ClaimSet` (the only way to make one) that travels with the rotation gate in the inflight slot's keepalive (`ZcWriteHold`); `after_write` settles it with the write's result (`claim_kernel::zc_write_fate`) and `finalize` drops it on every outcome, which gives the blocks of a failed write back (CLEAN to NOT_PRESENT). Otherwise a failed write would leave its block CLEAN and every later writer of it would wait for a commit that never comes.
 
 ### Recovery binding
 

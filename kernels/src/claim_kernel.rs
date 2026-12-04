@@ -12,7 +12,17 @@
 //! it is live, and that ends with a result (`E-ublk`: the device completes or aborts every I/O; `E-S3`: every store request returns or times out,
 //! so a fetch under a claim ends with a result or an error) after which the block is not `Clean`.
 //!
-//! Mutation (`scripts/verify-kernels.sh --features mut_dv14_today` must go red): a failed write keeps its claims.
+//! * [`cache_write_fate`]: the same for a cache write or zeroing (`WriteCache::write`, `zero_range`): its claims are kept only when it moved
+//!   every byte it was asked to and committed (DV-15).
+//! * [`release_verdict`]: a release gives a block back only when the set's owner id is the block's live owner, so a claim whose block was stolen,
+//!   flushed and re-claimed never knocks the later claim back (`ClaimSet`'s drop; owner ids are recorded with the NOT_PRESENT to CLEAN CAS).
+//!
+//! Premises of the liveness theorem (environment and language, not claims about our code): E-ublk, E-S3, and that a panic unwinds (`Drop` runs)
+//! or, under `panic = abort`, ends the process, whose restart loads no CLEAN block (`SparseStateMap::restore`). That a CLEAN block exists only in
+//! a `ClaimSet` is the type fact `write_cache::claim` states with registered compile_fail doctests.
+//!
+//! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv14_today` (a failed ZC write keeps its claims), `mut_dv15_today` (a
+//! failed cache write keeps its claims), `mut_release_ignores_token` (a release gives back whatever CLEAN is there).
 
 #[cfg(verus_only)]
 use crate::flush_kernel::{Event, Phase, step_spec};
@@ -76,6 +86,92 @@ pub proof fn thm_a_clean_block_is_resolved_when_its_io_ends(result: i32)
     ensures
         phase_after(result) != Phase::Clean,
         crate::backfill_kernel::clean_wait_spec(phase_after(result) == Phase::Clean) == crate::backfill_kernel::Wait::Proceed,
+{
+}
+
+// ---- a cache write or zeroing (DV-15) ----
+
+pub open spec fn cache_write_fate_spec(written: u64, requested: u64) -> Fate {
+    if written == requested { Fate::Keep } else { Fate::Release }
+}
+
+/// `written` of `requested` bytes landed and were committed (0 when the write failed).
+#[cfg(not(feature = "mut_dv15_today"))]
+pub fn cache_write_fate(written: u64, requested: u64) -> (f: Fate)
+    ensures
+        f == cache_write_fate_spec(written, requested),
+        written != requested ==> f is Release,
+{
+    if written == requested { Fate::Keep } else { Fate::Release }
+}
+
+/// Mutation (today's `write.rs` `write`/`zero_range`: a failed pwrite or commit returns with the CLEANs it made): the claims are always kept.
+#[cfg(feature = "mut_dv15_today")]
+pub fn cache_write_fate(written: u64, requested: u64) -> (f: Fate)
+    ensures
+        f == cache_write_fate_spec(written, requested),
+        written != requested ==> f is Release,
+{
+    Fate::Keep
+}
+
+pub open spec fn phase_after_cache_write(written: u64, requested: u64) -> Phase {
+    match cache_write_fate_spec(written, requested) {
+        Fate::Keep => step_spec(Phase::Clean, Event::Write),
+        Fate::Release => step_spec(Phase::Clean, Event::Drop),
+    }
+}
+
+pub proof fn thm_a_cache_write_never_leaves_its_block_clean(written: u64, requested: u64)
+    ensures
+        phase_after_cache_write(written, requested) != Phase::Clean,
+        written != requested ==> phase_after_cache_write(written, requested) == Phase::NotPresent,
+        // Liveness partner: a write that moved every byte keeps its (now DIRTY) blocks.
+        written == requested ==> phase_after_cache_write(written, requested) == Phase::Dirty,
+{
+}
+
+// ---- who may give a CLEAN block back ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release {
+    Yes,
+    No,
+}
+
+pub open spec fn release_verdict_spec(live: Option<u64>, mine: u64) -> Release {
+    if live == Some(mine) { Release::Yes } else { Release::No }
+}
+
+/// `live`: the block's current owner id (none if no claim set owns its CLEAN); `mine`: the owner id this set recorded when it made the block
+/// CLEAN. A block is given back only by the claim that made it.
+#[cfg(not(feature = "mut_release_ignores_token"))]
+pub fn release_verdict(live: Option<u64>, mine: u64) -> (r: Release)
+    ensures
+        r == release_verdict_spec(live, mine),
+        r is Yes ==> live == Some(mine),
+{
+    match live {
+        Some(l) => if l == mine { Release::Yes } else { Release::No },
+        None => Release::No,
+    }
+}
+
+/// Mutation (a release without the claim's token): whatever CLEAN is there is given back.
+#[cfg(feature = "mut_release_ignores_token")]
+pub fn release_verdict(live: Option<u64>, mine: u64) -> (r: Release)
+    ensures
+        r == release_verdict_spec(live, mine),
+        r is Yes ==> live == Some(mine),
+{
+    Release::Yes
+}
+
+pub proof fn thm_a_release_gives_back_only_its_own_claim(live: Option<u64>, mine: u64)
+    ensures
+        release_verdict_spec(live, mine) == Release::Yes ==> live == Some(mine),
+        // Liveness partner: the claim that still owns its CLEAN gives it back.
+        live == Some(mine) ==> release_verdict_spec(live, mine) == Release::Yes,
 {
 }
 

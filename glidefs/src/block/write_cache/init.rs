@@ -37,12 +37,6 @@ impl WriteCache<Initializing> {
         let num_blocks = config.num_blocks();
         let (state_map, persisted_max_seq, rotation_seq) =
             CacheInner::load_metadata(&config)?;
-        // A restart ends every I/O that held a CLEAN claim (a ZC write in flight, a backfill): give those blocks
-        // back, or their writers would wait for a commit that can never come (`backfill_kernel::clean_wait`).
-        let restart_released = state_map.drop_all_clean();
-        if restart_released > 0 {
-            info!(blocks = restart_released, "released CLEAN claims left by the previous process");
-        }
         let present_count = state_map.count_present();
 
         let wal_path = config.wal_path();
@@ -92,9 +86,7 @@ impl WriteCache<Initializing> {
             if block_index < num_blocks {
                 let old = state_map.get(block_index);
                 if old != SparseBlockState::DIRTY {
-                    // Ensure block is present first (allocates page if needed)
-                    state_map.set_present(block_index);
-                    // Transition to Dirty from whatever current state is
+                    // Transition to Dirty from whatever current state is (NOT_PRESENT included: no CLEAN on the way)
                     let current = state_map.get(block_index);
                     if current != SparseBlockState::DIRTY {
                         let _ = state_map.cas(block_index, current, SparseBlockState::DIRTY);
@@ -350,6 +342,8 @@ impl WriteCache<Initializing> {
             flushing_file: parking_lot::Mutex::new(None),
             state_map,
             promote_claim: super::inner::PromoteClaimBitmap::new(),
+            clean_owners: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            next_owner: AtomicU64::new(1),
             num_blocks,
             dirty_block_count: AtomicU64::new(counts.dirty),
             syncing_block_count: AtomicU64::new(counts.syncing),
@@ -451,6 +445,8 @@ impl WriteCache<Initializing> {
             flushing_file: parking_lot::Mutex::new(None),
             state_map,
             promote_claim: super::inner::PromoteClaimBitmap::new(),
+            clean_owners: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            next_owner: AtomicU64::new(1),
             num_blocks,
             dirty_block_count: AtomicU64::new(0),
             syncing_block_count: AtomicU64::new(0),

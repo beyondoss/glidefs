@@ -110,3 +110,19 @@ fn dv14_a_failed_zc_write_gives_its_claims_back() {
     assert_eq!(zc_write_fate(-28), Fate::Release);
     assert_eq!(zc_write_fate(4096), Fate::Keep);
 }
+
+#[test]
+fn dv15_a_failed_cache_write_gives_its_claims_back() {
+    use glidefs_kernels::claim_kernel::{Fate, cache_write_fate};
+    assert_eq!(cache_write_fate(0, 4096), Fate::Release);
+    assert_eq!(cache_write_fate(512, 4096), Fate::Release);
+    assert_eq!(cache_write_fate(4096, 4096), Fate::Keep);
+}
+
+#[test]
+fn a_release_gives_back_only_its_own_claim() {
+    use glidefs_kernels::claim_kernel::{Release, release_verdict};
+    assert_eq!(release_verdict(Some(7), 7), Release::Yes);
+    assert_eq!(release_verdict(Some(8), 7), Release::No);
+    assert_eq!(release_verdict(None, 7), Release::No);
+}

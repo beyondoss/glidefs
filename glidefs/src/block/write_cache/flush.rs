@@ -420,7 +420,7 @@ impl WriteCache<Active> {
             }
             let old = self.inner.state_map.get(idx);
             if old != SparseBlockState::DIRTY {
-                self.inner.state_map.set_present(idx);
+                // To DIRTY from whatever the block is (a restart-time replay: no CLEAN is made on the way).
                 let current = self.inner.state_map.get(idx);
                 if current != SparseBlockState::DIRTY
                     && self
@@ -558,43 +558,6 @@ impl WriteCache<Active> {
         self.inner.is_present(block_idx)
     }
 
-    /// Try to claim a NOT_PRESENT block (CAS NOT_PRESENT → CLEAN).
-    /// Returns true if this call won the transition, false if already
-    /// present OR if the block's promote claim is currently held.
-    ///
-    /// The CAS is linearized THROUGH the promote claim: a promote holder
-    /// captures the block state, preads the flushing file, and pwrites the
-    /// copy into the active file — if a writer could claim the state
-    /// (NP→CLEAN) and land guest data between that capture and the pwrite,
-    /// the promote's stale flushing-file copy would clobber the committed
-    /// newer write (the promote-side CAS "fails harmlessly", but its pwrite
-    /// has already landed — found by the stateright faithful model). Taking
-    /// the promote claim for the duration of the CAS makes "who materializes
-    /// this block" a single linearization point: a promoter in flight ⇒ the
-    /// claim fails and the caller waits/retries; a won claim ⇒ no promoter
-    /// can start (promote re-reads state under its claim and CLEAN is not
-    /// promotable).
-    #[inline]
-    pub fn try_claim_block(&self, block_idx: usize) -> bool {
-        let Some(token) = self.inner.promote_claim.try_claim_promote(block_idx) else {
-            return false;
-        };
-        let won = self.inner.try_set_present(block_idx);
-        self.inner.promote_claim.release_token(block_idx, token);
-        won
-    }
-
-    /// Revert a claim taken by [`try_claim_block`] (CAS CLEAN → NOT_PRESENT).
-    ///
-    /// For the claim-first backfill error path: a claimed block whose S3
-    /// fetch failed must not stay CLEAN — sibling writers park on the
-    /// CLEAN-wait expecting a CLEAN→DIRTY transition that would never come.
-    /// Returns true if this call performed the transition.
-    #[inline]
-    pub fn unclaim_block(&self, block_idx: usize) -> bool {
-        self.inner.state_map.drop_clean(block_idx)
-    }
-
     /// Claim a NOT_PRESENT block for MATERIALIZATION (S3 backfill), holding
     /// the block's promote claim until the returned guard drops.
     ///
@@ -620,13 +583,21 @@ impl WriteCache<Active> {
     pub fn claim_block_for_materialization(
         &self,
         block_idx: usize,
+        claims: &mut super::claim::ClaimSet,
     ) -> Option<MaterializationClaim<'_>> {
-        let token = self.inner.promote_claim.try_claim_token(block_idx)?;
-        if !self.inner.try_set_present(block_idx) {
-            self.inner.promote_claim.release_token(block_idx, token);
-            return None;
-        }
+        // The CLEAN goes into `claims`, which gives it back (owner-checked) if the write that holds it ends
+        // without committing, whatever happens to this guard.
+        let token = claims.claim_materialization(block_idx)?;
         Some(MaterializationClaim { cache_inner: &self.inner, block_idx, token })
+    }
+
+    /// Test helper: a materialization claim whose CLEAN is never given back.
+    #[cfg(test)]
+    pub(crate) fn claim_block_for_materialization_leaked(&self, block_idx: usize) -> Option<MaterializationClaim<'_>> {
+        let mut claims = self.claim_set();
+        let claim = self.claim_block_for_materialization(block_idx, &mut claims);
+        std::mem::forget(claims);
+        claim
     }
 }
 

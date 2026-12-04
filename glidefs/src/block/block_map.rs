@@ -466,9 +466,27 @@ impl SparseStateMap {
     ///
     /// Idempotent: no-op if the block is already present.
     /// Allocates the page if needed.
+    #[cfg(test)]
     #[inline]
     pub fn set_present(&self, idx: usize) {
         self.try_set_present(idx);
+    }
+
+    /// Test helper: [`Self::try_set_present_with`] without a capability.
+    #[cfg(test)]
+    #[inline]
+    pub fn try_set_present(&self, idx: usize) -> bool {
+        self.try_set_present_with(idx, &crate::block::write_cache::ClaimCap::for_tests())
+    }
+
+    /// Load one persisted block state from NOT_PRESENT. A CLEAN block is a claim of an I/O that did not survive
+    /// the restart, so it loads as NOT_PRESENT (`flush_kernel::Event::Drop`): the map never gets a CLEAN from
+    /// a load. Ignores a CAS that fails (the block already has a state).
+    pub fn restore(&self, idx: usize, state: u8) {
+        if state == SparseBlockState::CLEAN {
+            return;
+        }
+        let _ = self.cas(idx, SparseBlockState::NOT_PRESENT, state);
     }
 
     /// Try to claim a NOT_PRESENT block (CAS NOT_PRESENT → CLEAN).
@@ -476,8 +494,11 @@ impl SparseStateMap {
     /// Returns `true` if this call transitioned the block from NOT_PRESENT
     /// to CLEAN (caller "won" the claim). Returns `false` if the block was
     /// already present (CLEAN, DIRTY, or SYNCING).
+    ///
+    /// The capability proves the caller holds a `ClaimSet` (the only way to make a block CLEAN): it cannot be
+    /// constructed outside `write_cache::claim`.
     #[inline]
-    pub fn try_set_present(&self, idx: usize) -> bool {
+    pub fn try_set_present_with(&self, idx: usize, _cap: &crate::block::write_cache::ClaimCap) -> bool {
         let (page_idx, byte_idx, shift) = Self::split_index(idx);
         let page = self.ensure_page(page_idx);
         let mask = 0x3u8 << shift;
@@ -502,6 +523,11 @@ impl SparseStateMap {
     /// If the page doesn't exist, the current state is NOT_PRESENT.
     #[inline]
     pub fn cas(&self, idx: usize, expected: u8, new: u8) -> Result<u8, u8> {
+        // Nothing but `try_set_present_with` makes a block CLEAN: this refuses it (tests build raw maps).
+        #[cfg(not(test))]
+        if new == SparseBlockState::CLEAN {
+            return Err(expected);
+        }
         let (page_idx, byte_idx, shift) = Self::split_index(idx);
         let mask = 0x3u8 << shift;
 
@@ -671,13 +697,6 @@ impl SparseStateMap {
     pub fn drop_clean(&self, idx: usize) -> bool {
         self.cas(idx, SparseBlockState::CLEAN, block_phase::next(SparseBlockState::CLEAN, Event::Drop))
             .is_ok()
-    }
-
-    /// Give back every CLEAN block (a restart: no I/O that claimed one survives it, and a CLEAN block is equal to the store, so reads go
-    /// there). Returns how many.
-    pub fn drop_all_clean(&self) -> usize {
-        let clean: Vec<usize> = self.iter_with_state(SparseBlockState::CLEAN).collect();
-        clean.into_iter().filter(|&i| self.drop_clean(i)).count()
     }
 
     /// A flush failed and this claimed block's data was copied back to the active file: SYNCING → DIRTY (`flush_kernel::Event::Requeue`).
