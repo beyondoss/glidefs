@@ -248,18 +248,31 @@ impl WriteCache<Active> {
         //
         // By setting present first, prefetch's CAS will fail if we've
         // claimed the block, or our pwrite will overwrite their stale data.
+        //
+        // The CLEANs this makes are held by a `ClaimSet` until the write commits (the blocks are DIRTY): a
+        // write that fails after them gives them back (`claim_kernel::cache_write_fate`), or every later
+        // writer of those blocks would wait for a commit that never comes.
+        let mut claims: Option<super::claim::ClaimSet> = None;
         for block in start_block..=end_block {
             let idx = block as usize;
-            if idx < self.inner.num_blocks {
-                self.inner.set_present(idx);
+            if idx < self.inner.num_blocks && !self.inner.is_present(idx) {
+                claims
+                    .get_or_insert_with(|| self.claim_set())
+                    .mark_present(idx);
             }
         }
 
-        df.write_all_at(data, offset)?;
-
-        self.inner.capture_page_crcs(offset, data);
-
-        self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+        let outcome = (|| -> Result<(), CacheError> {
+            df.write_all_at(data, offset)?;
+            self.inner.capture_page_crcs(offset, data);
+            self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+            Ok(())
+        })();
+        if let Some(claims) = &claims {
+            let requested = data.len() as u64;
+            claims.settle_written(if outcome.is_ok() { requested } else { 0 }, requested);
+        }
+        outcome?;
 
         drop(df);
 
@@ -308,14 +321,18 @@ impl WriteCache<Active> {
         // Mark blocks present AFTER promote but BEFORE zero write.
         // Same invariant as write() — prevents prefetch race where prefetch
         // could overwrite our zeros with stale S3 data.
+        let mut claims: Option<super::claim::ClaimSet> = None;
         for block in start_block..=end_block {
             let idx = block as usize;
-            if idx < self.inner.num_blocks {
-                self.inner.set_present(idx);
+            if idx < self.inner.num_blocks && !self.inner.is_present(idx) {
+                claims
+                    .get_or_insert_with(|| self.claim_set())
+                    .mark_present(idx);
             }
         }
 
-        // Zero the file range (after claiming blocks via set_present)
+        // Zero the file range (after claiming blocks), then mark dirty; a failure gives the CLEANs back.
+        let outcome = (|| -> Result<(), CacheError> {
         #[cfg(target_os = "linux")]
         {
             let fd = df.as_raw_fd();
@@ -354,6 +371,12 @@ impl WriteCache<Active> {
         self.inner.capture_zero_page_crcs(offset, len);
 
         self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+        Ok(())
+        })();
+        if let Some(claims) = &claims {
+            claims.settle_written(if outcome.is_ok() { len } else { 0 }, len);
+        }
+        outcome?;
 
         drop(df);
 
@@ -415,11 +438,16 @@ impl WriteCache<Active> {
     /// invariant explanation.
     ///
     /// After pre_write, call `pwrite_and_commit()` to write data and mark
-    /// dirty under one lock. If the data write fails, the pre_write changes
-    /// are harmless: blocks are marked present (not dirty) — recovery handles
-    /// this.
+    /// dirty under one lock. The blocks this call makes CLEAN go into `claims`:
+    /// if the data write fails they are given back (CLEAN to NOT_PRESENT), or
+    /// writers park on the CLEAN-wait forever (`claim::ClaimSet`).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pre_write(&self, offset: u64, len: u64) -> Result<(), CacheError> {
+    pub fn pre_write(
+        &self,
+        offset: u64,
+        len: u64,
+        claims: &mut super::claim::ClaimSet,
+    ) -> Result<(), CacheError> {
         let end = offset.checked_add(len).ok_or_else(|| {
             CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
         })?;
@@ -437,10 +465,11 @@ impl WriteCache<Active> {
         let start_block = offset / block_size;
         let end_block = (end - 1) / block_size;
 
+        // The blocks this call makes CLEAN go into `claims`: the caller owns them until its data write lands.
         for block in start_block..=end_block {
             let idx = block as usize;
             if idx < self.inner.num_blocks {
-                self.inner.set_present(idx);
+                claims.mark_present(idx);
             }
         }
 

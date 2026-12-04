@@ -1262,21 +1262,32 @@ impl ExportRouter {
             let expected_etag = cache.inner.manifest_etag.lock().clone();
             let d = crate::block::fence::attach_seize(stored_gen, stored_lease, my_gen, my_lease, expected_etag.is_some());
             if d.fence == Fence::Reject {
+                // A refusal installs nothing: the cache keeps the token it held.
                 return Ok(Fence::Reject);
             }
             let (effective_gen, effective_lease) = (d.holder_generation, d.holder_lease_revision);
-            *cache.inner.current_generation.lock() = effective_gen;
-            *cache.inner.current_lease_revision.lock() = effective_lease;
 
-            // No seize needed: an equal-token re-attach (which includes a fully non-participating 0/0 caller) doesn't change the stored value.
+            // The token is installed in the cache (and the fenced latch cleared) only after the proven kernel says so
+            // (`fence_kernel::attach_install`): a grant with nothing to stamp (an equal-token re-attach, which includes a fully
+            // non-participating 0/0 caller), or one whose stamp won its `If-Match` CAS. A lost or failed CAS installs nothing.
+            let install = |put_won: bool| {
+                if crate::block::fence::attach_install(d.fence, d.seize, put_won) {
+                    *cache.inner.current_generation.lock() = effective_gen;
+                    *cache.inner.current_lease_revision.lock() = effective_lease;
+                    cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
+                }
+            };
             if !d.seize {
+                install(false);
                 return Ok(Fence::Grant);
             }
 
-            // Seize: stamp the new token into the manifest via the existing
-            // If-Match CAS so an older incumbent's next sync is rejected.
+            // Seize: stamp the new token into the manifest via the existing If-Match CAS so an older incumbent's next sync is rejected. The
+            // stamp is a PUT, so it holds the flush gate (a predecessor whose gate is cut issues none); it waits at a frozen gate. The in-memory
+            // manifest takes the token only after the PUT won.
+            let _put = cache.inner.flush_gate.admit().await;
             let bytes = {
-                let mut m = volume_manifest.write();
+                let mut m = volume_manifest.read().clone();
                 m.generation = effective_gen;
                 m.lease_revision = effective_lease;
                 m.serialize()
@@ -1293,7 +1304,13 @@ impl ExportRouter {
             };
             match stamped {
                 Ok(new_etag) => {
+                    {
+                        let mut m = volume_manifest.write();
+                        m.generation = effective_gen;
+                        m.lease_revision = effective_lease;
+                    }
                     *cache.inner.manifest_etag.lock() = new_etag;
+                    install(true);
                     info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
                     return Ok(Fence::Grant);
                 }

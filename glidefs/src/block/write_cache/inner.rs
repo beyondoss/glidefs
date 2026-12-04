@@ -571,6 +571,13 @@ pub(crate) struct CacheInner {
     /// can still race through (see `pf02_eviction_during_promote_read`).
     pub(super) promote_claim: PromoteClaimBitmap,
 
+    /// Who owns each CLEAN block a `ClaimSet` made: block -> owner id, set in the same critical section as the
+    /// NOT_PRESENT to CLEAN CAS. A release carries its owner id and gives the block back only if it is still
+    /// the live owner (`claim_kernel::release_verdict`), so a claim whose block was stolen, flushed and
+    /// re-claimed by someone else never knocks the later claim back.
+    pub(super) clean_owners: parking_lot::Mutex<std::collections::HashMap<usize, u64>>,
+    pub(super) next_owner: AtomicU64,
+
     /// Number of blocks (for bounds checking)
     pub(super) num_blocks: usize,
 
@@ -670,6 +677,11 @@ pub(crate) struct CacheInner {
     /// stops. Self-contained so the cache fences itself without reaching for the
     /// handler/router.
     pub(crate) fenced: AtomicBool,
+
+    /// The flush gate (`handoff::gate`, the proven `handoff_phase` kernel): every path that PUTs to the store (`flush_dirty_inner`, the snapshot
+    /// and drain passes, `sync_manifest`, the attach stamp) holds a guard from it. The predecessor freezes it when a handoff starts and cuts it
+    /// before PREDS_DEAD, so it issues no PUT once the successor may replay. A successor's starts frozen (passive) until its takeover is done.
+    pub(crate) flush_gate: crate::handoff::gate::WriteGate,
 
     /// Per-page CRC32C checksums captured at pwrite time from the guest's write
     /// buffer. One entry per block, value is per-page CRC array. Upsert via
@@ -940,6 +952,12 @@ impl CacheInner {
         self.data_file.read_arc()
     }
 
+    /// Whether a zero-copy write (or a rotation) holds the data file's rotation gate now: the handoff cut counts it as one more write in flight.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) fn zc_busy(&self) -> bool {
+        self.data_file.try_write().is_none()
+    }
+
     /// Non-blocking variant: returns `None` if `data_file.write()` is
     /// held or queued (task-fair `parking_lot` would block a `read_arc`
     /// here). Used by the ZC dispatch inline fast path.
@@ -1140,25 +1158,32 @@ impl CacheInner {
     /// — the steady-state overwrite path (block already present) stays
     /// lock-free.
     #[inline]
-    pub(super) fn set_present(&self, block_num: usize) {
-        if block_num >= self.num_blocks {
-            return;
-        }
-        if self.state_map.is_present(block_num) {
-            return;
-        }
-        self.promote_claim.invalidate(block_num);
-        self.state_map.set_present(block_num);
-    }
-
-    /// Try to claim a NOT_PRESENT block (CAS NOT_PRESENT → CLEAN).
-    /// Returns true if this call won the transition.
-    #[inline]
-    pub(super) fn try_set_present(&self, block_num: usize) -> bool {
+    #[cfg(test)]
+    pub(super) fn set_present(&self, block_num: usize) -> bool {
         if block_num >= self.num_blocks {
             return false;
         }
+        if self.state_map.is_present(block_num) {
+            return false;
+        }
+        self.promote_claim.invalidate(block_num);
         self.state_map.try_set_present(block_num)
+    }
+
+    /// NOT_PRESENT to CLEAN for `block_num`, owned by the caller's `ClaimSet` (the capability proves it):
+    /// the CAS and the owner record are one critical section. Returns the owner id when this call won.
+    #[inline]
+    pub(super) fn make_clean(&self, block_num: usize, cap: &super::claim::ClaimCap) -> Option<u64> {
+        if block_num >= self.num_blocks {
+            return None;
+        }
+        let mut owners = self.clean_owners.lock();
+        if !self.state_map.try_set_present_with(block_num, cap) {
+            return None;
+        }
+        let owner = self.next_owner.fetch_add(1, Ordering::Relaxed);
+        owners.insert(block_num, owner);
+        Some(owner)
     }
 
     /// Test-only: block the calling (blocking-pool) thread at a sync point.
@@ -1834,12 +1859,10 @@ impl CacheInner {
 
             // SYNCING→DIRTY conversion is deferred to init.rs so crash recovery can use the SYNCING state to identify
             // pre-rotation blocks whose data is in the flushing file.
-            // Populate state_map: first set_present (0->1), then CAS to target state
+            // Populate state_map from NOT_PRESENT straight to the target state. A CLEAN block is a claim of an I/O
+            // that did not survive the restart, so it loads as NOT_PRESENT (`restore` gives it back).
             // Ignore budget errors during load (no budget set yet).
-            state_map.set_present(idx);
-            if state != SparseBlockState::CLEAN {
-                let _ = state_map.cas(idx, SparseBlockState::CLEAN, state);
-            }
+            state_map.restore(idx, state);
         }
 
         // Trailing fields: max_sequence + rotation_seq

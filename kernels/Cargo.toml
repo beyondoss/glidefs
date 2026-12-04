@@ -119,6 +119,69 @@ mut_s9_live_by_delta = []
 mut_purge_prefix_unchecked = []
 # No base is accepted (the liveness partner): Verus red on `purge_tally::purge_prefix`.
 mut_purge_prefix_refuses_all = []
+# A short chunk counts as moved in full: Verus red on `completion_kernel::on_chunk`; glidefs `completion_kernel` test `a_short_chunk_is_not_success`.
+mut_dv1_today = []
+# A short USER_COPY transfer returns the requested length: Verus red on `completion_kernel::copy_result`.
+mut_dv3_today = []
+# An error read reply carries the payload: Verus red on `completion_kernel::read_reply`.
+mut_dv7_today = []
+# An NBD session is aborted as soon as its kernel disconnect returns: Verus red on `completion_kernel::session_stop`.
+mut_dv13_today = []
+# Every ZC worker exit reports success: Verus red on `completion_kernel::exit_result`.
+mut_dv6_today = []
+
+# `add_device` recovers a parked device without comparing the export it records: Verus red on `ublk_ctrl_kernel::add_verdict`.
+mut_dv4_today = []
+# Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
+mut_scan_ignores_ownership = []
+# `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
+mut_dv10_today = []
+
+# A pack index that names the block counts as lacking it: Verus red on `backfill_kernel::needs_backfill`.
+mut_dv12_today = []
+# A wait on a CLEAN block past its budget proceeds: Verus red on `backfill_kernel::clean_wait`.
+mut_dv11_today = []
+
+# A failed ZC write keeps its CLEAN claims (today's `after_write` early return): Verus red on `claim_kernel::zc_write_fate`.
+mut_dv14_today = []
+
+# A failed cache write or zeroing keeps its CLEAN claims: Verus red on `claim_kernel::cache_write_fate`.
+mut_dv15_today = []
+# A release gives back whatever CLEAN is there, not only its own claim: Verus red on `claim_kernel::release_verdict`.
+mut_release_ignores_token = []
+# `handoff_phase` (area W): the handoff write gate. Each is red in Verus and in the glidefs `handoff::gate` test named.
+# A frozen or cut gate admits writes (today's handler: the freeze does not gate): Verus red on `handoff_phase::lemma_every_event_keeps_the_invariant`.
+mut_w2_today = []
+# A frozen gate cuts with writes in flight: Verus red on `handoff_phase::cut`.
+mut_w2_cut_ignores_inflight = []
+# A cut gate serves again while the successor may be replaying: Verus red on `handoff_phase::unfreeze`.
+mut_w2_revive_while_successor_lives = []
+# A serving gate refuses every write (liveness): Verus red on `handoff_phase::lemma_serving_admits`.
+mut_w2_serving_refuses = []
+# A frozen gate never cuts (liveness): Verus red on `handoff_phase::lemma_a_frozen_gate_reaches_cut`.
+mut_w2_frozen_never_cuts = []
+
+# `fence_kernel` sync and latch (area W, W-3): each red in Verus on the named lemma and in the glidefs `block::fence` test.
+# Every sync stamps the writer's token, a lower one included: Verus red on `fence_kernel::thm_the_stored_token_never_falls`.
+mut_w3_sync_stamps_held_always = []
+# A writer holding token 0 never latches fenced: Verus red on `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`.
+mut_w3_zero_held_never_latches = []
+# A writer whose token equals the stored one is refused at sync (liveness): Verus red on `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`.
+mut_w3_sync_fences_its_own_token = []
+# A writer whose token equals the store's latches fenced (liveness): the same.
+mut_w3_latches_an_equal_token = []
+
+# N9/N3/N10/seed (area W follow-up): each red in Verus on the named item and in a kernel test.
+# A flush or PUT sequence is admitted at a frozen or cut gate: Verus red on `handoff_phase::thm_no_put_after_preds_dead`.
+mut_n9_flush_ungated = []
+# A granted attach installs its token before its stamp's CAS is known: Verus red on `fence_kernel::thm_an_installed_token_was_stamped`.
+mut_n3_install_before_cas = []
+# A handoff successor adopts any token the snapshot carries: the same theorem.
+mut_w3_adopts_any_token = []
+# A takeover ignores the WAL sequence: Verus red on `handoff_phase::thm_a_successor_serves_only_a_current_cache_and_manifest`.
+mut_n10_ignores_replay_seq = []
+# A takeover keeps the pre-handoff manifest after a failed fetch: the same.
+mut_n10_keeps_copy_on_fetch_error = []
 # `export_lifecycle` (area C). Each is red in Verus on the named fn/lemma and in the named test calling the real kernel.
 # `cleanup_failed_create` deletes the WAL and cache files `create_export` just replayed: Verus red on `export_lifecycle::unwind_removes_local_files`.
 mut_unwind_removes_recovered_wal = []

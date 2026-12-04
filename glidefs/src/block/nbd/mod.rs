@@ -196,8 +196,8 @@ impl NbdDeviceManager {
         // This negotiates with the server session we just spawned.
         let handshake_result = client_handshake(&client_stream, export_name).await;
         if let Err(e) = handshake_result {
-            shutdown.cancel();
-            session_handle.abort();
+            // No disconnect reached the session: no drain to wait for (budget 0).
+            stop_session(shutdown, session_handle, false).await;
             return Err(anyhow::anyhow!(
                 "nbd client handshake failed for '{}': {}",
                 export_name,
@@ -401,9 +401,8 @@ impl NbdDeviceManager {
         info!(export = %export_name, index, "crash_disconnect: killing kernel device (map preserved)");
         // Kill the userspace session first so any DISC the kernel emits
         // during the netlink disconnect lands on a dead socket.
-        device.shutdown.cancel();
-        device.session_handle.abort();
-        let _ = device.session_handle.await;
+        // No disconnect has reached the session yet: no drain to wait for (budget 0).
+        stop_session(device.shutdown, device.session_handle, false).await;
         if let Err(e) = tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
             warn!(export = %export_name, index, error = %e, "netlink disconnect failed");
         }
@@ -424,19 +423,21 @@ impl NbdDeviceManager {
 
         // Disconnect via netlink (blocking).
         let index = device.dev_index;
-        if let Err(e) = tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
-            warn!(
-                export = %export_name,
-                index,
-                error = %e,
-                "nbd netlink disconnect failed (device may already be gone)"
-            );
-        }
+        let disconnected = match tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(
+                    export = %export_name,
+                    index,
+                    error = %e,
+                    "nbd netlink disconnect failed (device may already be gone)"
+                );
+                false
+            }
+        };
 
-        // Cancel and join the session handler.
-        device.shutdown.cancel();
-        device.session_handle.abort();
-        let _ = device.session_handle.await;
+        // Let the session finish the drain the disconnect started, then join it.
+        stop_session(device.shutdown, device.session_handle, disconnected).await;
 
         self.persist_devices();
         Ok(())
@@ -458,7 +459,7 @@ impl NbdDeviceManager {
             info!(export = %name, index = device.dev_index, "shutting down nbd kernel device");
 
             let index = device.dev_index;
-            match tokio::task::spawn_blocking(move || netlink::disconnect(index)).await {
+            let disconnected = match tokio::task::spawn_blocking(move || netlink::disconnect(index)).await {
                 Err(e) => {
                     failed.push(format!("{name}: task join failed: {e}"));
                     continue;
@@ -470,13 +471,12 @@ impl NbdDeviceManager {
                         error = %e,
                         "nbd netlink disconnect failed during shutdown (device may already be gone)"
                     );
+                    false
                 }
-                Ok(Ok(())) => {}
-            }
+                Ok(Ok(())) => true,
+            };
 
-            device.shutdown.cancel();
-            device.session_handle.abort();
-            let _ = device.session_handle.await;
+            stop_session(device.shutdown, device.session_handle, disconnected).await;
         }
 
         if !failed.is_empty() {
@@ -489,6 +489,36 @@ impl NbdDeviceManager {
 
         Ok(())
     }
+}
+
+/// How long the drain a kernel disconnect starts (the export's final flush and manifest upload) may take.
+const DISCONNECT_DRAIN_BUDGET_MS: u64 = 60_000;
+
+/// End a device's session after the kernel disconnect: a disconnect that reached it makes the session
+/// drain the export (`Response::Disconnect`), so it is joined, and aborted only once it has outlived the
+/// drain budget (`completion_kernel::session_stop`). Aborting at once would cancel that drain.
+async fn stop_session(
+    shutdown: CancellationToken,
+    mut session: JoinHandle<Result<(), task::Panicked>>,
+    disconnected: bool,
+) {
+    use glidefs_kernels::completion_kernel::{Stop, session_stop};
+    let budget_ms = if disconnected { DISCONNECT_DRAIN_BUDGET_MS } else { 0 };
+    let started = std::time::Instant::now();
+    loop {
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match session_stop(session.is_finished(), waited_ms, budget_ms) {
+            Stop::Joined => break,
+            Stop::Again => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            Stop::Abort => {
+                warn!(waited_ms, "nbd session outlived its disconnect drain budget; aborting it");
+                shutdown.cancel();
+                session.abort();
+                break;
+            }
+        }
+    }
+    let _ = (&mut session).await;
 }
 
 /// Check if an NBD device at the given index is still alive in the kernel.
