@@ -341,6 +341,7 @@ pub trait ZcTarget: Send + Sync {
     fn dispatch(
         &self,
         op: u8,
+        op_flags: u32,
         offset: u64,
         length: u32,
         tag: u16,
@@ -350,6 +351,7 @@ pub trait ZcTarget: Send + Sync {
     fn after_write(
         &self,
         _op: u8,
+        _op_flags: u32,
         _offset: u64,
         _length: u32,
         _tag: u16,
@@ -362,6 +364,7 @@ pub trait ZcTarget: Send + Sync {
     fn after_read(
         &self,
         _op: u8,
+        _op_flags: u32,
         _offset: u64,
         _length: u32,
         _tag: u16,
@@ -491,6 +494,8 @@ fn build_eventfd_poll_sqe(efd: RawFd) -> squeue::Entry {
 /// across chunk CQEs, consumed when the last chunk completes.
 struct InFlight {
     op: u8,
+    /// The descriptor's whole `op_flags` (the operation, FUA, ...): the target decides what the flags mean.
+    op_flags: u32,
     offset: u64,
     length: u32,
     outstanding: u32,
@@ -510,6 +515,7 @@ impl Default for InFlight {
     fn default() -> Self {
         Self {
             op: 0,
+            op_flags: 0,
             offset: 0,
             length: 0,
             outstanding: 0,
@@ -782,6 +788,7 @@ impl Worker {
             let length: u32 = (u64::from(iod.nr_sectors) * 512) as u32;
             let inf = &mut q.inflight[tag as usize];
             inf.op = op;
+            inf.op_flags = iod.op_flags;
             inf.offset = offset;
             inf.length = length;
             inf.outstanding = 0;
@@ -792,7 +799,7 @@ impl Worker {
 
             let target = Arc::clone(&q.target);
             let qh = q.handle.clone();
-            match target.dispatch(op, offset, length, tag, &qh) {
+            match target.dispatch(op, iod.op_flags, offset, length, tag, &qh) {
                 ZcDispatch::Inline { action, keepalive } => {
                     self.apply_action(slot, tag, action, keepalive, to_submit);
                 }
@@ -871,6 +878,7 @@ impl Worker {
         let final_res = match u32::from(inf.op) {
             sys::UBLK_IO_OP_WRITE => q.target.after_write(
                 inf.op,
+                inf.op_flags,
                 inf.offset,
                 inf.length,
                 tag,
@@ -879,6 +887,7 @@ impl Worker {
             ),
             sys::UBLK_IO_OP_READ => q.target.after_read(
                 inf.op,
+                inf.op_flags,
                 inf.offset,
                 inf.length,
                 tag,

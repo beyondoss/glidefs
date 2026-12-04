@@ -323,6 +323,7 @@ impl HandoffCoordinator {
             .filter_map(|r| async move { r })
             .collect()
             .await;
+        let cut_done = cut_errs.is_empty();
         if let Some(name) = cut_errs.into_iter().next() {
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,
@@ -342,7 +343,12 @@ impl HandoffCoordinator {
             .collect()
             .await;
 
-        if let Some((name, detail)) = errs.into_iter().next() {
+        // The FLUSH after the cut syncs the data, appends a marker over every write acknowledged before the freeze and syncs the WAL
+        // (`WriteCache::flush`): the successor's replay and a crash of it right after find every one. The predecessor reports frozen only
+        // when it completed (`durability::freeze_verdict`).
+        let flush_done = errs.is_empty();
+        if glidefs_kernels::durability::freeze_verdict(cut_done, flush_done) == glidefs_kernels::durability::Freeze::Abort {
+            let (name, detail) = errs.into_iter().next().unwrap_or_else(|| (String::new(), "the cut or the flush did not complete".to_string()));
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,
                 details: format!("freeze fsync failed for '{name}': {detail}"),

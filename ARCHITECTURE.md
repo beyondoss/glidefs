@@ -12,10 +12,12 @@ Guest VM
     ▼
 Transport ──► ExportRouter ──► BlockHandler
                                     │
-                              ┌─────┤ pre-checks
+                              ┌─────┤ admission: `durability::write_admit`, one function on every
+                              │     │ path (async, NBD, trim, write-zeroes, ZC pre-write AND ZC commit)
+                              │     ├── degraded or fenced?    → EIO
                               │     ├── readonly?              → EPERM
-                              │     ├── SSD >95% + new blocks? → ENOSPC
-                              │     └── offset > device_size?  → EINVAL
+                              │     ├── offset > device_size?  → EINVAL
+                              │     └── SSD >95% + new blocks? → ENOSPC
                               │
                               ▼ OK
                          BlockHandler::backfill_and_write()
@@ -355,9 +357,31 @@ If a crash occurs mid-flush, the flushing file persists on disk. On startup:
 
 1. `load_metadata()` converts SYNCING→DIRTY (conservative)
 2. If `{name}.flushing` exists: copy all DIRTY block data from flushing file to active file
-3. Delete flushing file
+3. fsync the active file and the cache directory, then delete the flushing file (`durability::recover_plan`: the copies are the only copy once the source goes, so they are durable first; the same tail runs in `release_flushing_file`, `recover_pending_flush_file` and the orphan removal in `flush_dirty_inner`)
 
 **Invariant**: after recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3).
+
+### What an acknowledged FLUSH makes durable
+
+The contract is FLUSH and FUA only: a write is acknowledged with its data and WAL entry in the page cache (there is no `wal_sync` option). A guest FLUSH, or a write with FUA (decoded by `durability::decode_io` on every transport, ZC included), makes every earlier acknowledged write durable. `WriteCache::flush` executes `durability::flush_plan`, under the rotation gate (the data-file read lock), so no rotation moves acknowledged writes between the plan and its syncs:
+
+- the active file, always;
+- the rotated (flushing) file, once per rotation (`rotated_synced`): writes acknowledged before the rotation live there and the rotation does not sync it;
+- the WAL, always;
+- the cache directory while any change of it is unsynced (`dir_epoch > dir_synced_epoch`): a rotation's rename and new file, a metadata snapshot's rename are durable only after a directory fsync. A failed directory fsync leaves the epoch pending, so every FLUSH retries it and fails until it succeeds.
+
+`checkpoint()` takes `flush_lock` (a flush that checkpoints itself, and `sync_manifest_locked`, call `checkpoint_locked`), so a snapshot is never taken in the middle of a rotation, upload or eviction and the model's atomic Checkpoint step is the code's; a write racing the snapshot is the model's `quiet = false` Checkpoint followed by a Write. It truncates the WAL only when `durability::checkpoint_verdict` says so: the snapshot is saved, its rename is covered by a directory fsync, nothing was appended since, no handoff runs. A failed directory fsync keeps the WAL and the checkpoint returns an error.
+
+`durability.rs` proves, over every write with no bound (Write, Flush, Rotate, UploadDone, Checkpoint, Crash, Recover; the environment: fsync covers its file only, a directory change is durable after a directory fsync, unsynced bytes may be absent or torn), that a write covered by an acknowledged FLUSH, or written with FUA, is in the recovered image and stays so through further crashes. The model composes the kernel fns' specs; `scripts/verify-kernels.sh --features mut_d1_today ...` (one mutant per past behaviour) goes red. Checkpoints are atomic in the model: the concurrent snapshot window is the `seq_counter`/`truncate_if` rule below.
+
+#### A durable mark over data that is not durable (H-2)
+
+A write takes its sequence number after its data landed, so a WAL entry can be made durable (by the WAL sync of a FLUSH whose data syncs began before the write) while its data is not. After a crash the block is marked DIRTY over zeros where the store holds an older, durable value, and the next flush uploads the zeros. Two durable marks need the same guard, and neither costs an extra fsync per FLUSH:
+
+- **WAL records.** `WriteCache::flush` reads the sequence counter before its data syncs, syncs the active (and a rotated) file, appends one marker record (`trusted_below = counter + 1`, `Wal::append_marker`, decided by `durability::flush_marker`: nothing when an earlier marker covers it) and syncs the WAL. Every record with a smaller sequence had its data written before those syncs, so it is durable once the marker is. After a power loss `durability::replay_action` lets a record mark its block DIRTY only below the highest durable marker; a record above it is counted (`recovery_warnings`) and ignored, so the block stays as the metadata says (NOT_PRESENT reads the store). A handoff's tail replay has no power loss between the writes and the replay, so every record marks. A marker names no block; the WAL rewrite on recovery appends a marker over the entries it keeps (it syncs the data file first); emptying the WAL forgets the markers. Cost: one 36-byte append per FLUSH that has new records, no fsync. An unflushed write survives a process crash only if a later FLUSH or checkpoint covered it (the contract is FLUSH and FUA).
+- **Metadata snapshots.** `save_block_states` collects the blocks it names, then syncs the data files (`durability::checkpoint_data_plan`: the active file, and the rotated file once), then writes the metadata, so every named block's data is durable when its mark is. Cost: one data-file fsync per checkpoint (every ~5s while dirty). Under the WAL guard the data file is taken with a bound (`try_read_for`): a queued rotation or materialization writer would otherwise wait on appenders that wait on the guard; a contended checkpoint fails and retries.
+
+The model (`durability::Vol`) splits a FLUSH into `FlushData` (reads the counter, syncs) and `FlushWal` (marker and WAL sync), with writes, rotations, checkpoints and crashes between them; its invariant says every mark recovery acts on (a named block, a replayed record, a block below a flush's bound) has durable data. `mut_h2_today` (a record marks after a power loss though no marker covers it) and `mut_d9_today` (a snapshot names blocks before syncing their data) are red.
 
 **The rotation boundary** (`flushing_file::recopy_verdict`, harness H-1): before every rotation's rename, `rotate_data_file_inner` writes the sequence of the newest write in the active file to `{name}.rotation` and syncs it (one `fdatasync` under the data-file write lock per rotation). Recovery with a flushing file on disk reads it and decides per block: a block whose newest WAL record is at or below the boundary (or, with no record, whose `.meta` predates the boundary or lists it SYNCING) is copied from the flushing file; one with a newer record keeps the active file's bytes. A promote that turns a SYNCING block DIRTY writes its WAL record itself (the write path's own `transition_to_dirty` then sees DIRTY and logs nothing), and a failed flush's give-back syncs its copies before re-dirtying. No boundary (marker missing, `.meta` without one) refuses with `CacheError::RotationBoundaryLost`.
 
@@ -620,10 +644,12 @@ Sparse: only chunks with written data appear. Absent chunk = all-zero / unwritte
 Append-only on local SSD. Metadata only — block data lives in the cache file.
 
 ```
-[block_index:u64][sequence:u64][crc32:u32]   (20 bytes per entry)
+[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]   (36 bytes per record, CRC over the first 32)
 ```
 
-CRC32 trailer detects torn writes. On recovery, replay stops at the first corrupt entry — the torn tail is discarded, not an error. WAL is truncated after block map persistence, under one rule: **a checkpoint may drop only entries its snapshot already contains.**
+A WAL file has a version in its header (`GLWAL\0v2`, written when the file is created and kept by every truncate, which cuts to the header): `durability::wal_format` decides from the file's length and header. A file without it and with at least one byte is the previous release's (V1: 20-byte records `[block_index:u64][sequence:u64][crc32:u32]`, no header): it is read with that release's decoder and verdict, unchanged (a bad record is skipped, nothing counted), and rewritten as V2 by the first append (temp file, synced, renamed, descriptor swapped) or by the next truncate, or by recovery's own rewrite on a cold boot; a handoff successor replaying the previous release's predecessor therefore recovers too. The rows below are stated for V2 records.
+
+V2 records are 36 bytes: `[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]` (CRC over the first 32). `syncs_started` and `syncs_done` are the WAL syncs begun and completed when the record was appended (`Wal::append_batch` samples them under its read guard; `Wal::sync` counts itself as begun under the write guard, so no sync begins between a record's sample and its append), and `session` names the `Wal` open that appended it. Under E-fsync a record covered by a completed sync is intact, so a covered bad record exists only if that axiom fails; a power loss tears unsynced records anywhere in the unsynced tail, so a bad record is not refused for being in the middle. `durability::wal_record_verdict` refuses (counted in `wal::CORRUPT_RECORDS`) exactly when the witness shows a completed WAL sync covered the bad record, i.e. a later intact record of the session of the first intact record after it has `syncs_done` greater than that record's `syncs_started` (more syncs completed than had started, so one began after the bad record was appended: `lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one`). Every other bad record, short or failing its CRC, is dropped and counted (`recovery_warnings`, the Tally's `torn_tails`), and the intact records after it are kept. A bad record's own counters are never read. A read error other than a short record aborts the open.
 
 - A writer marks its block DIRTY *before* it takes a sequence number (`write.rs`), so every entry with `seq <= s` belongs to a block that is DIRTY in any snapshot taken after `s` was read.
 - `save_block_states` reads `s = sequence.current()` *before* serializing the state map and persists that `s` as `max_sequence`. Reading it afterwards persisted a sequence newer than the state, and `Wal::replay(min_sequence)` then dropped the entry of a block dirtied in between.
@@ -856,7 +882,6 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 | `block_size` | 128 KB | Fixed block size (4 KB–1 MB, power of 2). Matches ZFS recordsize. Smaller blocks reduce write amplification for random I/O. |
 | `max_s3_uploads` | 128 | Global semaphore cap on concurrent S3 PUT operations across all exports. 0 = unlimited. |
 | `max_s3_downloads` | 512 | Global semaphore cap on concurrent S3 GET operations across all exports. 0 = unlimited. |
-| `wal_sync` | false | When false: WAL appends use OS buffer flush (~20µs). When true: fsync per batch (~10ms). Set true on SSDs without power-loss protection. |
 | `scrubber_blocks_per_second` | 0 (disabled) | Rate limit for background CleanCache hash verification. Set to 1000+ for continuous integrity checking. |
 | `nbd_dead_conn_timeout` | 30 s | Seconds the kernel NBD driver queues I/O when the socket disconnects. Enables hot reload without client timeouts. 0 disables. |
 | `shutdown_timeout_secs` | 30 s | Graceful shutdown window: all exports are drained to S3 within this period. Exports exceeding it log a warning and exit with dirty blocks. |

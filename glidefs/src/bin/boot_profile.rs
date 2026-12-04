@@ -264,7 +264,6 @@ async fn profile_layered(
             device_name: format!("proflyr-{i}"),
             device_size,
             block_size: block_size as usize,
-            wal_sync: false,
         })?);
         let foyer_dir = tmp.path().join(format!("foyer{i}"));
         std::fs::create_dir_all(&foyer_dir)?;

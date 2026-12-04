@@ -20,14 +20,13 @@ use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
 
 use super::{BLOCK_SIZE, DEVICE_SIZE, create_cold_reader};
 
-/// Helper to create a test cache config with `wal_sync: false`.
+/// Helper to create a test cache config with the default (FLUSH-only) durability.
 fn test_config(dir: &TempDir, name: &str) -> WriteCacheConfig {
     WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     }
 }
 
@@ -258,7 +257,6 @@ async fn test_device_size_shrink_rejected() {
         device_name: config.device_name.clone(),
         device_size: config.device_size / 2, // Halve the size
         block_size: config.block_size,
-        wal_sync: false,
     };
 
     // Resize data file to match new config
@@ -467,6 +465,7 @@ async fn test_wal_recovery_without_metadata_save() {
             .unwrap();
 
         assert_eq!(cache.dirty_block_count(), 2);
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Intentionally skip save_metadata() — WAL has entries, metadata does not.
         // Drop cache to simulate crash.
@@ -599,6 +598,7 @@ async fn test_wal_recovery_multiple_crash_cycles() {
         cache
             .write(BLOCK_SIZE as u64, &data_session_2)
             .unwrap();
+            cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash without saving metadata — .meta still has only block 0 dirty
     }
@@ -680,7 +680,6 @@ async fn test_flush_truncates_wal_before_crash() {
         device_name: "wal_trunc".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: true,
     };
 
     let flushed_data_0: Vec<u8> = vec![0x11; BLOCK_SIZE];
@@ -719,6 +718,7 @@ async fn test_flush_truncates_wal_before_crash() {
             .write(2 * BLOCK_SIZE as u64, &unflushed_data_2)
             .unwrap();
         assert_eq!(cache.dirty_block_count(), 1);
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash — drop without save_metadata.
         // WAL has only the block 2 entry (blocks 0,1 entries were truncated).
@@ -805,7 +805,7 @@ async fn test_flush_truncates_wal_before_crash() {
 
 /// Test: WAL file lost (truncated to zero) while SSD has written data.
 ///
-/// Scenario: Write blocks with wal_sync=true, then simulate WAL loss by
+/// Scenario: Write blocks, FLUSH, then simulate WAL loss by
 /// truncating to zero. The metadata file was never saved.
 ///
 /// Expected: Without WAL entries AND without metadata, the blocks appear
@@ -824,7 +824,6 @@ async fn test_wal_lost_blocks_since_last_checkpoint_are_lost() {
         device_name: "wal_lost".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: true,
     };
 
     let test_data: Vec<u8> = vec![0xEE; BLOCK_SIZE];
@@ -881,7 +880,6 @@ async fn test_wal_lost_preserves_checkpointed_blocks() {
         device_name: "wal_partial_loss".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: true,
     };
 
     let old_data: Vec<u8> = vec![0x11; BLOCK_SIZE];

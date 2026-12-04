@@ -266,17 +266,15 @@ fn test_config(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     }
 }
 
-fn test_config_wal_sync(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
+fn test_config_flushed(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
     WriteCacheConfig {
         cache_dir: dir.to_path_buf(),
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: true,
     }
 }
 
@@ -317,7 +315,7 @@ async fn create_reader(
 // TEST 1: WAL DURABILITY GAP
 // =============================================================================
 
-/// Test: WAL with wal_sync:true makes writes recoverable after crash.
+/// Test: A flushed WAL makes writes recoverable after crash.
 ///
 /// Write data → save metadata (checkpoints clean state) → write more data →
 /// "crash" (drop without saving metadata). On recovery, the WAL entries from
@@ -327,7 +325,7 @@ async fn create_reader(
 #[tokio::test]
 async fn test_wal_recovery_after_crash_without_metadata_save() {
     let dir = TempDir::new().unwrap();
-    let config = test_config_wal_sync(dir.path(), "wal-test");
+    let config = test_config_flushed(dir.path(), "wal-test");
 
     let original_data = vec![0xAA; BLOCK_SIZE];
     let second_data = vec![0xBB; BLOCK_SIZE];
@@ -343,12 +341,13 @@ async fn test_wal_recovery_after_crash_without_metadata_save() {
         cache.write(0, &original_data).unwrap();
         cache.save_metadata().unwrap();
 
-        // Write block 1 — WAL entry is fsynced (wal_sync: true) but metadata NOT saved
+        // Write block 1 — WAL entry is in the WAL (flushed) but metadata NOT saved
         cache.write(BLOCK_SIZE as u64, &second_data).unwrap();
 
         // "Crash" — drop without saving metadata.
         // Block 0 is saved in metadata as Dirty (from the first save_metadata).
         // Block 1 exists on SSD and in the WAL, but NOT in the metadata file.
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 
@@ -390,7 +389,7 @@ async fn test_wal_recovery_after_crash_without_metadata_save() {
 #[tokio::test]
 async fn test_multi_crash_wal_recovery() {
     let dir = TempDir::new().unwrap();
-    let config = test_config_wal_sync(dir.path(), "multi-crash");
+    let config = test_config_flushed(dir.path(), "multi-crash");
     let _clean = SimpleBlockCache::new(1024);
 
     let data_a = vec![0xAA; BLOCK_SIZE];
@@ -718,7 +717,6 @@ async fn test_pack_index_corruption_returns_error() {
         device_name: "idx-corrupt".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let reader_cache = WriteCache::open_fresh_active(reader_config).unwrap();
     let reader_cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
@@ -1229,7 +1227,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
     let s3 = Arc::new(ManifestFailingObjectStore::new());
     let dir = TempDir::new().unwrap();
 
-    let config = test_config_wal_sync(dir.path(), "manifest-drain-fail");
+    let config = test_config_flushed(dir.path(), "manifest-drain-fail");
 
     let _clean = Arc::new(SimpleBlockCache::new(1024));
     let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
@@ -1268,6 +1266,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
             cache.dirty_block_count()
         );
 
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
 
@@ -1338,7 +1337,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
 #[tokio::test]
 async fn test_wal_replay_same_block_last_write_wins() {
     let dir = TempDir::new().unwrap();
-    let config = test_config_wal_sync(dir.path(), "wal-dup");
+    let config = test_config_flushed(dir.path(), "wal-dup");
     let _clean = SimpleBlockCache::new(1024);
 
     let data_a = vec![0xAA; BLOCK_SIZE];
@@ -1351,6 +1350,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
 
         cache.write(0, &data_a).unwrap();
         cache.write(0, &data_b).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash — drop without save_metadata()
     }
@@ -1376,7 +1376,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
 
     // Session 3: Extend to 3 writes — also verify with a flush + cold read
     let dir2 = TempDir::new().unwrap();
-    let config2 = test_config_wal_sync(dir2.path(), "wal-dup-3");
+    let config2 = test_config_flushed(dir2.path(), "wal-dup-3");
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
     let data_c = vec![0xCC; BLOCK_SIZE];
@@ -1389,6 +1389,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
         cache.write(0, &data_a).unwrap();
         cache.write(0, &data_b).unwrap();
         cache.write(0, &data_c).unwrap();
+        cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
 
         // Crash
     }
@@ -2055,7 +2056,6 @@ async fn test_full_chunk_cold_wake() {
         device_name: "full-chunk".to_string(),
         device_size: FULL_CHUNK_DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let content_store = ContentStore::new(Arc::clone(&s3), "test");
@@ -2118,7 +2118,6 @@ async fn test_full_chunk_cold_wake() {
         device_name: "full-chunk-reader".to_string(),
         device_size: FULL_CHUNK_DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let reader_cache = Arc::new(
@@ -2198,7 +2197,6 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 block_size: BLOCK_SIZE,
                 clean_cache,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,
@@ -2271,7 +2269,6 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 block_size: BLOCK_SIZE,
                 clean_cache: clean_cache2,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,
@@ -2349,7 +2346,6 @@ async fn test_c1_flushing_file_deleted_before_manifest_sync_causes_data_loss() {
         device_name: "c1-test".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let content_store = ContentStore::new(
@@ -2443,7 +2439,6 @@ async fn test_c2_flush_error_recovery_preserves_data() {
         device_name: "c2-test".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let content_store = ContentStore::new(
@@ -2554,7 +2549,6 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 block_size: BLOCK_SIZE,
                 clean_cache: clean_cache1,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,
@@ -2615,7 +2609,6 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 block_size: BLOCK_SIZE,
                 clean_cache: clean_cache2,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,

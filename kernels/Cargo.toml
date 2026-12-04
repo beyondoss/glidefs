@@ -101,6 +101,34 @@ mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
 
+# `durability`: the behaviour of origin/main for each suspect. Each goes red in Verus (`scripts/verify-kernels.sh --features mut_x`) and under
+# the named glidefs test (`kernels/src/durability.rs` tests).
+# A FLUSH never syncs the rotated file.
+mut_d1_today = []
+# The zero-copy path drops the FUA bit of a ublk descriptor (USER_COPY and need-get-data decode it).
+mut_d2_today = []
+# Recovery unlinks the flushing file before its copied data and the directory are synced.
+mut_d4_today = []
+# A bad-CRC WAL record is skipped and nothing is counted (origin/main).
+mut_d5_today = []
+# A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
+mut_d5b_today = []
+# A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
+mut_d5c_today = []
+# An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
+mut_d5d_today = []
+# A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
+mut_h2_today = []
+# A checkpoint names blocks DIRTY before syncing their data.
+mut_d9_today = []
+# A planned handoff is reported frozen without the FLUSH that covers every acknowledged write.
+mut_h4_today = []
+# A checkpoint truncates the WAL though its directory fsync failed.
+mut_d7_today = []
+# A FLUSH ignores directory changes still unsynced.
+mut_d7b_today = []
+# A write is admitted on a fenced or degraded export (the zero-copy path).
+mut_w1_today = []
 # A short chunk counts as moved in full: Verus red on `completion_kernel::on_chunk`; glidefs `completion_kernel` test `a_short_chunk_is_not_success`.
 mut_dv1_today = []
 # A short USER_COPY transfer returns the requested length: Verus red on `completion_kernel::copy_result`.

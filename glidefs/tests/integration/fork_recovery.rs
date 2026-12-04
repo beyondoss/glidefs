@@ -44,7 +44,6 @@ async fn router(cache_dir: &Path, s3: Arc<dyn ObjectStore>) -> ExportRouter {
         block_size: BS,
         clean_cache,
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         // Manual flush: nothing reaches S3 behind the test's back, so the
@@ -115,7 +114,7 @@ async fn forked_then_crashed(base_data: &[u8], fork_data: &[u8]) -> (TempDir, Ar
     r.create_export(fork.clone(), false, Some("base"), None).await.unwrap();
     r.save_export(&fork).await.unwrap();
     // Unflushed write to a different block than the base's.
-    r.get_handler("fork1").await.unwrap().write(BS as u64, fork_data, false).await.unwrap();
+    r.get_handler("fork1").await.unwrap().write(BS as u64, fork_data, true).await.unwrap();
 
     // CRASH: no shutdown, no drain, no snapshot. Take the disk as it is.
     let crashed = TempDir::new().unwrap();
@@ -179,7 +178,7 @@ async fn blank_volume_without_manifest_still_recovers() {
     let blank = cfg("blank", None, None);
     r.create_export(blank.clone(), false, None, None).await.unwrap();
     r.save_export(&blank).await.unwrap();
-    r.get_handler("blank").await.unwrap().write(0, &[0x42; BS], false).await.unwrap();
+    r.get_handler("blank").await.unwrap().write(0, &[0x42; BS], true).await.unwrap();
     let crashed = TempDir::new().unwrap();
     crash_copy(dir.path(), crashed.path());
     std::mem::forget(r);

@@ -18,11 +18,6 @@ pub struct WriteCacheConfig {
     /// Block size in bytes
     pub block_size: usize,
 
-    /// Whether to fsync the WAL after each write batch (default: false).
-    /// When true, calls sync() (fsync) instead of flush_buf() (OS buffer flush).
-    /// Adds ~10ms latency per write but guarantees durability on SSDs without
-    /// power-loss protection.
-    pub wal_sync: bool,
 }
 
 impl WriteCacheConfig {

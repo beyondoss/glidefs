@@ -7,14 +7,18 @@ use crate::block::wal::serialize_entry;
 use super::{CacheError, WriteCache};
 
 impl WriteCache<Active> {
+    /// A strictly newer generation took the volume: this writer's writes can never commit.
+    pub fn is_fenced(&self) -> bool {
+        self.inner.fenced.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Mark each non-dirty block DIRTY, give it a sequence number, append the
-    /// WAL entries, and sync if configured.
+    /// WAL entries. The entry is in the OS's buffer when the write is acknowledged; it is synced by the guest's FLUSH or a FUA write
+    /// (`flush`, `durability::flush_plan`), never per write.
     ///
     /// Must be called while holding a `data_file` lock guard (read or write).
-    /// The `df` reference is needed for `sync_all()` when `wal_sync` is enabled.
     fn wal_append_and_mark_dirty(
         &self,
-        df: &super::inner::SyncFile,
         start_block: u64,
         end_block: u64,
     ) -> Result<(), CacheError> {
@@ -43,13 +47,8 @@ impl WriteCache<Active> {
         self.inner.sync_gate(super::inner::FlushStep::WriterMarkedBeforeAppend);
 
         if !batch.is_empty() {
-            self.inner.wal.append_batch(&batch)?;
-            if self.inner.config.wal_sync {
-                df.sync_all()?;
-                self.inner.wal.sync()?;
-            } else {
-                self.inner.wal.flush()?;
-            }
+            self.inner.wal.append_batch(&mut batch)?;
+            self.inner.wal.flush()?;
         }
 
         Ok(())
@@ -121,18 +120,9 @@ impl WriteCache<Active> {
             "materialization claim belongs to a different cache"
         );
         let block_idx = claim.block_idx();
-        if data.is_empty() {
+        let Some(end) = self.admit_write(offset, data.len() as u64)? else {
             return Ok(true);
-        }
-        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
-            CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
-        })?;
-        if end > self.inner.config.device_size {
-            return Err(CacheError::offset_out_of_bounds(
-                end,
-                self.inner.config.device_size,
-            ));
-        }
+        };
         let block_size = self.inner.config.block_size as u64;
         let start_block = offset / block_size;
         let end_block = (end - 1) / block_size;
@@ -152,7 +142,7 @@ impl WriteCache<Active> {
                 }
                 df.write_all_at(data, offset)?;
                 self.inner.capture_page_crcs(offset, data);
-                self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+                self.wal_append_and_mark_dirty(start_block, end_block)?;
                 Ok(true)
             })
             // Claim no longer ours: the block was re-claimed by a later
@@ -176,40 +166,49 @@ impl WriteCache<Active> {
         self.write_inner(offset, data, true)
     }
 
+    /// The kernel's admission of a write of `len` bytes at `offset` (`durability::write_admit`): a fenced writer's writes could never durably
+    /// commit (the manifest sync is fenced), so they are refused rather than acknowledged. Every cache-level write path calls it, so none
+    /// acknowledges a write the others refuse. `Ok(None)` is an empty write; `Ok(Some(end))` is the write's end offset.
+    ///
+    /// The fence is not decided here: `fenced` is the latch (`CacheInner::fenced`) that the fence kernel sets (`fence_kernel::fence_latch` and
+    /// `sync_stamp`, which compare the held token with the store's). This admission only reads it, so there is one fence decision, in one place.
+    fn admit_write(&self, offset: u64, len: u64) -> Result<Option<u64>, CacheError> {
+        use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
+        let end = offset.checked_add(len);
+        let facts = WriteFacts {
+            readonly: false,
+            in_bounds: end.is_some_and(|e| e <= self.inner.config.device_size),
+            empty: len == 0,
+            fenced: self.is_fenced(),
+            degraded: false,
+            ssd_over_threshold: false,
+            has_new_blocks: false,
+            fua: false,
+        };
+        match write_admit(facts) {
+            Admit::Write { .. } => Ok(end),
+            Admit::Empty => Ok(None),
+            Admit::Refuse(Refusal::Fenced) => {
+                let held = *self.inner.current_generation.lock();
+                Err(CacheError::Fenced { held, superseded_by: 0 })
+            }
+            Admit::Refuse(Refusal::OutOfBounds) => Err(CacheError::offset_out_of_bounds(
+                end.unwrap_or(u64::MAX),
+                self.inner.config.device_size,
+            )),
+            Admit::Refuse(other) => Err(CacheError::Io(std::io::Error::other(format!("write refused: {other:?}")))),
+        }
+    }
+
     fn write_inner(
         &self,
         offset: u64,
         data: &[u8],
         require_promotion: bool,
     ) -> Result<(), CacheError> {
-        // Single-attach fence: once a strictly-newer generation has taken this
-        // volume, reject all further guest writes. They could never durably
-        // commit (the manifest sync is fenced), so ACKing them would be a lie.
-        if self
-            .inner
-            .fenced
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            let held = *self.inner.current_generation.lock();
-            return Err(CacheError::Fenced {
-                held,
-                superseded_by: 0,
-            });
-        }
-
-        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
-            CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
-        })?;
-        if end > self.inner.config.device_size {
-            return Err(CacheError::offset_out_of_bounds(
-                end,
-                self.inner.config.device_size,
-            ));
-        }
-
-        if data.is_empty() {
+        let Some(end) = self.admit_write(offset, data.len() as u64)? else {
             return Ok(());
-        }
+        };
 
         // Calculate affected blocks
         let block_size = self.inner.config.block_size as u64;
@@ -265,7 +264,7 @@ impl WriteCache<Active> {
         let outcome = (|| -> Result<(), CacheError> {
             df.write_all_at(data, offset)?;
             self.inner.capture_page_crcs(offset, data);
-            self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+            self.wal_append_and_mark_dirty(start_block, end_block)?;
             Ok(())
         })();
         if let Some(claims) = &claims {
@@ -292,19 +291,9 @@ impl WriteCache<Active> {
     ///
     /// On other platforms, falls back to writing a static zero buffer.
     pub fn zero_range(&self, offset: u64, len: u64) -> Result<(), CacheError> {
-        if len == 0 {
+        let Some(end) = self.admit_write(offset, len)? else {
             return Ok(());
-        }
-
-        let end = offset.checked_add(len).ok_or_else(|| {
-            CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
-        })?;
-        if end > self.inner.config.device_size {
-            return Err(CacheError::offset_out_of_bounds(
-                end,
-                self.inner.config.device_size,
-            ));
-        }
+        };
 
         let block_size = self.inner.config.block_size as u64;
         let start_block = offset / block_size;
@@ -370,7 +359,7 @@ impl WriteCache<Active> {
 
         self.inner.capture_zero_page_crcs(offset, len);
 
-        self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+        self.wal_append_and_mark_dirty(start_block, end_block)?;
         Ok(())
         })();
         if let Some(claims) = &claims {
@@ -494,7 +483,7 @@ impl WriteCache<Active> {
         data: &[u8],
     ) -> Result<(), CacheError> {
         let len = data.len() as u64;
-        if len == 0 {
+        if self.admit_write(offset, len)?.is_none() {
             return Ok(());
         }
 
@@ -517,7 +506,7 @@ impl WriteCache<Active> {
 
         self.inner.capture_page_crcs(offset, data);
 
-        self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+        self.wal_append_and_mark_dirty(start_block, end_block)?;
 
         drop(df);
 
@@ -617,11 +606,11 @@ impl WriteCache<Active> {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn commit_after_zc_write_with(
         &self,
-        df: &super::inner::SyncFile,
+        _df: &super::inner::SyncFile,
         offset: u64,
         length: u64,
     ) -> Result<(), CacheError> {
-        if length == 0 {
+        if self.admit_write(offset, length)?.is_none() {
             return Ok(());
         }
         let block_size = self.inner.config.block_size as u64;
@@ -634,7 +623,7 @@ impl WriteCache<Active> {
         // The kernel just replaced these bytes: any baseline CRC left by an
         // earlier USER_COPY write is now stale and would fail flush verification.
         self.inner.invalidate_page_crcs(offset, length);
-        self.wal_append_and_mark_dirty(df, start_block, end_block)?;
+        self.wal_append_and_mark_dirty(start_block, end_block)?;
         Ok(())
     }
 }
