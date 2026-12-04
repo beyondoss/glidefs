@@ -1774,6 +1774,12 @@ impl ExportRouter {
         let name = config.name.clone();
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
+        // A pool is one path segment: `purge_gate`'s proofs (a purge's keys are never a pack's) take `{db}/exports/{pool}` with a slash-free pool.
+        if let Some(pool) = &config.s3_prefix
+            && (pool.is_empty() || pool.contains('/'))
+        {
+            return Err(RouterError::InvalidExportName(pool.clone()));
+        }
 
         // Check if export already exists - idempotent: return success if already exists.
         // Also enforce the export-count cap here so a tenant flooding

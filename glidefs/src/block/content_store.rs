@@ -12,6 +12,8 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument};
 
+use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
+use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
 use super::volume_manifest::VolumeManifest;
 use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_s3_key};
 
@@ -34,6 +36,12 @@ pub enum ContentStoreError {
 
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
+
+    #[error("snapshot {0} is already published with other bytes")]
+    SnapshotConflict(String),
+
+    #[error("purge incomplete: {0}")]
+    PurgeIncomplete(&'static str),
 }
 
 /// An object the store returned from a GET, or acknowledged on a PUT, and nothing else: its field is private to this module and only
@@ -301,13 +309,67 @@ impl ContentStore {
         let path = ObjectPath::from(key);
         // Decode before the bytes move into the PUT; the manifest is a StoreObject only once the store acknowledges.
         let decoded = VolumeManifest::deserialize(&data).ok();
-        let payload = PutPayload::from(data);
-        let result = self.object_store.put(&path, payload).await;
-        self.record_s3_result(&result);
-        let put_result = result?;
-        debug!(sequence, "uploaded snapshot manifest");
-        let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm) });
-        Ok(PutAcked { etag: put_result.e_tag, manifest })
+        // `snapshot_put` decides every step: a create-only PUT (a published snapshot is never replaced), an identical object already there is
+        // an idempotent retry, other bytes there are a conflict.
+        let mut state = PutState::Start;
+        let mut event = PutEvent::Begin;
+        let mut acked_etag: Option<Option<String>> = None;
+        let mut existing_etag: Option<String> = None;
+        loop {
+            let (next, action) = put_step(state, event);
+            state = next;
+            match action {
+                PutAction::PutCreate => {
+                    let result =
+                        self.object_store.put_opts(&path, PutPayload::from(data.clone()), PutOptions::from(PutMode::Create)).await;
+                    match &result {
+                        Err(object_store::Error::AlreadyExists { .. }) => self.record_s3_result(&Ok(())),
+                        r => self.record_s3_result(r),
+                    }
+                    event = match result {
+                        Ok(put) => {
+                            acked_etag = Some(put.e_tag);
+                            PutEvent::Wrote
+                        }
+                        Err(object_store::Error::AlreadyExists { .. }) => PutEvent::Exists,
+                        Err(e) => return Err(e.into()),
+                    };
+                }
+                #[cfg(feature = "mut_s2_snapshot_overwrites")]
+                PutAction::PutOverwrite => {
+                    let result = self.object_store.put(&path, PutPayload::from(data.clone())).await;
+                    self.record_s3_result(&result);
+                    acked_etag = Some(result?.e_tag);
+                    event = PutEvent::Wrote;
+                }
+                PutAction::ReadExisting => {
+                    let result = self.object_store.get(&path).await;
+                    self.record_s3_result(&result);
+                    event = match result {
+                        Ok(response) => {
+                            existing_etag = response.meta.e_tag.clone();
+                            let bytes = response.bytes().await?;
+                            PutEvent::Read { same: bytes.as_ref() == data.as_slice() }
+                        }
+                        Err(object_store::Error::NotFound { .. }) => PutEvent::Gone,
+                        Err(e) => return Err(e.into()),
+                    };
+                }
+                PutAction::Ack => {
+                    let etag = acked_etag.take().unwrap_or(existing_etag.take());
+                    debug!(sequence, "snapshot manifest is published");
+                    let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm) });
+                    return Ok(PutAcked { etag, manifest });
+                }
+                PutAction::Conflict => return Err(ContentStoreError::SnapshotConflict(format!("{name}@{sequence}"))),
+                PutAction::Fail => {
+                    return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                        store: "snapshot_put",
+                        source: "unexpected event".into(),
+                    }));
+                }
+            }
+        }
     }
 
     /// GET a versioned snapshot manifest as the object the store returned. None if not found.
@@ -589,30 +651,59 @@ impl ContentStore {
         Ok(())
     }
 
-    /// Delete all snapshot manifests for an export (idempotent, best-effort).
+    /// The prefix a purge lists (`purge_tally::purge_prefix`): built only for a base of `{db}/exports/{pool}` with a one-segment pool, so
+    /// every key under it is one the purge gate admits.
+    fn purge_prefix(&self, db: &str, name: &str, owners: bool) -> Result<ObjectPath, ContentStoreError> {
+        let refused = ContentStoreError::PurgeIncomplete("the store's base is not {db}/exports/{pool} for a one-segment pool");
+        let prefix = glidefs_kernels::purge_tally::purge_prefix(db.as_bytes(), self.base_path.as_bytes(), name.as_bytes(), owners)
+            .ok_or(refused)?;
+        let prefix = String::from_utf8(prefix)
+            .map_err(|_| ContentStoreError::PurgeIncomplete("the purge prefix is not text"))?;
+        Ok(ObjectPath::from(prefix))
+    }
+
+    /// Delete all snapshot manifests and owner markers for an export (idempotent).
     ///
-    /// Streams the S3 list directly into concurrent deletes (`buffer_unordered`)
-    /// so listing and deletion overlap without materializing the full snapshot list.
+    /// Streams the S3 list directly into concurrent deletes (`buffer_unordered`) so listing and deletion overlap without materializing the
+    /// full snapshot list. Every listing entry and every failure folds into a `purge_tally`, and only a tally with no failed listing, failed
+    /// delete or refused key is `Ok`: a purge that left objects behind returns `PurgeIncomplete`, and the caller's retry runs it again.
     #[instrument(skip(self), fields(name = %name))]
     pub async fn delete_all_snapshots(&self, db: &str, name: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let owners = ObjectPath::from(format!("{}/snapshot-owners/{}/", self.base_path, name));
+        let mut tally = tally_empty();
+        let owners = self.purge_prefix(db, name, true)?;
         let mut owner_stream = self.object_store.list(Some(&owners));
-        while let Some(Ok(meta)) = owner_stream.next().await {
-            // Every object a listing returns passes the purge gate before it is deleted (`purge_gate`: a purge deletes no pack).
-            let Some(target) = glidefs_kernels::purge_gate::purge_gate(db, meta.location.as_ref()) else {
-                tracing::error!(key = %meta.location, "purge refused an owner marker that is a pack's key");
-                continue;
+        while let Some(entry) = owner_stream.next().await {
+            let item = match entry {
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to list owner markers during purge");
+                    self.record_s3_list_error(&e);
+                    PurgeItem::ListFailed
+                }
+                // Every object a listing returns passes the purge gate before it is deleted (`purge_gate`: a purge deletes no pack).
+                Ok(meta) => match glidefs_kernels::purge_gate::purge_gate(db, meta.location.as_ref()) {
+                    None => {
+                        tracing::error!(key = %meta.location, "purge refused an owner marker that is a pack's key");
+                        PurgeItem::Refused
+                    }
+                    Some(target) => match self.object_store.delete(&ObjectPath::from(target.key())).await {
+                        Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
+                        Err(e) => {
+                            tracing::warn!(key = %meta.location, error = %e, "failed to delete an owner marker during purge");
+                            PurgeItem::DeleteFailed
+                        }
+                    },
+                },
             };
-            let _ = self.object_store.delete(&ObjectPath::from(target.key())).await;
+            tally = tally_step(tally, item);
         }
-        let prefix_str = format!("{}/snapshots/{}/", self.base_path, name);
-        let prefix = ObjectPath::from(prefix_str);
+        let prefix = self.purge_prefix(db, name, false)?;
         let store = Arc::clone(&self.object_store);
         let cb = self.circuit_breaker.clone();
         let db = db.to_string();
 
-        self.object_store
+        let tally = self
+            .object_store
             .list(Some(&prefix))
             .map(move |result| {
                 let store = Arc::clone(&store);
@@ -622,14 +713,13 @@ impl ContentStore {
                     let meta = match result {
                         Ok(m) => m,
                         Err(e) => {
-                            tracing::warn!(error = %e, "failed to list snapshot during delete_all (continuing)");
-                            return;
+                            tracing::warn!(error = %e, "failed to list snapshot during purge");
+                            return PurgeItem::ListFailed;
                         }
                     };
-                    let seq_str = meta.location.filename().unwrap_or_default().to_string();
                     let Some(target) = glidefs_kernels::purge_gate::purge_gate(&db, meta.location.as_ref()) else {
                         tracing::error!(key = %meta.location, "purge refused a snapshot that is a pack's key");
-                        return;
+                        return PurgeItem::Refused;
                     };
                     let result = store.delete(&ObjectPath::from(target.key())).await;
                     if let Some(cb) = &cb {
@@ -639,21 +729,25 @@ impl ContentStore {
                             Err(_) => cb.record_success(),
                         }
                     }
-                    if let Err(e) = &result
-                        && !matches!(e, object_store::Error::NotFound { .. })
-                    {
-                        tracing::warn!(
-                            snapshot = %seq_str, error = %e,
-                            "failed to delete snapshot during cleanup (continuing)"
-                        );
+                    match result {
+                        Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
+                        Err(e) => {
+                            tracing::warn!(key = %meta.location, error = %e, "failed to delete a snapshot during purge");
+                            PurgeItem::DeleteFailed
+                        }
                     }
                 }
             })
             .buffer_unordered(16)
-            .for_each(|()| async {})
+            .fold(tally, |t, item| async move { tally_step(t, item) })
             .await;
 
-        Ok(())
+        match purge_verdict(tally) {
+            PurgeVerdict::Done => Ok(()),
+            PurgeVerdict::ListFailed => Err(ContentStoreError::PurgeIncomplete("a listing failed")),
+            PurgeVerdict::DeleteFailed => Err(ContentStoreError::PurgeIncomplete("a delete failed")),
+            PurgeVerdict::Refused => Err(ContentStoreError::PurgeIncomplete("a key was refused")),
+        }
     }
 
     /// Fetch a byte range from an S3 key.
@@ -1268,6 +1362,19 @@ mod tests {
         let gate = include_str!("../../../kernels/src/purge_gate.rs");
         assert_eq!(gate.matches("PurgeTarget {").count(), 3, "the struct, its impl and the one mint in purge_gate");
         assert!(!gate.contains("derive(") || !gate[gate.find("pub struct PurgeTarget").unwrap() - 40..gate.find("pub struct PurgeTarget").unwrap()].contains("derive"));
+    }
+
+    /// `snapshot_put` (theorem M): a published snapshot is never replaced. The same bytes again are an idempotent retry; other bytes are a
+    /// conflict and the store keeps what it held (`mut_s2_snapshot_overwrites` replaces it).
+    #[tokio::test]
+    async fn a_published_snapshot_is_never_replaced() {
+        let store = test_store("test-bucket");
+        let first = store.put_snapshot("vol", 7, b"first".to_vec()).await.unwrap();
+        let again = store.put_snapshot("vol", 7, b"first".to_vec()).await.unwrap();
+        assert_eq!(first.etag, again.etag, "an identical retry is acknowledged with the stored object's etag");
+        let other = store.put_snapshot("vol", 7, b"other".to_vec()).await;
+        assert!(matches!(other, Err(ContentStoreError::SnapshotConflict(_))), "other bytes at a published key conflict: {:?}", other.as_ref().err());
+        assert_eq!(store.get_snapshot("vol", 7).await.unwrap().unwrap(), b"first", "the published bytes are untouched");
     }
 
     #[tokio::test]
