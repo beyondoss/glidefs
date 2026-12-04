@@ -1259,7 +1259,8 @@ impl ExportRouter {
             // The decision is the proven kernel's (`fence_kernel::attach_seize`): grant iff the caller's composite token is at least the
             // stored one, the volume then holds the caller's token (a refusal leaves the stored one), and a grant stamps only a higher token.
             // The `0/0` caller against an unfenced volume is granted with equal tokens: nothing to stamp.
-            let d = crate::block::fence::attach_seize(stored_gen, stored_lease, my_gen, my_lease);
+            let expected_etag = cache.inner.manifest_etag.lock().clone();
+            let d = crate::block::fence::attach_seize(stored_gen, stored_lease, my_gen, my_lease, expected_etag.is_some());
             if d.fence == Fence::Reject {
                 return Ok(Fence::Reject);
             }
@@ -1274,7 +1275,6 @@ impl ExportRouter {
 
             // Seize: stamp the new token into the manifest via the existing
             // If-Match CAS so an older incumbent's next sync is rejected.
-            let expected_etag = cache.inner.manifest_etag.lock().clone();
             let bytes = {
                 let mut m = volume_manifest.write();
                 m.generation = effective_gen;
@@ -1282,14 +1282,14 @@ impl ExportRouter {
                 m.serialize()
                     .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?
             };
-            // The put mode is the kernel's (`export_lifecycle::stamp_mode`, `thm_no_attach_after_a_purge_claim`): `Create` when no manifest was
+            // The put mode is the verdict's (`fence_kernel::attach_seize`, `thm_no_attach_after_a_purge_claim`): `Create` when no manifest was
             // read, `IfMatch` on the ETag that was; never an unconditional PUT, which could overwrite a purge's Purging record. A lost race
             // falls to the reload below and the loop re-runs the fence against what is there now.
-            let stamped = match glidefs_kernels::export_lifecycle::stamp_mode(expected_etag.is_some()) {
-                glidefs_kernels::export_lifecycle::PutMode::Create => content_store.put_manifest_if_absent(name, bytes).await,
-                glidefs_kernels::export_lifecycle::PutMode::IfMatch => content_store.put_manifest(name, bytes, expected_etag.as_deref()).await,
+            let stamped = match d.stamp {
+                crate::block::fence::PutMode::Create => content_store.put_manifest_if_absent(name, bytes).await,
+                crate::block::fence::PutMode::IfMatch => content_store.put_manifest(name, bytes, expected_etag.as_deref()).await,
                 #[cfg(feature = "mut_attach_stamp_unconditional")]
-                glidefs_kernels::export_lifecycle::PutMode::Overwrite => content_store.put_manifest(name, bytes, None).await,
+                crate::block::fence::PutMode::Overwrite => content_store.put_manifest(name, bytes, None).await,
             };
             match stamped {
                 Ok(new_etag) => {

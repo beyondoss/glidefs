@@ -114,7 +114,7 @@ mut_promote_admits_stale = []
 mut_detach_forgives_failed_close = []
 # A lineage read that failed or found nothing records no lineage: Verus red on `export_lifecycle::lineage_record`.
 mut_lineage_failed_is_none = []
-# The attach fence stamps its token with an unconditional PUT (today): Verus red on `export_lifecycle::thm_no_attach_after_a_purge_claim`.
+# The attach fence stamps its token with an unconditional PUT (today): Verus red on `fence_kernel::attach_seize` and `export_lifecycle::thm_no_attach_after_a_purge_claim`.
 mut_attach_stamp_unconditional = []
 # An export whose recovery failed or whose definition is unsaved serves: Verus red on `export_lifecycle::boot_fate`.
 mut_boot_serves_unrecovered = []

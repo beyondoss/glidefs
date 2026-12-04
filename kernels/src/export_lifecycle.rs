@@ -379,52 +379,13 @@ pub fn mutation_gate(op: Mutation, stored: Stored, my_generation: u64, my_lease_
     }
 }
 
-/// How the attach fence stamps its token into the volume's manifest (`Router::enforce_attach_fence`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PutMode {
-    /// The attach read no manifest: create it, and fail if one exists (a purge may have sealed it since).
-    Create,
-    /// The attach read a manifest with this ETag: replace exactly that version.
-    IfMatch,
-    /// Today's unconditional PUT: overwrites whatever is there, a Purging record included.
-    #[cfg(feature = "mut_attach_stamp_unconditional")]
-    Overwrite,
-}
-
-#[cfg(not(feature = "mut_attach_stamp_unconditional"))]
-pub open spec fn stamp_mode_spec(etag_known: bool) -> PutMode {
-    if etag_known { PutMode::IfMatch } else { PutMode::Create }
-}
-
-#[cfg(feature = "mut_attach_stamp_unconditional")]
-pub open spec fn stamp_mode_spec(etag_known: bool) -> PutMode {
-    PutMode::Overwrite
-}
-
-/// The put mode of the attach's stamp, decided by what the attach read: never an unconditional PUT.
-pub fn stamp_mode(etag_known: bool) -> (m: PutMode)
-    ensures
-        m == stamp_mode_spec(etag_known),
-        etag_known ==> m == PutMode::IfMatch,
-        !etag_known ==> m == PutMode::Create,
-{
-    #[cfg(feature = "mut_attach_stamp_unconditional")]
-    {
-        return PutMode::Overwrite;
-    }
-    #[cfg(not(feature = "mut_attach_stamp_unconditional"))]
-    {
-        if etag_known { PutMode::IfMatch } else { PutMode::Create }
-    }
-}
-
 /// Whether the store accepts a stamp in this mode against the record as it is now.
-pub open spec fn stamp_ok(v: V, m: PutMode) -> bool {
+pub open spec fn stamp_ok(v: V, m: fence_kernel::PutMode) -> bool {
     match m {
-        PutMode::Create => !v.exists,
-        PutMode::IfMatch => v.exists && v.ver == v.av,
+        fence_kernel::PutMode::Create => !v.exists,
+        fence_kernel::PutMode::IfMatch => v.exists && v.ver == v.av,
         #[cfg(feature = "mut_attach_stamp_unconditional")]
-        PutMode::Overwrite => true,
+        fence_kernel::PutMode::Overwrite => true,
     }
 }
 
@@ -468,7 +429,7 @@ pub open spec fn venabled(v: V, e: VEvent) -> bool {
     match e {
         VEvent::AttachRead => true,
         VEvent::Seize { g, l } => v.a_read && g < 0xFFFF_FFFF_FFFF_FFFFu64 && fence_kernel::compose_spec(g, l) >= fence_kernel::compose_spec(v.ag, v.al)
-            && stamp_ok(v, stamp_mode_spec(v.a_known)),
+            && stamp_ok(v, fence_kernel::stamp_mode_spec(v.a_known)),
         VEvent::Read => true,
         VEvent::Claim { g, l } => v.read && v.ver == v.sv && gate_spec(Mutation::Purge, Stored::Token { generation: v.sg, lease_revision: v.sl }, g, l)
             == Gate::Claim,
@@ -528,7 +489,7 @@ pub proof fn lemma_every_purge_event_keeps_the_invariant(v: V, e: VEvent)
 }
 
 /// No attach is admitted after a purge's claim succeeded, whatever it read before: the Purging record outranks every token an attach can carry,
-/// and the attach's stamp is `Create` (fails, the record exists) or `IfMatch` on the version it read (fails, the claim moved it).
+/// and the attach's stamp (`fence_kernel::attach_seize`'s verdict) is `Create` (fails, the record exists) or `IfMatch` on the version it read (fails, the claim moved it).
 pub proof fn thm_no_attach_after_a_purge_claim(v: V, g: u64, l: u64)
     requires
         vinv(v),
