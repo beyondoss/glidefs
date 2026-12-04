@@ -7,14 +7,18 @@ use crate::block::wal::serialize_entry;
 use super::{CacheError, WriteCache};
 
 impl WriteCache<Active> {
+    /// A strictly newer generation took the volume: this writer's writes can never commit.
+    pub fn is_fenced(&self) -> bool {
+        self.inner.fenced.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Mark each non-dirty block DIRTY, give it a sequence number, append the
-    /// WAL entries, and sync if configured.
+    /// WAL entries. The entry is in the OS's buffer when the write is acknowledged; it is synced by the guest's FLUSH or a FUA write
+    /// (`flush`, `durability::flush_plan`), never per write.
     ///
     /// Must be called while holding a `data_file` lock guard (read or write).
-    /// The `df` reference is needed for `sync_all()` when `wal_sync` is enabled.
     fn wal_append_and_mark_dirty(
         &self,
-        df: &super::inner::SyncFile,
         start_block: u64,
         end_block: u64,
     ) -> Result<(), CacheError> {
@@ -44,12 +48,7 @@ impl WriteCache<Active> {
 
         if !batch.is_empty() {
             self.inner.wal.append_batch(&batch)?;
-            if self.inner.config.wal_sync {
-                df.sync_all()?;
-                self.inner.wal.sync()?;
-            } else {
-                self.inner.wal.flush()?;
-            }
+            self.inner.wal.flush()?;
         }
 
         Ok(())
@@ -152,7 +151,7 @@ impl WriteCache<Active> {
                 }
                 df.write_all_at(data, offset)?;
                 self.inner.capture_page_crcs(offset, data);
-                self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+                self.wal_append_and_mark_dirty(start_block, end_block)?;
                 Ok(true)
             })
             // Claim no longer ours: the block was re-claimed by a later
@@ -182,34 +181,38 @@ impl WriteCache<Active> {
         data: &[u8],
         require_promotion: bool,
     ) -> Result<(), CacheError> {
-        // Single-attach fence: once a strictly-newer generation has taken this
-        // volume, reject all further guest writes. They could never durably
-        // commit (the manifest sync is fenced), so ACKing them would be a lie.
-        if self
-            .inner
-            .fenced
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            let held = *self.inner.current_generation.lock();
-            return Err(CacheError::Fenced {
-                held,
-                superseded_by: 0,
-            });
+        // The admission is the kernel's: a fenced writer's writes could never durably commit (the manifest sync is fenced), so they are
+        // refused rather than acknowledged. The same function the handler's paths call (`durability::write_admit`).
+        let end = offset.checked_add(data.len() as u64);
+        let facts = glidefs_kernels::durability::WriteFacts {
+            readonly: false,
+            in_bounds: end.is_some_and(|e| e <= self.inner.config.device_size),
+            empty: data.is_empty(),
+            fenced: self.is_fenced(),
+            degraded: false,
+            ssd_over_threshold: false,
+            has_new_blocks: false,
+            fua: false,
+        };
+        use glidefs_kernels::durability::{Admit, Refusal};
+        match glidefs_kernels::durability::write_admit(facts) {
+            Admit::Write { .. } => {}
+            Admit::Empty => return Ok(()),
+            Admit::Refuse(Refusal::Fenced) => {
+                let held = *self.inner.current_generation.lock();
+                return Err(CacheError::Fenced { held, superseded_by: 0 });
+            }
+            Admit::Refuse(Refusal::OutOfBounds) => {
+                return Err(CacheError::offset_out_of_bounds(
+                    end.unwrap_or(u64::MAX),
+                    self.inner.config.device_size,
+                ));
+            }
+            Admit::Refuse(other) => {
+                return Err(CacheError::Io(std::io::Error::other(format!("write refused: {other:?}"))));
+            }
         }
-
-        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
-            CacheError::offset_out_of_bounds(u64::MAX, self.inner.config.device_size)
-        })?;
-        if end > self.inner.config.device_size {
-            return Err(CacheError::offset_out_of_bounds(
-                end,
-                self.inner.config.device_size,
-            ));
-        }
-
-        if data.is_empty() {
-            return Ok(());
-        }
+        let end = end.unwrap_or(u64::MAX);
 
         // Calculate affected blocks
         let block_size = self.inner.config.block_size as u64;
@@ -259,7 +262,7 @@ impl WriteCache<Active> {
 
         self.inner.capture_page_crcs(offset, data);
 
-        self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+        self.wal_append_and_mark_dirty(start_block, end_block)?;
 
         drop(df);
 
@@ -353,7 +356,7 @@ impl WriteCache<Active> {
 
         self.inner.capture_zero_page_crcs(offset, len);
 
-        self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+        self.wal_append_and_mark_dirty(start_block, end_block)?;
 
         drop(df);
 
@@ -488,7 +491,7 @@ impl WriteCache<Active> {
 
         self.inner.capture_page_crcs(offset, data);
 
-        self.wal_append_and_mark_dirty(&df, start_block, end_block)?;
+        self.wal_append_and_mark_dirty(start_block, end_block)?;
 
         drop(df);
 
@@ -588,7 +591,7 @@ impl WriteCache<Active> {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn commit_after_zc_write_with(
         &self,
-        df: &super::inner::SyncFile,
+        _df: &super::inner::SyncFile,
         offset: u64,
         length: u64,
     ) -> Result<(), CacheError> {
@@ -605,7 +608,7 @@ impl WriteCache<Active> {
         // The kernel just replaced these bytes: any baseline CRC left by an
         // earlier USER_COPY write is now stale and would fail flush verification.
         self.inner.invalidate_page_crcs(offset, length);
-        self.wal_append_and_mark_dirty(df, start_block, end_block)?;
+        self.wal_append_and_mark_dirty(start_block, end_block)?;
         Ok(())
     }
 }

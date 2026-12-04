@@ -45,7 +45,6 @@ impl BenchHarness {
             device_name: "bench".to_string(),
             device_size,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
 
         let content_store = ContentStore::new(Arc::clone(&s3), "bench");

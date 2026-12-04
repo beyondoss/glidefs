@@ -44,7 +44,6 @@ async fn router(cache_dir: &Path, s3: Arc<dyn ObjectStore>) -> ExportRouter {
         block_size: BS,
         clean_cache,
         pack_index_cache: None,
-        wal_sync: false,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         // Manual flush: nothing reaches S3 behind the test's back, so the

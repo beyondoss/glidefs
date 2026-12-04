@@ -417,8 +417,6 @@ pub struct RouterConfig {
     /// Pre-built pack-index cache (with the server's O_DIRECT/sizing policy). When
     /// `None`, the router opens a buffered, default-sized one (CLI/test path).
     pub pack_index_cache: Option<Arc<PackIndexCache>>,
-    /// Whether to fsync the WAL after each write batch
-    pub wal_sync: bool,
     /// Max concurrent S3 pack uploads across all exports (0 = unlimited).
     pub max_s3_uploads: usize,
     /// Max concurrent S3 pack downloads across all exports (0 = unlimited).
@@ -494,9 +492,6 @@ pub struct ExportRouter {
 
     /// Shared clean cache across all exports (content-addressed dedup)
     clean_cache: Arc<dyn BlockCache>,
-
-    /// Whether to fsync the WAL after each write batch
-    wal_sync: bool,
 
     /// Default blocks per pack for new exports (from global config).
     default_flush_threshold: usize,
@@ -844,7 +839,6 @@ impl ExportRouter {
             block_size: config.block_size,
             pack_index_cache,
             clean_cache: config.clean_cache,
-            wal_sync: config.wal_sync,
             default_flush_threshold: config.default_flush_threshold,
             scrubber_metrics: Arc::new(crate::block::scrubber::ScrubberMetrics::new()),
             s3_circuit_breaker,
@@ -1759,7 +1753,6 @@ impl ExportRouter {
                 device_name: name.clone(),
                 device_size,
                 block_size,
-                wal_sync: self.wal_sync,
             };
 
             // Open a fresh cache (local SSD starts empty, reads go through VolumeManifest → ChunkMetaCache → S3)
@@ -1813,7 +1806,6 @@ impl ExportRouter {
                 device_name: name.clone(),
                 device_size,
                 block_size,
-                wal_sync: self.wal_sync,
             };
             let cache = WriteCache::open(cache_config)?;
             info!("Recovering write cache for export '{}'...", name);
@@ -2801,7 +2793,6 @@ impl ExportRouter {
             device_name: format!("bless-oci-{}", name),
             device_size,
             block_size: self.block_size,
-            wal_sync: false,
         })?);
         // Bless is offline + write-once/read-many: use the highest zstd level.
         cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
@@ -4111,7 +4102,6 @@ impl ExportRouter {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -4285,7 +4275,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -4376,7 +4365,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -6585,7 +6573,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -6626,7 +6613,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -6678,7 +6664,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -6712,7 +6697,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -6826,7 +6810,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -7084,7 +7067,6 @@ mod tests {
                 block_size: 128 * 1024,
                 clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 0,
                 max_s3_downloads: 0,
                 default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
@@ -7143,7 +7125,6 @@ mod tests {
             block_size: 128 * 1024,
             clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
             pack_index_cache: None,
-            wal_sync: false,
             max_s3_uploads: 0,
             max_s3_downloads: 0,
             default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,

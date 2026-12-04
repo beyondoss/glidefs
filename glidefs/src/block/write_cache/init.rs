@@ -42,29 +42,23 @@ impl WriteCache<Initializing> {
         let wal_path = config.wal_path();
         let export_name = config.device_name.clone();
 
-        // Track recovery issues for metrics
-        let recovery_warning_count: u64 = 0;
 
         // Replay WAL entries after persisted sequence. When recovering from
         // a mid-flush crash (rotation_seq > 0), replay from the rotation point
         // to capture post-rotation writes — these blocks have authoritative data
         // in the active file (even zeros). Safe: already-DIRTY blocks from the
         // metadata are skipped (idempotent state transitions).
-        let wal_min_seq = if rotation_seq > 0 && rotation_seq < persisted_max_seq {
-            rotation_seq
-        } else {
-            persisted_max_seq
-        };
-        let wal_entries = match Wal::replay(&wal_path, wal_min_seq) {
-            Ok(entries) => {
-                if !entries.is_empty() {
+        let wal_min_seq = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
+        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq) {
+            Ok(replay) => {
+                if !replay.entries.is_empty() {
                     info!(
-                        entries = entries.len(),
-                        min_seq = persisted_max_seq + 1,
+                        entries = replay.entries.len(),
+                        min_seq = wal_min_seq + 1,
                         "replaying WAL entries"
                     );
                 }
-                entries
+                replay
             }
             Err(e) => {
                 return Err(CacheError::Io(std::io::Error::other(
@@ -72,15 +66,37 @@ impl WriteCache<Initializing> {
                 )));
             }
         };
+        // Torn tail records dropped: the counted warning.
+        let recovery_warning_count: u64 = replay.torn_tails;
+        let wal_entries = &replay.entries;
+        let max_wal_seq_seen = wal_entries.iter().map(|e| e.sequence).max().unwrap_or(0);
+
+        // One decision for the whole recovery (`durability::recover_plan`): refuse a corrupt WAL, copy back and sync before unlinking the
+        // flushing file, the sequence counter's start.
+        let flushing_path = config.flushing_path();
+        let in_successor_passive_mode = super::inner::successor_passive();
+        let flushing_exists = flushing_path.exists();
+        let plan = match glidefs_kernels::durability::recover_plan(glidefs_kernels::durability::RecoverFacts {
+            flushing_exists,
+            passive: in_successor_passive_mode,
+            wal_corrupt: replay.corrupt_records > 0,
+            persisted_max_seq,
+            wal_max_seq: max_wal_seq_seen,
+        }) {
+            glidefs_kernels::durability::Recover::Go(plan) => plan,
+            glidefs_kernels::durability::Recover::Refuse => {
+                return Err(CacheError::Io(std::io::Error::other(format!(
+                    "WAL has {} record(s) with a bad CRC that are not the tail: refusing to open (an acknowledged write may be lost)",
+                    replay.corrupt_records
+                ))));
+            }
+        };
 
         // Apply WAL entries: mark blocks dirty in SparseStateMap.
         // WAL stores metadata only — block data lives on the SSD cache file
         // (which was pwrite'd before the WAL entry was appended).
-        let mut max_wal_seq = persisted_max_seq;
-
-        for entry in &wal_entries {
+        for entry in wal_entries {
             let block_index = entry.block_index as usize;
-            max_wal_seq = max_wal_seq.max(entry.sequence);
 
             // Mark block as dirty in state_map
             if block_index < num_blocks {
@@ -98,8 +114,7 @@ impl WriteCache<Initializing> {
         }
 
         // Initialize sequence counter
-        let initial_seq = persisted_max_seq.max(max_wal_seq);
-        let sequence = SequenceNumber::new(initial_seq);
+        let sequence = SequenceNumber::new(plan.initial_seq);
 
         // Rewrite the WAL with only valid entries to remove any torn tail.
         //
@@ -123,12 +138,11 @@ impl WriteCache<Initializing> {
         // successor uses the existing inode as-is and lets the
         // predecessor's flush_scheduler / our own post-takeover
         // checkpoint handle WAL hygiene.
-        let in_successor_passive_mode = super::inner::successor_passive();
-        if !in_successor_passive_mode {
+        if plan.rewrite_wal {
             use crate::block::wal::serialize_entry;
             use std::io::Write as IoWrite;
             let mut buf = Vec::new();
-            for entry in &wal_entries {
+            for entry in wal_entries {
                 serialize_entry(&mut buf, entry.block_index, entry.sequence);
             }
             let tmp_path = wal_path.with_extension("wal.tmp");
@@ -196,8 +210,7 @@ impl WriteCache<Initializing> {
         // case, WAL entries (seq > persisted_max_seq) identify post-rotation
         // writes; other DIRTY blocks are pre-rotation and need recovery
         // from the flushing file.
-        let flushing_path = config.flushing_path();
-        if flushing_path.exists() && in_successor_passive_mode {
+        if !plan.copy_back && flushing_exists {
             // **Handoff successor passive mode**: the flushing file
             // belongs to the still-running predecessor's in-flight
             // S3 upload. We must NOT recover from it here — recovery
@@ -222,7 +235,7 @@ impl WriteCache<Initializing> {
                 rotation_seq,
                 "found flushing file — deferring recovery until after handoff cutover (passive mode)"
             );
-        } else if flushing_path.exists() {
+        } else if plan.copy_back {
             info!(rotation_seq, "found flushing file — recovering from interrupted flush");
             let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
             let block_size = config.block_size;
@@ -237,7 +250,7 @@ impl WriteCache<Initializing> {
                     .filter(|&(_, state)| state == SparseBlockState::DIRTY)
                     .map(|(idx, _)| idx)
                     .collect();
-                for entry in &wal_entries {
+                for entry in wal_entries {
                     let idx = entry.block_index as usize;
                     if idx < num_blocks {
                         set.insert(idx);
@@ -284,7 +297,8 @@ impl WriteCache<Initializing> {
                 }
             }
             drop(flushing_file);
-            std::fs::remove_file(&flushing_path)?;
+            // The copied blocks are the only copy of data the guest was told is durable: sync them and the directory, then unlink.
+            super::inner::finish_copy_back(&plan, &data_file, &config.cache_dir, &flushing_path)?;
             info!(
                 recovered_blocks = recovered,
                 skipped_blocks = skipped,
@@ -383,6 +397,11 @@ impl WriteCache<Initializing> {
             flushing_active: AtomicBool::new(false),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
+            rotated_synced: AtomicBool::new(false),
+            dir_epoch: AtomicU64::new(0),
+            dir_synced_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),
             #[cfg(feature = "test-utils")]
             flush_sync: parking_lot::Mutex::new(None),
@@ -478,6 +497,11 @@ impl WriteCache<Initializing> {
             flushing_active: AtomicBool::new(false),
             rotation_seq: AtomicU64::new(0),
             ckpt_skips: std::sync::atomic::AtomicU32::new(0),
+            rotated_synced: AtomicBool::new(false),
+            dir_epoch: AtomicU64::new(0),
+            dir_synced_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),
             #[cfg(feature = "test-utils")]
             flush_sync: parking_lot::Mutex::new(None),

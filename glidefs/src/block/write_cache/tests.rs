@@ -16,7 +16,6 @@ fn test_config(dir: &Path) -> WriteCacheConfig {
         device_name: "test".to_string(),
         device_size: 1024 * 1024, // 1MB
         block_size: 4096,         // 4KB for testing
-        wal_sync: false,
     }
 }
 
@@ -49,6 +48,49 @@ async fn test_write_read() {
 
     // Should have dirty blocks now
     assert!(cache.dirty_block_count() > 0);
+}
+
+/// Red under `mut_d1_today` (the rotated file is never synced) and `mut_d7b_today` (a FLUSH ignores unsynced directory changes): after a
+/// rotation, an acknowledged FLUSH has synced the rotated file and every directory change, even one whose own directory fsync failed.
+#[tokio::test]
+async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"acknowledged before the rotation").unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(!cache.inner.rotated_synced.load(Ordering::Acquire), "a rotation leaves the rotated file unsynced");
+    // The rotation's own directory fsync "failed": its change stays pending.
+    cache.inner.dir_epoch.fetch_add(1, Ordering::AcqRel);
+    cache.write(4096, b"acknowledged after the rotation").unwrap();
+    cache.flush().unwrap();
+    assert!(cache.inner.rotated_synced.load(Ordering::Acquire), "FLUSH syncs the rotated file");
+    assert_eq!(
+        cache.inner.dir_synced_epoch.load(Ordering::Acquire),
+        cache.inner.dir_epoch.load(Ordering::Acquire),
+        "FLUSH syncs the directory while a change of it is unsynced"
+    );
+}
+
+/// Red under `mut_d7_today`: a checkpoint whose directory fsync failed truncated the WAL anyway; now it keeps the WAL, reports the failure,
+/// and the next checkpoint (the directory fsync succeeding) truncates.
+#[tokio::test]
+async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    let wal_len = || std::fs::metadata(dir.path().join("test.wal")).unwrap().len();
+    assert!(wal_len() > 0);
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    assert!(cache.checkpoint().await.is_err(), "a checkpoint whose rename is not durable reports it");
+    assert!(wal_len() > 0, "and keeps the WAL");
+    // Every FLUSH fails until the directory fsync succeeds: no acknowledgement rests on the unsynced rename.
+    assert!(cache.flush().is_err());
+    cache.inner.dir_sync_fails.store(false, Ordering::Release);
+    cache.flush().unwrap();
+    cache.checkpoint().await.unwrap();
+    assert_eq!(wal_len(), 0, "a durable snapshot truncates the WAL");
 }
 
 #[tokio::test]
@@ -165,7 +207,6 @@ impl V2Harness {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
         };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
@@ -871,7 +912,6 @@ async fn test_recovery_verifies_dirty_blocks_readable() {
         device_name: "test-recovery".to_string(),
         device_size: 1024 * 1024,
         block_size,
-        wal_sync: false,
     };
 
     let _clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
@@ -923,7 +963,6 @@ async fn test_concurrent_flush_and_writes() {
         device_name: "conc-flush".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store = Arc::new(crate::block::content_store::ContentStore::new(
@@ -1025,7 +1064,6 @@ async fn test_draining_state_transition() {
         device_name: "drain-test".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
 
     let _clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
@@ -1088,7 +1126,6 @@ async fn test_concurrent_flush_write_s3_convergence() {
         device_name: "s3-converge".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store = Arc::new(crate::block::content_store::ContentStore::new(
@@ -1343,7 +1380,6 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         device_name: "crc32-conc".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store = Arc::new(crate::block::content_store::ContentStore::new(
@@ -1481,7 +1517,6 @@ fn bottomless_config(dir: &Path) -> WriteCacheConfig {
         device_name: "test".to_string(),
         device_size: 1024 * 1024, // 1MB
         block_size: 4096,         // 4KB for testing
-        wal_sync: false,
     }
 }
 
@@ -1508,7 +1543,6 @@ impl BottomlessHarness {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
             };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
@@ -1744,7 +1778,6 @@ async fn test_bottomless_clean_to_not_present_migration() {
             device_name: "test".to_string(),
             device_size: 1024 * 1024,
             block_size: 4096,
-            wal_sync: false,
         };
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
@@ -1770,7 +1803,6 @@ async fn test_bottomless_clean_to_not_present_migration() {
             device_name: "test".to_string(),
             device_size: 1024 * 1024,
             block_size: 4096,
-            wal_sync: false,
         };
 
         let cache = WriteCache::<Initializing>::open(config).unwrap();
@@ -2092,7 +2124,6 @@ async fn test_bottomless_clean_cache_warming() {
         device_name: "test".to_string(),
         device_size: 1024 * 1024,
         block_size: 4096,
-        wal_sync: false,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store =
@@ -2888,7 +2919,6 @@ async fn test_crash_recovery_preserves_post_rotation_zero_write() {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
         };
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
@@ -2946,7 +2976,6 @@ async fn test_crash_recovery_preserves_post_rotation_zero_write() {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            wal_sync: false,
         };
         let flushing_path = config.flushing_path();
         assert!(

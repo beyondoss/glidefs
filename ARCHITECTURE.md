@@ -12,10 +12,12 @@ Guest VM
     ▼
 Transport ──► ExportRouter ──► BlockHandler
                                     │
-                              ┌─────┤ pre-checks
+                              ┌─────┤ admission: `durability::write_admit`, one function on every
+                              │     │ path (async, NBD, trim, write-zeroes, ZC pre-write AND ZC commit)
+                              │     ├── degraded or fenced?    → EIO
                               │     ├── readonly?              → EPERM
-                              │     ├── SSD >95% + new blocks? → ENOSPC
-                              │     └── offset > device_size?  → EINVAL
+                              │     ├── offset > device_size?  → EINVAL
+                              │     └── SSD >95% + new blocks? → ENOSPC
                               │
                               ▼ OK
                          BlockHandler::backfill_and_write()
@@ -353,9 +355,22 @@ If a crash occurs mid-flush, the flushing file persists on disk. On startup:
 
 1. `load_metadata()` converts SYNCING→DIRTY (conservative)
 2. If `{name}.flushing` exists: copy all DIRTY block data from flushing file to active file
-3. Delete flushing file
+3. fsync the active file and the cache directory, then delete the flushing file (`durability::recover_plan`: the copies are the only copy once the source goes, so they are durable first; the same tail runs in `release_flushing_file`, `recover_pending_flush_file` and the orphan removal in `flush_dirty_inner`)
 
 **Invariant**: after recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3).
+
+### What an acknowledged FLUSH makes durable
+
+The contract is FLUSH and FUA only: a write is acknowledged with its data and WAL entry in the page cache (there is no `wal_sync` option). A guest FLUSH, or a write with FUA (decoded by `durability::decode_io` on every transport, ZC included), makes every earlier acknowledged write durable. `WriteCache::flush` executes `durability::flush_plan`, under the rotation gate (the data-file read lock), so no rotation moves acknowledged writes between the plan and its syncs:
+
+- the active file, always;
+- the rotated (flushing) file, once per rotation (`rotated_synced`): writes acknowledged before the rotation live there and the rotation does not sync it;
+- the WAL, always;
+- the cache directory while any change of it is unsynced (`dir_epoch > dir_synced_epoch`): a rotation's rename and new file, a metadata snapshot's rename are durable only after a directory fsync. A failed directory fsync leaves the epoch pending, so every FLUSH retries it and fails until it succeeds.
+
+`checkpoint()` truncates the WAL only when `durability::checkpoint_verdict` says so: the snapshot is saved, its rename is covered by a directory fsync, nothing was appended since, no handoff runs. A failed directory fsync keeps the WAL and the checkpoint returns an error.
+
+`durability.rs` proves, over every write with no bound (Write, Flush, Rotate, UploadDone, Checkpoint, Crash, Recover; the environment: fsync covers its file only, a directory change is durable after a directory fsync, unsynced bytes may be absent or torn), that a write covered by an acknowledged FLUSH, or written with FUA, is in the recovered image and stays so through further crashes. The model composes the kernel fns' specs; `scripts/verify-kernels.sh --features mut_d1_today ...` (one mutant per past behaviour) goes red. Checkpoints are atomic in the model: the concurrent snapshot window is the `seq_counter`/`truncate_if` rule below.
 
 ### ublk Interaction
 
@@ -614,7 +629,7 @@ Append-only on local SSD. Metadata only — block data lives in the cache file.
 [block_index:u64][sequence:u64][crc32:u32]   (20 bytes per entry)
 ```
 
-CRC32 trailer detects torn writes. On recovery, replay stops at the first corrupt entry — the torn tail is discarded, not an error. WAL is truncated after block map persistence, under one rule: **a checkpoint may drop only entries its snapshot already contains.**
+CRC32 trailer detects torn writes. Each record is judged by `durability::wal_record_verdict`: an intact record is kept; the last record, short or failing its CRC, is the torn tail and is dropped and counted (`recovery_warnings`); a complete record that fails its CRC with more of the file after it may hold an acknowledged dirty mark, so `recover_plan` refuses to open (counted in `wal::CORRUPT_RECORDS`) rather than skip it. A read error other than a short record aborts the open. WAL is truncated after block map persistence, under one rule: **a checkpoint may drop only entries its snapshot already contains.**
 
 - A writer marks its block DIRTY *before* it takes a sequence number (`write.rs`), so every entry with `seq <= s` belongs to a block that is DIRTY in any snapshot taken after `s` was read.
 - `save_block_states` reads `s = sequence.current()` *before* serializing the state map and persists that `s` as `max_sequence`. Reading it afterwards persisted a sequence newer than the state, and `Wal::replay(min_sequence)` then dropped the entry of a block dirtied in between.
@@ -847,7 +862,6 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 | `block_size` | 128 KB | Fixed block size (4 KB–1 MB, power of 2). Matches ZFS recordsize. Smaller blocks reduce write amplification for random I/O. |
 | `max_s3_uploads` | 128 | Global semaphore cap on concurrent S3 PUT operations across all exports. 0 = unlimited. |
 | `max_s3_downloads` | 512 | Global semaphore cap on concurrent S3 GET operations across all exports. 0 = unlimited. |
-| `wal_sync` | false | When false: WAL appends use OS buffer flush (~20µs). When true: fsync per batch (~10ms). Set true on SSDs without power-loss protection. |
 | `scrubber_blocks_per_second` | 0 (disabled) | Rate limit for background CleanCache hash verification. Set to 1000+ for continuous integrity checking. |
 | `nbd_dead_conn_timeout` | 30 s | Seconds the kernel NBD driver queues I/O when the socket disconnects. Enables hot reload without client timeouts. 0 disables. |
 | `shutdown_timeout_secs` | 30 s | Graceful shutdown window: all exports are drained to S3 within this period. Exports exceeding it log a warning and exit with dirty blocks. |

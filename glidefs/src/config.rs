@@ -335,13 +335,6 @@ pub struct NbdConfig {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub scrubber_blocks_per_second: Option<u64>,
 
-    /// Whether to fsync the WAL after each write batch (default: false).
-    /// When false, the WAL uses OS buffer flush only (~20µs writes).
-    /// Set true on SSDs without power-loss protection to guarantee
-    /// WAL durability at the cost of ~10ms per write batch.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub wal_sync: Option<bool>,
-
     /// Graceful shutdown timeout in seconds (default: 30).
     /// Exports are drained to S3 within this window; if exceeded, the process
     /// exits with a warning. Set higher for large caches with many dirty blocks.
@@ -506,11 +499,6 @@ impl NbdConfig {
     pub fn scrubber_blocks_per_second(&self) -> u64 {
         self.scrubber_blocks_per_second
             .unwrap_or(Self::DEFAULT_SCRUBBER_BPS)
-    }
-
-    /// Whether to fsync the WAL after each write batch (default: false).
-    pub fn wal_sync(&self) -> bool {
-        self.wal_sync.unwrap_or(false)
     }
 
     pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
@@ -944,7 +932,6 @@ impl Settings {
                     device_size_gb: None,
                     flush_threshold: None,
                     scrubber_blocks_per_second: None,
-                    wal_sync: None,
                     shutdown_timeout_secs: None,
                     max_s3_uploads: None,
                     max_s3_downloads: None,

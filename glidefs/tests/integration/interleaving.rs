@@ -734,7 +734,6 @@ async fn recover_cache(dir: &TempDir, name: &str, s3: Arc<dyn ObjectStore>) -> A
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     Arc::new(WriteCache::open(config).unwrap().finish_recovery().await.unwrap())
 }
@@ -837,7 +836,6 @@ async fn crash_recover_flush_cold_read() {
             device_name: "crash-e2e".to_string(),
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
         let cache = Arc::new(
             WriteCache::open(config).unwrap()
@@ -894,7 +892,6 @@ async fn crash_during_flush_syncing_blocks() {
             device_name: "crash-syncing".to_string(),
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
         let cache = Arc::new(
             WriteCache::open(config).unwrap()
@@ -1057,7 +1054,6 @@ async fn manifest_window_writes_after_sync() {
         device_name: "manifest-post-sync".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let cache = Arc::new(
         WriteCache::open(config).unwrap()
@@ -1619,7 +1615,6 @@ async fn ms1_manifest_sync_retry_after_failure() {
             device_name: "ms1".to_string(),
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
-            wal_sync: false,
         };
         let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
@@ -1776,7 +1771,6 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
         device_name: "wf9".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
@@ -1886,7 +1880,6 @@ async fn ms4_etag_conflict_detected() {
         device_name: "ms4".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);

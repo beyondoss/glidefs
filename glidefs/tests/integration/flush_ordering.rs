@@ -32,7 +32,6 @@ fn test_config(dir: &TempDir, name: &str) -> WriteCacheConfig {
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: true, // production-grade: every write durable on SSD before ack
        
     }
 }
@@ -45,7 +44,6 @@ fn create_router_config(s3: Arc<dyn ObjectStore>, dir: &TempDir) -> RouterConfig
         block_size: BLOCK_SIZE,
         clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
         pack_index_cache: None,
-        wal_sync: true,
         max_s3_uploads: 0,
         max_s3_downloads: 0,
         default_flush_threshold: 500,
@@ -155,7 +153,6 @@ async fn test_flush_ordering_guarantee() {
 async fn test_flush_ordering_guarantee_wal_sync_false() {
     let temp_dir = TempDir::new().unwrap();
     let mut config = test_config(&temp_dir, "flush_order_nosync");
-    config.wal_sync = false;
 
     let block_a_data = vec![0xAAu8; BLOCK_SIZE];
     let block_b_data = vec![0xBBu8; BLOCK_SIZE];
@@ -315,7 +312,6 @@ async fn test_flush_concurrent_with_pressure_flush() {
         device_name: "vm1".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let reader_cache = WriteCache::open_fresh_active(reader_config).unwrap();
     let reader_pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);

@@ -266,7 +266,6 @@ fn test_config(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     }
 }
 
@@ -276,7 +275,6 @@ fn test_config_wal_sync(dir: &std::path::Path, name: &str) -> WriteCacheConfig {
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: true,
     }
 }
 
@@ -718,7 +716,6 @@ async fn test_pack_index_corruption_returns_error() {
         device_name: "idx-corrupt".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
     let reader_cache = WriteCache::open_fresh_active(reader_config).unwrap();
     let reader_cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
@@ -2055,7 +2052,6 @@ async fn test_full_chunk_cold_wake() {
         device_name: "full-chunk".to_string(),
         device_size: FULL_CHUNK_DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let content_store = ContentStore::new(Arc::clone(&s3), "test");
@@ -2118,7 +2114,6 @@ async fn test_full_chunk_cold_wake() {
         device_name: "full-chunk-reader".to_string(),
         device_size: FULL_CHUNK_DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let reader_cache = Arc::new(
@@ -2198,7 +2193,6 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 block_size: BLOCK_SIZE,
                 clean_cache,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,
@@ -2270,7 +2264,6 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 block_size: BLOCK_SIZE,
                 clean_cache: clean_cache2,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,
@@ -2347,7 +2340,6 @@ async fn test_c1_flushing_file_deleted_before_manifest_sync_causes_data_loss() {
         device_name: "c1-test".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let content_store = ContentStore::new(
@@ -2441,7 +2433,6 @@ async fn test_c2_flush_error_recovery_preserves_data() {
         device_name: "c2-test".to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-        wal_sync: false,
     };
 
     let content_store = ContentStore::new(
@@ -2552,7 +2543,6 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 block_size: BLOCK_SIZE,
                 clean_cache: clean_cache1,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,
@@ -2612,7 +2602,6 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 block_size: BLOCK_SIZE,
                 clean_cache: clean_cache2,
                 pack_index_cache: None,
-                wal_sync: false,
                 max_s3_uploads: 128,
                 max_s3_downloads: 512,
                 default_flush_threshold: DEFAULT_FLUSH_THRESHOLD,

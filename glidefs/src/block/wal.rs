@@ -43,6 +43,19 @@ fn process_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// What a WAL replay found.
+#[derive(Debug, Default)]
+pub struct Replay {
+    pub entries: Vec<WalEntry>,
+    /// Torn tail records dropped (at most one).
+    pub torn_tails: u64,
+    /// Records that failed their CRC with more of the file after them.
+    pub corrupt_records: u64,
+}
+
+/// Corrupt (non-tail, bad-CRC) WAL records seen by any replay in this process: a counted error, never a silent skip.
+pub static CORRUPT_RECORDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A single WAL entry: records that a chunk was modified.
 ///
 /// Block data is NOT stored in the WAL — on recovery, the SSD cache file
@@ -305,6 +318,16 @@ impl Wal {
         Ok(())
     }
 
+    /// The WAL's length in bytes now (no guard taken): a checkpoint compares it across its snapshot to know nothing was appended meanwhile.
+    pub fn len(&self) -> io::Result<u64> {
+        // SAFETY: `self.fd` is a valid open descriptor owned by `Wal`; `st` is a zeroed out-parameter fstat fills.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(self.fd, &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u64::try_from(st.st_size).unwrap_or(0))
+    }
+
     /// Truncate the WAL to zero length.
     ///
     /// Takes an exclusive write guard, blocking all concurrent appends.
@@ -365,47 +388,73 @@ impl Wal {
 
     /// Replay a WAL file, returning entries with sequence > min_sequence.
     ///
-    /// Returns `Ok(vec![])` if the file does not exist. A torn last record
-    /// (short read) is discarded. A complete 20 B record whose CRC fails is
-    /// skipped so a mid-file bitrot does not hide later DIRTY marks.
+    /// Returns `Ok(vec![])` if the file does not exist. A torn last record is discarded; a record that fails its CRC with more of the file
+    /// after it is an error (`replay_outcome`).
     pub fn replay(path: &Path, min_sequence: u64) -> io::Result<Vec<WalEntry>> {
+        let outcome = Self::replay_outcome(path, min_sequence)?;
+        if outcome.corrupt_records > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL record with a bad CRC that is not the tail",
+            ));
+        }
+        Ok(outcome.entries)
+    }
+
+    /// Replay a WAL file, judging each record with `durability::wal_record_verdict`: an intact record is kept; the torn last record is
+    /// dropped and counted; a record that fails its CRC with more of the file after it is counted and ends the scan, for the caller to
+    /// refuse (`durability::recover_plan`): it may have held an acknowledged dirty mark, so skipping it would lose the write.
+    pub fn replay_outcome(path: &Path, min_sequence: u64) -> io::Result<Replay> {
+        use glidefs_kernels::durability::{Record, wal_record_verdict};
+        let mut out = Replay::default();
         let file = match File::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(e),
         };
-
         let mut reader = io::BufReader::new(file);
-        let mut entries = Vec::new();
 
         loop {
-            match Self::read_entry(&mut reader) {
-                Ok(Some(entry)) => {
-                    if entry.sequence > min_sequence {
-                        entries.push(entry);
+            let (complete, entry) = match Self::read_entry(&mut reader) {
+                Ok(Some(entry)) => (true, Some(entry)),
+                Ok(None) => break, // clean EOF
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => (true, None),
+                // A short record is the torn tail; any other read error (EIO) is not: it must not silently drop the entries after it.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => (false, None),
+                Err(e) => return Err(e),
+            };
+            let last = if entry.is_some() {
+                false
+            } else {
+                use std::io::BufRead;
+                reader.fill_buf()?.is_empty()
+            };
+            match wal_record_verdict(complete, entry.is_some(), last) {
+                Record::Accept => {
+                    if let Some(entry) = entry {
+                        if entry.sequence > min_sequence {
+                            out.entries.push(entry);
+                        }
                     }
                 }
-                Ok(None) => break, // clean EOF
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                    tracing::warn!(
-                        recovered = entries.len(),
-                        error = %e,
-                        "skipping WAL record with bad CRC"
-                    );
-                    continue;
+                Record::TornTail => {
+                    out.torn_tails += 1;
+                    tracing::warn!(recovered = out.entries.len(), "WAL replay dropped the torn tail record");
+                    break;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        recovered = entries.len(),
-                        error = %e,
-                        "WAL replay stopped at truncated entry"
+                Record::Corrupt => {
+                    out.corrupt_records += 1;
+                    CORRUPT_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!(
+                        recovered = out.entries.len(),
+                        "WAL record with a bad CRC is not the tail: it may hold an acknowledged write"
                     );
                     break;
                 }
             }
         }
 
-        Ok(entries)
+        Ok(out)
     }
 
     /// Try to read one entry from the reader. Returns:
@@ -849,5 +898,55 @@ mod tests {
         wal2.append_batch(&buf).unwrap();
         drop(wal1);
         drop(wal2);
+    }
+
+    fn flip_crc_of_entry(path: &std::path::Path, entry_end: u64) {
+        let mut file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(entry_end - 4)).unwrap();
+        let mut b = [0u8; 4];
+        file.read_exact(&mut b).unwrap();
+        b[0] ^= 0xFF;
+        file.seek(SeekFrom::Start(entry_end - 4)).unwrap();
+        file.write_all(&b).unwrap();
+    }
+
+    /// Red under `mut_d5_today`: a bad-CRC record with more of the file after it was skipped, silently losing its dirty mark.
+    #[test]
+    fn a_bad_record_that_is_not_the_tail_is_counted_and_refused() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("test.wal");
+        {
+            let wal = Wal::open(&wal_path).unwrap();
+            for i in 1..=3 {
+                append_test_entry(&wal, i);
+            }
+        }
+        flip_crc_of_entry(&wal_path, 40);
+        let before = CORRUPT_RECORDS.load(std::sync::atomic::Ordering::Relaxed);
+        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        assert_eq!(out.corrupt_records, 1);
+        assert_eq!(out.torn_tails, 0);
+        assert!(CORRUPT_RECORDS.load(std::sync::atomic::Ordering::Relaxed) > before);
+        assert!(Wal::replay(&wal_path, 0).is_err(), "replay must refuse, never skip");
+    }
+
+    /// The torn tail (a short or bad-CRC last record) is dropped and counted, and it is not an error.
+    #[test]
+    fn a_torn_tail_is_dropped_and_counted_not_refused() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("test.wal");
+        {
+            let wal = Wal::open(&wal_path).unwrap();
+            for i in 1..=3 {
+                append_test_entry(&wal, i);
+            }
+        }
+        flip_crc_of_entry(&wal_path, 60);
+        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        assert_eq!((out.entries.len(), out.torn_tails, out.corrupt_records), (2, 1, 0));
+        OpenOptions::new().write(true).open(&wal_path).unwrap().set_len(50).unwrap();
+        let out = Wal::replay_outcome(&wal_path, 0).unwrap();
+        assert_eq!((out.entries.len(), out.torn_tails, out.corrupt_records), (2, 1, 0));
+        assert!(Wal::replay(&wal_path, 0).is_ok());
     }
 }

@@ -353,6 +353,35 @@ impl BlockHandler {
         }
     }
 
+    /// The admission of a write of `length` bytes at `offset`: `glidefs_kernels::durability::write_admit` over the facts read now. Every write
+    /// path calls it (async, NBD, trim, write-zeroes, and the zero-copy pre-write and commit), so no path admits a write the others refuse.
+    /// `Ok(None)` is an empty write (acknowledged, nothing to do); `Ok(Some(sync_after))` is whether a FLUSH must complete before the ack.
+    fn admit_write(&self, offset: u64, length: u64, fua: bool) -> CommandResult<Option<bool>> {
+        use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
+        let in_bounds = offset.checked_add(length).is_some_and(|end| end <= self.device_size());
+        let over = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed)) > WRITE_REJECT_THRESHOLD;
+        #[allow(clippy::cast_possible_truncation)]
+        let has_new_blocks = over && in_bounds && length > 0 && self.cache.has_new_blocks(offset, length as usize);
+        let facts = WriteFacts {
+            readonly: self.is_readonly(),
+            in_bounds,
+            empty: length == 0,
+            fenced: self.cache.is_fenced(),
+            degraded: self.degraded.load(Ordering::Acquire),
+            ssd_over_threshold: over,
+            has_new_blocks,
+            fua,
+        };
+        match write_admit(facts) {
+            Admit::Refuse(Refusal::Degraded | Refusal::Fenced) => Err(CommandError::IoError),
+            Admit::Refuse(Refusal::ReadOnly) => Err(CommandError::ReadOnly),
+            Admit::Refuse(Refusal::OutOfBounds) => Err(CommandError::InvalidArgument),
+            Admit::Refuse(Refusal::NoSpace) => Err(CommandError::NoSpace),
+            Admit::Empty => Ok(None),
+            Admit::Write { sync_after } => Ok(Some(sync_after)),
+        }
+    }
+
     /// Helper for the mutating public ops: short-circuit to `IoError` if
     /// degraded, `Frozen` if frozen for handoff. Reads should call
     /// `check_not_degraded` directly — frozen handlers serve reads.
@@ -1122,34 +1151,11 @@ impl BlockHandler {
     /// the write touches blocks not yet present on SSD.
     pub async fn write(&self, offset: u64, data: &[u8], fua: bool) -> CommandResult<()> {
         let start = Instant::now();
-        // NOTE: deliberately uses `check_not_degraded`, not `check_writable`.
-        // The handler-level freeze gate would return `CommandError::Frozen`
-        // (mapped to EBUSY) which fio and other guests treat as a hard
-        // I/O error. The kernel's `UBLK_F_USER_RECOVERY` transition
-        // (triggered when the predecessor drops its io_uring fds) is the
-        // correct mechanism — it *queues* bios in the kernel block layer
-        // instead of failing them, and the successor reissues them after
-        // takeover. `BlockHandler::freeze()` remains as a typestate hook
-        // for future use (e.g. snapshot orchestration) but does NOT gate
-        // writes during graceful handoff.
-        self.check_not_degraded()?;
-
-        if self.is_readonly() {
-            return Err(CommandError::ReadOnly);
-        }
-
-        if offset.checked_add(data.len() as u64).is_none_or(|end| end > self.device_size()) {
-            return Err(CommandError::InvalidArgument);
-        }
-
-        if data.is_empty() {
+        // Deliberately not `check_writable`: the freeze gate would answer EBUSY, which guests treat as a hard I/O error. The kernel's
+        // `UBLK_F_USER_RECOVERY` transition queues bios across a graceful handoff instead.
+        let Some(sync_after) = self.admit_write(offset, data.len() as u64, fua)? else {
             return Ok(());
-        }
-
-        let util = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed));
-        if util > WRITE_REJECT_THRESHOLD && self.cache.has_new_blocks(offset, data.len()) {
-            return Err(CommandError::NoSpace);
-        }
+        };
 
         self.metrics.record_guest_write(data.len() as u64);
 
@@ -1202,7 +1208,7 @@ impl BlockHandler {
         }
         self.check_flush_threshold();
 
-        if fua {
+        if sync_after {
             self.flush()?;
         }
 
@@ -1226,18 +1232,9 @@ impl BlockHandler {
         // takeover. `BlockHandler::freeze()` remains as a typestate hook
         // for future use (e.g. snapshot orchestration) but does NOT gate
         // writes during graceful handoff.
-        self.check_not_degraded()?;
-        if self.is_readonly() {
-            return Err(CommandError::ReadOnly);
-        }
-
-        if offset.checked_add(u64::from(length)).is_none_or(|end| end > self.device_size()) {
-            return Err(CommandError::InvalidArgument);
-        }
-
-        if length == 0 {
+        let Some(sync_after) = self.admit_write(offset, u64::from(length), fua)? else {
             return Ok(());
-        }
+        };
 
         self.backfill_blocks_in_range(offset, u64::from(length)).await?;
         self.cache.zero_range(offset, u64::from(length))?;
@@ -1247,7 +1244,7 @@ impl BlockHandler {
         }
         self.check_flush_threshold();
 
-        if fua {
+        if sync_after {
             self.flush()?;
         }
 
@@ -1272,18 +1269,9 @@ impl BlockHandler {
         // takeover. `BlockHandler::freeze()` remains as a typestate hook
         // for future use (e.g. snapshot orchestration) but does NOT gate
         // writes during graceful handoff.
-        self.check_not_degraded()?;
-        if self.is_readonly() {
-            return Err(CommandError::ReadOnly);
-        }
-
-        if offset.checked_add(u64::from(length)).is_none_or(|end| end > self.device_size()) {
-            return Err(CommandError::InvalidArgument);
-        }
-
-        if length == 0 {
+        let Some(sync_after) = self.admit_write(offset, u64::from(length), fua)? else {
             return Ok(());
-        }
+        };
 
         self.backfill_blocks_in_range(offset, u64::from(length)).await?;
         self.cache.zero_range(offset, u64::from(length))?;
@@ -1297,7 +1285,7 @@ impl BlockHandler {
         }
         self.check_flush_threshold();
 
-        if fua {
+        if sync_after {
             self.flush()?;
         }
 
@@ -1416,23 +1404,12 @@ impl BlockHandler {
     /// Used by the ZC inline fast path to keep the loop thread out of
     /// the async runtime entirely when no S3 traffic is needed.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pre_write_sync(&self, offset: u64, length: u64) -> Option<CommandResult<()>> {
-        if self.is_readonly() {
-            return Some(Err(CommandError::ReadOnly));
+    pub fn pre_write_sync(&self, offset: u64, length: u64, fua: bool) -> Option<CommandResult<()>> {
+        match self.admit_write(offset, length, fua) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Some(Ok(())),
+            Err(e) => return Some(Err(e)),
         }
-        if offset.checked_add(length).is_none_or(|end| end > self.device_size()) {
-            return Some(Err(CommandError::InvalidArgument));
-        }
-        if length == 0 {
-            return Some(Ok(()));
-        }
-        let util = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed));
-        #[allow(clippy::cast_possible_truncation)]
-        let length_usize = length as usize;
-        if util > WRITE_REJECT_THRESHOLD && self.cache.has_new_blocks(offset, length_usize) {
-            return Some(Err(CommandError::NoSpace));
-        }
-
         // Walk the block range. If any block is NOT_PRESENT *and* the
         // write doesn't cover the whole block, async backfill from S3 is
         // required — bail. Otherwise everything pre_write does is
@@ -1515,24 +1492,9 @@ impl BlockHandler {
     /// Validates the request (readonly, SSD-full, bounds), then marks blocks
     /// present and clears CRC32. Call BEFORE the data write.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub async fn pre_write(&self, offset: u64, length: u64) -> CommandResult<()> {
-        if self.is_readonly() {
-            return Err(CommandError::ReadOnly);
-        }
-
-        if offset.checked_add(length).is_none_or(|end| end > self.device_size()) {
-            return Err(CommandError::InvalidArgument);
-        }
-
-        if length == 0 {
+    pub async fn pre_write(&self, offset: u64, length: u64, fua: bool) -> CommandResult<()> {
+        if self.admit_write(offset, length, fua)?.is_none() {
             return Ok(());
-        }
-
-        let util = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed));
-        #[allow(clippy::cast_possible_truncation)]
-        let length_usize = length as usize; // usize >= u64 on 64-bit systems
-        if util > WRITE_REJECT_THRESHOLD && self.cache.has_new_blocks(offset, length_usize) {
-            return Err(CommandError::NoSpace);
         }
 
         // Backfill NOT_PRESENT blocks before the io_uring pwrite lands.
@@ -1672,6 +1634,7 @@ impl BlockHandler {
         &self,
         offset: u64,
         length: u64,
+        fua: bool,
     ) -> CommandResult<
         parking_lot::lock_api::ArcRwLockReadGuard<
             parking_lot::RawRwLock,
@@ -1684,7 +1647,7 @@ impl BlockHandler {
         // the IO loudly (-EIO) than hang the queue.
         const MAX_BACKFILL_RETRIES: usize = 16;
         for attempt in 0..MAX_BACKFILL_RETRIES {
-            self.pre_write(offset, length).await?;
+            self.pre_write(offset, length, fua).await?;
             let gate = self.zc_inflight_enter();
             match self.zc_promote_for_write_with(&gate, offset, length) {
                 Ok(()) => return Ok(gate),
@@ -1776,9 +1739,11 @@ impl BlockHandler {
         length: u64,
         fua: bool,
     ) -> CommandResult<()> {
-        if length == 0 {
+        // The admission again, now that the kernel's write has landed: the export may have been fenced or degraded since `pre_write`.
+        // The blocks are present by now, so the SSD-space refusal cannot apply.
+        let Some(sync_after) = self.admit_write(offset, length, fua)? else {
             return Ok(());
-        }
+        };
         let start = Instant::now();
         self.metrics.record_guest_write(length);
         self.cache
@@ -1794,7 +1759,7 @@ impl BlockHandler {
             tracer.record(offset, length, super::write_trace::TraceOp::Write);
         }
         self.check_flush_threshold();
-        if fua {
+        if sync_after {
             self.flush()?;
         }
         self.metrics.record_write_latency(start.elapsed());
@@ -1901,7 +1866,6 @@ pub(crate) mod tests {
             device_name: "test".to_string(),
             device_size: 1024 * 1024, // 1MB
             block_size: 4096,
-            wal_sync: false,
         };
 
         // Create in-memory S3 store for tests
@@ -1975,6 +1939,33 @@ pub(crate) mod tests {
         let data = vec![42u8; 4096];
         let result = handler.write(0, &data, false).await;
         assert!(matches!(result, Err(CommandError::ReadOnly)));
+    }
+
+    /// Red under `mut_w1_today`: the zero-copy path (pre-write and commit) acknowledged writes on a fenced or degraded export.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test]
+    async fn test_zero_copy_writes_are_refused_when_fenced_or_degraded() {
+        let (handler, _temp) = test_handler().await;
+        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Ok(()))));
+        handler.cache.inner().fenced.store(true, Ordering::Release);
+        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Err(CommandError::IoError))));
+        assert!(matches!(handler.pre_write(0, 4096, false).await, Err(CommandError::IoError)));
+        let gate = handler.zc_inflight_enter();
+        assert!(matches!(
+            handler.commit_after_zc_write_with(&gate, 0, 4096, false),
+            Err(CommandError::IoError)
+        ));
+        drop(gate);
+        assert!(matches!(handler.write(0, &[1u8; 4096], false).await, Err(CommandError::IoError)));
+
+        let (handler, _temp) = test_handler().await;
+        handler.mark_degraded("test");
+        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Err(CommandError::IoError))));
+        let gate = handler.zc_inflight_enter();
+        assert!(matches!(
+            handler.commit_after_zc_write_with(&gate, 0, 4096, true),
+            Err(CommandError::IoError)
+        ));
     }
 
     #[tokio::test]
@@ -2241,7 +2232,6 @@ pub(crate) mod tests {
             device_name: "flush-test".to_string(),
             device_size: 1024 * 1024,
             block_size: 4096,
-            wal_sync: false,
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -2354,7 +2344,6 @@ pub(crate) mod tests {
             device_name: "enospc-test".to_string(),
             device_size: 1024 * 1024,
             block_size: 4096,
-            wal_sync: false,
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -2503,7 +2492,6 @@ pub(crate) mod tests {
             device_name: "backfill-test".to_string(),
             device_size: 1024 * 1024, // 1MB
             block_size: 4096,
-            wal_sync: false,
         };
 
         let content_store = Arc::new(ContentStore::new(
@@ -2583,7 +2571,6 @@ pub(crate) mod tests {
             device_name: "backfill-ok-test".to_string(),
             device_size: 1024 * 1024,
             block_size: 4096,
-            wal_sync: false,
         };
 
         let content_store = Arc::new(ContentStore::new(

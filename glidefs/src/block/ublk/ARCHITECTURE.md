@@ -348,3 +348,7 @@ Beyond crash recovery, the ublk subsystem participates in graceful zero-downtime
 The QUIESCED probe is the largest contributor to the ~250 ms kernel-stall window: it has to absorb the latency between the predecessor's UblkServer drop and the kernel's `ublk_ch_release`-driven state transition. A future optimization (task 3.2) calls `START_USER_RECOVERY` directly and retries on `-EBUSY` instead, eliminating the probe round-trips.
 
 See `glidefs/src/handoff/ARCHITECTURE.md` for the full protocol.
+
+## FUA on every transport
+
+The device advertises `UBLK_ATTR_FUA`, so a write descriptor can carry `UBLK_IO_F_FUA` in `op_flags`. Every transport decodes the descriptor with the one `glidefs_kernels::durability::decode_io` (USER_COPY, need-get-data and zero-copy): ublk-core hands `ZcTarget::dispatch` and `after_write` the descriptor's whole `op_flags`, and the target decodes the operation and the FUA bit. A FUA write is admitted by `durability::write_admit` with `sync_after`, and the zero-copy commit runs the handler's FLUSH before it completes. The zero-copy pre-write and commit both call `write_admit`, so a fenced or degraded export refuses a zero-copy write the way it refuses a USER_COPY one.

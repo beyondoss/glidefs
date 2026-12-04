@@ -292,8 +292,33 @@ impl WriteCache<Active> {
     /// the background.
     #[instrument(skip(self))]
     pub fn flush(&self) -> Result<(), CacheError> {
-        self.inner.data_file.read().sync_all()?;
-        self.inner.wal.sync()?;
+        use glidefs_kernels::durability::flush_plan;
+        // The plan and its syncs run under the rotation gate: a rotation (the data-file write lock) cannot move acknowledged writes
+        // from the active file to the rotated file between the two.
+        let df = self.inner.data_file.read();
+        let rotated = self.inner.flushing_file.lock().clone();
+        let dir_epoch = self.inner.dir_epoch.load(Ordering::Acquire);
+        let plan = flush_plan(
+            rotated.is_some(),
+            self.inner.rotated_synced.load(Ordering::Acquire),
+            dir_epoch,
+            self.inner.dir_synced_epoch.load(Ordering::Acquire),
+        );
+        if plan.sync_active {
+            df.sync_all()?;
+        }
+        if plan.sync_rotated {
+            if let Some(rotated) = &rotated {
+                rotated.sync_all()?;
+                self.inner.rotated_synced.store(true, Ordering::Release);
+            }
+        }
+        if plan.sync_wal {
+            self.inner.wal.sync()?;
+        }
+        if plan.sync_dir {
+            self.inner.sync_cache_dir(dir_epoch)?;
+        }
         debug!("local flush complete");
         Ok(())
     }
@@ -531,9 +556,11 @@ impl WriteCache<Active> {
             self.inner.requeue_syncing(*idx);
             recovered += 1;
         }
+        // The copied blocks are the only copy once the flushing file goes: durable first (`durability::recover_plan`).
+        let plan = super::inner::copy_back_plan(self.inner.sequence.current())?;
+        super::inner::finish_copy_back(&plan, &df_guard, &self.inner.config.cache_dir, &flushing_path)?;
         drop(df_guard);
         drop(flushing_file);
-        std::fs::remove_file(&flushing_path)?;
         tracing::info!(
             recovered,
             "post-takeover recovery: predecessor exited mid-flush; copied flushing→active"
@@ -759,46 +786,77 @@ impl WriteCache<Active> {
             // here while the successor is in WARMING/CUTOVER, any
             // entry the predecessor has acked since the successor's
             // WARMING-time open vanishes from the WAL.
+            use glidefs_kernels::durability::{Ckpt, checkpoint_verdict};
+            // One verdict for every path: truncate only when the snapshot is durable (its rename covered by a directory fsync), nothing
+            // was appended since it, and no handoff is in progress.
+            let verdict = |rename_epoch: u64, covered_seq: u64| {
+                checkpoint_verdict(
+                    true,
+                    rename_epoch,
+                    inner.dir_synced_epoch.load(std::sync::atomic::Ordering::Acquire),
+                    inner.sequence.current() == covered_seq,
+                    handoff_active(),
+                )
+            };
+            let not_durable = |rename_epoch: u64| {
+                inner.dir_synced_epoch.load(std::sync::atomic::Ordering::Acquire) < rename_epoch
+            };
             if handoff_active() {
-                // Always save the block-state metadata file — it's the
-                // canonical record of what's PRESENT/DIRTY/SYNCING.
+                // Always save the block-state metadata file — it's the canonical record of what's PRESENT/DIRTY/SYNCING. The WAL stays
+                // (the successor's `replay_wal_tail` reads the WAL the predecessor is appending to).
                 inner.save_block_states()?;
                 debug!("checkpoint: skipping WAL truncate (handoff in progress)");
                 return Ok(());
             }
 
-            // The snapshot covers WAL entries with seq <= the sequence it
-            // persisted (a writer marks DIRTY before taking its sequence).
-            // The WAL may be truncated only if nothing was appended after
-            // that sequence, else the truncate would erase the dirty mark of
-            // a block the snapshot saw as clean. After CKPT_MAX_SKIPS skipped
-            // checkpoints, hold the WAL guard across the snapshot instead:
-            // appends wait one metadata fsync, and the WAL stays bounded.
-            if inner.ckpt_skips.load(std::sync::atomic::Ordering::Relaxed)
-                >= super::inner::CKPT_MAX_SKIPS
-            {
-                inner
-                    .wal
-                    .exclusive_then_truncate(
-                        || inner.save_block_states().map_err(std::io::Error::other),
-                        || !handoff_active(),
-                    )?;
+            // After CKPT_MAX_SKIPS skipped checkpoints, hold the WAL guard across the snapshot: appends wait one metadata fsync, and the
+            // WAL stays bounded.
+            if inner.ckpt_skips.load(std::sync::atomic::Ordering::Relaxed) >= super::inner::CKPT_MAX_SKIPS {
+                // Appends are excluded for the whole closure, so the WAL's length is the same before and after the snapshot.
+                let state = std::cell::Cell::new((0u64, false));
+                inner.wal.exclusive_then_truncate(
+                    || {
+                        let before = inner.wal.len()?;
+                        let (_, rename_epoch) = inner.save_block_states().map_err(std::io::Error::other)?;
+                        state.set((rename_epoch, inner.wal.len()? == before));
+                        Ok(())
+                    },
+                    || {
+                        let (rename_epoch, quiet) = state.get();
+                        checkpoint_verdict(
+                            true,
+                            rename_epoch,
+                            inner.dir_synced_epoch.load(std::sync::atomic::Ordering::Acquire),
+                            quiet,
+                            handoff_active(),
+                        ) == Ckpt::Truncate
+                    },
+                )?;
+                if not_durable(state.get().0) {
+                    return Err(CacheError::Io(std::io::Error::other(
+                        "checkpoint: metadata rename not durable (directory fsync failed); WAL kept",
+                    )));
+                }
                 inner.ckpt_skips.store(0, std::sync::atomic::Ordering::Relaxed);
                 debug!("checkpoint complete (exclusive)");
                 return Ok(());
             }
 
-            let covered_seq = inner.save_block_states()?;
+            let (covered_seq, rename_epoch) = inner.save_block_states()?;
 
             #[cfg(feature = "test-utils")]
             inner.sync_gate(super::inner::FlushStep::CheckpointAfterSnapshot);
 
             let truncated = inner
                 .wal
-                .truncate_if(|| inner.sequence.current() == covered_seq && !handoff_active())?;
+                .truncate_if(|| verdict(rename_epoch, covered_seq) == Ckpt::Truncate)?;
             if truncated {
                 inner.ckpt_skips.store(0, std::sync::atomic::Ordering::Relaxed);
                 debug!("checkpoint complete");
+            } else if not_durable(rename_epoch) {
+                return Err(CacheError::Io(std::io::Error::other(
+                    "checkpoint: metadata rename not durable (directory fsync failed); WAL kept",
+                )));
             } else {
                 inner.ckpt_skips.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 debug!(covered_seq, "checkpoint: WAL kept, a block was dirtied during the snapshot");
@@ -977,6 +1035,10 @@ impl WriteCache<Active> {
             Vec::new()
         };
 
+        // The rename and the new file are directory changes, complete now: they are durable only once a directory fsync covers this count.
+        let rotation_epoch = self.inner.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner.rotated_synced.store(false, Ordering::Release);
+
         // Swap file handle: new active file goes into the RwLock.
         let old_file = std::mem::replace(&mut *data_file_guard, new_file);
 
@@ -991,28 +1053,10 @@ impl WriteCache<Active> {
         drop(data_file_guard);
         // === Write lock released — concurrent I/O resumes ===
 
-        // Fsync parent directory so the rename is durable across power loss.
-        // Runs outside the write lock: dir fsync can take 1-5ms on SATA SSDs
-        // and we don't need to block concurrent reads/writes for it. If we
-        // crash before this completes, the rename may be lost — recovery
-        // finds no flushing file and converts SYNCING→DIRTY (safe).
-        if let Some(parent) = active_path.parent() {
-            match std::fs::File::open(parent) {
-                Ok(dir) => {
-                    if let Err(e) = dir.sync_all() {
-                        warn!(
-                            error = %e,
-                            "dir fsync after rotation failed — durability weakened"
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "failed to open parent dir for fsync after rotation — durability weakened"
-                    );
-                }
-            }
+        // Best effort, outside the write lock (a dir fsync takes 1-5ms): a failure leaves the change pending, and every FLUSH retries it and
+        // fails until it succeeds (`durability::flush_plan`), so no acknowledgement rests on an unsynced rotation.
+        if let Err(e) = self.inner.sync_cache_dir(rotation_epoch) {
+            warn!(error = %e, "dir fsync after rotation failed: every FLUSH retries it until it succeeds");
         }
 
         info!("rotated data file for flush");
@@ -1068,9 +1112,18 @@ impl WriteCache<Active> {
                     drop(self.inner.flushing_file.lock().take());
                 }
                 let flushing_path = self.inner.config.flushing_path();
-                // tokio::fs to avoid blocking the executor on the journal
-                // commit that an ext4 unlink can incur.
-                match tokio::fs::remove_file(&flushing_path).await {
+                // The active file may hold blocks copied back from this file: sync them and the directory before it goes
+                // (`durability::recover_plan`). A failure keeps the file and blocks this flush.
+                let inner = Arc::clone(&self.inner);
+                let fp = flushing_path.clone();
+                let synced = crate::task::spawn_blocking_named("orphan-flushing-unlink", move || {
+                    let plan = super::inner::copy_back_plan(inner.sequence.current())?;
+                    let df = inner.data_file.read();
+                    super::inner::finish_copy_back(&plan, &df, &inner.config.cache_dir, &fp).map_err(CacheError::Io)
+                })
+                .await
+                .map_err(|e| CacheError::Io(std::io::Error::other(e)))?;
+                match synced {
                     Ok(()) => {
                         info!("removed orphaned flushing file");
                     }
@@ -1230,9 +1283,17 @@ impl WriteCache<Active> {
     fn release_flushing_file(&self, recovered: &std::collections::HashSet<usize>) {
         self.inner.flushing_active.store(false, Ordering::Release);
         self.inner.rotation_seq.store(0, Ordering::Release);
+        // The copied blocks become the only copy: sync them and the directory before the flushing file goes (`durability::recover_plan`).
+        // If that fails the flushing file stays: the next flush finds it stale and goes through here again, never unlinking unsynced copies.
+        let unlinked = super::inner::copy_back_plan(self.inner.sequence.current()).and_then(|plan| {
+            let df = self.inner.data_file.read();
+            super::inner::finish_copy_back(&plan, &df, &self.inner.config.cache_dir, &self.inner.config.flushing_path())
+                .map_err(CacheError::Io)
+        });
+        if let Err(e) = unlinked {
+            warn!(error = %e, "could not sync the copied blocks: the flushing file is kept");
+        }
         drop(self.inner.flushing_file.lock().take());
-        // Synchronous remove: cold recovery path. NotFound is fine.
-        let _ = std::fs::remove_file(self.inner.config.flushing_path());
         for &idx in recovered {
             // A block no longer SYNCING was re-dirtied by a write: nothing to give back.
             self.inner.requeue_syncing(idx);
