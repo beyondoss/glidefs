@@ -154,6 +154,30 @@ pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
     Arc::try_unwrap(obj.inner).unwrap_or_else(|shared| VolumeManifest::clone(&shared))
 }
 
+/// PUT a small JSON object of the store (an export definition, an image or snapshot index entry) create-or-If-Match: HEAD the key, then
+/// `manifest_publish::publish_mode` picks create-only (absent), `If-Match` (at an ETag) or a refusal (no ETag to name). A writer that raced
+/// this one makes the PUT fail with [`ContentStoreError::PreconditionFailed`]; nothing it wrote is replaced unread.
+pub async fn put_json_guarded(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+    json: Vec<u8>,
+) -> Result<(), ContentStoreError> {
+    use glidefs_kernels::manifest_publish::{Mode, publish_mode};
+    let seen = match store.head(path).await {
+        Ok(meta) => ManifestSeen::read(true, meta.e_tag),
+        Err(object_store::Error::NotFound { .. }) => ManifestSeen::Absent,
+        Err(e) => return Err(e.into()),
+    };
+    let opts = match publish_mode(seen.kind()) {
+        Mode::Refuse => return Err(ContentStoreError::ManifestUnversioned(path.to_string())),
+        Mode::CreateOnly => PutOptions::from(PutMode::Create),
+        Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion { e_tag: seen.etag().map(str::to_string), version: None })),
+        Mode::Overwrite => PutOptions::default(),
+    };
+    store.put_opts(path, PutPayload::from(json), opts).await?;
+    Ok(())
+}
+
 /// GET a JSON object of the store (the snapshot index entry).
 pub async fn get_json_object<T: serde::de::DeserializeOwned>(
     store: &dyn ObjectStore,
@@ -1046,11 +1070,7 @@ impl ContentStore {
             let path_str = meta.location.to_string();
             // Extract path relative to manifests/
             if let Some(relative) = path_str.strip_prefix(&prefix_str) {
-                if relative.ends_with(".hot-set")
-                    || relative.ends_with(".boot-set")
-                    || relative.ends_with(".boot-set.meta")
-                    || relative.ends_with(".runspec")
-                {
+                if super::manifest::is_manifest_sidecar(relative) {
                     continue;
                 }
                 if !relative.is_empty() {

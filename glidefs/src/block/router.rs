@@ -18,7 +18,6 @@ use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState}
 use crate::config::ExportConfig;
 use crate::task::{self, spawn_supervised};
 use std::time::Instant;
-use bytes::Bytes;
 use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::path::Path;
@@ -81,11 +80,7 @@ async fn publish_tag(
         return Ok(());
     }
     let _flush_guard = cache.flush_lock().lock().await;
-    let live = volume_manifest
-        .read()
-        .serialize()
-        .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
-    cache.publish_manifest(content_store, tag, live).await?;
+    cache.publish_live(content_store, volume_manifest).await?;
     Ok(())
 }
 
@@ -1108,9 +1103,20 @@ impl ExportRouter {
     pub async fn save_export(&self, config: &ExportConfig) -> Result<(), RouterError> {
         let path = self.export_json_path(&config.name);
         let json = serde_json::to_vec(config)?;
-        self.object_store
-            .put(&path, Bytes::from(json).into())
-            .await?;
+        // The definition names where the volume's data lives (`s3_prefix`) and what it was forked from: a save never repoints either of an
+        // existing definition (a second create of the name with another pool or source would orphan the first volume's data), and it replaces
+        // only the version it read (create-or-If-Match).
+        if let Some(existing) = self.load_export(&config.name).await?
+            && (existing.s3_prefix() != config.s3_prefix() || (existing.source.is_some() && existing.source != config.source))
+        {
+            return Err(RouterError::Manifest(format!(
+                "export '{}' is already defined with pool '{}' and source {:?}: a save does not repoint it",
+                config.name,
+                existing.s3_prefix(),
+                existing.source
+            )));
+        }
+        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
         debug!("Saved export definition to S3: {}", path);
         Ok(())
     }
@@ -1204,22 +1210,20 @@ impl ExportRouter {
 
             // Seize: stamp the new token into the manifest via the existing
             // If-Match CAS so an older incumbent's next sync is rejected.
-            let bytes = {
+            {
                 let mut m = volume_manifest.write();
                 m.generation = effective_gen;
                 m.lease_revision = effective_lease;
-                m.serialize()
-                    .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?
-            };
-            match cache.publish_manifest(&content_store, name, bytes).await {
+            }
+            match cache.publish_live(&content_store, &volume_manifest).await {
                 Ok(()) => {
                     info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
                     return Ok(Fence::Grant);
                 }
-                Err(
+                Err(CacheError::ContentStore(
                     crate::block::content_store::ContentStoreError::PreconditionFailed(_)
                     | crate::block::content_store::ContentStoreError::ManifestGone(_),
-                ) => {
+                )) => {
                     // A concurrent attach moved the manifest (or a purge removed it). Reload it (and its version) and re-run the fence
                     // against the fresh token.
                     match content_store.get_manifest(name).await {
@@ -1270,9 +1274,7 @@ impl ExportRouter {
     pub async fn save_image_entry(&self, entry: &ImageEntry) -> Result<(), RouterError> {
         let path = self.index_image_path(&entry.name);
         let json = serde_json::to_vec(entry)?;
-        self.object_store
-            .put(&path, Bytes::from(json).into())
-            .await?;
+        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
         debug!("Saved image index entry: {}", path);
         Ok(())
     }
@@ -1294,9 +1296,7 @@ impl ExportRouter {
     pub async fn save_snapshot_entry(&self, entry: &SnapshotEntry) -> Result<(), RouterError> {
         let path = self.index_snapshot_path(&entry.id);
         let json = serde_json::to_vec(entry)?;
-        self.object_store
-            .put(&path, Bytes::from(json).into())
-            .await?;
+        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
         debug!("Saved snapshot index entry: {}", path);
         Ok(())
     }
@@ -1803,10 +1803,6 @@ impl ExportRouter {
             // `manifest_seen`, so later syncs replace exactly that version.
             // Ordered before `save_export` and device registration (the API
             // runs them after create_export), so any visible export has it.
-            let manifest_bytes = volume_manifest
-                .read()
-                .serialize()
-                .map_err(|e| RouterError::Manifest(format!("serialize fork manifest: {e}")))?;
             // What this PUT replaces: nothing for a fork into a new name (create-only: a manifest already at `name` with no export
             // definition is somebody's volume, never overwritten), and for a fork into the same name the very version the fork read (a
             // parked volume reconstituted from its own manifest; from a snapshot or base of that name, the version there now).
@@ -1818,7 +1814,7 @@ impl ExportRouter {
                 content_store.head_manifest_seen(&name).await?
             };
             cache.set_manifest_seen(seen);
-            cache.publish_manifest(&content_store, &name, manifest_bytes).await?;
+            cache.publish_live(&content_store, &volume_manifest).await?;
 
             info!("Export '{}' created from manifest (fork)", name);
             (Arc::new(cache), volume_manifest)
@@ -2179,6 +2175,7 @@ impl ExportRouter {
     /// The response for an owned cut that already exists: its sequence, re-registered in the snapshot index.
     async fn answer_owned_cut(
         &self,
+        content_store: &ContentStore,
         name: &str,
         pool: &str,
         tag: Option<&str>,
@@ -2197,11 +2194,17 @@ impl ExportRouter {
             parent,
         };
         self.save_snapshot_entry(&entry).await?;
+        // Persisted is what the store holds, not an assumption: the cut's manifest is there (a HEAD now) and its index entry was just saved
+        // (`snapshot_objects::snapshot_reported`, the same verdict a fresh cut reports through).
+        let persisted = !matches!(
+            content_store.head_snapshot_etag(name, sequence).await.map_err(RouterError::ContentStore)?,
+            crate::block::content_store::StoreHead::Absent
+        );
         Ok(SnapshotResponse {
             manifest_etag: None,
             sequence,
             snapshot_id,
-            snapshot_persisted: true,
+            snapshot_persisted: glidefs_kernels::snapshot_objects::snapshot_reported(persisted, true),
             tag: tag.map(|t| t.to_string()),
         })
     }
@@ -2300,7 +2303,7 @@ impl ExportRouter {
                 .await
                 .map_err(RouterError::Cache)?
         {
-            return self.answer_owned_cut(name, &pool, tag, Some(owner), sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), sequence).await;
         }
 
         info!("Taking snapshot of export '{}'...", name);
@@ -2311,7 +2314,7 @@ impl ExportRouter {
 
         // A retry of an owned cut answers the sequence the first one persisted (decided under the flush lock).
         if result.already_cut {
-            return self.answer_owned_cut(name, &pool, tag, owner, result.sequence).await;
+            return self.answer_owned_cut(&content_store, name, &pool, tag, owner, result.sequence).await;
         }
 
         info!(
@@ -2337,9 +2340,10 @@ impl ExportRouter {
         // Uses manifest_bytes captured under the flush lock inside snapshot()
         // to ensure the tag is a consistent point-in-time snapshot.
         if let Some(tag) = tag {
+            self.refuse_tag_of_export(name, tag).await?;
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, result.manifest_bytes.clone()).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
-            self.index_image(tag, &pool, tag).await;
+            self.index_image(tag, &pool, tag).await?;
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
         }
 
@@ -2387,6 +2391,16 @@ impl ExportRouter {
         })
     }
 
+    /// A tag is a manifest nobody CASes, so it must not be the live manifest of another export of the pool: a tag naming a defined export would
+    /// replace that export's manifest with this one's bytes (N6). The tag of the export's own name is its live manifest and is published
+    /// If-Match under the flush lock instead.
+    async fn refuse_tag_of_export(&self, name: &str, tag: &str) -> Result<(), RouterError> {
+        if tag != name && self.load_export(tag).await?.is_some() {
+            return Err(RouterError::ExportExists(tag.to_string()));
+        }
+        Ok(())
+    }
+
     /// Publish the current VolumeManifest under a tag name (without re-flushing).
     ///
     /// The tag is stored within the export's S3 namespace, so it can be used
@@ -2411,10 +2425,11 @@ impl ExportRouter {
             let pool = s.s3_prefix.clone().unwrap_or_else(|| name.to_string());
             (manifest_bytes, Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
+        self.refuse_tag_of_export(name, tag).await?;
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, manifest_bytes).await?;
         // A tag is a named, forkable manifest — register it in the image index
         // so it resolves via `from: "image:<tag>"`.
-        self.index_image(tag, &pool, tag).await;
+        self.index_image(tag, &pool, tag).await?;
         info!("Tagged export '{}' as '{}'", name, tag);
         Ok(())
     }
@@ -2460,7 +2475,7 @@ impl ExportRouter {
             );
             // Ensure the logical image index points at the existing base, so
             // `image:<base_name>` resolves even if the entry predates indexing.
-            self.index_image(base_name, &pool, &manifest_name).await;
+            self.index_image(base_name, &pool, &manifest_name).await?;
             return Ok(false);
         }
 
@@ -2473,13 +2488,19 @@ impl ExportRouter {
                     "snapshot {sequence} of '{name}' not found — snapshot before promoting"
                 ))
             })?;
-        content_store
-            .replace_manifest(&manifest_name, snapshot_bytes)
-            .await
-            .map_err(RouterError::ContentStore)?;
+        // Create-only: the base did not exist at the HEAD above, and a base another writer created since is not replaced (the HEAD and the
+        // PUT are one conditional PUT, `manifest_publish::publish_mode` for an absent object); losing that race is the idempotent answer.
+        match content_store.publish_manifest(&manifest_name, snapshot_bytes, &ManifestSeen::Absent, 0).await {
+            Ok(_) => {}
+            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
+                self.index_image(base_name, &pool, &manifest_name).await?;
+                return Ok(false);
+            }
+            Err(e) => return Err(RouterError::ContentStore(e)),
+        }
         // Register the blessed base in the logical image index so it is forkable
         // by `from: "image:<base_name>"` from any node.
-        self.index_image(base_name, &pool, &manifest_name).await;
+        self.index_image(base_name, &pool, &manifest_name).await?;
         info!(
             export = %name,
             sequence,
@@ -2489,20 +2510,18 @@ impl ExportRouter {
         Ok(true)
     }
 
-    /// Record (idempotently, best-effort) an image-index entry mapping a logical
-    /// image name to its physical `(pool, manifest)`. Best-effort: a failed
-    /// index write is logged but does not fail the publish — the base bytes are
-    /// durable; a missing index entry only affects logical resolution and is
-    /// backfilled on the next promote/bless.
-    async fn index_image(&self, name: &str, pool: &str, manifest: &str) {
+    /// Record (idempotently) an image-index entry mapping a logical image name
+    /// to its physical `(pool, manifest)`. A failed index write fails the call
+    /// (the tag, promote or bless is not reported done: the image would exist
+    /// but `image:<name>` would not resolve); every caller is idempotent, so the
+    /// retry saves the entry.
+    async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
         let entry = ImageEntry {
             name: name.to_string(),
             pool: pool.to_string(),
             manifest: manifest.to_string(),
         };
-        if let Err(e) = self.save_image_entry(&entry).await {
-            warn!(image = %name, error = %e, "failed to persist image index entry");
-        }
+        self.save_image_entry(&entry).await.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"))
     }
 
     /// Check if a manifest exists in S3 (HEAD request, no data transfer).
@@ -2955,7 +2974,7 @@ impl ExportRouter {
             .map_err(RouterError::ContentStore)?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
-        self.index_image(name, s3_prefix, &manifest_key).await;
+        self.index_image(name, s3_prefix, &manifest_key).await?;
         if !boot_blocks.is_empty() {
             let data = crate::block::manifest::serialize_block_list(&boot_blocks);
             content_store.put_boot_set(name, data).await.map_err(RouterError::ContentStore)?;
@@ -5559,7 +5578,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find(".publish_manifest(&content_store, &name, manifest_bytes)").expect("the child's manifest is put in the store");
+        let put = fork.find(".publish_live(&content_store, &volume_manifest)").expect("the child's manifest is put in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -5625,6 +5644,37 @@ mod tests {
             &data[..],
             "Fork should read source's data"
         );
+    }
+
+    /// N6: a tag naming another defined export is refused (it would replace that export's manifest); a fresh tag is published.
+    #[tokio::test]
+    async fn test_a_tag_naming_another_export_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        router.create_export(test_export_config("vol2"), false, None, None).await.unwrap();
+        router.save_export(&test_export_config("vol2")).await.unwrap();
+        let err = router.tag_export("vol1", "vol2").await.unwrap_err();
+        assert!(matches!(err, RouterError::ExportExists(_)), "{err}");
+        router.tag_export("vol1", "release-1").await.unwrap();
+    }
+
+    /// A save of an export definition never repoints an existing definition's pool, and replaces only the version it read.
+    #[tokio::test]
+    async fn test_save_export_never_repoints_a_definition() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let mut a = test_export_config("vol1");
+        a.s3_prefix = Some("pool-a".to_string());
+        router.save_export(&a).await.unwrap();
+        router.save_export(&a).await.unwrap();
+        let mut b = a.clone();
+        b.s3_prefix = Some("pool-b".to_string());
+        assert!(router.save_export(&b).await.is_err(), "another pool is a repoint");
+        assert_eq!(router.load_export("vol1").await.unwrap().unwrap().s3_prefix(), "pool-a");
+        let mut resized = a.clone();
+        resized.size_gb = a.size_gb + 1.0;
+        router.save_export(&resized).await.unwrap();
     }
 
     #[tokio::test]

@@ -645,6 +645,10 @@ pub(crate) struct CacheInner {
     /// A cache that has read nothing holds `Absent`: its first publish creates the object and cannot replace one.
     pub(crate) manifest_seen: Mutex<crate::block::content_store::ManifestSeen>,
 
+    /// The `pack_epoch` of the manifest this writer last stored (`WriteCache::publish_live`). The in-memory manifest is *ahead* of the stored
+    /// one while its `pack_epoch` is greater: a flush then PUTs before it evicts anything (`manifest_cover::needs_put`).
+    pub(crate) manifest_published_epoch: std::sync::atomic::AtomicU64,
+
     /// Single-attach fencing generation this writer was granted at attach (the
     /// orchestrator's monotonic per-instance placement generation; see
     /// [`crate::block::fence`]). Seeded at attach. Stamped into the manifest on

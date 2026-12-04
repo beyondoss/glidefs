@@ -15,19 +15,24 @@
 //!   or no cached entry, fetches. Neither a base (a re-bless replaces it) nor a snapshot (a purge and recreate of the same name restarts its
 //!   sequences, so `(name, sequence)` names two objects) is immutable by construction: both are validated.
 //!
-//! The model ([`World`], [`step`]) is one writer, any other owner, the store (one object, its versions told apart by ETags, a conditional PUT
-//! applied atomically: axiom E-s3-cond; a PUT can land and its response be lost: axiom E-s3-lost) and one node's cache. Its transitions call
-//! [`seen_spec`], [`publish_spec`], [`conflict_spec`] and [`verdict_spec`], the specs of the functions above.
+//! The model ([`World`], [`step`]) is every writer of the key (this node's flush, another node's, a bless, a seize, a fork's first put), the
+//! store (one object, its ETags naming bytes, a conditional PUT applied atomically) and one node's cache. Its transitions call [`seen_spec`],
+//! [`publish_spec`], [`conflict_spec`] and [`verdict_spec`], the specs of the functions above, for every writer. Axioms, stated and named in the
+//! rows file (`rows-M.tsv`), not assumed in a proof body: E-s3-cond (a conditional or create-only PUT is applied atomically: it lands iff its
+//! condition holds at that instant, and a create-only PUT on an existing key is refused), E-s3-lost (a PUT can land and its response be lost),
+//! E-s3-etag-content (an ETag names one byte string: `issued`; the same bytes may carry the same ETag again, the A-B-A case),
+//! E-s3-head-current (a GET or HEAD returns the current version), FA-no-interleave (the liveness lemmas: no other writer publishes between a
+//! writer's read and its next publish).
 //!
-//! * [`thm_a_publish_replaces_only_the_version_its_writer_read`]: a PUT that changes the object replaced an absent object the writer read as
-//!   absent, or the version the writer read, whose bytes the writer holds.
-//! * [`thm_a_backend_without_etags_never_replaces`]: where the store returns no ETag, no publish replaces an existing object.
-//! * [`thm_a_cache_serves_only_a_version_the_store_holds`]: a served cached manifest is the store's current object, whatever Bless, Purge,
-//!   Recreate or other owner's publish came before.
-//! * Liveness partners: [`lemma_a_lost_response_is_adopted_not_wedged`] (a landed PUT whose response was lost is adopted on the retry; the
-//!   writer is then caught up and its next publish lands), [`lemma_a_refused_writer_has_a_way_out`] (a refusal is only of an unversioned
-//!   object; a read from a backend that returns ETags makes it versioned and the next publish lands),
-//!   [`lemma_an_unchanged_entry_is_served`] (a fetched entry is served until the object changes).
+//! * [`lemma_every_event_keeps_the_invariant`]: `inv` (every ETag any writer or the cache holds names the bytes it holds) holds after every event
+//!   of every writer.
+//! * [`thm_a_versioned_publish_replaces_only_the_version_its_writer_read`] (M): a writer that read a version replaces exactly it.
+//! * [`thm_a_first_put_never_replaces`] (M-1): a writer that read the object as absent never replaces an existing object.
+//! * [`thm_a_publish_over_an_unversioned_object_is_refused`] (M-5): no writer replaces an object the store gave no ETag for.
+//! * [`thm_a_cache_serves_only_a_version_the_store_holds`] (M-3, M-4): a served cached manifest is the store's current object.
+//! * Liveness partners: [`lemma_a_lost_response_is_adopted_not_wedged`] (M-2; a landed PUT whose response was lost is adopted on the retry),
+//!   [`lemma_a_refused_writer_exits_by_re_attaching`] (the Conflict, Fenced, Gone and Refuse verdicts: a writer that re-attaches reads the
+//!   current version and its next publish lands, under FA-no-interleave), [`lemma_an_unchanged_entry_is_served`] (cache).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_m1_today` (an absent object is overwritten, as `put_manifest(None)`
 //! was), `mut_m5_today` (an unversioned object is overwritten), `mut_m2_today` (the writer never adopts its own landed PUT: the retry wedges),
@@ -124,9 +129,9 @@ pub enum Resolution {
 pub open spec fn conflict_spec(store: Option<Seq<u8>>, ours: Seq<u8>, store_token: int, held_token: int) -> Resolution {
     match store {
         None => Resolution::Gone,
-        Some(c) => if c == ours && !cfg!(feature = "mut_m2_today") {
-            Resolution::Adopt
-        } else if cfg!(feature = "mut_adopt_foreign") && !(held_token != 0 && store_token > held_token) {
+        Some(c) => if (c == ours && !cfg!(feature = "mut_m2_today"))
+            || (cfg!(feature = "mut_adopt_foreign") && !(held_token != 0 && store_token > held_token))
+        {
             Resolution::Adopt
         } else if held_token != 0 && store_token > held_token {
             Resolution::Fenced
@@ -177,9 +182,9 @@ pub fn on_conflict(store: Option<&[u8]>, ours: &[u8], store_token: u128, held_to
     match store {
         None => Resolution::Gone,
         Some(c) => {
-            if bytes_eq(c, ours) && !cfg!(feature = "mut_m2_today") {
-                Resolution::Adopt
-            } else if cfg!(feature = "mut_adopt_foreign") && !(held_token != 0 && store_token > held_token) {
+            if (bytes_eq(c, ours) && !cfg!(feature = "mut_m2_today"))
+                || (cfg!(feature = "mut_adopt_foreign") && !(held_token != 0 && store_token > held_token))
+            {
                 Resolution::Adopt
             } else if held_token != 0 && store_token > held_token {
                 Resolution::Fenced
@@ -243,11 +248,23 @@ pub fn cache_verdict(cached: Option<&[u8]>, store: Head<'_>) -> (v: CacheVerdict
 
 // ---- The model ----
 
-/// One version of the object: its ETag (a name the store never reuses), its bytes, and the fence token the bytes name.
+/// One version of the object: its ETag, its bytes, and the fence token the bytes name.
 pub struct Ver {
     pub etag: Seq<u8>,
     pub content: Seq<u8>,
     pub token: int,
+}
+
+/// One writer of the key: this node's flush, another node's, a bless, a seize, a fork's first put. Each holds what it last read or wrote.
+pub struct Wr {
+    pub view: Seen,
+    pub view_etag: Seq<u8>,
+    pub known: Seq<u8>,
+    pub held: int,
+    /// The writer's terminal answers: fenced by a newer token, or by another writer's version (it stops acking writes: `publish_error`), or
+    /// the object was deleted under it.
+    pub fenced: bool,
+    pub gone: bool,
 }
 
 pub struct World {
@@ -255,84 +272,79 @@ pub struct World {
     pub head: Option<Ver>,
     /// Whether the backend returns ETags.
     pub etags: bool,
-    /// Every ETag the store ever issued.
-    pub issued: Set<Seq<u8>>,
-    /// The writer: what it holds of the object, the ETag it holds, the bytes it read or wrote, its token.
-    pub view: Seen,
-    pub view_etag: Seq<u8>,
-    pub known: Seq<u8>,
-    pub held: int,
-    /// The writer's terminal answers.
-    pub fenced: bool,
-    pub gone: bool,
+    /// Every ETag the store ever issued, and the bytes it names (E-s3-etag-content: an ETag names one byte string; the same bytes may carry the
+    /// same ETag again, which is the A-B-A case).
+    pub issued: Map<Seq<u8>, Seq<u8>>,
+    /// Every writer of the key, by id.
+    pub ws: Map<int, Wr>,
     /// One node's cache of the object: the version it was fetched at.
     pub cache: Option<Ver>,
 }
 
-/// `etag` is the ETag the store issues to the PUT the event makes; the store never reuses one, so an event with a used one does not happen.
+/// `etag` is the ETag the store issues to the PUT the event makes. It is new, or names these same bytes (E-s3-etag-content): an event that
+/// would give it to other bytes does not happen.
 pub enum Event {
-    /// The writer reads the object (a load, a reload).
-    Attach,
-    /// The writer publishes `content`.
-    Publish { content: Seq<u8>, etag: Seq<u8> },
-    /// The writer's PUT lands and its response is lost: the writer holds what it held.
-    LostResponse { content: Seq<u8>, etag: Seq<u8> },
-    /// Another owner (a re-bless, a successor, a seize) replaces the object, having read what is there.
-    OtherOwnerPublish { content: Seq<u8>, token: int, etag: Seq<u8> },
+    /// Writer `w` reads the object (a load, a reload, a re-attach): a fresh writer.
+    Attach { w: int },
+    /// Writer `w` publishes `content`.
+    Publish { w: int, content: Seq<u8>, etag: Seq<u8> },
+    /// Writer `w`'s PUT lands and its response is lost: it holds what it held.
+    LostResponse { w: int, content: Seq<u8>, etag: Seq<u8> },
     /// The object is deleted.
     Purge,
-    /// A deleted name is created again.
-    Recreate { content: Seq<u8>, token: int, etag: Seq<u8> },
     /// A fork reads the node's cache.
     ForkRead,
 }
 
-pub open spec fn commit(w: World, content: Seq<u8>, etag: Seq<u8>, lost: bool) -> World {
-    let put = Ver { etag, content, token: w.held };
-    if lost {
-        World { head: Some(put), issued: w.issued.insert(etag), ..w }
+pub open spec fn fresh(w: World, etag: Seq<u8>, content: Seq<u8>) -> bool {
+    !w.issued.contains_key(etag) || w.issued[etag] == content
+}
+
+pub open spec fn commit(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost: bool) -> World {
+    let me = w.ws[id];
+    let put = Ver { etag, content, token: me.held };
+    let ws = if lost {
+        w.ws
     } else {
-        World {
-            head: Some(put),
-            issued: w.issued.insert(etag),
-            view: seen_spec(true, w.etags),
-            view_etag: etag,
-            known: content,
-            ..w
-        }
-    }
+        w.ws.insert(id, Wr { view: seen_spec(true, w.etags), view_etag: etag, known: content, ..me })
+    };
+    World { head: Some(put), issued: w.issued.insert(etag, content), ws, ..w }
 }
 
 /// The store refused the PUT: the writer re-reads and decides.
-pub open spec fn conflict(w: World, content: Seq<u8>) -> World {
+pub open spec fn conflict(w: World, id: int, content: Seq<u8>) -> World {
+    let me = w.ws[id];
     match w.head {
-        None => World { gone: true, ..w },
-        Some(h) => match conflict_spec(Some(h.content), content, h.token, w.held) {
-            Resolution::Adopt => World { view: seen_spec(true, w.etags), view_etag: h.etag, known: content, ..w },
-            Resolution::Fenced => World { fenced: true, ..w },
-            Resolution::Conflict => w,
-            Resolution::Gone => World { gone: true, ..w },
+        None => World { ws: w.ws.insert(id, Wr { gone: true, ..me }), ..w },
+        Some(h) => match conflict_spec(Some(h.content), content, h.token, me.held) {
+            Resolution::Adopt => World {
+                ws: w.ws.insert(id, Wr { view: seen_spec(true, w.etags), view_etag: h.etag, known: content, ..me }),
+                ..w
+            },
+            Resolution::Fenced | Resolution::Conflict => World { ws: w.ws.insert(id, Wr { fenced: true, ..me }), ..w },
+            Resolution::Gone => World { ws: w.ws.insert(id, Wr { gone: true, ..me }), ..w },
         },
     }
 }
 
-pub open spec fn publish(w: World, content: Seq<u8>, etag: Seq<u8>, lost: bool) -> World {
-    if w.issued.contains(etag) {
+pub open spec fn publish(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost: bool) -> World {
+    let me = w.ws[id];
+    if !fresh(w, etag, content) || me.fenced || me.gone {
         w
     } else {
-        match publish_spec(w.view) {
+        match publish_spec(me.view) {
             Mode::Refuse => w,
-            Mode::CreateOnly => if w.head is None { commit(w, content, etag, lost) } else { conflict(w, content) },
+            Mode::CreateOnly => if w.head is None { commit(w, id, content, etag, lost) } else { conflict(w, id, content) },
             Mode::Conditional => match w.head {
-                Some(h) => if h.etag == w.view_etag { commit(w, content, etag, lost) } else { conflict(w, content) },
-                None => conflict(w, content),
+                Some(h) => if h.etag == me.view_etag { commit(w, id, content, etag, lost) } else { conflict(w, id, content) },
+                None => conflict(w, id, content),
             },
-            Mode::Overwrite => commit(w, content, etag, lost),
+            Mode::Overwrite => commit(w, id, content, etag, lost),
         }
     }
 }
 
-/// What a HEAD of the object returns.
+/// What a HEAD of the object returns (E-s3-head-current: the current version).
 pub open spec fn store_head(w: World) -> Option<Option<Seq<u8>>> {
     match w.head {
         None => None,
@@ -340,7 +352,7 @@ pub open spec fn store_head(w: World) -> Option<Option<Seq<u8>>> {
     }
 }
 
-/// A fork reads the cache: the manifest it is served (None: none, the fork fails or fetches nothing), and the cache after.
+/// A fork reads the cache: the manifest it is served (None: none), and the cache after.
 pub open spec fn fork_read(w: World) -> (World, Option<Seq<u8>>) {
     let cached = match w.cache {
         Some(c) => Some(c.etag),
@@ -355,38 +367,46 @@ pub open spec fn fork_read(w: World) -> (World, Option<Seq<u8>>) {
     }
 }
 
+pub open spec fn fresh_writer(held: int) -> Wr {
+    Wr { view: Seen::Absent, view_etag: Seq::empty(), known: Seq::empty(), held, fenced: false, gone: false }
+}
+
 pub open spec fn step(w: World, e: Event) -> World {
     match e {
-        Event::Attach => match w.head {
-            None => World { view: Seen::Absent, known: Seq::empty(), ..w },
-            Some(h) => World { view: seen_spec(true, w.etags), view_etag: h.etag, known: h.content, ..w },
+        Event::Attach { w: id } => {
+            let me = w.ws[id];
+            match w.head {
+                None => World { ws: w.ws.insert(id, Wr { view: Seen::Absent, known: Seq::empty(), fenced: false, gone: false, ..me }), ..w },
+                Some(h) => World {
+                    ws: w.ws.insert(
+                        id,
+                        Wr { view: seen_spec(true, w.etags), view_etag: h.etag, known: h.content, fenced: false, gone: false, ..me },
+                    ),
+                    ..w
+                },
+            }
         },
-        Event::Publish { content, etag } => publish(w, content, etag, false),
-        Event::LostResponse { content, etag } => publish(w, content, etag, true),
-        Event::OtherOwnerPublish { content, token, etag } | Event::Recreate { content, token, etag } => if w.issued.contains(etag) {
-            w
-        } else {
-            World { head: Some(Ver { etag, content, token }), issued: w.issued.insert(etag), ..w }
-        },
+        Event::Publish { w: id, content, etag } => publish(w, id, content, etag, false),
+        Event::LostResponse { w: id, content, etag } => publish(w, id, content, etag, true),
         Event::Purge => World { head: None, ..w },
         Event::ForkRead => fork_read(w).0,
     }
 }
 
-/// The invariant: every ETag held was issued; an ETag the writer holds names the bytes it holds; a cached ETag names the bytes cached.
+/// The invariant, over every writer: every ETag held names the bytes held; the writers' ETags and the cache's name what the store issued.
 pub open spec fn inv(w: World) -> bool {
-    &&& w.head is Some ==> w.issued.contains(w.head->0.etag)
-    &&& w.view is Versioned ==> w.etags && w.issued.contains(w.view_etag)
-    &&& (w.view is Versioned && w.head is Some && w.head->0.etag == w.view_etag) ==> w.head->0.content == w.known
-    &&& w.cache is Some ==> w.issued.contains(w.cache->0.etag)
-    &&& (w.cache is Some && w.head is Some && w.head->0.etag == w.cache->0.etag) ==> w.head->0.content == w.cache->0.content
+    &&& forall|i: int| #[trigger] w.ws.dom().contains(i)
+    &&& w.head is Some ==> w.issued.contains_key(w.head->0.etag) && w.issued[w.head->0.etag] == w.head->0.content
+    &&& forall|i: int| (#[trigger] w.ws[i]).view is Versioned ==> w.etags && w.issued.contains_key(w.ws[i].view_etag)
+        && w.issued[w.ws[i].view_etag] == w.ws[i].known
+    &&& w.cache is Some ==> w.issued.contains_key(w.cache->0.etag) && w.issued[w.cache->0.etag] == w.cache->0.content
 }
 
-/// A writer that has read nothing, in a store holding nothing: the start of every run.
+/// No writer has read anything, the store holds nothing: the start of every run.
 pub open spec fn initial(w: World) -> bool {
     &&& w.head is None
-    &&& w.issued == Set::<Seq<u8>>::empty()
-    &&& w.view is Absent
+    &&& w.issued == Map::<Seq<u8>, Seq<u8>>::empty()
+    &&& forall|i: int| #[trigger] w.ws.dom().contains(i) && w.ws[i].view is Absent
     &&& w.cache is None
 }
 
@@ -396,6 +416,10 @@ pub proof fn lemma_the_start_is_in_the_invariant(w: World)
     ensures
         inv(w),
 {
+    assert forall|i: int| (#[trigger] w.ws[i]).view is Versioned implies w.etags && w.issued.contains_key(w.ws[i].view_etag)
+        && w.issued[w.ws[i].view_etag] == w.ws[i].known by {
+        assert(w.ws.dom().contains(i));
+    }
 }
 
 pub proof fn lemma_every_event_keeps_the_invariant(w: World, e: Event)
@@ -404,36 +428,147 @@ pub proof fn lemma_every_event_keeps_the_invariant(w: World, e: Event)
     ensures
         inv(step(w, e)),
 {
+    let n = step(w, e);
     match e {
-        Event::Publish { content, etag } => {}
-        Event::LostResponse { content, etag } => {}
-        Event::ForkRead => {}
-        _ => {}
+        Event::Attach { w: id } => {
+            assert forall|i: int| #[trigger] n.ws.dom().contains(i) by {}
+            assert forall|i: int| (#[trigger] n.ws[i]).view is Versioned implies n.etags && n.issued.contains_key(n.ws[i].view_etag)
+                && n.issued[n.ws[i].view_etag] == n.ws[i].known by {
+                if i != id {
+                    assert(n.ws[i] == w.ws[i]);
+                }
+            }
+        },
+        Event::Publish { w: id, content, etag } => {
+            lemma_publish_keeps_the_invariant(w, id, content, etag, false);
+        },
+        Event::LostResponse { w: id, content, etag } => {
+            lemma_publish_keeps_the_invariant(w, id, content, etag, true);
+        },
+        Event::Purge => {},
+        Event::ForkRead => {},
     }
 }
 
-/// M: a PUT that changed the object replaced an absent object the writer read as absent, or the version the writer read, whose bytes the
-/// writer holds: it never replaces a version it did not read.
-pub proof fn thm_a_publish_replaces_only_the_version_its_writer_read(w: World, content: Seq<u8>, etag: Seq<u8>, lost: bool)
+proof fn lemma_commit_keeps_the_invariant(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost: bool)
+    requires
+        inv(w),
+        fresh(w, etag, content),
+        !lost ==> w.etags || true,
+    ensures
+        inv(commit(w, id, content, etag, lost)),
+{
+    let n = commit(w, id, content, etag, lost);
+    assert forall|i: int| #[trigger] n.ws.dom().contains(i) by {}
+    assert forall|i: int| (#[trigger] n.ws[i]).view is Versioned implies n.etags && n.issued.contains_key(n.ws[i].view_etag)
+        && n.issued[n.ws[i].view_etag] == n.ws[i].known by {
+        if i != id || lost {
+            assert(n.ws[i] == w.ws[i]);
+            let k = w.ws[i].view_etag;
+            assert(w.issued.contains_key(k));
+            if k == etag {
+                assert(w.issued[etag] == content);
+            }
+        }
+    }
+    if n.cache is Some {
+        let k = w.cache->0.etag;
+        if k == etag {
+            assert(w.issued[etag] == content);
+        }
+    }
+}
+
+proof fn lemma_publish_keeps_the_invariant(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost: bool)
     requires
         inv(w),
     ensures
+        inv(publish(w, id, content, etag, lost)),
+{
+    let me = w.ws[id];
+    if fresh(w, etag, content) && !me.fenced && !me.gone {
+        match publish_spec(me.view) {
+            Mode::Refuse => {},
+            Mode::CreateOnly => {
+                if w.head is None {
+                    lemma_commit_keeps_the_invariant(w, id, content, etag, lost);
+                } else {
+                    lemma_conflict_keeps_the_invariant(w, id, content);
+                }
+            },
+            Mode::Conditional => match w.head {
+                Some(h) => {
+                    if h.etag == me.view_etag {
+                        lemma_commit_keeps_the_invariant(w, id, content, etag, lost);
+                    } else {
+                        lemma_conflict_keeps_the_invariant(w, id, content);
+                    }
+                },
+                None => lemma_conflict_keeps_the_invariant(w, id, content),
+            },
+            Mode::Overwrite => {
+                lemma_commit_keeps_the_invariant(w, id, content, etag, lost);
+            },
+        }
+    }
+}
+
+proof fn lemma_conflict_keeps_the_invariant(w: World, id: int, content: Seq<u8>)
+    requires
+        inv(w),
+    ensures
+        inv(conflict(w, id, content)),
+{
+    let n = conflict(w, id, content);
+    assert forall|i: int| #[trigger] n.ws.dom().contains(i) by {}
+    assert forall|i: int| (#[trigger] n.ws[i]).view is Versioned implies n.etags && n.issued.contains_key(n.ws[i].view_etag)
+        && n.issued[n.ws[i].view_etag] == n.ws[i].known by {
+        if i != id {
+            assert(n.ws[i] == w.ws[i]);
+        }
+    }
+}
+
+/// M: through every event of every writer (`inv` is inductive over this node's flush, another node's, a bless, a seize, a fork's first put,
+/// another owner's publish, purge and recreate, a lost response, a retry), a PUT by a writer that read a version replaced exactly the version
+/// it read, whose bytes the writer holds: it never replaces a version it did not read. An ETag that names the same bytes again (A-B-A: the
+/// object was replaced and then put back) is harmless: the bytes replaced are the bytes held.
+pub proof fn thm_a_versioned_publish_replaces_only_the_version_its_writer_read(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost: bool)
+    requires
+        inv(w),
+        w.ws[id].view is Versioned,
+    ensures
         ({
-            let w2 = publish(w, content, etag, lost);
-            w2.head != w.head ==> (w.head is None && w.view is Absent) || (w.head is Some && w.view is Versioned && w.head->0.etag == w.view_etag
-                && w.head->0.content == w.known)
+            let w2 = publish(w, id, content, etag, lost);
+            let me = w.ws[id];
+            w2.head != w.head ==> w.head is Some && w.head->0.etag == me.view_etag && w.head->0.content == me.known
         }),
+{
+    let me = w.ws[id];
+    if w.head is Some && w.head->0.etag == me.view_etag {
+        assert(w.issued[w.head->0.etag] == w.head->0.content);
+        assert(w.issued[me.view_etag] == me.known);
+    }
+}
+
+/// M-1: a writer that read the object as absent never replaces an existing object (its PUT is create-only).
+pub proof fn thm_a_first_put_never_replaces(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost: bool)
+    requires
+        inv(w),
+        w.ws[id].view is Absent,
+        w.head is Some,
+    ensures
+        publish(w, id, content, etag, lost).head == w.head,
 {
 }
 
-/// M-5: where the store returns no ETag, no publish replaces an existing object.
-pub proof fn thm_a_backend_without_etags_never_replaces(w: World, content: Seq<u8>, etag: Seq<u8>, lost: bool)
+/// M-5: a writer that read an object the store gave no ETag for (any writer, on a backend that returns none) never replaces it.
+pub proof fn thm_a_publish_over_an_unversioned_object_is_refused(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost: bool)
     requires
         inv(w),
-        !w.etags,
-        w.head is Some,
+        w.ws[id].view is Unversioned,
     ensures
-        publish(w, content, etag, lost).head == w.head,
+        publish(w, id, content, etag, lost).head == w.head,
 {
 }
 
@@ -448,42 +583,45 @@ pub proof fn thm_a_cache_serves_only_a_version_the_store_holds(w: World)
 
 /// Liveness of the conflict path (M-2): a PUT that landed and whose response was lost is adopted by the retry (no second write); the writer is
 /// then caught up, and its next publish lands.
-pub proof fn lemma_a_lost_response_is_adopted_not_wedged(w: World, content: Seq<u8>, e1: Seq<u8>, next_content: Seq<u8>, e2: Seq<u8>)
+pub proof fn lemma_a_lost_response_is_adopted_not_wedged(w: World, id: int, content: Seq<u8>, e1: Seq<u8>, next_content: Seq<u8>, e2: Seq<u8>, e3: Seq<u8>)
     requires
         inv(w),
         w.etags,
-        !w.fenced && !w.gone,
-        (w.view is Versioned && w.head is Some && w.head->0.etag == w.view_etag) || (w.view is Absent && w.head is None),
-        !w.issued.contains(e1),
+        !w.ws[id].fenced && !w.ws[id].gone,
+        (w.ws[id].view is Versioned && w.head is Some && w.head->0.etag == w.ws[id].view_etag) || (w.ws[id].view is Absent && w.head is None),
+        fresh(w, e1, content),
         e2 != e1,
-        !w.issued.contains(e2),
-        w.held == 0 || w.head is None || w.head->0.token <= w.held,
+        !w.issued.contains_key(e2),
+        e3 != e1 && e3 != e2,
+        !w.issued.contains_key(e3),
+        w.ws[id].held == 0 || w.head is None || w.head->0.token <= w.ws[id].held,
     ensures
         ({
-            let lost = publish(w, content, e1, true);
-            let retried = publish(lost, content, e2, false);
-            let next = publish(retried, next_content, e2, false);
-            &&& retried.head == lost.head
-            &&& retried.view is Versioned && retried.view_etag == lost.head->0.etag && retried.known == content
-            &&& !retried.fenced && !retried.gone
+            let lost = publish(w, id, content, e1, true);
+            let retried = publish(lost, id, content, e2, false);
+            let next = publish(retried, id, next_content, e3, false);
+            &&& retried.head is Some && retried.head->0.content == content
+            &&& retried.ws[id].view is Versioned && retried.ws[id].view_etag == retried.head->0.etag && retried.ws[id].known == content
+            &&& !retried.ws[id].fenced && !retried.ws[id].gone
             &&& next.head is Some && next.head->0.content == next_content
         }),
 {
 }
 
-/// Liveness of the refusal (M-5): a writer refused because the object is unversioned reads again; where the backend returns ETags that read is
-/// versioned, and the next publish lands.
-pub proof fn lemma_a_refused_writer_has_a_way_out(w: World, content: Seq<u8>, etag: Seq<u8>)
+/// Liveness of the refusals (M-5 and the Conflict verdict) under FA-no-interleave (no other writer publishes between a writer's read and its
+/// next publish: its read is then the current version): a writer that is refused, conflicted or fenced re-attaches (reads the current
+/// object); where the backend returns ETags that read is versioned, or absent, and its next publish lands.
+pub proof fn lemma_a_refused_writer_exits_by_re_attaching(w: World, id: int, content: Seq<u8>, etag: Seq<u8>)
     requires
         inv(w),
         w.etags,
-        w.head is Some,
-        !w.issued.contains(etag),
+        fresh(w, etag, content),
     ensures
         ({
-            let read = step(w, Event::Attach);
-            let after = publish(read, content, etag, false);
-            &&& read.view is Versioned
+            let read = step(w, Event::Attach { w: id });
+            let after = publish(read, id, content, etag, false);
+            &&& read.ws[id].view is Versioned || (read.ws[id].view is Absent && w.head is None)
+            &&& !read.ws[id].fenced && !read.ws[id].gone
             &&& after.head is Some && after.head->0.content == content
         }),
 {

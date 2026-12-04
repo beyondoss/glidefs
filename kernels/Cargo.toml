@@ -23,6 +23,12 @@ mut_adopt_foreign = []
 mut_cache_serves_unchecked = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
+# manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.
+mut_new4_today = []
+# manifest_decode: any chunk size is written (truncated to u32): glidefs `volume_manifest::tests::a_chunk_size_the_format_cannot_hold_is_refused`.
+mut_new7_today = []
+# manifest_decode: a duplicate chunk entry is admitted and trailing bytes ignored: `volume_manifest::tests::a_malformed_manifest_body_is_refused`.
+mut_new8_today = []
 # Mutations of the snapshot-owner decisions (`snapshot_owner`): `cargo verus verify --features mut_x` (see
 # `scripts/verify-kernels.sh`) must go red under each, and the named glidefs test must fail.
 # `list_snapshots_owned` lists every owner's markers: router `test_owned_snapshot_is_listed_by_owner_and_idempotent`.

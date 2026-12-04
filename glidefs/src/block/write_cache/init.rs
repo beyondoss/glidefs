@@ -375,6 +375,7 @@ impl WriteCache<Initializing> {
 
             flush_lock: tokio::sync::Mutex::new(()),
             manifest_seen: parking_lot::Mutex::new(crate::block::content_store::ManifestSeen::Absent),
+            manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
             fenced: std::sync::atomic::AtomicBool::new(false),
@@ -470,6 +471,7 @@ impl WriteCache<Initializing> {
 
             flush_lock: tokio::sync::Mutex::new(()),
             manifest_seen: parking_lot::Mutex::new(crate::block::content_store::ManifestSeen::Absent),
+            manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
             fenced: std::sync::atomic::AtomicBool::new(false),

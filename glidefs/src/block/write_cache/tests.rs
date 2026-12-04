@@ -308,6 +308,36 @@ async fn test_sync_fence_supersedes_incumbent() {
     }
 }
 
+/// NEW-5: another writer's version at the SAME token is a conflict this writer can never resolve by publishing: the flush refuses (nothing
+/// replaced) and the write path stops acking writes that can never commit (`publish_error` latches `fenced`); before, the scheduler stopped and
+/// writes stayed acked and unflushed.
+#[tokio::test]
+async fn test_a_conflicting_manifest_at_the_same_token_fences_the_writer() {
+    let h = V2Harness::new().await;
+    *h.cache.inner.current_generation.lock() = 5;
+    h.cache.write(0, b"first").unwrap();
+    h.try_flush().await.expect("first flush at gen 5 succeeds");
+
+    // Another writer replaces the manifest at the same token with other bytes.
+    let (data, etag) = h.content_store.get_manifest("test").await.unwrap().unwrap();
+    let mut theirs = VolumeManifest::deserialize(&data).unwrap();
+    theirs.prefetch_len = Some(7);
+    let theirs_bytes = theirs.serialize().unwrap();
+    h.content_store
+        .publish_manifest("test", theirs_bytes.clone(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
+        .await
+        .unwrap();
+
+    h.cache.write(8192, b"second").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::ContentStore(crate::block::content_store::ContentStoreError::PreconditionFailed(_))) => {}
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    let (after, _) = h.content_store.get_manifest("test").await.unwrap().unwrap();
+    assert_eq!(after, theirs_bytes, "the other writer's version is not replaced");
+    assert!(matches!(h.cache.write(16384, b"third"), Err(CacheError::Fenced { .. })), "writes that can never commit are no longer acked");
+}
+
 /// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no
 /// atomic-flush manifest sync) used to PUT the manifest through the bare
 /// `flush_to_s3` path and surface a raw ETag `PreconditionFailed` -- an
@@ -3231,6 +3261,108 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
             SparseBlockState::NOT_PRESENT,
             "block {i} should be NOT_PRESENT after successful flush"
         );
+    }
+}
+
+/// NEW-4: a flush whose manifest PUT failed leaves the in-memory manifest naming packs the stored one does not. The next flush finds those packs
+/// there, stages nothing, and must still PUT the manifest before it evicts a block (`manifest_cover::needs_put`; `mut_new4_today` evicts
+/// without the PUT and this test goes red): no block is NOT_PRESENT unless the stored manifest names its pack, and once the store recovers the
+/// flush lands and evicts.
+#[tokio::test]
+async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
+    use async_trait::async_trait;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult, Result as ObjectStoreResult,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    /// An object store whose manifest PUTs fail while `fail` is set; packs and everything else go through.
+    #[derive(Debug)]
+    struct ManifestToggleStore {
+        inner: InMemory,
+        fail: AtomicBool,
+    }
+    impl std::fmt::Display for ManifestToggleStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ManifestToggleStore")
+        }
+    }
+    #[async_trait]
+    impl ObjStore for ManifestToggleStore {
+        async fn put_opts(&self, p: &object_store::path::Path, d: PutPayload, o: PutOptions) -> ObjectStoreResult<PutResult> {
+            if self.fail.load(Ordering::Relaxed) && p.as_ref().contains("manifests/") {
+                Err(object_store::Error::Generic { store: "ManifestToggleStore", source: "fail".into() })
+            } else {
+                self.inner.put_opts(p, d, o).await
+            }
+        }
+        async fn put_multipart_opts(&self, p: &object_store::path::Path, o: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(p, o).await
+        }
+        async fn get_opts(&self, p: &object_store::path::Path, o: GetOptions) -> ObjectStoreResult<GetResult> {
+            self.inner.get_opts(p, o).await
+        }
+        async fn delete(&self, p: &object_store::path::Path) -> ObjectStoreResult<()> {
+            self.inner.delete(p).await
+        }
+        fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> ObjectStoreResult<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let config = bottomless_config(dir.path());
+    let toggle = Arc::new(ManifestToggleStore { inner: InMemory::new(), fail: AtomicBool::new(true) });
+    let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
+    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    for i in 0u8..3 {
+        cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
+    }
+
+    // Two flushes with the manifest PUT failing. The first uploads the pack and appends it to the in-memory manifest; the second finds it there.
+    for round in 0..2 {
+        let r = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await;
+        assert!(r.is_err(), "round {round}: the manifest PUT fails, so the flush fails");
+        let stored_packs: usize = match content_store.get_manifest("test").await.unwrap() {
+            Some((data, _)) => VolumeManifest::deserialize(&data).unwrap().chunks.values().map(|e| e.packs.len()).sum(),
+            None => 0,
+        };
+        for i in 0usize..3 {
+            assert_ne!(
+                cache.inner.state_map.get(i),
+                SparseBlockState::NOT_PRESENT,
+                "round {round}: block {i} was evicted while the stored manifest names {stored_packs} packs"
+            );
+        }
+    }
+    assert!(cache.manifest_ahead(&volume_manifest), "the in-memory manifest is ahead of the stored one");
+
+    // The store recovers: the next flush PUTs the manifest, lands, and evicts.
+    toggle.fail.store(false, Ordering::Relaxed);
+    cache
+        .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
+        .await
+        .expect("the flush lands once the manifest PUT does");
+    assert!(!cache.manifest_ahead(&volume_manifest));
+    let (data, _) = content_store.get_manifest("test").await.unwrap().expect("the manifest is stored");
+    let stored = VolumeManifest::deserialize(&data).unwrap();
+    assert_eq!(stored.chunks, volume_manifest.read().chunks, "the stored manifest names every pack the in-memory one does");
+    for i in 0usize..3 {
+        assert_eq!(cache.inner.state_map.get(i), SparseBlockState::NOT_PRESENT, "block {i} is evicted after the landed PUT");
     }
 }
 
