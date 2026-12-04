@@ -4369,7 +4369,8 @@ impl ExportRouter {
             remaining
         };
 
-        // 4. Drop the handler (releases its Arc clone)
+        // 4. Close the handler (every session that holds it ends) and drop ours (releases its Arc clone)
+        handler.close();
         drop(handler);
 
         // 5. Wait for the last other reference to the cache to drop, unwrap the Arc and transition through Draining state. A holder that outlives
@@ -4980,6 +4981,25 @@ mod tests {
         router.purge_export("vol1", 5, 2).await.unwrap();
     }
 
+    /// Liveness of the detach (`export_lifecycle::owed_after_close`): a session holding the handler ends when the export is torn down
+    /// (`BlockHandler::closed`), so the last reference to the cache drops and the detach is reported.
+    #[tokio::test]
+    async fn test_a_session_holding_the_handler_ends_with_the_teardown() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("held"), false, None, None).await.unwrap();
+        let handler = router.get_handler("held").await.unwrap();
+        handler.write(0, &[0xAB; 4096], false).await.unwrap();
+        // The session loop of `NBDSession::request_reader_loop`: holds the handler until the export closes.
+        let session = tokio::spawn(async move {
+            handler.closed().cancelled().await;
+            drop(handler);
+        });
+        router.detach_export("held").await.unwrap();
+        session.await.unwrap();
+        assert_eq!(router.list_exports().await.len(), 0);
+    }
+
     /// Theorem W, the stamp (`export_lifecycle::stamp_mode`, `mut_attach_stamp_unconditional`): an attach that holds no ETag stamps with
     /// create-if-absent, so it cannot overwrite the Purging record a purge sealed after the attach read the manifest.
     #[tokio::test]
@@ -5028,7 +5048,8 @@ mod tests {
         let handler = router.get_handler("vol1").await.unwrap();
         handler.write(0, &[0xAB; 4096], false).await.unwrap();
 
-        // Remove with purge
+        // Remove with purge (a holder of the handler would keep the cache alive past the teardown)
+        drop(handler);
         router.purge_export("vol1", 0, 0).await.unwrap();
 
         // Cache files should be deleted (we can verify by trying to re-create)
@@ -5383,6 +5404,7 @@ mod tests {
         );
 
         // Purge
+        drop(handler);
         router.purge_export("purge-manifest", 0, 0).await.unwrap();
 
         // Manifest should be gone
@@ -5416,6 +5438,7 @@ mod tests {
         assert!(router.load_export("gone-purge").await.unwrap().is_some());
 
         // Remove WITHOUT purge (simulates shutdown drain)
+        drop(handler);
         router.detach_export("gone-purge").await.unwrap();
 
         // Export is gone from memory, but S3 artifacts remain
@@ -5555,6 +5578,7 @@ mod tests {
         let handler = node_a.get_handler("move-vol").await.unwrap();
         handler.write(0, &[0xAA; 4096], false).await.unwrap();
         let first = node_a.snapshot_export_owned("move-vol", None, Some("cap-a")).await.unwrap();
+        drop(handler);
         node_a.detach_export("move-vol").await.unwrap();
 
         let node_b = create_test_router_on(&dir_b, store).await;
@@ -6559,6 +6583,7 @@ mod tests {
 
         // Resize doubles the device — this calls drain_export first, so dirty
         // blocks get flushed to S3 before the remove/recreate cycle.
+        drop(handler);
         router.resize_export("resize-dirty", 0.02).await.unwrap();
 
         let new_size = {

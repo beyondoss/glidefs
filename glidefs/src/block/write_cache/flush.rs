@@ -381,6 +381,11 @@ impl WriteCache<Active> {
             inner
                 .handoff_phase
                 .store(phase as u8, std::sync::atomic::Ordering::Release);
+            // A successor's cache is born with its flush gate frozen (`init.rs`, passive); the takeover that makes it
+            // Idle thaws it. A gate already cut stays cut: only the handoff coordinator reopens that.
+            if phase == super::inner::HandoffPhase::Idle {
+                inner.flush_gate.unfreeze(false);
+            }
         })
         .await;
     }

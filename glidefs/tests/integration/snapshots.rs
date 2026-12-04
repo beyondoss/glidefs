@@ -1601,6 +1601,7 @@ async fn test_fork_parent_deleted_child_survives() {
     router.drain_export("child").await.unwrap();
 
     // Delete parent from router (not purge — leave S3 data for child's inherited packs)
+    drop(parent);
     router.detach_export("parent").await.unwrap();
     assert!(router.get_handler("parent").await.is_none());
 
