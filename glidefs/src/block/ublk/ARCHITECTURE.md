@@ -175,6 +175,14 @@ A ZC queue is placed on its worker inside `AddQueue`, before `ready` fires (`pla
 
 Host-level budget (`K` ZC workers, default `min(cpus, 32)`): `K` threads + the shared dispatch runtime (`cpus` threads), `K` rings (~1 MB each: SQ 4096, CQ 32768, 16384-entry buffer table), at most `K * (16 + 4)` io-wq workers. Per device: 4 scratch memfds (sparse; 64 x 128 KiB virtual each; a cold read lands its bytes in its tag's slot and `after_read` punches the slot out when the read completes, so resident scratch is bounded by in-flight cold reads, not by devices or by their age. The memfds are shmem: unreclaimable without swap and charged to glidefs's cgroup, which is why they are never left holding data) and nothing else that scales with the thread or ring count.
 
+### Completion honesty
+
+A completion the guest sees comes from `glidefs_kernels::completion_kernel`, never from a count of the chunks submitted. `zc.rs` keeps each tag's chunk lengths and puts the chunk index in bits 48..62 of the CQE user data; every data CQE is folded with `on_chunk(len, res)` and the I/O ends with `finish`: the length only if every chunk moved every byte, else the first error (`-EIO` for a short chunk). USER_COPY's `pread`/`pwrite` return goes through `copy_result`. A ZC worker that exits for any cause but a requested shutdown (SQ push failure, `io_uring_enter` failure, a panic caught around the loop) calls every queue's `done` with `exit_result`'s negative result; `run_zero_copy` then marks the export degraded and returns the error.
+
+### Recovery binding
+
+`probe_quiesced_glidefs` and `recover_quiesced_devices` call `ublk_ctrl_kernel::add_verdict` / `scan_verdict` with the device's name, state and the `export_name` its run-dir JSON records: a parked device is recovered onto an export only when it is glidefs's (`glidefs` or `none`), QUIESCED and records that export. The run dir is 0755 and the JSON is written via a temp file and rename. `UblkCtrl::start_user_recover` waits out `-EBUSY` for at most 30 s through `ublk_ctrl_kernel::ctrl_verdict`; for every other control command `-EBUSY` is an error.
+
 ### Sparse fixed-file table
 
 A worker's io_uring registers a sparse fixed-file table of `MAX_FIXED_FILES` slots. Each `UblkQueue` allocates exactly one slot for its cdev fd via `register_files_update`. SQEs use `types::Fixed(cdev_slot)` so the kernel reads/writes the right device. When a queue is removed, its slot is released (via `release_cdev_slot`) and may be reused. This is what lets a single shared ring serve many devices without conflict.

@@ -23,6 +23,7 @@ use super::volume_manifest::VolumeManifest;
 use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
 use bytes::{Bytes, BytesMut};
+use glidefs_kernels::backfill_kernel;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -132,6 +133,30 @@ pub struct BlockDevice {
 /// Reject writes to new blocks when SSD utilization exceeds this ratio.
 /// Overwrites to already-present blocks are allowed (no new SSD space).
 const WRITE_REJECT_THRESHOLD: f64 = 0.95;
+
+/// Blocks a write claimed (NOT_PRESENT to CLEAN) before its data lands. Dropping the guard gives them back
+/// (CLEAN to NOT_PRESENT); [`ClaimedBlocks::keep`] is the only way to keep them, so every early return and
+/// every failure releases them.
+struct ClaimedBlocks<'a> {
+    cache: &'a WriteCache<Active>,
+    blocks: smallvec::SmallVec<[usize; 8]>,
+}
+
+impl ClaimedBlocks<'_> {
+    /// The write took the claims over: nothing to release.
+    fn keep(mut self) {
+        self.blocks.clear();
+    }
+}
+
+impl Drop for ClaimedBlocks<'_> {
+    fn drop(&mut self) {
+        for &i in &self.blocks {
+            self.cache.unclaim_block(i);
+        }
+    }
+}
+
 
 /// Transport-agnostic: used by both NBD and ublk frontends.
 pub struct BlockHandler {
@@ -451,6 +476,30 @@ impl BlockHandler {
         }
     }
 
+    /// Whether the store may hold a prior image of `block`: the one decision every backfill path takes
+    /// (`backfill_kernel::needs_backfill`), over one observation of each pack index of the block's chunk,
+    /// the same walk `locate_block` makes (the pack's entries once, scanned linearly). A pack whose index is
+    /// not cached is assumed to name the block.
+    async fn block_needs_backfill(&self, block: u64) -> bool {
+        use backfill_kernel::{needs_backfill, Probe};
+        let (bo, pids) = {
+            let vm = self.volume_manifest.read();
+            let ci = vm.chunk_idx_for_block(block);
+            let bo = vm.block_offset_in_chunk(block);
+            let pids = vm.chunk_pack_ids(ci).map(|ids| ids.to_vec()).unwrap_or_default();
+            (bo, pids)
+        };
+        let mut probes: Vec<Probe> = Vec::with_capacity(pids.len());
+        for &pid in pids.iter().rev() {
+            probes.push(match self.pack_index_cache.get_entries(pid).await {
+                Some(entries) if entries.iter().any(|e| e.chunk_offset == bo) => Probe::Names,
+                Some(_) => Probe::Lacks,
+                None => Probe::Uncached,
+            });
+        }
+        needs_backfill(&probes)
+    }
+
     /// Backfill NOT_PRESENT blocks in a range without writing guest data.
     ///
     /// Used by trim/write_zeroes: fetch complete blocks from foyer/S3 so
@@ -472,36 +521,26 @@ impl BlockHandler {
             // with stale S3 data. Same shape as `backfill_and_write`'s
             // CLEAN-wait branch — only the gate location differs.
             //
-            // Bounded by a deadline so a panicking winner can't park us
-            // here forever. On timeout we log + proceed; the kernel
-            // WRITE_FIXED that follows still lands correctly because the
-            // winner's set_present transitioned the block out of
-            // NOT_PRESENT (even if the data pwrite never completed, the
-            // guest's WRITE_FIXED is the source of truth for the bytes the
-            // caller is writing).
+            // No deadline (`backfill_kernel::clean_wait`): the write never goes on past a
+            // CLEAN block and never fails because a store fetch is slow. The wait ends when
+            // the claimant commits or releases (see the PR's open item on proving that).
             //
-            // A LIVE (merely slow) winner can't clobber us afterwards
-            // either. Its commit (`write_materialized`) takes the data_file
-            // WRITE lock, and our data lands under the rotation READ gate
-            // held from before WRITE_FIXED through the DIRTY commit — so the
-            // two are ordered, never interleaved: the winner either lands
-            // its merged block before ours (our bytes go on top) or finds
-            // the block DIRTY and aborts. And if the block is meanwhile
-            // evicted and RE-claimed, `pre_write`'s `set_present`
-            // invalidates the winner's claim token, so its stale pre-image
-            // aborts there too. See `MaterializationClaim::is_valid`.
-            let clean_deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(5);
+            // A LIVE (merely slow) winner is also ordered by the data_file
+            // WRITE lock: its commit (`write_materialized`) takes it, and our
+            // data lands under the rotation READ gate held from before
+            // WRITE_FIXED through the DIRTY commit, so the two are never
+            // interleaved: the winner either lands its merged block before ours
+            // (our bytes go on top) or finds the block DIRTY and aborts. And if
+            // the block is meanwhile evicted and RE-claimed, `pre_write`'s
+            // `set_present` invalidates the winner's claim token, so its stale
+            // pre-image aborts there too. See `MaterializationClaim::is_valid`.
             loop {
-                while self.cache.block_state(idx).is_clean() {
-                    if std::time::Instant::now() >= clean_deadline {
-                        tracing::warn!(
-                            block = idx,
-                            "backfill: timed out waiting for prior writer's CLEAN→DIRTY transition; proceeding"
-                        );
-                        break;
+                loop {
+                    use backfill_kernel::{clean_wait, Wait};
+                    match clean_wait(self.cache.block_state(idx).is_clean()) {
+                        Wait::Proceed => break,
+                        Wait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
                     }
-                    tokio::time::sleep(std::time::Duration::from_micros(50)).await;
                 }
                 if self.cache.is_block_present(idx) {
                     continue 'block_loop;
@@ -533,31 +572,7 @@ impl BlockHandler {
             }
             let block_start = block * block_size_u64;
             // Check if this block has S3 data before doing the expensive resolve.
-            let has_s3_data = {
-                let (bo, pids) = {
-                    let vm = self.volume_manifest.read();
-                    let ci = vm.chunk_idx_for_block(block);
-                    let bo = vm.block_offset_in_chunk(block);
-                    let pids = vm.chunk_pack_ids(ci).map(|ids| ids.to_vec()).unwrap_or_default();
-                    (bo, pids)
-                };
-                if pids.is_empty() {
-                    false
-                } else {
-                    let mut found = false;
-                    for &pid in pids.iter().rev() {
-                        if self.pack_index_cache.lookup_block(pid, bo).await.is_some() {
-                            found = true;
-                            break;
-                        }
-                        if self.pack_index_cache.get_entries(pid).await.is_none() {
-                            found = true;
-                            break;
-                        }
-                    }
-                    found
-                }
-            };
+            let has_s3_data = self.block_needs_backfill(block).await;
             if !has_s3_data {
                 continue;
             }
@@ -803,44 +818,7 @@ impl BlockHandler {
                 }
 
                 // Check if this block has S3 data.
-                let has_s3_data = {
-                    let (bo, pids) = {
-                        let vm = self.volume_manifest.read();
-                        let ci = vm.chunk_idx_for_block(block);
-                        let bo = vm.block_offset_in_chunk(block);
-                        let pids = vm.chunk_pack_ids(ci).map(|ids| ids.to_vec()).unwrap_or_default();
-                        (bo, pids)
-                    };
-                    if pids.is_empty() {
-                        false
-                    } else {
-                        let mut found = false;
-                        for &pid in pids.iter().rev() {
-                            match self.pack_index_cache.get_entries(pid).await {
-                                Some(entries) => {
-                                    // Pack index is cached. Check if this block
-                                    // offset is in the entries. Use linear scan
-                                    // (not binary search via lookup_block) to
-                                    // avoid a race where foyer's async insertion
-                                    // hasn't committed for lookup_block's .get()
-                                    // but has for get_entries' .get().
-                                    if entries.iter().any(|e| e.chunk_offset == bo) {
-                                        found = true;
-                                        break;
-                                    }
-                                    // Pack is cached but block isn't in it — try older packs.
-                                }
-                                None => {
-                                    // Pack index not cached — conservatively assume
-                                    // it has data for this block.
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        found
-                    }
-                };
+                let has_s3_data = self.block_needs_backfill(block).await;
 
                 if !has_s3_data {
                     // No prior data in S3 — just write the sub-block directly.
@@ -1417,16 +1395,10 @@ impl BlockHandler {
         let block_size = self.cache.block_size() as u64;
         let start_block = offset / block_size;
         let end_block = (offset + length - 1) / block_size;
-        // Claims taken during the scan. If a LATER block forces the
-        // deferred fallback (return None), these must be released —
-        // otherwise the deferred path's backfill CLEAN-waits 5 s on our
-        // own abandoned claim.
-        let mut claimed: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
-        let unclaim_all = |claimed: &smallvec::SmallVec<[usize; 8]>| {
-            for &i in claimed {
-                self.cache.unclaim_block(i);
-            }
-        };
+        // Claims taken during the scan. Every exit but a successful `pre_write` releases them (the
+        // guard's Drop): a later block that forces the deferred fallback, and a `pre_write` that
+        // fails, must not leave a block CLEAN, or siblings park on our abandoned claim.
+        let mut claimed = ClaimedBlocks { cache: &self.cache, blocks: smallvec::SmallVec::new() };
         for block in start_block..=end_block {
             #[allow(clippy::cast_possible_truncation)]
             let idx = block as usize;
@@ -1439,7 +1411,6 @@ impl BlockHandler {
             // whose `backfill_blocks_in_range` has the bounded
             // CLEAN-wait that correctly serializes this.
             if self.cache.block_state(idx).is_clean() {
-                unclaim_all(&claimed);
                 return None;
             }
             if self.cache.is_block_present(idx) {
@@ -1450,7 +1421,6 @@ impl BlockHandler {
             let write_end = (offset + length).min(block_start + block_size);
             if write_end - write_start < block_size {
                 // Partial write to NOT_PRESENT block — needs backfill.
-                unclaim_all(&claimed);
                 return None;
             }
             // Full-block write to NOT_PRESENT block — no backfill data
@@ -1463,12 +1433,17 @@ impl BlockHandler {
             // the deferred path, whose backfill CLEAN-wait parks until
             // their commit. (Found by the stateright faithful model.)
             if !self.cache.try_claim_block(idx) {
-                unclaim_all(&claimed);
                 return None;
             }
-            claimed.push(idx);
+            claimed.blocks.push(idx);
         }
-        Some(self.cache.pre_write(offset, length).map_err(CommandError::from))
+        // Kept only when `pre_write` succeeds; on failure the guard drops and releases every claim.
+        Some(
+            self.cache
+                .pre_write(offset, length)
+                .map(|()| claimed.keep())
+                .map_err(CommandError::from),
+        )
     }
 
     /// Pwrite data into the cache file at a chunk's actual device offset
@@ -2033,6 +2008,25 @@ pub(crate) mod tests {
         assert!(matches!(handler.write_zeroes(0, 4096, false).await, Err(CommandError::IoError)));
         assert!(matches!(handler.cache(0, 4096), Err(CommandError::IoError)));
         assert!(matches!(handler.flush(), Err(CommandError::IoError)));
+    }
+
+    /// DV-9: a claim the inline ZC `pre_write` took is released by every exit but a successful `pre_write`.
+    #[tokio::test]
+    async fn dv9_claimed_blocks_are_released_unless_the_write_keeps_them() {
+        let (handler, _temp) = test_handler().await;
+        assert!(handler.cache.try_claim_block(3));
+        assert!(handler.cache.block_state(3).is_clean());
+        {
+            let mut claimed = ClaimedBlocks { cache: &handler.cache, blocks: smallvec::SmallVec::new() };
+            claimed.blocks.push(3);
+            // dropped: a failed `pre_write`, or a later block forcing the deferred path
+        }
+        assert!(!handler.cache.block_state(3).is_clean(), "a dropped guard leaves no block CLEAN");
+        assert!(handler.cache.try_claim_block(4));
+        let mut claimed = ClaimedBlocks { cache: &handler.cache, blocks: smallvec::SmallVec::new() };
+        claimed.blocks.push(4);
+        claimed.keep();
+        assert!(handler.cache.block_state(4).is_clean(), "a kept claim is not released");
     }
 
     #[tokio::test]

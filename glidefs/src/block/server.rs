@@ -57,7 +57,6 @@ async fn run_request<F>(
     cookie: u64,
     response_tx: mpsc::Sender<Response>,
     shutdown: CancellationToken,
-    error_payload_len: u32,
     cancel_on_panic: bool,
     f: F,
 ) where
@@ -71,16 +70,12 @@ async fn run_request<F>(
             task::record_panic();
             let msg = task::panic_message(payload.as_ref());
             error!(cookie, task = name, "NBD request handler panicked: {}", msg);
-            let data = if error_payload_len > 0 {
-                Bytes::from(vec![0u8; error_payload_len as usize])
-            } else {
-                Bytes::new()
-            };
+            // An error reply carries no payload (`completion_kernel::read_reply`).
             let _ = response_tx
                 .send(Response::Simple {
                     cookie,
                     error: NBD_EIO,
-                    data,
+                    data: Bytes::new(),
                 })
                 .await;
             if cancel_on_panic {
@@ -955,10 +950,10 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
 
             match request.cmd_type {
                 NBDCommand::Read => {
-                    // Read is non-mutating; on panic, ack with EIO + zero
-                    // payload (NBD reply must include `length` bytes even
-                    // on error — many clients require it) and keep the
-                    // connection alive.
+                    // Read is non-mutating; on panic, ack with EIO and no
+                    // payload (an error reply carries none: the Linux client
+                    // does not read one, so it would be taken for the next
+                    // reply header) and keep the connection alive.
                     let h = Arc::clone(&handler);
                     let tx = response_tx.clone();
                     let offset = request.offset;
@@ -971,17 +966,22 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                         cookie,
                         tx,
                         sd,
-                        length,
                         false,
                         async move {
-                            let result = h.read(offset, length).await;
-                            match result {
-                                Ok(data) => Response::Simple { cookie, error: NBD_SUCCESS, data },
-                                Err(ref e) => {
+                            let (error, data) = match h.read(offset, length).await {
+                                Ok(data) => (NBD_SUCCESS, data),
+                                Err(e) => {
                                     error!(offset, length, error = ?e, "NBD read failed");
-                                    let zeros = Bytes::from(vec![0u8; length as usize]);
-                                    Response::Simple { cookie, error: e.to_nbd_errno(), data: zeros }
+                                    (e.to_nbd_errno(), Bytes::new())
                                 }
+                            };
+                            // The reply's error and payload: an error carries none, a short read is EIO.
+                            #[allow(clippy::cast_possible_truncation)]
+                            let reply = glidefs_kernels::completion_kernel::read_reply(error, length, data.len() as u32);
+                            Response::Simple {
+                                cookie,
+                                error: reply.error,
+                                data: data.slice(..reply.payload as usize),
                             }
                         },
                     ));
@@ -1122,7 +1122,6 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                         cookie,
                         tx,
                         sd,
-                        0,
                         false,
                         async move {
                             let result = h.cache(offset, length);
@@ -1580,7 +1579,6 @@ mod tests {
             cookie,
             tx,
             shutdown.clone(),
-            0,
             true, // cancel_on_panic is irrelevant on happy path
             async move {
                 Response::Simple {
@@ -1616,7 +1614,6 @@ mod tests {
             cookie,
             tx,
             shutdown.clone(),
-            0,
             false, // cache-shape: don't tear down connection
             async move {
                 panic!("simulated handler panic");
@@ -1654,7 +1651,6 @@ mod tests {
             cookie,
             tx,
             shutdown.clone(),
-            0,
             true, // write-shape: tear down connection
             async move {
                 panic!("write handler poison");
@@ -1679,18 +1675,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_request_panic_read_shape_zero_pads_payload() {
+    async fn run_request_panic_read_shape_carries_no_payload() {
         let (tx, mut rx) = mpsc::channel::<Response>(4);
         let shutdown = CancellationToken::new();
         let cookie = 99_u64;
-        let read_length: u32 = 4096;
 
         run_request(
             "test-panic-read",
             cookie,
             tx,
             shutdown.clone(),
-            read_length,
             false, // read is non-mutating
             async move {
                 panic!("read handler boom");
@@ -1708,12 +1702,7 @@ mod tests {
         match resp {
             Response::Simple { error, data, .. } => {
                 assert_eq!(error, NBD_EIO);
-                assert_eq!(
-                    data.len(),
-                    read_length as usize,
-                    "read replies must include `length` bytes even on error",
-                );
-                assert!(data.iter().all(|b| *b == 0), "payload must be zero-filled");
+                assert!(data.is_empty(), "an error reply carries no payload");
             }
             other => panic!("expected Response::Simple, got {:?}", other),
         }

@@ -82,6 +82,7 @@ use io_uring::{cqueue, opcode, squeue, types, IoUring};
 
 use crate::sys;
 use crate::UblkError;
+use glidefs_kernels::completion_kernel;
 
 // The FETCH/COMMIT SQEs carry a `ublksrv_io_cmd` punned into the 16-byte
 // `cmd` inline field of `UringCmd16`. That pun is only sound if the bindgen
@@ -385,8 +386,20 @@ fn ud_cmd(slot: u16, tag: u16, cmd_op: u32) -> u64 {
 }
 
 #[inline]
-fn ud_data(slot: u16, tag: u16, op: u8) -> u64 {
-    UD_TARGET_IO | u64::from(tag) | (u64::from(op) << 16) | (u64::from(slot) << 32)
+fn ud_data(slot: u16, tag: u16, op: u8, chunk: u16) -> u64 {
+    UD_TARGET_IO
+        | u64::from(tag)
+        | (u64::from(op) << 16)
+        | (u64::from(slot) << 32)
+        | (u64::from(chunk & UD_CHUNK_MASK) << 48)
+}
+
+/// Bits 48..62 carry the chunk's index in its I/O's chunk list.
+const UD_CHUNK_MASK: u16 = 0x3fff;
+
+#[inline]
+fn ud_chunk(ud: u64) -> usize {
+    ((ud >> 48) & u64::from(UD_CHUNK_MASK)) as usize
 }
 
 #[inline]
@@ -452,7 +465,7 @@ fn build_commit_sqe(slot: u16, qid: u16, tag: u16, result: i32) -> squeue::Entry
 /// Build one chunk SQE. `addr_offset` is the offset within the bio buffer
 /// at the tag's registered `buf_index` (sparse-registered, populated per-IO
 /// by auto_buf_reg).
-fn build_chunk_sqe(chunk: ZcChunk, slot: u16, tag: u16, op: u8) -> squeue::Entry {
+fn build_chunk_sqe(chunk: ZcChunk, slot: u16, tag: u16, op: u8, index: u16) -> squeue::Entry {
     let buf_addr_offset = chunk.buf_offset as usize;
     let bi = buf_index(slot, tag);
     match chunk.op {
@@ -460,13 +473,13 @@ fn build_chunk_sqe(chunk: ZcChunk, slot: u16, tag: u16, op: u8) -> squeue::Entry
             opcode::ReadFixed::new(types::Fd(fd), buf_addr_offset as *mut u8, chunk.length, bi)
                 .offset(src_offset)
                 .build()
-                .user_data(ud_data(slot, tag, op))
+                .user_data(ud_data(slot, tag, op, index))
         }
         ZcChunkOp::WriteFixed { fd, dst_offset } => {
             opcode::WriteFixed::new(types::Fd(fd), buf_addr_offset as *const u8, chunk.length, bi)
                 .offset(dst_offset)
                 .build()
-                .user_data(ud_data(slot, tag, op))
+                .user_data(ud_data(slot, tag, op, index))
         }
     }
 }
@@ -479,7 +492,6 @@ fn build_eventfd_poll_sqe(efd: RawFd) -> squeue::Entry {
 
 /// Per-tag in-flight context. Captured at FETCH-CQE receipt, accumulated
 /// across chunk CQEs, consumed when the last chunk completes.
-#[derive(Default)]
 struct InFlight {
     op: u8,
     /// The descriptor's whole `op_flags` (the operation, FUA, ...): the target decides what the flags mean.
@@ -487,12 +499,31 @@ struct InFlight {
     offset: u64,
     length: u32,
     outstanding: u32,
-    /// First non-positive `cqe.result` observed across chunks. Once
-    /// negative we still wait for the rest to drain (so io_uring's
-    /// fixed-buffer accounting stays clean), but we deliver this as
-    /// the final result.
-    first_error: Option<i32>,
+    /// The bytes each submitted chunk was asked to move, by chunk index.
+    lens: Vec<u32>,
+    /// The completion kernel's fold of the chunk CQEs. A failed or short chunk is kept
+    /// (the first one wins); we still wait for the rest to drain (so io_uring's
+    /// fixed-buffer accounting stays clean), then deliver `finish(io)`.
+    io: completion_kernel::Io,
+    /// A result the target decided without submitting data (`ZcAction::Complete`,
+    /// or an invalid chunk list).
+    forced: Option<i32>,
     keepalive: Option<Keepalive>,
+}
+
+impl Default for InFlight {
+    fn default() -> Self {
+        Self {
+            op: 0,
+            offset: 0,
+            length: 0,
+            outstanding: 0,
+            lens: Vec::new(),
+            io: completion_kernel::start(0),
+            forced: None,
+            keepalive: None,
+        }
+    }
 }
 
 /// One hosted queue.
@@ -598,17 +629,23 @@ pub fn run_zc_worker(inbox: ZcWorkerInbox) {
         touched: Vec::new(),
         shutdown: false,
     };
-    w.run(&rx);
-    w.teardown();
+    let exit = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run(&rx))) {
+        Ok(exit) => exit,
+        Err(_) => {
+            log::error!("zc worker: panicked; failing its queues");
+            completion_kernel::Exit::Panicked
+        }
+    };
+    w.teardown(completion_kernel::exit_result(exit));
 }
 
 impl Worker {
-    fn run(&mut self, rx: &mpsc::Receiver<Msg>) {
+    fn run(&mut self, rx: &mpsc::Receiver<Msg>) -> completion_kernel::Exit {
         let mut to_submit: Vec<squeue::Entry> = vec![build_eventfd_poll_sqe(self.wake_fd)];
         loop {
             if let Err(e) = self.push_sqes(&to_submit) {
                 log::error!("zc worker: SQ push failed: {e:?}");
-                return;
+                return completion_kernel::Exit::RingError;
             }
             to_submit.clear();
 
@@ -617,7 +654,7 @@ impl Worker {
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
                 Err(e) => {
                     log::error!("zc worker: io_uring_enter failed: {e}");
-                    return;
+                    return completion_kernel::Exit::RingError;
                 }
             }
 
@@ -635,7 +672,7 @@ impl Worker {
                 }
             }
             if self.shutdown {
-                return;
+                return completion_kernel::Exit::Shutdown;
             }
         }
     }
@@ -711,9 +748,9 @@ impl Worker {
         if ud_is_data(ud) {
             // One chunk CQE.
             let inf = &mut q.inflight[tag as usize];
-            if res < 0 && inf.first_error.is_none() {
-                inf.first_error = Some(res);
-            }
+            // An unknown chunk index folds as a short chunk: never success.
+            let len = inf.lens.get(ud_chunk(ud)).copied().unwrap_or(u32::MAX);
+            inf.io = completion_kernel::on_chunk(inf.io, len, res);
             debug_assert!(inf.outstanding > 0);
             inf.outstanding = inf.outstanding.saturating_sub(1);
             if inf.outstanding == 0 {
@@ -754,7 +791,9 @@ impl Worker {
             inf.offset = offset;
             inf.length = length;
             inf.outstanding = 0;
-            inf.first_error = None;
+            inf.io = completion_kernel::start(length);
+            inf.lens.clear();
+            inf.forced = None;
             inf.keepalive = None;
 
             let target = Arc::clone(&q.target);
@@ -790,9 +829,9 @@ impl Worker {
         // SQEs and the commit; it is consumed by `finalize`.
         inf.keepalive = keepalive;
         match action {
-            ZcAction::Chunks(chunks) if chunks.is_empty() => {
+            ZcAction::Chunks(chunks) if chunks.is_empty() || chunks.len() > usize::from(UD_CHUNK_MASK) + 1 => {
                 // Invalid — treat as immediate error.
-                inf.first_error = Some(-libc::EINVAL);
+                inf.forced = Some(-libc::EINVAL);
                 inf.outstanding = 0;
                 self.finalize(slot, tag, to_submit);
             }
@@ -803,12 +842,13 @@ impl Worker {
                 }
                 let op = inf.op;
                 q.pending += chunks.len() as u32;
-                for ch in chunks {
-                    to_submit.push(build_chunk_sqe(ch, slot, tag, op));
+                inf.lens = chunks.iter().map(|c| c.length).collect();
+                for (i, ch) in chunks.into_iter().enumerate() {
+                    to_submit.push(build_chunk_sqe(ch, slot, tag, op, i as u16));
                 }
             }
             ZcAction::Complete(r) => {
-                inf.first_error = Some(r);
+                inf.forced = Some(r);
                 inf.outstanding = 0;
                 self.finalize(slot, tag, to_submit);
             }
@@ -829,13 +869,11 @@ impl Worker {
         if q.closing {
             return;
         }
-        let aggregate_res = if let Some(err) = inf.first_error {
-            err
-        } else {
-            #[allow(clippy::cast_possible_wrap)]
-            let r = inf.length as i32;
-            r
-        };
+        // The result the guest sees: the target's own decision, else the completion kernel's
+        // verdict on the chunks (success only when every chunk moved every byte).
+        let aggregate_res = inf
+            .forced
+            .unwrap_or_else(|| completion_kernel::finish(inf.io));
         let final_res = match u32::from(inf.op) {
             sys::UBLK_IO_OP_WRITE => q.target.after_write(
                 inf.op,
@@ -1001,13 +1039,17 @@ impl Worker {
 
     /// Worker exit: every hosted queue is over (the ring closes next, which
     /// is what hands the devices to the kernel's recovery path).
-    fn teardown(&mut self) {
+    fn teardown(&mut self, result: i32) {
         for slot in 0..self.queues.len() {
             if let Some(mut q) = self.queues[slot].take() {
                 // SAFETY: exact base+length of this queue's mmap.
                 unsafe { libc::munmap(q.io_cmd_buf, q.cmd_buf_sz) };
                 if let Some(done) = q.done.take() {
-                    done(Ok(()));
+                    done(if result == 0 {
+                        Ok(())
+                    } else {
+                        Err(UblkError::OtherError(result))
+                    });
                 }
             }
         }

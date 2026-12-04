@@ -119,6 +119,28 @@ mut_d7_today = []
 mut_d7b_today = []
 # A write is admitted on a fenced or degraded export (the zero-copy path).
 mut_w1_today = []
+# A short chunk counts as moved in full: Verus red on `completion_kernel::on_chunk`; glidefs `completion_kernel` test `a_short_chunk_is_not_success`.
+mut_dv1_today = []
+# A short USER_COPY transfer returns the requested length: Verus red on `completion_kernel::copy_result`.
+mut_dv3_today = []
+# An error read reply carries the payload: Verus red on `completion_kernel::read_reply`.
+mut_dv7_today = []
+# An NBD session is aborted as soon as its kernel disconnect returns: Verus red on `completion_kernel::session_stop`.
+mut_dv13_today = []
+# Every ZC worker exit reports success: Verus red on `completion_kernel::exit_result`.
+mut_dv6_today = []
+
+# `add_device` recovers a parked device without comparing the export it records: Verus red on `ublk_ctrl_kernel::add_verdict`.
+mut_dv4_today = []
+# Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
+mut_scan_ignores_ownership = []
+# `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
+mut_dv10_today = []
+
+# A pack index that names the block counts as lacking it: Verus red on `backfill_kernel::needs_backfill`.
+mut_dv12_today = []
+# A wait on a CLEAN block past its budget proceeds: Verus red on `backfill_kernel::clean_wait`.
+mut_dv11_today = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
