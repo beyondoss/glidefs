@@ -361,17 +361,12 @@ pub(crate) struct PromoteClaimBitmap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClaimToken(u64);
 
-struct ClaimSlot {
-    token: ClaimToken,
-    /// Cleared when someone else materializes/claims this block underneath
-    /// the holder. A stale holder must not commit.
-    valid: bool,
-    /// Held by an S3 materialization, which keeps the claim across its fetch
-    /// and then needs the `data_file` WRITE lock before it can release.
-    /// Every other holder (promoters, `try_claim_block`) needs only a disk
-    /// read/write and releases promptly.
-    materializing: bool,
-}
+/// Proof that the data-file write lock is held, so every writer is outside the rotation gate. Made only by [`CacheInner::drain`]; an eviction
+/// ([`CacheInner::evict_synced`]) takes one, so an eviction cannot run under a writer.
+pub(super) struct Drained<'a>(#[allow(dead_code)] parking_lot::RwLockWriteGuard<'a, SyncFile>);
+
+/// One block's slot: `glidefs_kernels::preimage::Slot` (token, valid, materializing). Every change to it is `preimage::claim_step`.
+type ClaimSlot = glidefs_kernels::preimage::Slot;
 
 impl PromoteClaimBitmap {
     pub(super) fn new() -> Self {
@@ -401,14 +396,24 @@ impl PromoteClaimBitmap {
         self.claim(idx, true)
     }
 
-    fn claim(&self, idx: usize, materializing: bool) -> Option<ClaimToken> {
-        let token = ClaimToken(self.next_token.fetch_add(1, Ordering::Relaxed));
-        let mut g = self.in_flight.lock();
-        if g.contains_key(&idx) {
-            return None;
+    /// Apply `e` to `idx`'s slot (`preimage::claim_step`, under the map's lock) and store what it returns; whether `e` took effect.
+    fn step(g: &mut std::collections::HashMap<usize, ClaimSlot>, idx: usize, e: glidefs_kernels::preimage::CEv) -> bool {
+        let (slot, took) = glidefs_kernels::preimage::claim_step(g.get(&idx).copied(), e);
+        match slot {
+            Some(s) => {
+                g.insert(idx, s);
+            }
+            None => {
+                g.remove(&idx);
+            }
         }
-        g.insert(idx, ClaimSlot { token, valid: true, materializing });
-        Some(token)
+        took
+    }
+
+    fn claim(&self, idx: usize, materializing: bool) -> Option<ClaimToken> {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let mut g = self.in_flight.lock();
+        Self::step(&mut g, idx, glidefs_kernels::preimage::CEv::Claim { token, materializing }).then_some(ClaimToken(token))
     }
 
     /// Is `token` still the live, un-invalidated claim on `idx`?
@@ -428,10 +433,7 @@ impl PromoteClaimBitmap {
         f: impl FnOnce() -> R,
     ) -> Option<R> {
         let g = self.in_flight.lock();
-        match g.get(&idx) {
-            Some(slot) if slot.valid && slot.token == token => Some(f()),
-            _ => None,
-        }
+        glidefs_kernels::preimage::slot_live(g.get(&idx).copied(), token.0).then(f)
     }
 
     /// Run `f(live)` holding the claim map across it, `live` being whether `token` is still the live, un-invalidated claim on `idx`: the
@@ -440,8 +442,7 @@ impl PromoteClaimBitmap {
     /// `f` must not re-enter the claim map (the mutex is not reentrant).
     pub(super) fn with_claim<R>(&self, idx: usize, token: ClaimToken, f: impl FnOnce(bool) -> R) -> R {
         let g = self.in_flight.lock();
-        let live = matches!(g.get(&idx), Some(slot) if slot.valid && slot.token == token);
-        f(live)
+        f(glidefs_kernels::preimage::slot_live(g.get(&idx).copied(), token.0))
     }
 
     /// Invalidate the live claim on `idx`, if any. Called by every
@@ -449,9 +450,7 @@ impl PromoteClaimBitmap {
     /// state flips — so a holder that reads `CLEAN` and then finds its token
     /// still valid is guaranteed to be looking at its own claim.
     pub(super) fn invalidate(&self, idx: usize) {
-        if let Some(slot) = self.in_flight.lock().get_mut(&idx) {
-            slot.valid = false;
-        }
+        Self::step(&mut self.in_flight.lock(), idx, glidefs_kernels::preimage::CEv::Invalidate);
     }
 
     /// Park until another task `release`s `idx` (or `deadline` passes).
@@ -485,8 +484,7 @@ impl PromoteClaimBitmap {
     /// longer its original holder's to release.
     pub(super) fn release_token(&self, idx: usize, token: ClaimToken) {
         let mut g = self.in_flight.lock();
-        if g.get(&idx).is_some_and(|s| s.token == token) {
-            g.remove(&idx);
+        if Self::step(&mut g, idx, glidefs_kernels::preimage::CEv::Release { token: token.0 }) {
             self.released.notify_all();
         }
     }
@@ -499,13 +497,9 @@ impl PromoteClaimBitmap {
     /// write from waiting behind an S3 fetch whose result will be discarded.
     /// `None` if the holder is not a materialization (or the claim is gone).
     pub(super) fn steal_from_materializer(&self, idx: usize) -> Option<ClaimToken> {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let mut g = self.in_flight.lock();
-        if !g.get(&idx).is_some_and(|s| s.materializing) {
-            return None;
-        }
-        let token = ClaimToken(self.next_token.fetch_add(1, Ordering::Relaxed));
-        g.insert(idx, ClaimSlot { token, valid: true, materializing: false });
-        Some(token)
+        Self::step(&mut g, idx, glidefs_kernels::preimage::CEv::Steal { token }).then_some(ClaimToken(token))
     }
 
     /// Whether any task currently holds the claim for `idx`.
@@ -1392,10 +1386,17 @@ impl CacheInner {
         }
     }
 
+    /// Take the data-file write lock: it is granted only once every writer has left the rotation gate (AX-rwlock), and the [`Drained`] it
+    /// returns is what an eviction needs.
+    pub(super) fn drain(&self) -> Drained<'_> {
+        Drained(self.data_file.write())
+    }
+
     /// Evict a flushed block: SYNCING→NOT_PRESENT, only when `covered` (the manifest in the store names the content the flush uploaded;
-    /// `flush_kernel::step`). Counters as `transition_syncing_to_not_present`.
+    /// `flush_kernel::step`). Counters as `transition_syncing_to_not_present`. `_drained`: no writer is between its gate entry and its commit,
+    /// so no block flips to NOT_PRESENT under a writer (a sibling's pre-image would then land over the writer's data).
     #[inline]
-    pub(super) fn evict_synced(&self, idx: usize, covered: bool) -> bool {
+    pub(super) fn evict_synced(&self, _drained: &Drained<'_>, idx: usize, covered: bool) -> bool {
         if self.state_map.evict_synced(idx, covered) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
             self.evicted_epoch.fetch_add(1, Ordering::AcqRel);

@@ -4687,9 +4687,9 @@ async fn every_move_of_a_block_keeps_the_counters_equal_the_phases() {
     assert!(cache.inner.requeue_syncing(1));
     agree("a requeue");
     assert!(cache.inner.transition_dirty_to_syncing(1));
-    assert!(cache.inner.evict_synced(1, true));
+    assert!({ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
     agree("a covered eviction");
-    assert!(!cache.inner.evict_synced(1, true));
+    assert!(!{ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
     agree("a refused eviction");
 }
 
@@ -4937,7 +4937,7 @@ async fn test_an_absent_flushing_file_does_not_mean_the_flush_completed() {
     cache.inner.save_metadata().unwrap();
     assert!(cache.inner.transition_dirty_to_syncing(0));
     assert!(cache.inner.transition_dirty_to_syncing(1));
-    assert!(cache.inner.evict_synced(1, true));
+    assert!({ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
     cache.inner.save_metadata().unwrap();
     // The successor's map (loaded at warming) is stale for block 1: SYNCING again.
     cache.inner.state_map.cas(1, SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING).unwrap();

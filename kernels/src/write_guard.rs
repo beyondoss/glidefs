@@ -2,19 +2,25 @@
 //! (`lock_write_range`, `write_cache::write_materialized`).
 //!
 //! * [`shard_of`]: the lock shard of a block. Two writers that touch one block take the same shard lock, so their read-modify-writes of it do not
-//!   interleave ([`thm_x_a_writers_of_a_shared_block_take_one_lock`], [`thm_x_two_holders_of_a_shard_never_share_a_block`]). NOT proved here:
-//!   that the shards of a range are taken in an order that cannot deadlock (production sorts them ascending, `lock_write_range`).
+//!   interleave ([`thm_x_a_writers_of_a_shared_block_take_one_lock`], [`thm_x_two_holders_of_a_shard_never_share_a_block`]).
+//! * [`next_shard`]: the order a range's shards are taken in: the lowest shard of the range at or above the last one taken, so a writer takes its
+//!   shards in strictly ascending order, each once ([`lemma_x_range_shards_are_the_cyclic_interval`]: they are exactly the shards of its blocks).
+//!   Over any number of writers the wait-for graph has no cycle ([`thm_x_no_wait_cycle`]) and some live writer can always step
+//!   ([`lemma_x_a_a_live_system_has_a_writer_that_can_step`]; FA-lock-progress); two writers inside a read-modify-write of one block are one writer
+//!   ([`thm_x_two_writers_inside_a_block_are_one`]).
 //! * [`preimage_lands`]: a materialized pre-image (a block fetched from the store under a claim) is landed only if the claim's token is still the
 //!   block's live token and the block is still `CLEAN`, decided with the data-file write lock held. Every guest write invalidates the token
-//!   before it makes the block present, so a pre-image fetched before a guest write never lands over it
-//!   ([`thm_x_a_stale_preimage_never_lands`]); the write lock drains the writers that were already past the gate.
+//!   before it makes the block present; the model over every interleaving is `preimage` (`thm_x_a_stale_preimage_never_lands`).
 //!
 //! Premises (named axioms, not claims about our code):
-//! * AX-mutex: a held shard lock excludes every other taker of that shard, and its holder releases it.
+//! * AX-mutex: a held shard lock excludes every other taker of that shard, and its holder releases it (`linv`'s one holder per shard; the step
+//!   `Acquire` is enabled only for a shard no other writer holds).
+//! * FA-lock-progress: a writer that can take its next shard, or that holds its whole range, does.
 //! * AX-rwlock: the data-file write lock is granted only when no read-lock holder remains, and a holder releases it.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_x4_preimage_ignores_token` (the token is not consulted),
-//! `mut_x5_preimage_ignores_clean` (the state is not consulted), `mut_x6_shard_out_of_range` (the shard is not reduced to the lock array).
+//! `mut_x5_preimage_ignores_clean` (the state is not consulted), `mut_x6_shard_out_of_range` (the shard is not reduced to the lock array), `mut_x8_block_order` (a range's shards are taken in block order, not
+//! ascending).
 
 use vstd::prelude::*;
 
@@ -576,69 +582,14 @@ pub fn preimage_lands(token_live: bool, clean: bool) -> (r: bool)
     if cfg!(feature = "mut_x4_preimage_ignores_token") { clean } else { token_live }
 }
 
-/// One block, one claim. `touched`: a guest write made the block present since the claim (every such write invalidates the token first, in the same
-/// step as the present).
-pub struct Blk {
-    pub claimed: bool,
-    pub token_live: bool,
-    pub touched: bool,
-    pub clean: bool,
-}
-
-pub enum BEv {
-    /// A materialization claims the block: a fresh live token.
-    Claim,
-    /// A guest write makes the block present: invalidate the token, then CLEAN.
-    GuestPresent,
-    /// The guest write's commit: the block is DIRTY.
-    GuestCommit,
-    /// The materialization's landing decision with the data-file write lock held.
-    Land,
-}
-
-pub open spec fn bstep(s: Blk, e: BEv) -> Blk {
-    match e {
-        BEv::Claim => Blk { claimed: true, token_live: true, touched: false, clean: true },
-        BEv::GuestPresent => Blk { token_live: false, touched: true, clean: true, ..s },
-        BEv::GuestCommit => Blk { clean: false, ..s },
-        BEv::Land => Blk { claimed: false, token_live: false, ..s },
-    }
-}
-
-pub open spec fn binv(s: Blk) -> bool {
-    // The token is live exactly while no guest write touched the block since the claim.
-    s.claimed ==> (s.token_live == !s.touched)
-}
-
-pub proof fn lemma_x_a_step_keeps_the_token_honest(s: Blk, e: BEv)
+/// Liveness: a claim whose token is live over a CLEAN block lands. A refusal is a guest's newer data (`preimage::thm_x_a_stale_preimage_never_lands`
+/// is the model over every interleaving), never the pre-image's absence.
+pub proof fn lemma_x_a_live_claim_over_a_clean_block_lands(token_live: bool, clean: bool)
     requires
-        binv(s),
+        token_live,
+        clean,
     ensures
-        binv(bstep(s, e)),
-{
-}
-
-/// A materialization lands its pre-image only on a block no guest write touched since the claim: the pre-image is then the block's content.
-pub proof fn thm_x_a_stale_preimage_never_lands(s: Blk)
-    requires
-        binv(s),
-        s.claimed,
-        preimage_lands_spec(s.token_live, s.clean),
-    ensures
-        !s.touched,
-        s.clean,
-{
-}
-
-/// Liveness: a claim whose block no guest wrote lands. A refusal is the guest's newer data, not the pre-image's absence.
-pub proof fn lemma_x_an_untouched_clean_claim_lands(s: Blk)
-    requires
-        binv(s),
-        s.claimed,
-        !s.touched,
-        s.clean,
-    ensures
-        preimage_lands_spec(s.token_live, s.clean),
+        preimage_lands_spec(token_live, clean),
 {
 }
 

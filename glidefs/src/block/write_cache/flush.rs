@@ -694,11 +694,12 @@ impl WriteCache<Active> {
             // active file and the `.meta` still lists them). The `.meta` on disk, read now, tells which (`flushing_file::absent_flushing`).
             let (on_disk, _, _) = super::inner::CacheInner::load_metadata(&self.inner.config)?;
             let mut evicted = 0usize;
+            let drained = self.inner.drain();
             for idx in &syncing_blocks {
                 use glidefs_kernels::flushing_file::{Absent, absent_flushing};
                 let verdict = absent_flushing(crate::block::block_map::phase_of_raw(on_disk.get(*idx)));
                 // `covered`: the eviction is in the `.meta`, so the manifest in the store names the block (`flush_kernel::step`).
-                if self.inner.evict_synced(*idx, matches!(verdict, Absent::ToNotPresent)) {
+                if self.inner.evict_synced(&drained, *idx, matches!(verdict, Absent::ToNotPresent)) {
                     evicted += 1;
                 } else if matches!(verdict, Absent::ToDirty) {
                     self.inner.requeue_syncing(*idx);
@@ -2006,9 +2007,9 @@ impl WriteCache<Active> {
         // only ever observes quiescent blocks. Bounded by in-flight I/O
         // latency, once per flush cycle.
         {
-            let _df = self.inner.data_file.write();
+            let drained = self.inner.drain();
             for &chunk_index in &flushed_blocks {
-                if !self.inner.evict_synced(chunk_index, manifest_covers) {
+                if !self.inner.evict_synced(&drained, chunk_index, manifest_covers) {
                     total_stats.blocks_cas_failed += 1;
                 }
             }

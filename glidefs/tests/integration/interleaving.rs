@@ -316,7 +316,7 @@ async fn probe_resolve_after_cas_before_pwrite() {
     // Now simulate Writer B calling resolve_block_for_backfill while
     // block is CLEAN (A claimed) but SSD has no data (A hasn't pwritten).
     let prior = cache2
-        .resolve_block_for_backfill(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
+        .resolve_block_unclaimed(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
         .await
         .expect("resolve should succeed");
 
@@ -371,7 +371,7 @@ async fn probe_locate_skips_clean_block() {
     // Writer B resolves. Block is CLEAN. locate_block should skip hot path
     // and fetch from S3 (returning 0xBB).
     let prior = cache2
-        .resolve_block_for_backfill(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
+        .resolve_block_unclaimed(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
         .await
         .unwrap();
 
@@ -411,7 +411,7 @@ async fn probe_locate_reads_dirty_block_from_ssd() {
     // Writer B resolves. Block is DIRTY. locate_block hot path should read
     // from SSD and return Writer A's data (0xDD), not S3 data (0xCC).
     let prior = cache2
-        .resolve_block_for_backfill(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
+        .resolve_block_unclaimed(0, cc2.as_ref(), &pic2, &vm2, &cs2, Some(&m2))
         .await
         .unwrap();
 

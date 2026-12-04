@@ -23,16 +23,19 @@
 //! * [`thm_x_a_committed_write_is_never_lost`]: whatever the interleaving, a block's content (the store's for NOT_PRESENT or CLEAN, the active
 //!   file's for DIRTY, the flushing file's for SYNCING) is at least every version a guest write acknowledged.
 //! * [`thm_x_a_stale_preimage_never_lands`]: a pre-image lands only if it is the store's content of the block and no acknowledged write is newer.
-//! * [`thm_x_an_eviction_runs_with_no_writer_inside`]: an eviction is enabled only with every writer outside the gate.
 //!
-//! What the model does not cover: the promote of a SYNCING block from the flushing file (`promote_syncing_blocks`: the stale-zero, waiter and
-//! stale-state-claim races) and the page structure of a block; a write is one version.
+//! NOT proved here (still checked only by the Stateright model in `stateright-model/`): the promote of a SYNCING block from the flushing file
+//! (`promote_syncing_blocks`: the stale-zero, waiter and stale-state-claim races) and the eviction drain's necessity. Both need a block of pages and
+//! a promote that is not one atomic step; a write here is one version of a whole block, and its promote is atomic, so an eviction under a writer
+//! is not observable and `Evict`'s gate on `quiet` (the production `Drained` token) is an enabling condition, not a theorem.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_x9_fetch_before_claim` (a fetch is admitted before the claim),
-//! `mut_x10_evict_under_writer` (an eviction is enabled with a writer inside), `mut_x4_preimage_ignores_token` (see `write_guard`).
+//! `mut_x4_preimage_ignores_token` (see `write_guard`).
 
+#[cfg_attr(not(verus_only), allow(unused_imports))]
+use crate::flush_kernel::{Event, Phase};
 #[cfg(verus_only)]
-use crate::flush_kernel::{Phase, Event, step_spec};
+use crate::flush_kernel::step_spec;
 #[cfg(verus_only)]
 use crate::write_guard::preimage_lands_spec;
 use vstd::prelude::*;
@@ -266,15 +269,9 @@ pub open spec fn content(s: Sys, b: int) -> int {
     }
 }
 
-/// The eviction of a SYNCING block that the flush uploaded: its batch holds the data-file write lock.
-#[cfg(not(feature = "mut_x10_evict_under_writer"))]
+/// The eviction of a SYNCING block that the flush uploaded: its batch holds the data-file write lock (AX-rwlock).
 pub open spec fn evict_ok(s: Sys, b: int) -> bool {
     quiet(s) && (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b)
-}
-
-#[cfg(feature = "mut_x10_evict_under_writer")]
-pub open spec fn evict_ok(s: Sys, b: int) -> bool {
-    (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b)
 }
 
 /// A writer may enter the gate on block `b`: it is present (a SYNCING block is promoted), or CLEAN and the writer is a full-block write, or the
@@ -763,16 +760,6 @@ pub proof fn thm_x_a_stale_preimage_never_lands(s: Sys, i: int)
     assert(x.ph == Aph::Fetched);
     assert(x.ph == Aph::Claimed || x.ph == Aph::Fetched);
     assert(content(s, x.b) == (s.s3)(x.b));
-}
-
-/// An eviction (like a landing and a rotation) runs only with every writer outside the gate, so no block flips to NOT_PRESENT under a writer.
-pub proof fn thm_x_an_eviction_runs_with_no_writer_inside(s: Sys, b: int, i: int)
-    requires
-        enabled(s, Ev::Evict { b }),
-    ensures
-        !inside((s.a)(i).ph),
-{
-    assert(quiet(s));
 }
 
 /// LIVENESS of the gate waits (the landing, the rotation, the eviction): a writer inside has a step that takes it toward the exit, so, once no

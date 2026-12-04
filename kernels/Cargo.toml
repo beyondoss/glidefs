@@ -364,10 +364,8 @@ mut_x5_preimage_ignores_clean = []
 mut_x6_shard_out_of_range = []
 # A range's shards are taken in block order, not ascending (a wrapping range takes a high shard before a low one): glidefs `handler::tests::a_writer_waiting_on_its_lowest_shard_holds_no_higher_one`.
 mut_x8_block_order = []
-# A fetch of a block's pre-image is admitted before the claim (the ABA: a sibling's newer write is uploaded and evicted during the fetch): glidefs `write_cache::tests::a_fetch_needs_the_claim`.
+# A fetch of a block's pre-image is admitted before the claim (the ABA: a sibling's newer write is uploaded and evicted during the fetch): `kernels/tests/preimage.rs`.
 mut_x9_fetch_before_claim = []
-# An eviction is enabled with a writer inside the gate: glidefs `write_cache::tests::an_eviction_waits_for_a_writer_inside_the_gate`.
-mut_x10_evict_under_writer = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
