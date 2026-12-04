@@ -186,7 +186,7 @@ async fn run_scenario(scenario: &Scenario) -> Result {
                 .unwrap();
             vm.append_pack(chunk_idx, pack_id, None);
         }
-        cs.put_manifest(&export_name, vm.serialize().unwrap(), None)
+        cs.seed_manifest(&export_name, vm.serialize().unwrap())
             .await
             .unwrap();
 

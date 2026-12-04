@@ -1132,7 +1132,7 @@ mod tests {
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm.append_pack(chunk_idx, pack_a, None);
         content_store
-            .put_manifest("vm1", vm.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1184,11 +1184,11 @@ mod tests {
         let mut parent = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         parent.append_pack(chunk_idx, shared, None);
         parent.append_pack(chunk_idx, parent_only, None);
-        content_store.put_manifest("snapshot-disk", parent.serialize().unwrap(), None).await.unwrap();
+        content_store.seed_manifest("snapshot-disk", parent.serialize().unwrap()).await.unwrap();
         // The fork: the child's manifest is the snapshot disk's, then the child names only what it keeps.
         let mut child = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         child.append_pack(chunk_idx, shared, None);
-        content_store.put_manifest("child", child.serialize().unwrap(), None).await.unwrap();
+        content_store.seed_manifest("child", child.serialize().unwrap()).await.unwrap();
 
         // The snapshot disk is deleted (a purge removes its manifest, never a pack), then the collector runs with no grace.
         content_store.delete_manifest("test", "snapshot-disk").await.unwrap();
@@ -1224,9 +1224,9 @@ mod tests {
         let mut live = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         live.append_pack(chunk_idx, captured, None);
         live.append_pack(chunk_idx, later, None);
-        content_store.put_manifest("source", live.serialize().unwrap(), None).await.unwrap();
+        content_store.seed_manifest("source", live.serialize().unwrap()).await.unwrap();
         // The fork of snapshot 1: the child's manifest is the snapshot's.
-        content_store.put_manifest("clone", at_cut.serialize().unwrap(), None).await.unwrap();
+        content_store.seed_manifest("clone", at_cut.serialize().unwrap()).await.unwrap();
 
         // The source is purged (its manifest and snapshots, never a pack).
         content_store.delete_manifest("test", "source").await.unwrap();
@@ -1257,7 +1257,7 @@ mod tests {
         // Create a VolumeManifest with no packs (empty manifest -> no live packs)
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         content_store
-            .put_manifest("vm1", vm.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1297,8 +1297,8 @@ mod tests {
         let cs1 = ContentStore::new(Arc::clone(&s3), "db/exports/vm1");
         let cs2 = ContentStore::new(Arc::clone(&s3), "db/exports/vm2");
 
-        cs1.put_manifest("vm1", b"test".to_vec(), None).await.unwrap();
-        cs2.put_manifest("vm2", b"test".to_vec(), None).await.unwrap();
+        cs1.seed_manifest("vm1", b"test".to_vec()).await.unwrap();
+        cs2.seed_manifest("vm2", b"test".to_vec()).await.unwrap();
 
         // Also put a chunk pack under vm1 to ensure mixed content works
         cs1.put_chunk_pack(0, 0x1234567890ABCDEF, vec![0u8; 100])
@@ -1334,7 +1334,7 @@ mod tests {
         // Empty manifest -> dead_pack is unreferenced.
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         content_store
-            .put_manifest("vm1", vm.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1511,7 +1511,7 @@ mod tests {
 
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         content_store
-            .put_manifest("vm1", vm.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1550,7 +1550,7 @@ mod tests {
         // First: manifest does NOT reference pack -> it's dead.
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         content_store
-            .put_manifest("vm1", vm.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1573,7 +1573,7 @@ mod tests {
         let mut vm2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm2.append_pack(chunk_idx, pack_id, None);
         content_store
-            .put_manifest("vm1", vm2.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm2.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1621,7 +1621,7 @@ mod tests {
         vm.append_pack(0, pack_0a, None);
         vm.append_pack(5, pack_5a, None);
         content_store
-            .put_manifest("vm1", vm.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1667,7 +1667,7 @@ mod tests {
         let mut vm_main = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_main.append_pack(chunk_idx, pack_main, None);
         content_store
-            .put_manifest("vm1", vm_main.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm_main.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1715,7 +1715,7 @@ mod tests {
         // Empty manifest -> all packs are dead.
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         content_store
-            .put_manifest("vm1", vm.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1908,7 +1908,7 @@ mod tests {
         let mut vm_main = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_main.append_pack(chunk_idx, pack_main, None);
         content_store
-            .put_manifest("vm1", vm_main.serialize().unwrap(), None)
+            .seed_manifest("vm1", vm_main.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1990,7 +1990,7 @@ mod tests {
         base_vm.append_pack(chunk_idx, pack_b, None);
         base_vm.append_pack(chunk_idx, pack_c, None);
         content_store
-            .put_manifest("bases/ubuntu", base_vm.serialize().unwrap(), None)
+            .seed_manifest("bases/ubuntu", base_vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -1998,7 +1998,7 @@ mod tests {
         let mut fork_vm = base_vm.clone();
         fork_vm.append_pack(chunk_idx, pack_d, None);
         content_store
-            .put_manifest("fork-1", fork_vm.serialize().unwrap(), None)
+            .seed_manifest("fork-1", fork_vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -2072,7 +2072,7 @@ mod tests {
         let mut base_vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         base_vm.append_pack(chunk_idx, base_pack, None);
         content_store
-            .put_manifest("bases/ubuntu", base_vm.serialize().unwrap(), None)
+            .seed_manifest("bases/ubuntu", base_vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -2080,7 +2080,7 @@ mod tests {
         let mut fork_vm = base_vm.clone();
         fork_vm.append_pack(chunk_idx, fork_pack, None);
         content_store
-            .put_manifest("fork-1", fork_vm.serialize().unwrap(), None)
+            .seed_manifest("fork-1", fork_vm.serialize().unwrap())
             .await
             .unwrap();
 
@@ -2143,7 +2143,7 @@ mod tests {
                 .await
                 .unwrap();
             let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-            cs.put_manifest("vm", vm.serialize().unwrap(), None)
+            cs.seed_manifest("vm", vm.serialize().unwrap())
                 .await
                 .unwrap();
         }
@@ -2282,7 +2282,7 @@ mod tests {
         let count = 5usize;
         for i in 0..count {
             let cs = ContentStore::new(Arc::clone(&s3), &format!("db/exports/vm{i:03}"));
-            cs.put_manifest("m", b"x".to_vec(), None).await.unwrap();
+            cs.seed_manifest("m", b"x".to_vec()).await.unwrap();
         }
 
         let prefixes = discover_s3_prefixes(&*s3, "db").await.unwrap();
@@ -2306,7 +2306,7 @@ mod tests {
         let count = 1500usize;
         for i in 0..count {
             let cs = ContentStore::new(Arc::clone(&s3), &format!("db/exports/vm{i:06}"));
-            cs.put_manifest("m", b"x".to_vec(), None).await.unwrap();
+            cs.seed_manifest("m", b"x".to_vec()).await.unwrap();
         }
         let prefixes = discover_s3_prefixes(&*s3, "db").await.unwrap();
         assert_eq!(prefixes.len(), count);

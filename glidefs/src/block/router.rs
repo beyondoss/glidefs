@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, StoreObject, fork_entry, fork_manifest, get_json_object};
+use crate::block::content_store::{CachedManifest, ContentStore, ManifestSeen, StoreObject, fork_entry, fork_manifest, get_json_object};
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
 use crate::block::pack_index_cache::PackIndexCache;
@@ -77,7 +77,7 @@ async fn publish_tag(
     bytes: Vec<u8>,
 ) -> Result<(), RouterError> {
     if tag != name {
-        content_store.put_manifest(tag, bytes, None).await?;
+        content_store.replace_manifest(tag, bytes).await?;
         return Ok(());
     }
     let _flush_guard = cache.flush_lock().lock().await;
@@ -85,11 +85,7 @@ async fn publish_tag(
         .read()
         .serialize()
         .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
-    let expected = cache.inner.manifest_etag.lock().clone();
-    let new_etag = content_store
-        .put_manifest(tag, live, expected.as_deref())
-        .await?;
-    *cache.inner.manifest_etag.lock() = new_etag;
+    cache.publish_manifest(content_store, tag, live).await?;
     Ok(())
 }
 
@@ -539,7 +535,7 @@ pub struct ExportRouter {
     /// distinct entries and silently dropped everything after — fine
     /// for tiny base-set fleets, broken once snapshot churn or large
     /// volumes (10TB+) entered the mix.
-    manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,
+    manifest_cache: foyer::Cache<String, CachedManifest>,
 
     /// In-flight OCI bless tasks: "{s3_prefix}/{name}" → status.
     /// Entries exist only while in-flight. Removed on completion or failure.
@@ -811,11 +807,11 @@ impl ExportRouter {
             ),
         };
 
-        let manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>> =
+        let manifest_cache: foyer::Cache<String, CachedManifest> =
             foyer::Cache::builder(config.manifest_cache_bytes)
                 .with_name("glidefs-manifest-cache")
                 .with_eviction_config(foyer::EvictionConfig::S3Fifo(foyer::S3FifoConfig::default()))
-                .with_weighter(|_k: &String, v: &StoreObject<Arc<VolumeManifest>>| v.get().size_estimate())
+                .with_weighter(|_k: &String, v: &CachedManifest| v.obj.get().size_estimate())
                 .build();
 
         // Build device managers before moving config.cache_dir.
@@ -914,8 +910,8 @@ impl ExportRouter {
                     let cache_key = base_manifest_cache_key(s3_prefix, &manifest_name);
                     if self.manifest_cache.get(&cache_key).is_none() {
                         match cs.get_manifest_object(&manifest_name).await {
-                            Ok(Some(obj)) => {
-                                self.manifest_cache.insert(cache_key, obj);
+                            Ok(Some(fetched)) => {
+                                self.manifest_cache.insert(cache_key, fetched);
                             }
                             Ok(None) => debug!(manifest = %manifest_name, "prewarm: manifest not found"),
                             Err(e) => warn!(
@@ -1208,7 +1204,6 @@ impl ExportRouter {
 
             // Seize: stamp the new token into the manifest via the existing
             // If-Match CAS so an older incumbent's next sync is rejected.
-            let expected_etag = cache.inner.manifest_etag.lock().clone();
             let bytes = {
                 let mut m = volume_manifest.write();
                 m.generation = effective_gen;
@@ -1216,30 +1211,28 @@ impl ExportRouter {
                 m.serialize()
                     .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?
             };
-            match content_store
-                .put_manifest(name, bytes, expected_etag.as_deref())
-                .await
-            {
-                Ok(new_etag) => {
-                    *cache.inner.manifest_etag.lock() = new_etag;
+            match cache.publish_manifest(&content_store, name, bytes).await {
+                Ok(()) => {
                     info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
                     return Ok(Fence::Grant);
                 }
-                Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                    // A concurrent attach moved the manifest. Reload it (and its
-                    // ETag) and re-run the fence against the fresh token.
+                Err(
+                    crate::block::content_store::ContentStoreError::PreconditionFailed(_)
+                    | crate::block::content_store::ContentStoreError::ManifestGone(_),
+                ) => {
+                    // A concurrent attach moved the manifest (or a purge removed it). Reload it (and its version) and re-run the fence
+                    // against the fresh token.
                     match content_store.get_manifest(name).await {
                         Ok(Some((data, etag))) => {
                             let vm = VolumeManifest::deserialize(&data).map_err(|e| {
                                 RouterError::Manifest(format!("reload manifest: {e}"))
                             })?;
                             *volume_manifest.write() = vm;
-                            *cache.inner.manifest_etag.lock() = etag;
+                            cache.set_manifest_seen(ManifestSeen::read(true, etag));
                         }
                         Ok(None) => {
-                            // Manifest vanished mid-seize; drop the ETag so the
-                            // next attempt creates it.
-                            *cache.inner.manifest_etag.lock() = None;
+                            // Manifest vanished mid-seize; hold it as absent so the next attempt creates it (create-only).
+                            cache.set_manifest_seen(ManifestSeen::Absent);
                         }
                         Err(e) => return Err(e.into()),
                     }
@@ -1572,6 +1565,21 @@ impl ExportRouter {
         Ok(exports)
     }
 
+    /// The cached manifest at `key`, if the store's object still has the ETag it was cached at: `head` is one HEAD of that object, and
+    /// `manifest_publish::cache_verdict` (through [`crate::block::content_store::StoreHead::serves`]) decides. `None` means fetch.
+    async fn served_from_cache(
+        &self,
+        key: &str,
+        head: impl std::future::Future<Output = Result<crate::block::content_store::StoreHead, crate::block::content_store::ContentStoreError>>,
+    ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, crate::block::content_store::ContentStoreError> {
+        let Some(entry) = self.manifest_cache.get(key) else {
+            return Ok(None);
+        };
+        let cached = entry.value().clone();
+        let head = head.await?;
+        Ok(head.serves(cached.etag.as_deref()).then_some(cached.obj))
+    }
+
     /// Create a new export.
     ///
     /// If `readonly` is true, the export will reject writes. Used during live migration to
@@ -1660,16 +1668,26 @@ impl ExportRouter {
             let t_manifest = Instant::now();
             // Every arm yields a `StoreObject`: what the store returned (or acknowledged, for a cached entry), never a manifest this node
             // holds alone. `fork_manifest` is the fork's only intake of it.
+            // A cached entry is served only while the store's object still has the ETag it was fetched at (one HEAD,
+            // `manifest_publish::cache_verdict`): a re-bless replaces a base, and a purge and recreate of a name restarts its snapshot
+            // sequences, so neither key names one object for ever.
+            let mut source_seen: Option<ManifestSeen> = None;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
                 let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
-                if let Some(entry) = self.manifest_cache.get(&snap_key) {
+                let served = self
+                    .served_from_cache(&snap_key, content_store.head_snapshot_etag(manifest_name, seq))
+                    .await
+                    .map_err(|e| {
+                        RouterError::Manifest(format!("snapshot '{}' seq={} fetch error: {}", manifest_name, seq, e))
+                    })?;
+                if let Some(obj) = served {
                     debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
                     manifest_cache_hit = Some(true);
-                    entry.value().clone()
+                    obj
                 } else {
                     manifest_cache_hit = Some(false);
-                    let obj = match content_store.get_snapshot_object(manifest_name, seq).await {
-                        Ok(Some(obj)) => obj,
+                    let fetched = match content_store.get_snapshot_object(manifest_name, seq).await {
+                        Ok(Some(fetched)) => fetched,
                         Ok(None) => {
                             return Err(RouterError::Manifest(format!(
                                 "snapshot '{}' seq={} not found",
@@ -1683,19 +1701,24 @@ impl ExportRouter {
                             )));
                         }
                     };
-                    self.manifest_cache.insert(snap_key, obj.clone());
+                    let obj = fetched.obj.clone();
+                    self.manifest_cache.insert(snap_key, fetched);
                     obj
                 }
             } else if is_base {
                 let cache_key = base_manifest_cache_key(&s3_prefix, manifest_name);
-                if let Some(entry) = self.manifest_cache.get(&cache_key) {
+                let served = self
+                    .served_from_cache(&cache_key, content_store.head_manifest_etag(manifest_name))
+                    .await
+                    .map_err(|e| RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e)))?;
+                if let Some(obj) = served {
                     debug!(manifest = %manifest_name, "base manifest cache hit");
                     manifest_cache_hit = Some(true);
-                    entry.value().clone()
+                    obj
                 } else {
                     manifest_cache_hit = Some(false);
-                    let obj = match content_store.get_manifest_object(manifest_name).await {
-                        Ok(Some(obj)) => obj,
+                    let fetched = match content_store.get_manifest_object(manifest_name).await {
+                        Ok(Some(fetched)) => fetched,
                         Ok(None) => {
                             return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                         }
@@ -1706,13 +1729,17 @@ impl ExportRouter {
                             )));
                         }
                     };
-                    self.manifest_cache.insert(cache_key, obj.clone());
+                    let obj = fetched.obj.clone();
+                    self.manifest_cache.insert(cache_key, fetched);
                     obj
                 }
             } else {
                 // Non-base manifest (mutable) — always fetch from S3
                 match content_store.get_manifest_object(manifest_name).await {
-                    Ok(Some(obj)) => obj,
+                    Ok(Some(fetched)) => {
+                        source_seen = Some(ManifestSeen::read(true, fetched.etag));
+                        fetched.obj
+                    }
                     Ok(None) => {
                         return Err(RouterError::ManifestMissing(manifest_name.to_string()));
                     }
@@ -1773,17 +1800,25 @@ impl ExportRouter {
             // alone, a crash/OOM/reboot restarted it on the normal path below,
             // which finds no `manifests/{name}`, "starts fresh" with an EMPTY
             // manifest and serves an unreadable disk. The PUT also seeds
-            // `manifest_etag`, so later syncs are conditional (If-Match).
+            // `manifest_seen`, so later syncs replace exactly that version.
             // Ordered before `save_export` and device registration (the API
             // runs them after create_export), so any visible export has it.
             let manifest_bytes = volume_manifest
                 .read()
                 .serialize()
                 .map_err(|e| RouterError::Manifest(format!("serialize fork manifest: {e}")))?;
-            let etag = content_store
-                .put_manifest(&name, manifest_bytes, None)
-                .await?;
-            *cache.inner.manifest_etag.lock() = etag;
+            // What this PUT replaces: nothing for a fork into a new name (create-only: a manifest already at `name` with no export
+            // definition is somebody's volume, never overwritten), and for a fork into the same name the very version the fork read (a
+            // parked volume reconstituted from its own manifest; from a snapshot or base of that name, the version there now).
+            let seen = if manifest_name != name.as_str() {
+                ManifestSeen::Absent
+            } else if let Some(seen) = source_seen {
+                seen
+            } else {
+                content_store.head_manifest_seen(&name).await?
+            };
+            cache.set_manifest_seen(seen);
+            cache.publish_manifest(&content_store, &name, manifest_bytes).await?;
 
             info!("Export '{}' created from manifest (fork)", name);
             (Arc::new(cache), volume_manifest)
@@ -1843,7 +1878,7 @@ impl ExportRouter {
                         ))
                     })?;
                     let volume_manifest = Arc::new(parking_lot::RwLock::new(vm));
-                    *cache.inner.manifest_etag.lock() = etag;
+                    cache.set_manifest_seen(ManifestSeen::read(true, etag));
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -2439,7 +2474,7 @@ impl ExportRouter {
                 ))
             })?;
         content_store
-            .put_manifest(&manifest_name, snapshot_bytes, None)
+            .replace_manifest(&manifest_name, snapshot_bytes)
             .await
             .map_err(RouterError::ContentStore)?;
         // Register the blessed base in the logical image index so it is forkable
@@ -2915,7 +2950,7 @@ impl ExportRouter {
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
         content_store
-            .put_manifest(&manifest_key, manifest_data, None)
+            .replace_manifest(&manifest_key, manifest_data)
             .await
             .map_err(RouterError::ContentStore)?;
         // Register the blessed image in the logical index so it is forkable by
@@ -5515,7 +5550,7 @@ mod tests {
 
         // The types are the proof that a fork reads only the store (`tests/store_object.rs`, compile-fail); these name where it is used.
         assert!(
-            src.contains("manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,"),
+            src.contains("manifest_cache: foyer::Cache<String, CachedManifest>,"),
             "the manifest cache holds only what the store returned or acknowledged"
         );
         assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
@@ -5524,7 +5559,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find(".put_manifest(&name, manifest_bytes, None)").expect("the child's manifest is put in the store");
+        let put = fork.find(".publish_manifest(&content_store, &name, manifest_bytes)").expect("the child's manifest is put in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);

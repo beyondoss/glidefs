@@ -115,7 +115,7 @@ pub struct SnapshotResult {
     /// `false` means the manifest was saved but the versioned snapshot key wasn't.
     pub snapshot_persisted: bool,
     /// The manifest as the store acknowledged its PUT (`Some` only when `snapshot_persisted`): the only thing the manifest cache is seeded with.
-    pub acked_manifest: Option<crate::block::content_store::StoreObject<std::sync::Arc<crate::block::volume_manifest::VolumeManifest>>>,
+    pub acked_manifest: Option<crate::block::content_store::CachedManifest>,
     /// Flush statistics.
     pub stats: FlushStats,
     /// Serialized manifest bytes captured under the flush lock.

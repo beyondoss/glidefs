@@ -234,7 +234,7 @@ async fn bless_image_to_s3(
     // pack list; no sidecar artifact is written).
     let manifest_key = format!("bases/{}", name);
     content_store
-        .put_manifest(&manifest_key, volume_manifest.serialize().unwrap(), None)
+        .seed_manifest(&manifest_key, volume_manifest.serialize().unwrap())
         .await
         .expect("manifest upload failed");
 

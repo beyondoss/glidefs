@@ -420,7 +420,7 @@ impl HandoffCoordinator {
                         match crate::block::volume_manifest::VolumeManifest::deserialize(&data) {
                             Ok(new_vm) => {
                                 *vm.write() = new_vm;
-                                cache_for_etag.set_manifest_etag(etag);
+                                cache_for_etag.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
                                 tracing::info!(
                                     export = %export_name,
                                     "handoff: reloaded volume manifest from S3"

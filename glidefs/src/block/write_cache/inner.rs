@@ -638,13 +638,12 @@ pub(crate) struct CacheInner {
     /// last-writer-wins on S3 can overwrite a correct manifest with a stale one.
     pub(crate) flush_lock: tokio::sync::Mutex<()>,
 
-    /// Last known S3 ETag of the manifest for this export.
+    /// What this writer last read of (or published to) the export's manifest object: absent, at an ETag, or present with no ETag.
     ///
-    /// Used for conditional PUT (`If-Match`) to prevent overwriting a manifest
-    /// that was modified concurrently (e.g., by another host after failover).
-    /// Seeded on manifest load, updated after every successful `put_manifest`.
-    /// `None` means first upload (unconditional PUT).
-    pub(crate) manifest_etag: Mutex<Option<String>>,
+    /// Every publish replaces exactly this version (`ContentStore::publish_manifest`, `manifest_publish::publish_mode`): create-only when
+    /// absent, `If-Match` when at an ETag, refused when unversioned. Seeded on manifest load, updated by every successful publish.
+    /// A cache that has read nothing holds `Absent`: its first publish creates the object and cannot replace one.
+    pub(crate) manifest_seen: Mutex<crate::block::content_store::ManifestSeen>,
 
     /// Single-attach fencing generation this writer was granted at attach (the
     /// orchestrator's monotonic per-instance placement generation; see

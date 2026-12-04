@@ -285,7 +285,7 @@ async fn test_sync_fence_supersedes_incumbent() {
     assert_eq!(s3_vm.generation, 5);
     s3_vm.generation = 6;
     h.content_store
-        .put_manifest("test", s3_vm.serialize().unwrap(), etag.as_deref())
+        .publish_manifest("test", s3_vm.serialize().unwrap(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
         .await
         .expect("newer generation seizes the manifest");
 
@@ -325,7 +325,7 @@ async fn test_idle_drain_of_superseded_writer_is_fenced() {
     s3_vm.generation = 6;
     let newer = s3_vm.serialize().unwrap();
     h.content_store
-        .put_manifest("test", newer.clone(), etag.as_deref())
+        .publish_manifest("test", newer.clone(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
         .await
         .expect("newer generation seizes the manifest");
 

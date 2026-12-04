@@ -185,7 +185,7 @@ pub async fn run_bless(
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
     content_store
-        .put_manifest(&manifest_key, volume_manifest.serialize()?, None)
+        .replace_manifest(&manifest_key, volume_manifest.serialize()?)
         .await
         .context("Failed to upload manifest")?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
@@ -424,9 +424,11 @@ pub async fn run_bless_oci(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     let manifest_etag = content_store
-        .put_manifest(&manifest_key, manifest_data, None)
+        .replace_manifest(&manifest_key, manifest_data)
         .await
-        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?
+        .etag()
+        .map(str::to_string);
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -689,9 +691,11 @@ pub async fn run_bless_oci_erofs(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     let manifest_etag = content_store
-        .put_manifest(&manifest_key, manifest_data, None)
+        .replace_manifest(&manifest_key, manifest_data)
         .await
-        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?
+        .etag()
+        .map(str::to_string);
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -908,7 +912,7 @@ mod tests {
                 .await?;
 
         content_store
-            .put_manifest(&format!("bases/{}", name), volume_manifest.serialize()?, None)
+            .replace_manifest(&format!("bases/{}", name), volume_manifest.serialize()?)
             .await?;
 
         Ok(stats)
@@ -1025,7 +1029,7 @@ mod tests {
             if s.blocks_claimed == 0 { break; }
         }
         let manifest_data = vm.read().serialize().unwrap();
-        cs.put_manifest("bases/erofs-test", manifest_data, None).await.unwrap();
+        cs.seed_manifest("bases/erofs-test", manifest_data).await.unwrap();
 
         let cold_temp = tempfile::TempDir::new().unwrap();
         let cold_cache = Arc::new(

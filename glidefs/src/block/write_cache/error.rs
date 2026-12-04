@@ -108,8 +108,11 @@ impl CacheError {
     pub fn is_manifest_conflict(&self) -> bool {
         matches!(
             self,
-            CacheError::ContentStore(ContentStoreError::PreconditionFailed(_))
-                | CacheError::Fenced { .. }
+            CacheError::ContentStore(
+                ContentStoreError::PreconditionFailed(_)
+                | ContentStoreError::ManifestGone(_)
+                | ContentStoreError::ManifestUnversioned(_)
+            ) | CacheError::Fenced { .. }
         )
     }
 }
