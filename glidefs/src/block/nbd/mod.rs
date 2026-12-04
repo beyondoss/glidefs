@@ -196,8 +196,8 @@ impl NbdDeviceManager {
         // This negotiates with the server session we just spawned.
         let handshake_result = client_handshake(&client_stream, export_name).await;
         if let Err(e) = handshake_result {
-            shutdown.cancel();
-            session_handle.abort();
+            // No disconnect reached the session: no drain to wait for (budget 0).
+            stop_session(shutdown, session_handle, false).await;
             return Err(anyhow::anyhow!(
                 "nbd client handshake failed for '{}': {}",
                 export_name,
@@ -401,9 +401,8 @@ impl NbdDeviceManager {
         info!(export = %export_name, index, "crash_disconnect: killing kernel device (map preserved)");
         // Kill the userspace session first so any DISC the kernel emits
         // during the netlink disconnect lands on a dead socket.
-        device.shutdown.cancel();
-        device.session_handle.abort();
-        let _ = device.session_handle.await;
+        // No disconnect has reached the session yet: no drain to wait for (budget 0).
+        stop_session(device.shutdown, device.session_handle, false).await;
         if let Err(e) = tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
             warn!(export = %export_name, index, error = %e, "netlink disconnect failed");
         }

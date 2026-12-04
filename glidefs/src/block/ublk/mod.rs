@@ -604,34 +604,32 @@ impl UblkServer {
         let mut orphans_to_kill: Vec<i32> = Vec::new();
         for p in probed {
             use glidefs_kernels::ublk_ctrl_kernel::{scan_verdict, Scan};
-            let handler = p.export_name.as_deref().and_then(|e| get_handler(e));
+            // A device is placed when its JSON records an export that has a handler.
+            let placed = p
+                .export_name
+                .as_deref()
+                .and_then(|e| get_handler(e))
+                .zip(p.export_name.clone());
             let registered = p
                 .export_name
                 .as_deref()
                 .is_some_and(|e| self.devices.contains_key(e));
-            let verdict = scan_verdict(
-                p.name.as_bytes(),
-                p.state,
-                p.export_name.is_some(),
-                registered,
-                handler.is_some(),
-            );
-            match (verdict, p.export_name, handler) {
-                (Scan::Skip, ..) => {
+            match scan_verdict(p.name.as_bytes(), p.state, placed.is_some(), registered) {
+                Scan::Skip => {
                     tracing::debug!(dev_id = p.dev_id, name = %p.name, state = p.state, "skipping ublk device");
                 }
-                (Scan::Kill, export, _) => {
+                Scan::Kill => {
                     tracing::warn!(
-                        dev_id = p.dev_id, name = %p.name, export = ?export,
+                        dev_id = p.dev_id, name = %p.name, export = ?p.export_name,
                         "QUIESCED glidefs device has no export or handler; queuing for kill"
                     );
                     orphans_to_kill.push(p.dev_id);
                 }
-                (Scan::Recover, Some(export_name), Some(handler)) => {
+                Scan::Recover => {
+                    // `scan_verdict` answers Recover only for a placed device (thm_a_scan_kills_only_an_owned_quiesced_device_and_recovers_only_a_placeable_one).
+                    let (handler, export_name) = placed.expect("Recover implies placed");
                     to_recover.push((p.dev_id, export_name, handler, p.nr_queues));
                 }
-                // The kernel recovers only a device that records an export with a handler.
-                (Scan::Recover, ..) => orphans_to_kill.push(p.dev_id),
             }
         }
 

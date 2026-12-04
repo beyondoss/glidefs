@@ -444,4 +444,18 @@ pub proof fn thm_a_session_that_outlives_its_budget_is_aborted(waited_ms: u64, b
 {
 }
 
+/// Ranking for `Again`: each wait of `step_ms > 0` lowers the budget left (`budget_ms - waited_ms`), so the loop reaches `Abort` or `Joined`.
+pub proof fn lemma_session_again_ranks(waited_ms: u64, budget_ms: u64, step_ms: u64)
+    requires
+        session_stop_spec(false, waited_ms, budget_ms) == Stop::Again,
+        step_ms > 0,
+        waited_ms as int + step_ms as int <= u64::MAX as int,
+    ensures
+        0 <= budget_ms as int - (waited_ms as int + step_ms as int) + step_ms as int,
+        budget_ms as int - (waited_ms as int + step_ms as int) < budget_ms as int - waited_ms as int,
+        waited_ms as int + step_ms as int >= budget_ms as int
+            ==> session_stop_spec(false, (waited_ms + step_ms) as u64, budget_ms) == Stop::Abort,
+{
+}
+
 } // verus!

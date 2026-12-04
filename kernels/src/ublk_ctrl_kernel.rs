@@ -1,21 +1,21 @@
 //! Which kernel ublk device a glidefs export may take over, and what a control command's result means, as pure functions proven with Verus.
 //! Called by `ublk/mod.rs` (`add_device`, `recover_quiesced_devices`) and by `ublk-core`'s `ctrl.rs` (`ublk_err_to_result`, `start_user_recover`).
 //!
-//! * [`add_verdict`]: `add_device` recovers a parked device in place only if the device is glidefs's (`glidefs`, or `none` for a mid-startup
-//!   orphan), is `QUIESCED`, and its recorded export is the export being added. Anything else registers a new device.
+//! * [`add_verdict`]: `add_device` recovers a parked device in place only if the device's name is `glidefs`, or `none` (a mid-startup orphan: ours by
+//!   elimination, as the origin's probe has it), is `QUIESCED`, and its recorded export is the export being added. Anything else registers a new device.
 //! * [`scan_verdict`]: the startup scan skips a device that is not glidefs's or not `QUIESCED` (it is serving, or another consumer's), kills
-//!   only a glidefs `QUIESCED` device it cannot place (no recorded export, or one with no handler), and recovers one onto the export it records
+//!   only a `glidefs`- or `none`-named `QUIESCED` device it cannot place (no recorded export, or one with no handler), and recovers one onto the export it records
 //!   only if that export is not already registered and has a handler.
 //! * [`ctrl_verdict`]: a control command's result is `Done` only when non-negative. `-EBUSY` is `Retry` only for a command that may retry and
 //!   only while its wait is under budget; it is never success.
 //!
 //! Theorems (the rows' whole text, no bound on names or retries):
 //! * [`thm_a_device_is_recovered_onto_an_export_only_when_it_is_glidefs_quiesced_and_records_that_export`]
-//! * [`thm_a_scan_kills_only_a_glidefs_quiesced_device_and_recovers_only_a_placeable_one`]
+//! * [`thm_a_scan_kills_only_an_owned_quiesced_device_and_recovers_only_a_placeable_one`]
 //! * [`thm_a_control_command_succeeds_only_on_a_non_negative_result`], with liveness [`thm_a_busy_command_under_budget_retries_and_the_wait_is_bounded`]
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv4_today` (the recorded export is never compared),
-//! `mut_dv5_today` (the scan judges a device on its recorded export alone: a foreign or serving device is killed or recovered),
+//! `mut_scan_ignores_ownership` (the scan judges a device on its recorded export alone: a foreign or serving device is killed or recovered),
 //! `mut_dv10_today` (`-EBUSY` is success).
 
 use vstd::prelude::*;
@@ -152,80 +152,72 @@ pub enum Scan {
     Recover,
 }
 
-pub open spec fn scan_verdict_spec(name: Seq<u8>, state: u32, has_export: bool, registered: bool, has_handler: bool) -> Scan {
+pub open spec fn scan_verdict_spec(name: Seq<u8>, state: u32, placed: bool, registered: bool) -> Scan {
     if !owned_spec(name) || state != QUIESCED {
         Scan::Skip
-    } else if !has_export {
-        Scan::Kill
     } else if registered {
         Scan::Skip
-    } else if !has_handler {
+    } else if !placed {
         Scan::Kill
     } else {
         Scan::Recover
     }
 }
 
-/// `has_export`: the run-dir JSON names an export; `registered`: that export already has a device; `has_handler`: the router has a handler
-/// for it.
-#[cfg(not(feature = "mut_dv5_today"))]
-pub fn scan_verdict(name: &[u8], state: u32, has_export: bool, registered: bool, has_handler: bool) -> (r: Scan)
+/// `placed`: the run-dir JSON names an export and the router has a handler for it; `registered`: that export already has a device.
+#[cfg(not(feature = "mut_scan_ignores_ownership"))]
+pub fn scan_verdict(name: &[u8], state: u32, placed: bool, registered: bool) -> (r: Scan)
     ensures
-        r == scan_verdict_spec(name@, state, has_export, registered, has_handler),
+        r == scan_verdict_spec(name@, state, placed, registered),
         r is Kill ==> owned_spec(name@) && state == QUIESCED,
-        r is Recover ==> owned_spec(name@) && state == QUIESCED && has_export && !registered && has_handler,
+        r is Recover ==> owned_spec(name@) && state == QUIESCED && placed && !registered,
 {
     if !owned(name) || state != QUIESCED {
         Scan::Skip
-    } else if !has_export {
-        Scan::Kill
     } else if registered {
         Scan::Skip
-    } else if !has_handler {
+    } else if !placed {
         Scan::Kill
     } else {
         Scan::Recover
     }
 }
 
-/// Mutation (the scan trusts the run-dir JSON without ownership: a device is judged on its recorded export alone).
-#[cfg(feature = "mut_dv5_today")]
-pub fn scan_verdict(name: &[u8], state: u32, has_export: bool, registered: bool, has_handler: bool) -> (r: Scan)
+/// Bite-test mutation (not today's behaviour: origin `ublk/mod.rs:578-590` skips these devices in the shell before classifying, so the
+/// proof goes through for today's scan): a device is judged on its recorded export alone.
+#[cfg(feature = "mut_scan_ignores_ownership")]
+pub fn scan_verdict(name: &[u8], state: u32, placed: bool, registered: bool) -> (r: Scan)
     ensures
-        r == scan_verdict_spec(name@, state, has_export, registered, has_handler),
+        r == scan_verdict_spec(name@, state, placed, registered),
         r is Kill ==> owned_spec(name@) && state == QUIESCED,
-        r is Recover ==> owned_spec(name@) && state == QUIESCED && has_export && !registered && has_handler,
+        r is Recover ==> owned_spec(name@) && state == QUIESCED && placed && !registered,
 {
-    if !has_export {
-        Scan::Kill
-    } else if registered {
+    if registered {
         Scan::Skip
-    } else if !has_handler {
+    } else if !placed {
         Scan::Kill
     } else {
         Scan::Recover
     }
 }
 
-pub proof fn thm_a_scan_kills_only_a_glidefs_quiesced_device_and_recovers_only_a_placeable_one(
+pub proof fn thm_a_scan_kills_only_an_owned_quiesced_device_and_recovers_only_a_placeable_one(
     name: Seq<u8>,
     state: u32,
-    has_export: bool,
+    placed: bool,
     registered: bool,
-    has_handler: bool,
 )
     ensures
-        scan_verdict_spec(name, state, has_export, registered, has_handler) == Scan::Kill ==> owned_spec(name) && state == QUIESCED,
-        scan_verdict_spec(name, state, has_export, registered, has_handler) == Scan::Recover ==> {
+        scan_verdict_spec(name, state, placed, registered) == Scan::Kill ==> owned_spec(name) && state == QUIESCED,
+        scan_verdict_spec(name, state, placed, registered) == Scan::Recover ==> {
             &&& owned_spec(name)
             &&& state == QUIESCED
-            &&& has_export
+            &&& placed
             &&& !registered
-            &&& has_handler
         },
         // Liveness partner: a glidefs parked device that records an unregistered export with a handler is recovered.
-        (owned_spec(name) && state == QUIESCED && has_export && !registered && has_handler)
-            ==> scan_verdict_spec(name, state, has_export, registered, has_handler) == Scan::Recover,
+        (owned_spec(name) && state == QUIESCED && placed && !registered)
+            ==> scan_verdict_spec(name, state, placed, registered) == Scan::Recover,
 {
 }
 
@@ -261,6 +253,7 @@ pub fn ctrl_verdict(res: i32, waited_ms: u32, budget_ms: u32) -> (r: Ctrl)
     ensures
         r == ctrl_verdict_spec(res, waited_ms, budget_ms),
         r is Done ==> res >= 0,
+        r is Retry ==> res == NEG_EBUSY && waited_ms < budget_ms,
 {
     if res >= 0 {
         Ctrl::Done
@@ -277,6 +270,7 @@ pub fn ctrl_verdict(res: i32, waited_ms: u32, budget_ms: u32) -> (r: Ctrl)
     ensures
         r == ctrl_verdict_spec(res, waited_ms, budget_ms),
         r is Done ==> res >= 0,
+        r is Retry ==> res == NEG_EBUSY && waited_ms < budget_ms,
 {
     if res >= 0 || res == NEG_EBUSY {
         Ctrl::Done
@@ -288,6 +282,8 @@ pub fn ctrl_verdict(res: i32, waited_ms: u32, budget_ms: u32) -> (r: Ctrl)
 pub proof fn thm_a_control_command_succeeds_only_on_a_non_negative_result(res: i32, waited_ms: u32, budget_ms: u32)
     ensures
         ctrl_verdict_spec(res, waited_ms, budget_ms) == Ctrl::Done <==> res >= 0,
+        // A command is retried only when it is busy and its wait is under budget.
+        ctrl_verdict_spec(res, waited_ms, budget_ms) == Ctrl::Retry ==> res == NEG_EBUSY && waited_ms < budget_ms,
 {
 }
 

@@ -157,8 +157,6 @@ impl Drop for ClaimedBlocks<'_> {
     }
 }
 
-/// How long a write waits for a block another writer is materializing (CLEAN) before it fails.
-const CLEAN_WAIT_BUDGET_US: u64 = 5_000_000;
 
 /// Transport-agnostic: used by both NBD and ublk frontends.
 pub struct BlockHandler {
@@ -494,11 +492,11 @@ impl BlockHandler {
             // with stale S3 data. Same shape as `backfill_and_write`'s
             // CLEAN-wait branch — only the gate location differs.
             //
-            // Bounded by a deadline so a panicking winner can't park us
-            // here forever. On timeout the write FAILS (`backfill_kernel::clean_wait`
-            // never proceeds past a CLEAN block): a winner that is merely slow
-            // could still land its stale pre-image over bytes the caller writes
-            // next, and one that is gone leaves the block unmaterialized.
+            // No deadline (`backfill_kernel::clean_wait`): the write never goes on past a
+            // CLEAN block and never fails because a store fetch is slow. The wait ends because
+            // the claimant always commits or releases: its claim guard drops on every exit
+            // (a panicking winner included) and the fetch under the claim has its own
+            // bounded timeout that ends in a release (AX-claim-resolves).
             //
             // A LIVE (merely slow) winner is also ordered by the data_file
             // WRITE lock: its commit (`write_materialized`) takes it, and our
@@ -514,16 +512,9 @@ impl BlockHandler {
                 loop {
                     use backfill_kernel::{clean_wait, Wait};
                     let waited_us = u64::try_from(clean_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    match clean_wait(self.cache.block_state(idx).is_clean(), waited_us, CLEAN_WAIT_BUDGET_US) {
+                    match clean_wait(self.cache.block_state(idx).is_clean(), waited_us) {
                         Wait::Proceed => break,
                         Wait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
-                        Wait::GiveUp => {
-                            tracing::warn!(
-                                block = idx,
-                                "backfill: timed out waiting for prior writer's CLEAN→DIRTY transition; failing the write"
-                            );
-                            return Err(CommandError::IoError);
-                        }
                     }
                 }
                 if self.cache.is_block_present(idx) {

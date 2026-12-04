@@ -60,12 +60,12 @@ fn dv4_a_device_recorded_for_another_export_is_not_recovered() {
 }
 
 #[test]
-fn dv5_the_scan_never_touches_a_foreign_or_serving_device() {
-    assert_eq!(scan_verdict(b"loop-ublk", QUIESCED, false, false, false), Scan::Skip);
-    assert_eq!(scan_verdict(b"glidefs", 1, true, false, true), Scan::Skip);
-    assert_eq!(scan_verdict(b"glidefs", QUIESCED, false, false, false), Scan::Kill);
-    assert_eq!(scan_verdict(b"glidefs", QUIESCED, true, false, false), Scan::Kill);
-    assert_eq!(scan_verdict(b"none", QUIESCED, true, false, true), Scan::Recover);
+fn the_scan_never_touches_a_foreign_or_serving_device() {
+    assert_eq!(scan_verdict(b"loop-ublk", QUIESCED, false, false), Scan::Skip);
+    assert_eq!(scan_verdict(b"glidefs", 1, true, false), Scan::Skip);
+    assert_eq!(scan_verdict(b"glidefs", QUIESCED, false, false), Scan::Kill);
+    assert_eq!(scan_verdict(b"glidefs", QUIESCED, true, true), Scan::Skip);
+    assert_eq!(scan_verdict(b"none", QUIESCED, true, false), Scan::Recover);
 }
 
 #[test]
@@ -87,9 +87,10 @@ fn dv12_a_pack_that_names_the_block_is_backfilled() {
 
 #[test]
 fn dv11_a_write_never_proceeds_past_a_clean_block() {
-    assert_eq!(clean_wait(true, 0, 5_000_000), Wait::Again);
-    assert_eq!(clean_wait(true, 5_000_000, 5_000_000), Wait::GiveUp);
-    assert_eq!(clean_wait(false, 9_000_000, 5_000_000), Wait::Proceed);
+    assert_eq!(clean_wait(true, 0), Wait::Again);
+    assert_eq!(clean_wait(true, 5_000_000), Wait::Again);
+    assert_eq!(clean_wait(true, u64::MAX), Wait::Again);
+    assert_eq!(clean_wait(false, 9_000_000), Wait::Proceed);
 }
 
 #[test]
