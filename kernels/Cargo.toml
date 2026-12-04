@@ -128,6 +128,16 @@ mut_report_refuses_an_indexed_cut = []
 mut_d1_today = []
 # The zero-copy path drops the FUA bit of a ublk descriptor (USER_COPY and need-get-data decode it).
 mut_d2_today = []
+# A flush already running when a caller arrives is taken to cover it (group commit).
+mut_d_gc_running_covers = []
+# A flush starts while another runs.
+mut_d_gc_start_while_running = []
+# A successful flush does not raise `ok_hi`.
+mut_d_gc_end_forgets_ok = []
+# An ended flush stays running, so its waiters wait on.
+mut_d_gc_end_keeps_running = []
+# A write that owes a sync is acknowledged though the sync it waited for failed.
+mut_d_ack_ignores_sync = []
 # Recovery unlinks the flushing file before its copied data and the directory are synced.
 mut_d4_today = []
 # A bad-CRC WAL record is skipped and nothing is counted (origin/main).

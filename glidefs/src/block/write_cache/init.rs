@@ -441,6 +441,8 @@ impl WriteCache<Initializing> {
             // the directory.
             dir_epoch: AtomicU64::new(1),
             dir_synced_epoch: AtomicU64::new(0),
+            flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
+            flush_group_cv: parking_lot::Condvar::new(),
             #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),
@@ -615,6 +617,8 @@ impl WriteCache<Initializing> {
             // the directory.
             dir_epoch: AtomicU64::new(1),
             dir_synced_epoch: AtomicU64::new(0),
+            flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
+            flush_group_cv: parking_lot::Condvar::new(),
             #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),
