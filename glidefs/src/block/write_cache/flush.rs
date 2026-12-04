@@ -405,11 +405,21 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
+        self.publish_live_as(content_store, volume_manifest, self.manifest_seen()).await
+    }
+
+    /// [`Self::publish_live_unlatched`] replacing the version `seen` names rather than the one the cache holds: the attach fence's seize stamps
+    /// with the mode its verdict names (`Create` when it read no manifest).
+    pub(crate) async fn publish_live_as(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        seen: crate::block::content_store::ManifestSeen,
+    ) -> Result<(), CacheError> {
         let (bytes, epoch) = {
             let vm = volume_manifest.read();
             (vm.serialize()?, vm.pack_epoch.0)
         };
-        let seen = self.manifest_seen();
         let held = crate::block::fence::compose_token(
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),

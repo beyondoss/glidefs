@@ -374,6 +374,16 @@ impl ContentStore {
         self.publish_manifest(name, data, &seen, 0).await
     }
 
+    /// The test-only spelling of an arranged manifest PUT that older tests use: no ETag puts whatever the object is ([`Self::seed_manifest`]); an
+    /// ETag replaces that version ([`Self::publish_manifest`]).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn put_manifest(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
+        match expected_etag {
+            None => self.seed_manifest(name, data).await,
+            Some(e) => Ok(self.publish_manifest(name, data, &ManifestSeen::At(e.to_string()), 0).await?.etag().map(str::to_string)),
+        }
+    }
+
     /// Put a manifest whatever the object is. Tests that arrange a store's contents only.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn seed_manifest(&self, name: &str, data: Vec<u8>) -> Result<Option<String>, ContentStoreError> {
