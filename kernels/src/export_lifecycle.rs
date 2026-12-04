@@ -379,6 +379,55 @@ pub fn mutation_gate(op: Mutation, stored: Stored, my_generation: u64, my_lease_
     }
 }
 
+/// How the attach fence stamps its token into the volume's manifest (`Router::enforce_attach_fence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutMode {
+    /// The attach read no manifest: create it, and fail if one exists (a purge may have sealed it since).
+    Create,
+    /// The attach read a manifest with this ETag: replace exactly that version.
+    IfMatch,
+    /// Today's unconditional PUT: overwrites whatever is there, a Purging record included.
+    #[cfg(feature = "mut_attach_stamp_unconditional")]
+    Overwrite,
+}
+
+#[cfg(not(feature = "mut_attach_stamp_unconditional"))]
+pub open spec fn stamp_mode_spec(etag_known: bool) -> PutMode {
+    if etag_known { PutMode::IfMatch } else { PutMode::Create }
+}
+
+#[cfg(feature = "mut_attach_stamp_unconditional")]
+pub open spec fn stamp_mode_spec(etag_known: bool) -> PutMode {
+    PutMode::Overwrite
+}
+
+/// The put mode of the attach's stamp, decided by what the attach read: never an unconditional PUT.
+pub fn stamp_mode(etag_known: bool) -> (m: PutMode)
+    ensures
+        m == stamp_mode_spec(etag_known),
+        etag_known ==> m == PutMode::IfMatch,
+        !etag_known ==> m == PutMode::Create,
+{
+    #[cfg(feature = "mut_attach_stamp_unconditional")]
+    {
+        return PutMode::Overwrite;
+    }
+    #[cfg(not(feature = "mut_attach_stamp_unconditional"))]
+    {
+        if etag_known { PutMode::IfMatch } else { PutMode::Create }
+    }
+}
+
+/// Whether the store accepts a stamp in this mode against the record as it is now.
+pub open spec fn stamp_ok(v: V, m: PutMode) -> bool {
+    match m {
+        PutMode::Create => !v.exists,
+        PutMode::IfMatch => v.exists && v.ver == v.av,
+        #[cfg(feature = "mut_attach_stamp_unconditional")]
+        PutMode::Overwrite => true,
+    }
+}
+
 /// One volume's store record and one purge. `ver` is the manifest's ETag (every write changes it); `read` records what the purge's last read saw.
 pub struct V {
     pub hg: u64,
@@ -392,10 +441,20 @@ pub struct V {
     pub sv: int,
     pub by: int,
     pub over: int,
+    /// A manifest exists.
+    pub exists: bool,
+    /// The attach's last read: whether it found a manifest (so holds an ETag), its holder token and its ETag.
+    pub a_read: bool,
+    pub a_known: bool,
+    pub ag: u64,
+    pub al: u64,
+    pub av: int,
 }
 
 pub enum VEvent {
-    /// An attach carrying a token (below the seal) is granted by the fence and stamps its token.
+    /// The attach reads the record (fence check against the holder it saw).
+    AttachRead,
+    /// An attach carrying a token (below the seal), granted by the fence against what it read, stamps its token in the kernel's put mode.
     Seize { g: u64, l: u64 },
     /// The purge reads the record and its ETag.
     Read,
@@ -407,7 +466,9 @@ pub enum VEvent {
 
 pub open spec fn venabled(v: V, e: VEvent) -> bool {
     match e {
-        VEvent::Seize { g, l } => g < 0xFFFF_FFFF_FFFF_FFFFu64 && fence_kernel::compose_spec(g, l) >= fence_kernel::compose_spec(v.hg, v.hl),
+        VEvent::AttachRead => true,
+        VEvent::Seize { g, l } => v.a_read && g < 0xFFFF_FFFF_FFFF_FFFFu64 && fence_kernel::compose_spec(g, l) >= fence_kernel::compose_spec(v.ag, v.al)
+            && stamp_ok(v, stamp_mode_spec(v.a_known)),
         VEvent::Read => true,
         VEvent::Claim { g, l } => v.read && v.ver == v.sv && gate_spec(Mutation::Purge, Stored::Token { generation: v.sg, lease_revision: v.sl }, g, l)
             == Gate::Claim,
@@ -417,12 +478,14 @@ pub open spec fn venabled(v: V, e: VEvent) -> bool {
 
 pub open spec fn vstep(v: V, e: VEvent) -> V {
     match e {
-        VEvent::Seize { g, l } => V { hg: g, hl: l, ver: v.ver + 1, ..v },
+        VEvent::AttachRead => V { a_read: true, a_known: v.exists, ag: v.hg, al: v.hl, av: v.ver, ..v },
+        VEvent::Seize { g, l } => V { hg: g, hl: l, ver: v.ver + 1, exists: true, ..v },
         VEvent::Read => V { read: true, sg: v.hg, sl: v.hl, sv: v.ver, ..v },
         VEvent::Claim { g, l } => V {
             hg: 0xFFFF_FFFF_FFFF_FFFFu64,
             hl: 0xFFFF_FFFF_FFFF_FFFFu64,
             ver: v.ver + 1,
+            exists: true,
             claimed: true,
             by: fence_kernel::compose_spec(g, l),
             over: fence_kernel::compose_spec(v.hg, v.hl),
@@ -438,6 +501,9 @@ pub open spec fn vinv(v: V) -> bool {
     &&& v.claimed ==> v.by >= v.over
     &&& v.sv <= v.ver
     &&& (v.read && v.ver == v.sv) ==> (v.sg == v.hg && v.sl == v.hl)
+    &&& v.claimed ==> v.exists
+    &&& v.av <= v.ver
+    &&& (v.a_read && v.a_known && v.ver == v.av) ==> (v.ag == v.hg && v.al == v.hl)
 }
 
 pub proof fn lemma_every_purge_event_keeps_the_invariant(v: V, e: VEvent)
@@ -451,7 +517,7 @@ pub proof fn lemma_every_purge_event_keeps_the_invariant(v: V, e: VEvent)
         VEvent::Seize { g, l } => {
             fence_kernel::lemma_token_order(g, l, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64);
             if v.claimed {
-                fence_kernel::lemma_token_order(v.hg, v.hl, g, l);
+                fence_kernel::lemma_token_order(v.ag, v.al, g, l);
             }
         },
         VEvent::Claim { g, l } => {
@@ -461,7 +527,8 @@ pub proof fn lemma_every_purge_event_keeps_the_invariant(v: V, e: VEvent)
     }
 }
 
-/// No attach is admitted after a purge's claim succeeded: the Purging record outranks every token an attach can carry.
+/// No attach is admitted after a purge's claim succeeded, whatever it read before: the Purging record outranks every token an attach can carry,
+/// and the attach's stamp is `Create` (fails, the record exists) or `IfMatch` on the version it read (fails, the claim moved it).
 pub proof fn thm_no_attach_after_a_purge_claim(v: V, g: u64, l: u64)
     requires
         vinv(v),
@@ -470,6 +537,9 @@ pub proof fn thm_no_attach_after_a_purge_claim(v: V, g: u64, l: u64)
         !venabled(v, VEvent::Seize { g, l }),
 {
     fence_kernel::lemma_token_order(g, l, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64);
+    if v.a_read && v.a_known && v.ver == v.av {
+        fence_kernel::lemma_token_order(v.ag, v.al, g, l);
+    }
 }
 
 /// A purge deletes only after its claim, and it claimed only at a token at or above the holder's at that moment.

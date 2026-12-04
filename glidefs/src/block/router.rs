@@ -1282,10 +1282,16 @@ impl ExportRouter {
                 m.serialize()
                     .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?
             };
-            match content_store
-                .put_manifest(name, bytes, expected_etag.as_deref())
-                .await
-            {
+            // The put mode is the kernel's (`export_lifecycle::stamp_mode`, `thm_no_attach_after_a_purge_claim`): `Create` when no manifest was
+            // read, `IfMatch` on the ETag that was; never an unconditional PUT, which could overwrite a purge's Purging record. A lost race
+            // falls to the reload below and the loop re-runs the fence against what is there now.
+            let stamped = match glidefs_kernels::export_lifecycle::stamp_mode(expected_etag.is_some()) {
+                glidefs_kernels::export_lifecycle::PutMode::Create => content_store.put_manifest_if_absent(name, bytes).await,
+                glidefs_kernels::export_lifecycle::PutMode::IfMatch => content_store.put_manifest(name, bytes, expected_etag.as_deref()).await,
+                #[cfg(feature = "mut_attach_stamp_unconditional")]
+                glidefs_kernels::export_lifecycle::PutMode::Overwrite => content_store.put_manifest(name, bytes, None).await,
+            };
+            match stamped {
                 Ok(new_etag) => {
                     *cache.inner.manifest_etag.lock() = new_etag;
                     info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
@@ -4967,6 +4973,24 @@ mod tests {
         assert!(matches!(router.promote_export("vol1", 9, 9).await, Err(RouterError::Fenced { .. })));
         router.admit_mutation(Mutation::Purge, "vol1", 1, 1).await.expect("an interrupted purge resumes");
         router.purge_export("vol1", 5, 2).await.unwrap();
+    }
+
+    /// Theorem W, the stamp (`export_lifecycle::stamp_mode`, `mut_attach_stamp_unconditional`): an attach that holds no ETag stamps with
+    /// create-if-absent, so it cannot overwrite the Purging record a purge sealed after the attach read the manifest.
+    #[tokio::test]
+    async fn test_an_attach_stamp_cannot_overwrite_a_purge_claim() {
+        use glidefs_kernels::export_lifecycle::Mutation;
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        assert_eq!(router.enforce_attach_fence("vol1", 5, 2).await.unwrap(), crate::block::fence::Fence::Grant);
+        router.admit_mutation(Mutation::Purge, "vol1", 5, 2).await.unwrap();
+
+        // The attach read before the claim and holds no ETag.
+        let cache = Arc::clone(&router.exports.get("vol1").unwrap().value().cache);
+        *cache.inner.manifest_etag.lock() = None;
+        assert_eq!(router.enforce_attach_fence("vol1", 9, 0).await.unwrap(), crate::block::fence::Fence::Reject);
+        assert!(matches!(router.promote_export("vol1", 9, 9).await, Err(RouterError::Fenced { .. })), "the record is still Purging");
     }
 
     /// Fail closed per export (`export_lifecycle::boot_fate`): a fork whose manifest is lost is withheld with a typed 410 answer, not served,
