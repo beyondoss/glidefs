@@ -20,6 +20,7 @@
 //! Premises (named axioms, not claims about our code):
 //! * AX-rwlock: the data-file write lock (a rotation) is granted only when no read-lock holder remains, and a holder releases; a writer holds the
 //!   read lock from promote to acknowledgement. The model's `Rotate` is enabled only with every writer idle.
+//!
 //! The model's `Truncate` is enabled exactly when `durability::checkpoint_spec` says `Truncate` for a saved, durable snapshot with no record appended
 //! since and no handoff (`checkpoint_verdict`'s proven ensures: it truncates only then, and always then).
 //!
