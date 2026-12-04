@@ -409,6 +409,31 @@ pub fn flush_marker(next_seq: u64, last_below: u64) -> (r: Option<u64>)
     if next_seq > last_below { Some(next_seq) } else { None }
 }
 
+/// A planned handoff's freeze: whether the predecessor may report itself frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freeze {
+    Frozen,
+    Abort,
+}
+
+pub open spec fn freeze_spec(cut_done: bool, flush_done: bool) -> Freeze {
+    if cut_done && (flush_done || cfg!(feature = "mut_h4_today")) { Freeze::Frozen } else { Freeze::Abort }
+}
+
+/// The freeze's verdict: `cut_done` is every write admitted before the freeze having completed (`handoff_phase::cut`), `flush_done` the
+/// FLUSH after it having completed (data synced, a marker over every acknowledged write appended, WAL synced). No crash happened, so a planned
+/// handoff must lose nothing: only after both does the predecessor report frozen, and the successor's replay, and any later crash of it, find
+/// every write acknowledged before the freeze. `mut_h4_today` reports frozen without the FLUSH.
+/// The row's text: a planned handoff is reported frozen only after every write acknowledged before the freeze is covered by a completed FLUSH.
+pub fn freeze_verdict(cut_done: bool, flush_done: bool) -> (r: Freeze)
+    ensures
+        r == freeze_spec(cut_done, flush_done),
+        r == Freeze::Frozen ==> cut_done && flush_done,
+        (cut_done && flush_done) ==> r == Freeze::Frozen,
+{
+    if cut_done && (flush_done || cfg!(feature = "mut_h4_today")) { Freeze::Frozen } else { Freeze::Abort }
+}
+
 /// What a checkpoint syncs before its snapshot names any block DIRTY: a durable DIRTY mark over data that never reached the disk is the same
 /// corruption as an unsynced WAL record's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +771,9 @@ pub enum VEvent {
     WalSwap { dir_ok: bool },
     /// The retried directory fsync after a rewrite succeeded.
     WalSwapSync,
+    /// A planned handoff's freeze, after the cut: `flush_done` is whether the FLUSH that follows it (data synced, marker over every acknowledged
+    /// write, WAL synced) completed. The successor then replays the WAL.
+    Handoff { flush_done: bool },
 }
 
 /// Whether recovery replays the WAL record of `x` (`replay_action`): after a power loss, only below a durable marker.
@@ -911,6 +939,7 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
         VEvent::Degrade => G { degraded: true, ..g },
         VEvent::WalSwap { dir_ok } => G { swap_pending: !dir_ok, ..g },
         VEvent::WalSwapSync => G { swap_pending: false, ..g },
+        VEvent::Handoff { flush_done } => if flush_done { fwal_g(fdata_g(g, g.next_seq), g.next_seq) } else { g },
     }
 }
 
@@ -958,6 +987,7 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
         // The records already there are durable in the old file or the new one; only later appends depend on the rename.
         VEvent::WalSwap { dir_ok } => x,
         VEvent::WalSwapSync => if x.live { W { swap_ok: true, ..x } } else { x },
+        VEvent::Handoff { flush_done } => if flush_done { fwal_w(fdata_w(x, plan_of(g)), plan_of(g), g.next_seq) } else { x },
     }
 }
 
@@ -972,6 +1002,7 @@ pub open spec fn enabled(v: Vol, e: VEvent) -> bool {
         VEvent::Rotate => !v.g.rotated,
         VEvent::UploadDone => v.g.rotated,
         VEvent::FlushWal { s } => s <= v.g.fl_hw,
+        VEvent::Handoff { flush_done } => freeze_spec(true, flush_done) == Freeze::Frozen,
         _ => true,
     }
 }
@@ -1113,11 +1144,11 @@ pub proof fn lemma_a_crash_keeps_the_invariant(v: Vol, e: VEvent)
 }
 
 #[verifier::rlimit(100)]
-pub proof fn lemma_the_other_events_keep_the_invariant(v: Vol, e: VEvent)
+pub proof fn lemma_a_handoff_keeps_the_invariant(v: Vol, e: VEvent)
     requires
         inv(v),
         enabled(v, e),
-        !(e is Write) && !(e is FlushData) && !(e is FlushWal) && !(e is Checkpoint) && !(e is Crash),
+        e is Handoff,
     ensures
         inv(vstep(v, e)),
 {
@@ -1128,6 +1159,44 @@ pub proof fn lemma_the_other_events_keep_the_invariant(v: Vol, e: VEvent)
         assert(inv_w(g, x));
         assert((n.ws)(i) == wstep(g, e, i, x));
     }
+}
+
+#[verifier::rlimit(100)]
+pub proof fn lemma_the_other_events_keep_the_invariant(v: Vol, e: VEvent)
+    requires
+        inv(v),
+        enabled(v, e),
+        !(e is Write) && !(e is FlushData) && !(e is FlushWal) && !(e is Checkpoint) && !(e is Crash) && !(e is Handoff),
+    ensures
+        inv(vstep(v, e)),
+{
+    let g = v.g;
+    let n = vstep(v, e);
+    assert forall|i: int| #[trigger] inv_w(n.g, (n.ws)(i)) by {
+        let x = (v.ws)(i);
+        assert(inv_w(g, x));
+        assert((n.ws)(i) == wstep(g, e, i, x));
+    }
+}
+
+/// P.durability.a-planned-handoff-loses-nothing: after a freeze the predecessor reports (`Handoff`), every write acknowledged before it is covered
+/// by a completed FLUSH, so the successor's replay finds it and so does a crash of the successor right after: it is in the recovered image of
+/// any later crash and recovery. A freeze reported without its FLUSH (`mut_h4_today`) leaves acknowledged writes uncovered.
+pub proof fn thm_d_a_planned_handoff_loses_nothing(v: Vol, flush_done: bool, w: int)
+    requires
+        inv(v),
+        enabled(v, VEvent::Handoff { flush_done }),
+        (v.ws)(w).live,
+    ensures
+        inv(vstep(v, VEvent::Handoff { flush_done })),
+        (vstep(v, VEvent::Handoff { flush_done }).ws)(w).covered,
+        in_image(vstep(v, VEvent::Handoff { flush_done }), w),
+{
+    lemma_every_event_keeps_the_invariant(v, VEvent::Handoff { flush_done });
+    let n = vstep(v, VEvent::Handoff { flush_done });
+    assert(inv_w(v.g, (v.ws)(w)));
+    assert((n.ws)(w) == wstep(v.g, VEvent::Handoff { flush_done }, w, (v.ws)(w)));
+    lemma_a_crash_and_recovery_keep_the_covered_writes(n, w);
 }
 
 pub proof fn lemma_every_event_keeps_the_invariant(v: Vol, e: VEvent)
@@ -1143,6 +1212,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(v: Vol, e: VEvent)
         VEvent::FlushWal { .. } => lemma_a_flush_wal_keeps_the_invariant(v, e),
         VEvent::Checkpoint { .. } => lemma_a_checkpoint_keeps_the_invariant(v, e),
         VEvent::Crash => lemma_a_crash_keeps_the_invariant(v, e),
+        VEvent::Handoff { .. } => lemma_a_handoff_keeps_the_invariant(v, e),
         _ => lemma_the_other_events_keep_the_invariant(v, e),
     }
 }
@@ -1432,6 +1502,14 @@ mod tests {
         assert_eq!(checkpoint_data_plan(false, false), DataPlan { active: true, rotated: false });
         assert_eq!(checkpoint_data_plan(true, false), DataPlan { active: true, rotated: true });
         assert_eq!(checkpoint_data_plan(true, true), DataPlan { active: true, rotated: false });
+    }
+
+    /// Red under `mut_h4_today`: a handoff is reported frozen only after the FLUSH that covers every acknowledged write.
+    #[test]
+    fn a_handoff_is_frozen_only_after_its_flush() {
+        assert_eq!(freeze_verdict(true, true), Freeze::Frozen);
+        assert_eq!(freeze_verdict(true, false), Freeze::Abort);
+        assert_eq!(freeze_verdict(false, true), Freeze::Abort);
     }
 
     #[test]

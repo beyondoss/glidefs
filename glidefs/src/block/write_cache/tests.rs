@@ -204,6 +204,24 @@ async fn test_a_checkpoint_syncs_the_data_it_names() {
     cache.checkpoint().await.unwrap();
 }
 
+/// A planned handoff's freeze runs `WriteCache::flush` after its cut: that FLUSH must leave a marker over every acknowledged write, so the
+/// successor's replay and a crash of it right after find them all. Fails if the marker write is taken out of the flush path.
+#[tokio::test]
+async fn test_a_freeze_flush_covers_every_acknowledged_write_across_a_power_loss() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    for b in 0..5u64 {
+        cache.write(b * 4096, &[b as u8 + 1; 4096]).unwrap();
+    }
+    cache.flush().unwrap(); // the freeze's FLUSH
+    let out = crate::block::wal::Wal::replay_outcome(&config.wal_path(), 0, true).unwrap();
+    assert_eq!(out.entries.len(), 5, "every acknowledged write replays after a power loss");
+    assert_eq!(out.untrusted_records, 0);
+    assert!(out.trusted_below > out.max_seq_seen);
+}
+
 #[tokio::test]
 async fn test_flush() {
     let dir = TempDir::new().unwrap();

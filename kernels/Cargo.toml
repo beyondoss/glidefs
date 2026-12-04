@@ -121,6 +121,8 @@ mut_d5d_today = []
 mut_h2_today = []
 # A checkpoint names blocks DIRTY before syncing their data.
 mut_d9_today = []
+# A planned handoff is reported frozen without the FLUSH that covers every acknowledged write.
+mut_h4_today = []
 # A checkpoint truncates the WAL though its directory fsync failed.
 mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.

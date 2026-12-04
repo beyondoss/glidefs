@@ -49,7 +49,10 @@ impl WriteCache<Initializing> {
         // in the active file (even zeros). Safe: already-DIRTY blocks from the
         // metadata are skipped (idempotent state transitions).
         let wal_min_seq = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
-        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, true) {
+        // A handoff successor opens while its predecessor is alive: no power was lost, so every record marks (its tail replay and the freeze's
+        // FLUSH finish the job). Any other open may follow a power loss: only records below a durable marker mark their blocks.
+        let in_successor_passive_mode = super::inner::successor_passive();
+        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, !in_successor_passive_mode) {
             Ok(replay) => {
                 if !replay.entries.is_empty() {
                     info!(
@@ -75,7 +78,6 @@ impl WriteCache<Initializing> {
         // One decision for the whole recovery (`durability::recover_plan`): refuse a corrupt WAL, copy back and sync before unlinking the
         // flushing file, the sequence counter's start.
         let flushing_path = config.flushing_path();
-        let in_successor_passive_mode = super::inner::successor_passive();
         let flushing_exists = flushing_path.exists();
         let plan = match glidefs_kernels::durability::recover_plan(glidefs_kernels::durability::RecoverFacts {
             flushing_exists,
