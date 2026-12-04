@@ -472,6 +472,19 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 * **A purge lists only keys the gate admits** (`purge_tally::purge_prefix`, called by `ContentStore::purge_prefix`): the listing prefix is built only when the store's base is `{db}/exports/{pool}` with a one-segment pool (`create_export` rejects an empty or `/`-containing `s3_prefix`), so every key listed is a snapshot or owner-marker key, never a pack's (`thm_a_listed_key_is_never_refused`).
 * **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied. A store that ignores `If-Match` fails startup at once; one that does not answer is waited out.
 
+### Durable effects (`glidefs/src/effects.rs`)
+
+A kernel decides; production does what it says. Every fsync, rename, unlink and object PUT/DELETE that follows a kernel verdict runs
+through `effects::local()` or `effects::store()`, and each method takes the verdict that permits it (`FlushPlan`, `DataPlan`,
+`RecoverPlan`, `flushing_file::Unlink`, `manifest_publish::Mode`, `snapshot_put::PutAction`, `purge_gate::PurgeTarget`,
+`gc_liveness::FinalAction`/`UploadVerdict`, or the facts of `claim_removable`, `closed_marker_removable`, `marker_reclaimable`, which the
+effect asks the kernel over). A verdict that does not permit the effect makes it do nothing (local) or return an error (store).
+`clippy.toml` denies the raw calls (`File::sync_all`, `std::fs::rename`, `std::fs::remove_file`, `ObjectStore::put`, `put_opts`, `delete`, ...)
+everywhere else, and the workspace sets `disallowed_methods` to deny, so CI's clippy step fails a new raw call. Outside `effects` a raw call
+needs `#[allow(clippy::disallowed_methods, reason = "...")]`: `out of scope: ...` (config, log, socket, scratch and probe files) or
+`FINDING Fn: ...` (a durable decision no kernel makes yet; `grep -rn 'reason = "FINDING'` lists them). The capabilities have private
+constructors (`compile_fail` doctests on `LocalFx` and `StoreFx`). This is a lint and type gate, not a proof: the proof stays in the kernels.
+
 ### Snapshot Lifecycle
 
 ```
