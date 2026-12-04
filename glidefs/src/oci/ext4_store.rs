@@ -208,7 +208,7 @@ async fn start_chunk_upload(
     let cs = Arc::clone(content_store);
     let owner = owner.clone();
     let handle = tokio::spawn(async move {
-        let entries = cs
+        let (pack_id, entries) = cs
             .stream_chunk_pack(chunk_idx, pack_id, pack_blocks, BLOCK_SIZE, &owner)
             .await
             .context("Failed to stream chunk pack")?;

@@ -110,8 +110,8 @@ mut_delete_ignores_marker = []
 mut_delete_without_claim = []
 # No marker is ever reclaimable: a dead holder's marker stays for ever (the leak).
 mut_marker_never_reclaimed = []
-# The delete proceeds although a newer collector holds the lease.
-mut_delete_ignores_lease = []
+# A newer collector drops an older collector's claim.
+mut_drops_older_claim = []
 # The delete ignores a snapshot that names the pack.
 mut_delete_ignores_snapshots = []
 # The collector never claims an unnamed pack: nothing is reclaimed (the liveness mutant).

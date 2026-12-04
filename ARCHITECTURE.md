@@ -610,37 +610,38 @@ CRC32 trailer detects torn writes. On recovery, replay stops at the first corrup
 
 Pack IDs are read directly from binary manifests via `VolumeManifest::all_pack_ids()` — no extra S3 fetches beyond the manifests themselves.
 
-Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus, no clock): no pack is deleted while any manifest, snapshot, committed fork child or in-flight publish names it; a pack nothing names, with no blocking marker, is deleted within three passes. Every decision below is a kernel fn the production path calls with runtime values. The grace period is a tuning input only: safety is proven for any grace, `--grace-period 0` included.
+Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus, no clock): no pack is deleted while any manifest, snapshot, committed fork child or in-flight publish names it, for any grace (`--grace-period 0` included) and any number of collectors interleaved in any way (two are modelled; claims are per collector, so more behave alike); a pack nothing names, with no blocking marker, is deleted within two passes. Every decision below is a kernel fn the production path calls with runtime values.
 
 ```
 Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedup hit, multipart):
-  1. PUT the marker  chunks/{c}/{pack}.pack.{volume}@{gen}.{lease}.mk      (before the first byte of the pack)
-  2. upload the pack; if it already existed (AlreadyExists) or the upload is multipart, GET/HEAD the collector's claim
-     {pack}.pack.claim: gc_liveness::upload_verdict: claimed -> remove the marker, fail the flush (retry uploads afresh)
+  1. PUT the marker  chunks/{c}/{pack}.pack.{hex(volume)}@{gen}.{lease}.mk      (before the first byte of the pack)
+  2. upload the pack, then LIST {pack}.pack.claim.*: gc_liveness::upload_verdict: any claim on the key -> the key is retired for
+     this writer: its marker is removed and the same bytes go under a fresh id (PackId + attempt * golden), which the caller names
   3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
 
-Collector, per export prefix, one pass (it first takes the collector lease `{prefix}/gc.lease`: a counter advanced by a conditional PUT; its token goes in every claim):
-  List     every *.pack, *.pack.claim, *.pack.*.mk under chunks/
+Collector, per export prefix, one pass (it first takes a token from the collector lease `{prefix}/gc.lease`, a counter advanced by a
+conditional PUT, so tokens are unique):
+  List     every *.pack and *.pack.*.mk under chunks/
   Scan 1   snapshots, then manifests (gc_liveness::scan_after): picks the unnamed packs; gc_liveness::gc_action decides
-           Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Unclaim (an old claim) | Claim
-  Claim    PUT {pack}.pack.claim, create-if-absent
+           Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Claim
+  Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector
   Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
            volume has neither manifest nor definition; gc_liveness::marker_reclaimable) is removed, any other blocks
   Scan 2   snapshots, then manifests again, after the claim and the marker listing
-  Delete   gc_liveness::delete_decision: only if the claim was won, the lease is still ours (read immediately before), no marker
-           blocks, no root names the pack and every root was read; then the claim is dropped (if won and the lease is ours)
+  Delete   gc_liveness::delete_decision: only if the own claim stands, no marker blocks, no root names the pack and every root was
+           read; then the collector drops its own claim (gc_liveness::claim_removable: only the owner removes a claim)
 ```
 
-Why it holds: a writer's marker is down before its claim read, the collector's claim is down before its marker listing, so one sees the other (a writer that proceeded has its marker listed, a writer that did not retries); a publish that finished and released its marker before the listing is in a manifest the second scan reads. Axiom `E-fence`: a publisher superseded by a newer holder, or whose volume is purged, cannot publish a manifest; collectors are fenced by the lease: a claim of an older token is dropped by a newer collector, a claim of a newer token stops an older pass, and a delete is refused once a newer token holds the lease. Axiom `E-delete-fence`: the lease check and the delete are one conditional request; with a plain DELETE (the object_store crate has no conditional delete) a collector paused between the check and the DELETE for longer than a newer collector's whole pass could delete a pack uploaded in between (closing it needs If-Match on the delete). A manifest that vanishes between listing and read is deleted, not unreadable; a volume whose first manifest is still in flight has its packs' markers, and a marker is never reclaimed as "gone" while the volume's definition exists (bases and layers have none: theirs are reclaimed only by their publish). A bless takes a fence token from `bless-lease/bases/{name}` and stamps it into the base manifest's generation: once a later bless of the base publishes, a crashed bless's markers are reclaimable. A bless that crashed and is never retried (and whose base is never removed) keeps its markers: outside the fairness axiom `successor_arrives`. A layer store's markers likewise go at its publish.
+Why it holds: a writer's marker is down before it lists the claims, a collector's claim is down before it lists the markers, so one sees the other (a writer that proceeded has its marker listed, a writer that did not uses a fresh id); a publish that finished and released its marker before the listing is in a manifest the second scan reads. No collector ever removes another's claim, so a collector that is paused (or crashed) between its claim and its delete still holds the key: no writer revives it meanwhile, and its late delete finds nothing named. Claims of different collectors are different keys: they never make a collector lose, release or wait, so concurrent collectors need no coordination and the collector lease serves only to make tokens unique (liveness and leak bounds, never safety). A claim a crashed collector leaves retires its pack key (writers use a fresh id) and costs one small object; it blocks no collector. Axiom `E-fence`: a publisher superseded by a newer holder, or whose volume is purged, cannot publish a manifest. If S3's conditional `DeleteObject` (If-Match on the ETag) is available it could replace nothing here: safety does not depend on it (the `object_store` crate has no conditional delete, and not every provider has one). A manifest that vanishes between listing and read is deleted, not unreadable; a volume whose first manifest is still in flight has its packs' markers, and a marker is never reclaimed as "gone" while the volume's definition exists (bases and layers have none: theirs are reclaimed by a later bless's publish, or by the operator). A bless takes a fence token from `bless-lease/bases/{name}` and stamps it into the base manifest's generation: once a later bless of the base publishes, a crashed bless's markers are reclaimable. A bless that crashed and is never retried (and whose base is never removed) keeps its markers until `glidefs gc --abandon-bless <base>` (operator-driven: it asserts no bless of that base is running; it removes that base's markers only, no pack and no claim).
 
 **Dead marks** (`{ts}@{written}`, the write time of the pack object they were made of) only order the grace tuning; a kept pack's mark is void whichever root names it.
 
 **Forks** (`ExportRouter::create_export`): the fork reads its source (a snapshot, a base or a volume manifest, with its ETag), PUTs the child manifest, then HEADs the source; `gc_liveness::fork_verdict` commits only if the source is found at the version read, else the child manifest is deleted and the fork fails. With the scan order (snapshots first, manifests last) a child committed before the manifest scan is seen by it, and a source gone before the snapshot scan was gone before the recheck.
 
-**Layers** (`reconcile_layers`): the same protocol at layer granularity: a layered bless writes `layer-pending/{hex}/{image}.mk` before it stores or reuses a layer and reads `layer-claims/{hex}`; it removes the markers after the image descriptor is written. The collector claims a dead layer, lists its markers, reads the descriptors again, and deletes through `delete_decision`.
+**Layers** (`reconcile_layers`): the same protocol at layer granularity: a layered bless writes `layer-pending/{hex}/{image}.mk` before it stores or reuses a layer and lists `layer-claims/{hex}/*` (a claim fails the bless, to be rerun: a layer's path is its digest, so it has no fresh id); it removes the markers after the image descriptor is written. The collector claims a dead layer under its own token key, lists its markers, reads the descriptors again, and deletes through `delete_decision`.
 
-**Costs**: +1 PUT per uploaded pack (the marker) and one bulk DELETE (S3 multi-delete, up to 1000 keys) per manifest publish, +1 GET/HEAD of the claim on a dedup hit or multipart upload, a lease GET per deleted pack, one lease PUT per pass, +1 HEAD per fork, a second scan of the roots when packs are claimed; memory O(listed packs); every snapshot is read each pass.
+**Costs**: +1 PUT and +1 LIST (claims) per uploaded pack, one bulk DELETE (S3 multi-delete, up to 1000 keys) per manifest publish, +1 HEAD per fork, one lease PUT per pass, a second scan of the roots when packs are claimed; memory O(listed packs); every snapshot is read each pass.
 
 **Grace period**: dead packs are not deleted at first sight. GC records the dead mark in a local JSON state file (`gc-state.json`, fsynced with its directory) and a pack is eligible once the grace has passed since the mark; a lost state file only restarts the marks.
 

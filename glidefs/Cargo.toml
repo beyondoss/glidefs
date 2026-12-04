@@ -42,7 +42,7 @@ mut_g1_today = ["glidefs-kernels/mut_g1_today"]
 mut_delete_ignores_marker = ["glidefs-kernels/mut_delete_ignores_marker"]
 mut_delete_without_claim = ["glidefs-kernels/mut_delete_without_claim"]
 mut_marker_never_reclaimed = ["glidefs-kernels/mut_marker_never_reclaimed"]
-mut_delete_ignores_lease = ["glidefs-kernels/mut_delete_ignores_lease"]
+mut_drops_older_claim = ["glidefs-kernels/mut_drops_older_claim"]
 # Origin's layered bless and layer collection: no marker, no claim, no second read (glidefs only).
 mut_g14_today = []
 mut_delete_ignores_snapshots = ["glidefs-kernels/mut_delete_ignores_snapshots"]

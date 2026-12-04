@@ -12,7 +12,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument};
 
-use glidefs_kernels::gc_liveness::{upload_verdict, ClaimOutcome, DedupVerdict, Slot};
+use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
 
 use super::volume_manifest::VolumeManifest;
 use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_s3_key};
@@ -39,6 +39,14 @@ pub enum ContentStoreError {
 
     #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
     PackClaimed { chunk_idx: u32, pack_id: u64 },
+}
+
+/// How many pack ids one upload tries before it gives up (a claim retires a key; a fresh id is the same bytes under another name).
+const MAX_PACK_ID_ATTEMPTS: u32 = 8;
+
+/// The id an upload uses on its `attempt`-th try: the content id itself first, then fresh ones.
+pub fn fresh_pack_id(pack_id: super::pack::PackId, attempt: u32) -> super::pack::PackId {
+    pack_id.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 /// Who a pack upload is for: the volume (or base, or layer pool) whose manifest will name it, under the fence token it holds. Its marker
@@ -1080,39 +1088,57 @@ impl ContentStore {
         blocks: Vec<(super::block_map::Blake3Hash, u32, bytes::Bytes)>,
         chunk_size: u32,
         owner: &PublishOwner,
-    ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
+    ) -> Result<(super::pack::PackId, Vec<super::pack::PackIndexEntry>), ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
-        let path = ObjectPath::from(key);
-
-        // The marker goes down BEFORE the first byte of the pack: from here until the manifest naming the pack is published, the
-        // collector does not delete it (`gc_liveness`). Whatever happens next, a failed upload removes it.
-        let marker = self.put_marker(chunk_idx, pack_id, owner).await?;
-        let marker_key = (marker.clone(), chunk_idx, pack_id);
-        match self.stream_chunk_pack_marked(chunk_idx, pack_id, blocks, chunk_size, &path).await {
-            Ok(entries) => {
-                self.pending_markers.lock().push(marker_key);
-                Ok(entries)
-            }
-            Err(e) => {
-                let _ = self.object_store.delete(&marker).await;
-                Err(e)
+        // A key a collector has claimed is retired: the pack goes under a fresh id (same bytes), and the caller names that id.
+        let mut attempt = 0u32;
+        loop {
+            let id = fresh_pack_id(pack_id, attempt);
+            let path = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, id));
+            // The marker goes down BEFORE the first byte of the pack: from here until the manifest naming the pack is published, no
+            // collector deletes it (`gc_liveness`). Whatever happens next, a failed upload removes it.
+            let marker = self.put_marker(chunk_idx, id, owner).await?;
+            let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(e);
+                }
+            };
+            // The marker is down and the pack is stored: the claims on the key tell whether a collector may delete it
+            // (`gc_liveness::upload_verdict`: a claim made after this listing lists our marker and leaves the pack).
+            let claim = match self.claims_standing(chunk_idx, id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(e);
+                }
+            };
+            match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {
+                UploadVerdict::Proceed => {
+                    self.pending_markers.lock().push((marker, chunk_idx, id));
+                    return Ok((id, entries));
+                }
+                UploadVerdict::FreshId => {
+                    // The pack at the claimed key stays for the collector; our marker goes.
+                    let _ = self.object_store.delete(&marker).await;
+                    attempt += 1;
+                }
+                UploadVerdict::GiveUp => {
+                    let _ = self.object_store.delete(&marker).await;
+                    return Err(ContentStoreError::PackClaimed { chunk_idx, pack_id: id });
+                }
             }
         }
     }
 
-    async fn stream_chunk_pack_marked(
+    /// Upload the pack's bytes at `path`: one PUT (small, `PutMode::Create`: an existing identical pack is a dedup hit) or multipart.
+    async fn upload_pack(
         &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-        blocks: Vec<(super::block_map::Blake3Hash, u32, bytes::Bytes)>,
+        blocks: &[(super::block_map::Blake3Hash, u32, bytes::Bytes)],
         chunk_size: u32,
         path: &ObjectPath,
     ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
-        let path = path.clone();
         // Estimate pack size: header + compressed data + index + trailer.
         let data_bytes: usize = blocks.iter().map(|(_, _, c)| c.len()).sum();
         let estimated_size = super::pack::PACK_HEADER_SIZE
@@ -1122,10 +1148,8 @@ impl ContentStore {
 
         if estimated_size < Self::MULTIPART_CUTOFF {
             // Small pack: assemble in memory, single PUT with PutMode::Create.
-            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> = blocks
-                .into_iter()
-                .map(|(h, co, b)| (h, co, b.to_vec()))
-                .collect();
+            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> =
+                blocks.iter().map(|(h, co, b)| (*h, *co, b.to_vec())).collect();
             let (pack_bytes, entries) =
                 super::pack::assemble_pack(owned_blocks, chunk_size).map_err(|e| {
                     ContentStoreError::ObjectStore(object_store::Error::Generic {
@@ -1144,21 +1168,18 @@ impl ContentStore {
                 ),
                 None => None,
             };
-            let result = self.object_store.put_opts(&path, payload, opts).await;
+            let result = self.object_store.put_opts(path, payload, opts).await;
             match &result {
                 Ok(_) => {
                     self.record_s3_result(&result);
                     debug!("uploaded chunk pack (single PUT)");
-                    self.check_claim(chunk_idx, pack_id, true).await?;
                 }
                 Err(object_store::Error::AlreadyExists { .. }) => {
-                    // Content-addressed dedup: identical pack already in S3, which the collector may be about to delete: our marker is
-                    // down, so the collector's claim, read now, tells us (`gc_liveness::upload_verdict`).
+                    // Content-addressed dedup: identical pack already in S3.
                     debug!("chunk pack already exists (dedup hit)");
                     if let Some(cb) = &self.circuit_breaker {
                         cb.record_success();
                     }
-                    self.check_claim(chunk_idx, pack_id, false).await?;
                 }
                 Err(_) => {
                     self.record_s3_result(&result);
@@ -1173,17 +1194,15 @@ impl ContentStore {
             // limit — the pack can't fan out into unbounded connections.
             use super::pack::{BoundedMultipart, stream_pack_to_writer};
 
-            // A multipart upload overwrites whatever is there and cannot tell a dedup hit: it always reads the claim first.
-            self.check_claim(chunk_idx, pack_id, false).await?;
             let upload = self
                 .object_store
-                .put_multipart_opts(&path, PutMultipartOptions::default())
+                .put_multipart_opts(path, PutMultipartOptions::default())
                 .await;
             self.record_s3_result(&upload);
             let upload = upload?;
 
             let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
-            let entries = stream_pack_to_writer(blocks, chunk_size, &mut writer)
+            let entries = stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer)
                 .await
                 .map_err(|e| {
                     ContentStoreError::ObjectStore(object_store::Error::Generic {
@@ -1307,8 +1326,10 @@ impl ContentStore {
         format!("{}/chunks/{:04}/{:016x}.pack.", self.base_path, chunk_idx, pack_id)
     }
 
-    fn claim_path(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> ObjectPath {
-        ObjectPath::from(format!("{}claim", self.pack_prefix(chunk_idx, pack_id)))
+    /// A collector's claim on a pack key: `{pack}.pack.claim.{token}`, one key per collector token, so collectors never contend and no
+    /// collector removes another's.
+    fn claim_path(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {
+        ObjectPath::from(format!("{}claim.{}", self.pack_prefix(chunk_idx, pack_id), token))
     }
 
     /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
@@ -1320,60 +1341,47 @@ impl ContentStore {
         Ok(path)
     }
 
-    /// The writer's look at the collector's claim, its marker down: `created`: its create of the pack won. Retry: the marker is the
-    /// caller's to remove.
-    async fn check_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, created: bool) -> Result<(), ContentStoreError> {
-        let claim = if created { Slot::Free } else { self.read_claim(chunk_idx, pack_id).await? };
-        match upload_verdict(created, claim) {
-            DedupVerdict::Proceed => Ok(()),
-            DedupVerdict::Retry => Err(ContentStoreError::PackClaimed { chunk_idx, pack_id }),
-        }
+    /// The claims standing on the key (any collector's, crashed or not): `Claimed` if there is one.
+    pub async fn claims_standing(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Slot, ContentStoreError> {
+        Ok(if self.list_claims(chunk_idx, pack_id).await?.is_empty() { Slot::Free } else { Slot::Claimed })
     }
 
-    /// The claim's state: absent is `Free`; present, `Claimed`.
-    pub async fn read_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Slot, ContentStoreError> {
-        match self.object_store.head(&self.claim_path(chunk_idx, pack_id)).await {
-            Ok(_) => Ok(Slot::Claimed),
-            Err(object_store::Error::NotFound { .. }) => Ok(Slot::Free),
-            Err(e) => Err(e.into()),
+    /// The claims on a pack key: `(key, collector token)`.
+    pub async fn list_claims(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, u64)>, ContentStoreError> {
+        let prefix = format!("{}claim.", self.pack_prefix(chunk_idx, pack_id));
+        let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
+        let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(self.pack_prefix(chunk_idx, pack_id).trim_end_matches('.').to_string()));
+        let mut out = Vec::new();
+        while let Some(meta) = stream.next().await {
+            let key = meta?.location;
+            let name = key.to_string();
+            match name.strip_prefix(&prefix) {
+                Some(rest) => out.push((key.clone(), rest.parse().unwrap_or(0))),
+                None if name.as_str() > prefix.as_str() => break,
+                None => {}
+            }
         }
+        Ok(out)
     }
 
-    /// The collector token written in the claim (`None`: no claim, or one that does not parse: read as the oldest).
-    pub async fn read_claim_token(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Option<u64>, ContentStoreError> {
-        match self.object_store.get(&self.claim_path(chunk_idx, pack_id)).await {
-            Ok(r) => Ok(Some(String::from_utf8_lossy(&r.bytes().await?).trim().parse().unwrap_or(0))),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+    /// The collector's own claim on the key. Always its own key, so it never loses to another collector.
+    pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.put(&self.claim_path(chunk_idx, pack_id, token), PutPayload::from(token.to_string())).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(())
     }
 
-    /// Drop the claim (idempotent).
-    pub async fn clear_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<(), ContentStoreError> {
-        match self.object_store.delete(&self.claim_path(chunk_idx, pack_id)).await {
+    /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
+    /// owner removes a claim.
+    pub async fn clear_own_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
+        if !glidefs_kernels::gc_liveness::claim_removable(token, token) {
+            return Ok(());
+        }
+        match self.object_store.delete(&self.claim_path(chunk_idx, pack_id, token)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
-        }
-    }
-
-    /// The collector's claim: create it if absent. `Won` only if this call created it.
-    pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<ClaimOutcome, ContentStoreError> {
-        self.check_circuit()?;
-        let result = self
-            .object_store
-            .put_opts(&self.claim_path(chunk_idx, pack_id), PutPayload::from(token.to_string()), PutOptions::from(PutMode::Create))
-            .await;
-        match &result {
-            Ok(_) => {
-                self.record_s3_result(&result);
-                Ok(ClaimOutcome::Won)
-            }
-            Err(object_store::Error::AlreadyExists { .. }) => Ok(ClaimOutcome::Lost),
-            Err(_) => {
-                self.record_s3_result(&result);
-                result?;
-                Ok(ClaimOutcome::Lost)
-            }
         }
     }
 
@@ -1738,7 +1746,8 @@ mod tests {
         let entries: Vec<PackIndexEntry> = store
             .stream_chunk_pack(0, pack_id, blocks, chunk_size, &PublishOwner::new("t", 0, 0))
             .await
-            .expect("stream_chunk_pack should succeed");
+            .expect("stream_chunk_pack should succeed")
+            .1;
 
         assert_eq!(entries.len(), 3);
         // Entries must be sorted by chunk_offset (stream_pack_to_writer sorts).
@@ -1843,7 +1852,8 @@ mod tests {
         let entries = store
             .stream_chunk_pack(0, pack_id, blocks, block_size, &PublishOwner::new("t", 0, 0))
             .await
-            .expect("stream_chunk_pack should succeed with 2048 blocks");
+            .expect("stream_chunk_pack should succeed with 2048 blocks")
+            .1;
         assert_eq!(entries.len(), block_count as usize);
 
         // Read back via suffix-based index parse — this was the bug:

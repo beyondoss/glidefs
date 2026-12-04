@@ -1541,7 +1541,8 @@ impl WriteCache<Active> {
             let cs = &content_store;
             let owner = self.publish_owner();
             in_flight.push(Box::pin(async move {
-                let entries = cs
+                // The id the store used: the content id, or a fresh one if a collector had claimed that key.
+                let (pack_id, entries) = cs
                     .stream_chunk_pack(chunk_idx, pack_id, blocks_for_pack, blocks_per_chunk, &owner)
                     .await?;
                 Ok((chunk_idx, pack_id, live_blocks, entries))

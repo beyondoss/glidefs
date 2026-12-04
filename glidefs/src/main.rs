@@ -174,8 +174,9 @@ async fn async_main() -> Result<()> {
             grace_period,
             max_deletes,
             state_file,
+            abandon_bless,
         } => {
-            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file)
+            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless)
                 .await?;
         }
     }
