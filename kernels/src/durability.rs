@@ -2007,3 +2007,29 @@ mod tests {
         assert_eq!(replay_floor(100, 150), 100);
     }
 }
+
+#[cfg(test)]
+mod durable_change_tests {
+    use super::*;
+
+    /// A file change is synced, renamed, then its directory synced; a failed sync abandons it; a rename is undone only if it happened; no
+    /// rotation over a standing flushing file. Red under `mut_dur_renames_unsynced`, `mut_undo_unrenamed`, `mut_rotation_over_flushing`.
+    #[test]
+    fn a_change_is_made_durable_in_the_kernels_order() {
+        let mut stage = DStage::Written;
+        let mut acts = Vec::new();
+        while dur_act(stage) != DAct::Stop {
+            acts.push(dur_act(stage));
+            stage = dur_next(stage, true);
+        }
+        assert_eq!(acts, [DAct::Sync, DAct::Rename, DAct::SyncDir]);
+        assert_eq!(stage, DStage::DirSynced);
+        assert_eq!(dur_next(DStage::Written, false), DStage::Abandoned);
+        assert_eq!(dur_next(DStage::Synced, false), DStage::Abandoned);
+        assert_eq!(dur_next(DStage::Renamed, false), DStage::Renamed, "a failed directory sync is retried");
+        assert!(!undo_allowed(DStage::Written) && !undo_allowed(DStage::Synced) && !undo_allowed(DStage::Abandoned));
+        assert!(undo_allowed(DStage::Renamed));
+        assert!(rotation_allowed(false));
+        assert!(!rotation_allowed(true));
+    }
+}

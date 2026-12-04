@@ -1406,3 +1406,39 @@ pub proof fn lemma_a_kept_pack_loses_its_mark(in_manifest: bool, in_snapshot: bo
 }
 
 } // verus!
+
+#[cfg(test)]
+mod writer_and_lease_tests {
+    use super::*;
+
+    /// The writer's steps, called as production calls them: a marker goes down first, a turned-away upload and a failure remove it, a proceeding
+    /// one holds it to the publish, and the release removes it. Red under `mut_check_ignores_verdict`, `mut_failed_keeps_marker`,
+    /// `mut_release_keeps_marker`.
+    #[test]
+    fn a_writers_marker_follows_the_kernel_steps() {
+        let put = writer_step(None, WEv::Mark);
+        assert_eq!(put, WStep { to: Some(Ph::Pm), act: MarkAct::Put });
+        for turned_away in [UploadVerdict::FreshId, UploadVerdict::GiveUp] {
+            assert_eq!(writer_step(put.to, WEv::Checked(turned_away)), WStep { to: None, act: MarkAct::Remove }, "{turned_away:?}");
+        }
+        assert_eq!(writer_step(put.to, WEv::Failed), WStep { to: None, act: MarkAct::Remove });
+        let held = writer_step(put.to, WEv::Checked(UploadVerdict::Proceed));
+        assert_eq!(held, WStep { to: Some(Ph::Pub), act: MarkAct::Hold });
+        let published = writer_step(held.to, WEv::Published);
+        assert_eq!(published, WStep { to: Some(Ph::Rel), act: MarkAct::Hold });
+        assert_eq!(writer_step(published.to, WEv::Released), WStep { to: None, act: MarkAct::Remove });
+        // A step that does not apply where the writer is changes nothing.
+        assert_eq!(writer_step(held.to, WEv::Released), WStep { to: held.to, act: MarkAct::Hold });
+        assert_eq!(writer_step(None, WEv::Failed), WStep { to: None, act: MarkAct::Hold });
+    }
+
+    /// The lease: absent is created at 1, a counter is advanced past what was read by a conditional write, an unreadable or exhausted one
+    /// issues nothing. Red under `mut_lease_reuses_token` and `mut_lease_overwrites`.
+    #[test]
+    fn the_lease_issues_a_token_above_what_it_read() {
+        assert_eq!(lease_next(LeaseRead::Absent), Some(LeaseNext { token: 1, mode: Mode::CreateOnly }));
+        assert_eq!(lease_next(LeaseRead::Counter(41)), Some(LeaseNext { token: 42, mode: Mode::Conditional }));
+        assert_eq!(lease_next(LeaseRead::Counter(u64::MAX)), None);
+        assert_eq!(lease_next(LeaseRead::Unreadable), None);
+    }
+}
