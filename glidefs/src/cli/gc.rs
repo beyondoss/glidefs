@@ -675,6 +675,21 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
         }
     }
     for prefix in discover_s3_prefixes(&**store, db_path).await? {
+        // A crashed `oci-distribution` publish's markers on its blobs (`oci/pending/{hex}/{tag}.mk`, the tag being the name given): the
+        // blobs become collectable by the next pass, which keeps any a manifest names.
+        let pending = ObjectPath::from(crate::oci::blob_pool::pending_prefix(&format!("{prefix}/oci")));
+        let mut stream = store.list(Some(&pending));
+        let mut marks = Vec::new();
+        while let Some(meta) = stream.next().await {
+            let key = meta?.location;
+            if key.to_string().ends_with(&format!("/{base}.mk")) {
+                marks.push(key);
+            }
+        }
+        for key in marks {
+            store.delete(&key).await?;
+            removed += 1;
+        }
         let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
         let mut stream = store.list(Some(&chunks));
         let mut keys = Vec::new();
@@ -1860,6 +1875,11 @@ mod tests {
         // A claim a collector left on a blob stops a publish from reusing it (the retry stores it afresh).
         put(blob_claim_key(oci, "layer", 7), b"7".to_vec()).await;
         assert!(hold_blob_for_publish(&s3, oci, "layer", "t2").await.is_err());
+        // A publish that crashed leaves its marker; the operator's abandon removes it and the blob is collectable again.
+        s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
+        hold_blob_for_publish(&s3, oci, "layer", "crashed").await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "crashed").await.unwrap(), 1);
+        assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().is_empty());
     }
 
     #[tokio::test]

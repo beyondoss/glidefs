@@ -127,6 +127,10 @@ All OCI artifacts for one export live under a single prefix:
 
 The server maps OCI Distribution Spec URL paths to this layout directly in `serve.rs:handle_manifest()` and `serve.rs:handle_blob()`. No database or index — the object store *is* the index.
 
+### Blob lifetime
+
+A blob no manifest under `oci/manifests/` names (a publish that failed after its uploads, a republished tag whose by-digest manifest is gone) is reclaimed by `glidefs gc` (`reconcile_oci_blobs`; see the root `ARCHITECTURE.md`, "Garbage Collection"). Publish protects its own blobs: `oci/pending/{hex}/{tag}.mk` goes down before each blob is uploaded and is removed after both manifests are written, or on failure; a collector's claim on a blob (`oci/claims/{hex}/{token}`) fails the publish, which is to be rerun. A publish that crashes leaves its markers until `glidefs gc --abandon-bless <tag>`.
+
 ### Digest-First Upload
 
 The OCI spec requires the blob digest to be known before uploading. The publish pipeline resolves this by computing both digests in a single streaming pass through a layered writer chain:
