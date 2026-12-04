@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Benchmark for v2 content-addressed flush path.
 //!
 //! Measures flush latency and throughput with content-addressing overhead

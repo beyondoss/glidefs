@@ -79,6 +79,7 @@ pub async fn run_predecessor(
     dry_run: bool,
 ) -> Result<HandoffOutcome> {
     let started = Instant::now();
+    #[allow(clippy::disallowed_methods, reason = "out of scope: the handoff socket path; holds no data")]
     let _ = std::fs::remove_file(socket_path); // tolerate stale
 
     // Bind SEQPACKET listener. Tokio doesn't expose SEQPACKET directly
@@ -122,11 +123,13 @@ pub async fn run_predecessor(
     {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
+            #[allow(clippy::disallowed_methods, reason = "out of scope: the handoff socket path; holds no data")]
             let _ = std::fs::remove_file(socket_path);
             drop_successor(successor).await;
             return Err(anyhow!("handoff: accept failed: {e}"));
         }
         Err(_) => {
+            #[allow(clippy::disallowed_methods, reason = "out of scope: the handoff socket path; holds no data")]
             let _ = std::fs::remove_file(socket_path);
             drop_successor(successor).await;
             return Ok(HandoffOutcome::Aborted {
@@ -147,6 +150,7 @@ pub async fn run_predecessor(
     )
     .await;
 
+    #[allow(clippy::disallowed_methods, reason = "out of scope: the handoff socket path; holds no data")]
     let _ = std::fs::remove_file(socket_path);
 
     // Reap the successor regardless of outcome — it's our child.

@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Targeted benchmark: old vs new flush compression allocation pattern.
 //!
 //! Isolates JUST the allocation difference:

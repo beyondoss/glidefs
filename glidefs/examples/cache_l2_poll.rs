@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Empirical probe: do io_uring's O_DIRECT-only knobs (iopoll / sqpoll) help the
 //! foyer L2 (SSD) read path, and what do they cost in CPU?
 //!

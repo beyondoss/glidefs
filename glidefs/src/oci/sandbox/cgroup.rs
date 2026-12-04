@@ -89,6 +89,7 @@ impl Drop for CgroupGuard {
         // fails with EBUSY until the last process exits, so retry briefly.
         let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
         for _ in 0..50 {
+            #[allow(clippy::disallowed_methods, reason = "out of scope: an empty scratch cgroup directory of a finished sandbox")]
             match std::fs::remove_dir(&dir) {
                 Ok(()) => return,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,

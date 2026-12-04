@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! blktests integration — runs the Linux block device test suite against glidefs.
 //!
 //! Starts glidefs with both NBD-kernel and ublk devices, clones and builds

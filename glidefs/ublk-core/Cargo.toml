@@ -39,6 +39,7 @@ unused_imports = "allow"
 
 # Vendored crate — suppress clippy warnings rather than modifying upstream code.
 [lints.clippy]
+disallowed_methods = "deny"
 uninit_vec = "allow"
 empty_line_after_doc_comments = "allow"
 too_many_arguments = "allow"

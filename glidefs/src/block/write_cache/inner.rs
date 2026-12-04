@@ -93,6 +93,7 @@ mod sync_file {
         /// Sync all data and metadata to disk.
         #[inline]
         pub fn sync_all(&self) -> std::io::Result<()> {
+            #[allow(clippy::disallowed_methods, reason = "the wrapper `effects` calls under a verdict; every other caller of `SyncFile::sync_all` is denied by clippy.toml (left in place: PR #175 edits this file)")]
             self.file.sync_all()
         }
 
@@ -974,20 +975,10 @@ pub(super) fn finish_copy_back(
     dir: &std::path::Path,
     flushing_path: &std::path::Path,
 ) -> std::io::Result<()> {
-    if plan.sync_data_before_unlink {
-        data_file.sync_all()?;
-    }
-    if plan.sync_dir_before_unlink {
-        File::open(dir)?.sync_all()?;
-    }
-    if plan.unlink {
-        match std::fs::remove_file(flushing_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+    let fx = crate::effects::local();
+    fx.recover_sync_data(plan, data_file)?;
+    fx.recover_sync_dir(plan, dir)?;
+    fx.recover_unlink(plan, flushing_path)
 }
 
 /// The recovery plan for a copy-back made while running (a failed flush giving its blocks back, a post-takeover recovery): the same
@@ -1373,9 +1364,10 @@ impl CacheInner {
     }
 
     /// `fsync` the active file, then record the copies it covers (`copied_epoch` read before the sync: a copy landing during it is not claimed).
-    pub(super) fn sync_data(&self) -> std::io::Result<()> {
+    /// Only for the verdict that asks for it (`Unlink::KeepUnsynced`).
+    pub(super) fn sync_data(&self, verdict: glidefs_kernels::flushing_file::Unlink) -> std::io::Result<()> {
         let copied = self.copied_epoch.load(Ordering::Acquire);
-        self.data_file.read().sync_all()?;
+        crate::effects::local().sync_copies(verdict, &self.data_file.read())?;
         self.synced_epoch.fetch_max(copied, Ordering::AcqRel);
         Ok(())
     }
@@ -1798,6 +1790,7 @@ impl CacheInner {
         self.sync_gate(FlushStep::MetadataAfterEntries);
         if let Err(e) = self.sync_data_for_snapshot(data_lock_wait) {
             drop(file);
+            #[allow(clippy::disallowed_methods, reason = "out of scope: the unfinished snapshot's own temp file, never the live `.meta`")]
             let _ = std::fs::remove_file(&tmp_path);
             return Err(CacheError::Io(e));
         }
@@ -1817,6 +1810,7 @@ impl CacheInner {
         file.write_all(&crc.to_le_bytes())?;
 
         // Fsync temp file to ensure data is on disk
+        #[allow(clippy::disallowed_methods, reason = "FINDING F14: the metadata snapshot's atomic replace (fsync, rename, directory fsync) is unconditional, no kernel verdict (`checkpoint_verdict` judges the directory epoch afterwards, not this write)")]
         file.sync_all()?;
         drop(file);
 
@@ -1826,6 +1820,7 @@ impl CacheInner {
         // Atomic rename (POSIX guarantees this is atomic). The rename is a directory change: it counts toward `dir_epoch` and is durable
         // only once a directory fsync covers its count.
         let rename_epoch = self.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        #[allow(clippy::disallowed_methods, reason = "FINDING F14: the metadata snapshot's rename (see the fsync above)")]
         std::fs::rename(&tmp_path, &path)?;
         // A failed directory fsync leaves the change pending: the checkpoint keeps the WAL (`durability::checkpoint_verdict`) and every FLUSH
         // retries the sync until it succeeds (`durability::flush_plan`).
@@ -1860,25 +1855,40 @@ impl CacheInner {
         };
         let rotated = self.flushing_file.lock().clone();
         let plan = glidefs_kernels::durability::checkpoint_data_plan(rotated.is_some(), self.rotated_synced.load(Ordering::Acquire));
-        if plan.active {
-            df.sync_all()?;
-        }
-        if plan.rotated {
-            if let Some(rotated) = &rotated {
-                rotated.sync_all()?;
+        let fx = crate::effects::local();
+        fx.checkpoint_active(&plan, &df)?;
+        if let Some(rotated) = &rotated {
+            if fx.checkpoint_rotated(&plan, rotated)? {
                 self.rotated_synced.store(true, Ordering::Release);
             }
         }
         Ok(())
     }
 
-    /// fsync the cache directory and record that every directory change up to `epoch` is durable.
+    /// The flush plan's directory fsync (`FlushPlan::sync_dir`), recording that every directory change up to `epoch` is durable.
+    pub(super) fn flush_cache_dir(&self, plan: &glidefs_kernels::durability::FlushPlan, epoch: u64) -> std::io::Result<()> {
+        if !plan.sync_dir {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self.dir_sync_fails.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("injected directory fsync failure"));
+        }
+        if crate::effects::local().flush_dir(plan, &self.config.cache_dir)? {
+            self.dir_synced_epoch.fetch_max(epoch, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// fsync the cache directory and record that every directory change up to `epoch` is durable: the attempt right after a rotation or a
+    /// metadata rename (the plan's `sync_dir` retries it at every FLUSH until it succeeds).
     pub(super) fn sync_cache_dir(&self, epoch: u64) -> std::io::Result<()> {
         #[cfg(test)]
         if self.dir_sync_fails.load(Ordering::Acquire) {
             return Err(std::io::Error::other("injected directory fsync failure"));
         }
         let dir = File::open(&self.config.cache_dir)?;
+        #[allow(clippy::disallowed_methods, reason = "FINDING F13: the directory fsync attempt right after a rotation or a metadata rename is unconditional, no kernel verdict (`flush_plan`'s `sync_dir` decides the retries, not this first attempt)")]
         dir.sync_all()?;
         self.dir_synced_epoch.fetch_max(epoch, Ordering::AcqRel);
         Ok(())

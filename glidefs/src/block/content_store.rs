@@ -6,7 +6,7 @@
 use crate::circuit_breaker::CircuitBreaker;
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
-use object_store::{GetOptions, GetRange, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion};
+use object_store::{GetOptions, GetRange, ObjectStore, PutMultipartOptions, PutOptions, PutPayload};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -249,13 +249,11 @@ pub async fn put_json_guarded(
         Err(object_store::Error::NotFound { .. }) => ManifestSeen::Absent,
         Err(e) => return Err(e.into()),
     };
-    let opts = match publish_mode(seen.kind()) {
-        Mode::Refuse => return Err(ContentStoreError::ManifestUnversioned(path.to_string())),
-        Mode::CreateOnly => PutOptions::from(PutMode::Create),
-        Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion { e_tag: seen.etag().map(str::to_string), version: None })),
-        Mode::Overwrite => PutOptions::default(),
-    };
-    store.put_opts(path, PutPayload::from(json), opts).await?;
+    let mode = publish_mode(seen.kind());
+    if matches!(mode, Mode::Refuse) {
+        return Err(ContentStoreError::ManifestUnversioned(path.to_string()));
+    }
+    crate::effects::store().put_by_mode(store, path, PutPayload::from(json), mode, seen.etag()).await?;
     Ok(())
 }
 
@@ -399,18 +397,13 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
-        let opts = match publish_mode(seen.kind()) {
-            Mode::Refuse => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
-            Mode::CreateOnly => PutOptions::from(PutMode::Create),
-            Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion {
-                e_tag: seen.etag().map(str::to_string),
-                version: None,
-            })),
-            Mode::Overwrite => PutOptions::default(),
-        };
+        let mode = publish_mode(seen.kind());
+        if matches!(mode, Mode::Refuse) {
+            return Err(ContentStoreError::ManifestUnversioned(name.to_string()));
+        }
         // `bytes::Bytes` shares: the PUT and the conflict re-read compare the same allocation.
         let data = bytes::Bytes::from(data);
-        let result = self.object_store.put_opts(&path, PutPayload::from(data.clone()), opts).await;
+        let result = crate::effects::store().put_by_mode(&*self.object_store, &path, PutPayload::from(data.clone()), mode, seen.etag()).await;
         self.record_s3_result(&result);
         match result {
             Ok(put) => {
@@ -499,6 +492,7 @@ impl ContentStore {
     pub async fn seed_manifest(&self, name: &str, data: Vec<u8>) -> Result<Option<String>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        #[allow(clippy::disallowed_methods, reason = "out of scope: a test arrangement (feature test-utils), never reachable in a release build")]
         let put = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), PutOptions::default()).await?;
         Ok(put.e_tag)
     }
@@ -510,8 +504,7 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or(ContentStoreError::PurgeRefused(key))?;
-        let path = ObjectPath::from(target.key());
-        let result = self.object_store.delete(&path).await;
+        let result = crate::effects::store().delete_purged(&*self.object_store, &target).await;
         self.record_s3_result(&result);
         match result {
             Ok(()) => Ok(()),
@@ -586,8 +579,7 @@ impl ContentStore {
             state = next;
             match action {
                 PutAction::PutCreate => {
-                    let result =
-                        self.object_store.put_opts(&path, PutPayload::from(data.clone()), PutOptions::from(PutMode::Create)).await;
+                    let result = crate::effects::store().put_snapshot(&*self.object_store, &path, PutPayload::from(data.clone()), action).await;
                     match &result {
                         Err(object_store::Error::AlreadyExists { .. }) => self.record_s3_result(&Ok(())),
                         r => self.record_s3_result(r),
@@ -603,6 +595,7 @@ impl ContentStore {
                 }
                 #[cfg(feature = "mut_s2_snapshot_overwrites")]
                 PutAction::PutOverwrite => {
+                    #[allow(clippy::disallowed_methods, reason = "the mutation mut_s2_snapshot_overwrites: the origin bug, a PUT over a published snapshot; red by design")]
                     let result = self.object_store.put(&path, PutPayload::from(data.clone())).await;
                     self.record_s3_result(&result);
                     acked_etag = Some(result?.e_tag);
@@ -773,6 +766,7 @@ impl ContentStore {
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_owner_s3_key(name, owner, sequence));
+        #[allow(clippy::disallowed_methods, reason = "FINDING F1: the owner marker PUT is unconditional, no kernel verdict (snapshot_owner picks reads and deletions, not this write)")]
         let result = self.object_store.put(&ObjectPath::from(key), PutPayload::default()).await;
         self.record_s3_result(&result);
         result?;
@@ -784,6 +778,7 @@ impl ContentStore {
     pub async fn put_owner_closed(&self, name: &str, owner: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_owner_closed_s3_key(name, owner));
+        #[allow(clippy::disallowed_methods, reason = "FINDING F1: the closed-owner marker PUT is unconditional, no kernel verdict (snapshot_owner picks reads and deletions, not this write)")]
         let result = self.object_store.put(&ObjectPath::from(key), PutPayload::default()).await;
         self.record_s3_result(&result);
         result?;
@@ -824,14 +819,14 @@ impl ContentStore {
             if meta.location.filename() == Some("closed") {
                 let age = u64::try_from((now - meta.last_modified).num_seconds()).unwrap_or(0);
                 if glidefs_kernels::snapshot_owner::closed_marker_removable(age, bound_secs) {
-                    due.push(meta.location);
+                    due.push((meta.location, age));
                 }
             }
         }
         let n = due.len();
-        for marker in due {
-            match self.object_store.delete(&marker).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+        for (marker, age) in due {
+            match crate::effects::store().delete_closed_marker(&*self.object_store, &marker, age, bound_secs).await {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -920,6 +915,7 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
+        #[allow(clippy::disallowed_methods, reason = "FINDING F2: a requested snapshot delete has no kernel verdict (who may delete, whether a fork still needs the manifest)")]
         let result = self.object_store.delete(&path).await;
         self.record_s3_result(&result);
         match result {
@@ -953,16 +949,9 @@ impl ContentStore {
             .iter()
             .map(|(_, o, s)| glidefs_kernels::snapshot_owner::Marker { owner: o.as_bytes(), sequence: *s })
             .collect();
-        let markers: Vec<ObjectPath> = glidefs_kernels::snapshot_owner::markers_to_delete(&listed, sequence)
-            .into_iter()
-            .map(|i| found[i].0.clone())
-            .collect();
-        for marker in markers {
-            match self.object_store.delete(&marker).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let picked = glidefs_kernels::snapshot_owner::markers_to_delete(&listed, sequence);
+        let found_paths: Vec<ObjectPath> = found.iter().map(|f| f.0.clone()).collect();
+        crate::effects::store().delete_picked_markers(&*self.object_store, &found_paths, &picked).await?;
         Ok(())
     }
 
@@ -1001,7 +990,7 @@ impl ContentStore {
                         tracing::error!(key = %meta.location, "purge refused an owner marker that is a pack's key");
                         PurgeItem::Refused
                     }
-                    Some(target) => match self.object_store.delete(&ObjectPath::from(target.key())).await {
+                    Some(target) => match crate::effects::store().delete_purged(&*self.object_store, &target).await {
                         Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
                         Err(e) => {
                             tracing::warn!(key = %meta.location, error = %e, "failed to delete an owner marker during purge");
@@ -1036,7 +1025,7 @@ impl ContentStore {
                         tracing::error!(key = %meta.location, "purge refused a snapshot that is a pack's key");
                         return PurgeItem::Refused;
                     };
-                    let result = store.delete(&ObjectPath::from(target.key())).await;
+                    let result = crate::effects::store().delete_purged(&*store, &target).await;
                     if let Some(cb) = &cb {
                         match &result {
                             Ok(_) => cb.record_success(),
@@ -1188,6 +1177,7 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.boot-set", self.base_path, name);
         let path = ObjectPath::from(key);
+#[allow(clippy::disallowed_methods, reason = "FINDING F3: the boot-set of a base is overwritten unconditionally, no kernel verdict (a derived artefact: a stale one costs a cold start, not data)")]
         let result = self.object_store.put(&path, PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
@@ -1221,6 +1211,7 @@ impl ContentStore {
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.boot-set.meta", self.base_path, name);
+        #[allow(clippy::disallowed_methods, reason = "FINDING F3: the boot-set meta of a base is overwritten unconditionally, no kernel verdict (a derived artefact)")]
         let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
@@ -1250,6 +1241,7 @@ impl ContentStore {
     pub async fn put_runspec(&self, name: &str, data: Vec<u8>) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.runspec", self.base_path, name);
+        #[allow(clippy::disallowed_methods, reason = "FINDING F3: the runspec of a base is overwritten unconditionally, no kernel verdict (a derived artefact)")]
         let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
@@ -1351,6 +1343,7 @@ impl ContentStore {
         );
         let path = ObjectPath::from(key);
         let payload = PutPayload::from(data);
+        #[allow(clippy::disallowed_methods, reason = "FINDING F4: a PUT of a pack that may replace the key, no kernel verdict; no production caller (tests and benches only): remove it or make it create-only")]
         let result = self.object_store.put(&path, payload).await;
         self.record_s3_result(&result);
         result?;
@@ -1394,6 +1387,7 @@ impl ContentStore {
             let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
                 Ok(entries) => entries,
                 Err(e) => {
+                    #[allow(clippy::disallowed_methods, reason = "FINDING F5: a failed upload removes its own pending-publish marker with no kernel verdict (a marker left behind blocks the collector from that pack for good)")]
                     let _ = self.object_store.delete(&marker).await;
                     return Err(e);
                 }
@@ -1403,22 +1397,24 @@ impl ContentStore {
             let claim = match self.claims_standing(chunk_idx, id).await {
                 Ok(c) => c,
                 Err(e) => {
+                    #[allow(clippy::disallowed_methods, reason = "FINDING F5: a failed claim listing removes the upload's own pending-publish marker with no kernel verdict")]
                     let _ = self.object_store.delete(&marker).await;
                     return Err(e);
                 }
             };
-            match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {
+            let verdict = upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS);
+            match verdict {
                 UploadVerdict::Proceed => {
                     self.pending_markers.lock().push((marker, chunk_idx, id));
                     return Ok((id, entries));
                 }
                 UploadVerdict::FreshId => {
                     // The pack at the claimed key stays for the collector; our marker goes.
-                    let _ = self.object_store.delete(&marker).await;
+                    let _ = crate::effects::store().delete_turned_away_marker(&*self.object_store, &marker, verdict).await;
                     attempt += 1;
                 }
                 UploadVerdict::GiveUp => {
-                    let _ = self.object_store.delete(&marker).await;
+                    let _ = crate::effects::store().delete_turned_away_marker(&*self.object_store, &marker, verdict).await;
                     return Err(ContentStoreError::PackClaimed { chunk_idx, pack_id: id });
                 }
             }
@@ -1451,7 +1447,6 @@ impl ContentStore {
                     })
                 })?;
             let payload = PutPayload::from(pack_bytes);
-            let opts = PutOptions::from(PutMode::Create);
             // A small pack is exactly one PUT request -> one global write permit.
             let _permit = match &self.upload_semaphore {
                 Some(sem) => Some(
@@ -1461,7 +1456,7 @@ impl ContentStore {
                 ),
                 None => None,
             };
-            let result = self.object_store.put_opts(path, payload, opts).await;
+            let result = crate::effects::store().put_create(&*self.object_store, path, payload).await;
             match &result {
                 Ok(_) => {
                     self.record_s3_result(&result);
@@ -1487,6 +1482,7 @@ impl ContentStore {
             // limit — the pack can't fan out into unbounded connections.
             use super::pack::{BoundedMultipart, stream_pack_to_writer};
 
+            #[allow(clippy::disallowed_methods, reason = "the pack key is fresh and a multipart upload commits only on completion; a claimed id is retired, never reused (gc_liveness::upload_verdict picks a fresh one): no existing object is replaced")]
             let upload = self
                 .object_store
                 .put_multipart_opts(path, PutMultipartOptions::default())
@@ -1628,6 +1624,7 @@ impl ContentStore {
     /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
     async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
         let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
+        #[allow(clippy::disallowed_methods, reason = "FINDING F6: the pending-publish marker PUT is an unconditional write of the writer's own key (its token is in the key): no other writer addresses it, but no kernel decides the write")]
         let result = self.object_store.put(&path, PutPayload::from_static(b"")).await;
         self.record_s3_result(&result);
         result?;
@@ -1660,6 +1657,7 @@ impl ContentStore {
     /// The collector's own claim on the key. Always its own key, so it never loses to another collector.
     pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
+        #[allow(clippy::disallowed_methods, reason = "FINDING F6: the collector's claim PUT is an unconditional write of its own key (its token is in the key): no other collector addresses it, but no kernel decides the write")]
         let result = self.object_store.put(&self.claim_path(chunk_idx, pack_id, token), PutPayload::from(token.to_string())).await;
         self.record_s3_result(&result);
         result?;
@@ -1669,11 +1667,8 @@ impl ContentStore {
     /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
     /// owner removes a claim.
     pub async fn clear_own_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
-        if !glidefs_kernels::gc_liveness::claim_removable(token, token, false) {
-            return Ok(());
-        }
-        match self.object_store.delete(&self.claim_path(chunk_idx, pack_id, token)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        match crate::effects::store().delete_claim(&*self.object_store, &self.claim_path(chunk_idx, pack_id, token), token, token, false).await {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -1701,12 +1696,16 @@ impl ContentStore {
         Ok(out)
     }
 
-    /// Delete a marker (idempotent).
-    pub async fn delete_marker(&self, key: &ObjectPath) -> Result<(), ContentStoreError> {
-        match self.object_store.delete(key).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+    /// Delete the marker of a holder that cannot publish any more, when `gc_liveness::marker_reclaimable` says so (idempotent).
+    pub async fn delete_reclaimable_marker(
+        &self,
+        key: &ObjectPath,
+        stamp: Option<(u64, u64)>,
+        definition_found: bool,
+        token: (u64, u64),
+    ) -> Result<(), ContentStoreError> {
+        crate::effects::store().delete_reclaimable_marker(&*self.object_store, key, stamp, definition_found, token).await?;
+        Ok(())
     }
 
     /// Take the markers of every upload so far, BEFORE the manifest that will name those packs is serialized.
@@ -1726,6 +1725,7 @@ impl ContentStore {
         self.pending_markers.lock().extend(keep);
         // One bulk request (S3 multi-delete takes up to 1000 keys) for every marker this manifest releases.
         let keys = futures::stream::iter(done.iter().map(|(k, _, _)| Ok(k.clone()))).boxed();
+        #[allow(clippy::disallowed_methods, reason = "FINDING F7: the markers a publish releases are removed with no kernel verdict (`named` is the caller's set; no kernel says a marker may go once its manifest is stored)")]
         let results: Vec<_> = self.object_store.delete_stream(keys).collect().await;
         let deleted: std::collections::HashSet<ObjectPath> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
         if let Some(e) = results.iter().find_map(|r| r.as_ref().err()) {
@@ -1739,11 +1739,12 @@ impl ContentStore {
         }
     }
 
-    /// Delete a chunk pack from S3 (idempotent).
+    /// Delete a chunk pack from S3 (idempotent), when the collector's final decision (`gc_liveness::delete_decision`) is `Delete`.
     pub async fn delete_chunk_pack(
         &self,
         chunk_idx: u32,
         pack_id: super::pack::PackId,
+        decision: glidefs_kernels::gc_liveness::FinalAction,
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!(
@@ -1751,7 +1752,7 @@ impl ContentStore {
             self.base_path, chunk_idx, pack_id
         );
         let path = ObjectPath::from(key);
-        let result = self.object_store.delete(&path).await;
+        let result = crate::effects::store().delete_collected(&*self.object_store, &path, decision).await;
         self.record_s3_result(&result);
         match result {
             Ok(()) => Ok(()),

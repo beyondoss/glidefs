@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Benchmark: foyer SSD-tier read latency, **psync vs io_uring** I/O engine.
 //!
 //! GlideFS's clean cache and pack-index cache are foyer `HybridCache`s. With no

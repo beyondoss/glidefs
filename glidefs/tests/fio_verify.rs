@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! fio data integrity verification through kernel block devices.
 //!
 //! Unlike `fio_bench.rs` (throughput benchmarks), these tests use fio's

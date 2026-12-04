@@ -305,6 +305,7 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[allow(clippy::disallowed_methods, reason = "out of scope: a finished sandbox's scratch directory")]
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

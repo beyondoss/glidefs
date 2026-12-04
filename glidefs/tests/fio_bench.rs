@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! End-to-end fio benchmark through a ublk block device.
 //!
 //! Spins up an ExportRouter + UblkServer backed by an in-memory object store,

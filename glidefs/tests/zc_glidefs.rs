@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! End-to-end test for glidefs's kernel zero-copy ublk integration.
 //!
 //! Brings up an in-process glidefs router + ublk export and exercises a

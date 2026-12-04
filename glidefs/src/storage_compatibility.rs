@@ -63,6 +63,7 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
     let prefix_path = Path::from(db_path).child(TEST_FILE_PREFIX);
     let mut list = object_store.list(Some(&prefix_path));
     while let Some(Ok(meta)) = list.next().await {
+        #[allow(clippy::disallowed_methods, reason = "out of scope: the startup capability probe (store_probe) writes and removes only its own probe keys")]
         let _ = object_store.delete(&meta.location).await;
     }
 
@@ -71,12 +72,14 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
 
     tracing::info!("Checking storage provider compatibility (conditional writes for fencing)...");
 
+    #[allow(clippy::disallowed_methods, reason = "out of scope: the startup capability probe writes only its own probe key")]
     let initial = object_store
         .put(&test_path, "initial".into())
         .await
         .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
 
     let outcome = run_probes(object_store, &test_path, initial.e_tag).await;
+    #[allow(clippy::disallowed_methods, reason = "out of scope: the startup capability probe removes only its own probe key")]
     let _ = object_store.delete(&test_path).await;
     match outcome {
         Step::Pass => {
@@ -99,11 +102,13 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Opti
     loop {
         let reply = match state {
             ProbeState::NeedCreate => {
+                #[allow(clippy::disallowed_methods, reason = "out of scope: the startup capability probe, own probe keys")]
                 let r = object_store.put_opts(path, "should_fail".into(), PutOptions::from(PutMode::Create)).await;
                 reply_of(&r, |e| matches!(e, Error::AlreadyExists { .. }))
             }
             ProbeState::NeedStale => {
                 let update = PutMode::Update(UpdateVersion { e_tag: Some("glidefs-probe-stale-etag".into()), version: None });
+                #[allow(clippy::disallowed_methods, reason = "out of scope: the startup capability probe, own probe keys")]
                 let r = object_store.put_opts(path, "should_fail".into(), PutOptions::from(update)).await;
                 reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
             }
@@ -112,6 +117,7 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Opti
                 None => Reply::NotImplemented,
                 Some(tag) => {
                     let update = PutMode::Update(UpdateVersion { e_tag: Some(tag.clone()), version: None });
+                    #[allow(clippy::disallowed_methods, reason = "out of scope: the startup capability probe, own probe keys")]
                     let r = object_store.put_opts(path, "updated".into(), PutOptions::from(update)).await;
                     reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
                 }

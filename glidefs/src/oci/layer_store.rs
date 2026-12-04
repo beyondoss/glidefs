@@ -73,20 +73,23 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
         return Ok(());
     }
     let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-    object_store.put(&marker, PutPayload::from_static(b"")).await.context("put layer marker")?;
+    #[allow(clippy::disallowed_methods, reason = "FINDING F6: the layer's pending-publish marker PUT is an unconditional write of the bless's own key (the image is in the key), no kernel decides the write")]
+    let put = object_store.put(&marker, PutPayload::from_static(b"")).await;
+    put.context("put layer marker")?;
     let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
     let claim = match object_store.list(Some(&claims_prefix)).next().await {
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
         Some(Err(e)) => {
+            #[allow(clippy::disallowed_methods, reason = "FINDING F5: a failed claim listing removes the bless's own pending-publish marker with no kernel verdict")]
             let _ = object_store.delete(&marker).await;
             return Err(e).context("read layer claims");
         }
     };
     match upload_verdict(claim, 0, 1) {
         UploadVerdict::Proceed => Ok(()),
-        _ => {
-            let _ = object_store.delete(&marker).await;
+        verdict => {
+            let _ = crate::effects::store().delete_turned_away_marker(&**object_store, &marker, verdict).await;
             anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
         }
     }
@@ -96,7 +99,9 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
 pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, digests: &[String], image: &str) {
     for digest in digests {
         let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-        if let Err(e) = object_store.delete(&marker).await
+        #[allow(clippy::disallowed_methods, reason = "FINDING F7: the markers an image descriptor releases are removed with no kernel verdict (no kernel says a layer marker may go once its descriptor is written)")]
+        let deleted = object_store.delete(&marker).await;
+        if let Err(e) = deleted
             && !matches!(e, object_store::Error::NotFound { .. })
         {
             tracing::warn!(error = %e, layer = %digest, "failed to remove a layer's pending-publish marker");
@@ -225,10 +230,9 @@ pub async fn put_image_descriptor(
     descriptor: &ImageDescriptor,
 ) -> Result<()> {
     let path = ObjectPath::from(image_key(db_path, name));
-    object_store
-        .put(&path, PutPayload::from(descriptor.to_json()?))
-        .await
-        .context("put image descriptor")?;
+    #[allow(clippy::disallowed_methods, reason = "FINDING F9: the image descriptor is overwritten unconditionally (no create-only or If-Match, unlike `put_json_guarded`), no kernel verdict: a second blesser replaces it unread")]
+    let put = object_store.put(&path, PutPayload::from(descriptor.to_json()?)).await;
+    put.context("put image descriptor")?;
     Ok(())
 }
 

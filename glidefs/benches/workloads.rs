@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Comprehensive workload benchmarks with S3 metrics tracking.
 //!
 //! These benchmarks simulate real-world workloads and report:

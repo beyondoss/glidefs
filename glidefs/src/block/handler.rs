@@ -2425,6 +2425,7 @@ pub(crate) mod tests {
             payload: object_store::PutPayload,
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
+            #[allow(clippy::disallowed_methods, reason = "out of scope: a fault-injecting ObjectStore decorator delegating to its inner store; it decides nothing")]
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -2454,6 +2455,7 @@ pub(crate) mod tests {
         }
 
         async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            #[allow(clippy::disallowed_methods, reason = "out of scope: a fault-injecting ObjectStore decorator delegating to its inner store; it decides nothing")]
             self.inner.delete(location).await
         }
 

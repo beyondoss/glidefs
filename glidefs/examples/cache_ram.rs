@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Empirical probe for the buffered-vs-O_DIRECT RAM-ownership question.
 //!
 //! Builds a foyer `HybridCache<Blake3Hash, Bytes>` (mirroring the clean-cache

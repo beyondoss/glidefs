@@ -1,8 +1,11 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // out of scope: unit tests arrange stores and files
 use anyhow::Result;
 
 mod circuit_breaker;
 mod cli;
 mod config;
+#[allow(dead_code)] // the server binary compiles its own copy of the library modules and uses a part of `effects`
+mod effects;
 mod block;
 mod oci;
 mod parse_object_store;

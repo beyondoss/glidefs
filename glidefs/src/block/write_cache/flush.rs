@@ -343,22 +343,18 @@ impl WriteCache<Active> {
         // durable every entry appended by then, including a write's that landed after these syncs began and whose data is not durable (H-2):
         // the marker tells recovery which records it may trust (`durability::replay_action`).
         let next_seq = self.inner.sequence.current() + 1;
-        if plan.sync_active {
-            df.sync_all()?;
-        }
-        if plan.sync_rotated {
-            if let Some(rotated) = &rotated {
-                rotated.sync_all()?;
+        let fx = crate::effects::local();
+        fx.flush_active(&plan, &df)?;
+        if let Some(rotated) = &rotated {
+            if fx.flush_rotated(&plan, rotated)? {
                 self.inner.rotated_synced.store(true, Ordering::Release);
             }
         }
         if plan.sync_wal {
             self.inner.wal.append_marker(next_seq)?;
-            self.inner.wal.sync()?;
+            self.inner.wal.sync(&plan)?;
         }
-        if plan.sync_dir {
-            self.inner.sync_cache_dir(dir_epoch)?;
-        }
+        self.inner.flush_cache_dir(&plan, dir_epoch)?;
         debug!("local flush complete");
         Ok(())
     }
@@ -1146,7 +1142,10 @@ impl WriteCache<Active> {
             self.inner
                 .rotation_file
                 .write_all_at(&rotation_seq.to_le_bytes(), 0)
-                .and_then(|()| self.inner.rotation_file.sync_data())?;
+                .and_then(|()| {
+                    #[allow(clippy::disallowed_methods, reason = "FINDING F16: the rotation boundary's fsync before the rotation rename is unconditional, no kernel verdict (`flushing_file::recopy_verdict` reads the boundary; nothing decides that it was synced first)")]
+                    self.inner.rotation_file.sync_data()
+                })?;
         }
         self.inner
             .rotation_seq
@@ -1158,7 +1157,9 @@ impl WriteCache<Active> {
 
         // Rename active → flushing. The file handle in data_file_guard
         // still refers to the same inode (now at flushing_path).
-        if let Err(e) = std::fs::rename(&active_path, &flushing_path) {
+        #[allow(clippy::disallowed_methods, reason = "FINDING F17: the rotation rename (active to flushing) is unconditional, no kernel verdict (`flush_kernel` models the claim, not the rename)")]
+        let rotated = std::fs::rename(&active_path, &flushing_path);
+        if let Err(e) = rotated {
             // Nothing moved: the rotation never started. Leaving the flags set would block every later flush (`flushing_active` with no
             // flushing file) and persist a rotation sequence no flushing file belongs to.
             self.inner.flushing_active.store(false, Ordering::Release);
@@ -1180,7 +1181,9 @@ impl WriteCache<Active> {
                 // still holds the old fd (same inode), so I/O continues
                 // against whatever path the inode lives at. Restoring the
                 // original path keeps the on-disk state consistent.
-                if let Err(undo_err) = std::fs::rename(&flushing_path, &active_path) {
+                #[allow(clippy::disallowed_methods, reason = "FINDING F17: the rotation rollback rename is unconditional, no kernel verdict")]
+                let undone = std::fs::rename(&flushing_path, &active_path);
+                if let Err(undo_err) = undone {
                     // Both the new-active creation and the rollback rename failed.
                     // active_path no longer exists on disk; the export is in an
                     // unrecoverable state until it is removed and re-added.
@@ -1453,7 +1456,9 @@ impl WriteCache<Active> {
         // `.meta` lists DIRTY after a rotation (`flushing_file::recopy_verdict`). A failed sync leaves the copied blocks SYNCING (stranded).
         if !copied_now.is_empty() {
             let c = self.inner.copied_epoch.load(Ordering::Acquire);
-            match df.sync_all() {
+            #[allow(clippy::disallowed_methods, reason = "FINDING F18: the fsync after copying blocks back from the flushing file has no kernel verdict of its own (`unlink_verdict` consumes the `synced` count it raises)")]
+            let synced = df.sync_all();
+            match synced {
                 Ok(()) => {
                     self.inner.synced_epoch.fetch_max(c, Ordering::AcqRel);
                 }
@@ -1490,7 +1495,7 @@ impl WriteCache<Active> {
         if matches!(verdict, Unlink::KeepUnsynced) {
             // A copy from the flushing file is in the page cache only: sync the active file, then ask again.
             let inner = Arc::clone(&self.inner);
-            match crate::task::spawn_blocking_named("sync-data", move || inner.sync_data()).await {
+            match crate::task::spawn_blocking_named("sync-data", move || inner.sync_data(verdict)).await {
                 Ok(Ok(())) => verdict = self.flushing_file_verdict(),
                 Ok(Err(e)) => return Err(e),
                 Err(e) => return Err(std::io::Error::other(e)),
@@ -1503,18 +1508,8 @@ impl WriteCache<Active> {
             self.inner.rotation_seq.store(0, Ordering::Release);
             drop(self.inner.flushing_file.lock().take());
         }
-        if matches!(verdict, Unlink::Unlink) {
-            // tokio::fs: an ext4 unlink can wait on a journal commit.
-            match tokio::fs::remove_file(self.inner.config.flushing_path()).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-            // The unlink is durable only after a directory fsync; a lost one resurrects a file nothing needs (harmless, retired again).
-            if let Ok(d) = std::fs::File::open(&self.inner.config.cache_dir) {
-                let _ = d.sync_all();
-            }
-        }
+        // Only `Unlink::Unlink` removes the file, then the directory fsync that makes the removal durable.
+        crate::effects::local().retire_flushing_file(verdict, &self.inner.config.flushing_path(), &self.inner.config.cache_dir).await?;
         Ok(verdict)
     }
 

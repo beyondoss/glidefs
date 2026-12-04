@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Verifies the `decompress_block` fix (right-sized + fallible allocation).
 //!
 //! A probe global allocator watches allocations that happen *inside* a real

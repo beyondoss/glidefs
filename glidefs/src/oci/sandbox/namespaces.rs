@@ -184,6 +184,7 @@ impl Drop for HostMount {
             let c = CString::new(self.dir.as_os_str().as_bytes()).unwrap();
             unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
         }
+        #[allow(clippy::disallowed_methods, reason = "out of scope: an empty scratch mount directory of a finished sandbox")]
         let _ = std::fs::remove_dir(&self.dir);
     }
 }

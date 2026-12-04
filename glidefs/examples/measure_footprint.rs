@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Empirical measurement of per-export WriteCache resource footprint.
 //!
 //! Creates N write caches of a given device size, writes varying amounts of

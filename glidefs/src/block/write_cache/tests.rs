@@ -219,7 +219,7 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
         cache.write(0, &[0xAA; 4096]).unwrap();
         cache.flush().unwrap(); // the marker covers block 0's record
         cache.write(4096, &[0xBB; 4096]).unwrap(); // lands after the flush's data syncs
-        cache.inner.wal.sync().unwrap(); // a later WAL sync makes its record durable; no marker covers it
+        cache.inner.wal.sync(&glidefs_kernels::durability::flush_plan(false, true, 0, 0)).unwrap(); // a later WAL sync makes its record durable; no marker covers it
     }
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
@@ -4713,7 +4713,7 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     crate::block::wal::serialize_entry(&mut buf, 0, 1_000_000);
     let wal = crate::block::wal::Wal::open(&config.wal_path()).unwrap();
     wal.append_batch(&mut buf).unwrap();
-    wal.sync().unwrap();
+    wal.sync(&glidefs_kernels::durability::flush_plan(false, true, 0, 0)).unwrap();
 
     assert_eq!(cache.replay_wal_tail().unwrap(), 1);
     assert_eq!(blocks_in(&cache, SparseBlockState::SYNCING), 0);

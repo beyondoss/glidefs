@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))] // out of scope: unit tests arrange stores
 mod config;
 mod publish;
 mod serve;

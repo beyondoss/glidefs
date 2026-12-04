@@ -211,6 +211,7 @@ fn remove_tree_with(
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "governed, not moved: its only caller `remove_tree_with` removes a tree only when `oci_layer::tree_removable` holds over the mount table it just read; the remover is injected there for tests, so the verdict cannot be a parameter here")]
 fn remove_any(p: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),

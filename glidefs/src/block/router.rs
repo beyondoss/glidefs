@@ -622,6 +622,7 @@ pub struct ExportRouter {
 /// Validate an export name: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// must start with an alphanumeric character. Rejects path traversal attempts.
 /// Remove a file, logging non-NotFound errors instead of silently swallowing them.
+#[allow(clippy::disallowed_methods, reason = "FINDING F8: an export's WAL, cache and metadata files go on a purge with no kernel verdict on two of its three callers (only the failed-create unwind asks `export_lifecycle::unwind_removes_local_files`)")]
 fn remove_file_if_exists(path: &std::path::Path) {
     if let Err(e) = std::fs::remove_file(path)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -1485,7 +1486,7 @@ impl ExportRouter {
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
             return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
         };
-        match self.object_store.delete(&Path::from(target.key())).await {
+        match crate::effects::store().delete_purged(&*self.object_store, &target).await {
             Ok(()) => {
                 debug!("Deleted export definition from S3: {}", path);
                 Ok(())
@@ -1524,7 +1525,7 @@ impl ExportRouter {
             let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
                 return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
             };
-            match self.object_store.delete(&Path::from(target.key())).await {
+            match crate::effects::store().delete_purged(&*self.object_store, &target).await {
                 Ok(()) => deleted += 1,
                 Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(e.into()),
@@ -3326,6 +3327,7 @@ impl ExportRouter {
         // Idempotent: a missing entry is success, any other failure is returned so the caller
         // retries the whole (idempotent) delete.
         let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, sequence));
+        #[allow(clippy::disallowed_methods, reason = "FINDING F2: the snapshot's index entry goes with a requested snapshot delete, which has no kernel verdict")]
         match self.object_store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
@@ -3644,7 +3646,11 @@ impl ExportRouter {
         let cache_writable = {
             let probe = self.cache_dir.join(".health-probe");
             tokio::fs::write(&probe, b"ok").await.is_ok()
-                && tokio::fs::remove_file(&probe).await.is_ok()
+                && {
+                    #[allow(clippy::disallowed_methods, reason = "out of scope: the readiness probe's own scratch file, holds nothing")]
+                    let removed = tokio::fs::remove_file(&probe).await.is_ok();
+                    removed
+                }
         };
 
         let s3_reachable = {

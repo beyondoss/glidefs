@@ -64,13 +64,17 @@ impl GcState {
         std::fs::write(tmp.path(), &json)?;
         // The bytes are on disk before the rename names them, and the rename is on disk before we return: a crash leaves the old state
         // or the new one, never an empty file (which `load` refuses and would stop the collector until an operator removed it).
+        #[allow(clippy::disallowed_methods, reason = "out of scope: the collector's own bookkeeping file; its deletes are decided by `gc_liveness::delete_decision` over a second scan, not by this file (`load` refuses a torn one)")]
         tmp.as_file().sync_all()?;
-        tmp.persist(path).with_context(|| {
+        #[allow(clippy::disallowed_methods, reason = "out of scope: the collector's own state file (see the fsync above)")]
+        let persisted = tmp.persist(path);
+        persisted.with_context(|| {
             format!(
                 "failed to atomically rename GC state to {}",
                 path.display()
             )
         })?;
+        #[allow(clippy::disallowed_methods, reason = "out of scope: the collector's own state file (see the fsync above)")]
         std::fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
@@ -402,7 +406,8 @@ async fn reconcile_layers(
             }
             if cfg!(feature = "mut_g14_today") {
                 // Origin: delete on the first read of the descriptors, no claim, no markers, no second read.
-                let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
+                // The origin has no decision: the mutation hands the effect the verdict it never asked for.
+                let deleted = delete_layer_subtree(object_store, db_path, &digest, FinalAction::Delete).await?;
                 stats.layers_deleted += deleted.min(1);
                 delta.deleted_layers.push(digest.clone());
                 continue;
@@ -411,20 +416,21 @@ async fn reconcile_layers(
             // the layer after our first read has its marker down (and lists the claims after it); one that wrote its descriptor and
             // removed its marker before our listing is seen by the second read (`gc_liveness::delete_decision`, the pack path's own).
             let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest, token));
+            #[allow(clippy::disallowed_methods, reason = "FINDING F6: the collector's claim PUT is an unconditional write of its own key (its token is in the key), no kernel decides the write")]
             let own_claim = object_store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await.is_ok();
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
             let decision = gc_liveness::delete_decision(own_claim, blocking, live_now, false, true);
             if decision == FinalAction::Delete {
-                let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
+                let deleted = delete_layer_subtree(object_store, db_path, &digest, decision).await?;
                 info!(layer = %digest, objects = deleted, "deleted orphaned layer");
                 stats.layers_deleted += 1;
                 delta.deleted_layers.push(digest.clone());
             }
             // Only the owner removes a claim.
-            if own_claim && gc_liveness::claim_removable(token, token, false) {
-                let _ = object_store.delete(&claim_path).await;
+            if own_claim {
+                let _ = crate::effects::store().delete_claim(&**object_store, &claim_path, token, token, false).await;
             }
         } else if !state.dead_layers.contains_key(&digest) {
             delta
@@ -485,6 +491,7 @@ async fn delete_layer_subtree(
     object_store: &Arc<dyn object_store::ObjectStore>,
     db_path: &str,
     digest_hex: &str,
+    decision: FinalAction,
 ) -> Result<usize> {
     let prefix_str = format!("{}/layers/{}/", db_path.trim_end_matches('/'), digest_hex);
     let prefix = ObjectPath::from(prefix_str);
@@ -495,7 +502,7 @@ async fn delete_layer_subtree(
         paths.push(result?.location);
     }
     for path in paths {
-        match object_store.delete(&path).await {
+        match crate::effects::store().delete_collected(&**object_store, &path, decision).await {
             Ok(()) => deleted += 1,
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(e).context("delete layer object"),
@@ -652,6 +659,7 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
             }
         }
         for key in keys {
+            #[allow(clippy::disallowed_methods, reason = "FINDING F10: the operator's unpublish removes layer markers and claims with no kernel verdict (the operator asserts no collector runs)")]
             store.delete(&key).await?;
             removed += 1;
         }
@@ -670,6 +678,7 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
             }
         }
         for key in keys {
+            #[allow(clippy::disallowed_methods, reason = "FINDING F10: the operator's unpublish removes pack markers with no kernel verdict (the operator asserts no collector runs)")]
             store.delete(&key).await?;
             removed += 1;
         }
@@ -694,7 +703,9 @@ pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, ke
             Err(object_store::Error::NotFound { .. }) => (1, object_store::PutOptions::from(object_store::PutMode::Create)),
             Err(e) => return Err(e).context("read collector lease"),
         };
-        match store.put_opts(&path, object_store::PutPayload::from(token.to_string()), opts).await {
+        #[allow(clippy::disallowed_methods, reason = "FINDING F11: the collector lease is a counter advanced by a conditional PUT whose mode is chosen inline from a GET, no kernel verdict (the fence_kernel tokens order manifests, not collectors)")]
+        let put = store.put_opts(&path, object_store::PutPayload::from(token.to_string()), opts).await;
+        match put {
             Ok(_) => return Ok(token),
             Err(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => continue,
             Err(e) => return Err(e).context("take collector lease"),
@@ -837,8 +848,8 @@ async fn reconcile_prefix(
         };
         let blocking = match markers_block(content_store, &db, chunk_idx, pack_id).await {
             Ok((blocking, reclaim)) => {
-                for key in reclaim {
-                    let _ = content_store.delete_marker(&key).await;
+                for m in reclaim {
+                    let _ = content_store.delete_reclaimable_marker(&m.key, m.stamp, m.definition_found, m.token).await;
                 }
                 blocking
             }
@@ -862,7 +873,7 @@ async fn reconcile_prefix(
         let result: Result<bool> = async {
             let decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
             if decision == FinalAction::Delete {
-                content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
+                content_store.delete_chunk_pack(chunk_idx, pack_id, decision).await?;
             }
             // After the delete (or on release): the collector drops its own claim, and only that one. A claim another collector left
             // (crashed, slow) stays: it retires the key for writers and blocks no collector.
@@ -930,15 +941,24 @@ fn classify_chunk_key(rel: &str) -> Option<ChunkKey> {
 
 /// Whether a marker on the pack blocks its deletion, and the markers that do not (their holder cannot publish: a newer fence token holds
 /// the volume, or the volume is gone): `gc_liveness::marker_reclaimable` decides each.
+/// A pending-publish marker `gc_liveness::marker_reclaimable` admitted for removal: the facts the effect asks the kernel over again.
+struct ReclaimableMarker {
+    key: ObjectPath,
+    stamp: Option<(u64, u64)>,
+    definition_found: bool,
+    token: (u64, u64),
+}
+
 async fn markers_block(
     content_store: &ContentStore,
     db: &str,
     chunk_idx: u32,
     pack_id: PackId,
-) -> Result<(bool, Vec<ObjectPath>)> {
+) -> Result<(bool, Vec<ReclaimableMarker>)> {
     let mut blocking = false;
     let mut reclaim = Vec::new();
     for (key, token) in content_store.list_markers(chunk_idx, pack_id).await? {
+        let mut facts = None;
         let reclaimable = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
                 let stamp = match content_store.get_manifest(&volume).await? {
@@ -952,12 +972,13 @@ async fn markers_block(
                     let def = ObjectPath::from(format!("{}/exports/{}/export.json", db, volume));
                     content_store.object_store().head(&def).await.is_ok()
                 };
+                facts = Some((stamp, definition_found, (generation, lease)));
                 !unparsed && gc_liveness::marker_reclaimable(stamp, definition_found, (generation, lease))
             }
             None => false,
         };
-        if reclaimable {
-            reclaim.push(key);
+        if let (true, Some((stamp, definition_found, token))) = (reclaimable, facts) {
+            reclaim.push(ReclaimableMarker { key, stamp, definition_found, token });
         } else {
             blocking = true;
         }

@@ -42,6 +42,7 @@ pub fn o_direct_supported(dir: &Path) -> bool {
             .custom_flags(libc::O_DIRECT)
             .open(&probe)
             .is_ok();
+        #[allow(clippy::disallowed_methods, reason = "out of scope: an O_DIRECT capability probe's own scratch file")]
         let _ = std::fs::remove_file(&probe);
         ok
     }

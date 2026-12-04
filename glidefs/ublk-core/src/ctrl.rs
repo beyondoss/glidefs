@@ -27,6 +27,7 @@ const MAX_BUF_SZ: u32 = 32_u32 << 20;
 /// remove the file, turning the unconditional `remove_file` into a spurious
 /// error. We unlink unconditionally and only surface errors other than
 /// `NotFound`.
+#[allow(clippy::disallowed_methods, reason = "out of scope: the ublk device-wiring run file (device ids, no block data)")]
 fn remove_file_if_present<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -603,8 +604,10 @@ impl UblkJsonManager {
                 .mode(0o600)
                 .open(&tmp_path)?;
             tmp.write_all(self.json.to_string().as_bytes())?;
+            #[allow(clippy::disallowed_methods, reason = "out of scope: the ublk device-wiring JSON (device ids and queue layout for recovery, no block data)")]
             tmp.sync_all()?;
         }
+        #[allow(clippy::disallowed_methods, reason = "out of scope: the ublk device-wiring JSON (see the fsync above)")]
         fs::rename(&tmp_path, json_path)?;
         Ok(0)
     }

@@ -153,7 +153,6 @@ impl WriteCache<Initializing> {
         // checkpoint handle WAL hygiene.
         if plan.rewrite_wal {
             use crate::block::wal::serialize_entry;
-            use std::io::Write as IoWrite;
             // The rewrite is V2 whatever the format it replays: the header, then the entries as records no sync is witnessed to cover (they are
             // durable already: synced below, with the rename).
             let mut records = Vec::new();
@@ -163,31 +162,15 @@ impl WriteCache<Initializing> {
             // The kept entries are the ones recovery trusts (below a durable marker, or from a previous release's WAL, whose rule this is), and
             // their data is made durable now: the rewrite carries a marker over them, so a crash before the next checkpoint trusts them again.
             if let Some(kept_max) = wal_entries.iter().map(|e| e.sequence).max() {
-                data_file.sync_all()?;
+                crate::effects::local().rewrite_wal_sync_data(&plan, &data_file)?;
                 serialize_entry(&mut records, crate::block::wal::MARKER_BLOCK, kept_max + 1);
             }
             crate::block::wal::seal_records_without_witness(&mut records);
             let mut buf = crate::block::wal::WAL_HEADER.to_vec();
             buf.extend_from_slice(&records);
             let tmp_path = wal_path.with_extension("wal.tmp");
-            let mut tmp_file = std::fs::File::create(&tmp_path)?;
-            tmp_file.write_all(&buf)?;
-            tmp_file.sync_all()?;
-            drop(tmp_file);
-            std::fs::rename(&tmp_path, &wal_path)?;
-            // Fsync parent directory so the rename is durable across power loss.
-            if let Some(parent) = wal_path.parent() {
-                match std::fs::File::open(parent) {
-                    Ok(dir) => {
-                        if let Err(e) = dir.sync_all() {
-                            warn!(error = %e, "dir fsync after WAL rename failed — durability weakened");
-                        }
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "failed to open parent dir for WAL fsync — durability weakened");
-                    }
-                }
-            }
+            // The temp file, its fsync, the rename and the directory fsync (so the rename is durable across power loss).
+            crate::effects::local().rewrite_wal(&plan, &tmp_path, &wal_path, &buf)?;
         }
 
         // Open WAL for new appends (clean file, no torn tail).
@@ -478,6 +461,7 @@ impl WriteCache<Initializing> {
         let existed = path.exists();
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
         if !existed && let Ok(d) = std::fs::File::open(&config.cache_dir) {
+            #[allow(clippy::disallowed_methods, reason = "FINDING F15: the directory fsync after creating the rotation marker file is unconditional, no kernel verdict")]
             let _ = d.sync_all();
         }
         Ok(f)

@@ -64,6 +64,7 @@ fn build_initramfs(init_c: &Path, out_dir: &Path, cpio_out: &Path) -> bool {
     // Stage a dir containing just `init`, then `cpio -o -H newc` it. A single-file
     // archive is deterministic enough; the kernel execs /init from the initramfs.
     let stage = out_dir.join("initramfs-stage");
+    #[allow(clippy::disallowed_methods, reason = "out of scope: a build script's own staging directory")]
     let _ = std::fs::remove_dir_all(&stage);
     if std::fs::create_dir_all(&stage).is_err()
         || std::fs::copy(&init_bin, stage.join("init")).is_err()

@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! GC cost estimation benchmark.
 //!
 //! Measures exact S3 API call counts (LIST, GET, DELETE) and wall-clock time

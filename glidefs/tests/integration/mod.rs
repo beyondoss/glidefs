@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Integration tests for GlideFS NBD cache.
 //!
 //! These tests verify the key architectural claims:

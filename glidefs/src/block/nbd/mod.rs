@@ -452,6 +452,7 @@ impl NbdDeviceManager {
 
         // Remove persisted mapping first — devices are being disconnected.
         if let Some(ref cache_dir) = self.cache_dir {
+            #[allow(clippy::disallowed_methods, reason = "out of scope: the device-map file of a shutting-down server (device wiring, no block data)")]
             let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
         }
 

@@ -107,10 +107,9 @@ pub async fn run_publish(
     let config_bytes = serde_json::to_vec(&config_json)?;
     let config_digest = hex_sha256(&config_bytes);
     let config_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, config_digest));
-    object_store
-        .put(&config_path, config_bytes.clone().into())
-        .await
-        .context("failed to upload config blob")?;
+    #[allow(clippy::disallowed_methods, reason = "content-addressed: the key is the digest of the bytes, so a repeat PUT stores the same bytes (idempotent by construction)")]
+    let put_config = object_store.put(&config_path, config_bytes.clone().into()).await;
+    put_config.context("failed to upload config blob")?;
 
     // Build manifest JSON.
     let layer_descriptors: Vec<serde_json::Value> = layers
@@ -142,14 +141,12 @@ pub async fn run_publish(
     let digest_path =
         ObjectPath::from(format!("{}/manifests/sha256/{}", oci_base, manifest_digest));
 
-    object_store
-        .put(&tag_path, manifest_bytes.clone().into())
-        .await
-        .context("failed to upload manifest by tag")?;
-    object_store
-        .put(&digest_path, manifest_bytes.into())
-        .await
-        .context("failed to upload manifest by digest")?;
+    #[allow(clippy::disallowed_methods, reason = "FINDING F12: a tag is mutable and is overwritten unconditionally, no kernel verdict (a second publisher replaces it unread; oci-distribution has no kernel crate dependency)")]
+    let put_tag = object_store.put(&tag_path, manifest_bytes.clone().into()).await;
+    put_tag.context("failed to upload manifest by tag")?;
+    #[allow(clippy::disallowed_methods, reason = "content-addressed: the key is the digest of the bytes, so a repeat PUT stores the same bytes (idempotent by construction)")]
+    let put_digest = object_store.put(&digest_path, manifest_bytes.into()).await;
+    put_digest.context("failed to upload manifest by digest")?;
 
     let elapsed = start.elapsed();
     let last = layers.last().expect("at least one layer");
@@ -176,6 +173,7 @@ async fn upload_file(
     path: &ObjectPath,
     file_path: &std::path::Path,
 ) -> Result<()> {
+    #[allow(clippy::disallowed_methods, reason = "content-addressed: callers pass `blobs/sha256/{digest}` and a multipart upload commits only on completion, so a repeat stores the same bytes")]
     let upload = store
         .put_multipart_opts(path, PutMultipartOptions::default())
         .await

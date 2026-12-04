@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Empirical probe for Claim 4: can a bigger explicit L1 + O_DIRECT recover the
 //! warm-read latency that buffered I/O gets "for free" from the page cache?
 //!

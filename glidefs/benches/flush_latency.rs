@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Benchmark proving flush() is local SSD only.
 //!
 //! This benchmark demonstrates that flush() latency is O(1) with respect to

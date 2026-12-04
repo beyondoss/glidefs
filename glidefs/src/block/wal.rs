@@ -374,12 +374,14 @@ impl Wal {
             use std::io::Write;
             let mut f = File::create(&tmp)?;
             f.write_all(&buf)?;
+            #[allow(clippy::disallowed_methods, reason = "FINDING F19: the V1-to-V2 WAL rewrite (temp fsync, rename, directory fsync) is gated by `is_v2`, a flag mirroring `durability::wal_format`'s verdict rather than the verdict itself; `wal_append_gate` then holds appends until the directory fsync succeeds")]
             f.sync_all()?;
         }
         // Before the rename any error fails the upgrade and keeps the V1 file untouched. After it both files hold every entry (the temp file was
         // synced), so the swap completes whatever the directory fsync does, and `durability::wal_append_gate` keeps every append unacknowledged
         // until that fsync has succeeded: an append acknowledged through the new file while the rename is unsynced would be lost with it if a
         // crash brought the old file back.
+        #[allow(clippy::disallowed_methods, reason = "FINDING F19: the V1-to-V2 WAL rename (see the fsync above)")]
         std::fs::rename(&tmp, &self.path)?;
         let file = OpenOptions::new().read(true).append(true).open(&self.path)?;
         self.fd.store(file.as_raw_fd(), std::sync::atomic::Ordering::Release);
@@ -394,6 +396,7 @@ impl Wal {
     /// fsync the WAL's directory (under the write guard): the rewrite's rename is durable once it succeeds. Any error is returned.
     fn sync_parent_dir(&self) -> io::Result<()> {
         let dir = self.path.parent().ok_or_else(|| io::Error::other("WAL path has no parent directory"))?;
+        #[allow(clippy::disallowed_methods, reason = "FINDING F19: the V1-to-V2 WAL directory fsync (see the fsync above)")]
         File::open(dir)?.sync_all()?;
         self.swap_dir_synced.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -520,22 +523,18 @@ impl Wal {
     ///
     /// Thread-safe — fsync/fdatasync operates on kernel state, not userspace buffers.
     /// Uses fdatasync on Linux (skips metadata update), fsync on other platforms.
-    pub fn sync(&self) -> io::Result<()> {
+    pub fn sync(&self, plan: &glidefs_kernels::durability::FlushPlan) -> io::Result<()> {
+        if !plan.sync_wal {
+            return Ok(());
+        }
         {
             // Counted as begun before the fdatasync, under the write guard: see `syncs_started`.
             let _guard = self.guard.write();
             self.syncs_started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        // SAFETY: `self.fd` is a valid open descriptor owned by `Wal` for its
-        // lifetime; fdatasync/fsync only operate on kernel state for that fd
-        // and take no userspace buffer, so they are safe to call concurrently.
-        #[cfg(target_os = "linux")]
-        let ret = unsafe { libc::fdatasync(self.fd()) };
-        #[cfg(not(target_os = "linux"))]
-        let ret = unsafe { libc::fsync(self.fd()) };
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // `self.fd` is a valid open descriptor owned by `Wal` for its lifetime; the sync takes no userspace buffer, so it is safe to call
+        // concurrently. `effects` runs it under the flush plan.
+        crate::effects::local().flush_wal(plan, self.fd())?;
         self.syncs_done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
@@ -1328,9 +1327,9 @@ mod tests {
             let wal = Wal::open(&wal_path).unwrap();
             append_test_entry(&wal, 1);
             append_test_entry(&wal, 2); // the record that goes bad
-            wal.sync().unwrap();
+            wal.sync(&glidefs_kernels::durability::flush_plan(false, true, 0, 0)).unwrap();
             append_test_entry(&wal, 3); // the first intact record after it: 1 sync started, 1 completed
-            wal.sync().unwrap();
+            wal.sync(&glidefs_kernels::durability::flush_plan(false, true, 0, 0)).unwrap();
             append_test_entry(&wal, 4); // 2 completed > 1 started: the sync that began after record 3 covers record 2
         }
         flip_crc_of_entry(&wal_path, (WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES) as u64);
@@ -1352,7 +1351,7 @@ mod tests {
             for i in 1..=3 {
                 append_test_entry(&wal, i);
             }
-            wal.sync().unwrap();
+            wal.sync(&glidefs_kernels::durability::flush_plan(false, true, 0, 0)).unwrap();
             append_test_entry(&wal, 4); // 1 started, 1 completed
             append_test_entry(&wal, 5); // the same: never covered by a sync that began after record 4
         }
@@ -1440,7 +1439,7 @@ mod tests {
             for i in 4..=5 {
                 append_test_entry(&wal, i);
             }
-            wal.sync().unwrap();
+            wal.sync(&glidefs_kernels::durability::flush_plan(false, true, 0, 0)).unwrap();
             // A second FLUSH with nothing new appends no marker.
             wal.append_marker(4).unwrap();
         }

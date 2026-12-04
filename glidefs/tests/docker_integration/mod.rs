@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Docker-based integration tests for GlideFS.
 //!
 //! Uses testcontainers to spin up MinIO as a real S3 backend and a lightweight

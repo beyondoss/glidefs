@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! Benchmark for v2 cold-read path (cache miss -> chunk meta -> S3 -> LZ4 decompress -> BLAKE3 verify).
 //!
 //! Measures read throughput under two conditions:

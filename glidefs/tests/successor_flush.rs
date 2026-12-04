@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)] // out of scope: test and benchmark code arranges stores and files; only product code goes through `effects`
 //! A handoff successor builds its router while passive (`Warming`): no flush, no
 //! WAL truncation, until takeover completes. Caches created AFTER takeover are
 //! new exports and must flush like any other. v0.6.0 to v0.9.17 left the

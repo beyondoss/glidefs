@@ -362,6 +362,7 @@ impl NBDServer {
                     // Remove existing socket file if it exists
                     if path.exists() {
                         warn!("Removing existing Unix socket at {:?}", path);
+                        #[allow(clippy::disallowed_methods, reason = "out of scope: a stale unix socket path, rebound right after")]
                         let _ = std::fs::remove_file(path);
                     }
                     let l = UnixListener::bind(path).map_err(|e| {

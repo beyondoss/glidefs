@@ -1034,6 +1034,7 @@ async fn run_handoff_control_socket(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
+    #[allow(clippy::disallowed_methods, reason = "out of scope: the control socket path at shutdown")]
     let _ = std::fs::remove_file(&socket_path);
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent).ok();

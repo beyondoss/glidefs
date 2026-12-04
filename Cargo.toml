@@ -40,6 +40,8 @@ suspicious = { level = "deny", priority = -1 }
 style = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
+# Every durable effect goes through `glidefs::effects` (see clippy.toml): a raw call elsewhere is a build error.
+disallowed_methods = { level = "deny", priority = 0 }
 pedantic = { level = "allow", priority = -1 }
 # Restriction lints picked for crash-mode reduction (Wave 0).
 #
