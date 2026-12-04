@@ -191,7 +191,9 @@ mut_oci6_today = []
 mut_oci7_today = []
 # `manifest_names` (area O). Red in Verus on `manifest_names::lemma_an_admitted_name_is_never_skipped_as_a_root` and in `kernels/tests/manifest_names.rs`.
 # Origin's name check (characters only): a sidecar-shaped name and a bless scratch key are admitted, so the collector skips such a manifest as a root.
-mut_oci5_today = []
+mut_oci5_today = []# `promote_base` (area O): an existing base answers AlreadyThere whatever it holds (today): Verus red on `promote_base::thm_a_successful_promote_leaves_the_snapshot_as_the_base`; `kernels/tests/promote_base.rs`.
+mut_oci10_today = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

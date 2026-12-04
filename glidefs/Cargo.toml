@@ -21,6 +21,7 @@ mut_oci7_today = ["glidefs-kernels/mut_oci7_today"]
 mut_oci5_today = ["glidefs-kernels/mut_oci5_today"]
 # OCI-1: `pull_image` resolves the tag again (today): the test `a_pull_uses_the_manifest_it_was_given` fails.
 mut_oci1_today = []
+mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]
 # OCI-3: a failed bless leaves its scratch manifest (today); `test_a_failed_bless_removes_its_scratch_manifest` fails.
 mut_oci3_today = []
 mut_attach_stamp_unconditional = ["glidefs-kernels/mut_attach_stamp_unconditional"]

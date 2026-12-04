@@ -17,6 +17,7 @@ pub mod manifest_names;
 pub mod oci_layer;
 pub mod handoff_phase;
 pub mod pack_liveness;
+pub mod promote_base;
 pub mod purge_gate;
 pub mod read_locate;
 pub mod seq_counter;

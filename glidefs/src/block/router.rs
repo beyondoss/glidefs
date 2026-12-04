@@ -111,6 +111,9 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    #[error("base '{0}' already exists and holds a different manifest")]
+    BaseConflict(String),
+
     #[error("Snapshot {1} of export '{0}' not found")]
     SnapshotNotFound(String, u64),
 
@@ -2478,7 +2481,7 @@ impl ExportRouter {
         if let Some(tag) = tag {
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, result.manifest_bytes.clone()).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
-            self.index_image(tag, &pool, tag).await;
+            self.index_image(tag, &pool, tag).await?;
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
         }
 
@@ -2565,7 +2568,7 @@ impl ExportRouter {
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, manifest_bytes).await?;
         // A tag is a named, forkable manifest — register it in the image index
         // so it resolves via `from: "image:<tag>"`.
-        self.index_image(tag, &pool, tag).await;
+        self.index_image(tag, &pool, tag).await?;
         info!("Tagged export '{}' as '{}'", name, tag);
         Ok(())
     }
@@ -2578,8 +2581,8 @@ impl ExportRouter {
     /// parent's prefix. The promoted base behaves exactly like a blessed one:
     /// it can be forked by name and profiled (`.boot-set` warm on fork).
     ///
-    /// Idempotent: returns `Ok(false)` without writing when `bases/{base_name}`
-    /// already exists. Returns `Ok(true)` when newly promoted.
+    /// Idempotent for the same content: `Ok(false)` without writing when `bases/{base_name}` already holds this snapshot's manifest.
+    /// `Ok(true)` when newly promoted. A base holding any other manifest is `RouterError::BaseConflict` (the API answers 409).
     pub async fn promote_snapshot_to_base(
         &self,
         name: &str,
@@ -2599,22 +2602,6 @@ impl ExportRouter {
         };
 
         let manifest_name = format!("bases/{}", base_name);
-        if content_store
-            .head_manifest(&manifest_name)
-            .await
-            .map_err(RouterError::ContentStore)?
-        {
-            debug!(
-                export = %name,
-                base = %base_name,
-                "promote: base already exists, skipping"
-            );
-            // Ensure the logical image index points at the existing base, so
-            // `image:<base_name>` resolves even if the entry predates indexing.
-            self.index_image(base_name, &pool, &manifest_name).await;
-            return Ok(false);
-        }
-
         let snapshot_bytes = content_store
             .get_snapshot(name, sequence)
             .await
@@ -2624,13 +2611,27 @@ impl ExportRouter {
                     "snapshot {sequence} of '{name}' not found — snapshot before promoting"
                 ))
             })?;
+        let existing = content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?;
+        match glidefs_kernels::promote_base::promote_verdict(existing.as_ref().map(|(b, _)| b.as_slice()), &snapshot_bytes) {
+            glidefs_kernels::promote_base::Promote::Conflict => {
+                return Err(RouterError::BaseConflict(base_name.to_string()));
+            }
+            glidefs_kernels::promote_base::Promote::AlreadyThere => {
+                debug!(export = %name, base = %base_name, "promote: base already holds this snapshot, skipping");
+                // Ensure the logical image index points at the existing base, so
+                // `image:<base_name>` resolves even if the entry predates indexing.
+                self.index_image(base_name, &pool, &manifest_name).await?;
+                return Ok(false);
+            }
+            glidefs_kernels::promote_base::Promote::Publish => {}
+        }
         content_store
             .put_manifest(&manifest_name, snapshot_bytes, None)
             .await
             .map_err(RouterError::ContentStore)?;
         // Register the blessed base in the logical image index so it is forkable
         // by `from: "image:<base_name>"` from any node.
-        self.index_image(base_name, &pool, &manifest_name).await;
+        self.index_image(base_name, &pool, &manifest_name).await?;
         info!(
             export = %name,
             sequence,
@@ -2640,20 +2641,15 @@ impl ExportRouter {
         Ok(true)
     }
 
-    /// Record (idempotently, best-effort) an image-index entry mapping a logical
-    /// image name to its physical `(pool, manifest)`. Best-effort: a failed
-    /// index write is logged but does not fail the publish — the base bytes are
-    /// durable; a missing index entry only affects logical resolution and is
-    /// backfilled on the next promote/bless.
-    async fn index_image(&self, name: &str, pool: &str, manifest: &str) {
+    /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
+    /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
+    async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
         let entry = ImageEntry {
             name: name.to_string(),
             pool: pool.to_string(),
             manifest: manifest.to_string(),
         };
-        if let Err(e) = self.save_image_entry(&entry).await {
-            warn!(image = %name, error = %e, "failed to persist image index entry");
-        }
+        self.save_image_entry(&entry).await.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"))
     }
 
     /// Check if a manifest exists in S3 (HEAD request, no data transfer).
@@ -3113,7 +3109,7 @@ impl ExportRouter {
             .map_err(RouterError::ContentStore)?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
-        self.index_image(name, s3_prefix, &manifest_key).await;
+        self.index_image(name, s3_prefix, &manifest_key).await?;
         if !boot_blocks.is_empty() {
             let data = crate::block::manifest::serialize_block_list(&boot_blocks);
             content_store.put_boot_set(name, data).await.map_err(RouterError::ContentStore)?;
@@ -6094,6 +6090,13 @@ mod tests {
             .await
             .unwrap();
         assert!(!again, "second promote should skip");
+
+        // OCI-10 (`mut_oci10_today`): a promote of a DIFFERENT snapshot under the same name is a conflict, not a success that published nothing.
+        handler.write(0, &vec![0xEE; 128 * 1024], false).await.unwrap();
+        let snap2 = router.snapshot_export("composed", None).await.unwrap();
+        assert!(snap2.sequence != snap.sequence);
+        let clash = router.promote_snapshot_to_base("composed", snap2.sequence, "rootfs-abc123").await;
+        assert!(matches!(clash, Err(RouterError::BaseConflict(_))), "got {clash:?}");
 
         // The promoted base forks like a blessed one and serves the data.
         let fork_config = ExportConfig {
