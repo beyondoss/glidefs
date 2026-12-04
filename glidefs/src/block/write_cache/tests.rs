@@ -119,9 +119,9 @@ async fn test_concurrent_flushes_share_syncs_and_a_failed_one_acknowledges_nobod
             .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<bool>>()
     };
-    let before = cache.inner.flush_group.lock().started;
+    let before = cache.inner.flush_group.lock().started();
     assert!(run(&cache).into_iter().all(|ok| ok), "every flush of a healthy cache is acknowledged");
-    let flushes = cache.inner.flush_group.lock().started - before;
+    let flushes = cache.inner.flush_group.lock().started() - before;
     assert!(flushes <= threads * rounds, "never more flushes than callers ({flushes} for {})", threads * rounds);
     eprintln!("group commit: {flushes} flushes for {} callers", threads * rounds);
     // A change of the directory that cannot be synced: every flush fails, and so does every caller that shared one.

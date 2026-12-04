@@ -5,6 +5,7 @@
 //! The environment the proof assumes (the rest of the machine is allowed to do anything a power loss and a journaling filesystem allow):
 //! * E-fsync: `fsync(file)` makes that file's bytes durable and nothing else (not another file, not its directory entry).
 //! * E-rename, E-unlink, E-create: a directory change (a rename, an unlink, a new file) is durable only after an fsync of the directory.
+//! * E-sync-returns: a running `fsync` or `fdatasync` returns, with success or an error (what a waiting FLUSH's exit rests on).
 //! * E-powerloss: bytes not covered by an fsync may be absent or torn after the crash.
 //!
 //! Decisions:
@@ -426,65 +427,257 @@ pub enum Group {
     Lead,
 }
 
-/// The number of the first flush that covers a caller that arrives when `started` flushes have begun: flush `started`, if still running, began
-/// before the caller's write and WAL append, so it proves nothing about them (`mut_d_gc_running_covers` takes it anyway).
-pub open spec fn group_need_spec(started: u64) -> u64 {
-    if cfg!(feature = "mut_d_gc_running_covers") { started } else { (started + 1) as u64 }
+/// The group-commit state: flushes run one at a time and are numbered in the order they start. `started` flushes have begun, `running` is
+/// whether flush `started` still runs, `ok_hi` / `failed_hi` are the highest numbers that ended successfully / with an error. The fields are
+/// private: `WriteCache::flush` changes them only through [`GroupState::start`] and [`GroupState::end`], so no counter or flag of its own
+/// exists beside the proven transitions.
+///
+/// ```compile_fail
+/// let mut g = glidefs_kernels::durability::GroupState::new();
+/// g.started = 5; // the fields are private: only `start` and `end` change the state
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupState {
+    started: u64,
+    running: bool,
+    ok_hi: u64,
+    failed_hi: u64,
 }
 
-/// The flush a caller must wait for. The row's text: a write that owes a sync is acknowledged only after a flush that began after its append.
-pub fn group_need(started: u64) -> (r: u64)
-    requires
-        started < u64::MAX,
-    ensures
-        r == group_need_spec(started),
-{
-    if cfg!(feature = "mut_d_gc_running_covers") { started } else { started + 1 }
+/// What happens to the state. `Arrive` (a caller reads its need) changes nothing.
+#[derive(Clone, Copy)]
+pub enum GroupEvent {
+    Arrive,
+    Start,
+    End { ok: bool },
 }
 
-/// A flush numbered at least the caller's need began after the caller's append: the later the flush, the later it began.
-pub proof fn lemma_a_covering_flush_began_after_the_append(started: u64)
-    requires
-        started < u64::MAX,
-    ensures
-        group_need_spec(started) > started,
-{
+/// The invariant: an ended flush is numbered at most `started`, and the running one has not ended.
+pub closed spec fn group_inv(s: GroupState) -> bool {
+    s.ok_hi <= s.started && s.failed_hi <= s.started && (s.running ==> s.ok_hi < s.started && s.failed_hi < s.started)
 }
 
-pub open spec fn group_spec(need: u64, running: bool, ok_hi: u64, failed_hi: u64) -> Group {
-    if ok_hi >= need {
+/// The number of the first flush that covers a caller arriving in `s`: flush `started`, if still running, began before the caller's write and
+/// WAL append, so it proves nothing about them (`mut_d_gc_running_covers` takes it anyway).
+pub closed spec fn group_need_spec(s: GroupState) -> u64 {
+    if cfg!(feature = "mut_d_gc_running_covers") { s.started } else { (s.started + 1) as u64 }
+}
+
+/// A flush starts only when none runs (`mut_d_gc_start_while_running` starts one anyway) and takes the next number.
+/// A flush ends by raising `ok_hi` or `failed_hi` to its number (`mut_d_gc_end_forgets_ok` never raises `ok_hi`) and stops running
+/// (`mut_d_gc_end_keeps_running` leaves it running).
+pub closed spec fn group_step(s: GroupState, e: GroupEvent) -> GroupState {
+    match e {
+        GroupEvent::Arrive => s,
+        GroupEvent::Start => {
+            if (s.running && !cfg!(feature = "mut_d_gc_start_while_running")) || s.started == u64::MAX {
+                s
+            } else {
+                GroupState { started: (s.started + 1) as u64, running: true, ..s }
+            }
+        },
+        GroupEvent::End { ok } => {
+            if !s.running {
+                s
+            } else {
+                GroupState {
+                    running: cfg!(feature = "mut_d_gc_end_keeps_running"),
+                    ok_hi: if ok && !cfg!(feature = "mut_d_gc_end_forgets_ok") { s.started } else { s.ok_hi },
+                    failed_hi: if !ok { s.started } else { s.failed_hi },
+                    ..s
+                }
+            }
+        },
+    }
+}
+
+pub closed spec fn group_started(s: GroupState) -> u64 {
+    s.started
+}
+
+pub closed spec fn group_ok_hi(s: GroupState) -> u64 {
+    s.ok_hi
+}
+
+pub closed spec fn group_running(s: GroupState) -> bool {
+    s.running
+}
+
+pub closed spec fn group_failed_hi(s: GroupState) -> u64 {
+    s.failed_hi
+}
+
+pub closed spec fn group_spec(s: GroupState, need: u64) -> Group {
+    if s.ok_hi >= need {
         Group::Done
-    } else if failed_hi >= need {
+    } else if s.failed_hi >= need {
         Group::Failed
-    } else if running {
+    } else if s.running {
         Group::Wait
     } else {
         Group::Lead
     }
 }
 
-/// The verdict for a caller that needs flush `need`, given the flush in progress (`running`), the highest number of a flush that succeeded
-/// (`ok_hi`) and the highest that failed (`failed_hi`).
-/// Safety (the rows' text): `Done` only when a flush numbered at least `need` succeeded, `Failed` only when one failed and none succeeded.
-/// Liveness partner: a caller waits only while a flush is running, so with none running and none covering it, it leads the next one.
-pub fn group_verdict(need: u64, running: bool, ok_hi: u64, failed_hi: u64) -> (r: Group)
-    ensures
-        r == group_spec(need, running, ok_hi, failed_hi),
-        r is Done ==> ok_hi >= need,
-        r is Failed ==> failed_hi >= need && ok_hi < need,
-        r is Wait ==> running && ok_hi < need && failed_hi < need,
-        r is Lead ==> !running && ok_hi < need && failed_hi < need,
-        (!running && ok_hi < need && failed_hi < need) ==> r is Lead,
-{
-    if ok_hi >= need {
-        Group::Done
-    } else if failed_hi >= need {
-        Group::Failed
-    } else if running {
-        Group::Wait
-    } else {
-        Group::Lead
+impl GroupState {
+    pub fn new() -> (r: GroupState)
+        ensures
+            group_inv(r),
+            group_started(r) == 0,
+    {
+        GroupState { started: 0, running: false, ok_hi: 0, failed_hi: 0 }
     }
+
+    /// Flushes begun so far (for tests and metrics).
+    pub fn started(&self) -> (r: u64)
+        ensures
+            r == group_started(*self),
+    {
+        self.started
+    }
+
+    /// The flush a caller arriving now must wait for.
+    pub fn arrive(&self) -> (need: u64)
+        requires
+            group_started(*self) < u64::MAX,
+        ensures
+            need == group_need_spec(*self),
+    {
+        if cfg!(feature = "mut_d_gc_running_covers") { self.started } else { self.started + 1 }
+    }
+
+    /// The verdict for a caller that needs flush `need`.
+    /// Safety (the row's text): `Done` only when a flush numbered at least `need` ended successfully, `Failed` only when one ended with an error
+    /// and none succeeded, `Lead` only when no flush runs.
+    /// Liveness partner: a caller waits only while a flush runs, so with none running and none covering it, it leads the next one.
+    pub fn verdict(&self, need: u64) -> (r: Group)
+        ensures
+            r == group_spec(*self, need),
+            r is Done ==> group_ok_hi(*self) >= need,
+            r is Failed ==> group_failed_hi(*self) >= need && group_ok_hi(*self) < need,
+            r is Wait ==> group_running(*self) && group_ok_hi(*self) < need && group_failed_hi(*self) < need,
+            r is Lead ==> !group_running(*self) && group_ok_hi(*self) < need && group_failed_hi(*self) < need,
+            (!group_running(*self) && group_ok_hi(*self) < need && group_failed_hi(*self) < need) ==> r is Lead,
+    {
+        if self.ok_hi >= need {
+            Group::Done
+        } else if self.failed_hi >= need {
+            Group::Failed
+        } else if self.running {
+            Group::Wait
+        } else {
+            Group::Lead
+        }
+    }
+
+    /// Begin the next flush: `Some(its number)` when none was running, `None` (nothing changes) when one is.
+    pub fn start(&mut self) -> (r: Option<u64>)
+        ensures
+            *final(self) == group_step(*old(self), GroupEvent::Start),
+            r == (if group_started(*final(self)) != group_started(*old(self)) { Some(group_started(*final(self))) } else { None }),
+    {
+        if (self.running && !cfg!(feature = "mut_d_gc_start_while_running")) || self.started == u64::MAX {
+            None
+        } else {
+            self.started += 1;
+            self.running = true;
+            Some(self.started)
+        }
+    }
+
+    /// The running flush ended, with `ok`.
+    pub fn end(&mut self, ok: bool)
+        ensures
+            *final(self) == group_step(*old(self), GroupEvent::End { ok }),
+    {
+        if self.running {
+            self.running = cfg!(feature = "mut_d_gc_end_keeps_running");
+            if ok && !cfg!(feature = "mut_d_gc_end_forgets_ok") {
+                self.ok_hi = self.started;
+            }
+            if !ok {
+                self.failed_hi = self.started;
+            }
+        }
+    }
+}
+
+pub closed spec fn group_run(s: GroupState, es: Seq<GroupEvent>) -> GroupState
+    decreases es.len(),
+{
+    if es.len() == 0 { s } else { group_run(group_step(s, es[0]), es.drop_first()) }
+}
+
+/// The invariant holds after every event, and `started` moves only by a `Start` taken while no flush runs, to the next number.
+pub proof fn lemma_group_step(s: GroupState, e: GroupEvent)
+    requires
+        group_inv(s),
+    ensures
+        group_inv(group_step(s, e)),
+        group_started(group_step(s, e)) != group_started(s) ==> (e is Start && !group_running(s) && group_started(group_step(s, e)) == group_started(s) + 1),
+        group_started(group_step(s, e)) >= group_started(s),
+{
+}
+
+/// The same over any sequence of events: `started` grows only if the sequence holds a `Start`.
+pub proof fn lemma_group_run(s: GroupState, es: Seq<GroupEvent>)
+    requires
+        group_inv(s),
+    ensures
+        group_inv(group_run(s, es)),
+        group_started(group_run(s, es)) >= group_started(s),
+        group_started(group_run(s, es)) > group_started(s) ==> exists|i: int| 0 <= i < es.len() && es[i] is Start,
+    decreases es.len(),
+{
+    if es.len() > 0 {
+        lemma_group_step(s, es[0]);
+        let t = group_step(s, es[0]);
+        lemma_group_run(t, es.drop_first());
+        if group_started(group_run(s, es)) > group_started(s) && !(es[0] is Start) {
+            assert(group_started(t) == group_started(s));
+            assert(es.drop_first().len() == es.len() - 1);
+            let i = choose|i: int| 0 <= i < es.drop_first().len() && es.drop_first()[i] is Start;
+            assert(es[i + 1] == es.drop_first()[i]);
+        }
+    }
+}
+
+/// Safety (the row's text: a write that owes a sync is acknowledged only after a flush that began after its append): a caller that arrives in
+/// `s0` and is answered `Done` after any events has a flush numbered above `s0.started` that ended successfully; the flush with such a number
+/// began (`Start`) after the arrival, because `started` moves only by `Start`.
+pub proof fn thm_gc_a_done_caller_was_covered_by_a_flush_that_began_after_it_arrived(s0: GroupState, es: Seq<GroupEvent>)
+    requires
+        group_inv(s0),
+        group_started(s0) < u64::MAX,
+    ensures
+        ({
+            let s1 = group_run(s0, es);
+            group_spec(s1, group_need_spec(s0)) is Done ==> (group_ok_hi(s1) > group_started(s0) && exists|i: int| 0 <= i < es.len() && es[i] is Start)
+        }),
+{
+    lemma_group_run(s0, es);
+}
+
+/// A successful end answers every caller that needs a flush up to the one that ended.
+pub proof fn lemma_gc_a_successful_end_answers_its_callers(s: GroupState, need: u64)
+    requires
+        group_inv(s),
+        group_running(s),
+        need <= group_started(s),
+    ensures
+        group_spec(group_step(s, GroupEvent::End { ok: true }), need) is Done,
+{
+}
+
+/// Liveness partner. Environment axiom E-sync-returns (a case of E-fsync: `fsync` and `fdatasync` return, with success or an error): the
+/// running flush's syncs end, so its `End` event happens. After it no caller's verdict is `Wait`: every one gets `Done`, `Failed` or `Lead`, so
+/// every waiter leaves within one flush.
+pub proof fn lemma_gc_after_a_flush_ends_nobody_waits(s: GroupState, ok: bool, need: u64)
+    requires
+        group_inv(s),
+    ensures
+        !(group_spec(group_step(s, GroupEvent::End { ok }), need) is Wait),
+{
 }
 
 /// What the guest is told for a write that owes a sync, once the sync it waited for has ended. The row's text: such a write succeeds only if its
@@ -500,7 +693,7 @@ pub fn owed_ack(res: i32, sync_ok: bool) -> (r: i32)
         (res >= 0 && sync_ok) ==> r == res,
         (res >= 0 && !sync_ok) ==> r == -5,
 {
-    if res < 0 { res } else if sync_ok || cfg!(feature = "mut_d_ack_ignores_sync") { res } else { -5 }
+    if res < 0 || sync_ok || cfg!(feature = "mut_d_ack_ignores_sync") { res } else { -5 }
 }
 
 /// A planned handoff's freeze: whether the predecessor may report itself frozen.
@@ -1451,6 +1644,12 @@ pub proof fn thm_w_no_write_is_acknowledged_on_a_fenced_or_degraded_export(v: Vo
 
 } // verus!
 
+impl Default for GroupState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,23 +1805,29 @@ mod tests {
         assert_eq!(freeze_verdict(false, true), Freeze::Abort);
     }
 
-    /// Red under `mut_d_gc_running_covers`: a flush already running when a caller arrives did not cover it.
+    /// Red under `mut_d_gc_running_covers`, `mut_d_gc_start_while_running`, `mut_d_gc_end_forgets_ok`, `mut_d_gc_end_keeps_running`.
     #[test]
-    fn a_flush_that_began_before_the_caller_does_not_cover_it() {
-        // Flush 5 is running when the caller arrives: it needs flush 6, and flush 5's success is no answer.
-        let need = group_need(5);
-        assert_eq!(need, 6);
-        assert_eq!(group_verdict(need, true, 4, 0), Group::Wait);
-        assert_eq!(group_verdict(need, true, 5, 0), Group::Wait);
-        assert_eq!(group_verdict(need, false, 5, 0), Group::Lead);
-        assert_eq!(group_verdict(need, false, 6, 0), Group::Done);
-        assert_eq!(group_verdict(need, false, 7, 0), Group::Done);
-        assert_eq!(group_verdict(need, false, 5, 6), Group::Failed);
-        // A later flush that succeeds answers a caller whose own flush failed.
-        assert_eq!(group_verdict(need, false, 7, 6), Group::Done);
-        // An idle caller starts the next flush.
-        assert_eq!(group_need(0), 1);
-        assert_eq!(group_verdict(1, false, 0, 0), Group::Lead);
+    fn group_commit_answers_a_caller_with_a_flush_that_began_after_it() {
+        let mut g = GroupState::new();
+        // Flush 1 runs when a caller arrives: it needs flush 2, and flush 1's success is no answer.
+        assert_eq!(g.start(), Some(1));
+        let need = g.arrive();
+        assert_eq!(need, 2);
+        assert_eq!(g.verdict(need), Group::Wait);
+        assert_eq!(g.start(), None, "one flush at a time");
+        g.end(true);
+        assert_eq!(g.verdict(1), Group::Done);
+        assert_eq!(g.verdict(need), Group::Lead, "flush 1 began before the caller");
+        assert_eq!(g.start(), Some(2));
+        g.end(false);
+        assert_eq!(g.verdict(need), Group::Failed);
+        // A later success answers a caller whose own flush failed.
+        assert_eq!(g.start(), Some(3));
+        g.end(true);
+        assert_eq!(g.verdict(need), Group::Done);
+        assert_eq!(g.arrive(), 4);
+        assert_eq!(g.verdict(4), Group::Lead);
+        assert_eq!(g.started(), 3);
     }
 
     /// Red under `mut_d_ack_ignores_sync`: a write that owes a sync is acknowledged though the sync failed.

@@ -949,7 +949,8 @@ impl Worker {
         if self.owed.is_empty() {
             return;
         }
-        let mut batches: Vec<(Arc<dyn ZcTarget>, Vec<(u64, u16, i32)>)> = Vec::new();
+        type Acks = Vec<(u64, u16, i32)>;
+        let mut batches: Vec<(Arc<dyn ZcTarget>, Acks)> = Vec::new();
         for (slot, tag, res) in std::mem::take(&mut self.owed) {
             let Some(q) = self.queues[slot as usize].as_ref() else { continue };
             match batches.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &q.target)) {

@@ -296,35 +296,28 @@ impl WriteCache<Active> {
     /// which appends its WAL entry first and then calls this, is covered like any FLUSH by the flush that began after its append.
     #[instrument(skip(self))]
     pub fn flush(&self) -> Result<(), CacheError> {
-        use glidefs_kernels::durability::{Group, group_need, group_verdict};
+        use glidefs_kernels::durability::Group;
         let g = &self.inner.flush_group;
         let mut st = g.lock();
-        let need = group_need(st.started);
+        let need = st.arrive();
         loop {
-            match group_verdict(need, st.running, st.ok_hi, st.failed_hi) {
+            match st.verdict(need) {
                 Group::Done => return Ok(()),
                 Group::Failed => {
                     return Err(CacheError::Io(std::io::Error::other("the flush that covered this write failed")));
                 }
                 Group::Wait => self.inner.flush_group_cv.wait(&mut st),
                 Group::Lead => {
-                    st.started += 1;
-                    st.running = true;
-                    let id = st.started;
-                    drop(st);
-                    // A panic must not leave `running` set: every waiter would wait for a flush that never ends.
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.flush_once()));
-                    let ok = matches!(r, Ok(Ok(())));
-                    let mut st = g.lock();
-                    st.running = false;
-                    if ok {
-                        st.ok_hi = st.ok_hi.max(id);
-                    } else {
-                        st.failed_hi = st.failed_hi.max(id);
+                    // `Lead` means none runs, so the kernel starts one.
+                    if st.start().is_none() {
+                        continue;
                     }
                     drop(st);
+                    // A panic must not leave a flush running: every waiter would wait for one that never ends.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.flush_once()));
+                    g.lock().end(matches!(r, Ok(Ok(()))));
                     self.inner.flush_group_cv.notify_all();
-                    // The leader's need is at most `id`, and flushes run one at a time: its answer is this flush's.
+                    // The leader's need is at most its flush's number, and flushes run one at a time: its answer is this flush's.
                     return r.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
                 }
             }
