@@ -423,7 +423,7 @@ async fn reconcile_layers(
                 delta.deleted_layers.push(digest.clone());
             }
             // Only the owner removes a claim.
-            if own_claim && gc_liveness::claim_removable(token, token) {
+            if own_claim && gc_liveness::claim_removable(token, token, false) {
                 let _ = object_store.delete(&claim_path).await;
             }
         } else if !state.dead_layers.contains_key(&digest) {
@@ -2348,9 +2348,10 @@ mod tests {
         assert_eq!(delete_decision(true, false, true, false, true), Release, "a manifest");
         assert_eq!(delete_decision(true, false, false, true, true), Release, "a snapshot");
         assert_eq!(delete_decision(true, false, false, false, false), Release, "an unreadable root");
-        assert!(claim_removable(2, 2));
-        assert!(!claim_removable(1, 2), "a newer collector does not drop an older collector's claim");
-        assert!(!claim_removable(2, 1));
+        assert!(claim_removable(2, 2, false));
+        assert!(!claim_removable(1, 2, false), "a newer collector does not drop an older collector's claim");
+        assert!(!claim_removable(1, 2, true), "not even after its own delete: a paused collector still holds an unchecked delete");
+        assert!(!claim_removable(2, 1, false));
     }
 
     /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; red under `mut_never_claims`.

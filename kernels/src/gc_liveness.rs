@@ -24,9 +24,10 @@
 //!   the version it read ([`fork_verdict`]), else rolls the child back. Snapshots scanned first, manifests last.
 //! * **Fail closed.** A root that cannot be read makes the scan incomplete: nothing is deleted.
 //!
-//! * [`thm_g_no_named_pack_is_deleted`]: along every sequence of events of two collectors interleaved arbitrarily (any number by
-//!   symmetry: claims are per collector), writers, fences, forks, snapshot and manifest drops and crashes, every pack a manifest, a
-//!   snapshot, a committed fork child or an in-flight publish names is in the store.
+//! * [`thm_g_no_named_pack_is_deleted`]: along every sequence of events of ANY number of collectors (`PS::cols`, a map from token to pass)
+//!   interleaved arbitrarily, with writers, fences, forks, snapshot and manifest drops and crashes, and with a collector's decision to
+//!   delete and its DELETE two separate events, every pack a manifest, a snapshot, a committed fork child or an in-flight publish names is
+//!   in the store.
 //! * Liveness (leaks are in scope): a marker whose holder is superseded or gone is reclaimed ([`lemma_every_marker_is_eventually_removed`]);
 //!   a pack no root names with no blocking marker is deleted within two passes
 //!   ([`lemma_an_unnamed_pack_is_reclaimed_within_two_passes`], under `grace_fairness`); a claim a crashed collector left retires its pack
@@ -34,7 +35,8 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_g1_today` (a writer uses a claimed key),
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
-//! drops an older collector's claim), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
+//! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
+//! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
 //! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`.
 
 #[cfg(verus_only)]
@@ -206,15 +208,20 @@ pub fn delete_decision(claimed: bool, blocking: bool, in_manifest: bool, in_snap
 }
 
 /// Whether the collector with token `who` may remove the claim owned by token `owner`: only its owner (after its delete or on abandon).
-pub open spec fn claim_removable_spec(owner: int, who: int) -> bool {
+/// `after_own_delete`: `who` has itself deleted the pack under its own claim. The mutants: `mut_drops_older_claim` lets any newer collector
+/// drop an older collector's claim; `mut_clears_stale_claim` lets a newer one do it after its own delete (the rule that was proposed for
+/// reclaiming a crashed collector's claims: unsafe, a paused collector still holds an unchecked decision to delete).
+pub open spec fn claim_removable_spec(owner: int, who: int, after_own_delete: bool) -> bool {
     owner == who || (cfg!(feature = "mut_drops_older_claim") && owner < who)
+        || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
 }
 
-pub fn claim_removable(owner: u64, who: u64) -> (r: bool)
+pub fn claim_removable(owner: u64, who: u64, after_own_delete: bool) -> (r: bool)
     ensures
-        r == claim_removable_spec(owner as int, who as int),
+        r == claim_removable_spec(owner as int, who as int, after_own_delete),
 {
     owner == who || (cfg!(feature = "mut_drops_older_claim") && owner < who)
+        || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
 }
 
 /// A kept pack's dead mark is void: any root (manifest or snapshot) that names it restarts its grace.
@@ -323,6 +330,8 @@ pub enum Gp {
     Claimed,
     /// Scanning (after the marker listing): the class scanned last.
     Scan(Option<Root>),
+    /// The decision is Delete; the DELETE is not yet issued.
+    Pending,
     /// The pack is deleted, the own claim not yet dropped.
     Deleted,
 }
@@ -334,20 +343,6 @@ pub enum Ph {
     Pub,
     Rel,
     Dm,
-}
-
-/// A collector: A (token 1) or B (token 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Who {
-    A,
-    B,
-}
-
-pub open spec fn id(w: Who) -> int {
-    match w {
-        Who::A => 1int,
-        Who::B => 2int,
-    }
 }
 
 /// One collector's pass and its own claim on the pack key.
@@ -381,8 +376,8 @@ pub struct PS {
     pub rl: int,
     pub dm: int,
     pub rm: int,
-    pub a: Col,
-    pub b: Col,
+    /// Every collector's pass, by token (any number; a token with no entry is a collector not yet started).
+    pub cols: Map<int, Col>,
 }
 
 pub enum Ev {
@@ -401,14 +396,16 @@ pub enum Ev {
     ForkPut,
     ForkRecheck,
     ChildDrop,
-    GClaim { w: Who },
-    GList { w: Who },
-    GObs { w: Who, readable: bool },
-    GFinal { w: Who },
-    GClear { w: Who },
-    GCrash { w: Who },
+    GClaim { w: int },
+    GList { w: int },
+    GObs { w: int, readable: bool },
+    GFinal { w: int },
+    /// The decided delete is carried out (no look at anything since the decision).
+    GDelete { w: int },
+    GClear { w: int },
+    GCrash { w: int },
     /// Collector `w` tries to remove `victim`'s claim.
-    GDrop { w: Who, victim: Who },
+    GDrop { w: int, victim: int },
 }
 
 pub open spec fn new_col() -> Col {
@@ -432,27 +429,25 @@ pub open spec fn init_state(src_snap: bool) -> PS {
         rl: 0,
         dm: 0,
         rm: 0,
-        a: new_col(),
-        b: new_col(),
+        cols: Map::empty(),
     }
 }
 
-pub open spec fn col(s: PS, w: Who) -> Col {
-    match w {
-        Who::A => s.a,
-        Who::B => s.b,
+pub open spec fn col(s: PS, w: int) -> Col {
+    if s.cols.dom().contains(w) {
+        s.cols[w]
+    } else {
+        new_col()
     }
 }
 
-pub open spec fn with_col(s: PS, w: Who, c: Col) -> PS {
-    match w {
-        Who::A => PS { a: c, ..s },
-        Who::B => PS { b: c, ..s },
-    }
+pub open spec fn with_col(s: PS, w: int, c: Col) -> PS {
+    PS { cols: s.cols.insert(w, c), ..s }
 }
 
+/// Some collector's claim stands on the pack key.
 pub open spec fn any_claim(s: PS) -> bool {
-    s.a.claim || s.b.claim
+    exists|w: int| #[trigger] col(s, w).claim
 }
 
 pub open spec fn count(s: PS, from: Ph) -> int {
@@ -567,23 +562,29 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             Gp::Scan(prev) => if scan_after_spec(prev) == None::<Root> {
                 let c = col(s, w);
                 match delete_decision_spec(c.claim, c.blk, c.om, c.os, c.complete) {
-                    FinalAction::Delete => PS { exists: false, ..with_col(s, w, Col { gp: Gp::Deleted, ..c }) },
-                    FinalAction::Release => with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(id(w), id(w)) && c.claim, ..c }),
+                    FinalAction::Delete => with_col(s, w, Col { gp: Gp::Pending, ..c }),
+                    FinalAction::Release => with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(w, w, false) && c.claim, ..c }),
                 }
             } else {
                 s
             },
             _ => s,
         },
+        Ev::GDelete { w } => if col(s, w).gp == Gp::Pending {
+            PS { exists: false, ..with_col(s, w, Col { gp: Gp::Deleted, ..col(s, w) }) }
+        } else {
+            s
+        },
         Ev::GClear { w } => if col(s, w).gp == Gp::Deleted {
-            with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(id(w), id(w)) && col(s, w).claim, ..col(s, w) })
+            with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(w, w, false) && col(s, w).claim, ..col(s, w) })
         } else {
             s
         },
         // The collector dies: its claim stays.
         Ev::GCrash { w } => with_col(s, w, Col { gp: Gp::Idle, ..col(s, w) }),
         // An owner drops its own claim only outside its pass (after its delete, or on abandon): its own code never drops it mid-pass.
-        Ev::GDrop { w, victim } => if col(s, victim).claim && claim_removable_spec(id(victim), id(w)) && (id(w) != id(victim) || !pass(col(s, victim))) {
+        // `after_own_delete`: the dropper has itself deleted this pack under its own claim.
+        Ev::GDrop { w, victim } => if col(s, victim).claim && claim_removable_spec(victim, w, col(s, w).gp == Gp::Deleted) && (w != victim || !pass(col(s, victim))) {
             with_col(s, victim, Col { claim: false, ..col(s, victim) })
         } else {
             s
@@ -600,6 +601,7 @@ pub open spec fn pass(c: Col) -> bool {
     match c.gp {
         Gp::Claimed => true,
         Gp::Scan(_) => true,
+        Gp::Pending => true,
         _ => false,
     }
 }
@@ -634,6 +636,8 @@ pub open spec fn col_inv(s: PS, c: Col) -> bool {
     && (scanned_manifests(c) && c.complete && !c.om ==> !(s.src && !s.src_snap))
     && (scanned_manifests(c) && c.complete && !c.om && !c.os ==> !s.child)
     && (scanned_manifests(c) && c.complete && !c.om && !c.blk ==> !s.mnf)
+    // The decision to delete, once taken, stays safe to carry out: nothing names the pack, nothing is in flight, and nothing can start.
+    && (c.gp == Gp::Pending ==> !s.mnf && !s.child && !s.src && !s.snp && s.pb == 0 && c.claim)
 }
 
 pub open spec fn inv(s: PS) -> bool {
@@ -642,8 +646,7 @@ pub open spec fn inv(s: PS) -> bool {
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
     && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
-    && col_inv(s, s.a)
-    && col_inv(s, s.b)
+    && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
 }
 
 pub open spec fn run(s: PS, t: Seq<Ev>) -> PS
@@ -662,6 +665,9 @@ proof fn ev_wmark(s: PS)
     ensures
         inv(step(s, Ev::WMark)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WMark), col(step(s, Ev::WMark), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_wcheck(s: PS, large: bool)
@@ -670,6 +676,9 @@ proof fn ev_wcheck(s: PS, large: bool)
     ensures
         inv(step(s, Ev::WCheck { large })),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WCheck { large }), col(step(s, Ev::WCheck { large }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_wpublish(s: PS)
@@ -678,6 +687,9 @@ proof fn ev_wpublish(s: PS)
     ensures
         inv(step(s, Ev::WPublish)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WPublish), col(step(s, Ev::WPublish), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_wrelease(s: PS)
@@ -686,6 +698,9 @@ proof fn ev_wrelease(s: PS)
     ensures
         inv(step(s, Ev::WRelease)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WRelease), col(step(s, Ev::WRelease), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_wabandon(s: PS, from: Ph)
@@ -694,6 +709,9 @@ proof fn ev_wabandon(s: PS, from: Ph)
     ensures
         inv(step(s, Ev::WAbandon { from })),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WAbandon { from }), col(step(s, Ev::WAbandon { from }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64))
@@ -702,6 +720,9 @@ proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: bool, token:
     ensures
         inv(step(s, Ev::WFence { from, stamp, def, token })),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token }), col(step(s, Ev::WFence { from, stamp, def, token }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_wunname(s: PS)
@@ -710,6 +731,9 @@ proof fn ev_wunname(s: PS)
     ensures
         inv(step(s, Ev::WUnname)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WUnname), col(step(s, Ev::WUnname), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_srcdrop(s: PS)
@@ -718,6 +742,9 @@ proof fn ev_srcdrop(s: PS)
     ensures
         inv(step(s, Ev::SrcDrop)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::SrcDrop), col(step(s, Ev::SrcDrop), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_srcrewrite(s: PS, keep: bool)
@@ -726,6 +753,9 @@ proof fn ev_srcrewrite(s: PS, keep: bool)
     ensures
         inv(step(s, Ev::SrcRewrite { keep })),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::SrcRewrite { keep }), col(step(s, Ev::SrcRewrite { keep }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_snapdrop(s: PS)
@@ -734,6 +764,9 @@ proof fn ev_snapdrop(s: PS)
     ensures
         inv(step(s, Ev::SnapDrop)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::SnapDrop), col(step(s, Ev::SnapDrop), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_forkread(s: PS)
@@ -742,6 +775,9 @@ proof fn ev_forkread(s: PS)
     ensures
         inv(step(s, Ev::ForkRead)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ForkRead), col(step(s, Ev::ForkRead), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_forkput(s: PS)
@@ -750,6 +786,9 @@ proof fn ev_forkput(s: PS)
     ensures
         inv(step(s, Ev::ForkPut)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ForkPut), col(step(s, Ev::ForkPut), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_forkrecheck(s: PS)
@@ -758,6 +797,9 @@ proof fn ev_forkrecheck(s: PS)
     ensures
         inv(step(s, Ev::ForkRecheck)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ForkRecheck), col(step(s, Ev::ForkRecheck), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
 proof fn ev_childdrop(s: PS)
@@ -766,62 +808,143 @@ proof fn ev_childdrop(s: PS)
     ensures
         inv(step(s, Ev::ChildDrop)),
 {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::ChildDrop), col(step(s, Ev::ChildDrop), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
 }
 
-proof fn ev_gclaim(s: PS, w: Who)
+proof fn ev_gclaim(s: PS, w: int)
     requires
         inv(s),
     ensures
         inv(step(s, Ev::GClaim { w })),
 {
+    let s2 = step(s, Ev::GClaim { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
 }
 
-proof fn ev_glist(s: PS, w: Who)
+proof fn ev_glist(s: PS, w: int)
     requires
         inv(s),
     ensures
         inv(step(s, Ev::GList { w })),
 {
+    let s2 = step(s, Ev::GList { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
 }
 
-proof fn ev_gobs(s: PS, w: Who, readable: bool)
+proof fn ev_gobs(s: PS, w: int, readable: bool)
     requires
         inv(s),
     ensures
         inv(step(s, Ev::GObs { w, readable })),
 {
+    let s2 = step(s, Ev::GObs { w, readable });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
 }
 
-proof fn ev_gfinal(s: PS, w: Who)
+proof fn ev_gfinal(s: PS, w: int)
     requires
         inv(s),
     ensures
         inv(step(s, Ev::GFinal { w })),
 {
+    let s2 = step(s, Ev::GFinal { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
 }
 
-proof fn ev_gclear(s: PS, w: Who)
+proof fn ev_gdelete(s: PS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::GDelete { w })),
+{
+    let s2 = step(s, Ev::GDelete { w });
+    if col(s, w).gp == Gp::Pending {
+        assert(col_inv(s, col(s, w)));
+        assert(!s.mnf && !s.child && !s.src && !s.snp && s.pb == 0);
+        assert(no_named_pack_missing(s2));
+    }
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
+}
+
+proof fn ev_gclear(s: PS, w: int)
     requires
         inv(s),
     ensures
         inv(step(s, Ev::GClear { w })),
 {
+    let s2 = step(s, Ev::GClear { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
 }
 
-proof fn ev_gcrash(s: PS, w: Who)
+proof fn ev_gcrash(s: PS, w: int)
     requires
         inv(s),
     ensures
         inv(step(s, Ev::GCrash { w })),
 {
+    let s2 = step(s, Ev::GCrash { w });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != w {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
 }
 
-proof fn ev_gdrop(s: PS, w: Who, victim: Who)
+proof fn ev_gdrop(s: PS, w: int, victim: int)
     requires
         inv(s),
     ensures
         inv(step(s, Ev::GDrop { w, victim })),
 {
+    let s2 = step(s, Ev::GDrop { w, victim });
+    assert forall|w2: int| #[trigger] col_inv(s2, col(s2, w2)) by {
+        assert(col_inv(s, col(s, w2)));
+        assert(col_inv(s, col(s, victim)));
+        assert(col_inv(s, col(s, w)));
+        if w2 != victim {
+            assert(col(s2, w2) == col(s, w2));
+        }
+    }
 }
 
 pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
@@ -849,6 +972,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
         Ev::GList { w } => ev_glist(s, w),
         Ev::GObs { w, readable } => ev_gobs(s, w, readable),
         Ev::GFinal { w } => ev_gfinal(s, w),
+        Ev::GDelete { w } => ev_gdelete(s, w),
         Ev::GClear { w } => ev_gclear(s, w),
         Ev::GCrash { w } => ev_gcrash(s, w),
         Ev::GDrop { w, victim } => ev_gdrop(s, w, victim),
@@ -965,7 +1089,7 @@ pub proof fn lemma_a_clean_claim_deletes()
 }
 
 /// A claim another collector left (crashed, slow, anything) never stops a collector from claiming: its claim is its own key.
-pub proof fn lemma_a_collector_claims_whatever_claims_stand(s: PS, w: Who)
+pub proof fn lemma_a_collector_claims_whatever_claims_stand(s: PS, w: int)
     requires
         col(s, w).gp == Gp::Idle,
         s.exists,
@@ -977,7 +1101,18 @@ pub proof fn lemma_a_collector_claims_whatever_claims_stand(s: PS, w: Who)
 /// Liveness partner of a claim's removal: only its owner removes it, and the owner always may.
 pub proof fn lemma_an_owner_may_remove_its_claim(owner: int)
     ensures
-        claim_removable_spec(owner, owner),
+        claim_removable_spec(owner, owner, false),
+{
+}
+
+/// The leak a crash costs, and no more: a collector that dies keeps its claims (each a small object, one per pack of that pass; they retire
+/// the keys for writers and block no collector). Nobody else clears them: the proposed rule (the current lease holder clears a superseded
+/// token's claim after its own delete) is `mut_clears_stale_claim`, and the proof is red on it: a collector paused after its decision
+/// still holds an unchecked delete, and the cleared key is revived under it.
+pub proof fn lemma_a_crash_leaves_its_claims_and_changes_nothing_else(s: PS, w: int)
+    ensures
+        col(step(s, Ev::GCrash { w }), w).claim == col(s, w).claim,
+        step(s, Ev::GCrash { w }).exists == s.exists,
 {
 }
 
@@ -1008,7 +1143,7 @@ pub open spec fn markers(s: PS) -> int {
 
 /// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
 /// is superseded or gone, becomes reclaimable and the next marker listing removes it.
-pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64), large: bool, w: Who)
+pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64), large: bool, w: int)
     requires
         inv(s),
         writers_finish(s),

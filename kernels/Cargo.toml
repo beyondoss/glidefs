@@ -112,6 +112,8 @@ mut_delete_without_claim = []
 mut_marker_never_reclaimed = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
+# A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
+mut_clears_stale_claim = []
 # The delete ignores a snapshot that names the pack.
 mut_delete_ignores_snapshots = []
 # The collector never claims an unnamed pack: nothing is reclaimed (the liveness mutant).

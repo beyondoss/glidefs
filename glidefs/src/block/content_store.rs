@@ -1376,7 +1376,7 @@ impl ContentStore {
     /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
     /// owner removes a claim.
     pub async fn clear_own_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
-        if !glidefs_kernels::gc_liveness::claim_removable(token, token) {
+        if !glidefs_kernels::gc_liveness::claim_removable(token, token, false) {
             return Ok(());
         }
         match self.object_store.delete(&self.claim_path(chunk_idx, pack_id, token)).await {
