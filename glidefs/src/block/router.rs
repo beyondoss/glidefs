@@ -3030,10 +3030,11 @@ impl ExportRouter {
 
         // Static boot set only: server-side bless never RUNS the untrusted image
         // (no --profile); operators get the profiled boot set via the CLI.
-        let (_pulled, boot_blocks) = pull_image(
+        let (resolved, boot_blocks) = pull_image(
             &registry_client,
             &image,
             &credentials,
+            resolved,
             Arc::clone(&handler),
             ingest_opts,
             Some(crate::oci::pull::BootSet {

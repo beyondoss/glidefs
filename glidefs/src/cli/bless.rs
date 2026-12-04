@@ -396,10 +396,11 @@ pub async fn run_bless_oci(
         profile: profile && !block_capture,
         scratch: bless_scratch_dir(),
     };
-    let (_resolved, mut boot_blocks) = pull_image(
+    let (resolved, mut boot_blocks) = pull_image(
         &registry_client,
         &image,
         &Credentials::Anonymous,
+        resolved,
         Arc::clone(&handler),
         ingest_opts,
         Some(pull_boot),

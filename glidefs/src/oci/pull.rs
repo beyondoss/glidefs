@@ -41,15 +41,24 @@ pub struct BootSet {
     pub scratch: std::path::PathBuf,
 }
 
+///
+/// The caller resolves the tag once and passes the result: its device size, uuid and config come from the same manifest as the bytes written
+/// here. A tag the registry moves in between cannot change what is pulled (layers are fetched by digest).
 pub async fn pull_image(
     client: &oci_registry::RegistryClient,
     image: &Reference,
     auth: &Credentials,
+    resolved: ResolvedImage,
     handler: Arc<BlockHandler>,
     options: IngestOptions,
     boot_set: Option<BootSet>,
 ) -> Result<(ResolvedImage, Vec<u64>), PullError> {
-    let resolved = client.resolve(image, auth).await?;
+    // Today (`pull.rs:52`, `bless.rs:273`, `router.rs:2956`): the tag is resolved again here.
+    #[cfg(feature = "mut_oci1_today")]
+    let resolved = {
+        let _ = resolved;
+        client.resolve(image, auth).await?
+    };
 
     debug!(
         layers = resolved.layers.len(),
@@ -251,5 +260,63 @@ mod tests {
             .expect_err("corrupt gzip should error");
         // Not our bomb error — should be an underlying decode error.
         assert!(!err.to_string().contains("possible decompression bomb"));
+    }
+
+    /// OCI-1 (`mut_oci1_today`): a pull uses the manifest it was given and does not resolve the tag again (the registry here is unreachable,
+    /// so a second resolve is an error).
+    #[tokio::test]
+    async fn a_pull_uses_the_manifest_it_was_given() {
+        use crate::block::cache::SimpleBlockCache;
+        use crate::block::content_store::ContentStore;
+        use crate::block::metrics::ExportMetrics;
+        use crate::block::pack::DEFAULT_FLUSH_THRESHOLD;
+        use crate::block::pack_index_cache::PackIndexCache;
+        use crate::block::volume_manifest::VolumeManifest;
+        use crate::block::write_cache::{WriteCache, WriteCacheConfig};
+        use std::sync::atomic::AtomicU64;
+
+        let device_size = 64 * 1024 * 1024;
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, 4096)));
+        let cache = WriteCache::open(WriteCacheConfig {
+            cache_dir: temp_dir.path().to_path_buf(),
+            device_name: "pull-test".to_string(),
+            device_size,
+            block_size: 4096,
+            wal_sync: false,
+        })
+        .unwrap()
+        .skip_recovery_for_test();
+        let handler = Arc::new(BlockHandler::new(
+            Arc::new(cache),
+            content_store,
+            clean_cache,
+            pack_index_cache,
+            volume_manifest,
+            device_size,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(tokio::sync::Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        ));
+        let client = oci_registry::RegistryClient::new();
+        let image: Reference = "127.0.0.1:1/never/there:tag".parse().unwrap();
+        let resolved = ResolvedImage {
+            manifest: Default::default(),
+            manifest_digest: "sha256:given".to_string(),
+            config: b"{}".to_vec(),
+            layers: vec![],
+        };
+        match pull_image(&client, &image, &Credentials::Anonymous, resolved, handler, IngestOptions::default(), None).await {
+            Ok((r, _)) => assert_eq!(r.manifest_digest, "sha256:given"),
+            Err(PullError::Registry(e)) => panic!("the tag was resolved again: {e}"),
+            Err(_) => {}
+        }
     }
 }

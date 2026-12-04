@@ -19,6 +19,8 @@ mut_list_ignores_owner = ["glidefs-kernels/mut_list_ignores_owner"]
 mut_oci6_today = ["glidefs-kernels/mut_oci6_today"]
 mut_oci7_today = ["glidefs-kernels/mut_oci7_today"]
 mut_oci5_today = ["glidefs-kernels/mut_oci5_today"]
+# OCI-1: `pull_image` resolves the tag again (today): the test `a_pull_uses_the_manifest_it_was_given` fails.
+mut_oci1_today = []
 mut_attach_stamp_unconditional = ["glidefs-kernels/mut_attach_stamp_unconditional"]
 mut_count_by_deltas = ["glidefs-kernels/mut_count_by_deltas"]
 mut_move_forgets_syncing = ["glidefs-kernels/mut_move_forgets_syncing"]
