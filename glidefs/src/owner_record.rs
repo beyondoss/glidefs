@@ -91,11 +91,3 @@ pub fn bless_records(db_path: &str, name: &str) -> String {
     format!("{}/bless-owners/{}", db_path.trim_end_matches('/'), name)
 }
 
-/// A bless starts: its token (a counter per name, so a later bless holds a higher one) and its record, `held`. Everything it writes before
-/// its publish carries the token; the publish is preceded by [`commit`].
-pub async fn begin_bless(store: &Arc<dyn ObjectStore>, db_path: &str, name: &str) -> Result<(u64, ObjectPath)> {
-    let token = crate::cli::gc::acquire_lease(store, &format!("{}/bless-lease/bases/{}", db_path.trim_end_matches('/'), name)).await?;
-    let key = record_key(&bless_records(db_path, name), token);
-    start(store, &key).await?;
-    Ok((token, key))
-}
