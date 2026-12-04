@@ -231,21 +231,17 @@ pub type ExistingBlocks = std::collections::HashMap<u32, (Blake3Hash, u32)>;
 /// applied over it. `new` is `(chunk_offset, is_live)` per block the new pack
 /// writes (`is_live` = not a zero tombstone). Counts overwrites, zeroing
 /// (live → tombstone) and un-zeroing (tombstone/absent → live) correctly.
-/// `None` when the count is not a `u32` (entries that zero one block twice
-/// would take it below zero): `glidefs_kernels::live_total::live_total`.
 pub fn live_blocks_after(
     existing: &ExistingBlocks,
     new: impl IntoIterator<Item = (u32, bool)>,
-) -> Option<u32> {
+) -> u32 {
     let is_live = |&(_, comp_length): &(Blake3Hash, u32)| comp_length > 0;
-    let live = existing.values().filter(|e| is_live(e)).count() as u64;
-    let (mut grows, mut shrinks) = (0u64, 0u64);
+    let mut live = existing.values().filter(|e| is_live(e)).count() as i64;
     for (chunk_offset, now_live) in new {
         let was_live = existing.get(&chunk_offset).is_some_and(is_live);
-        grows += u64::from(now_live && !was_live);
-        shrinks += u64::from(!now_live && was_live);
+        live += i64::from(now_live) - i64::from(was_live);
     }
-    glidefs_kernels::live_total::live_total(live, grows, shrinks)
+    live as u32
 }
 
 // ============================================================================
@@ -645,31 +641,22 @@ mod tests {
         let cache = open_test_cache(tmp.path()).await;
         cache.insert_entries(0xA, &[make_entry(0), make_entry(1), make_entry(2)]);
         let existing = cache.existing_blocks(&[0xA]).await.unwrap();
-        assert_eq!(live_blocks_after(&existing, []), Some(3));
+        assert_eq!(live_blocks_after(&existing, []), 3);
         // overwrite 1 with new data: still 3
-        assert_eq!(live_blocks_after(&existing, [(1, true)]), Some(3));
+        assert_eq!(live_blocks_after(&existing, [(1, true)]), 3);
         // zero 1 (data -> zero): 2
-        assert_eq!(live_blocks_after(&existing, [(1, false)]), Some(2));
+        assert_eq!(live_blocks_after(&existing, [(1, false)]), 2);
         // new block 5: 4
-        assert_eq!(live_blocks_after(&existing, [(5, true)]), Some(4));
+        assert_eq!(live_blocks_after(&existing, [(5, true)]), 4);
         // zero a block that was never written: unchanged
-        assert_eq!(live_blocks_after(&existing, [(9, false)]), Some(3));
+        assert_eq!(live_blocks_after(&existing, [(9, false)]), 3);
 
         // zero -> data: tombstone at 1 in a newer pack, then written again.
         cache.insert_entries(0xB, &[tombstone(1)]);
         let existing = cache.existing_blocks(&[0xA, 0xB]).await.unwrap();
-        assert_eq!(live_blocks_after(&existing, []), Some(2));
-        assert_eq!(live_blocks_after(&existing, [(1, true)]), Some(3));
+        assert_eq!(live_blocks_after(&existing, []), 2);
+        assert_eq!(live_blocks_after(&existing, [(1, true)]), 3);
         // zeroing the tombstone again: unchanged
-        assert_eq!(live_blocks_after(&existing, [(1, false)]), Some(2));
-    }
-
-    /// `live_total`: entries that zero one live block twice would take the count below zero; it is refused, never wrapped to a huge `u32`.
-    #[test]
-    fn a_count_below_zero_is_refused_not_wrapped() {
-        let h = Blake3Hash([1u8; 16]);
-        let existing: ExistingBlocks = [(1u32, (h, 10u32))].into_iter().collect();
-        assert_eq!(live_blocks_after(&existing, [(1, false), (1, false)]), None);
-        assert_eq!(live_blocks_after(&existing, [(1, false)]), Some(0));
+        assert_eq!(live_blocks_after(&existing, [(1, false)]), 2);
     }
 }

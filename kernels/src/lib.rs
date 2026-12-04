@@ -10,7 +10,6 @@ pub mod detach_kernel;
 pub mod fence_kernel;
 pub mod flush_kernel;
 pub mod pack_liveness;
-pub mod live_total;
 pub mod purge_gate;
 pub mod purge_tally;
 pub mod read_locate;

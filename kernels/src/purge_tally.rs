@@ -241,4 +241,48 @@ pub proof fn thm_a_clean_retry_completes(items: Seq<Item>)
     assert(tally_of(Seq::<Item>::empty()) == empty_spec());
 }
 
+/// A key under a purge's two listing prefixes.
+pub open spec fn listed(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, key: Seq<u8>) -> bool {
+    ||| exists|rest: Seq<u8>| key == #[trigger] crate::purge_gate::snapshots_key(db, pool, name, rest)
+    ||| exists|rest: Seq<u8>| key == #[trigger] crate::purge_gate::owner_marker_key(db, pool, name, rest)
+}
+
+/// What a purge makes of a listed key after the delete: the gate refuses a pack's key (`purge_gate::not_a_pack`), else the delete's result.
+pub open spec fn item_spec(db: Seq<u8>, key: Seq<u8>, deleted_ok: bool) -> Item {
+    if crate::purge_gate::is_pack(db, key) {
+        Item::Refused
+    } else if deleted_ok {
+        Item::Gone
+    } else {
+        Item::DeleteFailed
+    }
+}
+
+/// `Refused` has no exit by retry, so it must be unreachable for the keys a purge lists. A purge lists `{db}/exports/{pool}/snapshots/{name}/`
+/// and `{db}/exports/{pool}/snapshot-owners/{name}/` (`ContentStore::delete_all_snapshots`; `pool` is one segment, enforced where an export
+/// is created, `name` by `validate_export_name`). Every key under them is some `snapshots_key` or `owner_marker_key`, which is no pack's key
+/// (`purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`). So a pass over such keys whose listing and deletes all succeed is `Done`, with
+/// no axiom beyond `E-s3-available` (the faults clear).
+pub proof fn thm_a_retry_over_listed_keys_completes(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, keys: Seq<Seq<u8>>)
+    requires
+        crate::purge_gate::no_slash(pool),
+        crate::purge_gate::no_slash(name),
+        forall|i: int| 0 <= i < keys.len() ==> #[trigger] listed(db, pool, name, keys[i]),
+    ensures
+        verdict_spec(tally_of(Seq::new(keys.len(), |i: int| item_spec(db, keys[i], true)))) is Done,
+{
+    let items = Seq::new(keys.len(), |i: int| item_spec(db, keys[i], true));
+    assert forall|k: int| 0 <= k < items.len() implies #[trigger] items[k] == Item::Gone by {
+        assert(listed(db, pool, name, keys[k]));
+        if exists|rest: Seq<u8>| keys[k] == #[trigger] crate::purge_gate::snapshots_key(db, pool, name, rest) {
+            let rest = choose|rest: Seq<u8>| keys[k] == #[trigger] crate::purge_gate::snapshots_key(db, pool, name, rest);
+            crate::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs(db, pool, name, rest, rest);
+        } else {
+            let rest = choose|rest: Seq<u8>| keys[k] == #[trigger] crate::purge_gate::owner_marker_key(db, pool, name, rest);
+            crate::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs(db, pool, name, rest, rest);
+        }
+    }
+    thm_a_clean_retry_completes(items);
+}
+
 } // verus!

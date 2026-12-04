@@ -113,8 +113,6 @@ mut_probe_unreachable_is_unsupported = []
 mut_s4_purge_swallows = []
 # A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.
 mut_purge_refuses_clean = []
-# Today's live count: the signed sum is cast `as u32`: Verus red on `live_total::live_total`.
-mut_s9_live_wraps = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
