@@ -4093,18 +4093,22 @@ async fn test_checkpoint_truncates_wal_under_sustained_writes() {
     for round in 0..5usize {
         let (mut events, proceed) = gated(&cache, &[FlushStep::CheckpointAfterSnapshot]);
         cache.write(((round * 2) * CK_BS) as u64, &vec![1; CK_BS]).unwrap();
-        let ck = tokio::spawn({
+        let mut ck = tokio::spawn({
             let cache = Arc::clone(&cache);
             async move { cache.checkpoint().await }
         });
         // Every optimistic checkpoint is interrupted by a fresh dirtying write.
-        // Once the exclusive path runs there is no gate (it holds the guard).
-        let got = tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await;
-        if got.is_ok() {
-            cache.write(((round * 2 + 1) * CK_BS) as u64, &vec![2; CK_BS]).unwrap();
-            proceed.send(()).unwrap();
+        // Once the exclusive path runs there is no gate (it holds the guard), so
+        // the checkpoint finishes without reaching it. Wait on whichever comes
+        // first, never on a clock: a slow data sync must not strand it at the gate.
+        tokio::select! {
+            Some(_) = events.recv() => {
+                cache.write(((round * 2 + 1) * CK_BS) as u64, &vec![2; CK_BS]).unwrap();
+                proceed.send(()).unwrap();
+                ck.await.unwrap().unwrap();
+            }
+            r = &mut ck => r.unwrap().unwrap(),
         }
-        ck.await.unwrap().unwrap();
     }
     assert!(
         wal_len() <= (crate::block::wal::WAL_HEADER_BYTES + crate::block::wal::WAL_RECORD_BYTES * 4) as u64,
