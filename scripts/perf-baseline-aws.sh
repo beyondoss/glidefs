@@ -33,7 +33,7 @@ S9=${SHA:0:9}; SHAB=""; PREFIX=perf-baseline
 if [ -n "$REFB" ]; then SHAB=$(git -C "$REPO" rev-parse --verify "$REFB^{commit}") || exit 2; S9=${S9}-${SHAB:0:9}; PREFIX=perf-ab; fi
 mkdir -p "$OUT_DIR"
 WORK=$(mktemp -d "$HOME/.cache/tmp/perf-aws.XXXXXX")
-RUN="pgfs-perf-$S9-$(date +%d%H%M)"
+RUN="pgfs-perf-${SHAB:+ab-}${SHA:0:9}-$(date +%d%H%M)"
 LOGS=$OUT_DIR/$PREFIX-$S9.logs; rm -rf "$LOGS"; mkdir -p "$LOGS"
 export PROOF_SHARED_VPC=${PROOF_SHARED_VPC-build} PROOF_RUN=$RUN PROOF_NODES=1 PROOF_INSTANCE_TYPES=$TYPE PROOF_TTL_MINUTES=${TTL:-240} PROOF_MARKET=spot
 export AWS_DEFAULT_REGION=us-west-2 AWS_REGION=us-west-2
