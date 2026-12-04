@@ -199,7 +199,7 @@ async fn create_test_cache(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,

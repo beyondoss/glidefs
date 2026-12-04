@@ -1508,9 +1508,9 @@ impl WriteCache<Active> {
 
             // Chunk live-block count after this pack applies: absolute, from the
             // merged view of the existing packs plus this pack's entries (a
-            // zero block is a tombstone, not live). Always exact: the merged
-            // view above is never partial.
-            let live_blocks = existing_blocks.as_ref().map(|existing| {
+            // zero block is a tombstone, not live). Exact or unknown: a count
+            // past u32::MAX (`live_after`) stays unknown for the backfill.
+            let live_blocks = existing_blocks.as_ref().and_then(|existing| {
                 crate::block::pack_index_cache::live_blocks_after(
                     existing,
                     blocks_for_pack.iter().map(|(h, off, _)| (*off, *h != zero_hash)),

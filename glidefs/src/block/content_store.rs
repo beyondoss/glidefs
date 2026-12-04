@@ -633,6 +633,17 @@ impl ContentStore {
         Ok(())
     }
 
+    /// The prefix a purge lists (`purge_tally::purge_prefix`): built only for a base of `{db}/exports/{pool}` with a one-segment pool, so
+    /// every key under it is one the purge gate admits.
+    fn purge_prefix(&self, db: &str, name: &str, owners: bool) -> Result<ObjectPath, ContentStoreError> {
+        let refused = ContentStoreError::PurgeIncomplete("the store's base is not {db}/exports/{pool} for a one-segment pool");
+        let prefix = glidefs_kernels::purge_tally::purge_prefix(db.as_bytes(), self.base_path.as_bytes(), name.as_bytes(), owners)
+            .ok_or(refused)?;
+        let prefix = String::from_utf8(prefix)
+            .map_err(|_| ContentStoreError::PurgeIncomplete("the purge prefix is not text"))?;
+        Ok(ObjectPath::from(prefix))
+    }
+
     /// Delete all snapshot manifests and owner markers for an export (idempotent).
     ///
     /// Streams the S3 list directly into concurrent deletes (`buffer_unordered`) so listing and deletion overlap without materializing the
@@ -642,7 +653,7 @@ impl ContentStore {
     pub async fn delete_all_snapshots(&self, db: &str, name: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let mut tally = tally_empty();
-        let owners = ObjectPath::from(format!("{}/snapshot-owners/{}/", self.base_path, name));
+        let owners = self.purge_prefix(db, name, true)?;
         let mut owner_stream = self.object_store.list(Some(&owners));
         while let Some(entry) = owner_stream.next().await {
             let item = match entry {
@@ -668,8 +679,7 @@ impl ContentStore {
             };
             tally = tally_step(tally, item);
         }
-        let prefix_str = format!("{}/snapshots/{}/", self.base_path, name);
-        let prefix = ObjectPath::from(prefix_str);
+        let prefix = self.purge_prefix(db, name, false)?;
         let store = Arc::clone(&self.object_store);
         let cb = self.circuit_breaker.clone();
         let db = db.to_string();

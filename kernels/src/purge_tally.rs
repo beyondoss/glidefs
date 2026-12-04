@@ -16,6 +16,8 @@
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_s4_purge_swallows` (today: failures are lost, the purge
 //! always reports done), `mut_purge_refuses_clean` (the liveness partner: a pass of only `Gone` items is not done).
 
+#[cfg(verus_only)]
+use crate::purge_gate::{exports_lit, no_slash, owners_word, snapshots_word};
 use vstd::prelude::*;
 
 verus! {
@@ -241,12 +243,6 @@ pub proof fn thm_a_clean_retry_completes(items: Seq<Item>)
     assert(tally_of(Seq::<Item>::empty()) == empty_spec());
 }
 
-/// A key under a purge's two listing prefixes.
-pub open spec fn listed(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, key: Seq<u8>) -> bool {
-    ||| exists|rest: Seq<u8>| key == #[trigger] crate::purge_gate::snapshots_key(db, pool, name, rest)
-    ||| exists|rest: Seq<u8>| key == #[trigger] crate::purge_gate::owner_marker_key(db, pool, name, rest)
-}
-
 /// What a purge makes of a listed key after the delete: the gate refuses a pack's key (`purge_gate::not_a_pack`), else the delete's result.
 pub open spec fn item_spec(db: Seq<u8>, key: Seq<u8>, deleted_ok: bool) -> Item {
     if crate::purge_gate::is_pack(db, key) {
@@ -258,29 +254,213 @@ pub open spec fn item_spec(db: Seq<u8>, key: Seq<u8>, deleted_ok: bool) -> Item 
     }
 }
 
-/// `Refused` has no exit by retry, so it must be unreachable for the keys a purge lists. A purge lists `{db}/exports/{pool}/snapshots/{name}/`
-/// and `{db}/exports/{pool}/snapshot-owners/{name}/` (`ContentStore::delete_all_snapshots`; `pool` is one segment, enforced where an export
-/// is created, `name` by `validate_export_name`). Every key under them is some `snapshots_key` or `owner_marker_key`, which is no pack's key
-/// (`purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`). So a pass over such keys whose listing and deletes all succeed is `Done`, with
-/// no axiom beyond `E-s3-available` (the faults clear).
-pub proof fn thm_a_retry_over_listed_keys_completes(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, keys: Seq<Seq<u8>>)
+/// The prefix a purge lists: `{db}/exports/{pool}/snapshots/{name}/`, or `.../snapshot-owners/{name}/` for owner markers.
+pub open spec fn prefix_spec(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, owners: bool) -> Seq<u8> {
+    db + exports_lit() + pool + (if owners { owners_word() } else { snapshots_word() }) + name + seq![47u8]
+}
+
+proof fn lemma_base_facts(db: Seq<u8>, base: Seq<u8>, pool: Seq<u8>)
     requires
-        crate::purge_gate::no_slash(pool),
-        crate::purge_gate::no_slash(name),
-        forall|i: int| 0 <= i < keys.len() ==> #[trigger] listed(db, pool, name, keys[i]),
+        base == db + exports_lit() + pool,
+    ensures
+        base.len() >= db.len() + 9,
+        base.subrange(0, db.len() as int) =~= db,
+        base.subrange(db.len() as int, db.len() + 9int) =~= exports_lit(),
+        base.skip(db.len() + 9int) =~= pool,
+{
+    assert(exports_lit().len() == 9);
+}
+
+proof fn lemma_base_of_facts(db: Seq<u8>, base: Seq<u8>)
+    requires
+        base.len() >= db.len() + 9,
+        base.subrange(0, db.len() as int) =~= db,
+        base.subrange(db.len() as int, db.len() + 9int) =~= exports_lit(),
+    ensures
+        base =~= db + exports_lit() + base.skip(db.len() + 9int),
+{
+    assert(exports_lit().len() == 9);
+}
+
+fn append(v: &mut Vec<u8>, s: &[u8])
+    ensures
+        final(v)@ == old(v)@ + s@,
+{
+    let ghost before = v@;
+    v.extend_from_slice(s);
+    proof {
+        assert(v@ =~= before + s@);
+    }
+}
+
+/// No byte of `s[from..]` is a slash.
+fn no_slash_from(s: &[u8], from: usize) -> (r: bool)
+    requires
+        from <= s.len(),
+    ensures
+        r == no_slash(s@.skip(from as int)),
+{
+    let mut i = from;
+    while i < s.len()
+        invariant
+            from <= i <= s.len(),
+            forall|k: int| from <= k < i ==> #[trigger] s@[k] != 47u8,
+        decreases s.len() - i,
+    {
+        if s[i] == 47u8 {
+            proof {
+                assert(s@.skip(from as int)[(i - from) as int] == s@[i as int]);
+            }
+            return false;
+        }
+        i += 1;
+    }
+    proof {
+        assert forall|k: int| 0 <= k < s@.skip(from as int).len() implies #[trigger] s@.skip(from as int)[k] != 47u8 by {
+            assert(s@.skip(from as int)[k] == s@[from as int + k]);
+        }
+    }
+    true
+}
+
+/// The prefix a purge lists, built only for a `base` that is `{db}/exports/{pool}` with a one-segment pool and a one-segment `name`
+/// (`ContentStore`'s base path and `validate_export_name`): `None` otherwise, and the purge fails closed. Every key a listing under the
+/// prefix returns is then a `snapshots_key` or `owner_marker_key` of that pool, which is no pack's key
+/// ([`thm_a_listed_key_is_never_refused`]).
+#[cfg(not(any(feature = "mut_purge_prefix_unchecked", feature = "mut_purge_prefix_refuses_all")))]
+pub fn purge_prefix(db: &[u8], base: &[u8], name: &[u8], owners: bool) -> (r: Option<Vec<u8>>)
+    ensures
+        r is Some ==> exists|pool: Seq<u8>| #![trigger prefix_spec(db@, pool, name@, owners)]
+            no_slash(pool) && no_slash(name@) && base@ == db@ + exports_lit() + pool
+                && r.unwrap()@ == prefix_spec(db@, pool, name@, owners),
+        (exists|pool: Seq<u8>| no_slash(pool) && base@ == db@ + exports_lit() + pool) && no_slash(name@) ==> r is Some,
+{
+    let exports: [u8; 9] = [47u8, 101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 115u8, 47u8];
+    let snapshots: [u8; 11] = [47u8, 115u8, 110u8, 97u8, 112u8, 115u8, 104u8, 111u8, 116u8, 115u8, 47u8];
+    let owner_word: [u8; 17] = [47u8, 115u8, 110u8, 97u8, 112u8, 115u8, 104u8, 111u8, 116u8, 45u8, 111u8, 119u8, 110u8, 101u8, 114u8, 115u8, 47u8];
+    proof {
+        assert(exports@ =~= exports_lit());
+        assert(snapshots@ =~= snapshots_word());
+        assert(owner_word@ =~= owners_word());
+    }
+    if !crate::purge_gate::matches_at(base, 0, db) {
+        proof {
+            assert forall|pool: Seq<u8>| !(no_slash(pool) && base@ == db@ + exports_lit() + pool) by {
+                if no_slash(pool) && base@ == db@ + exports_lit() + pool {
+                    lemma_base_facts(db@, base@, pool);
+                }
+            }
+        }
+        return None;
+    }
+    if !crate::purge_gate::matches_at(base, db.len(), exports.as_slice()) {
+        proof {
+            assert forall|pool: Seq<u8>| !(no_slash(pool) && base@ == db@ + exports_lit() + pool) by {
+                if no_slash(pool) && base@ == db@ + exports_lit() + pool {
+                    lemma_base_facts(db@, base@, pool);
+                }
+            }
+        }
+        return None;
+    }
+    let start = db.len() + 9;
+    proof {
+        lemma_base_of_facts(db@, base@);
+    }
+    if !no_slash_from(base, start) {
+        proof {
+            assert forall|pool: Seq<u8>| !(no_slash(pool) && base@ == db@ + exports_lit() + pool) by {
+                if no_slash(pool) && base@ == db@ + exports_lit() + pool {
+                    lemma_base_facts(db@, base@, pool);
+                }
+            }
+        }
+        return None;
+    }
+    if !no_slash_from(name, 0) {
+        proof {
+            assert(name@.skip(0) =~= name@);
+        }
+        return None;
+    }
+    proof {
+        assert(name@.skip(0) =~= name@);
+    }
+    let mut v: Vec<u8> = Vec::new();
+    append(&mut v, base);
+    if owners {
+        append(&mut v, owner_word.as_slice());
+    } else {
+        append(&mut v, snapshots.as_slice());
+    }
+    append(&mut v, name);
+    append(&mut v, &[47u8]);
+    proof {
+        let pool = base@.skip(start as int);
+        assert(base@ =~= db@ + exports_lit() + pool);
+        assert(v@ =~= prefix_spec(db@, pool, name@, owners));
+    }
+    Some(v)
+}
+
+/// Mutations: `mut_purge_prefix_unchecked` admits a pool of several segments (`x/chunks/y` makes the purge's keys a pack's);
+/// `mut_purge_prefix_refuses_all` is the liveness partner: no base is accepted.
+#[cfg(any(feature = "mut_purge_prefix_unchecked", feature = "mut_purge_prefix_refuses_all"))]
+pub fn purge_prefix(db: &[u8], base: &[u8], name: &[u8], owners: bool) -> (r: Option<Vec<u8>>)
+    ensures
+        r is Some ==> exists|pool: Seq<u8>| #![trigger prefix_spec(db@, pool, name@, owners)]
+            no_slash(pool) && no_slash(name@) && base@ == db@ + exports_lit() + pool
+                && r.unwrap()@ == prefix_spec(db@, pool, name@, owners),
+        (exists|pool: Seq<u8>| no_slash(pool) && base@ == db@ + exports_lit() + pool) && no_slash(name@) ==> r is Some,
+{
+    #[cfg(feature = "mut_purge_prefix_refuses_all")]
+    {
+        None
+    }
+    #[cfg(all(feature = "mut_purge_prefix_unchecked", not(feature = "mut_purge_prefix_refuses_all")))]
+    {
+        let mut v: Vec<u8> = Vec::new();
+        append(&mut v, base);
+        append(&mut v, if owners { &[47u8, 115u8, 110u8, 97u8, 112u8, 115u8, 104u8, 111u8, 116u8, 45u8, 111u8, 119u8, 110u8, 101u8, 114u8, 115u8, 47u8][..] } else { &[47u8, 115u8, 110u8, 97u8, 112u8, 115u8, 104u8, 111u8, 116u8, 115u8, 47u8][..] });
+        append(&mut v, name);
+        append(&mut v, &[47u8]);
+        Some(v)
+    }
+}
+
+/// `Refused` has no exit by retry, so it must be unreachable for the keys a purge lists. Every key under a prefix [`purge_prefix`] built
+/// is `prefix + rest`, a `snapshots_key` or `owner_marker_key` of a one-segment pool, which is no pack's key
+/// (`purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`). So a pass over such keys whose listing and deletes all succeed is `Done`,
+/// with no axiom beyond `E-s3-available` (the faults clear).
+pub proof fn thm_a_listed_key_is_never_refused(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, owners: bool, rest: Seq<u8>)
+    requires
+        no_slash(pool),
+        no_slash(name),
+    ensures
+        !crate::purge_gate::is_pack(db, prefix_spec(db, pool, name, owners) + rest),
+{
+    crate::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs(db, pool, name, rest, rest);
+    if owners {
+        assert(prefix_spec(db, pool, name, owners) + rest =~= crate::purge_gate::owner_marker_key(db, pool, name, rest));
+    } else {
+        assert(prefix_spec(db, pool, name, owners) + rest =~= crate::purge_gate::snapshots_key(db, pool, name, rest));
+    }
+}
+
+/// A retried purge completes: a pass over keys listed under a built prefix whose deletes all succeed is `Done`.
+pub proof fn thm_a_retry_over_listed_keys_completes(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, keys: Seq<Seq<u8>>, owners: Seq<bool>, rests: Seq<Seq<u8>>)
+    requires
+        no_slash(pool),
+        no_slash(name),
+        keys.len() == owners.len(),
+        keys.len() == rests.len(),
+        forall|i: int| 0 <= i < keys.len() ==> #[trigger] keys[i] == prefix_spec(db, pool, name, owners[i]) + rests[i],
     ensures
         verdict_spec(tally_of(Seq::new(keys.len(), |i: int| item_spec(db, keys[i], true)))) is Done,
 {
     let items = Seq::new(keys.len(), |i: int| item_spec(db, keys[i], true));
     assert forall|k: int| 0 <= k < items.len() implies #[trigger] items[k] == Item::Gone by {
-        assert(listed(db, pool, name, keys[k]));
-        if exists|rest: Seq<u8>| keys[k] == #[trigger] crate::purge_gate::snapshots_key(db, pool, name, rest) {
-            let rest = choose|rest: Seq<u8>| keys[k] == #[trigger] crate::purge_gate::snapshots_key(db, pool, name, rest);
-            crate::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs(db, pool, name, rest, rest);
-        } else {
-            let rest = choose|rest: Seq<u8>| keys[k] == #[trigger] crate::purge_gate::owner_marker_key(db, pool, name, rest);
-            crate::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs(db, pool, name, rest, rest);
-        }
+        thm_a_listed_key_is_never_refused(db, pool, name, owners[k], rests[k]);
     }
     thm_a_clean_retry_completes(items);
 }
