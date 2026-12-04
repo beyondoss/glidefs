@@ -46,6 +46,10 @@ pub fn drained(claimed: u64, dirty: u64, syncing: u64) -> (done: bool)
     ensures
         done == drained_spec(claimed, dirty, syncing),
 {
+    // `mut_bless_drain_claimed_only`: today's bless loop: a pass that claimed nothing ends the drain, whatever stays dirty or syncing.
+    if cfg!(feature = "mut_bless_drain_claimed_only") {
+        return claimed == 0;
+    }
     // `mut_drained_ignores_syncing`: blocks claimed by a flush and not yet evicted do not hold the drain.
     if cfg!(feature = "mut_drained_ignores_syncing") {
         return claimed == 0 && dirty == 0;

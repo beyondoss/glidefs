@@ -7,6 +7,7 @@ pub mod block_counters;
 pub mod cut_hold;
 pub mod cut_publish;
 pub mod detach_kernel;
+pub mod export_lifecycle;
 pub mod fence_kernel;
 pub mod flush_kernel;
 pub mod pack_liveness;

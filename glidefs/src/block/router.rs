@@ -164,6 +164,15 @@ pub enum RouterError {
         iterations: usize,
     },
 
+    /// A newer fence token owns the volume: a purge or promote carrying this token is refused (409). Retrying with the same token cannot
+    /// succeed.
+    #[error("{op} of '{name}' refused: the volume is owned by a newer token than (generation={generation}, lease_revision={lease_revision}) (fenced)")]
+    Fenced { name: String, op: &'static str, generation: u64, lease_revision: u64 },
+
+    /// The volume's holder token could not be read from the store (503): retry.
+    #[error("{op} of '{name}' refused: the volume's holder token could not be read from the store; retry")]
+    HolderUnreadable { name: String, op: &'static str },
+
     #[error("Shutdown incomplete: {incomplete_count} export(s) with dirty blocks: {details}")]
     ShutdownIncomplete {
         incomplete_count: usize,
@@ -364,6 +373,16 @@ pub struct ExportState {
     /// Background boot-prefetch / live-count backfill task (if spawned). Aborted on teardown
     /// to release Arc references to cache/content_store/etc.
     prefetch_handle: Option<JoinHandle<Result<(), task::Panicked>>>,
+}
+
+/// The exports this node owns a device for, and the recoveries that could not even start: `boot_verdict`'s inputs.
+#[derive(Debug)]
+pub struct LocalExports {
+    pub configs: Vec<ExportConfig>,
+    /// Device maps that were corrupt or unreadable: the set of exports the node owns is unknown.
+    pub map_unreadable: u64,
+    /// Mapped exports whose definition could not be read.
+    pub load_failed: u64,
 }
 
 /// Maximum drain iterations before giving up. Prevents infinite loops when
@@ -1133,6 +1152,24 @@ impl ExportRouter {
         }
     }
 
+    /// The source the volume's definition names, for a durable record of its lineage (a snapshot entry's parent, the `export.json` a resize
+    /// rewrites). A read that failed is refused with its own error, never recorded as "no lineage" (`export_lifecycle::lineage_record`).
+    async fn recorded_source(&self, name: &str) -> Result<Option<String>, RouterError> {
+        use glidefs_kernels::export_lifecycle::{DefRead, Lineage, lineage_record};
+        let read = self.load_export(name).await;
+        let seen = match &read {
+            Ok(Some(c)) if c.source.is_some() => DefRead::Source,
+            Ok(Some(_)) => DefRead::NoSource,
+            Ok(None) => DefRead::Missing,
+            Err(_) => DefRead::Failed,
+        };
+        match (lineage_record(seen), read) {
+            (Lineage::WithSource | Lineage::WithoutSource, Ok(found)) => Ok(found.and_then(|c| c.source)),
+            (_, Err(e)) => Err(e),
+            (Lineage::Refuse, Ok(_)) => Err(RouterError::Manifest(format!("the lineage of '{name}' is unknown"))),
+        }
+    }
+
     /// Resolve a volume's persisted physical location by its stable logical name.
     ///
     /// Reads `export.json` (the name-keyed, prefix-independent index) directly
@@ -1516,60 +1553,69 @@ impl ExportRouter {
     /// else stays dormant in S3 and attaches on demand by name
     /// (`resolve_export` / `PUT /api/exports/{name}`). A fresh node (no maps)
     /// recovers nothing — correct, it attaches by name when a caller asks.
-    pub async fn discover_local_exports(&self) -> Result<Vec<ExportConfig>, RouterError> {
+    pub async fn discover_local_exports(&self) -> Result<LocalExports, RouterError> {
         use futures::stream::{self, StreamExt};
 
         // Union of export names this node has a (ublk or nbd) device for.
         // Values are dev ids we don't need here, so accept any JSON value.
         let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut map_unreadable = 0u64;
         for file in [UBLK_DEVICE_MAP_FILE, NBD_DEVICE_MAP_FILE] {
             let path = self.cache_dir.join(file);
             match std::fs::read_to_string(&path) {
                 Ok(data) => {
                     match serde_json::from_str::<HashMap<String, serde_json::Value>>(&data) {
                         Ok(map) => names.extend(map.into_keys()),
-                        Err(e) => warn!("corrupt device map {}, ignoring: {}", file, e),
+                        Err(e) => {
+                            // The set of exports this node owns is unknown: counted, and boot refuses (`export_lifecycle::boot_verdict`).
+                            warn!("corrupt device map {}: {}", file, e);
+                            map_unreadable += 1;
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!("failed to read device map {}: {}", file, e),
+                Err(e) => {
+                    warn!("failed to read device map {}: {}", file, e);
+                    map_unreadable += 1;
+                }
             }
         }
 
         if names.is_empty() {
             info!("No local device-map entries — recovering no exports (fresh node / clean state)");
-            return Ok(Vec::new());
+            return Ok(LocalExports { configs: Vec::new(), map_unreadable, load_failed: 0 });
         }
 
         let total = names.len();
-        let exports: Vec<ExportConfig> = stream::iter(names)
+        let loads: Vec<Result<Option<ExportConfig>, ()>> = stream::iter(names)
             .map(|name| async move {
                 match self.load_export(&name).await {
-                    Ok(Some(config)) => Some(config),
+                    Ok(Some(config)) => Ok(Some(config)),
                     Ok(None) => {
                         // Stale map entry: the device was persisted but the
                         // export.json was purged. Skip — the map is rewritten
                         // without it on the next persist_devices.
                         debug!("Local device-map entry '{}' has no export.json, skipping", name);
-                        None
+                        Ok(None)
                     }
                     Err(e) => {
                         warn!("Failed to load local export '{}': {}", name, e);
-                        None
+                        Err(())
                     }
                 }
             })
             .buffer_unordered(32)
-            .filter_map(|x| async { x })
             .collect()
             .await;
+        let load_failed = loads.iter().filter(|l| l.is_err()).count() as u64;
+        let configs: Vec<ExportConfig> = loads.into_iter().filter_map(|l| l.ok().flatten()).collect();
 
         info!(
             "Recovered {}/{} local export(s) from device map",
-            exports.len(),
+            configs.len(),
             total
         );
-        Ok(exports)
+        Ok(LocalExports { configs, map_unreadable, load_failed })
     }
 
     /// Create a new export.
@@ -2152,7 +2198,7 @@ impl ExportRouter {
     ) -> Result<SnapshotResponse, RouterError> {
         info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
         let snapshot_id = crate::block::registry::snapshot_id(name, sequence);
-        let parent = self.load_export(name).await.ok().flatten().and_then(|c| c.source);
+        let parent = self.recorded_source(name).await?;
         let entry = SnapshotEntry {
             id: snapshot_id.clone(),
             pool: pool.to_string(),
@@ -2315,27 +2361,39 @@ impl ExportRouter {
         let snapshot_id = crate::block::registry::snapshot_id(name, result.sequence);
         let mut indexed = false;
         if result.snapshot_persisted {
-            // Lineage: the parent volume's own source, if any.
-            let parent = self.load_export(name).await.ok().flatten().and_then(|c| c.source);
-            let entry = SnapshotEntry {
-                id: snapshot_id.clone(),
-                pool: pool.clone(),
-                volume: name.to_string(),
-                sequence: result.sequence,
-                label: tag.map(|t| t.to_string()),
-                parent,
-            };
-            match self.save_snapshot_entry(&entry).await {
-                Ok(()) => indexed = true,
+            // Lineage: the parent volume's own source, if any. A definition that cannot be read leaves the entry unwritten and the snapshot
+            // unreported (below), never an entry without its lineage; the caller retries.
+            match self.recorded_source(name).await {
+                Ok(parent) => {
+                    let entry = SnapshotEntry {
+                        id: snapshot_id.clone(),
+                        pool: pool.clone(),
+                        volume: name.to_string(),
+                        sequence: result.sequence,
+                        label: tag.map(|t| t.to_string()),
+                        parent,
+                    };
+                    match self.save_snapshot_entry(&entry).await {
+                        Ok(()) => indexed = true,
+                        Err(e) => {
+                            // The snapshot is not reported persisted (below): `snapshot:<id>` resolves through this entry on every node, so a
+                            // snapshot without it cannot be forked anywhere. The caller retries; an owned retry answers this same sequence and
+                            // writes the entry again.
+                            warn!(
+                                export = %name,
+                                snapshot_id = %snapshot_id,
+                                error = %e,
+                                "failed to persist snapshot index entry; the snapshot is not reported persisted"
+                            );
+                        }
+                    }
+                }
                 Err(e) => {
-                    // The snapshot is not reported persisted (below): `snapshot:<id>` resolves through this entry on every node, so a
-                    // snapshot without it cannot be forked anywhere. The caller retries; an owned retry answers this same sequence and
-                    // writes the entry again.
                     warn!(
                         export = %name,
                         snapshot_id = %snapshot_id,
                         error = %e,
-                        "failed to persist snapshot index entry; the snapshot is not reported persisted"
+                        "could not read the volume's lineage; the snapshot index entry is not written and the snapshot is not reported persisted"
                     );
                 }
             }
@@ -2886,25 +2944,7 @@ impl ExportRouter {
         // --- Drain to S3 ---
         info!("draining to S3");
 
-        let max_drain_iterations = 100;
-        let mut drained = false;
-        for i in 0..max_drain_iterations {
-            let stats = cache
-                .flush_to_s3(&content_store, &self.pack_index_cache, &volume_manifest)
-                .await?;
-            if stats.blocks_claimed == 0 {
-                info!(iterations = i + 1, "drain complete");
-                drained = true;
-                break;
-            }
-        }
-        if !drained {
-            return Err(RouterError::DrainIncomplete {
-                name: name.to_string(),
-                remaining: cache.dirty_block_count(),
-                iterations: max_drain_iterations,
-            });
-        }
+        Self::drain_cache(name, &cache, &content_store, &self.pack_index_cache, &volume_manifest).await?;
 
         // --- Save manifest as a base. Index warming on fork is driven by the
         // manifest's pack list; non-EROFS bases also store the precise boot block
@@ -3451,10 +3491,21 @@ impl ExportRouter {
         };
 
         info!("Draining export '{}'...", name);
-        // Inline the drain loop using the cloned components.
+        Self::drain_cache(name, &cache, &content_store, &pack_index_cache, &volume_manifest).await
+    }
+
+    /// Flush a cache to the store pass by pass until `detach::drained` says a pass left nothing claimed, dirty or syncing. The one drain loop:
+    /// `drain_export` and the OCI bless both end here, so a bless cannot publish a base while blocks are still dirty or syncing.
+    async fn drain_cache(
+        name: &str,
+        cache: &Arc<WriteCache<Active>>,
+        content_store: &Arc<ContentStore>,
+        pack_index_cache: &Arc<PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
+    ) -> Result<(), RouterError> {
         for i in 0..MAX_DRAIN_ITERATIONS {
             let stats = cache
-                .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
+                .flush_to_s3(content_store, pack_index_cache, volume_manifest)
                 .await
                 .map_err(RouterError::Cache)?;
             if crate::block::detach::drained(stats.blocks_claimed as u64, cache.dirty_block_count(), cache.syncing_block_count()) {
@@ -3522,9 +3573,61 @@ impl ExportRouter {
         failed
     }
 
-    /// Promote a readonly export to read-write.
-    pub async fn promote_export(&self, name: &str) -> Result<(), RouterError> {
+    /// The holder token the store holds for a volume, read from its manifest (the in-map export's own store, else the one its `export.json`
+    /// names). The in-memory manifest is not asked: a stale holder's copy still carries the stale token.
+    async fn stored_holder(&self, name: &str) -> glidefs_kernels::export_lifecycle::Stored {
+        use glidefs_kernels::export_lifecycle::Stored;
+        let in_map = self.exports.get(name).map(|e| Arc::clone(&e.value().content_store));
+        let cs = match in_map {
+            Some(cs) => cs,
+            None => match self.load_export(name).await {
+                Ok(Some(config)) => {
+                    let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
+                    Arc::new(
+                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix)
+                            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
+                    )
+                }
+                Ok(None) => return Stored::Unfenced,
+                Err(_) => return Stored::Unreadable,
+            },
+        };
+        match cs.get_manifest(name).await {
+            Ok(Some((data, _))) => match VolumeManifest::deserialize(&data) {
+                Ok(m) => Stored::Token { generation: m.generation, lease_revision: m.lease_revision },
+                Err(_) => Stored::Unreadable,
+            },
+            Ok(None) => Stored::Unfenced,
+            Err(_) => Stored::Unreadable,
+        }
+    }
+
+    /// Admit a purge or a promote carrying `(generation, lease_revision)` only at or above the token the store holds
+    /// (`export_lifecycle::mutation_gate`, theorem W): a stale holder can neither delete a volume nor flip it read-write.
+    async fn admit_mutation(
+        &self,
+        op: glidefs_kernels::export_lifecycle::Mutation,
+        name: &str,
+        generation: u64,
+        lease_revision: u64,
+    ) -> Result<(), RouterError> {
+        use glidefs_kernels::export_lifecycle::{Gate, Mutation, mutation_gate};
+        let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
+        let stored = self.stored_holder(name).await;
+        match mutation_gate(op, stored, generation, lease_revision) {
+            Gate::Admit => Ok(()),
+            Gate::Stale => Err(RouterError::Fenced { name: name.to_string(), op: op_name, generation, lease_revision }),
+            Gate::Unavailable => Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name }),
+        }
+    }
+
+    /// Promote a readonly export to read-write, for a caller whose token `(generation, lease_revision)` is at or above the store's.
+    pub async fn promote_export(&self, name: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
         validate_export_name(name)?;
+        if !self.exports.contains_key(name) {
+            return Err(RouterError::ExportNotFound(name.to_string()));
+        }
+        self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Promote, name, generation, lease_revision).await?;
         let mut entry = self
             .exports
             .get_mut(name)
@@ -3601,11 +3704,11 @@ impl ExportRouter {
         self.drain_export(name).await?;
 
         // Remove export (preserves cache files)
-        self.remove_export(name, false).await?;
+        self.detach_export(name).await?;
 
         // Preserve lineage across resize: remove_export(purge=false) left
         // export.json in S3, so recover its `source` ref before recreating.
-        let prior_source = self.load_export(name).await.ok().flatten().and_then(|c| c.source);
+        let prior_source = self.recorded_source(name).await?;
 
         // Recreate with new size, loading from the manifest we just drained.
         // This preserves access to pre-resize data via the block_map.
@@ -3653,11 +3756,24 @@ impl ExportRouter {
         }
         let _ = transport;
 
+        // `create_export` may have just replayed a WAL of acked, unflushed writes into this cache, and the teardown below skips the drain: the
+        // local files go only when the cache owes the store nothing (`export_lifecycle::unwind_removes_local_files`, theorem D). Read before
+        // the teardown consumes the state, after the device is gone so no write can land in between.
+        let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
+
         let _ = Self::teardown_export(name, state, true).await;
 
-        self.remove_local_files(name);
-
-        info!(export = %name, "cleanup_failed_create: in-memory state cleared");
+        if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
+            self.remove_local_files(name);
+            info!(export = %name, "cleanup_failed_create: in-memory state and local files cleared");
+        } else {
+            warn!(
+                export = %name,
+                dirty,
+                syncing,
+                "cleanup_failed_create: local files kept, they hold acked writes the store lacks; a retry replays them"
+            );
+        }
     }
 
     /// Hold the export set steady for the life of the returned guard: every
@@ -3720,13 +3836,30 @@ impl ExportRouter {
         }
     }
 
+    /// Detach an export: drain it to the store, then remove it. Flushes only, deletes nothing.
+    ///
+    /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
+    pub async fn detach_export(&self, name: &str) -> Result<(), RouterError> {
+        self.remove_export(name, false).await
+    }
+
+    /// Purge an export: delete its local files and its store state (manifest, snapshots, definition). Admitted only for a token at or above the
+    /// one the store holds (`admit_mutation`).
+    ///
+    /// **Idempotent**: If export doesn't exist, the store state is still swept.
+    pub async fn purge_export(&self, name: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
+        validate_export_name(name)?;
+        self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision).await?;
+        self.remove_export(name, true).await
+    }
+
     /// Remove an export.
     ///
     /// If `purge` is true, also delete the local cache files.
     /// Properly transitions the cache through Draining state.
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
-    pub async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
+    async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
         validate_export_name(name)?;
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
@@ -4072,15 +4205,18 @@ impl ExportRouter {
         // 4. Drop the handler (releases its Arc clone)
         drop(handler);
 
-        // 5. Unwrap the Arc and transition through Draining state
-        match Arc::try_unwrap(cache) {
+        // 5. Unwrap the Arc and transition through Draining state. A cache that does not close is owed, never reported
+        //    (`export_lifecycle::owed_after_close`): `remove_export` reports a detach only for `detach_reported(owed)`.
+        let closed = match Arc::try_unwrap(cache) {
             Ok(cache) => match cache.shutdown().await {
                 Ok(draining) => {
                     draining.finish();
                     info!("Export '{}' torn down cleanly", name);
+                    true
                 }
                 Err(e) => {
-                    warn!("Failed to drain export '{}': {}", name, e);
+                    warn!("Failed to close the cache of export '{}': {} — the detach is not reported", name, e);
+                    false
                 }
             },
             Err(arc) => {
@@ -4089,10 +4225,11 @@ impl ExportRouter {
                     name,
                     Arc::strong_count(&arc)
                 );
+                true
             }
-        }
+        };
 
-        remaining
+        glidefs_kernels::export_lifecycle::owed_after_close(remaining, closed)
     }
 
     /// Create a minimal router for testing protocol handling.
@@ -4567,7 +4704,7 @@ mod tests {
             .unwrap();
         assert_eq!(router.list_exports().await.len(), 1);
 
-        let result = router.remove_export("vol1", false).await;
+        let result = router.detach_export("vol1").await;
         assert!(result.is_ok(), "Remove should succeed");
 
         assert_eq!(router.list_exports().await.len(), 0);
@@ -4626,11 +4763,31 @@ mod tests {
         let router = create_test_router(&temp_dir).await;
 
         // Remove nonexistent export should succeed (idempotent)
-        let result = router.remove_export("nonexistent", false).await;
+        let result = router.detach_export("nonexistent").await;
         assert!(
             result.is_ok(),
             "Remove nonexistent should succeed (idempotent)"
         );
+    }
+
+    /// Theorem D (`export_lifecycle::unwind_removes_local_files`, `mut_unwind_removes_recovered_wal`): the unwind of a failed create does not
+    /// delete the WAL of acked writes the store lacks; a retry replays them. The flush threshold is out of reach, so the write is still dirty.
+    #[tokio::test]
+    async fn test_cleanup_failed_create_keeps_the_acked_writes_a_retry_replays() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let handler = router.get_handler("vol1").await.unwrap();
+        handler.write(0, &[0xAB; 4096], false).await.unwrap();
+        drop(handler);
+
+        router.cleanup_failed_create("vol1", "nbd").await;
+        assert_eq!(router.list_exports().await.len(), 0);
+
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let handler = router.get_handler("vol1").await.unwrap();
+        let back = handler.read(0, 4096).await.unwrap();
+        assert_eq!(&back[..], &[0xAB; 4096][..], "the acked write survived the unwind");
     }
 
     #[tokio::test]
@@ -4648,7 +4805,7 @@ mod tests {
         handler.write(0, &[0xAB; 4096], false).await.unwrap();
 
         // Remove with purge
-        router.remove_export("vol1", true).await.unwrap();
+        router.purge_export("vol1", 0, 0).await.unwrap();
 
         // Cache files should be deleted (we can verify by trying to re-create)
         router
@@ -4673,7 +4830,7 @@ mod tests {
         assert!(exports[0].readonly, "Should be readonly initially");
 
         // Promote to read-write
-        let result = router.promote_export("vol1").await;
+        let result = router.promote_export("vol1", 0, 0).await;
         assert!(result.is_ok(), "Promote should succeed");
 
         let exports = router.list_exports().await;
@@ -4685,7 +4842,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
 
-        let result = router.promote_export("nonexistent").await;
+        let result = router.promote_export("nonexistent", 0, 0).await;
         assert!(
             result.is_err(),
             "Promote should fail for nonexistent export"
@@ -4912,7 +5069,7 @@ mod tests {
         .unwrap();
         std::fs::write(temp_dir.path().join("nbd_devices.json"), r#"{"local-b":0}"#).unwrap();
 
-        let discovered = router.discover_local_exports().await.unwrap();
+        let discovered = router.discover_local_exports().await.unwrap().configs;
         let mut names: Vec<_> = discovered.iter().map(|c| c.name.clone()).collect();
         names.sort();
         // Only mapped exports with an export.json: not global-c (in S3 but not
@@ -4930,7 +5087,7 @@ mod tests {
             .save_export(&test_export_config("orphan"))
             .await
             .unwrap();
-        let discovered = router.discover_local_exports().await.unwrap();
+        let discovered = router.discover_local_exports().await.unwrap().configs;
         assert!(discovered.is_empty());
     }
 
@@ -4970,7 +5127,7 @@ mod tests {
         assert!(loaded.is_some(), "Should be persisted");
 
         // Remove with purge
-        router.remove_export("purge-vol", true).await.unwrap();
+        router.purge_export("purge-vol", 0, 0).await.unwrap();
 
         // Verify deleted from S3
         let loaded = router.load_export("purge-vol").await.unwrap();
@@ -5002,7 +5159,7 @@ mod tests {
         );
 
         // Purge
-        router.remove_export("purge-manifest", true).await.unwrap();
+        router.purge_export("purge-manifest", 0, 0).await.unwrap();
 
         // Manifest should be gone
         assert!(
@@ -5035,14 +5192,14 @@ mod tests {
         assert!(router.load_export("gone-purge").await.unwrap().is_some());
 
         // Remove WITHOUT purge (simulates shutdown drain)
-        router.remove_export("gone-purge", false).await.unwrap();
+        router.detach_export("gone-purge").await.unwrap();
 
         // Export is gone from memory, but S3 artifacts remain
         assert!(router.head_manifest("gone-purge", "gone-purge").await.unwrap());
         assert!(router.load_export("gone-purge").await.unwrap().is_some());
 
         // Now purge the already-gone export
-        router.remove_export("gone-purge", true).await.unwrap();
+        router.purge_export("gone-purge", 0, 0).await.unwrap();
 
         // S3 artifacts should be cleaned up
         assert!(
@@ -5174,7 +5331,7 @@ mod tests {
         let handler = node_a.get_handler("move-vol").await.unwrap();
         handler.write(0, &[0xAA; 4096], false).await.unwrap();
         let first = node_a.snapshot_export_owned("move-vol", None, Some("cap-a")).await.unwrap();
-        node_a.remove_export("move-vol", false).await.unwrap();
+        node_a.detach_export("move-vol").await.unwrap();
 
         let node_b = create_test_router_on(&dir_b, store).await;
         node_b.create_export(test_export_config("move-vol"), false, None, None).await.unwrap();
@@ -5466,7 +5623,7 @@ mod tests {
             .await
             .unwrap();
 
-        node_a.remove_export("source", true).await.unwrap();
+        node_a.purge_export("source", 0, 0).await.unwrap();
 
         let got = node_b.get_handler("clone").await.unwrap().read(0, 128 * 1024).await.unwrap();
         assert_eq!(got.as_ref(), &data[..], "the clone holds the files the snapshot captured, with the source gone");
@@ -7104,7 +7261,7 @@ mod tests {
         drop(handler);
 
         store.fail_manifest.store(true, Ordering::SeqCst);
-        let first = router.remove_export("durable", false).await;
+        let first = router.detach_export("durable").await;
         assert!(first.is_err(), "the manifest could not be published, so the detach must not be reported: {first:?}");
 
         // The export is still attached: the failed detach lost nothing, and the retry has its dirty blocks.
@@ -7113,7 +7270,7 @@ mod tests {
         // The store recovers; the S3 circuit breaker (opened by the outage) half-opens after its 30 s real-time reset.
         store.fail_manifest.store(false, Ordering::SeqCst);
         std::thread::sleep(Duration::from_secs(31));
-        let again = router.remove_export("durable", false).await;
+        let again = router.detach_export("durable").await;
         assert!(again.is_ok(), "the retried detach is reported once the store recovers: {again:?}");
 
         // Another node attaching the volume reads what was written.
@@ -7159,7 +7316,7 @@ mod tests {
         router.create_export(test_export_config("probe"), false, None, None).await.unwrap();
         router.get_handler("probe").await.unwrap().write(0, &[0x11; 128 * 1024], false).await.unwrap();
         let before = store.manifest_puts.load(Ordering::SeqCst);
-        router.remove_export("probe", false).await.unwrap();
+        router.detach_export("probe").await.unwrap();
         let per_detach = store.manifest_puts.load(Ordering::SeqCst) - before;
         assert!(per_detach >= 2, "a detach drains and then syncs: {per_detach} manifest PUTs");
 
@@ -7170,12 +7327,12 @@ mod tests {
         assert!(per_detach >= 4, "{per_detach} manifest PUTs per detach");
         let start = store.manifest_puts.load(Ordering::SeqCst);
         store.fail_from.store(start + per_detach - 2, Ordering::SeqCst);
-        let first = router.remove_export("durable", false).await;
+        let first = router.detach_export("durable").await;
         assert!(first.is_err(), "the final manifest sync failed, so the detach must not be reported: {first:?}");
         assert!(router.get_export_info("durable").await.is_some(), "the export stays in the map so the retry finds it");
 
         store.fail_from.store(usize::MAX, Ordering::SeqCst);
-        let again = router.remove_export("durable", false).await;
+        let again = router.detach_export("durable").await;
         assert!(again.is_ok(), "the retry resumes the owed sync and is reported: {again:?}");
         assert!(router.get_export_info("durable").await.is_none());
     }
