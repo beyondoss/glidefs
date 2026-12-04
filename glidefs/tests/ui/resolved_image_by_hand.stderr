@@ -1,0 +1,18 @@
+error: cannot construct `ResolvedImage` with struct literal syntax due to private fields
+ --> tests/ui/resolved_image_by_hand.rs:5:13
+  |
+5 |     let _ = ResolvedImage { manifest_digest: String::new(), config: vec![], layers: vec![] };
+  |             ^^^^^^^^^^^^^   ------------------------------  --------------  -------------- private field
+  |                             |                               |
+  |                             |                               private field
+  |                             private field
+  |
+  = note: ...and other private field `manifest` that was not provided
+help: you might have meant to use an associated function to build this type
+  |
+5 -     let _ = ResolvedImage { manifest_digest: String::new(), config: vec![], layers: vec![] };
+5 +     let _ = ResolvedImage::new(_, _, _, _);
+  |
+5 -     let _ = ResolvedImage { manifest_digest: String::new(), config: vec![], layers: vec![] };
+5 +     let _ = ResolvedImage::fixture(_, _, _);
+  |

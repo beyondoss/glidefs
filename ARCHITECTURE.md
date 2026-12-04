@@ -454,6 +454,14 @@ explicit snapshot()        →  snapshots/{name}/{seq:020}  ← immutable, accum
 
 Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns results in lexicographic = numeric order without sorting.
 
+### Store writes proven in `kernels/`
+
+* **A published snapshot is never replaced** (`snapshot_put`, driven by `ContentStore::put_snapshot`): the PUT is create-only. A key already holding the same bytes is an idempotent retry (acknowledged with the stored object's ETag); other bytes are `ContentStoreError::SnapshotConflict` and the store keeps what it held.
+* **A purge reports done only when nothing remains** (`purge_tally`, folded by `ContentStore::delete_all_snapshots`): a failed listing, a failed delete or a refused key makes it `ContentStoreError::PurgeIncomplete`; `purge_s3_state` keeps the export definition, so the retry runs again.
+* **A chunk's live-block count is the merged view's** (`live_after`, called by `pack_index_cache::live_blocks_after` from the flush and the backfill): the offsets whose newest entry (existing, then new) is live, exact for every input including a block the new entries zero twice; `None` only past `u32::MAX` (the flush records it unknown for the backfill).
+* **A purge lists only keys the gate admits** (`purge_tally::purge_prefix`, called by `ContentStore::purge_prefix`): the listing prefix is built only when the store's base is `{db}/exports/{pool}` with a one-segment pool (`create_export` rejects an empty or `/`-containing `s3_prefix`), so every key listed is a snapshot or owner-marker key, never a pack's (`thm_a_listed_key_is_never_refused`).
+* **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied. A store that ignores `If-Match` fails startup at once; one that does not answer is waited out.
+
 ### Snapshot Lifecycle
 
 ```
@@ -758,6 +766,8 @@ CRC32 is stored in `crc_map: SparseCrcMap` on `CacheInner` — a lock-free two-l
 ### Bless Pipeline
 
 `glidefs bless` reads a raw disk image sequentially, processes one 128 MiB volume chunk at a time (streaming — never accumulates the full image). For each chunk: deduplicates 128 KB blocks by hash, then `stream_chunk_pack()` uploads the chunk as a GLPK pack via `WriteMultipart` — the previous chunk's upload runs concurrently with the next chunk's disk reads (one upload in flight at a time). Builds a GLVM VolumeManifest from the uploaded pack IDs. Output: VolumeManifest at `exports/{s3_prefix}/manifests/bases/{name}`. (Index warming on fork comes from this manifest; a raw `--image` bless writes no boot-set sidecar — raw VM disks have no OCI entrypoint to profile. The boot-set data warm is produced for OCI bases by `--profile` / `glidefs profile`; see `glidefs/src/oci/ARCHITECTURE.md` → "Boot-set profiling".) `bless --oci` ingests OCI layers into **ext4** (writable bases); `bless --oci --erofs` instead emits a read-only **EROFS** rootfs for the overlay/immutable case. (`cli/bless.rs`)
+
+Bless decisions (area O, `kernels/src/oci_layer.rs`, `kernels/src/manifest_names.rs`, Verus-proven, called by production): every OCI bless (the router's, the CLI's ext4 and EROFS) resolves the tag once and passes the `ResolvedImage` to `pull_image`, so the device size, uuid, config and the bytes written come from one manifest; it publishes its base only after `ExportRouter::drain_for_bless`, which ends by `export_lifecycle::bless_drained` (nothing claimed, dirty or syncing). The scratch cache's manifest `manifests/bless-{oci,erofs}-{name}` is deleted on every exit of the bless (it is no root once the base is published, and a failed bless must not pin its packs), and `manifest_names::export_name_admitted` (called by `validate_export_name` and the CLI bless) admits no name that ends in a sidecar suffix (`.boot-set`, `.boot-set.meta`, `.runspec`, `.hot-set`: the collector and `list_all_manifests` skip those as non-manifests through one filter, `content_store::is_manifest_sidecar` = `manifest_names::manifest_sidecar`) or starts with a scratch prefix. The `--profile` run unpacks untrusted layers: `oci_layer::layer_entry` classifies each entry (a `..` component, an absolute directory part, an empty, `.`, `..` or reserved `.wh..wh.*` whiteout name is refused), `oci_layer::confined` checks the resolved parent is inside the scratch root, and the scratch root is removed only when `oci_layer::tree_removable` holds over `/proc/self/mountinfo` (a `/dev` `/proc` `/sys` bind a killed run left is detached first, never removed through).
 
 ## Management API
 

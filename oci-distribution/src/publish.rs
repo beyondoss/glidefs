@@ -182,16 +182,27 @@ async fn upload_file(
         .context("failed to start multipart upload")?;
     let mut writer = WriteMultipart::new(upload);
 
-    let mut file = tokio::fs::File::open(file_path).await?;
-    let mut buf = vec![0u8; 8 * 1024 * 1024]; // 8 MB chunks
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    // Any failure after the upload started aborts it: an in-progress multipart upload and its parts are billed until aborted.
+    let sent: Result<()> = async {
+        let mut file = tokio::fs::File::open(file_path).await?;
+        let mut buf = vec![0u8; 8 * 1024 * 1024]; // 8 MB chunks
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            writer.put(bytes::Bytes::copy_from_slice(&buf[..n]));
         }
-        writer.put(bytes::Bytes::copy_from_slice(&buf[..n]));
+        Ok(())
     }
-
-    writer.finish().await.context("failed to finish multipart upload")?;
+    .await;
+    if let Err(e) = sent {
+        let _ = writer.abort().await;
+        return Err(e);
+    }
+    if let Err(e) = writer.finish().await {
+        // `finish` consumed the writer: the store's own drop semantics apply; nothing more to abort here.
+        return Err(anyhow::Error::new(e).context("failed to finish multipart upload"));
+    }
     Ok(())
 }

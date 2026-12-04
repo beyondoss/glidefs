@@ -111,6 +111,9 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    #[error("base '{0}' already exists and holds a different manifest")]
+    BaseConflict(String),
+
     #[error("Snapshot {1} of export '{0}' not found")]
     SnapshotNotFound(String, u64),
 
@@ -612,20 +615,11 @@ fn remove_file_if_exists(path: &std::path::Path) {
 }
 
 fn validate_export_name(name: &str) -> Result<(), RouterError> {
-    if name.is_empty() || name.len() > 128 {
-        return Err(RouterError::InvalidExportName(name.to_string()));
+    if glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
+        Ok(())
+    } else {
+        Err(RouterError::InvalidExportName(name.to_string()))
     }
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return Err(RouterError::InvalidExportName(name.to_string())); // unreachable: checked is_empty above
-    };
-    if !first.is_ascii_alphanumeric() {
-        return Err(RouterError::InvalidExportName(name.to_string()));
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
-        return Err(RouterError::InvalidExportName(name.to_string()));
-    }
-    Ok(())
 }
 
 /// Backoff/restart policy for `run_supervisor_loop`. Pulled out as constants
@@ -1768,6 +1762,12 @@ impl ExportRouter {
         let name = config.name.clone();
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
+        // A pool is one path segment: `purge_gate`'s proofs (a purge's keys are never a pack's) take `{db}/exports/{pool}` with a slash-free pool.
+        if let Some(pool) = &config.s3_prefix
+            && (pool.is_empty() || pool.contains('/'))
+        {
+            return Err(RouterError::InvalidExportName(pool.clone()));
+        }
 
         // Check if export already exists - idempotent: return success if already exists.
         // Also enforce the export-count cap here so a tenant flooding
@@ -2479,7 +2479,7 @@ impl ExportRouter {
         if let Some(tag) = tag {
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, result.manifest_bytes.clone()).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
-            self.index_image(tag, &pool, tag).await;
+            self.index_image(tag, &pool, tag).await?;
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
         }
 
@@ -2566,7 +2566,7 @@ impl ExportRouter {
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, manifest_bytes).await?;
         // A tag is a named, forkable manifest — register it in the image index
         // so it resolves via `from: "image:<tag>"`.
-        self.index_image(tag, &pool, tag).await;
+        self.index_image(tag, &pool, tag).await?;
         info!("Tagged export '{}' as '{}'", name, tag);
         Ok(())
     }
@@ -2579,8 +2579,8 @@ impl ExportRouter {
     /// parent's prefix. The promoted base behaves exactly like a blessed one:
     /// it can be forked by name and profiled (`.boot-set` warm on fork).
     ///
-    /// Idempotent: returns `Ok(false)` without writing when `bases/{base_name}`
-    /// already exists. Returns `Ok(true)` when newly promoted.
+    /// Idempotent for the same content: `Ok(false)` without writing when `bases/{base_name}` already holds this snapshot's manifest.
+    /// `Ok(true)` when newly promoted. A base holding any other manifest is `RouterError::BaseConflict` (the API answers 409).
     pub async fn promote_snapshot_to_base(
         &self,
         name: &str,
@@ -2600,22 +2600,6 @@ impl ExportRouter {
         };
 
         let manifest_name = format!("bases/{}", base_name);
-        if content_store
-            .head_manifest(&manifest_name)
-            .await
-            .map_err(RouterError::ContentStore)?
-        {
-            debug!(
-                export = %name,
-                base = %base_name,
-                "promote: base already exists, skipping"
-            );
-            // Ensure the logical image index points at the existing base, so
-            // `image:<base_name>` resolves even if the entry predates indexing.
-            self.index_image(base_name, &pool, &manifest_name).await;
-            return Ok(false);
-        }
-
         let snapshot_bytes = content_store
             .get_snapshot(name, sequence)
             .await
@@ -2625,13 +2609,27 @@ impl ExportRouter {
                     "snapshot {sequence} of '{name}' not found — snapshot before promoting"
                 ))
             })?;
+        let existing = content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?;
+        match glidefs_kernels::promote_base::promote_verdict(existing.as_ref().map(|(b, _)| b.as_slice()), &snapshot_bytes) {
+            glidefs_kernels::promote_base::Promote::Conflict => {
+                return Err(RouterError::BaseConflict(base_name.to_string()));
+            }
+            glidefs_kernels::promote_base::Promote::AlreadyThere => {
+                debug!(export = %name, base = %base_name, "promote: base already holds this snapshot, skipping");
+                // Ensure the logical image index points at the existing base, so
+                // `image:<base_name>` resolves even if the entry predates indexing.
+                self.index_image(base_name, &pool, &manifest_name).await?;
+                return Ok(false);
+            }
+            glidefs_kernels::promote_base::Promote::Publish => {}
+        }
         content_store
             .put_manifest(&manifest_name, snapshot_bytes, None)
             .await
             .map_err(RouterError::ContentStore)?;
         // Register the blessed base in the logical image index so it is forkable
         // by `from: "image:<base_name>"` from any node.
-        self.index_image(base_name, &pool, &manifest_name).await;
+        self.index_image(base_name, &pool, &manifest_name).await?;
         info!(
             export = %name,
             sequence,
@@ -2641,20 +2639,15 @@ impl ExportRouter {
         Ok(true)
     }
 
-    /// Record (idempotently, best-effort) an image-index entry mapping a logical
-    /// image name to its physical `(pool, manifest)`. Best-effort: a failed
-    /// index write is logged but does not fail the publish — the base bytes are
-    /// durable; a missing index entry only affects logical resolution and is
-    /// backfilled on the next promote/bless.
-    async fn index_image(&self, name: &str, pool: &str, manifest: &str) {
+    /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
+    /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
+    async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
         let entry = ImageEntry {
             name: name.to_string(),
             pool: pool.to_string(),
             manifest: manifest.to_string(),
         };
-        if let Err(e) = self.save_image_entry(&entry).await {
-            warn!(image = %name, error = %e, "failed to persist image index entry");
-        }
+        self.save_image_entry(&entry).await.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"))
     }
 
     /// Check if a manifest exists in S3 (HEAD request, no data transfer).
@@ -2841,6 +2834,7 @@ impl ExportRouter {
         credentials: oci_registry::Credentials,
         insecure: bool,
     ) -> Result<BlessStatus, RouterError> {
+        validate_export_name(name)?;
         let key = format!("{s3_prefix}/{name}");
 
         // Check if already in-flight.
@@ -2936,6 +2930,29 @@ impl ExportRouter {
         credentials: oci_registry::Credentials,
         insecure: bool,
     ) -> Result<(), RouterError> {
+        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure).await;
+        // The scratch cache's manifest `manifests/bless-oci-{name}` is no root once the base is published, and a failed bless must not pin
+        // the packs it uploaded: removed on every exit (idempotent).
+        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        if cfg!(feature = "mut_oci3_today") {
+            // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
+            return outcome;
+        }
+        if let Err(e) = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await {
+            warn!(name = %name, error = %e, "bless scratch manifest not removed");
+        }
+        outcome
+    }
+
+    async fn run_bless_oci_task_inner(
+        &self,
+        s3_prefix: &str,
+        name: &str,
+        oci_image: &str,
+        credentials: oci_registry::Credentials,
+        insecure: bool,
+    ) -> Result<(), RouterError> {
         use crate::block::handler::BlockHandler;
         use crate::block::metrics::ExportMetrics;
         use crate::block::pack::DEFAULT_FLUSH_THRESHOLD;
@@ -2970,12 +2987,12 @@ impl ExportRouter {
         // Estimate device size: compressed × 4, next power-of-2, min 64 MiB.
         // The ×4 (vs ×3) leaves headroom for block-grid alignment padding, which
         // inflates the logical ext4 with holes/zeros the block store drops.
-        let total_compressed: u64 = resolved.layers.iter().map(|l| l.size as u64).sum();
+        let total_compressed: u64 = resolved.layers().iter().map(|l| l.size as u64).sum();
         let estimated = (total_compressed * 4).max(64 * 1024 * 1024);
         let device_size = estimated.next_power_of_two();
 
         info!(
-            layers = resolved.layers.len(),
+            layers = resolved.layers().len(),
             total_compressed,
             device_size,
             "estimated device size"
@@ -3046,10 +3063,11 @@ impl ExportRouter {
 
         // Static boot set only: server-side bless never RUNS the untrusted image
         // (no --profile); operators get the profiled boot set via the CLI.
-        let (_pulled, boot_blocks) = pull_image(
+        let (resolved, boot_blocks) = pull_image(
             &registry_client,
             &image,
             &credentials,
+            resolved,
             Arc::clone(&handler),
             ingest_opts,
             Some(crate::oci::pull::BootSet {
@@ -3072,7 +3090,7 @@ impl ExportRouter {
         // --- Drain to S3 ---
         info!("draining to S3");
 
-        Self::drain_cache(name, &cache, &content_store, &self.pack_index_cache, &volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await?;
+        Self::drain_for_bless(name, &cache, &content_store, &self.pack_index_cache, &volume_manifest).await?;
 
         // --- Save manifest as a base. Index warming on fork is driven by the
         // manifest's pack list; non-EROFS bases also store the precise boot block
@@ -3088,7 +3106,7 @@ impl ExportRouter {
             .map_err(RouterError::ContentStore)?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
-        self.index_image(name, s3_prefix, &manifest_key).await;
+        self.index_image(name, s3_prefix, &manifest_key).await?;
         if !boot_blocks.is_empty() {
             let data = crate::block::manifest::serialize_block_list(&boot_blocks);
             content_store.put_boot_set(name, data).await.map_err(RouterError::ContentStore)?;
@@ -3098,7 +3116,7 @@ impl ExportRouter {
         info!(
             name = %name,
             s3_prefix = %s3_prefix,
-            layers = resolved.layers.len(),
+            layers = resolved.layers().len(),
             device_size,
             elapsed_secs = elapsed.as_secs_f64(),
             "bless OCI complete"
@@ -3620,6 +3638,18 @@ impl ExportRouter {
 
         info!("Draining export '{}'...", name);
         Self::drain_cache(name, &cache, &content_store, &pack_index_cache, &volume_manifest, crate::block::detach::drained).await
+    }
+
+    /// The bless drain: every OCI bless (the router's, the CLI's ext4 and EROFS) publishes its base only after this returns, so it ends by
+    /// `export_lifecycle::bless_drained` (nothing claimed, dirty or syncing) and by nothing else.
+    pub(crate) async fn drain_for_bless(
+        name: &str,
+        cache: &Arc<WriteCache<Active>>,
+        content_store: &Arc<ContentStore>,
+        pack_index_cache: &Arc<PackIndexCache>,
+        volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
+    ) -> Result<(), RouterError> {
+        Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await
     }
 
     /// Flush a cache to the store pass by pass until `ends` (a kernel: `detach::drained` for a detach, `export_lifecycle::bless_drained` for the
@@ -4465,6 +4495,28 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use tempfile::TempDir;
+
+    /// OCI-5 (`mut_oci5_today`): a disk or base named like a sidecar of a manifest is refused by the router's name check.
+    #[test]
+    fn test_a_name_shaped_like_a_sidecar_is_refused() {
+        for n in ["x.boot-set", "x.boot-set.meta", "x.runspec", "x.hot-set"] {
+            assert!(validate_export_name(n).is_err(), "{n}");
+        }
+        assert!(validate_export_name("ubuntu-22.04").is_ok());
+    }
+
+    /// OCI-3 (`mut_oci3_today`): a bless that fails leaves no `manifests/bless-oci-{name}` behind in the pool (it would be a live root pinning
+    /// the packs the bless uploaded).
+    #[tokio::test]
+    async fn test_a_failed_bless_removes_its_scratch_manifest() {
+        let router = ExportRouter::new_for_test().await;
+        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
+        cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.unwrap();
+        assert!(cs.head_manifest("bless-oci-img").await.unwrap());
+        let r = router.run_bless_oci_task("pfx", "img", "127.0.0.1:1/never/there:tag", oci_registry::Credentials::Anonymous, true).await;
+        assert!(r.is_err(), "the registry is unreachable");
+        assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest was left in the pool");
+    }
 
     fn fast_test_policy() -> SupervisorPolicy {
         SupervisorPolicy {
@@ -6032,6 +6084,13 @@ mod tests {
             .await
             .unwrap();
         assert!(!again, "second promote should skip");
+
+        // OCI-10 (`mut_oci10_today`): a promote of a DIFFERENT snapshot under the same name is a conflict, not a success that published nothing.
+        handler.write(0, &vec![0xEE; 128 * 1024], false).await.unwrap();
+        let snap2 = router.snapshot_export("composed", None).await.unwrap();
+        assert!(snap2.sequence != snap.sequence);
+        let clash = router.promote_snapshot_to_base("composed", snap2.sequence, "rootfs-abc123").await;
+        assert!(matches!(clash, Err(RouterError::BaseConflict(_))), "got {clash:?}");
 
         // The promoted base forks like a blessed one and serves the data.
         let fork_config = ExportConfig {

@@ -1247,6 +1247,7 @@ where
                 Err(RouterError::Manifest(m)) => {
                     error_response(StatusCode::NOT_FOUND, &m)
                 }
+                Err(e @ RouterError::BaseConflict(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
