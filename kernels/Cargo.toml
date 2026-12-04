@@ -101,6 +101,34 @@ mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
 
+# `durability`: the behaviour of origin/main for each suspect. Each goes red in Verus (`scripts/verify-kernels.sh --features mut_x`) and under
+# the named glidefs test (`kernels/src/durability.rs` tests).
+# A FLUSH never syncs the rotated file.
+mut_d1_today = []
+# The zero-copy path drops the FUA bit of a ublk descriptor (USER_COPY and need-get-data decode it).
+mut_d2_today = []
+# Recovery unlinks the flushing file before its copied data and the directory are synced.
+mut_d4_today = []
+# A bad-CRC WAL record is skipped and nothing is counted (origin/main).
+mut_d5_today = []
+# A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
+mut_d5b_today = []
+# A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
+mut_d5c_today = []
+# An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
+mut_d5d_today = []
+# A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
+mut_h2_today = []
+# A checkpoint names blocks DIRTY before syncing their data.
+mut_d9_today = []
+# A planned handoff is reported frozen without the FLUSH that covers every acknowledged write.
+mut_h4_today = []
+# A checkpoint truncates the WAL though its directory fsync failed.
+mut_d7_today = []
+# A FLUSH ignores directory changes still unsynced.
+mut_d7b_today = []
+# A write is admitted on a fenced or degraded export (the zero-copy path).
+mut_w1_today = []
 # Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
 # A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
 mut_g1_today = []
@@ -150,31 +178,18 @@ mut_purge_prefix_refuses_all = []
 # `durability`: the behaviour of origin/main for each suspect. Each goes red in Verus (`scripts/verify-kernels.sh --features mut_x`) and under
 # the named glidefs test (`kernels/src/durability.rs` tests).
 # A FLUSH never syncs the rotated file.
-mut_d1_today = []
 # The zero-copy path drops the FUA bit of a ublk descriptor (USER_COPY and need-get-data decode it).
-mut_d2_today = []
 # Recovery unlinks the flushing file before its copied data and the directory are synced.
-mut_d4_today = []
 # A bad-CRC WAL record is skipped and nothing is counted (origin/main).
-mut_d5_today = []
 # A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
-mut_d5b_today = []
 # A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
-mut_d5c_today = []
 # An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
-mut_d5d_today = []
 # A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
-mut_h2_today = []
 # A checkpoint names blocks DIRTY before syncing their data.
-mut_d9_today = []
 # A planned handoff is reported frozen without the FLUSH that covers every acknowledged write.
-mut_h4_today = []
 # A checkpoint truncates the WAL though its directory fsync failed.
-mut_d7_today = []
 # A FLUSH ignores directory changes still unsynced.
-mut_d7b_today = []
 # A write is admitted on a fenced or degraded export (the zero-copy path).
-mut_w1_today = []
 # Today's snapshot PUT: the request replaces whatever the key holds: Verus red on `snapshot_put::thm_a_step_never_replaces`; glidefs `a_published_snapshot_is_never_replaced`.
 # An identical retry of a published snapshot is refused as a conflict (the liveness partner): Verus red on `snapshot_put::thm_an_identical_retry_is_acknowledged`.
 # Today's startup probe: a rejected create-only write passes, the update condition is never probed: Verus red on `store_probe::thm_a_pass_saw_both_conditions_enforced`; glidefs `storage_compatibility::tests::a_store_that_ignores_if_match_is_refused`.
