@@ -26,6 +26,7 @@
 pub mod coordinator;
 pub mod fault;
 pub mod fdpass;
+pub mod gate;
 pub mod listener_registry;
 pub mod metrics;
 pub mod predecessor;
