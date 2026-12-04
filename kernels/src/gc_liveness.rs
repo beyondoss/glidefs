@@ -1917,7 +1917,11 @@ mod writer_and_lease_tests {
         assert_eq!(writer_step(put.to, WEv::Failed), WStep { to: None, act: MarkAct::Remove });
         let held = writer_step(put.to, WEv::Checked(UploadVerdict::Proceed));
         assert_eq!(held, WStep { to: Some(Ph::Pub), act: MarkAct::Hold });
-        let published = writer_step(held.to, WEv::Published);
+        // A publish that was not committed first changes nothing; the commit comes before it.
+        assert_eq!(writer_step(held.to, WEv::Published), WStep { to: held.to, act: MarkAct::Hold });
+        let committed = writer_step(held.to, WEv::Committed);
+        assert_eq!(committed, WStep { to: Some(Ph::Cm), act: MarkAct::Hold });
+        let published = writer_step(committed.to, WEv::Published);
         assert_eq!(published, WStep { to: Some(Ph::Rel), act: MarkAct::Hold });
         assert_eq!(writer_step(published.to, WEv::Released), WStep { to: None, act: MarkAct::Remove });
         // A step that does not apply where the writer is changes nothing.
