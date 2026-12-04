@@ -655,9 +655,7 @@ async fn reconcile_prefix(
                 let path_str = meta.location.to_string();
                 let name = match path_str.strip_prefix(&prefix) {
                     Some(r)
-                        if !r.is_empty()
-                            && !r.ends_with(".boot-set")
-                            && !r.ends_with(".hot-set") =>
+                        if !r.is_empty() && !crate::block::content_store::is_manifest_sidecar(r) =>
                     {
                         r.to_string()
                     }

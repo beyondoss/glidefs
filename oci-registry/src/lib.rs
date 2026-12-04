@@ -101,12 +101,7 @@ impl RegistryClient {
 
         let layers = image_manifest.layers.clone();
 
-        Ok(ResolvedImage {
-            manifest: image_manifest,
-            manifest_digest: digest,
-            config: config_bytes,
-            layers,
-        })
+        Ok(ResolvedImage::new(image_manifest, digest, config_bytes, layers))
     }
 
     /// Stream a layer blob from the registry.
@@ -244,9 +239,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!resolved.layers.is_empty(), "alpine should have layers");
+        assert!(!resolved.layers().is_empty(), "alpine should have layers");
         assert!(
-            !resolved.manifest_digest.is_empty(),
+            !resolved.manifest_digest().is_empty(),
             "should have a digest"
         );
     }
@@ -264,7 +259,7 @@ mod tests {
             .await
             .unwrap();
 
-        let layer = &resolved.layers[0];
+        let layer = &resolved.layers()[0];
         let mut stream = std::pin::pin!(client
             .pull_layer(&image, layer, &Credentials::Anonymous)
             .await

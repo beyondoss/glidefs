@@ -134,6 +134,12 @@ pub struct ContentStore {
     download_semaphore: Option<Arc<Semaphore>>,
 }
 
+/// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
+/// filter every lister of manifests uses, the collector's scan included (`glidefs_kernels::manifest_names`).
+pub fn is_manifest_sidecar(relative: &str) -> bool {
+    glidefs_kernels::manifest_names::manifest_sidecar(relative.as_bytes())
+}
+
 impl ContentStore {
     pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str) -> Self {
         Self {
@@ -975,11 +981,7 @@ impl ContentStore {
             let path_str = meta.location.to_string();
             // Extract path relative to manifests/
             if let Some(relative) = path_str.strip_prefix(&prefix_str) {
-                if relative.ends_with(".hot-set")
-                    || relative.ends_with(".boot-set")
-                    || relative.ends_with(".boot-set.meta")
-                    || relative.ends_with(".runspec")
-                {
+                if is_manifest_sidecar(relative) {
                     continue;
                 }
                 if !relative.is_empty() {
