@@ -734,6 +734,10 @@ pub(crate) struct CacheInner {
     pub(super) dir_epoch: AtomicU64,
     pub(super) dir_synced_epoch: AtomicU64,
 
+    /// Group commit of FLUSHes (`WriteCache::flush`, `durability::group_verdict`): the flush in progress and the outcome of the ones done.
+    pub(super) flush_group: parking_lot::Mutex<glidefs_kernels::durability::GroupState>,
+    pub(super) flush_group_cv: parking_lot::Condvar,
+
     /// Test: every directory fsync fails.
     #[cfg(test)]
     pub(super) dir_sync_fails: AtomicBool,

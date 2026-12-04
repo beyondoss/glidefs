@@ -1195,7 +1195,7 @@ impl BlockHandler {
         self.check_flush_threshold();
 
         if sync_after {
-            self.flush()?;
+            self.flush_off_runtime().await?;
         }
 
         self.metrics.record_write_latency(start.elapsed());
@@ -1227,7 +1227,7 @@ impl BlockHandler {
         self.check_flush_threshold();
 
         if sync_after {
-            self.flush()?;
+            self.flush_off_runtime().await?;
         }
 
         Ok(())
@@ -1264,7 +1264,7 @@ impl BlockHandler {
         self.check_flush_threshold();
 
         if sync_after {
-            self.flush()?;
+            self.flush_off_runtime().await?;
         }
 
         Ok(())
@@ -1290,6 +1290,17 @@ impl BlockHandler {
         // Not a write: it syncs what the gate already admitted, so a frozen handler still flushes (`freeze_all` flushes after its cut).
         self.check_not_degraded()?;
         self.cache.flush().map_err(CommandError::from)
+    }
+
+    /// [`flush`](Self::flush) on the blocking pool, for a write that carried FUA: its FLUSH shares fsyncs with every other one in flight
+    /// (`WriteCache::flush`), and waiting for them must not hold a runtime thread (which also serves reads and other writes).
+    async fn flush_off_runtime(&self) -> CommandResult<()> {
+        self.check_not_degraded()?;
+        let cache = Arc::clone(&self.cache);
+        match tokio::task::spawn_blocking(move || cache.flush()).await {
+            Ok(r) => r.map_err(CommandError::from),
+            Err(_) => Err(CommandError::IoError),
+        }
     }
 
     // ========================================================================
@@ -1707,6 +1718,9 @@ impl BlockHandler {
     /// from S3 against its own checksums (filesystem or application). The
     /// failure surfaces as a guest-level read error, not a silent
     /// corruption swallowed by the storage layer.
+    ///
+    /// Returns whether the write owes a sync (`durability::write_admit`'s `sync_after`: it carried FUA). The caller makes it durable with
+    /// [`flush`](Self::flush) before acknowledging, so a batch of such writes can share one.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn commit_after_zc_write_with(
         &self,
@@ -1714,11 +1728,11 @@ impl BlockHandler {
         offset: u64,
         length: u64,
         fua: bool,
-    ) -> CommandResult<()> {
+    ) -> CommandResult<bool> {
         // The admission again, now that the kernel's write has landed: the export may have been fenced or degraded since `pre_write`.
         // The blocks are present by now, so the SSD-space refusal cannot apply.
         let Some(sync_after) = self.admit_write(offset, length, fua, false)? else {
-            return Ok(());
+            return Ok(false);
         };
         let start = Instant::now();
         self.metrics.record_guest_write(length);
@@ -1735,11 +1749,8 @@ impl BlockHandler {
             tracer.record(offset, length, super::write_trace::TraceOp::Write);
         }
         self.check_flush_threshold();
-        if sync_after {
-            self.flush()?;
-        }
         self.metrics.record_write_latency(start.elapsed());
-        Ok(())
+        Ok(sync_after)
     }
 
     /// Build a read plan for the ublk zero-copy path.
