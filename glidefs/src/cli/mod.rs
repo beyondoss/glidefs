@@ -129,7 +129,8 @@ pub enum Commands {
         #[arg(long, default_value = "gc-state.json")]
         state_file: PathBuf,
         /// Operator-driven: abandon the pending-publish markers of a base whose bless crashed and is never retried (the base is
-        /// named without `bases/`). Asserts that no bless of that base is running; collects nothing else.
+        /// named without `bases/`), and the layer claims a crashed collector left. Asserts that no bless of that base and no collector is running;
+        /// collects nothing else.
         #[arg(long)]
         abandon_bless: Option<String>,
     },

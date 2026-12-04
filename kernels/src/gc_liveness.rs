@@ -1116,6 +1116,20 @@ pub proof fn lemma_a_crash_leaves_its_claims_and_changes_nothing_else(s: PS, w: 
 {
 }
 
+/// A pack claimed by a collector that crashed (a superseded token) is reclaimed like any unnamed pack: its claim is another collector's
+/// key, so it stops no collector from claiming, and (nothing being named) the two passes delete it. Only the claim tombstone stays.
+pub proof fn lemma_a_pack_claimed_by_a_dead_collector_is_reclaimed(s: PS, w: int, q: Q, ge: spec_fn(bool) -> bool)
+    requires
+        grace_fairness(ge),
+        col(s, w).gp == Gp::Idle,
+        s.exists,
+    ensures
+        col(step(s, Ev::GClaim { w }), w).claim,
+        !qpass(qpass(q, ge), ge).exists,
+{
+    lemma_an_unnamed_pack_is_reclaimed_within_two_passes(q, ge);
+}
+
 /// Liveness partner of the writer's retry: a writer that finds no claim proceeds; one that finds a claim has an id to try next until
 /// its attempts run out.
 pub proof fn lemma_a_writer_without_a_claim_proceeds(attempt: int, max: int)

@@ -631,13 +631,31 @@ async fn list_all_packs(
 // Reconciliation (two-pass, snapshot-count-independent memory)
 // ---------------------------------------------------------------------------
 
-/// Operator-driven: remove the pending-publish markers of a base whose bless crashed and is never retried. The operator asserts no bless of
+/// Operator-driven: remove the pending-publish markers of a base whose bless crashed and is never retried (and the layer claims left by a
+/// crashed collector). The operator asserts no bless of
 /// the base is running (a live one could still publish, which is what a marker guards); this is the same removal a newer bless's publish
 /// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
 /// rescans and deletes only what nothing names.
 pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str) -> Result<usize> {
     let owner_volume = format!("bases/{base}");
     let mut removed = 0usize;
+    // The bless's own layer markers (`layer-pending/{hex}/{image}.mk`) and, the operator asserting no collector is running, the layer
+    // claims a crashed collector left (they would stop that layer's bless: a layer's path is its digest, so it has no fresh id).
+    for (prefix, only_image) in [("layer-pending", true), ("layer-claims", false)] {
+        let dir = ObjectPath::from(format!("{}/{}/", db_path.trim_end_matches('/'), prefix));
+        let mut stream = store.list(Some(&dir));
+        let mut keys = Vec::new();
+        while let Some(meta) = stream.next().await {
+            let key = meta?.location;
+            if !only_image || key.to_string().ends_with(&format!("/{base}.mk")) {
+                keys.push(key);
+            }
+        }
+        for key in keys {
+            store.delete(&key).await?;
+            removed += 1;
+        }
+    }
     for prefix in discover_s3_prefixes(&**store, db_path).await? {
         let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
         let mut stream = store.list(Some(&chunks));
@@ -2303,6 +2321,18 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(cs.list_markers(0, p1).await.unwrap().is_empty());
         assert_eq!(cs.list_markers(0, p2).await.unwrap().len(), 1, "another owner's marker stays");
+    }
+
+    /// A layer claim a crashed collector left stops that layer's bless; the operator's abandon removes it (and the bless's layer markers).
+    #[tokio::test]
+    async fn test_abandon_clears_a_stale_layer_claim() {
+        use crate::oci::layer_store::{hold_layer_for_publish, layer_claim_key};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let layer = format!("sha256:{}", "dd".repeat(32));
+        s3.put(&ObjectPath::from(layer_claim_key("test", &layer, 4)), object_store::PutPayload::from_static(b"4")).await.unwrap();
+        assert!(hold_layer_for_publish(&s3, "test", &layer, "img").await.is_err(), "the stale claim blocks the bless");
+        assert_eq!(abandon_bless_markers(&s3, "test", "img").await.unwrap(), 1);
+        hold_layer_for_publish(&s3, "test", &layer, "img").await.unwrap();
     }
 
     /// NEW-5: sidecars of a manifest (`.boot-set.meta`, `.runspec`) are not manifests: they do not stop the collector.
