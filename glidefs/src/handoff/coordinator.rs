@@ -22,6 +22,9 @@ use crate::block::state::Active;
 use crate::block::write_cache::{HandoffPhase, WriteCache};
 use crate::handoff::protocol::ExportSnapshot;
 
+/// How long `freeze_all` waits for the writes admitted before the freeze to complete before it fails the handoff.
+const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// All graceful-handoff entry points the predecessor/successor state
 /// machines and `CutoverStrategy` impls need.
 ///
@@ -29,6 +32,10 @@ use crate::handoff::protocol::ExportSnapshot;
 /// is encouraged when the coordinator needs to be shared across tasks.
 pub struct HandoffCoordinator {
     router: Arc<ExportRouter>,
+    /// PREDS_DEAD was sent: from here the successor may be replaying the WAL tail.
+    preds_dead_sent: std::sync::atomic::AtomicBool,
+    /// The successor was killed and reaped.
+    successor_reaped: std::sync::atomic::AtomicBool,
 }
 
 impl HandoffCoordinator {
@@ -36,7 +43,28 @@ impl HandoffCoordinator {
     /// for per-export state; the coordinator just adds handoff-specific
     /// orchestration on top.
     pub fn new(router: Arc<ExportRouter>) -> Self {
-        Self { router }
+        Self {
+            router,
+            preds_dead_sent: std::sync::atomic::AtomicBool::new(false),
+            successor_reaped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// PREDS_DEAD went to the successor.
+    pub fn note_preds_dead_sent(&self) {
+        self.preds_dead_sent.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The successor was killed and reaped: it replays nothing from here.
+    pub fn note_successor_reaped(&self) {
+        self.successor_reaped.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the successor cannot be replaying: PREDS_DEAD was not sent, or the successor was reaped (the `successor_quiet` of
+    /// `handoff_phase::unfreeze`).
+    fn successor_quiet(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        !self.preds_dead_sent.load(Acquire) || self.successor_reaped.load(Acquire)
     }
 
     /// Borrow the underlying router. Used where existing code paths
@@ -101,12 +129,15 @@ impl HandoffCoordinator {
             };
             let state = state.value();
             let last_wal_seq = state.cache.last_persisted_seq();
+            let (generation, lease_revision) = state.cache.held_token();
             out.push(ExportSnapshot {
                 name: name.clone(),
                 size_bytes: state.handler.device_size(),
                 readonly: state.readonly,
                 last_wal_seq,
                 ublk_dev_id: dev_id_map.get(&name).copied(),
+                generation,
+                lease_revision,
             });
         }
 
@@ -174,7 +205,7 @@ impl HandoffCoordinator {
         }
 
         let router = &self.router;
-        stream::iter(to_warm)
+        let failed = stream::iter(to_warm)
             .map(|snap| async move {
                 let attach = async {
                     let config = router.resolve_export(&snap.name).await.ok()??;
@@ -185,7 +216,16 @@ impl HandoffCoordinator {
             .buffer_unordered(16)
             .filter_map(|failed| async move { failed })
             .collect()
-            .await
+            .await;
+
+        // The successor is the same writer as the predecessor: it holds the token the predecessor held, so its syncs are stamped and a volume a
+        // newer holder took still refuses it (`fence_kernel::sync_stamp`).
+        for snap in snapshot {
+            if let Some(state) = self.router.exports_map().get(&snap.name) {
+                state.cache.seed_held_token(snap.generation, snap.lease_revision);
+            }
+        }
+        failed
     }
 
     /// Set the per-export handoff phase on every WriteCache.
@@ -264,6 +304,33 @@ impl HandoffCoordinator {
             })
             .await;
 
+        // CUT: every write admitted before the freeze completes before the WAL is fsynced and the successor replays it (the proven
+        // `handoff_phase::cut`). A write that does not finish in time fails the freeze (the caller aborts and reopens the gates): the successor
+        // never replays under a predecessor that can still append.
+        let cut_errs: Vec<_> = stream::iter(states.iter().map(|(name, handler, _)| (name.clone(), Arc::clone(handler))))
+            .map(|(name, handler)| async move {
+                let deadline = tokio::time::Instant::now() + CUT_WAIT;
+                loop {
+                    if handler.cut_for_handoff() {
+                        return None;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Some(name);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .buffer_unordered(16)
+            .filter_map(|r| async move { r })
+            .collect()
+            .await;
+        if let Some(name) = cut_errs.into_iter().next() {
+            return Err(RouterError::ShutdownIncomplete {
+                incomplete_count: 1,
+                details: format!("writes still in flight on '{name}' after {}s; handoff not cut", CUT_WAIT.as_secs()),
+            });
+        }
+
         let errs: Vec<_> = stream::iter(states.into_iter())
             .map(|(name, _handler, cache)| async move {
                 tokio::task::spawn_blocking(move || cache.flush())
@@ -289,7 +356,9 @@ impl HandoffCoordinator {
     /// Reverse [`Self::freeze_all`]. Called on the predecessor's
     /// revival path if the successor crashes between PREDS_DEAD and
     /// ALIVE.
+    /// A cut gate reopens only while the successor is quiet: PREDS_DEAD was not sent, or the successor was killed and reaped.
     pub async fn unfreeze_all(&self) {
+        let successor_quiet = self.successor_quiet();
         let states: Vec<(Arc<BlockHandler>, Arc<WriteCache<Active>>)> = self
             .router
             .exports_map()
@@ -300,7 +369,7 @@ impl HandoffCoordinator {
             })
             .collect();
         for (h, c) in states {
-            h.unfreeze();
+            h.unfreeze(successor_quiet);
             c.set_handoff_phase(HandoffPhase::Idle).await;
         }
         info!("handoff: handlers unfrozen (handoff aborted)");
@@ -524,6 +593,8 @@ mod tests {
             readonly: false,
             last_wal_seq: 0,
             ublk_dev_id: None,
+            generation: 0,
+            lease_revision: 0,
         }
     }
 

@@ -354,6 +354,17 @@ impl WriteCache<Active> {
         .await;
     }
 
+    /// The fencing token this writer holds: `(generation, lease_revision)`, `0/0` until an attach or a handoff snapshot gives it one.
+    pub fn held_token(&self) -> (u64, u64) {
+        (*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock())
+    }
+
+    /// A handoff successor adopts the token the predecessor held (carried by `ExportSnapshot`).
+    pub fn seed_held_token(&self, generation: u64, lease_revision: u64) {
+        *self.inner.current_generation.lock() = generation;
+        *self.inner.current_lease_revision.lock() = lease_revision;
+    }
+
     /// Read the current handoff phase.
     pub fn handoff_phase(&self) -> super::inner::HandoffPhase {
         super::inner::HandoffPhase::from_u8(
@@ -1584,17 +1595,37 @@ impl WriteCache<Active> {
         let need_sync = !staged_appends.is_empty();
         if need_sync {
             let mut vm = volume_manifest.write();
-            for (chunk_idx, pack_id, live) in staged_appends {
-                total_stats.touched_chunks.insert(chunk_idx);
-                vm.append_pack(chunk_idx, pack_id, live);
+            // The token the manifest carries after this sync is the proven kernel's (`fence_kernel::sync_stamp`): our composite fencing token
+            // (generation + lease_revision) when it is at least the stored one, so a strictly-older incumbent's sync is rejected and a fresh
+            // node learns the owner token; a refusal when the stored token is higher (a restarted writer holding `0/0`, or one a newer holder
+            // fenced) latches fenced and syncs nothing: it never lowers the stored token. 0/0 against 0/0 = un-fenced (zero churn: the
+            // manifest stays v5/v6); a generation-only token (lease_revision 0) stays v7/v8.
+            let (held_gen, held_lease) = self.held_token();
+            match crate::block::fence::sync_stamp(vm.generation, vm.lease_revision, held_gen, held_lease) {
+                crate::block::fence::SyncStamp::Stamp { generation, lease_revision } => {
+                    for (chunk_idx, pack_id, live) in staged_appends {
+                        total_stats.touched_chunks.insert(chunk_idx);
+                        vm.append_pack(chunk_idx, pack_id, live);
+                    }
+                    vm.generation = generation;
+                    vm.lease_revision = lease_revision;
+                }
+                crate::block::fence::SyncStamp::Fenced => {
+                    let superseded_by = vm.generation;
+                    drop(vm);
+                    self.inner
+                        .fenced
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    warn!(
+                        export = %self.inner.export_name,
+                        held = held_gen,
+                        held_lease,
+                        superseded_by,
+                        "manifest sync FENCED: the stored token is above the one this writer holds"
+                    );
+                    return Err(CacheError::Fenced { held: held_gen, superseded_by });
+                }
             }
-            // Stamp our composite fencing token (generation + lease_revision)
-            // into every synced manifest so a strictly-older incumbent's sync is
-            // rejected (and so a fresh node learns the owner token). 0/0 =
-            // un-fenced (zero churn: the manifest stays v5/v6); a generation-only
-            // token (lease_revision 0) stays v7/v8.
-            vm.generation = *self.inner.current_generation.lock();
-            vm.lease_revision = *self.inner.current_lease_revision.lock();
         }
 
         #[cfg(feature = "test-utils")]
@@ -1936,21 +1967,15 @@ impl WriteCache<Active> {
         &self,
         content_store: &ContentStore,
     ) -> Option<CacheError> {
-        let held = *self.inner.current_generation.lock();
-        let held_lease = *self.inner.current_lease_revision.lock();
-        let held_token = crate::block::fence::compose_token(held, held_lease);
-        if held_token == 0 {
-            return None;
-        }
+        let (held, held_lease) = self.held_token();
         let (data, _etag) = content_store
             .get_manifest(&self.inner.export_name)
             .await
             .ok()
             .flatten()?;
         let s3_vm = crate::block::volume_manifest::VolumeManifest::deserialize(&data).ok()?;
-        let s3_token =
-            crate::block::fence::compose_token(s3_vm.generation, s3_vm.lease_revision);
-        if s3_token <= held_token {
+        // The proven kernel's latch (`fence_kernel::fence_latch`): the store's token is strictly above ours, `0/0` included.
+        if !crate::block::fence::fence_latch(held, held_lease, s3_vm.generation, s3_vm.lease_revision) {
             return None;
         }
         self.inner

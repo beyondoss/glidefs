@@ -69,6 +69,10 @@ DEAD (exit 0)                            set_freeze_in_progress(false)
                                             outcome DryRunPassed, CLI exits 0)
 ```
 
+### One writer through a handoff (`handoff_phase`, theorem W)
+
+Per export the predecessor's gate is `Serving`, `Frozen` (the freeze began: no write admitted, admitted ones may be in flight) or `Cut` (frozen with nothing in flight). The successor replays the WAL tail only after PREDS_DEAD, which is sent only after every handler answered `cut`; so a replaying successor means the predecessor admits no write and has none in flight (`thm_one_writer_through_a_handoff`). A cut gate reopens (`unfreeze_all`) only when the successor is quiet: PREDS_DEAD was not sent, or the successor was killed and reaped. Every revival after PREDS_DEAD (socket error, ALIVE timeout, Abort) first kills and reaps the successor (`revive_with_successor_reaped`), then reopens the gates, then recovers the devices; an ALIVE timeout no longer leaves a slow successor replaying beside the revived predecessor. A zero-copy write counts as in flight while it holds the data file's rotation gate (`BlockHandler::cut_for_handoff`); the zero-copy entries check the gate under that guard. A freeze that cannot cut within 30 s fails (Abort(FreezeFailed), gates reopen). The fencing token travels in `ExportSnapshot` (`generation`, `lease_revision`; protocol version 2) so the successor syncs under the predecessor's token.
+
 ### Revival path (successor crashes after PREDS_DEAD)
 
 ```
@@ -76,10 +80,12 @@ DEAD (exit 0)                            set_freeze_in_progress(false)
       │
       ├── socket EOF / error / timeout after alive_wait (60 s)
       │
+      ├── kill + reap the successor (it may be replaying the WAL tail)
+      │
+      ├── unfreeze_all() (reopens a cut gate: the successor was reaped)
+      │
       ├── revive_after_failed_handoff()
       │   recover_quiesced_devices() — reattaches QUIESCED devices to P's own router
-      │
-      ├── unfreeze_all()
       │
       └── P: set_all_caches_freeze(false) → RevivedFromFailedHandoff; SERVING
 ```
@@ -89,7 +95,7 @@ DEAD (exit 0)                            set_freeze_in_progress(false)
 | Term | What It Controls | NOT |
 |---|---|---|
 | **WARMING** | The window where S does all slow startup: foyer open, WAL replay, S3 prefetch, ExportRouter build. P serves I/O normally throughout. | Not the stall window — guests see no I/O impact here. |
-| **freeze** | Per-export gate that blocks new writes and fsyncs the WAL. Set immediately before CUTOVER. Distinct from `freeze_in_progress`. | Not the same as the ublk QUIESCED state (a kernel concept). |
+| **freeze** | Per-export write gate (`gate.rs`, the proven `handoff_phase` kernel: `Serving` -> `Frozen` -> `Cut`). `freeze_all()` freezes every handler (no new write is admitted: `write`, `trim`, `write_zeroes` and the zero-copy entries wait at the gate, held not failed), cuts it once every write admitted before the freeze has completed, then fsyncs the WAL. PREDS_DEAD is sent only after every cut. Distinct from `freeze_in_progress`. | Not the same as the ublk QUIESCED state (a kernel concept). |
 | **freeze_in_progress** | A WriteCache flag set from SIGHUP through end-of-handoff (success or revival). Prevents flush_scheduler from calling `wal.truncate()`. | Not the write-blocking freeze — that's `freeze_all()` called after READY. |
 | **QUIESCED** | Kernel ublk device state after the predecessor drops its UblkServer. In-flight bios queue in the kernel; no userspace daemon is processing them. | Not a glidefs application state — it's a kernel ublk state machine value. |
 | **CRH** (Cooperative Recovery Handoff) | The only implemented strategy. Uses `UBLK_F_USER_RECOVERY`: predecessor drops UblkServer, kernel QUIESCES devices, successor recovers via `START_USER_RECOVERY`+FETCH_REQ+`END_USER_RECOVERY`. | Not the same as crash recovery — CRH requires both processes to cooperate. |
@@ -345,7 +351,7 @@ The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned b
 | `freeze_all()` fails (WAL fsync error) | P sends Abort(FreezeFailed), calls `unfreeze_all()` | Predecessor stays SERVING; investigate WAL/disk |
 | Predecessor cutover fails | P detects error; calls `revive_after_failed_handoff()`; `unfreeze_all()` | `RevivedFromFailedHandoff` — brief stall, no I/O errors if revival succeeds |
 | S crashes after PREDS_DEAD (before ALIVE) | Socket EOF; P calls `revive_after_failed_handoff()` + unfreeze | `RevivedFromFailedHandoff` — P reattaches QUIESCED devices and resumes |
-| ALIVE timeout (S hung in recovery) | alive_wait (60 s) expires; P calls `revive_after_failed_handoff()` | Same as above; S eventually exits when socket closes |
+| ALIVE timeout (S hung in recovery) | alive_wait (60 s) expires; P kills and reaps S, reopens the gates, then calls `revive_after_failed_handoff()` | Same as above; S is dead before P serves again |
 | `revive_after_failed_handoff()` fails | P propagates Err; daemon exits abnormally | Manual operator intervention; cold-start recovery via `recover_quiesced_devices` on next start |
 | Listener fd count mismatch in HelloAck | S logs warn, uses `InheritedFds::default()` | S calls `bind()` fresh; clients see 1 RST per listener, then reconnect |
 

@@ -1200,6 +1200,9 @@ impl ExportRouter {
             let (effective_gen, effective_lease) = (d.holder_generation, d.holder_lease_revision);
             *cache.inner.current_generation.lock() = effective_gen;
             *cache.inner.current_lease_revision.lock() = effective_lease;
+            // A grant makes this writer the holder at a token not below the stored one: the latch a refused sync set (a restart that held `0/0`)
+            // clears, as `fence_kernel::TEvent::SelfAttach` does.
+            cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
 
             // No seize needed: an equal-token re-attach (which includes a fully non-participating 0/0 caller) doesn't change the stored value.
             if !d.seize {

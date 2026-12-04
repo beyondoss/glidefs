@@ -101,6 +101,28 @@ mut_report_without_index = []
 # A cut whose manifest and index entry are both saved is not reported persisted (the retry after a refusal never succeeds): Verus red on `snapshot_objects::snapshot_reported`.
 mut_report_refuses_an_indexed_cut = []
 
+# `handoff_phase` (area W): the handoff write gate. Each is red in Verus and in the glidefs `handoff::gate` test named.
+# A frozen or cut gate admits writes (today's handler: the freeze does not gate): Verus red on `handoff_phase::lemma_every_event_keeps_the_invariant`.
+mut_w2_today = []
+# A frozen gate cuts with writes in flight: Verus red on `handoff_phase::cut`.
+mut_w2_cut_ignores_inflight = []
+# A cut gate serves again while the successor may be replaying: Verus red on `handoff_phase::unfreeze`.
+mut_w2_revive_while_successor_lives = []
+# A serving gate refuses every write (liveness): Verus red on `handoff_phase::lemma_serving_admits`.
+mut_w2_serving_refuses = []
+# A frozen gate never cuts (liveness): Verus red on `handoff_phase::lemma_a_frozen_gate_reaches_cut`.
+mut_w2_frozen_never_cuts = []
+
+# `fence_kernel` sync and latch (area W, W-3): each red in Verus on the named lemma and in the glidefs `block::fence` test.
+# Every sync stamps the writer's token, a lower one included: Verus red on `fence_kernel::thm_the_stored_token_never_falls`.
+mut_w3_sync_stamps_held_always = []
+# A writer holding token 0 never latches fenced: Verus red on `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`.
+mut_w3_zero_held_never_latches = []
+# A writer whose token equals the stored one is refused at sync (liveness): Verus red on `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`.
+mut_w3_sync_fences_its_own_token = []
+# A writer whose token equals the store's latches fenced (liveness): the same.
+mut_w3_latches_an_equal_token = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

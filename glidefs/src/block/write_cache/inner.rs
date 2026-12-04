@@ -940,6 +940,12 @@ impl CacheInner {
         self.data_file.read_arc()
     }
 
+    /// Whether a zero-copy write (or a rotation) holds the data file's rotation gate now: the handoff cut counts it as one more write in flight.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) fn zc_busy(&self) -> bool {
+        self.data_file.try_write().is_none()
+    }
+
     /// Non-blocking variant: returns `None` if `data_file.write()` is
     /// held or queued (task-fair `parking_lot` would block a `read_arc`
     /// here). Used by the ZC dispatch inline fast path.

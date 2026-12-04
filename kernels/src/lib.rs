@@ -9,6 +9,7 @@ pub mod cut_publish;
 pub mod detach_kernel;
 pub mod fence_kernel;
 pub mod flush_kernel;
+pub mod handoff_phase;
 pub mod pack_liveness;
 pub mod purge_gate;
 pub mod read_locate;

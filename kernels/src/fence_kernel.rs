@@ -210,4 +210,230 @@ pub proof fn thm_of_two_racing_attaches_only_the_higher_is_the_holder(stored: in
 {
 }
 
+/// What a manifest sync does about the token the manifest carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStamp {
+    /// The writer's held token is at least the stored one: the sync stamps it (a no-op when equal) and goes on.
+    Stamp { generation: u64, lease_revision: u64 },
+    /// The stored token is higher than the writer's: a newer holder owns the volume; the sync is refused and the writer latches fenced.
+    Fenced,
+}
+
+/// The sync's decision in spec: the token the manifest carries after, or `None` for a refusal.
+#[cfg(not(any(feature = "mut_w3_sync_stamps_held_always", feature = "mut_w3_sync_fences_its_own_token")))]
+pub open spec fn sync_spec(stored: int, held: int) -> Option<int> {
+    if held >= stored { Some(held) } else { None }
+}
+
+/// Mutation: every sync stamps the writer's token, a lower one included (today's `vm.generation = held`).
+#[cfg(feature = "mut_w3_sync_stamps_held_always")]
+pub open spec fn sync_spec(stored: int, held: int) -> Option<int> {
+    Some(held)
+}
+
+/// Mutation: a writer whose token equals the stored one is refused (liveness).
+#[cfg(feature = "mut_w3_sync_fences_its_own_token")]
+pub open spec fn sync_spec(stored: int, held: int) -> Option<int> {
+    if held > stored { Some(held) } else { None }
+}
+
+/// `flush_dirty_inner`'s whole token decision before a manifest PUT: stamp the writer's token only when it is at least the stored one, else
+/// refuse. Called verbatim by `WriteCache` (glidefs `block::write_cache::flush`) with the in-memory manifest's token and the writer's held one.
+pub fn sync_stamp(stored_generation: u64, stored_lease_revision: u64, held_generation: u64, held_lease_revision: u64) -> (r: SyncStamp)
+    ensures
+        match r {
+            SyncStamp::Stamp { generation, lease_revision } => sync_spec(
+                compose_spec(stored_generation, stored_lease_revision),
+                compose_spec(held_generation, held_lease_revision),
+            ) == Some(compose_spec(generation, lease_revision)),
+            SyncStamp::Fenced => sync_spec(
+                compose_spec(stored_generation, stored_lease_revision),
+                compose_spec(held_generation, held_lease_revision),
+            ) is None,
+        },
+{
+    let stored = compose_token(stored_generation, stored_lease_revision);
+    let held = compose_token(held_generation, held_lease_revision);
+    proof {
+        lemma_token_injective(stored_generation, stored_lease_revision, held_generation, held_lease_revision);
+    }
+    if cfg!(feature = "mut_w3_sync_stamps_held_always") {
+        return SyncStamp::Stamp { generation: held_generation, lease_revision: held_lease_revision };
+    }
+    if cfg!(feature = "mut_w3_sync_fences_its_own_token") && held == stored {
+        return SyncStamp::Fenced;
+    }
+    match attach_fence(stored, held) {
+        Fence::Grant => SyncStamp::Stamp { generation: held_generation, lease_revision: held_lease_revision },
+        Fence::Reject => SyncStamp::Fenced,
+    }
+}
+
+/// Whether a writer whose manifest PUT lost the `If-Match` race latches fenced, given the token it holds and the one the store's manifest now
+/// carries: the store's is strictly higher. A held token of `0/0` is no exception (an unattached writer against a fenced volume latches).
+#[cfg(not(any(feature = "mut_w3_zero_held_never_latches", feature = "mut_w3_latches_an_equal_token")))]
+pub open spec fn latch_spec(held: int, s3: int) -> bool {
+    s3 > held
+}
+
+/// Mutation: a writer holding token 0 never latches (today's `if held_token == 0 { return None }`).
+#[cfg(feature = "mut_w3_zero_held_never_latches")]
+pub open spec fn latch_spec(held: int, s3: int) -> bool {
+    held != 0 && s3 > held
+}
+
+/// Mutation: a writer whose token equals the store's latches (liveness).
+#[cfg(feature = "mut_w3_latches_an_equal_token")]
+pub open spec fn latch_spec(held: int, s3: int) -> bool {
+    s3 >= held
+}
+
+/// `fenced_by_newer_token`'s decision (glidefs `WriteCache`): latch the cache fenced (every later write refused) iff the store's token is strictly
+/// above the one this writer holds.
+pub fn fence_latch(held_generation: u64, held_lease_revision: u64, s3_generation: u64, s3_lease_revision: u64) -> (r: bool)
+    ensures
+        r == latch_spec(compose_spec(held_generation, held_lease_revision), compose_spec(s3_generation, s3_lease_revision)),
+{
+    let held = compose_token(held_generation, held_lease_revision);
+    let s3 = compose_token(s3_generation, s3_lease_revision);
+    if cfg!(feature = "mut_w3_zero_held_never_latches") && held == 0 {
+        return false;
+    }
+    if cfg!(feature = "mut_w3_latches_an_equal_token") && s3 == held {
+        return true;
+    }
+    // `attach_fence(stored = s3, mine = held)` refuses exactly when the store's token is above the writer's.
+    matches!(attach_fence(s3, held), Fence::Reject)
+}
+
+/// One writer against the store's token. `held` is the token its cache holds; `latched` is its `fenced` flag (every write refused while set).
+pub struct Tok {
+    pub stored: int,
+    pub held: int,
+    pub latched: bool,
+}
+
+pub enum TEvent {
+    /// Another export's attach with token `t` against the store (`attach_seize`).
+    OtherAttach(int),
+    /// This writer's own attach with token `t` (`attach_seize`; a grant makes it the held token and clears the latch).
+    SelfAttach(int),
+    /// This writer's manifest sync (`sync_stamp`).
+    Sync,
+    /// The writer's process restarted: its cache seeds `0/0` until an attach or a handoff snapshot gives it a token.
+    Restart,
+    /// A handoff successor seeded its cache from the predecessor's `ExportSnapshot` token `t`.
+    Seed(int),
+    /// A manifest PUT lost the `If-Match` race and the writer read the store's token (`fence_latch`).
+    Observe,
+}
+
+pub open spec fn tstart() -> Tok {
+    Tok { stored: 0, held: 0, latched: false }
+}
+
+pub open spec fn tstep(w: Tok, e: TEvent) -> Tok {
+    match e {
+        TEvent::OtherAttach(t) => Tok { stored: attach_step_spec(w.stored, t).1, ..w },
+        TEvent::SelfAttach(t) => {
+            let a = attach_step_spec(w.stored, t);
+            if a.0 is Grant { Tok { stored: a.1, held: t, latched: false } } else { w }
+        },
+        TEvent::Sync => match sync_spec(w.stored, w.held) {
+            Some(s) => Tok { stored: s, ..w },
+            None => Tok { latched: true, ..w },
+        },
+        TEvent::Restart => Tok { held: 0, latched: false, ..w },
+        TEvent::Seed(t) => Tok { held: t, ..w },
+        TEvent::Observe => Tok { latched: w.latched || latch_spec(w.held, w.stored), ..w },
+    }
+}
+
+/// P.volume.glidefs-the-stored-token-never-falls: whichever event runs (an attach by anyone, a sync, a restart that seeds `0/0`, a handoff
+/// seed, a lost-race observation), the token the store carries after is at least the one before: a restarted or stale writer's sync cannot lower it.
+pub proof fn thm_the_stored_token_never_falls(w: Tok, e: TEvent)
+    ensures
+        tstep(w, e).stored >= w.stored,
+{
+}
+
+/// P.volume.glidefs-a-lost-race-writer-below-the-store-is-fenced: after a writer observes the store's token above the one it holds, it is
+/// latched fenced and admits no write, whatever its held token is (`0/0` included); a writer at or above the store's token is not latched
+/// by the observation (liveness partner: it keeps writing, and its sync is stamped).
+pub proof fn thm_a_writer_below_the_store_latches_when_it_observes(w: Tok)
+    ensures
+        w.stored > w.held ==> tstep(w, TEvent::Observe).latched,
+        (w.stored <= w.held && !w.latched) ==> !tstep(w, TEvent::Observe).latched,
+        w.held >= w.stored ==> sync_spec(w.stored, w.held) == Some(w.held),
+        w.held < w.stored ==> sync_spec(w.stored, w.held) is None,
+{
+}
+
+/// Liveness partner of the sync's refusal: a writer seeded with the token it held (a handoff successor) or granted by an attach (a restart) and
+/// not below the store's is stamped, so a refused writer is un-refused by an attach at or above the store's token.
+pub proof fn lemma_a_seeded_writer_at_the_store_token_syncs(w: Tok)
+    ensures
+        tstep(tstep(w, TEvent::Seed(w.stored)), TEvent::Sync).stored == w.stored,
+        !tstep(tstep(w, TEvent::Seed(w.stored)), TEvent::Sync).latched == !w.latched,
+{
+}
+
 } // verus!
+
+#[cfg(test)]
+mod w_tests {
+    use super::*;
+
+    const POINTS: [u64; 6] = [0, 1, 2, 7, u64::MAX - 1, u64::MAX];
+
+    /// `thm_the_stored_token_never_falls`: a sync stamps the writer's token only when it is at least the stored one.
+    #[test]
+    fn a_sync_never_lowers_the_stored_token() {
+        for sg in POINTS {
+            for sr in POINTS {
+                for g in POINTS {
+                    for r in POINTS {
+                        let up = g > sg || (g == sg && r >= sr);
+                        match sync_stamp(sg, sr, g, r) {
+                            SyncStamp::Stamp { generation, lease_revision } => {
+                                assert!(up, "stamped a lower token: stored ({sg},{sr}) held ({g},{r})");
+                                assert_eq!((generation, lease_revision), (g, r));
+                            }
+                            SyncStamp::Fenced => assert!(!up, "refused a caught-up token: stored ({sg},{sr}) held ({g},{r})"),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(sync_stamp(5, 3, 0, 0), SyncStamp::Fenced);
+        assert_eq!(sync_stamp(0, 0, 0, 0), SyncStamp::Stamp { generation: 0, lease_revision: 0 });
+    }
+
+    /// `thm_a_writer_below_the_store_latches_when_it_observes`: the store's token strictly above the held one latches, a `0/0` holder included.
+    #[test]
+    fn a_writer_below_the_store_latches_even_holding_zero() {
+        for hg in POINTS {
+            for hr in POINTS {
+                for g in POINTS {
+                    for r in POINTS {
+                        let above = g > hg || (g == hg && r > hr);
+                        assert_eq!(fence_latch(hg, hr, g, r), above, "held ({hg},{hr}) store ({g},{r})");
+                    }
+                }
+            }
+        }
+        assert!(fence_latch(0, 0, 5, 1));
+        assert!(!fence_latch(0, 0, 0, 0));
+    }
+
+    /// `lemma_a_seeded_writer_at_the_store_token_syncs`: a writer holding exactly the stored token is stamped, and does not latch.
+    #[test]
+    fn a_seeded_writer_at_the_store_token_syncs() {
+        for g in POINTS {
+            for r in POINTS {
+                assert_eq!(sync_stamp(g, r, g, r), SyncStamp::Stamp { generation: g, lease_revision: r });
+                assert!(!fence_latch(g, r, g, r));
+            }
+        }
+    }
+}
