@@ -1414,6 +1414,26 @@ mod tests {
         assert_eq!(wal_append_gate(false, true), SwapGate::Append);
     }
 
+    /// Red under `mut_h2_today`: after a power loss a record no durable marker covers marks no block.
+    #[test]
+    fn after_a_power_loss_a_record_marks_its_block_only_below_a_durable_marker() {
+        assert_eq!(replay_action(false, 3, 4, true), Mark::Dirty);
+        assert_eq!(replay_action(false, 4, 4, true), Mark::Skip);
+        assert_eq!(replay_action(false, 9, 0, true), Mark::Skip);
+        assert_eq!(replay_action(false, 9, 0, false), Mark::Dirty);
+        assert_eq!(replay_action(true, 1, 9, true), Mark::Skip);
+        assert_eq!(flush_marker(5, 4), Some(5));
+        assert_eq!(flush_marker(4, 4), None);
+    }
+
+    /// Red under `mut_d9_today`: a checkpoint syncs the data it names.
+    #[test]
+    fn a_checkpoint_syncs_the_active_file_and_the_rotated_file_once() {
+        assert_eq!(checkpoint_data_plan(false, false), DataPlan { active: true, rotated: false });
+        assert_eq!(checkpoint_data_plan(true, false), DataPlan { active: true, rotated: true });
+        assert_eq!(checkpoint_data_plan(true, true), DataPlan { active: true, rotated: false });
+    }
+
     #[test]
     fn the_replay_floor_starts_at_a_rotation_below_the_snapshot() {
         assert_eq!(replay_floor(100, 40), 40);

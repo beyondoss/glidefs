@@ -4096,7 +4096,7 @@ async fn test_checkpoint_truncates_wal_under_sustained_writes() {
     // the last checkpoint ran exclusive and emptied the WAL
     *cache.inner.flush_sync.lock() = None;
     cache.checkpoint().await.unwrap();
-    assert_eq!(wal_len(), 0);
+    assert_eq!(wal_len(), crate::block::wal::WAL_HEADER_BYTES as u64);
 }
 
 /// The same window across a real process kill: the child writes, completes the
