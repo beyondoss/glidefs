@@ -119,6 +119,25 @@ mut_s9_live_by_delta = []
 mut_purge_prefix_unchecked = []
 # No base is accepted (the liveness partner): Verus red on `purge_tally::purge_prefix`.
 mut_purge_prefix_refuses_all = []
+# `export_lifecycle` (area C). Each is red in Verus on the named fn/lemma and in the named test calling the real kernel.
+# `cleanup_failed_create` deletes the WAL and cache files `create_export` just replayed: Verus red on `export_lifecycle::unwind_removes_local_files`.
+mut_unwind_removes_recovered_wal = []
+# The bless drain ends when a pass claimed nothing, whatever stays dirty or syncing: Verus red on `export_lifecycle::bless_drained` and `lemma_every_bless_event_keeps_the_invariant` (the detach's own drain is unchanged).
+mut_bless_drain_claimed_only = []
+# A purge with a stale token is admitted: Verus red on `export_lifecycle::mutation_gate`.
+mut_purge_admits_stale = []
+# A promote with a stale token is admitted: the same.
+mut_promote_admits_stale = []
+# A cache that failed to close owes nothing: Verus red on `export_lifecycle::owed_after_close`.
+mut_detach_forgives_failed_close = []
+# A lineage read that failed or found nothing records no lineage: Verus red on `export_lifecycle::lineage_record`.
+mut_lineage_failed_is_none = []
+# The attach fence stamps its token with an unconditional PUT (today): Verus red on `fence_kernel::attach_seize` and `export_lifecycle::thm_no_attach_after_a_purge_claim`.
+mut_attach_stamp_unconditional = []
+# An export whose recovery failed or whose definition is unsaved serves: Verus red on `export_lifecycle::boot_fate`.
+mut_boot_serves_unrecovered = []
+# A cache still held by other references counts as closed: Verus red on `export_lifecycle::owed_after_close`.
+mut_detach_forgives_held_cache = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

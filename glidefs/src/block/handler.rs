@@ -157,6 +157,10 @@ pub struct BlockHandler {
     /// Uses AtomicBool so promote_export can change it safely
     readonly: AtomicBool,
 
+    /// Cancelled when the export is torn down: every session that holds this handler (an NBD connection) stops reading requests and drops it,
+    /// so the teardown's last reference to the cache can drop (`Router::teardown_export`).
+    closed: tokio_util::sync::CancellationToken,
+
     /// Set when a mutating handler (write/trim/write_zeroes/flush) panicked
     /// while holding `WriteCache` state mid-mutation. The mutation order is
     /// `set_present → pwrite → capture_page_crcs → transition_to_dirty →
@@ -272,6 +276,7 @@ impl BlockHandler {
             device_size: AtomicU64::new(device_size),
             readonly: AtomicBool::new(readonly),
             degraded: AtomicBool::new(false),
+            closed: tokio_util::sync::CancellationToken::new(),
             frozen: AtomicBool::new(false),
             metrics,
             readahead: Mutex::new(SequentialDetector::new()),
@@ -290,6 +295,16 @@ impl BlockHandler {
 
     /// Attach a read-fault recorder. Used ONLY by the disposable boot-fault
     /// profiler to capture the boot working set; never set in production.
+    /// Fires when the export is torn down; sessions holding this handler end.
+    pub fn closed(&self) -> &tokio_util::sync::CancellationToken {
+        &self.closed
+    }
+
+    /// Tell every session holding this handler that the export is gone.
+    pub fn close(&self) {
+        self.closed.cancel();
+    }
+
     pub fn with_read_tracer(mut self, tracer: Option<Arc<WriteTracer>>) -> Self {
         self.read_tracer = tracer;
         self

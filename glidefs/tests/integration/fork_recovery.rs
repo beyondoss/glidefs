@@ -92,7 +92,7 @@ async fn boot_recover(r: &ExportRouter, cache_dir: &Path, names: &[&str]) -> Vec
         names.iter().map(|n| (n.to_string(), 1.into())).collect();
     std::fs::write(cache_dir.join("ublk_devices.json"), serde_json::to_vec(&map).unwrap()).unwrap();
     let mut out = Vec::new();
-    for config in r.discover_local_exports().await.unwrap() {
+    for config in r.discover_local_exports().await.unwrap().configs {
         let name = config.name.clone();
         out.push((name, r.create_export(config, false, None, None).await));
     }
@@ -336,10 +336,10 @@ async fn purge_leaves_no_local_file_for_the_export() {
 
     // A retaining remove keeps the local files (a detach re-attaches from them).
     r.create_export(cfg("kept", None, None), false, None, None).await.unwrap();
-    r.remove_export("kept", false).await.unwrap();
+    r.detach_export("kept").await.unwrap();
     assert!(!files_of(dir.path(), "kept").is_empty(), "a non-purge remove keeps its local files");
 
-    r.remove_export("gone", true).await.unwrap();
+    r.purge_export("gone", 0, 0).await.unwrap();
     assert_eq!(files_of(dir.path(), "gone"), Vec::<String>::new(), "purge left files behind");
 }
 
@@ -351,6 +351,6 @@ async fn purge_of_an_export_that_is_already_gone_removes_its_files_too() {
     for ext in ["cache", "wal", "wal.lock", "meta"] {
         std::fs::write(dir.path().join(format!("ghost.{ext}")), b"x").unwrap();
     }
-    r.remove_export("ghost", true).await.unwrap();
+    r.purge_export("ghost", 0, 0).await.unwrap();
     assert_eq!(files_of(dir.path(), "ghost"), Vec::<String>::new());
 }
