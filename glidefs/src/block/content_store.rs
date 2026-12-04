@@ -1830,11 +1830,13 @@ mod tests {
             body(router, "async fn delete_export_definition("),
         ];
         for d in deleters {
-            let deletes = d.matches(".delete(").count();
+            // The delete is `StoreFx::delete_purged`, which takes the gate's `PurgeTarget` (a raw `.delete(` is denied by clippy.toml).
+            let deletes = d.matches(".delete_purged(").count();
+            assert!(deletes >= 1, "a purge deleter deletes through the effect: {d}");
             assert_eq!(d.matches("purge_gate(").count(), deletes, "each delete has its gate: {d}");
-            assert!(d.find("purge_gate(").unwrap() < d.find(".delete(").unwrap(), "the gate comes before the delete");
-            assert!(d.matches("target.key()").count() >= deletes, "a delete's path comes from the gate's target");
-            assert!(!d.contains("delete(&meta.location)"), "a delete takes the gate's target, not the listed location");
+            assert!(d.find("purge_gate(").unwrap() < d.find(".delete_purged(").unwrap(), "the gate comes before the delete");
+            assert!(d.matches("&target)").count() >= deletes, "a delete takes the gate's target");
+            assert!(!d.contains(".delete(") && !d.contains("delete_purged(&*self.object_store, &meta"), "a delete takes the gate's target, not the listed location");
         }
         // `PurgeTarget` has one mint.
         let gate = include_str!("../../../kernels/src/purge_gate.rs");
