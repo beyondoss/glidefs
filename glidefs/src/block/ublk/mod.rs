@@ -64,6 +64,7 @@ const ORPHAN_SWEEP_CONCURRENCY: usize = 16;
 struct ProbedDev {
     dev_id: i32,
     name: String,
+    state: u32,
     export_name: Option<String>,
     nr_queues: u16,
 }
@@ -319,7 +320,7 @@ impl UblkServer {
         // preferred dev_id. Cheap (single ctrl cmd) and only runs when
         // we actually have a persisted id.
         let quiesced_nr_queues = match preferred_id {
-            Some(dev_id) => probe_quiesced_glidefs(dev_id).await,
+            Some(dev_id) => probe_quiesced_glidefs(dev_id, export_name).await,
             None => None,
         };
 
@@ -449,28 +450,32 @@ impl UblkServer {
 }
 
 /// Probe a kernel ublk device by id. Returns `Some(nr_hw_queues)` iff
-/// the device exists, is owned by us (name `"glidefs"` or `"none"` — the
-/// latter being a mid-startup orphan whose json wasn't persisted before
-/// the previous daemon died), and is currently in `UBLK_S_DEV_QUIESCED`
-/// state. Returns `None` for anything else (missing, LIVE, STOPPED, or
+/// `ublk_ctrl_kernel::add_verdict` takes it over for `export_name`: the device is ours
+/// (name `"glidefs"` or `"none"`), is `UBLK_S_DEV_QUIESCED`, and its run-dir JSON records
+/// this export (a device recorded for another export, or none, is never recovered onto this one). Returns `None` for anything else (missing, LIVE, STOPPED, or
 /// owned by a different ublk consumer).
 ///
 /// Used by `add_device` to detect "the dev_id we want is parked from a
 /// previous run" and switch to the recover path instead of letting
 /// `UBLK_CMD_ADD_DEV` fail with `-EEXIST`.
-async fn probe_quiesced_glidefs(dev_id: i32) -> Option<u16> {
+async fn probe_quiesced_glidefs(dev_id: i32, export_name: &str) -> Option<u16> {
+    let wanted = export_name.to_string();
     tokio::task::spawn_blocking(move || -> Option<u16> {
+        use glidefs_kernels::ublk_ctrl_kernel::{add_verdict, Add};
         let ctrl = ublk_core::ctrl::UblkCtrl::new_simple(dev_id).ok()?;
         let name = ctrl.get_name();
-        if name != "glidefs" && name != "none" {
-            return None;
+        let recorded = ctrl
+            .get_target_data_from_json()
+            .and_then(|v| v.get("export_name")?.as_str().map(String::from));
+        match add_verdict(
+            name.as_bytes(),
+            u32::from(ctrl.dev_info().state),
+            recorded.as_deref().map(str::as_bytes),
+            wanted.as_bytes(),
+        ) {
+            Add::Recover => Some(ctrl.dev_info().nr_hw_queues),
+            Add::Register => None,
         }
-        if u32::from(ctrl.dev_info().state)
-            != ublk_core::sys::UBLK_S_DEV_QUIESCED
-        {
-            return None;
-        }
-        Some(ctrl.dev_info().nr_hw_queues)
     })
     .await
     .ok()
@@ -570,30 +575,15 @@ impl UblkServer {
                     }
                 };
 
-                // Filter by ownership. `name == "none"` = mid-startup
-                // orphan (JSON not yet persisted when daemon died); also
-                // ours by elimination. Skip devices owned by other ublk
-                // consumers to avoid stomping on their state.
+                // Ownership and state are judged by `ublk_ctrl_kernel::scan_verdict` below, with the
+                // export the run-dir JSON records.
                 let name = ctrl.get_name();
-                if name != "glidefs" && name != "none" {
-                    tracing::debug!(dev_id, %name, "skipping non-glidefs ublk device");
-                    continue;
-                }
-
-                // Only recover QUIESCED devices. LIVE devices are still
-                // serving I/O (somehow); leave them alone. STOPPED
-                // devices are mid-teardown.
                 let state = u32::from(ctrl.dev_info().state);
-                if state != ublk_core::sys::UBLK_S_DEV_QUIESCED {
-                    tracing::debug!(dev_id, %name, state, "skipping non-QUIESCED device");
-                    continue;
-                }
-
                 let export_name = ctrl
                     .get_target_data_from_json()
                     .and_then(|v| v.get("export_name")?.as_str().map(String::from));
                 let nr_queues = ctrl.dev_info().nr_hw_queues;
-                probed.push(ProbedDev { dev_id, name, export_name, nr_queues });
+                probed.push(ProbedDev { dev_id, name, state, export_name, nr_queues });
             }
             probed
         })
@@ -613,30 +603,36 @@ impl UblkServer {
         let mut to_recover: Vec<(i32, String, Arc<BlockHandler>, u16)> = Vec::new();
         let mut orphans_to_kill: Vec<i32> = Vec::new();
         for p in probed {
-            let Some(export_name) = p.export_name else {
-                tracing::warn!(
-                    dev_id = p.dev_id, name = %p.name,
-                    "QUIESCED orphan has no export_name JSON; queuing for kill"
-                );
-                orphans_to_kill.push(p.dev_id);
-                continue;
-            };
-
-            if self.devices.contains_key(&export_name) {
-                tracing::debug!(dev_id = p.dev_id, export = %export_name, "already registered, skipping");
-                continue;
+            use glidefs_kernels::ublk_ctrl_kernel::{scan_verdict, Scan};
+            let handler = p.export_name.as_deref().and_then(|e| get_handler(e));
+            let registered = p
+                .export_name
+                .as_deref()
+                .is_some_and(|e| self.devices.contains_key(e));
+            let verdict = scan_verdict(
+                p.name.as_bytes(),
+                p.state,
+                p.export_name.is_some(),
+                registered,
+                handler.is_some(),
+            );
+            match (verdict, p.export_name, handler) {
+                (Scan::Skip, ..) => {
+                    tracing::debug!(dev_id = p.dev_id, name = %p.name, state = p.state, "skipping ublk device");
+                }
+                (Scan::Kill, export, _) => {
+                    tracing::warn!(
+                        dev_id = p.dev_id, name = %p.name, export = ?export,
+                        "QUIESCED glidefs device has no export or handler; queuing for kill"
+                    );
+                    orphans_to_kill.push(p.dev_id);
+                }
+                (Scan::Recover, Some(export_name), Some(handler)) => {
+                    to_recover.push((p.dev_id, export_name, handler, p.nr_queues));
+                }
+                // The kernel recovers only a device that records an export with a handler.
+                (Scan::Recover, ..) => orphans_to_kill.push(p.dev_id),
             }
-
-            let Some(handler) = get_handler(&export_name) else {
-                tracing::warn!(
-                    dev_id = p.dev_id, export = %export_name,
-                    "QUIESCED device for unknown export; queuing for kill"
-                );
-                orphans_to_kill.push(p.dev_id);
-                continue;
-            };
-
-            to_recover.push((p.dev_id, export_name, handler, p.nr_queues));
         }
 
         // Run `recover()` concurrently. Each call wraps its kernel ops

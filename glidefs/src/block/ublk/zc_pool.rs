@@ -65,7 +65,7 @@ pub(super) struct ZcTicket {
     pub(super) ready: oneshot::Receiver<Result<(), String>>,
     /// Resolves when the queue has ended and its slot is released, or when
     /// the worker exits.
-    pub(super) done: oneshot::Receiver<()>,
+    pub(super) done: oneshot::Receiver<i32>,
 }
 
 impl ZcPool {
@@ -174,7 +174,7 @@ impl ZcPool {
         };
         let key = self.next_key.fetch_add(1, Ordering::Relaxed);
         let (ready_tx, ready) = oneshot::channel();
-        let (done_tx, done) = oneshot::channel();
+        let (done_tx, done) = oneshot::channel::<i32>();
         let queues = Arc::clone(&slot.queues);
         worker.add_queue(ZcQueueSpec {
             key,
@@ -185,9 +185,14 @@ impl ZcPool {
             ready: Box::new(move |r| {
                 let _ = ready_tx.send(r.map_err(|e| format!("{e:?}")));
             }),
-            done: Box::new(move |_| {
+            done: Box::new(move |r| {
                 queues.fetch_sub(1, Ordering::AcqRel);
-                let _ = done_tx.send(());
+                // 0 = the queue ended cleanly; else the worker's failure (`completion_kernel::exit_result`).
+                let _ = done_tx.send(match r {
+                    Ok(()) => 0,
+                    Err(UblkError::OtherError(e)) if e < 0 => e,
+                    Err(_) => -libc::EIO,
+                });
             }),
         });
         Ok(ZcTicket {

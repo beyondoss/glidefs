@@ -4717,6 +4717,7 @@ dependencies = [
  "bitmaps",
  "derive_setters",
  "env_logger",
+ "glidefs-kernels",
  "io-uring",
  "libc",
  "log",
