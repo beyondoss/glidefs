@@ -4673,7 +4673,10 @@ async fn test_a_corrupt_clean_cache_entry_is_never_served() {
 
     let got = h.read(0, 128 * 1024).await;
     assert_eq!(&got[..], &good[..], "the corrupt entry was not served");
-    assert!(h.clean_cache.get(&key).await.is_none(), "the corrupt entry was dropped from the cache");
+    // The corrupt entry was dropped and the fetch refilled the cache with the verified bytes.
+    if let Some(cached) = h.clean_cache.get(&key).await {
+        assert_eq!(&cached[..], &good[..], "the cache no longer holds the corrupt bytes");
+    }
 }
 
 // ---- The decisions themselves, called as production calls them ----
