@@ -109,7 +109,7 @@ mod tests {
         // No other function builds a manifest key and PUTs it.
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         let writers = prod.matches("manifest_s3_key(name)").count();
-        let reads_or_head = ["get_manifest(", "head_manifest(", "head_manifest_seen(", "head_manifest_etag(", "delete_manifest(", "publish_manifest(", "seed_manifest("];
+        let reads_or_head = ["get_manifest(", "head_manifest(", "head_manifest_seen(", "head_manifest_etag(", "head_fork_source(", "delete_manifest(", "publish_manifest(", "seed_manifest("];
         let accounted: usize = reads_or_head.iter().map(|f| usize::from(body(&format!("pub async fn {f}")).contains("manifest_s3_key(name)"))).sum();
         assert_eq!(writers, accounted, "a function builds a manifest key outside the accounted readers and the publish path");
         let seed = body("pub async fn seed_manifest(");
