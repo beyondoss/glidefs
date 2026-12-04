@@ -35,7 +35,7 @@ fn a_ranges_shards_are_taken_lowest_first_each_once() {
                 let mut got = Vec::new();
                 let mut from = 0;
                 while let Some(x) = next_shard(s, e, shards, from) {
-                    assert!(x >= from && x < shards);
+                    assert!(x >= from && x < shards, "shards={shards} s={s} e={e}: {x} after {from}");
                     got.push(x);
                     from = x + 1;
                 }

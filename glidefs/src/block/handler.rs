@@ -1971,11 +1971,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_range_past_the_lock_array_locks_shards_of_the_array() {
         let (handler, _temp) = test_handler().await;
-        let guards = handler.lock_write_range(5000, 5002).await;
+        // Bounded: a lock order that retakes a shard it holds would wait on itself; that fails the test instead of hanging it.
+        let deadline = std::time::Duration::from_secs(5);
+        let guards = tokio::time::timeout(deadline, handler.lock_write_range(5000, 5002)).await.expect("lock_write_range deadlocked on itself");
         assert_eq!(guards.len(), 3);
         drop(guards);
         // A range that wraps the array locks both of its shards, in ascending order, and one block locks one shard.
-        let guards = handler.lock_write_range(WRITE_LOCK_SHARDS as u64 - 1, WRITE_LOCK_SHARDS as u64).await;
+        let guards = tokio::time::timeout(deadline, handler.lock_write_range(WRITE_LOCK_SHARDS as u64 - 1, WRITE_LOCK_SHARDS as u64))
+            .await
+            .expect("lock_write_range deadlocked on itself");
         assert_eq!(guards.len(), 2);
         drop(guards);
         assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
@@ -1997,7 +2001,7 @@ pub(crate) mod tests {
         let free = handler.block_write_locks[top as usize].try_lock().is_ok();
         assert!(free, "a writer waiting on shard 0 must not hold shard {top}");
         drop(held);
-        assert_eq!(waiter.await.unwrap(), 2);
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("the waiter never got its shards").unwrap(), 2);
     }
 
     #[tokio::test]
