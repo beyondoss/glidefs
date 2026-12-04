@@ -25,7 +25,7 @@
 //! generation is refused whatever the revisions, and a token that caught up is
 //! admitted. instd's `recovery_kernel.rs` states the same lemmas over its twin.
 
-pub use glidefs_kernels::fence_kernel::{Attach, Fence, SyncStamp, adopt_seed, attach_fence, attach_install, attach_seize, compose_token, fence_attach, fence_latch, sync_stamp};
+pub use glidefs_kernels::fence_kernel::{Attach, Fence, PutMode, SyncStamp, adopt_seed, attach_fence, attach_install, attach_seize, compose_token, fence_attach, fence_latch, sync_stamp};
 
 #[cfg(test)]
 mod tests {
@@ -72,7 +72,7 @@ mod tests {
         let lo = (6u64, 2u64);
         let hi = (6u64, 9u64);
         let step = |s: (u64, u64), m: (u64, u64)| {
-            let d = attach_seize(s.0, s.1, m.0, m.1);
+            let d = attach_seize(s.0, s.1, m.0, m.1, true);
             (d.fence, (d.holder_generation, d.holder_lease_revision))
         };
         let (f1, s1) = step(stored, lo);
@@ -88,11 +88,11 @@ mod tests {
     /// An equal-token re-attach (and a `0/0` caller against an unfenced volume) is granted and stamps nothing.
     #[test]
     fn an_equal_token_attach_stamps_nothing() {
-        let d = attach_seize(5, 3, 5, 3);
+        let d = attach_seize(5, 3, 5, 3, true);
         assert_eq!((d.fence, d.seize), (Fence::Grant, false));
-        let d = attach_seize(0, 0, 0, 0);
+        let d = attach_seize(0, 0, 0, 0, true);
         assert_eq!((d.fence, d.seize), (Fence::Grant, false));
-        let d = attach_seize(5, 3, 5, 4);
+        let d = attach_seize(5, 3, 5, 4, true);
         assert_eq!((d.fence, d.seize), (Fence::Grant, true));
     }
 
