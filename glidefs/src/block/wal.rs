@@ -168,6 +168,9 @@ pub struct Wal {
     syncs_done: std::sync::atomic::AtomicU32,
     #[allow(dead_code)]
     path: PathBuf,
+    /// Test-only fault injection: every append fails while set.
+    #[cfg(feature = "test-utils")]
+    fail_appends: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: Wal only exposes:
@@ -319,6 +322,8 @@ impl Wal {
             files: parking_lot::Mutex::new(vec![file]),
             format_v2: std::sync::atomic::AtomicBool::new(format == glidefs_kernels::durability::WalFormat::V2),
             rewrote: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-utils")]
+            fail_appends: std::sync::atomic::AtomicBool::new(false),
             swap_dir_synced: std::sync::atomic::AtomicBool::new(false),
             marker_below: std::sync::atomic::AtomicU64::new(0),
             _lockfile: lockfile,
@@ -431,9 +436,19 @@ impl Wal {
     ///
     /// The `buf` should contain one or more entries serialized via
     /// `serialize_entry()`.
+    /// Test-only: make every append fail (or stop failing).
+    #[cfg(feature = "test-utils")]
+    pub fn set_fail_appends(&self, on: bool) {
+        self.fail_appends.store(on, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn append_batch(&self, buf: &mut [u8]) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
+        }
+        #[cfg(feature = "test-utils")]
+        if self.fail_appends.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("injected WAL append failure"));
         }
         self.prepare_append()?;
         let _guard = self.guard.read();

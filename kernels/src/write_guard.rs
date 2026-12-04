@@ -2,15 +2,16 @@
 //! (`lock_write_range`, `write_cache::write_materialized`).
 //!
 //! * [`shard_of`]: the lock shard of a block. Two writers that touch one block take the same shard lock, so their read-modify-writes of it do not
-//!   interleave ([`thm_x_a_writers_of_a_shared_block_take_one_lock`], [`thm_x_two_holders_of_a_shard_never_share_a_block`]). The shards of a
-//!   range are taken in ascending order, so no wait cycle forms ([`lemma_x_a_wait_goes_to_a_higher_ranked_holder`]).
+//!   interleave ([`thm_x_a_writers_of_a_shared_block_take_one_lock`], [`thm_x_two_holders_of_a_shard_never_share_a_block`]). NOT proved here:
+//!   that the shards of a range are taken in an order that cannot deadlock (production sorts them ascending, `lock_write_range`).
 //! * [`preimage_lands`]: a materialized pre-image (a block fetched from the store under a claim) is landed only if the claim's token is still the
 //!   block's live token and the block is still `CLEAN`, decided with the data-file write lock held. Every guest write invalidates the token
 //!   before it makes the block present, so a pre-image fetched before a guest write never lands over it
 //!   ([`thm_x_a_stale_preimage_never_lands`]); the write lock drains the writers that were already past the gate.
 //!
-//! Environment (premises, not claims about our code): E-mutex (a held shard lock excludes the others; a holder releases), E-rwlock (the
-//! data-file write lock is granted only when no read-lock holder remains; a holder releases).
+//! Premises (named axioms, not claims about our code):
+//! * AX-mutex: a held shard lock excludes every other taker of that shard, and its holder releases it.
+//! * AX-rwlock: the data-file write lock is granted only when no read-lock holder remains, and a holder releases it.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_x4_preimage_ignores_token` (the token is not consulted),
 //! `mut_x5_preimage_ignores_clean` (the state is not consulted), `mut_x6_shard_out_of_range` (the shard is not reduced to the lock array).
@@ -84,18 +85,6 @@ pub proof fn thm_x_two_holders_of_a_shard_never_share_a_block(b1: u64, b2: u64, 
         held1 != held2,
     ensures
         b1 != b2,
-{
-}
-
-/// Each writer's rank is the highest shard it holds; it waits for a shard higher than every shard it holds (ascending acquisition). A wait for a
-/// shard some other writer holds therefore goes to a writer of higher rank, so a chain of waits strictly rises and no cycle forms. With E-mutex's
-/// release, the writer of the highest rank in any set of waiting writers is not waiting, so it proceeds and releases.
-pub proof fn lemma_x_a_wait_goes_to_a_higher_ranked_holder(rank_a: int, wants_a: int, rank_b: int)
-    requires
-        wants_a > rank_a,
-        rank_b >= wants_a,
-    ensures
-        rank_a < rank_b,
 {
 }
 

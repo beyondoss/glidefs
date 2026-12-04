@@ -351,6 +351,8 @@ mut_oci10_today = []
 # `write_order` (area X). Each is red in Verus on `write_order` and in `kernels/tests/write_order.rs`.
 # A write that finds its block already DIRTY never appends its record: glidefs `write_cache::tests::test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowledged`.
 mut_x1_today = []
+# A write whose WAL append failed releases its obligation (today): glidefs `write_cache::tests::test_a_failed_append_leaves_the_obligation_standing`.
+mut_x7_today = []
 # A mark is admitted before the data landed.
 mut_x2_commit_before_data = []
 # A rotation is admitted with a writer between gate entry and acknowledgement.

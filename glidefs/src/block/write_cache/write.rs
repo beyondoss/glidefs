@@ -55,11 +55,21 @@ impl WriteCache<Active> {
         #[cfg(feature = "test-utils")]
         self.inner.sync_gate(super::inner::FlushStep::WriterMarkedBeforeAppend);
 
-        if !batch.is_empty() {
-            self.inner.wal.append_batch(&mut batch)?;
-            self.inner.wal.flush()?;
+        let appended: Result<(), CacheError> = if batch.is_empty() {
+            Ok(())
+        } else {
+            self.inner.wal.append_batch(&mut batch).and_then(|()| self.inner.wal.flush()).map_err(CacheError::from)
+        };
+        // Only a successful append releases the obligation (`write_order::append_settles`): a failed one leaves the block DIRTY with no record,
+        // so the counter keeps this writer's increment and every later write that finds a DIRTY block appends its own record.
+        if let Some(unlogged) = unlogged {
+            if glidefs_kernels::write_order::append_settles(appended.is_ok()) {
+                drop(unlogged);
+            } else {
+                std::mem::forget(unlogged);
+            }
         }
-        drop(unlogged);
+        appended?;
 
         Ok(landed.commit_token())
     }
@@ -145,11 +155,11 @@ impl WriteCache<Active> {
         let landed = self
             .inner
             .promote_claim
-            .if_valid(block_idx, claim.token, || -> Result<bool, CacheError> {
-                // The claim's token is live (we are inside `if_valid`) and the block must still be CLEAN
-                // (`write_guard::preimage_lands`: both, or the pre-image is stale).
+            .with_claim(block_idx, claim.token, |live: bool| -> Result<bool, CacheError> {
+                // The claim's token must still be the live one and the block still CLEAN (`write_guard::preimage_lands`), both
+                // read under the claim map's lock, or the pre-image is stale.
                 if !glidefs_kernels::write_guard::preimage_lands(
-                    true,
+                    live,
                     self.inner.state_map.get(block_idx) == SparseBlockState::CLEAN,
                 ) {
                     // Stolen: a guest write committed newer data for this block.
@@ -162,14 +172,6 @@ impl WriteCache<Active> {
                 })?;
                 let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
                 Ok(true)
-            })
-            // Claim no longer ours: the block was re-claimed by a later
-            // writer while we fetched. Our pre-image is stale — skip it.
-            .unwrap_or_else(|| {
-                Ok(glidefs_kernels::write_guard::preimage_lands(
-                    false,
-                    self.inner.state_map.get(block_idx) == SparseBlockState::CLEAN,
-                ))
             })?;
         drop(df);
         Ok(landed)

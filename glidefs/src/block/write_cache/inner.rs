@@ -434,6 +434,16 @@ impl PromoteClaimBitmap {
         }
     }
 
+    /// Run `f(live)` holding the claim map across it, `live` being whether `token` is still the live, un-invalidated claim on `idx`: the
+    /// caller decides (`write_guard::preimage_lands`) and, if it lands, writes inside the same critical section.
+    ///
+    /// `f` must not re-enter the claim map (the mutex is not reentrant).
+    pub(super) fn with_claim<R>(&self, idx: usize, token: ClaimToken, f: impl FnOnce(bool) -> R) -> R {
+        let g = self.in_flight.lock();
+        let live = matches!(g.get(&idx), Some(slot) if slot.valid && slot.token == token);
+        f(live)
+    }
+
     /// Invalidate the live claim on `idx`, if any. Called by every
     /// `NOT_PRESENT → CLEAN` transition that bypasses the claim, BEFORE the
     /// state flips — so a holder that reads `CLEAN` and then finds its token
@@ -1695,7 +1705,7 @@ impl CacheInner {
                     // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`.
                     let mut dirtied = false;
                     // Counted from before the CAS to the end of the append (`write_order::append_needed`).
-                    let _unlogged = Unlogged::enter(&self.unlogged_appends);
+                    let unlogged = Unlogged::enter(&self.unlogged_appends);
                     if state == SparseBlockState::SYNCING {
                         if self
                             .state_map
@@ -1713,12 +1723,20 @@ impl CacheInner {
                         self.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
                         dirtied = true;
                     }
-                    if dirtied {
+                    let appended = if dirtied {
                         let mut batch = Vec::new();
                         crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
-                        self.wal.append_batch(&mut batch)?;
-                        self.wal.flush()?;
+                        self.wal.append_batch(&mut batch).and_then(|()| self.wal.flush())
+                    } else {
+                        Ok(())
+                    };
+                    // A failed append leaves the obligation standing (`write_order::append_settles`).
+                    if glidefs_kernels::write_order::append_settles(appended.is_ok()) {
+                        drop(unlogged);
+                    } else {
+                        std::mem::forget(unlogged);
                     }
+                    appended?;
                     // _guard drops here, releasing the claim + waking waiters.
                     break;
                 }

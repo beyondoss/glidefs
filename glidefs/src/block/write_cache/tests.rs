@@ -5240,3 +5240,32 @@ async fn test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowle
         "block 5's acknowledged, flushed write has no WAL record: recovery reads it from the store"
     );
 }
+
+/// A write whose WAL append failed leaves its block DIRTY with no record and its obligation standing: a later write that finds the block DIRTY
+/// appends its own record, so the FLUSH acknowledged after it covers a block recovery can name (`write_order::append_settles`, X-WAL).
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_failed_append_leaves_the_obligation_standing() {
+    let cd = CrashDir::new().await;
+    let cache = Arc::new(cd.open().await);
+    cache.inner.wal.set_fail_appends(true);
+    assert!(cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).is_err(), "the append failed: the write is not acknowledged");
+    cache.inner.wal.set_fail_appends(false);
+    // The block is DIRTY with no record. A later write to it is acknowledged and flushed.
+    cache.write((5 * CK_BS) as u64, &vec![0x66; CK_BS]).unwrap();
+    cache.flush().unwrap();
+    let image = TempDir::new().unwrap();
+    let st = std::process::Command::new("cp")
+        .args(["-a", "--no-target-directory"])
+        .arg(cd.dir.path())
+        .arg(image.path())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let crashed = WriteCache::<Initializing>::open(test_config(image.path())).unwrap().finish_recovery().await.unwrap();
+    assert_eq!(
+        crashed.inner.state_map.get(5),
+        SparseBlockState::DIRTY,
+        "block 5's acknowledged, flushed write has no WAL record: recovery reads it from the store"
+    );
+}

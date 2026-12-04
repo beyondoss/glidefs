@@ -6,8 +6,7 @@
 //! * [`Landed`]: made only by [`Promoted::land`] (the data write returned) or [`Promoted::kernel_landed`] (the kernel's `WRITE_FIXED` completed).
 //! * [`Committed`]: made only by the commit (`WriteCache::wal_append_and_mark_dirty` takes a [`Landed`]).
 //!
-//! The tokens are zero-sized. Each transition also asks the kernel's `write_step` in debug builds, so the table the model proves is the table the
-//! code takes.
+//! The tokens are zero-sized: the order is the types'. `write_order::write_step` is the table the model takes (the same four steps).
 //!
 //! ```compile_fail
 //! // Nothing marks a block DIRTY without a landed write: a token cannot be built outside this module.
@@ -29,7 +28,6 @@
 
 use super::inner::{CacheInner, SyncFile};
 use super::CacheError;
-use glidefs_kernels::write_order::{WEv, WPh, write_step};
 
 /// Promote is done under the rotation gate. See the module docs.
 #[must_use = "a write that promoted must land its data"]
@@ -57,7 +55,6 @@ impl Promoted {
         require_promotion: bool,
     ) -> Result<Self, CacheError> {
         inner.promote_syncing_blocks(df, start_block, end_block, require_promotion)?;
-        debug_assert_eq!(write_step(WPh::Idle, WEv::Enter), Some(WPh::Promoted));
         Ok(Self(()))
     }
 
@@ -75,21 +72,18 @@ impl Promoted {
     /// Land the data (`f` writes it to the active file).
     pub(super) fn land(self, f: impl FnOnce() -> Result<(), CacheError>) -> Result<Landed, CacheError> {
         f()?;
-        debug_assert_eq!(write_step(WPh::Promoted, WEv::Land), Some(WPh::Written));
         Ok(Landed(()))
     }
 
     /// The kernel's `WRITE_FIXED` completed with a non-negative result.
     #[cfg_attr(not(all(target_os = "linux", feature = "ublk")), allow(dead_code))]
     pub fn kernel_landed(self) -> Landed {
-        debug_assert_eq!(write_step(WPh::Promoted, WEv::Land), Some(WPh::Written));
         Landed(())
     }
 }
 
 impl Landed {
     pub(super) fn commit_token(self) -> Committed {
-        debug_assert_eq!(write_step(WPh::Written, WEv::Mark), Some(WPh::Marked));
         Committed(())
     }
 }
