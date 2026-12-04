@@ -268,9 +268,13 @@ pub fn upload_verdict(created: bool, claim: Slot) -> (v: DedupVerdict)
 /// `definition_found`: the volume's definition exists; `token`: the (generation, lease) the marker was made under.
 /// Newer holder, or the volume gone (no manifest and no definition).
 pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, definition_found: bool, token: (u64, u64)) -> bool {
+    if cfg!(feature = "mut_marker_never_reclaimed") {
+        false
+    } else {
     match stamp {
         Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
         None => !definition_found,
+    }
     }
 }
 
@@ -278,9 +282,13 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, definition_found: bool, tok
     ensures
         r == marker_reclaimable_spec(stamp, definition_found, token),
 {
-    match stamp {
-        Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
-        None => !definition_found,
+    if cfg!(feature = "mut_marker_never_reclaimed") {
+        false
+    } else {
+        match stamp {
+            Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
+            None => !definition_found,
+        }
     }
 }
 
