@@ -1849,7 +1849,7 @@ mod tests {
     }
 
     /// Every deleter a purge reaches passes each key through `purge_gate` before the delete, and `purge_s3_state` reaches nothing else. A
-    /// delete without its gate, a fifth step in `purge_s3_state` or a direct store call there turns this red.
+    /// delete without its gate, a sixth step in `purge_s3_state` or a direct store call there turns this red.
     #[test]
     fn purge_gate_structure() {
         fn body<'a>(src: &'a str, head: &str) -> &'a str {
@@ -1859,7 +1859,7 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".delete_manifest(", ".delete_all_snapshots(", ".delete_snapshot_index_entries(", ".delete_export_definition("] {
+        for call in [".delete_manifest(", ".delete_all_snapshots(", ".delete_snapshot_index_entries(", ".delete_own_image_entry(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
@@ -1868,6 +1868,7 @@ mod tests {
             body(store, "pub async fn delete_manifest("),
             body(store, "pub async fn delete_all_snapshots("),
             body(router, "async fn delete_snapshot_index_entries("),
+            body(router, "async fn delete_own_image_entry("),
             body(router, "async fn delete_export_definition("),
         ];
         for d in deleters {

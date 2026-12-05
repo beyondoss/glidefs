@@ -13,6 +13,8 @@ categories = ["filesystem", "network-programming"]
 
 [features]
 default = []
+# The purge keeps the disk's own image-index entry: `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` must fail.
+mut_purge_gate_skips_image_index = ["glidefs-kernels/mut_purge_gate_skips_image_index"]
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.
 # `mut_owner_check_outside_lock` must fail `test_concurrent_owned_cuts_answer_one_sequence`.
 mut_list_ignores_owner = ["glidefs-kernels/mut_list_ignores_owner"]

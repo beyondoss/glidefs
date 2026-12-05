@@ -1447,6 +1447,7 @@ async fn fork_chain_integrity() {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         server
             .router
@@ -1556,6 +1557,7 @@ async fn fork_deep_chain_read_through() {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             };
             server
                 .router
@@ -2612,6 +2614,7 @@ async fn soak_mixed_operations() {
                             transport: None,
                             compaction_cooldown: None,
                             source: None,
+                            kind: None,
                         };
                         server
                             .router
@@ -2997,6 +3000,7 @@ async fn soak_fork_chain_churn() {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             };
             server
                 .router
