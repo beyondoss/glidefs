@@ -106,6 +106,10 @@ mut_keep_omits_clock_skew = []
 # The purge gate admits every key, a pack's included: Verus red on `purge_gate::not_a_pack`.
 mut_purge_gate_admits_packs = []
 
+# The purge keeps the disk's own image-index entry: Verus red on `purge_gate::image_entry_goes`; glidefs
+# `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` and `purge_gate::tests::only_the_disks_own_image_entry_goes`.
+mut_purge_gate_skips_image_index = []
+
 # The recovered counters are the deltas of the load, not the final phases: Verus red on `block_counters::recount`; glidefs `block::write_cache::tests::a_restart_counts_the_dirty_blocks_the_metadata_holds`.
 mut_count_by_deltas = []
 

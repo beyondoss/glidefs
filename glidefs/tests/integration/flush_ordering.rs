@@ -67,6 +67,7 @@ fn test_export_config(name: &str) -> ExportConfig {
         transport: None,
         compaction_cooldown: None,
         source: None,
+        kind: None,
     }
 }
 

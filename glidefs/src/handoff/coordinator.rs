@@ -548,6 +548,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         }
     }
 

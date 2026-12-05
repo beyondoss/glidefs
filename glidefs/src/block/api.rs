@@ -9,7 +9,7 @@ use glidefs_kernels::attach_kernel;
 use crate::block::registry::FromRef;
 use crate::block::router::{ExportInfo, ExportRouter, RouterError};
 use crate::block::write_cache::CacheError;
-use crate::config::ExportConfig;
+use crate::config::{ExportConfig, ExportKind};
 use crate::task;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -84,6 +84,9 @@ pub struct CreateVolumeRequest {
     /// sending only a `lease_revision` participates. (See [`crate::block::fence`].)
     #[serde(default)]
     pub lease_revision: Option<u64>,
+    /// The export's kind, recorded in its definition ([`ExportConfig::kind`]): `"data_volume"` for a data volume. Omit for none.
+    #[serde(default)]
+    pub kind: Option<ExportKind>,
 }
 
 /// Optional request body for POST /api/exports/{name}/snapshot.
@@ -187,6 +190,9 @@ pub struct ResolveResponse {
     pub block_size: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
+    /// The kind the definition records ([`ExportConfig::kind`]); absent when it records none.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub kind: Option<ExportKind>,
 }
 
 impl ResolveResponse {
@@ -198,6 +204,7 @@ impl ResolveResponse {
             size_gb: cfg.size_gb,
             block_size: cfg.block_size,
             transport: cfg.transport.clone(),
+            kind: cfg.kind,
         }
     }
 }
@@ -529,6 +536,7 @@ async fn create_or_attach_volume(
             transport: req.transport.clone().or(existing.transport.clone()),
             compaction_cooldown: req.compaction_cooldown.or(existing.compaction_cooldown),
             source: existing.source.clone(),
+            kind: ExportKind::on_reattach(existing.kind, req.kind),
         };
         info!(
             export = %name,
@@ -557,6 +565,7 @@ async fn create_or_attach_volume(
             transport: req.transport.clone(),
             compaction_cooldown: req.compaction_cooldown,
             source: from.as_source(),
+            kind: req.kind,
         };
         (config, src.manifest_name, src.snapshot_sequence)
     };
@@ -2061,6 +2070,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: Some(format!("volume:{pool}")),
+            kind: None,
         }
     }
 
@@ -2899,6 +2909,117 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=5&lease_revision=2", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A data volume's life as instd drives it, on two nodes sharing one store: created with `kind: data_volume`, tagged under its own
+    /// name and parked on node A; re-attached on A without a kind (the marker is sticky) and parked again; purged from node B, which never
+    /// held it. The kind is in the definition and `GET /api/resolve` answers it; the purge deletes the volume's own image-index entry
+    /// (`purge_gate::image_entry_goes`, `mut_purge_gate_skips_image_index`) and its definition, and leaves another volume's entry.
+    #[tokio::test]
+    async fn a_purge_of_a_parked_volume_deletes_its_own_image_entry() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        async fn kind_of(router: &Arc<ExportRouter>, name: &str) -> Option<ExportKind> {
+            let resp = request(router, Method::GET, &format!("/api/resolve/{name}"), None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let r: ResolveResponse = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            r.kind
+        }
+        for name in ["vol1", "vol2"] {
+            let resp = request(&node_a, Method::PUT, &format!("/api/exports/{name}"), Some(r#"{"size_gb": 0.01, "kind": "data_volume"}"#)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert_eq!(kind_of(&node_b, "vol1").await, Some(ExportKind::DataVolume), "the definition records the kind");
+
+        // A re-attach that declares no kind keeps the stored one.
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "from": "image:vol1"}"#)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        // So does a resize, which rewrites the definition.
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.02}"#)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        let resp = request(&node_a, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(kind_of(&node_b, "vol1").await, Some(ExportKind::DataVolume), "a re-attach and a resize keep the kind");
+
+        let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = request(&node_b, Method::GET, "/api/images/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "the purge deleted the volume's own image-index entry");
+        let resp = request(&node_b, Method::GET, "/api/resolve/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "and its definition");
+        let resp = request(&node_b, Method::GET, "/api/images/vol2", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "another volume's entry stays");
+        assert_eq!(kind_of(&node_b, "vol2").await, Some(ExportKind::DataVolume));
+
+        // A purge again is idempotent.
+        let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A purge carrying the overriding token `(u64::MAX, u64::MAX)` (instd's `datavolume:` delete) claims a volume a zombie still holds on
+    /// another node at a fenced token: the purge goes through, and afterwards the zombie's drain (its manifest sync) and its release are
+    /// refused or write nothing, so no key of the volume is re-created in the store (`manifest_publish::on_conflict`: a purged object is `Gone`).
+    #[tokio::test]
+    async fn a_maximal_purge_fences_a_zombie_holder_and_nothing_recreates_the_volume() {
+        use futures::TryStreamExt;
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let zombie = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let purger = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let resp = request(&zombie, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5, "lease_revision": 3, "kind": "data_volume"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&zombie, Method::POST, "/api/exports/vol1/tag", Some(r#"{"tag": "vol1"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // A token-0 purge is refused by the holder's token; the maximal one is admitted.
+        let resp = request(&purger, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let max = format!("/api/exports/vol1?purge=true&generation={}&lease_revision={}", u64::MAX, u64::MAX);
+        let resp = request(&purger, Method::DELETE, &max, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // The zombie writes and drains: the manifest it read is gone, so its sync is refused and nothing is published.
+        let handler = zombie.get_handler("vol1").await.unwrap();
+        let _ = handler.write(0, &[0xAB; 4096], false).await;
+        drop(handler); // a reference held past the teardown makes any removal owed
+        let resp = request(&zombie, Method::POST, "/api/exports/vol1/drain", None).await;
+        assert!(!resp.status().is_success(), "a fenced zombie's drain must be refused, got {}", resp.status());
+        // A retaining release answers promptly (a purged manifest ends the drain as a superseded holder's does) and, with a write it could
+        // not commit, reports no detach: it writes nothing.
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(30), request(&zombie, Method::DELETE, "/api/exports/vol1", None))
+            .await
+            .expect("a purged volume's release must end promptly, not retry the drain");
+        assert!(!resp.status().is_success(), "a detach owing an uncommittable write is not reported, got {}", resp.status());
+        // What instd does for a volume whose lineage is gone: purge this node's copy. No definition is left, so nothing is claimed.
+        let resp = request(&zombie, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(zombie.get_export_info("vol1").await.is_none(), "export dropped");
+        assert!(!temp_a.path().join("vol1.cache").exists(), "the zombie's local cache file is gone");
+
+        let keys: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && k.contains("vol1")).collect();
+        assert!(named.is_empty(), "no key of the purged volume is re-created: {named:?}");
+        let resp = request(&purger, Method::GET, "/api/resolve/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// An export created without a kind records none, and its resolve answer carries none: instd's `datavolume:` delete refuses it.
+    #[tokio::test]
+    async fn an_export_created_without_a_kind_records_none() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vm1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::GET, "/api/resolve/vm1", None).await;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v.get("kind").is_none(), "{v}");
     }
 
     #[tokio::test]

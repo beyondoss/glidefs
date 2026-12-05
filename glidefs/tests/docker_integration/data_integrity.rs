@@ -137,6 +137,7 @@ transport_test! {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         let result = server2
             .router
