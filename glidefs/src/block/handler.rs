@@ -251,8 +251,7 @@ pub struct BlockHandler {
     /// i.e. multiple `backfill_and_write` calls run on the same block at once.
     /// Without serialization, two backfill→merge→write sequences to the same
     /// block race: each reads/reconstructs the full block and writes it, and the
-    /// later pwrite clobbers the other's pages (a data-loss class the
-    /// stateright model — `stateright-model/src/faithful.rs` — found). Holding the
+    /// later pwrite clobbers the other's pages (a data-loss class). Holding the
     /// block's shard lock across the whole read-modify-write serializes
     /// same-block writes (`write_guard::thm_x_two_writers_inside_a_block_are_one`)
     /// without a wait cycle (`thm_x_no_wait_cycle`: shards are taken lowest first,
@@ -599,7 +598,7 @@ impl BlockHandler {
             // the stale prior; AND the held PROMOTE claim marks the
             // materialization as in-flight, so a guest-write promote that
             // observes CLEAN parks instead of slicing into unmaterialized
-            // bytes (both found by the stateright faithful model). Losers
+            // bytes (`preimage::thm_x_a_stale_preimage_never_lands`). Losers
             // skip: their caller's promote/CLEAN-wait orders them behind
             // this materialization.
             let Some(claim) = self.cache.claim_block_for_materialization(idx, claims) else {
@@ -856,8 +855,7 @@ impl BlockHandler {
                 // acknowledged newer write. The held promote claim
                 // additionally marks the materialization in-flight so
                 // guest-write promotes park on CLEAN instead of racing our
-                // merged pwrite (both found by the stateright faithful
-                // model).
+                // merged pwrite (`preimage::thm_x_a_stale_preimage_never_lands`).
                 let mut claims = self.cache.claim_set();
                 let Some(claim) = self.cache.claim_block_for_materialization(idx, &mut claims) else {
                     // Another writer/materializer owns it. Re-enter outer
@@ -1158,15 +1156,15 @@ impl BlockHandler {
         // read-modify-write. ublk dispatches one guest's sub-block writes to a
         // single block across multiple queues concurrently; without this lock
         // two backfill→merge→write sequences race and clobber each other's pages
-        // (`write_guard::thm_x_two_writers_inside_a_block_are_one`; the stateright model, `stateright-model/src/faithful.rs`, found it). Different
+        // (`write_guard::thm_x_two_writers_inside_a_block_are_one`). Different
         // blocks hash to different shards and stay parallel. Held to end of write.
         //
         // Bypassed under `backfill_sync`: those tests deliberately pause a writer
         // *inside* the RMW via gates to exercise the fine-grained cache/promote
         // interleaving. The coarse lock (held across the whole RMW) would block a
         // second writer at entry — before it can reach its gate — deadlocking the
-        // harness. The lock itself is covered by the stateright model + the
-        // fio_verify suite, so bypassing it for those inner-machinery tests is safe.
+        // harness. The lock itself is covered by `write_guard`
+        // (`thm_x_two_writers_inside_a_block_are_one`) + the fio_verify suite, so bypassing it for those inner-machinery tests is safe.
         let block_size = self.cache.block_size() as u64;
         let start_block = offset / block_size;
         let end_block = (offset + data.len() as u64 - 1) / block_size;
@@ -1448,7 +1446,7 @@ impl BlockHandler {
             // (stale image clobbers committed guest data). Losing the CAS
             // means someone else owns the block right now — fall back to
             // the deferred path, whose backfill CLEAN-wait parks until
-            // their commit. (Found by the stateright faithful model.)
+            // their commit (`preimage::thm_x_a_committed_write_is_never_lost`).
             if !claimed.claim(idx) {
                 return None;
             }
@@ -1572,7 +1570,7 @@ impl BlockHandler {
     /// SYNCING blocks in the range from the flushing file into the
     /// active cache file BEFORE the kernel's `IORING_OP_WRITE_FIXED`
     /// lands. See `write_cache::WriteCache::zc_promote_for_write_with`
-    /// for the rationale and the stateright phase-order constraint.
+    /// for the rationale and `write_order` for the phase order.
     ///
     /// Caller must already hold the rotation gate from
     /// [`zc_inflight_enter`](Self::zc_inflight_enter); pass the

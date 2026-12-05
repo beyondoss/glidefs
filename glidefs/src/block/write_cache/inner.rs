@@ -480,7 +480,7 @@ impl PromoteClaimBitmap {
     }
 
     /// Release `idx` only if `token` is still the live claim on it. A claim
-    /// that was taken over (see [`Self::steal_from_materializer`]) is no
+    /// that was taken over (a promoter took it over: `promote::claim_attempt`) is no
     /// longer its original holder's to release.
     pub(super) fn release_token(&self, idx: usize, token: ClaimToken) {
         let mut g = self.in_flight.lock();
@@ -489,22 +489,39 @@ impl PromoteClaimBitmap {
         }
     }
 
-    /// Take over `idx` from an S3 materialization whose commit can no longer
-    /// land, returning the new claim. The caller has seen the block SYNCING:
-    /// a materialization commits only a CLEAN block and only under its own
-    /// token (`write_materialized`, inside `if_valid` on this same mutex), so
-    /// replacing its slot makes its eventual commit abort. This keeps a guest
-    /// write from waiting behind an S3 fetch whose result will be discarded.
-    /// `None` if the holder is not a materialization (or the claim is gone).
-    pub(super) fn steal_from_materializer(&self, idx: usize) -> Option<ClaimToken> {
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let mut g = self.in_flight.lock();
-        Self::step(&mut g, idx, glidefs_kernels::preimage::CEv::Steal { token }).then_some(ClaimToken(token))
-    }
-
     /// Whether any task currently holds the claim for `idx`.
+    #[allow(dead_code)] // tests
     pub(super) fn is_claimed(&self, idx: usize) -> bool {
         self.in_flight.lock().contains_key(&idx)
+    }
+
+    /// Run `f(claimed)` holding the claim map across it, `claimed` being whether `idx`'s slot is held: a promoter reads the block's state in the same
+    /// critical section (`promote::read_verdict`).
+    ///
+    /// `f` must not re-enter the claim map (the mutex is not reentrant).
+    pub(super) fn with_presence<R>(&self, idx: usize, f: impl FnOnce(bool) -> R) -> R {
+        let g = self.in_flight.lock();
+        f(g.contains_key(&idx))
+    }
+
+    /// A promoter's claim of `idx` (`promote::claim_attempt`, one step under the map's lock): granted to a free slot, taken over from a
+    /// materialization (its landing needs a CLEAN block and the promoter's is not), else `None`: another promoter holds it.
+    pub(super) fn claim_promote(&self, idx: usize) -> Option<ClaimToken> {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let mut g = self.in_flight.lock();
+        let (slot, held) = glidefs_kernels::promote::claim_attempt(g.get(&idx).copied(), token);
+        if !held {
+            return None;
+        }
+        match slot {
+            Some(s) => {
+                g.insert(idx, s);
+            }
+            None => {
+                g.remove(&idx);
+            }
+        }
+        Some(ClaimToken(token))
     }
 }
 
@@ -1397,7 +1414,9 @@ impl CacheInner {
     /// so no block flips to NOT_PRESENT under a writer (a sibling's pre-image would then land over the writer's data).
     #[inline]
     pub(super) fn evict_synced(&self, _drained: &Drained<'_>, idx: usize, covered: bool) -> bool {
-        if self.state_map.evict_synced(idx, covered) {
+        // The kernel's decision (`promote::evict_admitted`): with the data-file write lock held, so that no promoter's claimed state flips under it.
+        let admitted = glidefs_kernels::promote::evict_admitted(self.data_file.is_locked_exclusive(), covered);
+        if self.state_map.evict_synced(idx, admitted) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
             self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
             true
@@ -1444,7 +1463,9 @@ impl CacheInner {
         end_block: u64,
         require_promotion: bool,
     ) -> Result<(), super::CacheError> {
-        use crate::block::block_map::SparseBlockState;
+        use crate::block::block_map::{phase_of_raw, SparseBlockState};
+        use glidefs_kernels::flush_kernel::Phase;
+        use glidefs_kernels::promote::{self, CopyV, ReadV, WaitV};
 
         let block_size = self.config.block_size as u64;
         // Clone the flushing file Arc under the lock and release immediately.
@@ -1465,227 +1486,134 @@ impl CacheInner {
             }
         }
 
-        if let Some(ref ff) = ff {
-            // Allocate once, reuse across blocks (avoids per-block 128KB alloc churn).
-            let mut buf = vec![0u8; block_size as usize];
-            for block in start_block..=end_block {
-                let idx = block as usize;
-                if idx >= self.num_blocks {
-                    continue;
-                }
-                let offset = block * block_size;
-                let valid = std::cmp::min(
-                    block_size,
-                    self.config.device_size.saturating_sub(offset),
-                ) as usize;
-                if valid == 0 {
-                    continue;
-                }
-                // One overall deadline bounds the total time spent waiting
-                // on other promoters of this block, so a panicking holder
-                // can't park us indefinitely across re-check iterations.
-                let mut deadline =
-                    std::time::Instant::now() + std::time::Duration::from_secs(5);
-                // Per-block promote claim + RE-CHECK loop. The state CAS
-                // stays at the end (kept idempotent for the eviction-during-
-                // promote contract covered by `pf02_eviction_during_promote_
-                // read`), but we also need to prevent two concurrent
-                // promoters from racing their pwrites: if A's pwrite, A's
-                // WRITE_FIXED, and B's pwrite interleave in that order, B's
-                // OLD bytes clobber A's just-landed NEW bytes — the blktests
-                // block/042 corruption flake.
-                //
-                // The `promote_claim` bitmap is a side-band gate orthogonal
-                // to the state machine: at most one task pwrites per block
-                // at a time, but `state == SYNCING` is preserved across the
-                // pread+pwrite window so the flush thread's
-                // `transition_syncing_to_not_present` can still race
-                // through to NOT_PRESENT.
-                //
-                // **Why a waiter must RE-CHECK instead of skipping:** the
-                // claim holder may have promoted NOTHING — it bails with
-                // `BlockEvicted` when the block is NOT_PRESENT with stale
-                // zeros in the flushing file (`require_promotion`), or skips
-                // for the same condition on the plain-write path. A waiter
-                // that blindly proceeds after the release would return `Ok`
-                // without anyone having recovered the block's bytes; its
-                // caller's sub-block pwrite/WRITE_FIXED then lands on sparse
-                // zeros and the commit marks the half-zero block DIRTY —
-                // uploaded corrupt, read back as zeros after a cold restart.
-                // That was the residual `fio_verify_random_cold_wake`
-                // corruption (~30 of 32 pages zero, the 2 survivors being
-                // exactly the waiters' slices). Re-reading the state closes
-                // it: holder promoted → state is DIRTY → break; holder
-                // bailed → state is still NOT_PRESENT/SYNCING → we claim and
-                // run the same stale-zero check ourselves.
-                loop {
-                    let state = self.state_map.get(idx);
-                    #[cfg(feature = "test-utils")]
-                    {
-                        let sp = self.promote_sync.lock().clone();
-                        if let Some(sp) = sp {
-                            sp.gate_sync(PromoteStep::BeforeClaim, idx);
-                        }
+        let ffp = ff.is_some();
+        // Allocate once, reuse across blocks (avoids per-block 128KB alloc churn).
+        let mut buf = if ffp { vec![0u8; block_size as usize] } else { Vec::new() };
+        for block in start_block..=end_block {
+            let idx = block as usize;
+            if idx >= self.num_blocks {
+                continue;
+            }
+            let offset = block * block_size;
+            let valid = std::cmp::min(
+                block_size,
+                self.config.device_size.saturating_sub(offset),
+            ) as usize;
+            if valid == 0 {
+                continue;
+            }
+            // One overall deadline bounds the total time spent waiting
+            // on other promoters of this block, so a panicking holder
+            // can't park us indefinitely across re-check iterations.
+            let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // The promote of one block is the steps of `glidefs_kernels::promote` (the model in `glidefs_kernels::preimage` takes the same
+            // functions for the same steps, over pages and any number of writers, backfills and flushes): read the state, claim the block's
+            // promote slot, re-read the state under the claim, read the flushing file, land the copy. This loop only carries the verdicts out.
+            //
+            // The `promote_claim` slot is a side-band gate orthogonal to the state machine: at most one task pwrites per block at a time (two
+            // promoters' pwrites interleaving with a writer's WRITE_FIXED let the older bytes clobber the newer: the blktests block/042
+            // flake), but `state == SYNCING` is preserved across the pread+pwrite window so the flush thread's eviction can still race
+            // through to NOT_PRESENT (`pf02_eviction_during_promote_read`).
+            //
+            // **Why a waiter RE-CHECKS (`promote::after_wait`):** the claim holder may have promoted NOTHING (it bails with `BlockEvicted`
+            // on a NOT_PRESENT block whose flushing bytes are stale zeros). A waiter that went on after the release would return `Ok` with
+            // the block's bytes unrecovered; its caller's sub-block write then lands on sparse zeros and the commit marks the half-zero block
+            // DIRTY: the residual `fio_verify_random_cold_wake` corruption. Re-reading the state closes it.
+            let mut reread = false;
+            loop {
+                // The state and whether the slot is held, read in one critical section of the claim map (as the model's read step).
+                let (state, claimed) = self.promote_claim.with_presence(idx, |claimed| (self.state_map.get(idx), claimed));
+                #[cfg(feature = "test-utils")]
+                {
+                    let sp = self.promote_sync.lock().clone();
+                    if let Some(sp) = sp {
+                        sp.gate_sync(PromoteStep::BeforeClaim, idx);
                     }
-                    if state == SparseBlockState::CLEAN {
-                        // CLEAN = claimed by a writer, data pending. Two
-                        // sub-cases, distinguished by the promote claim:
-                        //
-                        // * claim HELD ⇒ an S3 MATERIALIZATION is in flight
-                        //   (`claim_block_for_materialization` holds the
-                        //   claim across fetch + `write_materialized`). For
-                        //   a guest-write promote (`require_promotion`),
-                        //   proceeding would let the caller's slice land on
-                        //   unmaterialized bytes. Bail with `BlockEvicted` —
-                        //   the caller retries WITHOUT the rotation gate
-                        //   (its backfill CLEAN-wait parks gate-free). We
-                        //   must NOT park here: our caller holds the
-                        //   rotation read gate, and the materializer's
-                        //   `write_materialized` acquires the data_file
-                        //   WRITE lock — waiting in-gate on its claim is a
-                        //   lock-order deadlock.
-                        //   (The materializer's own embedded promote passes
-                        //   require_promotion=false and breaks below — no
-                        //   self-trip.)
-                        //
-                        // * claim FREE ⇒ the CLEAN owner is a zero-prior
-                        //   claim (remainder legitimately sparse zeros) or a
-                        //   full-block writer (its own guest write covers
-                        //   every byte) — safe to proceed. No new
-                        //   materializer can appear: materialization claims
-                        //   only NOT_PRESENT blocks.
-                        if require_promotion && self.promote_claim.is_claimed(idx) {
+                }
+                let seen = phase_of_raw(state);
+                match promote::read_verdict(ffp, seen, claimed, require_promotion, reread) {
+                    // Present, or nothing to recover; a CLEAN block is another writer's (its zero-prior claim, or a full-block writer whose
+                    // own write covers every byte), safe to write beside only when it was CLEAN at the first read and its claim is free.
+                    ReadV::Done => break,
+                    // The caller re-backfills from the store: a CLEAN block whose slot is held is an S3 materialization in flight (parking
+                    // here, inside the gate, behind a landing that needs the gate empty is a lock-order deadlock), a CLEAN one met on a re-read
+                    // is a bypassing writer's, and without a flushing file a SYNCING or NOT_PRESENT block cannot be recovered.
+                    ReadV::Bail => return Err(super::CacheError::BlockEvicted),
+                    ReadV::Claim => {}
+                }
+                let Some(ff) = ff.as_ref() else {
+                    // `read_verdict` claims only with a flushing file.
+                    return Err(super::CacheError::BlockEvicted);
+                };
+                let Some(token) = self.promote_claim.claim_promote(idx) else {
+                    // A promoter holds the slot, and is itself inside the gate. Park until it releases, then RE-CHECK from the top.
+                    let released = self.promote_claim.wait_for_release(idx, deadline);
+                    match promote::after_wait(released, require_promotion) {
+                        WaitV::Bail => {
+                            tracing::warn!(block = idx, "promote: still waiting for the block's promote claim");
+                            // Refuse to proceed on an unverified block: the caller re-backfills from S3. Erring is recoverable; proceeding
+                            // can corrupt.
                             return Err(super::CacheError::BlockEvicted);
                         }
-                        break;
-                    }
-                    if state != SparseBlockState::SYNCING
-                        && state != SparseBlockState::NOT_PRESENT
-                    {
-                        // Present (DIRTY) — promoted by a prior holder or
-                        // never needed promotion. Nothing to do.
-                        break;
-                    }
-                    let token = match self.promote_claim.try_claim_promote(idx) {
-                        Some(t) => t,
-                        None => {
-                            // A materialization holds its claim across the S3
-                            // fetch, then needs the data_file WRITE lock, which
-                            // waits for the read gate our caller holds: parking
-                            // on it here is a lock-order deadlock, and waiting
-                            // is pointless anyway. For a SYNCING block the
-                            // materializer's commit can no longer land (it
-                            // commits only a CLEAN block under its own token),
-                            // so take its claim over: its commit then aborts,
-                            // and no guest write waits behind an S3 fetch.
-                            let stolen = if state == SparseBlockState::SYNCING {
-                                self.promote_claim.steal_from_materializer(idx)
-                            } else {
-                                None
-                            };
-                            let Some(t) = stolen else {
-                                // A promoter holds the claim. Park on the
-                                // condvar until they release, then RE-CHECK
-                                // the state (loop) — never assume the holder
-                                // succeeded.
-                                if !self.promote_claim.wait_for_release(idx, deadline) {
-                                    tracing::warn!(
-                                        block = idx,
-                                        "promote: still waiting for the block's promote claim"
-                                    );
-                                    if require_promotion {
-                                        // Refuse to proceed on an unverified
-                                        // block — the caller re-backfills from
-                                        // S3. Erring is recoverable;
-                                        // proceeding can corrupt.
-                                        return Err(super::CacheError::BlockEvicted);
-                                    }
-                                    // Plain writers have no retry path and must
-                                    // not proceed unpromoted. The holder is a
-                                    // promoter (or a materializer about to
-                                    // claim the block), which needs only a disk
-                                    // read and write and drops its claim
-                                    // through a RAII guard: a slow disk delays
-                                    // this write, it does not fail it.
-                                    deadline = std::time::Instant::now()
-                                        + std::time::Duration::from_secs(5);
-                                }
-                                continue;
-                            };
-                            t
+                        WaitV::Recheck => {
+                            if !released {
+                                tracing::warn!(block = idx, "promote: still waiting for the block's promote claim");
+                                // Plain writers have no retry path and must not proceed unpromoted. The holder needs only a disk read and
+                                // write and drops its claim through a RAII guard: a slow disk delays this write, it does not fail it.
+                                deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                            }
+                            reread = true;
+                            continue;
                         }
-                    };
-                    // We hold the claim. Wrap the rest in a RAII guard so a
-                    // panic or early return — including the `?` propagation on
-                    // pwrite errors — releases the claim and wakes waiters.
-                    // Without this, a panicking holder would park every
-                    // subsequent promoter for the full 5 s deadline.
-                    struct ClaimGuard<'a> {
-                        claim: &'a PromoteClaimBitmap,
-                        idx: usize,
-                        token: ClaimToken,
+                        WaitV::Proceed => break,
                     }
-                    impl<'a> Drop for ClaimGuard<'a> {
-                        fn drop(&mut self) {
-                            self.claim.release_token(self.idx, self.token);
-                        }
+                };
+                // We hold the claim. Wrap the rest in a RAII guard so a panic or early return, including the `?` propagation on pwrite
+                // errors, releases the claim and wakes waiters. Without this, a panicking holder would park every subsequent promoter for
+                // the full 5 s deadline.
+                struct ClaimGuard<'a> {
+                    claim: &'a PromoteClaimBitmap,
+                    idx: usize,
+                    token: ClaimToken,
+                }
+                impl<'a> Drop for ClaimGuard<'a> {
+                    fn drop(&mut self) {
+                        self.claim.release_token(self.idx, self.token);
                     }
-                    let _guard = ClaimGuard { claim: &self.promote_claim, idx, token };
+                }
+                let _guard = ClaimGuard { claim: &self.promote_claim, idx, token };
 
-                    // `state` was read before the claim, and a holder releases
-                    // the claim as soon as it has promoted (DIRTY) — before its
-                    // caller's WRITE_FIXED / pwrite lands. Winning the claim
-                    // after such a holder acting on that stale `state` would
-                    // copy the flushing file's pre-image over the holder's
-                    // just-landed bytes. The claim now excludes every other
-                    // promoter, so a re-read is authoritative: if the state
-                    // moved, drop the claim and re-evaluate from the top.
-                    if self.state_map.get(idx) != state {
-                        continue;
+                // `state` was read before the claim, and a holder releases the claim as soon as it has promoted (DIRTY), before its caller's
+                // WRITE_FIXED / pwrite lands. Winning the claim after such a holder and acting on that stale `state` would copy the flushing
+                // file's pre-image over the holder's just-landed bytes. The claim now excludes every other promoter, so a re-read is
+                // authoritative: if the state moved, drop the claim and re-evaluate from the top.
+                if !promote::recheck_verdict(seen, phase_of_raw(self.state_map.get(idx))) {
+                    reread = true;
+                    continue;
+                }
+
+                // Propagate errors: silent skip on a flushing-read failure would leave the active file as zeros for un-covered bytes of
+                // the sibling's WRITE_FIXED.
+                ff.read_exact_at(&mut buf[..valid], offset)?;
+                // The flushing file is only an authoritative data source for SYNCING blocks (claimed by the CURRENT flush's rotation), and
+                // for a NOT_PRESENT block this flush evicted. A block an EARLIER flush evicted has its data in the store and zeros here:
+                // copying them masks the real data and the next flush packs zeros (`promote::copy_verdict`).
+                let zero = buf[..valid].iter().all(|&b| b == 0);
+
+                #[cfg(feature = "test-utils")]
+                {
+                    let sp = self.promote_sync.lock().clone();
+                    if let Some(sp) = sp {
+                        sp.gate_sync(PromoteStep::AfterRead, idx);
                     }
+                }
 
-                    // Propagate errors: silent skip on a flushing-read failure
-                    // would leave the active file as zeros for un-covered
-                    // bytes of the sibling's WRITE_FIXED.
-                    ff.read_exact_at(&mut buf[..valid], offset)?;
-
-                    // The flushing file is only an authoritative data source for
-                    // SYNCING blocks — those were claimed (DIRTY→SYNCING) by the
-                    // CURRENT flush's rotation, so their bytes are in it. A
-                    // NOT_PRESENT block is different: it may have been evicted by an
-                    // EARLIER flush, in which case its real data is in S3 and THIS
-                    // flushing generation holds only sparse zeros at its offset.
-                    // Promoting those zeros into the active file masks the real data,
-                    // and the next flush packs the zeros — silent data loss (a
-                    // cold-read-as-zero that fsck/CRC verify catches as corruption).
-                    //
-                    // So never promote a NOT_PRESENT block whose flushing-file data is
-                    // all zeros: its bytes aren't reliably here. Route the caller to
-                    // the S3 backfill path (BlockEvicted), which fetches the
-                    // authoritative block — the evicting flush uploaded its pack and
-                    // recorded it in the manifest before transitioning it to
-                    // NOT_PRESENT, so S3 has the current data (zero or not). A
-                    // genuinely-zero just-evicted block costs one redundant S3 fetch;
-                    // a stale one is rescued from corruption.
-                    if state == SparseBlockState::NOT_PRESENT
-                        && buf[..valid].iter().all(|&b| b == 0)
-                    {
-                        if require_promotion {
-                            return Err(super::CacheError::BlockEvicted);
-                        }
-                        // Best-effort (plain write): leave NOT_PRESENT so set_present
-                        // + the caller's write reconstruct it; don't write zeros.
-                        break;
-                    }
-
-                    #[cfg(feature = "test-utils")]
-                    {
-                        let sp = self.promote_sync.lock().clone();
-                        if let Some(sp) = sp {
-                            sp.gate_sync(PromoteStep::AfterRead, idx);
-                        }
-                    }
-
+                // The copy and the CAS. The block turns DIRTY here, before the write path's own `transition_to_dirty` (which then sees it
+                // DIRTY and logs nothing): this is the write's WAL record. Without it a crash before the next checkpoint finds a block written
+                // after a rotation with no record newer than the rotation (`flushing_file::recopy_verdict` reads the record's sequence).
+                // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`; it is counted from before the CAS
+                // to the end of the append (`write_order::append_needed`).
+                let mut copy = Some(|| -> Result<(Unlogged<'_>, bool), super::CacheError> {
                     df.write_all_at(&buf[..valid], offset)?;
                     // A copy from the flushing file, not synced: the file stays until a data-file sync covers it (`flushing_file::unlink_verdict`).
                     self.copied_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1698,75 +1626,53 @@ impl CacheInner {
                         }
                     }
 
-                    // Final CAS preserves the original contract: SYNCING→DIRTY
-                    // or NOT_PRESENT→DIRTY at the end of promote. Eviction may
-                    // have raced (state→NOT_PRESENT) — in that case CAS fails
-                    // harmlessly; the pwrite we already landed is still
-                    // correct in the active file.
-                    // The block turns DIRTY here, before the write path's own `transition_to_dirty` (which then sees it DIRTY and logs
-                    // nothing): this is the write's WAL record. Without it a crash before the next checkpoint finds a block written after a
-                    // rotation with no record newer than the rotation (`flushing_file::recopy_verdict` reads the record's sequence).
-                    // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`.
-                    let mut dirtied = false;
-                    // Counted from before the CAS to the end of the append (`write_order::append_needed`).
+                    // Final CAS: SYNCING to DIRTY or NOT_PRESENT to DIRTY at the end of promote. Eviction may have raced (state to
+                    // NOT_PRESENT) for a SYNCING block: the CAS fails harmlessly, the pwrite we already landed is still correct in the active
+                    // file and the write's own commit dirties the block.
                     let unlogged = Unlogged::enter(&self.unlogged_appends);
-                    if state == SparseBlockState::SYNCING {
-                        if self
-                            .state_map
-                            .cas(idx, SparseBlockState::SYNCING, SparseBlockState::DIRTY)
-                            .is_ok()
-                        {
-                            self.count_move(SparseBlockState::SYNCING, SparseBlockState::DIRTY);
-                            dirtied = true;
-                        }
-                    } else if self
-                        .state_map
-                        .cas(idx, SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY)
-                        .is_ok()
-                    {
-                        self.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
-                        dirtied = true;
+                    let from = if seen == Phase::Syncing { SparseBlockState::SYNCING } else { SparseBlockState::NOT_PRESENT };
+                    let dirtied = self.state_map.cas(idx, from, SparseBlockState::DIRTY).is_ok();
+                    if dirtied {
+                        self.count_move(from, SparseBlockState::DIRTY);
                     }
-                    let appended = if dirtied {
-                        let mut batch = Vec::new();
-                        crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
-                        self.wal.append_batch(&mut batch).and_then(|()| self.wal.flush())
-                    } else {
-                        Ok(())
-                    };
-                    // A failed append leaves the obligation standing (`write_order::obligation_after`).
-                    unlogged.settle(appended.is_ok());
-                    appended?;
-                    // _guard drops here, releasing the claim + waking waiters.
-                    break;
-                }
-            }
-        } else if require_promotion {
-            // No flushing file available. If any block in the range needs
-            // promotion (SYNCING or NOT_PRESENT from a just-completed flush),
-            // we can't recover its data — the flushing file has been taken.
-            // Return BlockEvicted so the caller falls back to S3 backfill.
-            for block in start_block..=end_block {
-                let idx = block as usize;
-                if idx >= self.num_blocks {
-                    continue;
-                }
-                let state = self.state_map.get(idx);
-                if state == SparseBlockState::SYNCING
-                    || state == SparseBlockState::NOT_PRESENT
-                {
-                    return Err(super::CacheError::BlockEvicted);
-                }
-                // Same as the flushing-file branch's CLEAN arm: a CLEAN
-                // block whose promote claim is held is an in-flight S3
-                // materialization — bail so the caller retries gate-free
-                // (its backfill CLEAN-wait). A rotation needn't be active
-                // for a materialization to be.
-                if state == SparseBlockState::CLEAN
-                    && self.promote_claim.is_claimed(idx)
-                {
-                    return Err(super::CacheError::BlockEvicted);
-                }
+                    Ok((unlogged, dirtied))
+                });
+                // The verdict is taken under the claim map's lock, and a copy it calls `CopyLocked` lands inside it: a bypassing
+                // `NOT_PRESENT` to `CLEAN` invalidates the claim under the same lock before it flips the state, so a copy that finds its claim
+                // live lands before any such write can, and one that does not retries.
+                let (verdict, locked) = self.promote_claim.with_claim(idx, token, |live| {
+                    let v = promote::copy_verdict(seen, zero, require_promotion, live);
+                    let landed = if v == CopyV::CopyLocked { copy.take().map(|f| f()) } else { None };
+                    (v, landed)
+                });
+                let landed = match verdict {
+                    CopyV::Bail => return Err(super::CacheError::BlockEvicted),
+                    CopyV::Skip => {
+                        // Best-effort (plain write): leave NOT_PRESENT so the caller's `mark_present` and full-block write reconstruct it;
+                        // don't write zeros.
+                        break;
+                    }
+                    CopyV::Retry => {
+                        reread = true;
+                        continue;
+                    }
+                    CopyV::CopyLocked => locked,
+                    CopyV::Copy => copy.take().map(|f| f()),
+                };
+                let Some(landed) = landed else { return Err(super::CacheError::BlockEvicted) };
+                let (unlogged, dirtied) = landed?;
+                let appended = if dirtied {
+                    let mut batch = Vec::new();
+                    crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
+                    self.wal.append_batch(&mut batch).and_then(|()| self.wal.flush())
+                } else {
+                    Ok(())
+                };
+                // A failed append leaves the obligation standing (`write_order::obligation_after`).
+                unlogged.settle(appended.is_ok());
+                appended?;
+                // _guard drops here, releasing the claim + waking waiters.
+                break;
             }
         }
         Ok(())

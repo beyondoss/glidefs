@@ -1919,7 +1919,7 @@ impl WriteCache<Active> {
         }
 
         // **Atomic flush ordering**: Upload → ManifestSync → Evict → Checkpoint → Cleanup.
-        // Matches the Stateright model. Predecessor crash at any point
+        // `flush_kernel` evicts only a block the manifest covers. Predecessor crash at any point
         // leaves S3 self-consistent: either the manifest references the
         // packs (clients read them), or it doesn't (packs are orphaned
         // and reclaimed by `glidefs gc`). No "packs without manifest
@@ -2049,7 +2049,7 @@ impl WriteCache<Active> {
         // NOT_PRESENT under that writer — a sibling's backfill can then
         // claim the "empty" block and pwrite the (stale) S3 pre-image
         // UNORDERED against the in-flight write, rolling its committed data
-        // back (found by the stateright faithful model; the same eviction-
+        // back (`promote::evict_admitted`; `preimage::thm_x_a_committed_write_is_never_lost` needs the drain; the same eviction-
         // under-writer enabled the `fio_verify_random_cold_wake` zeros
         // corruption). Taking the write lock drains every in-flight gate
         // holder first — same exclusion rotation itself uses — so eviction

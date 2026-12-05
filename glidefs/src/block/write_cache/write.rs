@@ -111,7 +111,7 @@ impl WriteCache<Active> {
     /// re-check under the lock there is no unordered data write left to
     /// race: still-CLEAN ⇒ nobody wrote (any future writer enters through
     /// the gate we now hold); DIRTY ⇒ a steal committed and we abort.
-    /// (Found by the stateright faithful model — a straggler full-block
+    /// (`preimage::thm_x_a_stale_preimage_never_lands`: a straggler full-block
     /// writer whose pre_write predates our claim can land data + commit
     /// between our claim and our pwrite.)
     ///
@@ -548,7 +548,7 @@ impl WriteCache<Active> {
     /// Step 1 of ublk zero-copy write: promote any SYNCING blocks in the
     /// range BEFORE the kernel `IORING_OP_WRITE_FIXED` writes new data.
     ///
-    /// The stateright model (`stateright-model/src/lib.rs`) requires the
+    /// `write_order::write_step` requires the
     /// write phase order `Promote* → PwriteData → WalAppend →
     /// TransitionDirty`. For USER_COPY, `pwrite_and_commit` runs all four
     /// under the data_file read lock in that order. For ZC the kernel
@@ -616,8 +616,8 @@ impl WriteCache<Active> {
     /// [`zc_promote_for_write_with`](Self::zc_promote_for_write_with)
     /// for the full write-phase ordering and why promote does NOT happen
     /// here (it must run before the kernel's data write to satisfy the
-    /// stateright model's `Promote* → PwriteData → WalAppend →
-    /// TransitionDirty` invariant).
+    /// `write_order`'s `Promote* → PwriteData → WalAppend →
+    /// TransitionDirty` order).
     ///
     /// The CRC capture that `pwrite_and_commit` does is omitted — for ZC
     /// the data never enters userspace, so we have no source bytes to
