@@ -71,6 +71,7 @@ fn cfg(name: &str, pool: Option<&str>, source: Option<&str>) -> ExportConfig {
         transport: None,
         compaction_cooldown: None,
         source: source.map(str::to_string),
+        kind: None,
     }
 }
 

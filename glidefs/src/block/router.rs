@@ -1278,6 +1278,12 @@ impl ExportRouter {
     /// The source the volume's definition names, for a durable record of its lineage (a snapshot entry's parent, the `export.json` a resize
     /// rewrites). A read that failed is refused with its own error, never recorded as "no lineage" (`export_lifecycle::lineage_record`).
     async fn recorded_source(&self, name: &str) -> Result<Option<String>, RouterError> {
+        Ok(self.recorded_lineage(name).await?.0)
+    }
+
+    /// [`Self::recorded_source`] and the kind the definition records ([`ExportConfig::kind`]), from the one read: a call that rewrites the
+    /// definition (a resize) carries both.
+    async fn recorded_lineage(&self, name: &str) -> Result<(Option<String>, Option<crate::config::ExportKind>), RouterError> {
         use glidefs_kernels::export_lifecycle::{DefRead, Lineage, lineage_record};
         let read = self.load_export(name).await;
         let seen = match &read {
@@ -1287,7 +1293,7 @@ impl ExportRouter {
             Err(_) => DefRead::Failed,
         };
         match lineage_record(seen) {
-            Lineage::WithSource | Lineage::WithoutSource => Ok(read.ok().flatten().and_then(|c| c.source)),
+            Lineage::WithSource | Lineage::WithoutSource => Ok(read.ok().flatten().map_or((None, None), |c| (c.source, c.kind))),
             Lineage::Refuse => Err(match read {
                 Err(e) => e,
                 Ok(_) => RouterError::Manifest(format!("the lineage of '{name}' is unknown")),
@@ -1578,6 +1584,26 @@ impl ExportRouter {
         }
     }
 
+    /// Delete `index/images/{name}.json` when it is the export's own (`purge_gate::image_entry_goes`: it resolves to `manifests/{name}` in
+    /// the export's `pool`, the manifest the purge deletes; a detach tags the volume so). Any other entry under the name (a base a promote
+    /// registered) is left. Idempotent: no entry, or one already gone, is `Ok`.
+    async fn delete_own_image_entry(&self, name: &str, pool: &str) -> Result<(), RouterError> {
+        let Some(entry) = self.load_image_entry(name).await? else {
+            return Ok(());
+        };
+        if !glidefs_kernels::purge_gate::image_entry_goes(entry.pool.as_bytes(), entry.manifest.as_bytes(), pool.as_bytes(), name.as_bytes()) {
+            return Ok(());
+        }
+        let path = self.index_image_path(name);
+        let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
+            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
+        };
+        match self.object_store.delete(&Path::from(target.key())).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Delete every `index/snapshots/{name}@*` entry (idempotent). Export names
     /// cannot contain `@` or `/`, so the prefix names exactly one volume
     /// (`vm1@` never matches `vm10@`). Lists from the prefix as a start-after
@@ -1617,10 +1643,10 @@ impl ExportRouter {
     }
 
     /// Purge an export's durable S3 state: manifest, snapshot manifests, snapshot
-    /// index entries, and last the export definition. The definition is the
+    /// index entries, its own image-index entry, and last the export definition. The definition is the
     /// retry handle: a purge that fails part-way leaves it in place, so the
-    /// next purge finds the volume and runs every step again.
-    async fn purge_s3_state(&self, name: &str, cs: &ContentStore) -> Result<(), RouterError> {
+    /// next purge finds the volume and runs every step again. `pool` is the export's pool (`cs` is rooted at it).
+    async fn purge_s3_state(&self, name: &str, pool: &str, cs: &ContentStore) -> Result<(), RouterError> {
         // Deletes this disk's manifest, snapshots, snapshot index and, last, its definition. No pack: packs are shared by every disk
         // forked from the same pool, and only the collector reclaims one (`pack_liveness`), and only one no manifest names.
         let mut first_err: Option<RouterError> = None;
@@ -1634,6 +1660,10 @@ impl ExportRouter {
         }
         if let Err(e) = self.delete_snapshot_index_entries(name).await {
             warn!("Failed to delete snapshot index entries from S3: {}", e);
+            first_err.get_or_insert(e);
+        }
+        if let Err(e) = self.delete_own_image_entry(name, pool).await {
+            warn!("Failed to delete the image index entry from S3: {}", e);
             first_err.get_or_insert(e);
         }
         if let Some(e) = first_err {
@@ -4210,7 +4240,7 @@ impl ExportRouter {
 
         // Preserve lineage across resize: remove_export(purge=false) left
         // export.json in S3, so recover its `source` ref before recreating.
-        let prior_source = self.recorded_source(name).await?;
+        let (prior_source, prior_kind) = self.recorded_lineage(name).await?;
 
         // Recreate with new size, loading from the manifest we just drained.
         // This preserves access to pre-resize data via the block_map.
@@ -4225,6 +4255,7 @@ impl ExportRouter {
             // Preserve the cooldown knob across resize (0 if it was disabled).
             compaction_cooldown: (compaction_cooldown != 0).then_some(compaction_cooldown),
             source: prior_source,
+            kind: prior_kind,
         };
 
         self.create_export(config.clone(), readonly, Some(name), None)
@@ -4418,7 +4449,7 @@ impl ExportRouter {
             Claim::Live(state) => {
                 info!("Removing export '{}'...", name);
                 // Retain a handle to the content store for snapshot cleanup after teardown.
-                let snapshot_cs = if purge { Some(Arc::clone(&state.content_store)) } else { None };
+                let snapshot_cs = if purge { Some((Arc::clone(&state.content_store), state.s3_prefix.clone().unwrap_or_else(|| name.to_string()))) } else { None };
                 let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
                 let task_name = name.to_string();
                 let retain = !purge;
@@ -4452,8 +4483,8 @@ impl ExportRouter {
             self.remove_local_files(name);
             info!("Purged cache files for export '{}'", name);
 
-            if let Some(cs) = &snapshot_cs {
-                purge_result = self.purge_s3_state(name, cs).await;
+            if let Some((cs, pool)) = &snapshot_cs {
+                purge_result = self.purge_s3_state(name, pool, cs).await;
             }
         }
 
@@ -4481,7 +4512,7 @@ impl ExportRouter {
             Ok(Some(config)) => {
                 let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
                 let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-                self.purge_s3_state(name, &cs).await?;
+                self.purge_s3_state(name, config.s3_prefix(), &cs).await?;
             }
             Ok(None) => {
                 // No definition (an earlier purge finished it, or it
@@ -4612,10 +4643,14 @@ impl ExportRouter {
                 // were never committed (correctly dropped); looping here is what held an evacuated source's export for minutes.
                 // A failed pass: the kernel decides whether it ends the drain (`detach_handoff::drain_err`). A newer token owns the volume (fenced),
                 // or a handoff holds it and refuses every PUT until it ends (held): neither passes by retrying, and each ends the drain owed.
+                // The manifest was purged under this export (a purge claimed it over this holder's token): nothing it holds can ever commit
+                // (`manifest_publish::on_conflict` is `Gone` on every retry), so it ends as a superseded holder's drain does, and writes nothing.
                 Err(e) => {
                     metrics.record_flush_error();
                     let kind = match &e {
-                        CacheError::Fenced { .. } => glidefs_kernels::detach_handoff::DrainErr::Fenced,
+                        CacheError::Fenced { .. } | CacheError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone(_)) => {
+                            glidefs_kernels::detach_handoff::DrainErr::Fenced
+                        }
                         CacheError::HandoffInProgress => glidefs_kernels::detach_handoff::DrainErr::Held,
                         _ => glidefs_kernels::detach_handoff::DrainErr::Other,
                     };
@@ -5083,6 +5118,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router.create_export(make("a"), false, None, None).await.unwrap();
         router.create_export(make("b"), false, None, None).await.unwrap();
@@ -5175,6 +5211,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         }
     }
 
@@ -5719,6 +5756,7 @@ mod tests {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             },
             ExportConfig {
                 name: "discover-vol2".to_string(),
@@ -5730,6 +5768,7 @@ mod tests {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             },
             ExportConfig {
                 name: "discover-vol3".to_string(),
@@ -5741,6 +5780,7 @@ mod tests {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             },
         ];
 
@@ -6481,6 +6521,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(fork_config, false, Some("source"), None)
@@ -6609,6 +6650,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(fork_config, false, Some("bases/rootfs-abc123"), None)
@@ -6681,6 +6723,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(fork_config, false, Some("src"), None)
@@ -6735,6 +6778,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(fork_config, false, Some("src"), None)
@@ -6770,6 +6814,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
 
         let result = router
@@ -6810,6 +6855,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(b_config, false, Some("a"), None)
@@ -6833,6 +6879,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(c_config, false, Some("b"), None)
@@ -6953,6 +7000,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(fork_config, false, Some("parent"), None)
@@ -7254,6 +7302,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router.create_export(config, false, None, None).await.unwrap();
 
@@ -7305,6 +7354,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router.create_export(config, false, None, None).await.unwrap();
 
@@ -7350,6 +7400,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         assert_eq!(
             manual.flush_threshold_or(500),
@@ -7367,6 +7418,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         assert_eq!(custom.flush_threshold_or(500), 1000, "export override wins");
 
@@ -7380,6 +7432,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         assert_eq!(
             default.flush_threshold_or(500),
@@ -7404,6 +7457,7 @@ mod tests {
             transport: None,
             compaction_cooldown: Some(8),
             source: None,
+            kind: None,
         };
         router.save_export(&config).await.unwrap();
 
@@ -7703,6 +7757,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         fork_router
             .create_export(fork_config, false, Some("parent"), None)
@@ -7781,6 +7836,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         }).await.unwrap();
         drop(child);
 
@@ -7817,6 +7873,7 @@ mod tests {
                     transport: None,
                     compaction_cooldown: None,
                     source: None,
+                    kind: None,
                 },
                 false,
                 Some("child"),
@@ -7932,6 +7989,7 @@ mod tests {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router
             .create_export(fork_config, false, Some("parent"), None)

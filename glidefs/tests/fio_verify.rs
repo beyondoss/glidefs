@@ -107,6 +107,7 @@ mod fio_verify {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             };
             router
                 .create_export(config, false, None, None)
@@ -379,6 +380,7 @@ mod fio_verify {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router2
             .create_export(config, false, Some("verify"), None)
@@ -515,6 +517,7 @@ mod fio_verify {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             };
             router2
                 .create_export(config, false, Some("verify"), None)
@@ -628,6 +631,7 @@ mod fio_verify {
             transport: None,
             compaction_cooldown: None,
             source: None,
+            kind: None,
         };
         router2
             .create_export(config, false, Some("verify"), None)
