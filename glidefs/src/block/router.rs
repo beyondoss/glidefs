@@ -124,6 +124,11 @@ pub enum RouterError {
     #[error("Export '{0}' is being resized")]
     Resizing(String),
 
+    /// The name's cache is not closed: another detach's teardown runs, or a detach owed and keeps the cache for its retry
+    /// (`detach_handoff::entry`). A create, attach or purge of it waits; a detach is resumed.
+    #[error("Export '{0}' is being detached")]
+    Detaching(String),
+
     #[error("base '{0}' already exists and holds a different manifest")]
     BaseConflict(String),
 
@@ -391,6 +396,76 @@ pub struct ExportState {
     prefetch_handle: Option<JoinHandle<Result<(), task::Panicked>>>,
 }
 
+/// What a detach whose teardown owed keeps: the parts of the export it still needs to finish (`detach_handoff`). The handler is closed, the device
+/// and the flush scheduler are gone; the cache is not closed, so the retry drains it and closes it.
+struct Stranded {
+    cache: Arc<WriteCache<Active>>,
+    content_store: Arc<ContentStore>,
+    pack_index_cache: Arc<PackIndexCache>,
+    volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
+    metrics: Arc<ExportMetrics>,
+}
+
+/// A name whose export left the router's map but whose cache is not closed (`detach_handoff::Loc::{Closing, Stranded}`).
+enum Detaching {
+    /// A teardown runs on it.
+    Closing,
+    /// A teardown ended with something owed and kept the cache for the retry.
+    Stranded(Stranded),
+}
+
+/// What `claim_export` took.
+enum Claim {
+    /// Nothing to remove: a detach reports.
+    Done,
+    /// Another teardown runs on the name.
+    Refused,
+    /// No export (a purge sweeps the store state).
+    Absent,
+    /// The live export, now `Closing`.
+    Live(Box<ExportState>),
+    /// A stranded detach's retained state, now `Closing`.
+    Strand(Stranded),
+}
+
+/// The result of one teardown: what the detach still owes, and the state to retain when something is owed and the cache survives.
+struct Teardown {
+    owed: u64,
+    strand: Option<Stranded>,
+}
+
+/// Clears a name's `Closing` mark when the teardown task ends without recording its outcome (a panic), so a name is never refused forever.
+struct ClosingMark {
+    detaching: Arc<parking_lot::Mutex<std::collections::HashMap<String, Detaching>>>,
+    name: String,
+}
+
+impl ClosingMark {
+    /// Record the teardown's outcome: retain the stranded state, or clear the mark.
+    fn finish(self, strand: Option<Stranded>) {
+        let mut m = self.detaching.lock();
+        match strand {
+            Some(s) => {
+                m.insert(self.name.clone(), Detaching::Stranded(s));
+            }
+            None => {
+                m.remove(&self.name);
+            }
+        }
+        drop(m);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for ClosingMark {
+    fn drop(&mut self) {
+        let mut m = self.detaching.lock();
+        if matches!(m.get(&self.name), Some(Detaching::Closing)) {
+            m.remove(&self.name);
+        }
+    }
+}
+
 /// An export boot recovery withheld: why, and what a retry needs (`config`: its definition when it was read, else the retry reads it).
 #[derive(Debug, Clone)]
 pub struct Withheld {
@@ -531,6 +606,10 @@ pub struct ExportRouter {
 
     /// Names a resize holds (`export_lifecycle::lifecycle_gate`): every other lifecycle operation on one is refused until the resize's claim guard drops.
     resizing: parking_lot::Mutex<std::collections::HashSet<String>>,
+
+    /// Names whose export left `exports` but whose cache is not closed (`detach_handoff`): `Closing` while a teardown runs, `Stranded` when it
+    /// ended with something owed (a holder of the cache, blocks the store lacks) and the retry resumes it.
+    detaching: Arc<parking_lot::Mutex<std::collections::HashMap<String, Detaching>>>,
 
     /// Cap on `exports.len()`. See `RouterConfig::max_exports`.
     max_exports: usize,
@@ -888,6 +967,7 @@ impl ExportRouter {
             exports: DashMap::new(),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             resizing: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            detaching: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             max_exports: config.max_exports,
             object_store: config.object_store,
             db_path: config.db_path,
@@ -3983,10 +4063,62 @@ impl ExportRouter {
     /// (`export_lifecycle::lifecycle_gate`, theorem N4: one decision per name).
     fn admit_lifecycle(&self, name: &str, op: glidefs_kernels::export_lifecycle::LifeOp) -> Result<(), RouterError> {
         use glidefs_kernels::export_lifecycle::{Gate, Stored, lifecycle_gate};
+        use glidefs_kernels::export_lifecycle::LifeOp;
         let (resizing, mine) = self.resize_state(name);
         match lifecycle_gate(op, resizing, mine, Stored::Unfenced, 0, 0) {
-            Gate::Resizing => Err(RouterError::Resizing(name.to_string())),
-            _ => Ok(()),
+            Gate::Resizing => return Err(RouterError::Resizing(name.to_string())),
+            _ => {}
+        }
+        // A create or attach is never admitted over a cache that is not closed (`detach_handoff::entry`).
+        if matches!(op, LifeOp::Create | LifeOp::Attach) {
+            let loc = self.loc_of(name);
+            if glidefs_kernels::detach_handoff::entry(glidefs_kernels::detach_handoff::Op::Create, loc) == glidefs_kernels::detach_handoff::Act::Refuse {
+                return Err(RouterError::Detaching(name.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the export named `name` lives (`detach_handoff::Loc`).
+    fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
+        use glidefs_kernels::detach_handoff::Loc;
+        match self.detaching.lock().get(name) {
+            Some(Detaching::Closing) => Loc::Closing,
+            Some(Detaching::Stranded(_)) => Loc::Stranded,
+            None if self.exports.contains_key(name) => Loc::Serving,
+            None => Loc::Absent,
+        }
+    }
+
+    /// Claim the export for a detach or a purge, atomically with the decision (`detach_handoff::entry`): the name is `Closing` from here until the
+    /// teardown task records its outcome, so no other request sees it absent in between.
+    fn claim_export(&self, op: glidefs_kernels::detach_handoff::Op, name: &str) -> Claim {
+        use glidefs_kernels::detach_handoff::{Act, Loc};
+        let mut held = self.detaching.lock();
+        let loc = match held.get(name) {
+            Some(Detaching::Closing) => Loc::Closing,
+            Some(Detaching::Stranded(_)) => Loc::Stranded,
+            None if self.exports.contains_key(name) => Loc::Serving,
+            None => Loc::Absent,
+        };
+        match glidefs_kernels::detach_handoff::entry(op, loc) {
+            Act::Done => Claim::Done,
+            Act::Refuse => Claim::Refused,
+            Act::Resume => match held.insert(name.to_string(), Detaching::Closing) {
+                Some(Detaching::Stranded(s)) => Claim::Strand(s),
+                _ => Claim::Done,
+            },
+            Act::DropStrand => {
+                held.remove(name);
+                Claim::Absent
+            }
+            Act::Drain | Act::Proceed => match self.exports.remove(name) {
+                Some((_k, state)) => {
+                    held.insert(name.to_string(), Detaching::Closing);
+                    Claim::Live(Box::new(state))
+                }
+                None => Claim::Absent,
+            },
         }
     }
 
@@ -4131,7 +4263,8 @@ impl ExportRouter {
         // the teardown consumes the state, after the device is gone so no write can land in between.
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
 
-        let _ = Self::teardown_export(name, state, true).await;
+        let retain = false;
+        let _ = Self::teardown_export(name, state, true, retain).await;
 
         if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
             self.remove_local_files(name);
@@ -4230,6 +4363,7 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
+        use glidefs_kernels::detach_handoff::Op;
         validate_export_name(name)?;
         self.admit_lifecycle(
             name,
@@ -4254,69 +4388,64 @@ impl ExportRouter {
                 }
             }
         }
-        let state = {
-            match self.exports.remove(name) {
-                Some((_k, state)) => state,
-                None => {
-                    info!("Export '{}' doesn't exist, nothing to remove", name);
-                    if purge {
-                        // Clean local cache files
-                        self.remove_local_files(name);
-
-                        // S3 cleanup: load export config to discover s3_prefix,
-                        // then delete manifest, snapshots, and export definition.
-                        match self.load_export(name).await {
-                            Ok(Some(config)) => {
-                                let s3_prefix = format!(
-                                    "{}/exports/{}",
-                                    self.db_path,
-                                    config.s3_prefix()
-                                );
-                                let cs = ContentStore::new(
-                                    Arc::clone(&self.object_store),
-                                    &s3_prefix,
-                                )
-                                .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-                                self.purge_s3_state(name, &cs).await?;
-                            }
-                            Ok(None) => {
-                                // No definition (an earlier purge finished it, or it
-                                // never existed): the pool is unknown, but index
-                                // entries are keyed by name alone, so sweep them.
-                                self.delete_snapshot_index_entries(name).await?;
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "Failed to load export definition for S3 cleanup: {}",
-                                    e
-                                );
-                                return Err(e);
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        };
-
-        info!("Removing export '{}'...", name);
-
-        // Retain a handle to the content store for snapshot cleanup after teardown.
-        let snapshot_cs = if purge {
-            Some(Arc::clone(&state.content_store))
-        } else {
-            None
-        };
-
-        // Remove kernel block device before teardown.
+        // Remove the kernel block device before the export leaves the map (a device that is gone admits no write).
         #[cfg(target_os = "linux")]
         {
-            if let Err(e) = self.remove_device(name, &state.transport).await {
-                warn!(export = %name, error = %e, "device removal failed (continuing teardown)");
+            let transport = self.exports.get(name).map(|e| e.value().transport.clone());
+            if let Some(transport) = transport {
+                if let Err(e) = self.remove_device(name, &transport).await {
+                    warn!(export = %name, error = %e, "device removal failed (continuing teardown)");
+                }
             }
         }
 
-        let remaining = Self::teardown_export(name, state, purge).await;
+        // One decision for the request, taken atomically with the claim (`detach_handoff::entry`): the export is torn down by a task that records its
+        // outcome whatever becomes of this request, so a detach that owes keeps its cache for the retry (`Stranded`) and a second request sees the
+        // teardown (`Closing`) instead of an absent export.
+        let op = if purge { Op::Purge } else { Op::Detach };
+        let (snapshot_cs, handle) = match self.claim_export(op, name) {
+            Claim::Done => {
+                info!("Export '{}' doesn't exist, nothing to remove", name);
+                return Ok(());
+            }
+            Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
+            Claim::Absent => {
+                if purge {
+                    self.purge_absent_export(name).await?;
+                }
+                return Ok(());
+            }
+            Claim::Live(state) => {
+                info!("Removing export '{}'...", name);
+                // Retain a handle to the content store for snapshot cleanup after teardown.
+                let snapshot_cs = if purge { Some(Arc::clone(&state.content_store)) } else { None };
+                let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
+                let task_name = name.to_string();
+                let retain = !purge;
+                let handle = tokio::spawn(async move {
+                    let t = Self::teardown_export(&task_name, *state, purge, retain).await;
+                    let owed = t.owed;
+                    mark.finish(t.strand);
+                    owed
+                });
+                (snapshot_cs, handle)
+            }
+            Claim::Strand(strand) => {
+                info!("Resuming the detach of export '{}'...", name);
+                let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
+                let task_name = name.to_string();
+                let handle = tokio::spawn(async move {
+                    let t = Self::close_export(&task_name, None, strand, false, true).await;
+                    let owed = t.owed;
+                    mark.finish(t.strand);
+                    owed
+                });
+                (None, handle)
+            }
+        };
+        let remaining = handle
+            .await
+            .map_err(|e| RouterError::Io(std::io::Error::other(format!("teardown of '{name}' did not finish: {e}"))))?;
 
         let mut purge_result = Ok(());
         if purge {
@@ -4338,6 +4467,33 @@ impl ExportRouter {
 
         purge_result?;
         info!("Export '{}' removed", name);
+        Ok(())
+    }
+
+    /// A purge of a name with no export in this process: clean its local files and sweep its store state.
+    async fn purge_absent_export(&self, name: &str) -> Result<(), RouterError> {
+        // Clean local cache files
+        self.remove_local_files(name);
+
+        // S3 cleanup: load export config to discover s3_prefix,
+        // then delete manifest, snapshots, and export definition.
+        match self.load_export(name).await {
+            Ok(Some(config)) => {
+                let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
+                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+                self.purge_s3_state(name, &cs).await?;
+            }
+            Ok(None) => {
+                // No definition (an earlier purge finished it, or it
+                // never existed): the pool is unknown, but index
+                // entries are keyed by name alone, so sweep them.
+                self.delete_snapshot_index_entries(name).await?;
+            }
+            Err(e) => {
+                warn!("Failed to load export definition for S3 cleanup: {}", e);
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -4370,7 +4526,9 @@ impl ExportRouter {
         let incomplete: Vec<(String, u64)> = stream::iter(export_list)
             .map(|(name, state)| async move {
                 info!("Shutting down export '{}'...", name);
-                let remaining = Self::teardown_export(&name, state, false).await;
+                // A process shutdown closes whatever it holds: nothing is retained for a retry that cannot come.
+                let retain = false;
+                let remaining = Self::teardown_export(&name, state, false, retain).await.owed;
                 (name, remaining)
             })
             .buffer_unordered(16)
@@ -4452,13 +4610,19 @@ impl ExportRouter {
                 }
                 // Superseded by a newer fence token: the volume belongs to another holder now. Retrying cannot succeed and the dirty blocks
                 // were never committed (correctly dropped); looping here is what held an evacuated source's export for minutes.
-                Err(e @ CacheError::Fenced { .. }) => {
-                    metrics.record_flush_error();
-                    warn!("Teardown drain for '{}' abandoned: {}", name, e);
-                    return DrainEnd::Fenced;
-                }
+                // A failed pass: the kernel decides whether it ends the drain (`detach_handoff::drain_err`). A newer token owns the volume (fenced),
+                // or a handoff holds it and refuses every PUT until it ends (held): neither passes by retrying, and each ends the drain owed.
                 Err(e) => {
                     metrics.record_flush_error();
+                    let kind = match &e {
+                        CacheError::Fenced { .. } => glidefs_kernels::detach_handoff::DrainErr::Fenced,
+                        CacheError::HandoffInProgress => glidefs_kernels::detach_handoff::DrainErr::Held,
+                        _ => glidefs_kernels::detach_handoff::DrainErr::Other,
+                    };
+                    if let Some(end) = glidefs_kernels::detach_handoff::drain_err(kind) {
+                        warn!("Teardown drain for '{}' ended: {}", name, e);
+                        return end;
+                    }
                     warn!("Drain error for '{}' (retrying in {:?}): {}", name, backoff, e);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -4476,7 +4640,7 @@ impl ExportRouter {
     /// draining is wasted work.
     ///
     /// Returns the number of dirty blocks remaining (0 = fully drained or skipped).
-    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool) -> u64 {
+    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, retain: bool) -> Teardown {
         let ExportState {
             handler,
             cache,
@@ -4544,6 +4708,13 @@ impl ExportRouter {
             }
         }
 
+        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, retain).await
+    }
+
+    /// The rest of a teardown, once the scheduler is gone: drain, close the handler, close the cache. A detach (`retain`) that owes keeps the cache
+    /// (`detach_handoff::teardown_end`) so its retry runs this again with `handler: None`; a process shutdown closes whatever it holds.
+    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, retain: bool) -> Teardown {
+        let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics } = parts;
         let remaining = if skip_drain {
             // Purge path: skip drain entirely — dirty blocks are discarded.
             // No manifest sync needed since S3 data will be deleted.
@@ -4577,26 +4748,35 @@ impl ExportRouter {
         };
 
         // 4. Close the handler (every session that holds it ends) and drop ours (releases its Arc clone)
-        handler.close();
-        drop(handler);
+        if let Some(handler) = handler {
+            handler.close();
+        }
+
+        // A cache that owes blocks is not closed by a detach: closing consumes it, and the retry has to drain it (`detach_handoff::may_close`).
+        let attempt = glidefs_kernels::detach_handoff::may_close(remaining, retain);
+        if !attempt {
+            let refs_left = (Arc::strong_count(&cache) as u64).saturating_sub(1);
+            warn!("Export '{}' keeps its cache: {} blocks owed, the detach is retried against it", name, remaining);
+            return Self::teardown_outcome(remaining, attempt, false, refs_left, retain, Some(cache), content_store, pack_index_cache, volume_manifest, metrics);
+        }
 
         // 5. Wait for the last other reference to the cache to drop, unwrap the Arc and transition through Draining state. A holder that outlives
         //    the teardown could write after the volume reattaches elsewhere, so a cache still held after the wait is owed, never reported, and so
         //    is one whose metadata could not be saved (`export_lifecycle::owed_after_close`): `remove_export` reports a detach only for
-        //    `detach_reported(owed)`.
+        //    `detach_reported(owed)`. A held cache is kept for the retry.
         let mut cache = cache;
         let mut waited = 0u32;
-        let (metadata_saved, refs_left) = loop {
+        let (metadata_saved, refs_left, kept) = loop {
             match Arc::try_unwrap(cache) {
                 Ok(owned) => match owned.shutdown().await {
                     Ok(draining) => {
                         draining.finish();
                         info!("Export '{}' torn down cleanly", name);
-                        break (true, 0u64);
+                        break (true, 0u64, None);
                     }
                     Err(e) => {
                         warn!("Failed to close the cache of export '{}': {} — the detach is not reported", name, e);
-                        break (false, 0u64);
+                        break (false, 0u64, None);
                     }
                 },
                 Err(arc) if waited < CACHE_REF_WAIT_POLLS => {
@@ -4607,12 +4787,34 @@ impl ExportRouter {
                 Err(arc) => {
                     let others = (Arc::strong_count(&arc) as u64).saturating_sub(1).max(1);
                     warn!("Export '{}' cache is still held by {} other reference(s): the detach is not reported", name, others);
-                    break (false, others);
+                    break (false, others, Some(arc));
                 }
             }
         };
 
-        glidefs_kernels::export_lifecycle::owed_after_close(remaining, metadata_saved, refs_left)
+        Self::teardown_outcome(remaining, attempt, metadata_saved, refs_left, retain, kept, content_store, pack_index_cache, volume_manifest, metrics)
+    }
+
+    /// What a teardown owes and keeps (`detach_handoff::teardown_end`).
+    #[allow(clippy::too_many_arguments)]
+    fn teardown_outcome(
+        remaining: u64,
+        attempted: bool,
+        metadata_saved: bool,
+        refs_left: u64,
+        retain: bool,
+        kept: Option<Arc<WriteCache<Active>>>,
+        content_store: Arc<ContentStore>,
+        pack_index_cache: Arc<PackIndexCache>,
+        volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
+        metrics: Arc<ExportMetrics>,
+    ) -> Teardown {
+        let end = glidefs_kernels::detach_handoff::teardown_end(remaining, attempted, metadata_saved, refs_left, retain);
+        let strand = match (end.loc, kept) {
+            (glidefs_kernels::detach_handoff::Loc::Stranded, Some(cache)) => Some(Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }),
+            _ => None,
+        };
+        Teardown { owed: end.owed, strand }
     }
 
     /// Create a minimal router for testing protocol handling.
@@ -7886,6 +8088,86 @@ mod tests {
         let h = other.get_handler("durable").await.unwrap();
         let got = h.read(0, 4096).await.unwrap();
         assert_eq!(&got[..4], &[0xAB; 4], "the written block is in the store for the next attach");
+    }
+
+    /// A holder of the cache (a handoff clone, a snapshot, a bless) outlives the teardown's wait: the detach is owed, not reported, and the retry
+    /// is resumed against the cache the router kept (`detach_handoff`; on origin/main the export had already left the map, so the retry found
+    /// nothing and answered `Ok`). While the cache is open a create of the name is refused, a second detach is refused (never `Ok`), and once the
+    /// holder is gone the retry closes the cache and is reported. Every wait runs on a paused clock.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_detach_held_by_a_clone_is_resumed_not_reported() {
+        let router = ExportRouter::new_for_test().await;
+        router.create_export(test_export_config("held"), false, None, None).await.unwrap();
+        let clone = router.exports.get("held").map(|e| Arc::clone(&e.value().cache)).unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(600), router.detach_export("held")).await.expect("the detach ends");
+        assert!(matches!(first, Err(RouterError::DrainIncomplete { .. })), "a held cache is owed, not reported: {first:?}");
+        assert!(router.exports.get("held").is_none(), "the export left the map (device and scheduler gone)");
+
+        let create = router.create_export(test_export_config("held"), false, None, None).await;
+        assert!(matches!(create, Err(RouterError::Detaching(_))), "no create over an open cache: {create:?}");
+
+        let retry = tokio::time::timeout(Duration::from_secs(600), router.detach_export("held")).await.expect("the retry ends");
+        assert!(retry.is_err(), "the clone still holds the cache, so the retry is not reported: {retry:?}");
+
+        drop(clone);
+        let done = tokio::time::timeout(Duration::from_secs(600), router.detach_export("held")).await.expect("the retry ends");
+        assert!(done.is_ok(), "the holder is gone: the retry closes the cache and is reported: {done:?}");
+        router.create_export(test_export_config("held"), false, None, None).await.expect("the name is free again");
+    }
+
+    /// A second detach that arrives while the first one's teardown runs is refused: it never answers `Ok` for a teardown that has not ended.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_detach_during_a_teardown_is_refused() {
+        let router = ExportRouter::new_for_test().await;
+        router.create_export(test_export_config("busy"), false, None, None).await.unwrap();
+        let clone = router.exports.get("busy").map(|e| Arc::clone(&e.value().cache)).unwrap();
+        let (first, second) = tokio::time::timeout(
+            Duration::from_secs(600),
+            async { tokio::join!(router.detach_export("busy"), async { tokio::time::sleep(Duration::from_secs(1)).await; router.detach_export("busy").await }) },
+        )
+        .await
+        .expect("both end");
+        assert!(first.is_err(), "the first is owed: {first:?}");
+        assert!(matches!(second, Err(RouterError::Detaching(_))), "the second sees the teardown: {second:?}");
+        drop(clone);
+    }
+
+    /// A purge of a stranded export drops the record: the name is free, and a later detach has nothing to resume.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_purge_drops_a_stranded_detach() {
+        let router = ExportRouter::new_for_test().await;
+        router.create_export(test_export_config("gone"), false, None, None).await.unwrap();
+        let clone = router.exports.get("gone").map(|e| Arc::clone(&e.value().cache)).unwrap();
+        assert!(router.detach_export("gone").await.is_err());
+        router.purge_export("gone", 0, 0).await.expect("the purge drops the stranded record");
+        assert!(router.detaching.lock().get("gone").is_none(), "no record is left for a purged volume");
+        drop(clone);
+        assert!(router.detach_export("gone").await.is_ok(), "nothing to resume");
+    }
+
+    /// A drain pass a handoff refuses (its flush gate is frozen) ends the drain at once, owed, with the export still in the map: it does not loop
+    /// 100 passes with backoff (minutes) against a gate that admits none; the detach is reported once the handoff ended.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_detach_during_a_frozen_handoff_is_owed_at_once() {
+        let router = ExportRouter::new_for_test().await;
+        router.create_export(test_export_config("frozen"), false, None, None).await.unwrap();
+        let handler = router.get_handler("frozen").await.unwrap();
+        handler.write(0, &[0xCD; 128 * 1024], false).await.unwrap();
+        drop(handler);
+        let cache = router.exports.get("frozen").map(|e| Arc::clone(&e.value().cache)).unwrap();
+        cache.freeze_flushes();
+
+        let began = tokio::time::Instant::now();
+        let first = tokio::time::timeout(Duration::from_secs(600), router.detach_export("frozen")).await.expect("the detach ends");
+        assert!(first.is_err(), "no PUT is admitted while the handoff holds the gate: {first:?}");
+        assert!(began.elapsed() < Duration::from_secs(10), "a refused pass ends the drain, it is not retried for minutes: {:?}", began.elapsed());
+        assert!(router.exports.get("frozen").is_some(), "the export stays for the retry");
+
+        cache.unfreeze_flushes(true);
+        drop(cache);
+        let done = tokio::time::timeout(Duration::from_secs(600), router.detach_export("frozen")).await.expect("the retry ends");
+        assert!(done.is_ok(), "the handoff ended: the retry flushes and is reported: {done:?}");
     }
 
     /// A clean drain pass, then the FINAL manifest sync fails: the detach is not reported, the export is still in the map, and the retry
