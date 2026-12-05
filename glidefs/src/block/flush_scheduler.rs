@@ -103,10 +103,12 @@ async fn flush_and_sync(
                 touched_chunks: stats.touched_chunks,
             })
         }
-        Err(e) if e.is_manifest_conflict() => {
+        Err(e) if e.publish_ending().is_some() => {
             tracing::error!(
-                "manifest ETag conflict — another host owns this export, \
-                 stopping flush scheduler"
+                error = %e,
+                ending = ?e.publish_ending(),
+                "manifest publish refused (Abandon: another holder owns this export or it was purged; Halt: nothing proves this writer \
+                 superseded, dirty blocks kept) — stopping flush scheduler"
             );
             metrics.record_manifest_sync_error();
             Some(FlushResult {
@@ -382,11 +384,11 @@ pub async fn flush_scheduler(
                                             last_err = None;
                                             break;
                                         }
-                                        Err(e) if e.is_manifest_conflict() => {
+                                        Err(e) if e.publish_ending().is_some() => {
                                             tracing::error!(
-                                                "manifest ETag conflict after compaction \
-                                                 — another host owns this export, stopping \
-                                                 flush scheduler"
+                                                error = %e,
+                                                ending = ?e.publish_ending(),
+                                                "manifest publish refused after compaction — stopping flush scheduler"
                                             );
                                             metrics.record_manifest_sync_error();
                                             return;

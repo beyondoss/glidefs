@@ -4450,14 +4450,23 @@ impl ExportRouter {
                 Ok(_) => {
                     backoff = Duration::from_millis(100);
                 }
-                // Superseded: a newer fence token, or another writer's manifest version (`publish_error` passes that through as a
-                // `ContentStoreError` after latching `fenced`; so do a purged manifest and an unversioned backend). The volume belongs to
-                // another holder now. Retrying cannot succeed and the dirty blocks were never committed (correctly dropped); looping here is
-                // what held an evacuated source's export for minutes. The same test ends the flush scheduler's loop.
-                Err(e) if e.is_manifest_conflict() => {
+                // A refused publish ends the drain by `manifest_publish::ending_of`, the rule the flush scheduler shares. `Abandon`: a newer
+                // fence token owns the volume or the manifest was purged; retrying cannot succeed and the dirty blocks were never committed
+                // (correctly dropped); looping here is what held an evacuated source's export for minutes. `Halt`: nothing proves this writer
+                // superseded (another version under a lower or no token, a backend that names no version), so its dirty blocks are kept and
+                // the drain reports itself incomplete. A different version under the writer's own token is not here: the publish rebases.
+                Err(e) if e.publish_ending().is_some() => {
                     metrics.record_flush_error();
-                    warn!("Teardown drain for '{}' abandoned: {}", name, e);
-                    return DrainEnd::Fenced;
+                    return match e.publish_ending() {
+                        Some(glidefs_kernels::manifest_publish::Ending::Abandon) => {
+                            warn!("Teardown drain for '{}' abandoned: {}", name, e);
+                            DrainEnd::Fenced
+                        }
+                        _ => {
+                            error!("Teardown drain for '{}' halted, dirty blocks kept: {}", name, e);
+                            DrainEnd::Exhausted
+                        }
+                    };
                 }
                 Err(e) => {
                     metrics.record_flush_error();

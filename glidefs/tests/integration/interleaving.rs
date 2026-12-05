@@ -1905,8 +1905,8 @@ async fn ms4_etag_conflict_detected() {
     assert!(result.is_err(), "flush should fail on ETag conflict");
     let err = result.unwrap_err();
     assert!(
-        err.is_manifest_conflict(),
-        "error should be manifest conflict. got: {err}"
+        err.publish_ending().is_some(),
+        "error should be a refused manifest publish. got: {err}"
     );
 }
 
