@@ -11,3 +11,13 @@ fn a_base_holding_another_manifest_is_a_conflict() {
     assert_eq!(promote_verdict(Some(b"sna"), b"snap"), Promote::Conflict);
     assert_eq!(promote_verdict(Some(b""), b"snap"), Promote::Conflict);
 }
+
+/// OCI-8 (`mut_oci8_today`): a bless publishes into a free name, is a no-op for identical bytes and never replaces another base.
+#[test]
+fn a_bless_never_replaces_another_base() {
+    use glidefs_kernels::promote_base::bless_verdict;
+    assert_eq!(bless_verdict(None, b"ours"), Promote::Publish);
+    assert_eq!(bless_verdict(Some(b"ours"), b"ours"), Promote::AlreadyThere);
+    assert_eq!(bless_verdict(Some(b"theirs"), b"ours"), Promote::Conflict);
+    assert_eq!(bless_verdict(Some(b""), b"ours"), Promote::Conflict);
+}

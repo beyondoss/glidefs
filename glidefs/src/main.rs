@@ -8,6 +8,8 @@ mod config;
 mod effects;
 mod block;
 mod oci;
+#[allow(dead_code)]
+mod owner_record;
 mod parse_object_store;
 mod sd_notify;
 mod storage_compatibility;

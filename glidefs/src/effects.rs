@@ -27,11 +27,12 @@
 use std::io;
 use std::path::Path;
 
-use glidefs_kernels::durability::{DataPlan, FlushPlan, RecoverPlan};
+use glidefs_kernels::durability::{dur_act, dur_next, undo_allowed, DAct, DStage, DataPlan, FlushPlan, RecoverPlan};
 use glidefs_kernels::flushing_file::Unlink;
-use glidefs_kernels::gc_liveness::{FinalAction, UploadVerdict};
+use glidefs_kernels::gc_liveness::{FinalAction, GcAction, MarkAct};
 use glidefs_kernels::manifest_publish::Mode;
 use glidefs_kernels::purge_gate::PurgeTarget;
+use glidefs_kernels::snapshot_owner::CutDecision;
 use glidefs_kernels::snapshot_put::PutAction;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, PutResult, UpdateVersion};
@@ -301,6 +302,57 @@ impl LocalFx {
         }
     }
 
+    /// fsync a file the change is waiting on, when the change's stage calls for it (`durability::dur_act`: `Sync`). Returns the stage after the
+    /// step (`durability::dur_next`, from whether the fsync succeeded) and its result. `data_only`: fdatasync (the boundary's, which carries no
+    /// metadata that matters).
+    pub fn dur_sync(&self, stage: DStage, file: &std::fs::File, data_only: bool) -> (DStage, io::Result<()>) {
+        if dur_act(stage) != DAct::Sync {
+            return (stage, Err(refused("an fsync at this stage")));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by DAct::Sync above")]
+        let r = if data_only { file.sync_data() } else { file.sync_all() };
+        (dur_next(stage, r.is_ok()), r)
+    }
+
+    /// `dur_sync` for the cache's data file handle.
+    pub fn dur_sync_data_file(&self, stage: DStage, file: &SyncFile) -> (DStage, io::Result<()>) {
+        if dur_act(stage) != DAct::Sync {
+            return (stage, Err(refused("an fsync at this stage")));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by DAct::Sync above")]
+        let r = file.sync_all();
+        (dur_next(stage, r.is_ok()), r)
+    }
+
+    /// Rename `from` over `to`, when the change's stage calls for it (`DAct::Rename`: its bytes are synced). Returns the stage after the step.
+    pub fn dur_rename(&self, stage: DStage, from: &Path, to: &Path) -> (DStage, io::Result<()>) {
+        if dur_act(stage) != DAct::Rename {
+            return (stage, Err(refused("a rename at this stage")));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by DAct::Rename above")]
+        let r = std::fs::rename(from, to);
+        (dur_next(stage, r.is_ok()), r)
+    }
+
+    /// fsync the directory, when the change's stage calls for it (`DAct::SyncDir`: the file is in place). Returns the stage after the step.
+    pub fn dur_sync_dir(&self, stage: DStage, dir: &Path) -> (DStage, io::Result<()>) {
+        if dur_act(stage) != DAct::SyncDir {
+            return (stage, Err(refused("a directory fsync at this stage")));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by DAct::SyncDir above")]
+        let r = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        (dur_next(stage, r.is_ok()), r)
+    }
+
+    /// Undo a rename (`to` back to `from`): only for a change whose rename happened (`durability::undo_allowed`).
+    pub fn dur_undo_rename(&self, stage: DStage, from: &Path, to: &Path) -> io::Result<()> {
+        if !undo_allowed(stage) {
+            return Err(refused("undoing a rename that did not happen"));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by undo_allowed above")]
+        std::fs::rename(from, to)
+    }
+
     /// fsync the active file so a copy made from the flushing file is on disk: only for the verdict that asks for it
     /// (`Unlink::KeepUnsynced`: a copy is in the page cache only).
     pub fn sync_copies(&self, verdict: Unlink, file: &SyncFile) -> io::Result<()> {
@@ -413,20 +465,76 @@ impl StoreFx {
         Ok(())
     }
 
-    /// DELETE the pending-publish marker of an upload the verdict turned away (`UploadVerdict::FreshId` or `GiveUp`).
-    pub async fn delete_turned_away_marker(&self, store: &dyn ObjectStore, marker: &ObjectPath, verdict: UploadVerdict) -> object_store::Result<()> {
-        if matches!(verdict, UploadVerdict::Proceed) {
-            return Err(store_refused("removing the marker of an upload that proceeds"));
+    /// PUT the writer's pending-publish marker: only for the step that puts it (`gc_liveness::writer_step`, `MarkAct::Put`). The key carries the
+    /// writer's token and the body is empty, so a repeat of the same step writes what is there.
+    pub async fn put_marker(&self, store: &dyn ObjectStore, marker: &ObjectPath, act: MarkAct) -> object_store::Result<PutResult> {
+        if act != MarkAct::Put {
+            return Err(store_refused("putting a marker the writer's step does not put"));
         }
-        #[allow(clippy::disallowed_methods, reason = "the effect: gated by UploadVerdict above")]
-        store.delete(marker).await
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by MarkAct::Put above")]
+        store.put(marker, PutPayload::from_static(b"")).await
+    }
+
+    /// DELETE the writer's own pending-publish marker: only for a step that removes it (`MarkAct::Remove`: a failure, or a verdict that turned the
+    /// upload away, or the release after its manifest is stored). `NotFound` is fine.
+    pub async fn delete_own_marker(&self, store: &dyn ObjectStore, marker: &ObjectPath, act: MarkAct) -> object_store::Result<()> {
+        if act != MarkAct::Remove {
+            return Err(store_refused("removing a marker the writer's step keeps"));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by MarkAct::Remove above")]
+        match store.delete(marker).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// DELETE, in one bulk request, the markers whose step says `MarkAct::Remove` (a publish's release). Returns the keys confirmed gone; a
+    /// marker whose step holds is not sent.
+    pub async fn release_markers(&self, store: &dyn ObjectStore, markers: Vec<(ObjectPath, MarkAct)>) -> Vec<object_store::Result<ObjectPath>> {
+        use futures::StreamExt;
+        let keys = futures::stream::iter(markers.into_iter().filter(|(_, act)| *act == MarkAct::Remove).map(|(k, _)| Ok(k))).boxed();
+        #[allow(clippy::disallowed_methods, reason = "the effect: only the keys whose step is MarkAct::Remove above")]
+        store.delete_stream(keys).collect().await
+    }
+
+    /// DELETE a marker or claim of a token whose owner record `removable` admits (`gc_liveness::removable`: the record is `Fenced`). `NotFound`
+    /// is fine.
+    pub async fn delete_fenced(&self, store: &dyn ObjectStore, path: &ObjectPath, record: glidefs_kernels::gc_liveness::Owner) -> object_store::Result<()> {
+        if !glidefs_kernels::gc_liveness::removable(record) {
+            return Err(store_refused("removing what an unfenced holder owns"));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by removable above")]
+        match store.delete(path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// PUT a cut's owner marker `(owner, sequence)`: only for the cut the owner check decided (`snapshot_owner::owned_cut_plan`: `Cut`). The key
+    /// carries the tag and the sequence and the body is empty, so a repeat of the same cut writes what is there.
+    pub async fn put_cut_marker(&self, store: &dyn ObjectStore, marker: &ObjectPath, decision: CutDecision) -> object_store::Result<PutResult> {
+        if !matches!(decision, CutDecision::Cut) {
+            return Err(store_refused("a cut marker for a cut the owner check did not decide"));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by CutDecision::Cut above")]
+        store.put(marker, PutPayload::default()).await
+    }
+
+    /// PUT the collector's own claim on a pack or layer: only when the first scan's verdict is `GcAction::Claim` (`gc_liveness::gc_action`). The
+    /// key carries the collector's token (no other collector addresses it) and the body is that token.
+    pub async fn put_claim(&self, store: &dyn ObjectStore, claim: &ObjectPath, token: u64, action: GcAction) -> object_store::Result<PutResult> {
+        if action != GcAction::Claim {
+            return Err(store_refused("claiming what the scan does not choose"));
+        }
+        #[allow(clippy::disallowed_methods, reason = "the effect: gated by GcAction::Claim above")]
+        store.put(claim, PutPayload::from(token.to_string())).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glidefs_kernels::gc_liveness::{claim_removable, delete_decision};
+    use glidefs_kernels::gc_liveness::{claim_removable, delete_decision, Ph, UploadVerdict};
     use object_store::memory::InMemory;
 
     fn key(k: &str) -> ObjectPath {
@@ -511,9 +619,12 @@ mod tests {
     #[tokio::test]
     async fn an_upload_that_proceeds_keeps_its_marker() {
         let m = seeded().await;
-        assert!(store().delete_turned_away_marker(&m, &key("a"), UploadVerdict::Proceed).await.is_err());
+        use glidefs_kernels::gc_liveness::{writer_step, WEv};
+        let at = writer_step(Some(Ph::Pm), WEv::Checked(UploadVerdict::Proceed));
+        assert!(store().delete_own_marker(&m, &key("a"), at.act).await.is_err());
         assert!(m.head(&key("a")).await.is_ok());
-        store().delete_turned_away_marker(&m, &key("a"), UploadVerdict::GiveUp).await.unwrap();
+        let turned = writer_step(Some(Ph::Pm), WEv::Checked(UploadVerdict::GiveUp));
+        store().delete_own_marker(&m, &key("a"), turned.act).await.unwrap();
         assert!(m.head(&key("a")).await.is_err());
     }
 

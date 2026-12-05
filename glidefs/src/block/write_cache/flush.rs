@@ -1128,6 +1128,10 @@ impl WriteCache<Active> {
 
         // === Single write lock: everything below is atomic w.r.t. I/O ===
         let mut data_file_guard = self.inner.data_file.write();
+        // A rotation over a standing flushing file would replace the rotated file the upload is still reading (`durability::rotation_allowed`).
+        if !glidefs_kernels::durability::rotation_allowed(self.inner.flushing_file.lock().is_some()) {
+            return Err(CacheError::Io(std::io::Error::other("a flushing file stands: the rotation would replace the rotated file")));
+        }
 
         // Capture rotation_seq under the write lock: all writes with
         // sequence <= this value have completed their pwrite to the current
@@ -1137,16 +1141,14 @@ impl WriteCache<Active> {
         // The boundary is durable BEFORE the rename: a crash after the rename finds it, and one before it finds no flushing file (so the marker is
         // ignored). Without it the boundary lives only in the `.meta`, which the next checkpoint writes, and recovery reads every write the WAL
         // lists as one made after the rotation: the flushing file's blocks come back as zeros (`flushing_file::recopy_verdict`).
-        {
+        let fx = crate::effects::local();
+        let stage = {
             use std::os::unix::fs::FileExt;
-            self.inner
-                .rotation_file
-                .write_all_at(&rotation_seq.to_le_bytes(), 0)
-                .and_then(|()| {
-                    #[allow(clippy::disallowed_methods, reason = "FINDING F16: the rotation boundary's fsync before the rotation rename is unconditional, no kernel verdict (`flushing_file::recopy_verdict` reads the boundary; nothing decides that it was synced first)")]
-                    self.inner.rotation_file.sync_data()
-                })?;
-        }
+            self.inner.rotation_file.write_all_at(&rotation_seq.to_le_bytes(), 0)?;
+            let (stage, synced) = fx.dur_sync(glidefs_kernels::durability::DStage::Written, &self.inner.rotation_file, true);
+            synced?;
+            stage
+        };
         self.inner
             .rotation_seq
             .store(rotation_seq, Ordering::Release);
@@ -1157,8 +1159,7 @@ impl WriteCache<Active> {
 
         // Rename active → flushing. The file handle in data_file_guard
         // still refers to the same inode (now at flushing_path).
-        #[allow(clippy::disallowed_methods, reason = "FINDING F17: the rotation rename (active to flushing) is unconditional, no kernel verdict (`flush_kernel` models the claim, not the rename)")]
-        let rotated = std::fs::rename(&active_path, &flushing_path);
+        let (stage, rotated) = fx.dur_rename(stage, &active_path, &flushing_path);
         if let Err(e) = rotated {
             // Nothing moved: the rotation never started. Leaving the flags set would block every later flush (`flushing_active` with no
             // flushing file) and persist a rotation sequence no flushing file belongs to.
@@ -1181,8 +1182,7 @@ impl WriteCache<Active> {
                 // still holds the old fd (same inode), so I/O continues
                 // against whatever path the inode lives at. Restoring the
                 // original path keeps the on-disk state consistent.
-                #[allow(clippy::disallowed_methods, reason = "FINDING F17: the rotation rollback rename is unconditional, no kernel verdict")]
-                let undone = std::fs::rename(&flushing_path, &active_path);
+                let undone = fx.dur_undo_rename(stage, &flushing_path, &active_path);
                 if let Err(undo_err) = undone {
                     // Both the new-active creation and the rollback rename failed.
                     // active_path no longer exists on disk; the export is in an
@@ -1456,8 +1456,7 @@ impl WriteCache<Active> {
         // `.meta` lists DIRTY after a rotation (`flushing_file::recopy_verdict`). A failed sync leaves the copied blocks SYNCING (stranded).
         if !copied_now.is_empty() {
             let c = self.inner.copied_epoch.load(Ordering::Acquire);
-            #[allow(clippy::disallowed_methods, reason = "FINDING F18: the fsync after copying blocks back from the flushing file has no kernel verdict of its own (`unlink_verdict` consumes the `synced` count it raises)")]
-            let synced = df.sync_all();
+            let (_, synced) = crate::effects::local().dur_sync_data_file(glidefs_kernels::durability::DStage::Written, &df);
             match synced {
                 Ok(()) => {
                     self.inner.synced_epoch.fetch_max(c, Ordering::AcqRel);
@@ -2252,11 +2251,16 @@ impl WriteCache<Active> {
         // A retry of an owned cut answers the sequence the first one persisted. Decided under the flush lock, so a
         // retry that overlaps its still-running first cut waits for it and then answers it, never cuts a second.
         // (`glidefs_kernels::snapshot_owner`: `a_retried_cut_returns_the_same_sequence`.)
+        #[cfg(feature = "mut_owner_check_outside_lock")]
+        let decision = glidefs_kernels::snapshot_owner::CutDecision::Cut;
+        #[cfg(not(feature = "mut_owner_check_outside_lock"))]
+        let mut decision = glidefs_kernels::snapshot_owner::CutDecision::Cut;
         #[cfg(not(feature = "mut_owner_check_outside_lock"))]
         if let Some(owner) = owner {
             let view = self.owned_cut_view(&hold, content_store, owner).await?;
             let closed = content_store.owner_closed(&self.inner.export_name, owner).await?;
-            match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
+            decision = glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed);
+            match decision {
                 glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
                     return Ok(SnapshotResult {
                         manifest_etag: None,
@@ -2296,7 +2300,7 @@ impl WriteCache<Active> {
             return Err(CacheError::OwnedCutExpired);
         }
         if let Some(owner) = owner {
-            self.put_cut_marker(&hold, content_store, owner, seq_cutpoint).await?;
+            self.put_cut_marker(&hold, content_store, owner, seq_cutpoint, decision).await?;
         }
         if !may_write(started) {
             return Err(CacheError::OwnedCutExpired);
@@ -2385,8 +2389,9 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         owner: &str,
         sequence: u64,
+        decision: glidefs_kernels::snapshot_owner::CutDecision,
     ) -> Result<(), CacheError> {
-        content_store.put_snapshot_owner(&self.inner.export_name, owner, sequence).await?;
+        content_store.put_snapshot_owner(&self.inner.export_name, owner, sequence, decision).await?;
         Ok(())
     }
 

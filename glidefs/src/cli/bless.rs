@@ -133,6 +133,20 @@ async fn record_profile_sidecars(
     }
 }
 
+/// Publish a blessed base through `ContentStore::publish_base`: a base another writer published under the name is never replaced (a bless
+/// of other content under a taken name fails; the same content is already there). Returns the base's version in the store.
+///
+/// Every bless path commits its owner record (`owner_record::commit`) first, here, so an operator's abandon that fenced the record stops the
+/// publish: a fenced bless publishes nothing.
+async fn publish_base(content_store: &ContentStore, name: &str, manifest_key: &str, data: Vec<u8>, record: &object_store::path::Path) -> Result<Option<String>> {
+    use glidefs_kernels::promote_base::Promote;
+    crate::owner_record::commit(content_store.object_store(), record).await?;
+    match content_store.publish_base(manifest_key, data).await.context("failed to upload manifest")? {
+        (Promote::Conflict, _) => anyhow::bail!("base '{name}' already exists with different content: bless under a new name or delete it first"),
+        (_, etag) => Ok(etag),
+    }
+}
+
 /// Register a freshly-blessed base in the logical image index so it is forkable
 /// by `from: "image:<name>"` from any node. A failed write fails the bless.
 async fn register_image_index(
@@ -200,7 +214,7 @@ pub async fn run_bless(
     // --- Stream image: read blocks, upload each chunk as it completes ---
     // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
     // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
-    let bless_token = super::gc::acquire_lease(&object_store, &format!("{}/bless-lease/bases/{}", db_path, name)).await?;
+    let (bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
     let (mut volume_manifest, stats) = store_ext4_stream(
         &content_store,
         file,
@@ -213,10 +227,7 @@ pub async fn run_bless(
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
-    content_store
-        .replace_manifest_published(&manifest_key, volume_manifest.serialize()?)
-        .await
-        .context("Failed to upload manifest")?;
+    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?, &bless_record).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     let elapsed = start.elapsed();
@@ -334,6 +345,8 @@ pub async fn run_bless_oci(
     // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
+    // This bless's owner record, `held` (an operator's abandon fences it; `publish_base` commits it before the publish).
+    let (_bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
@@ -440,12 +453,7 @@ pub async fn run_bless_oci(
     // ext4 can't reorder it into a contiguous prefix the way EROFS does. ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
-    let manifest_etag = content_store
-        .replace_manifest_published(&manifest_key, manifest_data)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?
-        .etag()
-        .map(str::to_string);
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, &bless_record).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -605,6 +613,8 @@ pub async fn run_bless_oci_erofs(
     // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
+    // This bless's owner record, `held` (an operator's abandon fences it; `publish_base` commits it before the publish).
+    let (_bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
     let cache = Arc::new(WriteCache::open_fresh_active(WriteCacheConfig {
         cache_dir: temp_dir.path().to_path_buf(),
         device_name: format!("bless-erofs-{}", name),
@@ -704,12 +714,7 @@ pub async fn run_bless_oci_erofs(
     // --- Save manifest as base ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
-    let manifest_etag = content_store
-        .replace_manifest_published(&manifest_key, manifest_data)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to upload manifest: {e}"))?
-        .etag()
-        .map(str::to_string);
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, &bless_record).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -838,12 +843,15 @@ pub async fn run_bless_oci_layered(
     let mut layer_sizes = Vec::with_capacity(resolved.layers().len());
     let mut total_stored: u64 = 0;
     let mut reused = 0usize;
+    let mut held = Vec::with_capacity(resolved.layers().len());
+    let (bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
 
     for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
-        crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name)
+        let phase = crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name, bless_token)
             .await
             .with_context(|| format!("hold layer {}", layer.digest))?;
+        held.push((layer.digest.clone(), phase));
         let decompressed =
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
                 .await
@@ -866,10 +874,11 @@ pub async fn run_bless_oci_layered(
         layers: layer_digests,
         layer_sizes,
     };
+    crate::owner_record::commit(&object_store, &bless_record).await?;
     put_image_descriptor(&object_store, &db_path, &name, &descriptor)
         .await
         .context("write image descriptor")?;
-    crate::oci::layer_store::release_layers(&object_store, &db_path, &descriptor.layers, &name).await;
+    crate::oci::layer_store::release_layers(&object_store, &db_path, &held, &name, bless_token).await;
 
     let elapsed = start.elapsed();
     println!("Blessed '{}' from OCI image (layered) successfully:", name);
@@ -933,9 +942,7 @@ mod tests {
             store_ext4_stream(&content_store, std::io::Cursor::new(image_data.to_vec()), device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), 0, 0))
                 .await?;
 
-        content_store
-            .replace_manifest_published(&format!("bases/{}", name), volume_manifest.serialize()?)
-            .await?;
+        content_store.publish_base(&format!("bases/{}", name), volume_manifest.serialize()?).await?;
 
         Ok(stats)
     }
@@ -944,6 +951,37 @@ mod tests {
         let store = Arc::new(InMemory::new());
         let cs = ContentStore::new(store.clone(), "test");
         (store, cs)
+    }
+
+    /// Every bless path (`run_bless`, `run_bless_oci`, `run_bless_oci_erofs`) publishes its base through the local `publish_base`, which commits the
+    /// bless's owner record first; an operator's abandon that fenced the record stops the publish on each. Red if a path publishes another way.
+    #[tokio::test]
+    async fn a_fenced_bless_publishes_nothing_on_every_path() {
+        use crate::owner_record::{begin_bless, fence, read};
+        let src = include_str!("bless.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(prod.matches("content_store.publish_base(").count(), 1, "only the local publish_base reaches the store");
+        for func in ["pub async fn run_bless(", "pub async fn run_bless_oci(", "pub async fn run_bless_oci_erofs("] {
+            let start = prod.find(func).expect(func);
+            let body = &prod[start..];
+            let end = body[1..].find("\npub async fn ").map_or(body.len(), |e| e + 1);
+            let body = &body[..end];
+            assert!(body.contains("begin_bless("), "{func} starts an owner record");
+            assert!(body.contains("&bless_record).await?"), "{func} publishes with its record");
+        }
+        // The sink: a held record publishes; a fenced one publishes nothing.
+        let (store, cs) = test_store();
+        let object_store: Arc<dyn object_store::ObjectStore> = store.clone();
+        let (_, record) = begin_bless(&object_store, "test", "base").await.unwrap();
+        let vm = VolumeManifest::new(1024 * 1024, 131072);
+        assert!(fence(&object_store, &record).await.unwrap().is_some());
+        let err = publish_base(&cs, "base", "bases/base", vm.serialize().unwrap(), &record).await.unwrap_err();
+        assert!(err.to_string().contains("abandoned"), "{err}");
+        assert!(cs.get_manifest("bases/base").await.unwrap().is_none(), "a fenced bless published nothing");
+        let (_, record2) = begin_bless(&object_store, "test", "base").await.unwrap();
+        publish_base(&cs, "base", "bases/base", vm.serialize().unwrap(), &record2).await.unwrap();
+        assert!(cs.get_manifest("bases/base").await.unwrap().is_some());
+        let _ = read;
     }
 
     /// Fetch a full pack from the InMemory store and parse its index.

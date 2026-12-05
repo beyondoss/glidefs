@@ -1,3 +1,4 @@
+pub mod blob_pool;
 pub mod block_adapter;
 #[cfg(target_os = "linux")]
 pub mod boot_capture;

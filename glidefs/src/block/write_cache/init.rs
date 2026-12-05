@@ -461,9 +461,9 @@ impl WriteCache<Initializing> {
         let path = config.rotation_path();
         let existed = path.exists();
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        if !existed && let Ok(d) = std::fs::File::open(&config.cache_dir) {
-            #[allow(clippy::disallowed_methods, reason = "FINDING F15: the directory fsync after creating the rotation marker file is unconditional, no kernel verdict")]
-            let _ = d.sync_all();
+        if !existed {
+            // A created file is in place with its directory entry not yet durable (`DStage::Renamed`): the kernel's next step is the directory fsync.
+            let _ = crate::effects::local().dur_sync_dir(glidefs_kernels::durability::DStage::Renamed, &config.cache_dir);
         }
         Ok(f)
     }
