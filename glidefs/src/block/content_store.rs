@@ -47,6 +47,11 @@ pub enum ContentStoreError {
     #[error("manifest '{0}' no longer exists: not republishing a deleted volume")]
     ManifestGone(String),
 
+    /// Every attempt to rebase onto the writer's own newer version was refused again (`manifest_publish::Resolution::Rebase`): something
+    /// keeps replacing the manifest under this writer's own token. Not a conflict with another holder: the writer retries.
+    #[error("manifest '{0}' kept changing under this writer's own token; retry")]
+    ManifestRaced(String),
+
     /// A strictly newer fence token owns the manifest (`manifest_publish::on_conflict`: `Fenced`).
     #[error("manifest fenced by generation {generation} lease {lease_revision}")]
     ManifestFenced { generation: u64, lease_revision: u64 },
@@ -98,6 +103,9 @@ impl ManifestSeen {
 }
 
 /// How many pack ids one upload tries before it gives up (a claim retires a key; a fresh id is the same bytes under another name).
+/// How many times a publish rebases onto the writer's own newer version before it reports the manifest as raced.
+const REBASE_ATTEMPTS: u32 = 3;
+
 const MAX_PACK_ID_ATTEMPTS: u32 = 8;
 
 /// The id an upload uses on its `attempt`-th try: the content id itself first, then fresh ones.
@@ -385,8 +393,9 @@ impl ContentStore {
     /// a versioned one, a refusal ([`ContentStoreError::ManifestUnversioned`]) for an object the backend gave no ETag. When the store refuses
     /// the PUT, `manifest_publish::on_conflict` decides from a re-read: the store holds the bytes just sent (the PUT landed and its response was
     /// lost) -> the publish is done and the store's ETag is adopted; a strictly newer token owns it -> [`ContentStoreError::ManifestFenced`];
-    /// the object is gone -> [`ContentStoreError::ManifestGone`]; any other version -> [`ContentStoreError::PreconditionFailed`], nothing
-    /// replaced. `held_token` is the writer's composite fence token (0: unfenced). Returns what the writer now holds.
+    /// the object is gone -> [`ContentStoreError::ManifestGone`]; a different version under the writer's own token (its earlier PUT landed, the
+    /// response was lost, and these bytes are newer) -> rebase: take the store's ETag and PUT again; any other version ->
+    /// [`ContentStoreError::PreconditionFailed`], nothing replaced. `held_token` is the writer's composite fence token (0: unfenced). Returns what the writer now holds.
     #[instrument(skip(self, data, seen), fields(name = %name, size = data.len()))]
     pub async fn publish_manifest(
         &self,
@@ -410,38 +419,57 @@ impl ContentStore {
         };
         // `bytes::Bytes` shares: the PUT and the conflict re-read compare the same allocation.
         let data = bytes::Bytes::from(data);
-        let result = self.object_store.put_opts(&path, PutPayload::from(data.clone()), opts).await;
-        self.record_s3_result(&result);
-        match result {
-            Ok(put) => {
-                debug!("published manifest");
-                Ok(ManifestSeen::read(true, put.e_tag))
-            }
-            Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
-                let (store, store_etag, store_token) = match self.get_manifest(name).await? {
-                    Some((bytes, etag)) => {
-                        let token = VolumeManifest::deserialize(&bytes)
-                            .map(|vm| glidefs_kernels::fence_kernel::compose_token(vm.generation, vm.lease_revision))
-                            .unwrap_or(0);
-                        (Some(bytes), etag, token)
-                    }
-                    None => (None, None, 0),
-                };
-                match on_conflict(store.as_deref(), &data, store_token, held_token) {
-                    Resolution::Adopt => Ok(ManifestSeen::read(true, store_etag)),
-                    Resolution::Gone => Err(ContentStoreError::ManifestGone(name.to_string())),
-                    Resolution::Fenced => {
-                        let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
-                        Err(ContentStoreError::ManifestFenced {
-                            generation: vm.as_ref().map_or(0, |v| v.generation),
-                            lease_revision: vm.as_ref().map_or(0, |v| v.lease_revision),
-                        })
-                    }
-                    Resolution::Conflict => Err(ContentStoreError::PreconditionFailed(e)),
+        let mut opts = opts;
+        // A `Rebase` takes the store's version (the writer's own earlier PUT, its response lost) and publishes again. Bounded: a store that
+        // keeps changing the manifest under this token is reported, not spun on.
+        for _ in 0..REBASE_ATTEMPTS {
+            let result = self.object_store.put_opts(&path, PutPayload::from(data.clone()), opts.clone()).await;
+            self.record_s3_result(&result);
+            match result {
+                Ok(put) => {
+                    debug!("published manifest");
+                    return Ok(ManifestSeen::read(true, put.e_tag));
                 }
+                Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
+                    let (store, store_etag, store_token) = match self.get_manifest(name).await? {
+                        Some((bytes, etag)) => {
+                            let token = VolumeManifest::deserialize(&bytes)
+                                .map(|vm| glidefs_kernels::fence_kernel::compose_token(vm.generation, vm.lease_revision))
+                                .unwrap_or(0);
+                            (Some(bytes), etag, token)
+                        }
+                        None => (None, None, 0),
+                    };
+                    match on_conflict(store.as_deref(), &data, store_token, held_token) {
+                        Resolution::Adopt => return Ok(ManifestSeen::read(true, store_etag)),
+                        Resolution::Rebase => {
+                            // The version replaced next is the store's, which is this writer's own.
+                            let seen = ManifestSeen::read(true, store_etag);
+                            match publish_mode(seen.kind()) {
+                                Mode::Conditional => {
+                                    opts = PutOptions::from(PutMode::Update(UpdateVersion {
+                                        e_tag: seen.etag().map(str::to_string),
+                                        version: None,
+                                    }));
+                                }
+                                _ => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
+                            }
+                        }
+                        Resolution::Gone => return Err(ContentStoreError::ManifestGone(name.to_string())),
+                        Resolution::Fenced => {
+                            let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
+                            return Err(ContentStoreError::ManifestFenced {
+                                generation: vm.as_ref().map_or(0, |v| v.generation),
+                                lease_revision: vm.as_ref().map_or(0, |v| v.lease_revision),
+                            });
+                        }
+                        Resolution::Conflict => return Err(ContentStoreError::PreconditionFailed(e)),
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => Err(e.into()),
         }
+        Err(ContentStoreError::ManifestRaced(name.to_string()))
     }
 
     /// Publish a manifest whose packs this store just uploaded (a bless, a layer): read the object's version, replace exactly it, and the

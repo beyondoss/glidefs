@@ -476,14 +476,14 @@ impl SparseStateMap {
     ///
     /// Idempotent: no-op if the block is already present.
     /// Allocates the page if needed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "loom"))]
     #[inline]
     pub fn set_present(&self, idx: usize) {
         self.try_set_present(idx);
     }
 
     /// Test helper: [`Self::try_set_present_with`] without a capability.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "loom"))]
     #[inline]
     pub fn try_set_present(&self, idx: usize) -> bool {
         self.try_set_present_with(idx, &crate::block::write_cache::ClaimCap::for_tests())

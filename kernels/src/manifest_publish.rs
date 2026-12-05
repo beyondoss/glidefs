@@ -10,7 +10,13 @@
 //!   is refused. No mode is a plain overwrite.
 //! * [`on_conflict`]: a PUT the store refused (the object is not the version read) is decided by re-reading the store: the store holds the
 //!   bytes this writer sent (the PUT landed and its response was lost) -> `Adopt` the store's ETag; the object is gone -> `Gone`; a strictly
-//!   newer token owns it -> `Fenced`; any other writer's version -> `Conflict` (the writer re-reads; it never replaces a version it did not read).
+//!   newer token owns it -> `Fenced`; a different version under the writer's own token -> `Rebase` (its own earlier PUT landed with its reply lost
+//!   and the next pass carries newer bytes: take the store's ETag and publish again); any other writer's version -> `Conflict` (it never
+//!   replaces a version it did not read).
+//! * [`ending_of`]: what a failed publish does to the writer's work. Only a foreign newer token (`Fenced`) or a purged manifest (`Gone`)
+//!   `Abandon`s it (a drain ends and drops its dirty blocks, the flush scheduler stops): the volume belongs to another holder or is gone. A
+//!   `Conflict` (a version under a lower or no token) and a refusal to publish over an unversioned object `Halt` it: nothing proves the
+//!   writer superseded, so its dirty blocks stay on the local SSD (WAL recovery) and the failure is surfaced, not swallowed.
 //! * [`cache_verdict`]: a cached manifest is served only when its ETag equals the store's current ETag (one HEAD per fork); no ETag to compare,
 //!   or no cached entry, fetches. Neither a base (a re-bless replaces it) nor a snapshot (a purge and recreate of the same name restarts its
 //!   sequences, so `(name, sequence)` names two objects) is immutable by construction: both are validated.
@@ -119,7 +125,10 @@ pub enum Resolution {
     Adopt,
     /// A strictly newer token owns the object.
     Fenced,
-    /// Another writer's version: re-read; replace nothing.
+    /// The store holds other bytes under this writer's own non-zero token: its own earlier PUT landed (response lost) and these bytes are
+    /// newer. Take the store's ETag and publish again: the version replaced is the writer's own lineage.
+    Rebase,
+    /// Another writer's version (a lower or no token): replace nothing.
     Conflict,
     /// The object no longer exists (a purge): publish nothing.
     Gone,
@@ -135,6 +144,8 @@ pub open spec fn conflict_spec(store: Option<Seq<u8>>, ours: Seq<u8>, store_toke
             Resolution::Adopt
         } else if held_token != 0 && store_token > held_token {
             Resolution::Fenced
+        } else if held_token != 0 && store_token == held_token && !cfg!(feature = "mut_own_conflict_ends_the_drain") {
+            Resolution::Rebase
         } else {
             Resolution::Conflict
         },
@@ -188,11 +199,93 @@ pub fn on_conflict(store: Option<&[u8]>, ours: &[u8], store_token: u128, held_to
                 Resolution::Adopt
             } else if held_token != 0 && store_token > held_token {
                 Resolution::Fenced
+            } else if held_token != 0 && store_token == held_token && !cfg!(feature = "mut_own_conflict_ends_the_drain") {
+                Resolution::Rebase
             } else {
                 Resolution::Conflict
             }
         },
     }
+}
+
+// ---- A failed publish ----
+
+/// How a publish failed, as far as the writer's work is concerned (a `Rebase` or `Adopt` is not a failure: the publish goes on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Fenced,
+    Gone,
+    Conflict,
+    /// The backend gave no ETag to name the version read: the PUT was refused (`Mode::Refuse`).
+    Unversioned,
+}
+
+/// What a failed publish does to the writer's work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// The volume belongs to another holder or is gone: the writer's dirty blocks are dropped, its drain ends, its scheduler stops.
+    Abandon,
+    /// Nothing proves the writer superseded: stop, keep the dirty blocks, surface the failure.
+    Halt,
+}
+
+pub open spec fn ending_spec(f: Failure) -> Ending {
+    match f {
+        Failure::Fenced | Failure::Gone => Ending::Abandon,
+        Failure::Conflict => if cfg!(feature = "mut_own_conflict_ends_the_drain") { Ending::Abandon } else { Ending::Halt },
+        Failure::Unversioned => Ending::Halt,
+    }
+}
+
+/// The one rule the router's drain and the flush scheduler share.
+pub fn ending_of(f: Failure) -> (e: Ending)
+    ensures
+        e == ending_spec(f),
+{
+    match f {
+        Failure::Fenced | Failure::Gone => Ending::Abandon,
+        Failure::Conflict => if cfg!(feature = "mut_own_conflict_ends_the_drain") { Ending::Abandon } else { Ending::Halt },
+        Failure::Unversioned => Ending::Halt,
+    }
+}
+
+/// The failure a resolution is, if it is one.
+pub open spec fn failure_of(r: Resolution) -> Option<Failure> {
+    match r {
+        Resolution::Adopt | Resolution::Rebase => None,
+        Resolution::Fenced => Some(Failure::Fenced),
+        Resolution::Conflict => Some(Failure::Conflict),
+        Resolution::Gone => Some(Failure::Gone),
+    }
+}
+
+/// Only a foreign newer token or a purge abandons a writer's work: never its own lineage's version, a lower token's, or an unversioned object.
+pub proof fn thm_only_a_foreign_newer_token_or_a_purge_abandons(store: Option<Seq<u8>>, ours: Seq<u8>, store_token: int, held_token: int)
+    ensures
+        ({
+            let r = conflict_spec(store, ours, store_token, held_token);
+            failure_of(r) is Some && ending_spec(failure_of(r)->0) == Ending::Abandon ==> store is None || (held_token != 0
+                && store_token > held_token)
+        }),
+{
+}
+
+/// Liveness partner: a different version under the writer's own token is never a failure (the publish rebases and goes on), whichever
+/// bytes the store holds.
+pub proof fn lemma_an_own_lineage_version_is_not_a_failure(store: Seq<u8>, ours: Seq<u8>, store_token: int, held_token: int)
+    requires
+        held_token != 0,
+        store_token == held_token,
+    ensures
+        failure_of(conflict_spec(Some(store), ours, store_token, held_token)) is None,
+{
+}
+
+/// A backend that names no version is refused and the writer's work is kept.
+pub proof fn lemma_an_unversioned_refusal_keeps_the_work()
+    ensures
+        ending_spec(Failure::Unversioned) == Ending::Halt,
+{
 }
 
 // ---- A cached manifest ----
@@ -319,6 +412,10 @@ pub open spec fn conflict(w: World, id: int, content: Seq<u8>) -> World {
         Some(h) => match conflict_spec(Some(h.content), content, h.token, me.held) {
             Resolution::Adopt => World {
                 ws: w.ws.insert(id, Wr { view: seen_spec(true, w.etags), view_etag: h.etag, known: content, ..me }),
+                ..w
+            },
+            Resolution::Rebase => World {
+                ws: w.ws.insert(id, Wr { view: seen_spec(true, w.etags), view_etag: h.etag, known: h.content, ..me }),
                 ..w
             },
             Resolution::Fenced | Resolution::Conflict => World { ws: w.ws.insert(id, Wr { fenced: true, ..me }), ..w },
@@ -608,6 +705,39 @@ pub proof fn lemma_a_lost_response_is_adopted_not_wedged(w: World, id: int, cont
 {
 }
 
+/// Liveness of the rebase: a PUT that landed with its response lost, and a next pass with newer bytes under the same non-zero token: the
+/// refusal rebases onto the store's version (it is the writer's own), the writer is not fenced, and the publish then lands the newer bytes.
+pub proof fn lemma_a_lost_response_then_newer_bytes_is_rebased_not_fenced(
+    w: World,
+    id: int,
+    b1: Seq<u8>,
+    e1: Seq<u8>,
+    b2: Seq<u8>,
+    e2: Seq<u8>,
+)
+    requires
+        inv(w),
+        w.etags,
+        !w.ws[id].fenced && !w.ws[id].gone,
+        w.ws[id].view is Versioned && w.head is Some && w.head->0.etag == w.ws[id].view_etag,
+        w.ws[id].held != 0,
+        w.head->0.token <= w.ws[id].held,
+        b1 != b2,
+        fresh(w, e1, b1),
+        e2 != e1,
+        !w.issued.contains_key(e2),
+    ensures
+        ({
+            let lost = publish(w, id, b1, e1, true);
+            let refused = publish(lost, id, b2, e2, false);
+            let retried = publish(refused, id, b2, e2, false);
+            &&& !refused.ws[id].fenced && !refused.ws[id].gone
+            &&& retried.head is Some && retried.head->0.content == b2
+            &&& !retried.ws[id].fenced && !retried.ws[id].gone
+        }),
+{
+}
+
 /// Liveness of the refusals (M-5 and the Conflict verdict) under FA-no-interleave (no other writer publishes between a writer's read and its
 /// next publish: its read is then the current version): a writer that is refused, conflicted or fenced re-attaches (reads the current
 /// object); where the backend returns ETags that read is versioned, or absent, and its next publish lands.
@@ -670,11 +800,23 @@ mod tests {
 
     #[test]
     fn a_foreign_version_is_a_conflict_not_adopted() {
-        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 5, 5), Resolution::Conflict);
+        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 5, 5), Resolution::Rebase, "own lineage: rebase, not a conflict");
         assert_eq!(on_conflict(Some(b"theirs"), b"ours", 4, 5), Resolution::Conflict);
+        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 0, 0), Resolution::Conflict, "an unfenced writer cannot name its own lineage");
         assert_eq!(on_conflict(Some(b"theirs"), b"ours", 9, 0), Resolution::Conflict);
         assert_eq!(on_conflict(Some(b"theirs"), b"ours", 6, 5), Resolution::Fenced);
         assert_eq!(on_conflict(None, b"ours", 6, 5), Resolution::Gone);
+    }
+
+    /// `mut_own_conflict_ends_the_drain`: a refusal under the writer's own lineage never abandons its work.
+    #[test]
+    fn only_a_foreign_newer_token_or_a_purge_abandons() {
+        assert_eq!(ending_of(Failure::Fenced), Ending::Abandon);
+        assert_eq!(ending_of(Failure::Gone), Ending::Abandon);
+        assert_eq!(ending_of(Failure::Conflict), Ending::Halt);
+        assert_eq!(ending_of(Failure::Unversioned), Ending::Halt);
+        // Own lineage resolves to Rebase, which is no failure at all.
+        assert_eq!(on_conflict(Some(b"newer-own"), b"ours", 5, 5), Resolution::Rebase);
     }
 
     #[test]

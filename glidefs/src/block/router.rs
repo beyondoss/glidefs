@@ -4639,18 +4639,39 @@ impl ExportRouter {
                 Ok(_) => {
                     backoff = Duration::from_millis(100);
                 }
-                // Superseded by a newer fence token: the volume belongs to another holder now. Retrying cannot succeed and the dirty blocks
-                // were never committed (correctly dropped); looping here is what held an evacuated source's export for minutes.
-                // A failed pass: the kernel decides whether it ends the drain (`detach_handoff::drain_err`). A newer token owns the volume (fenced),
-                // or a handoff holds it and refuses every PUT until it ends (held): neither passes by retrying, and each ends the drain owed.
-                // The manifest was purged under this export (a purge claimed it over this holder's token): nothing it holds can ever commit
-                // (`manifest_publish::on_conflict` is `Gone` on every retry), so it ends as a superseded holder's drain does, and writes nothing.
+                // A refused publish ends the drain by `manifest_publish::ending_of`, the rule the flush scheduler shares. `Abandon`: a newer
+                // fence token owns the volume or the manifest was purged; retrying cannot succeed and the dirty blocks were never committed
+                // (correctly dropped); looping here is what held an evacuated source's export for minutes. `Halt`: nothing proves this writer
+                // superseded (another version under a lower or no token, a backend that names no version), so its dirty blocks are kept and
+                // the drain reports itself incomplete. A different version under the writer's own token is not here: the publish rebases.
+                Err(e) if e.publish_ending().is_some() => {
+                    metrics.record_flush_error();
+                    return match e.publish_ending() {
+                        Some(glidefs_kernels::manifest_publish::Ending::Abandon) => {
+                            warn!("Teardown drain for '{}' abandoned: {}", name, e);
+                            DrainEnd::Fenced
+                        }
+                        _ => {
+                            error!("Teardown drain for '{}' halted, dirty blocks kept: {}", name, e);
+                            DrainEnd::Exhausted
+                        }
+                    };
+                }
+                // The manifest was purged under this export (a purge claimed it over this holder's token): nothing it holds can ever
+                // commit (`manifest_publish::on_conflict` is `Gone` on every retry), so it ends as a superseded holder's drain does, and
+                // writes nothing. Retrying held a zombie's release for MAX_DRAIN_ITERATIONS backoffs (about eight minutes).
+                Err(e @ CacheError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone(_))) => {
+                    metrics.record_flush_error();
+                    warn!("Teardown drain for '{}' abandoned, its manifest was purged: {}", name, e);
+                    return DrainEnd::Fenced;
+                }
+                // Any other failed pass: the kernel decides whether it ends the drain (`detach_handoff::drain_err`). A newer token owns the volume
+                // (fenced), or a handoff holds it and refuses every PUT until it ends (held): neither passes by retrying, and each ends the
+                // drain owed. A halted drain (`Ending::Halt`) is `Exhausted`: its dirty blocks count as owed, so the export stays for the retry.
                 Err(e) => {
                     metrics.record_flush_error();
                     let kind = match &e {
-                        CacheError::Fenced { .. } | CacheError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone(_)) => {
-                            glidefs_kernels::detach_handoff::DrainErr::Fenced
-                        }
+                        CacheError::Fenced { .. } => glidefs_kernels::detach_handoff::DrainErr::Fenced,
                         CacheError::HandoffInProgress => glidefs_kernels::detach_handoff::DrainErr::Held,
                         _ => glidefs_kernels::detach_handoff::DrainErr::Other,
                     };

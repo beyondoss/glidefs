@@ -389,6 +389,35 @@ pub proof fn thm_a_detach_never_releases_a_volume_a_handoff_holds(w: World)
         w.loc is Absent ==> w.holders == 0 && w.unflushed == 0,
         w.reported ==> w.loc is Absent && w.holders == 0 && w.unflushed == 0,
         !w.shadow,
+        w.purged ==> !(w.loc is Stranded || w.loc is Closing || w.loc is Serving),
+{
+}
+
+/// The wait of a name that is `Closing`: one while a teardown runs, zero otherwise.
+pub open spec fn closing_rank(w: World) -> int {
+    if w.loc is Closing { 1int } else { 0int }
+}
+
+/// Liveness partner of every refusal on a `Closing` name (`entry`'s `Refuse` of create, attach, detach and purge while a teardown runs): a
+/// closing name leaves `Closing`. The teardown's `End` step is always enabled while closing and always moves the name to `Absent` (closed) or
+/// `Stranded` (owed, cache kept), so the closing rank falls to zero; the refused create is then admitted (`Absent`), the refused purge is
+/// admitted (`Absent`) or drops the record (`Stranded`), and the refused detach reports (`Absent`) or resumes (`Stranded`), whose completion is
+/// [`lemma_an_owed_detach_completes`]. Axiom (environment, named) FA-teardown-bounded: a running teardown takes its `End` step: its waits are
+/// bounded (the cache-reference wait is `CACHE_REF_WAIT_POLLS` polls, the drain `MAX_DRAIN_ITERATIONS` passes), and it runs in a spawned task
+/// that records its outcome whatever becomes of the request.
+pub proof fn lemma_a_closing_name_leaves_closing(w: World, metadata_saved: bool)
+    requires
+        inv(w),
+        w.loc is Closing,
+    ensures
+        enabled(w, WEvent::End { metadata_saved }),
+        closing_rank(step(w, WEvent::End { metadata_saved })) < closing_rank(w),
+        step(w, WEvent::End { metadata_saved }).loc is Absent || step(w, WEvent::End { metadata_saved }).loc is Stranded,
+        entry_spec(Op::Create, Loc::Absent) == Act::Proceed,
+        entry_spec(Op::Purge, Loc::Absent) == Act::Proceed,
+        entry_spec(Op::Purge, Loc::Stranded) == Act::DropStrand,
+        entry_spec(Op::Detach, Loc::Absent) == Act::Done,
+        entry_spec(Op::Detach, Loc::Stranded) == Act::Resume,
 {
 }
 

@@ -456,7 +456,7 @@ async fn test_publish_serve_pull_roundtrip() {
     assert_eq!(diff_ids.len(), 1, "config should have 1 diff_id");
 
     // Pull layer, decompress, parse tar, verify file contents.
-    let layer = resolved.layers()[0];
+    let layer = &resolved.layers()[0];
     let stream = client
         .pull_layer(&image, layer, &Credentials::Anonymous)
         .await

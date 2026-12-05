@@ -264,11 +264,91 @@ fn unique_run_id() -> String {
     format!("{}_{ns}", std::process::id())
 }
 
+/// The store the daemon under test persists to: a throwaway MinIO container. The daemon refuses a store that does not enforce create-only
+/// and `If-Match` writes (its fencing needs both), and `file://` cannot (`LocalFileSystem` has no `If-Match`), so the successor reads what
+/// the predecessor wrote from a real S3 endpoint. The container lives as long as the `DaemonHandle` that owns it.
+struct MinioFixture {
+    container: String,
+    endpoint: String,
+}
+
+impl MinioFixture {
+    // Same pinned image the docker_integration suite runs (tests/docker_integration/mod.rs).
+    const IMAGE: &'static str =
+        "cgr.dev/chainguard/minio:latest@sha256:73297936408b731668ca0e835ac9add1a35cb6026a125c2f0cd476d9ef48222c";
+    const BUCKET: &'static str = "handoff";
+
+    async fn start() -> anyhow::Result<Self> {
+        // /data on tmpfs: the image's own /data sits on a lower overlay layer, where MinIO's directory renames fail with EXDEV.
+        let out = tokio::process::Command::new("docker")
+            .args(["run", "-d", "--rm", "-p", "127.0.0.1::9000", "--tmpfs", "/data", Self::IMAGE, "server", "/data"])
+            .output()
+            .await?;
+        anyhow::ensure!(out.status.success(), "docker run minio: {}", String::from_utf8_lossy(&out.stderr));
+        let container = String::from_utf8(out.stdout)?.trim().to_string();
+        // From here a failure drops `fixture`, which removes the container.
+        let mut fixture = Self { container, endpoint: String::new() };
+
+        let port_out = tokio::process::Command::new("docker").args(["port", &fixture.container, "9000/tcp"]).output().await?;
+        let mapping = String::from_utf8(port_out.stdout)?;
+        let port = mapping
+            .lines()
+            .find_map(|l| l.rsplit(':').next())
+            .ok_or_else(|| anyhow::anyhow!("no host port for minio: {mapping:?}"))?
+            .trim()
+            .to_string();
+        fixture.endpoint = format!("http://127.0.0.1:{port}");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if curl_ok(&["-o", "/dev/null", &format!("{}/minio/health/ready", fixture.endpoint)]).await {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "minio never became ready");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let bucket_url = format!("{}/{}", fixture.endpoint, Self::BUCKET);
+        anyhow::ensure!(
+            curl_ok(&["-X", "PUT", "--aws-sigv4", "aws:amz:us-east-1:s3", "-u", "minioadmin:minioadmin", &bucket_url]).await,
+            "creating bucket {}",
+            Self::BUCKET
+        );
+        Ok(fixture)
+    }
+
+    /// The `[storage]` and `[aws]` tables that point a daemon at this store.
+    fn config_toml(&self) -> String {
+        format!(
+            "[storage]\nurl = \"s3://{bucket}/\"\n\n[aws]\nendpoint = \"{endpoint}\"\nregion = \"us-east-1\"\naccess_key_id = \"minioadmin\"\nsecret_access_key = \"minioadmin\"\nallow_http = \"true\"\n",
+            bucket = Self::BUCKET,
+            endpoint = self.endpoint
+        )
+    }
+}
+
+impl Drop for MinioFixture {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker").args(["rm", "-f", &self.container]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
+/// `curl -sf <args>`; true on HTTP 2xx.
+async fn curl_ok(args: &[&str]) -> bool {
+    tokio::process::Command::new("curl")
+        .arg("-sf")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
 #[allow(dead_code)]
 fn write_test_config(
     config_path: &Path,
     cache_dir: &Path,
-    storage_dir: &Path,
+    store: &MinioFixture,
     profile: &TestProfile,
     api_port: u16,
     run_id: &str,
@@ -288,9 +368,7 @@ transport = "ublk"
         ));
     }
 
-    // file:// storage gives us persistent state across daemon restarts —
-    // the successor must be able to read what the predecessor wrote.
-    let storage_url = format!("file://{}", storage_dir.display());
+    // The store outlives the daemon: the successor must read what the predecessor wrote.
 
     // Cache sized generously vs. device size — fault-injection grid runs
     // multiple workload cycles back-to-back, each writing GB-scale data
@@ -306,8 +384,7 @@ disk_size_gb = 32.0
 memory_size_gb = 1.0
 ssd_cache_size_gb = 16.0
 
-[storage]
-url = "{storage_url}"
+{store_toml}
 
 [servers.nbd]
 api_address = "127.0.0.1:{api_port}"
@@ -323,6 +400,7 @@ max_exports = 100
 nr_queues = 1
 "#,
         cache_dir = cache_dir.display(),
+        store_toml = store.config_toml(),
     );
 
     let mut f = std::fs::File::create(config_path)?;
@@ -343,6 +421,8 @@ struct DaemonHandle {
     /// spawn, so we have no `Child` for it and reap via PID-poll
     /// instead.
     process: Option<tokio::process::Child>,
+    /// The store this daemon (and any successor) persists to; removed with the handle.
+    _store: MinioFixture,
     config_path: PathBuf,
     cache_dir: PathBuf,
     api_port: u16,
@@ -389,10 +469,9 @@ impl DaemonHandle {
     ) -> anyhow::Result<Self> {
         let binary = Self::locate_binary()?;
         let cache_dir = scratch.join("cache");
-        let storage_dir = scratch.join("storage");
         let config_path = scratch.join("glidefs.toml");
         std::fs::create_dir_all(&cache_dir)?;
-        std::fs::create_dir_all(&storage_dir)?;
+        let store = MinioFixture::start().await?;
 
         // Pick a free port for the API.
         let api_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
@@ -401,7 +480,7 @@ impl DaemonHandle {
         let api_addr = std::net::SocketAddr::new("127.0.0.1".parse()?, api_port);
 
         let run_id = unique_run_id();
-        write_test_config(&config_path, &cache_dir, &storage_dir, profile, api_port, &run_id)?;
+        write_test_config(&config_path, &cache_dir, &store, profile, api_port, &run_id)?;
 
         let mut cmd = tokio::process::Command::new(&binary);
         cmd.arg("run")
@@ -419,6 +498,7 @@ impl DaemonHandle {
         let handle = Self {
             pid,
             process: Some(process),
+            _store: store,
             config_path,
             cache_dir,
             api_port,
