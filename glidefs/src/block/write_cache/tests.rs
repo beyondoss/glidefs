@@ -4663,6 +4663,152 @@ async fn plain_writer_takes_over_a_stale_materialization_claim() {
     assert!(got[4096..].iter().all(|&b| b == 0x33), "page 1 lost");
 }
 
+/// A promoter that parks behind another promoter's claim on a NOT_PRESENT block and wakes to find the block CLEAN has met a bypassing writer's
+/// block (`mark_present`: the zero-copy `pre_write` of a full-block write): a sub-block write must refuse it (`BlockEvicted`, its caller waits
+/// for the commit), not write beside a pre-image that is still to land. Red under `mut_x15_reread_clean_proceeds`.
+#[tokio::test]
+async fn a_promote_reread_of_a_clean_block_bails() {
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+
+    // Block 0 evicted in gen N (its data in the store), gen N+1's flushing file holds zeros at it: a stale-zero NOT_PRESENT block.
+    h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
+    assert!(h.cache.inner.transition_syncing_to_not_present(0));
+    h.cache.inner.flushing_active.store(false, Ordering::Release);
+    drop(h.cache.inner.flushing_file.lock().take());
+    h.cache.write(block_size as u64, &vec![0xBB_u8; block_size]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![1]);
+    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+
+    // Another promoter holds block 0's slot; a sub-block write parks behind it.
+    assert!(h.cache.inner.promote_claim.try_claim(0));
+    let cache = &h.cache;
+    let result = std::thread::scope(|s| {
+        let waiter = s.spawn(move || cache.write_with_eviction_check(0, &[0xCC; 4096]));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // A full-block write's `pre_write` makes the block present (CLEAN) without the claim, then the holder releases.
+        let mut claims = cache.claim_set();
+        assert!(claims.mark_present(0));
+        cache.inner.promote_claim.release(0);
+        let r = waiter.join().expect("waiter thread panicked");
+        drop(claims);
+        r
+    });
+    assert!(
+        matches!(result, Err(super::CacheError::BlockEvicted)),
+        "a promoter that re-reads a CLEAN block that is not its own must bail; got: {result:?}"
+    );
+}
+
+/// A promoter's copy of a NOT_PRESENT block lands only under its live claim. The flushing file still holds the block's last version (the flush
+/// evicted it a moment ago); between the promoter's read of it and its copy a full-block write makes the block present without the claim
+/// (`mark_present` invalidates the promoter's) and lands its data. The copy must not land over it. Red under `mut_x13_copy_ignores_token`.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+
+    h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
+    // Evicted by this flush: the flushing file (not yet cleaned up) holds 0xAA at block 0 and so does the store.
+    assert!(h.cache.inner.transition_syncing_to_not_present(0));
+    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+    assert!(h.cache.inner.flushing_file.lock().is_some());
+
+    let (sp, mut events, proceed) = super::inner::PromoteSyncPoints::new();
+    h.cache.set_promote_sync(Arc::new(sp));
+    let cache = &h.cache;
+    let result = std::thread::scope(|s| {
+        // A sub-block write: its promote reads the flushing file and parks after the read, claim held.
+        let promoter = s.spawn(move || cache.write_with_eviction_check(0, &[0xCC; 4096]));
+        let wait_for = |events: &mut tokio::sync::mpsc::UnboundedReceiver<super::inner::PromoteGateEvent>| loop {
+            if let Ok(ev) = events.try_recv() {
+                break ev.step;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(wait_for(&mut events), super::inner::PromoteStep::AfterCloneArc);
+        proceed.send(()).unwrap();
+        assert_eq!(wait_for(&mut events), super::inner::PromoteStep::AfterRead);
+
+        // The bypassing full-block write: the block present without the claim, its data landed.
+        let mut claims = cache.claim_set();
+        assert!(claims.mark_present(0));
+        cache.inner.data_file.read().write_all_at(&vec![0xDD_u8; block_size], 0).unwrap();
+        proceed.send(()).unwrap();
+        let r = promoter.join().expect("promoter thread panicked");
+        std::mem::forget(claims);
+        r
+    });
+    assert!(
+        matches!(result, Err(super::CacheError::BlockEvicted)),
+        "a promote whose claim was invalidated must not land its copy; got: {result:?}"
+    );
+    let got = h.cache.inner.data_file.read();
+    let mut block = vec![0u8; block_size];
+    got.read_exact_at(&mut block, 0).unwrap();
+    assert!(block.iter().all(|&b| b == 0xDD), "the bypassing write's data was overwritten by the flushing file's copy: {:#04x}", block[0]);
+}
+
+/// An eviction runs only with the data-file write lock held: with a writer inside the gate the lock is not held and the kernel refuses; under the
+/// drain it is and the eviction goes through. Red under `mut_x14_evict_without_drain`.
+#[tokio::test]
+async fn an_eviction_needs_the_write_lock() {
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+    h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
+    let inner = &h.cache.inner;
+
+    {
+        // A writer inside the gate holds the read lock: the write lock is not held, the kernel admits no eviction.
+        let _writer = inner.data_file.read();
+        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
+    }
+    let drained = inner.drain();
+    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
+    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false));
+    assert!(inner.evict_synced(&drained, 0, true));
+    assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+}
+
+/// A promoter takes over a materialization's claim of a NOT_PRESENT block too (a straggler committed the CLEAN block, a flush rotated and evicted
+/// it, the claim is still held by the fetch): the materialization lands only on a CLEAN block, so waiting for it would park a writer inside the
+/// gate behind a landing that needs the gate empty.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promoter_takes_over_a_materialization_claim_of_a_not_present_block() {
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+
+    let claim = h.cache.claim_block_for_materialization_leaked(0).expect("block 0 is not present");
+    h.cache.write(0, &[0x22; 4096]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
+    // Evicted by this flush; the flushing file still holds the block.
+    assert!(h.cache.inner.transition_syncing_to_not_present(0));
+    assert!(h.cache.inner.promote_claim.is_claimed(0), "the fetch still holds its claim");
+
+    let cache = &h.cache;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            tx.send(cache.write(4096, &[0x33; 4096]).is_ok()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(3)).expect("a write waited behind a materializer's claim of an evicted block"),
+            "write failed"
+        );
+    });
+    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
+    assert!(!h.cache.write_materialized(0, &vec![0u8; block_size], &claim).unwrap(), "a taken-over materialization must not commit");
+    drop(claim);
+    let got = h.cache.read_local_only(0, 8192).unwrap();
+    assert!(got[..4096].iter().all(|&b| b == 0x22), "page 0 lost");
+    assert!(got[4096..].iter().all(|&b| b == 0x33), "page 1 lost");
+}
+
 /// Cuts of one export never interleave (`glidefs_kernels::cut_hold::thm_cuts_of_an_export_never_interleave`): the proof's sink is the type.
 /// Every step of an owned cut takes `&CutHold`, and a `CutHold` is made only by `CutHold::under(&guard)` right after `flush_lock.lock().await`:
 /// in `snapshot_owned` and `flush_to_s3`, and (a lie the mutation tells) in `owned_cut_answer` under `mut_owner_check_outside_lock`; tests
