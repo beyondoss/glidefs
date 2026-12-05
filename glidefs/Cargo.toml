@@ -27,6 +27,16 @@ mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]
 # OCI-9: an image-index write that fails is only logged (today): `test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it` fails.
 mut_oci9_today = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
+# Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
+mut_c2_today = ["glidefs-kernels/mut_c2_today"]
+mut_c2_close_owed = ["glidefs-kernels/mut_c2_close_owed"]
+mut_c2_resume_done = ["glidefs-kernels/mut_c2_resume_done"]
+mut_c2_closing_done = ["glidefs-kernels/mut_c2_closing_done"]
+mut_c2_create_over_strand = ["glidefs-kernels/mut_c2_create_over_strand"]
+mut_c2_purge_keeps_strand = ["glidefs-kernels/mut_c2_purge_keeps_strand"]
+mut_c2_never_resumes = ["glidefs-kernels/mut_c2_never_resumes"]
+mut_c2_closed_stays_stranded = ["glidefs-kernels/mut_c2_closed_stays_stranded"]
+mut_c2_held_retries = ["glidefs-kernels/mut_c2_held_retries"]
 mut_oci8_today = ["glidefs-kernels/mut_oci8_today"]
 # OCI-11: the collector never names an `oci/` blob (today) / a manifest names its layers only: `test_gc_reclaims_unnamed_oci_blobs_and_keeps_named_ones` fails.
 mut_oci11_today = ["glidefs-kernels/mut_oci11_today"]

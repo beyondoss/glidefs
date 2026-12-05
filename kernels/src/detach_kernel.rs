@@ -34,6 +34,9 @@ pub enum DrainEnd {
     Fenced,
     /// The loop ran out of passes (or every pass failed) without a clean one.
     Exhausted,
+    /// A handoff holds the volume: its flush gate refuses every PUT (`CacheError::HandoffInProgress`), so no pass can succeed until the handoff
+    /// ends. The drain stops at the first refusal (`detach_handoff::drain_err`) and the detach is owed.
+    Held,
 }
 
 /// The decision of a successful drain pass: `true` when it claimed no block and left none dirty or syncing.
@@ -58,7 +61,7 @@ pub open spec fn remaining_spec(end: DrainEnd, dirty_now: u64, syncing_now: u64,
     match end {
         DrainEnd::Fenced => dirty_now,
         DrainEnd::Done => if final_sync_ok { 0 } else { 1 },
-        DrainEnd::Exhausted => if dirty_now > 0 { dirty_now } else if syncing_now > 0 { syncing_now } else { 1 },
+        DrainEnd::Exhausted | DrainEnd::Held => if dirty_now > 0 { dirty_now } else if syncing_now > 0 { syncing_now } else { 1 },
     }
 }
 
@@ -72,7 +75,7 @@ pub fn remaining_after_drain(end: DrainEnd, dirty_now: u64, syncing_now: u64, fi
             // `mut_detach_ignores_the_final_sync`: a failed final manifest sync owes nothing.
             if final_sync_ok || cfg!(feature = "mut_detach_ignores_the_final_sync") { 0 } else { 1 }
         },
-        DrainEnd::Exhausted => {
+        DrainEnd::Exhausted | DrainEnd::Held => {
             // `mut_detach_reports_before_flush`: the unfinished drain owes nothing.
             if cfg!(feature = "mut_detach_reports_before_flush") {
                 0
@@ -124,7 +127,7 @@ pub proof fn thm_a_reported_detach_has_flushed_every_dirty_block(
     ensures
         remaining_spec(end, dirty_now, syncing_now, final_sync_ok) == 0 ==> (end == DrainEnd::Done && final_sync_ok) || (end == DrainEnd::Fenced
             && dirty_now == 0),
-        end == DrainEnd::Exhausted ==> remaining_spec(end, dirty_now, syncing_now, final_sync_ok) > 0,
+        (end == DrainEnd::Exhausted || end == DrainEnd::Held) ==> remaining_spec(end, dirty_now, syncing_now, final_sync_ok) > 0,
         drained_spec(claimed, dirty_after_pass, syncing_after_pass) ==> (claimed == 0 && dirty_after_pass == 0 && syncing_after_pass == 0),
 {
 }

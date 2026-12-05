@@ -1,0 +1,72 @@
+//! The detach-vs-handoff kernels (`glidefs_kernels::detach_handoff`) as the router calls them. Each test is red under the `mut_c2_*` feature named
+//! in its doc (`cargo test -p glidefs-kernels --features mut_c2_x --test detach_handoff`). Every test is a pure call: nothing waits, nothing hangs.
+
+use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, drain_err, entry, may_close, teardown_end};
+use glidefs_kernels::detach_kernel::DrainEnd;
+
+/// `mut_c2_today`: a teardown that owes (a clone of the cache still held after the wait, or the drain refused) leaves the export recorded
+/// `Stranded` so the retry resumes it; only a teardown that owes nothing leaves nothing. A process shutdown (`retain` false) keeps nothing.
+#[test]
+fn a_teardown_that_owes_keeps_its_cache_for_the_retry() {
+    let held = teardown_end(0, true, true, 2, true);
+    assert_eq!((held.loc, held.owed), (Loc::Stranded, 1), "a handoff clone still holds the cache after the wait");
+    let refused = teardown_end(7, false, false, 1, true);
+    assert_eq!((refused.loc, refused.owed), (Loc::Stranded, 7), "the drain was refused: blocks owed, cache not closed");
+    let closed = teardown_end(0, true, true, 0, true);
+    assert_eq!((closed.loc, closed.owed), (Loc::Absent, 0));
+    let process_exit = teardown_end(0, true, true, 2, false);
+    assert_eq!(process_exit.loc, Loc::Absent, "a shutdown keeps no record");
+}
+
+/// `mut_c2_closed_stays_stranded` (liveness): a cache that closed owes nothing and its record is gone, so the retry has nothing left to do.
+#[test]
+fn a_closed_cache_leaves_no_record() {
+    assert_eq!(teardown_end(0, true, true, 0, true).loc, Loc::Absent);
+}
+
+/// `mut_c2_close_owed`: a cache that owes blocks is never closed (closing consumes it); a process shutdown closes whatever it holds.
+#[test]
+fn a_cache_that_owes_blocks_is_not_closed() {
+    assert!(!may_close(3, true), "a detach with blocks owed retains the cache");
+    assert!(may_close(0, true));
+    assert!(may_close(3, false), "a process shutdown closes it");
+}
+
+/// `mut_c2_resume_done`, `mut_c2_never_resumes`: a retry against a stranded cache closes it (never reports without closing, never refuses forever).
+#[test]
+fn a_retry_against_a_stranded_cache_resumes_its_close() {
+    assert_eq!(entry(Op::Detach, Loc::Stranded), Act::Resume);
+    assert_eq!(entry(Op::Detach, Loc::Serving), Act::Drain);
+    assert_eq!(entry(Op::Detach, Loc::Absent), Act::Done);
+}
+
+/// `mut_c2_closing_done`: a detach that arrives while another's teardown runs is refused; it never answers `Ok` for a teardown that has not ended.
+#[test]
+fn a_detach_during_a_teardown_is_refused() {
+    assert_eq!(entry(Op::Detach, Loc::Closing), Act::Refuse);
+}
+
+/// `mut_c2_create_over_strand`: a create or attach is refused while the name's cache is open (closing or stranded).
+#[test]
+fn a_create_is_refused_while_the_cache_is_open() {
+    assert_eq!(entry(Op::Create, Loc::Closing), Act::Refuse);
+    assert_eq!(entry(Op::Create, Loc::Stranded), Act::Refuse);
+    assert_eq!(entry(Op::Create, Loc::Absent), Act::Proceed);
+    assert_eq!(entry(Op::Create, Loc::Serving), Act::Proceed);
+}
+
+/// `mut_c2_purge_keeps_strand`: a purge drops a stranded record; it is refused while a teardown runs.
+#[test]
+fn a_purge_drops_the_stranded_record() {
+    assert_eq!(entry(Op::Purge, Loc::Stranded), Act::DropStrand);
+    assert_eq!(entry(Op::Purge, Loc::Closing), Act::Refuse);
+    assert_eq!(entry(Op::Purge, Loc::Serving), Act::Proceed);
+}
+
+/// `mut_c2_held_retries` (liveness): a drain pass a handoff refused ends the drain at once, owed; a fenced one ends fenced; a store error retries.
+#[test]
+fn a_drain_pass_refused_by_a_handoff_ends_the_drain() {
+    assert_eq!(drain_err(DrainErr::Held), Some(DrainEnd::Held));
+    assert_eq!(drain_err(DrainErr::Fenced), Some(DrainEnd::Fenced));
+    assert_eq!(drain_err(DrainErr::Other), None);
+}

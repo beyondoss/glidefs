@@ -318,6 +318,25 @@ mut_attach_stamp_unconditional = []
 mut_boot_serves_unrecovered = []
 # A cache still held by other references counts as closed: Verus red on `export_lifecycle::owed_after_close`.
 mut_detach_forgives_held_cache = []
+# `detach_handoff` (area C, second pass): a detach that meets a handoff. Each is red in Verus and in `kernels/tests/detach_handoff.rs`.
+# origin/main: a teardown that owes leaves nothing behind (the export already left the map), so the retry reports `Ok`: Verus red on `detach_handoff::thm_a_detach_never_releases_a_volume_a_handoff_holds`.
+mut_c2_today = []
+# A cache that owes blocks is closed (unwrapped and shut down, consumed): the same theorem.
+mut_c2_close_owed = []
+# A retry against a stranded cache reports without closing it: the same theorem.
+mut_c2_resume_done = []
+# A detach that arrives during another's teardown reports: the same theorem.
+mut_c2_closing_done = []
+# A create or attach is admitted over a cache that is still open: the same theorem.
+mut_c2_create_over_strand = []
+# A purge of a stranded export leaves the record: the same theorem.
+mut_c2_purge_keeps_strand = []
+# Liveness: a stranded detach is refused forever: `lemma_an_owed_detach_completes`.
+mut_c2_never_resumes = []
+# Liveness: a cache that closed stays recorded as owed: `lemma_an_owed_detach_completes`.
+mut_c2_closed_stays_stranded = []
+# Liveness: a drain pass refused by a handoff retries (100 passes with backoff) instead of ending owed: `lemma_a_held_drain_ends`.
+mut_c2_held_retries = []
 # The flushing file's lifecycle (`flushing_file`): each is the behaviour of origin/main for one suspect; Verus goes red under it.
 # The flushing file is unlinked with an eviction not yet in the `.meta` on disk: `thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta`.
 mut_f2_today = []

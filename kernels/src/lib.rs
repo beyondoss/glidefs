@@ -9,6 +9,7 @@ pub mod claim_kernel;
 pub mod completion_kernel;
 pub mod cut_hold;
 pub mod cut_publish;
+pub mod detach_handoff;
 pub mod detach_kernel;
 pub mod durability;
 pub mod export_lifecycle;
