@@ -4450,9 +4450,11 @@ impl ExportRouter {
                 Ok(_) => {
                     backoff = Duration::from_millis(100);
                 }
-                // Superseded by a newer fence token: the volume belongs to another holder now. Retrying cannot succeed and the dirty blocks
-                // were never committed (correctly dropped); looping here is what held an evacuated source's export for minutes.
-                Err(e @ CacheError::Fenced { .. }) => {
+                // Superseded: a newer fence token, or another writer's manifest version (`publish_error` passes that through as a
+                // `ContentStoreError` after latching `fenced`; so do a purged manifest and an unversioned backend). The volume belongs to
+                // another holder now. Retrying cannot succeed and the dirty blocks were never committed (correctly dropped); looping here is
+                // what held an evacuated source's export for minutes. The same test ends the flush scheduler's loop.
+                Err(e) if e.is_manifest_conflict() => {
                     metrics.record_flush_error();
                     warn!("Teardown drain for '{}' abandoned: {}", name, e);
                     return DrainEnd::Fenced;
