@@ -367,6 +367,11 @@ impl V2Harness {
 
     /// Create a harness with custom device size and block size.
     async fn with_config(device_size: u64, block_size: usize) -> Self {
+        Self::with_store(device_size, block_size, Arc::new(InMemory::new())).await
+    }
+
+    /// [`Self::with_config`] over the given object store.
+    async fn with_store(device_size: u64, block_size: usize, object_store: Arc<dyn object_store::ObjectStore>) -> Self {
         let dir = TempDir::new().unwrap();
         let config = WriteCacheConfig {
             cache_dir: dir.path().to_path_buf(),
@@ -374,7 +379,6 @@ impl V2Harness {
             device_size,
             block_size,
         };
-        let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
             crate::block::content_store::ContentStore::new(object_store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
@@ -515,19 +519,21 @@ async fn test_sync_fence_supersedes_incumbent() {
     }
 }
 
-/// NEW-5: another writer's version at the SAME token is a conflict this writer can never resolve by publishing: the flush refuses (nothing
+/// NEW-5: another writer's version under a LOWER token (a version at the writer's own token is its own lineage: it rebases, see
+/// `a_lost_response_then_newer_bytes_is_rebased_not_fenced`) is a conflict this writer can never resolve by publishing: the flush refuses (nothing
 /// replaced) and the write path stops acking writes that can never commit (`publish_error` latches `fenced`); before, the scheduler stopped and
 /// writes stayed acked and unflushed.
 #[tokio::test]
-async fn test_a_conflicting_manifest_at_the_same_token_fences_the_writer() {
+async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     let h = V2Harness::new().await;
     *h.cache.inner.current_generation.lock() = 5;
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
 
-    // Another writer replaces the manifest at the same token with other bytes.
+    // Another writer replaces the manifest, under a lower token, with other bytes.
     let (data, etag) = h.content_store.get_manifest("test").await.unwrap().unwrap();
     let mut theirs = VolumeManifest::deserialize(&data).unwrap();
+    theirs.generation = 4;
     theirs.prefetch_len = Some(7);
     let theirs_bytes = theirs.serialize().unwrap();
     h.content_store
@@ -543,6 +549,102 @@ async fn test_a_conflicting_manifest_at_the_same_token_fences_the_writer() {
     let (after, _) = h.content_store.get_manifest("test").await.unwrap().unwrap();
     assert_eq!(after, theirs_bytes, "the other writer's version is not replaced");
     assert!(matches!(h.cache.write(16384, b"third"), Err(CacheError::Fenced { .. })), "writes that can never commit are no longer acked");
+}
+
+/// An object store whose manifest PUTs can lose their reply: while `down` is set, the first conditional manifest PUT lands and answers
+/// with an error, and every later one answers with an error without landing (the connection stays down).
+#[derive(Debug)]
+struct LostReplyStore {
+    inner: InMemory,
+    down: std::sync::atomic::AtomicBool,
+    landed_once: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Display for LostReplyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LostReplyStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for LostReplyStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        let manifest_update = location.as_ref().contains("manifests/") && matches!(opts.mode, object_store::PutMode::Update(_));
+        if manifest_update && self.down.load(Ordering::SeqCst) {
+            if !self.landed_once.swap(true, Ordering::SeqCst) {
+                self.inner.put_opts(location, payload, opts).await?;
+            }
+            return Err(object_store::Error::Generic { store: "LostReplyStore", source: "connection reset: reply lost".into() });
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(&self, location: &object_store::path::Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+    fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+    async fn copy_if_not_exists(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+/// The current owner's own lost reply is not a conflict with another holder. Pass 1's manifest PUT (bytes B1) lands and its reply is lost, so
+/// the writer still holds the old ETag; pass 2 has new bytes (B2). Its `If-Match` PUT is refused, the re-read finds B1 under the writer's
+/// OWN token, and the publish rebases onto it (`manifest_publish::Resolution::Rebase`): the writer is not fenced, drops nothing, and B2
+/// lands with every block. Red under `mut_own_conflict_ends_the_drain`, which reads it as a conflict that fences the owner.
+#[tokio::test]
+async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
+    let store = Arc::new(LostReplyStore {
+        inner: InMemory::new(),
+        down: std::sync::atomic::AtomicBool::new(false),
+        landed_once: std::sync::atomic::AtomicBool::new(false),
+    });
+    let h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store) as Arc<dyn object_store::ObjectStore>).await;
+    *h.cache.inner.current_generation.lock() = 5;
+
+    h.cache.write(0, &[0xA1; 4096]).unwrap();
+    h.try_flush().await.expect("first flush at gen 5 succeeds");
+
+    // Pass 1: the manifest PUT lands, its reply is lost, the flush fails.
+    store.down.store(true, Ordering::SeqCst);
+    h.cache.write(4096, &[0xB2; 4096]).unwrap();
+    let err = h.try_flush().await.expect_err("pass 1 loses its manifest reply");
+    assert!(err.publish_ending().is_none(), "a lost reply is a transient store error, got {err:?}");
+    assert!(store.landed_once.load(Ordering::SeqCst), "the PUT landed");
+    store.down.store(false, Ordering::SeqCst);
+
+    // Pass 2: new bytes (another block). It must neither fence the owner nor drop a block.
+    h.cache.write(8192, &[0xC3; 4096]).unwrap();
+    h.try_flush().await.expect("pass 2 rebases onto the writer's own landed manifest and publishes");
+    assert_eq!(h.cache.dirty_block_count(), 0, "every dirty block is flushed");
+    let (stored, _) = h.content_store.get_manifest("test").await.unwrap().unwrap();
+    assert_eq!(stored, h.manifest().serialize().unwrap(), "the store holds B2: the manifest naming every flushed block");
+    for (i, byte) in [(0u64, 0xA1u8), (1, 0xB2), (2, 0xC3)] {
+        assert_eq!(&h.read(i * 4096, 4096).await[..], &[byte; 4096][..], "block {i} reads back");
+    }
+    h.cache.write(12288, &[0xD4; 4096]).expect("the owner is not fenced: writes are still acked");
 }
 
 /// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no

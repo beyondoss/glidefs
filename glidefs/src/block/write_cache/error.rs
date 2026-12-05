@@ -123,18 +123,21 @@ impl CacheError {
         CacheError::InvalidMetadata
     }
 
-    /// True when the error means another writer owns this export and the flush
-    /// scheduler must stop: either an S3 precondition failure (ETag mismatch) or
-    /// a single-attach [`CacheError::Fenced`] (a strictly-newer generation took
-    /// the volume).
-    pub fn is_manifest_conflict(&self) -> bool {
-        matches!(
-            self,
-            CacheError::ContentStore(
-                ContentStoreError::PreconditionFailed(_)
-                | ContentStoreError::ManifestGone(_)
-                | ContentStoreError::ManifestUnversioned(_)
-            ) | CacheError::Fenced { .. }
-        )
+    /// What a failed manifest publish does to the writer's work (`manifest_publish::ending_of`, the one rule the router's drain and the
+    /// flush scheduler share); `None` for an error that is not a refused publish (a transient store error: retry).
+    ///
+    /// `Abandon`: a strictly newer token owns the volume (`Fenced`) or the manifest was purged. `Halt`: another version stands under a lower
+    /// or no token, or the backend names no version (nothing proves this writer superseded: keep its dirty blocks, surface it). A different
+    /// version under the writer's own token never gets here: `publish_manifest` rebases onto it.
+    pub fn publish_ending(&self) -> Option<glidefs_kernels::manifest_publish::Ending> {
+        use glidefs_kernels::manifest_publish::{Failure, ending_of};
+        let failure = match self {
+            CacheError::Fenced { .. } | CacheError::ContentStore(ContentStoreError::ManifestFenced { .. }) => Failure::Fenced,
+            CacheError::ContentStore(ContentStoreError::ManifestGone(_)) => Failure::Gone,
+            CacheError::ContentStore(ContentStoreError::PreconditionFailed(_)) => Failure::Conflict,
+            CacheError::ContentStore(ContentStoreError::ManifestUnversioned(_)) => Failure::Unversioned,
+            _ => return None,
+        };
+        Some(ending_of(failure))
     }
 }

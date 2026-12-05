@@ -45,7 +45,7 @@ pub struct ClaimCap(());
 
 impl ClaimCap {
     /// Test-only: raw state-map tests make CLEAN blocks directly.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "loom"))]
     pub(crate) fn for_tests() -> Self {
         ClaimCap(())
     }

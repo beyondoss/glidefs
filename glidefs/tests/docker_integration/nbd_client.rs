@@ -128,13 +128,13 @@ impl NbdClient {
         let reply_cookie = self.stream.read_u64().await?;
         assert_eq!(reply_cookie, cookie);
 
-        // Read data payload (server always sends `length` bytes, even on error)
-        let mut data = vec![0u8; length as usize];
-        self.stream.read_exact(&mut data).await?;
-
+        // An error reply carries no payload (`completion_kernel::read_reply`); reading one
+        // would consume the next reply's header, or block forever when there is none.
         if error != NBD_SUCCESS {
             bail!("read error: {}", error);
         }
+        let mut data = vec![0u8; length as usize];
+        self.stream.read_exact(&mut data).await?;
         Ok(data)
     }
 
