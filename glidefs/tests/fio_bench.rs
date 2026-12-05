@@ -80,6 +80,7 @@ mod fio_bench {
                 transport: None,
                 compaction_cooldown: None,
                 source: None,
+                kind: None,
             };
             router.create_export(config, false, None, None).await.unwrap();
 

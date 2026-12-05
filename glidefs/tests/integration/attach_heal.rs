@@ -162,6 +162,7 @@ mod ublk {
                     transport: Some("ublk".to_string()),
                     compaction_cooldown: None,
                     source: None,
+                    kind: None,
                 },
                 false,
                 None,
