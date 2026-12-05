@@ -773,7 +773,7 @@ pub fn collector_records(lease_key: &str) -> String {
 /// A collector pass starts: its token from the lease at `lease_key`, and its owner record `held`. Its deletes are preceded by
 /// [`may_delete`]; an operator's abandon fences the record first.
 async fn begin_collector(store: &Arc<dyn object_store::ObjectStore>, lease_key: &str) -> Result<(u64, ObjectPath)> {
-    let token = acquire_lease(store, lease_key).await?;
+    let token = crate::owner_record::acquire_lease(store, lease_key).await?;
     let record = crate::owner_record::record_key(&collector_records(lease_key), token);
     crate::owner_record::start(store, &record).await?;
     Ok((token, record))
@@ -785,36 +785,6 @@ async fn may_delete(store: &Arc<dyn object_store::ObjectStore>, record: &ObjectP
     crate::owner_record::commit(store, record).await.is_ok()
 }
 
-/// Take the collector lease at `key`: a counter, advanced by a conditional PUT, so a newer collector always holds a higher token than an
-/// older one. Returns this collector's token.
-pub async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> Result<u64> {
-    use gc_liveness::{lease_next, LeaseRead};
-    let path = ObjectPath::from(key.to_string());
-    for _ in 0..16 {
-        let (read, etag) = match store.get(&path).await {
-            Ok(r) => {
-                let etag = r.meta.e_tag.clone();
-                let read = match String::from_utf8_lossy(&r.bytes().await?).trim().parse::<u64>() {
-                    Ok(n) => LeaseRead::Counter(n),
-                    Err(_) => LeaseRead::Unreadable,
-                };
-                (read, etag)
-            }
-            Err(object_store::Error::NotFound { .. }) => (LeaseRead::Absent, None),
-            Err(e) => return Err(e).context("read collector lease"),
-        };
-        let Some(next) = lease_next(read) else {
-            anyhow::bail!("collector lease at {key} cannot issue a token (unreadable or exhausted counter)");
-        };
-        let put = crate::effects::store().put_by_mode(&**store, &path, object_store::PutPayload::from(next.token.to_string()), next.mode, etag.as_deref()).await;
-        match put {
-            Ok(_) => return Ok(next.token),
-            Err(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => continue,
-            Err(e) => return Err(e).context("take collector lease"),
-        }
-    }
-    anyhow::bail!("collector lease at {key} is contended: another collector keeps taking it")
-}
 
 /// Reconcile a single S3 prefix: find and delete orphaned packs.
 ///
@@ -2614,8 +2584,8 @@ mod tests {
     #[tokio::test]
     async fn test_collector_tokens_are_unique() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let a = acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
-        let b = acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
+        let a = crate::owner_record::acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
+        let b = crate::owner_record::acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
         assert!(b > a);
     }
 

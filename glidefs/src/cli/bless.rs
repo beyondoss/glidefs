@@ -133,15 +133,6 @@ async fn record_profile_sidecars(
     }
 }
 
-/// A bless starts: its token (a counter per name, so a later bless holds a higher one) and its record, `held`. Everything it writes before
-/// its publish carries the token; the publish is preceded by [`crate::owner_record::commit`].
-pub(crate) async fn begin_bless(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, name: &str) -> Result<(u64, object_store::path::Path)> {
-    let token = super::gc::acquire_lease(store, &format!("{}/bless-lease/bases/{}", db_path.trim_end_matches('/'), name)).await?;
-    let key = crate::owner_record::record_key(&crate::owner_record::bless_records(db_path, name), token);
-    crate::owner_record::start(store, &key).await?;
-    Ok((token, key))
-}
-
 /// Publish a blessed base through `ContentStore::publish_base`: a base another writer published under the name is never replaced (a bless
 /// of other content under a taken name fails; the same content is already there). Returns the base's version in the store.
 ///
@@ -223,7 +214,7 @@ pub async fn run_bless(
     // --- Stream image: read blocks, upload each chunk as it completes ---
     // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
     // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
-    let (bless_token, bless_record) = begin_bless(&object_store, &db_path, &name).await?;
+    let (bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
     let (mut volume_manifest, stats) = store_ext4_stream(
         &content_store,
         file,
@@ -355,7 +346,7 @@ pub async fn run_bless_oci(
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
     // This bless's owner record, `held` (an operator's abandon fences it; `publish_base` commits it before the publish).
-    let (_bless_token, bless_record) = begin_bless(&object_store, &db_path, &name).await?;
+    let (_bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
@@ -623,7 +614,7 @@ pub async fn run_bless_oci_erofs(
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
     // This bless's owner record, `held` (an operator's abandon fences it; `publish_base` commits it before the publish).
-    let (_bless_token, bless_record) = begin_bless(&object_store, &db_path, &name).await?;
+    let (_bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
     let cache = Arc::new(WriteCache::open_fresh_active(WriteCacheConfig {
         cache_dir: temp_dir.path().to_path_buf(),
         device_name: format!("bless-erofs-{}", name),
@@ -853,7 +844,7 @@ pub async fn run_bless_oci_layered(
     let mut total_stored: u64 = 0;
     let mut reused = 0usize;
     let mut held = Vec::with_capacity(resolved.layers().len());
-    let (bless_token, bless_record) = begin_bless(&object_store, &db_path, &name).await?;
+    let (bless_token, bless_record) = crate::owner_record::begin_bless(&object_store, &db_path, &name).await?;
 
     for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
@@ -966,7 +957,7 @@ mod tests {
     /// bless's owner record first; an operator's abandon that fenced the record stops the publish on each. Red if a path publishes another way.
     #[tokio::test]
     async fn a_fenced_bless_publishes_nothing_on_every_path() {
-        use crate::owner_record::{fence, read};
+        use crate::owner_record::{begin_bless, fence, read};
         let src = include_str!("bless.rs");
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         assert_eq!(prod.matches("content_store.publish_base(").count(), 1, "only the local publish_base reaches the store");
