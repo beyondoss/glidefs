@@ -546,9 +546,10 @@ impl TestServer {
         // Always start NBD server (cheap, needed for NBD transport)
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Hand the bound socket to the server: dropping it and rebinding the port races with every other test binding port 0.
+        let listener_fd = std::os::fd::OwnedFd::from(listener.into_std().unwrap());
 
-        let nbd_server = NBDServer::new_tcp(Arc::clone(&router), addr);
+        let nbd_server = NBDServer::new_tcp(Arc::clone(&router), addr).with_inherited_listener(listener_fd);
         let shutdown_clone = shutdown.clone();
 
         let server_handle = tokio::spawn(async move {
@@ -640,9 +641,10 @@ impl TestServer {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Hand the bound socket to the server: dropping it and rebinding the port races with every other test binding port 0.
+        let listener_fd = std::os::fd::OwnedFd::from(listener.into_std().unwrap());
 
-        let nbd_server = NBDServer::new_tcp(Arc::clone(&router), addr);
+        let nbd_server = NBDServer::new_tcp(Arc::clone(&router), addr).with_inherited_listener(listener_fd);
         let shutdown_clone = shutdown.clone();
 
         let server_handle = tokio::spawn(async move {
