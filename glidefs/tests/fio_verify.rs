@@ -122,7 +122,7 @@ mod fio_verify {
 
             let mut ublk_server = UblkServer::new();
             let dev_path = ublk_server
-                .add_device("verify", handler)
+                .add_device("verify", handler, None)
                 .await
                 .expect("failed to register ublk device");
 
@@ -396,7 +396,7 @@ mod fio_verify {
 
         let mut ublk_server2 = UblkServer::new();
         let dev_path2 = ublk_server2
-            .add_device("verify", handler)
+            .add_device("verify", handler, None)
             .await
             .expect("failed to register ublk device");
 
@@ -534,7 +534,7 @@ mod fio_verify {
 
             let mut ublk_server2 = UblkServer::new();
             let dev_path2 = ublk_server2
-                .add_device("verify", handler)
+                .add_device("verify", handler, None)
                 .await
                 .expect("failed to register ublk device");
 
@@ -649,7 +649,7 @@ mod fio_verify {
 
         let mut ublk_server2 = UblkServer::new();
         let dev_path2 = ublk_server2
-            .add_device("verify", handler)
+            .add_device("verify", handler, None)
             .await
             .expect("failed to register ublk device");
 
