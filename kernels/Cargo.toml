@@ -273,6 +273,8 @@ mut_teardown_deletes_unstopped = []
 mut_teardown_releases_before_delete = []
 mut_backoff_unbounded = []
 mut_any_error_is_gone = []
+# ublk_admit_kernel: an export may ask for any positive number of queues: `device_kernels.rs` ua7 and the API's 400 test.
+mut_queues_unbounded = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 

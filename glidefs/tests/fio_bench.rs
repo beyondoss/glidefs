@@ -81,6 +81,7 @@ mod fio_bench {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             };
             router.create_export(config, false, None, None).await.unwrap();
 

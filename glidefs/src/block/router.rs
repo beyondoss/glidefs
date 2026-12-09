@@ -215,12 +215,13 @@ pub enum RouterError {
         max: usize,
     },
 
-    /// The ublk server holds as many devices as it can give queues to. The export was not created
+    /// The ublk server's pool has no room for the device's queues. The export was not created
     /// with a device; nothing a retry on this node can fix until a device is deleted.
-    #[error("ublk device capacity reached for '{name}': {devices} of {capacity} devices")]
+    #[error("ublk queue capacity reached for '{name}': {held} of {capacity} queue slots held, {need} needed")]
     DeviceCapacity {
         name: String,
-        devices: usize,
+        held: usize,
+        need: usize,
         capacity: usize,
     },
 
@@ -347,10 +348,10 @@ pub struct AggregateStats {
     pub total_cache_misses: u64,
     pub total_dirty_bytes: u64,
     pub exports_count: usize,
-    /// ublk devices registered now, and the most this node can hold (`None`: no device-bearing
-    /// transport, or nothing bounds it). instd refuses to bid at the cap.
-    pub ublk_devices: usize,
-    pub ublk_device_capacity: Option<usize>,
+    /// ublk queue slots held now (a device holds as many as it has queues, and a device being torn down holds its own until they end),
+    /// and the most this node can hold (`None`: no device-bearing transport, or nothing bounds it). instd refuses to bid at the cap.
+    pub ublk_queues: usize,
+    pub ublk_queue_capacity: Option<usize>,
 }
 
 /// Response from a snapshot operation.
@@ -386,6 +387,9 @@ pub struct ExportState {
     /// resize (remove + recreate) preserves the knob instead of silently
     /// resetting it.
     pub compaction_cooldown: u64,
+    /// ublk queues of this export's device ([`ExportConfig::ublk_queues`]); `None` = the server's default. Kept so a resize
+    /// (remove + recreate) and a device registered after the export (startup, a heal) get the same count.
+    pub ublk_queues: Option<u16>,
     flush_shutdown_tx: watch::Sender<bool>,
     /// Supervised flush task. `Ok(Ok(()))` = clean exit, `Ok(Err(_))` =
     /// caught panic (already logged + counted by spawn_supervised),
@@ -2475,6 +2479,7 @@ impl ExportRouter {
             s3_prefix: orig_s3_prefix,
             transport: transport.clone(),
             compaction_cooldown,
+            ublk_queues: config.ublk_queues,
             flush_shutdown_tx,
             flush_handle,
             prefetch_handle,
@@ -3607,16 +3612,18 @@ impl ExportRouter {
                     .get_handler(name)
                     .await
                     .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
+                let queues = self.exports.get(name).and_then(|e| e.value().ublk_queues);
                 let t_lock = Instant::now();
                 let (path, flush, lock_wait_ms, add_device_ms) = {
                     let mut ublk = self.ublk_server.lock().await;
                     let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
                     let t_add = Instant::now();
-                    let path = ublk.add_device(name, handler).await.map_err(|e| {
+                    let path = ublk.add_device(name, handler, queues).await.map_err(|e| {
                         match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
                             Some(c) => RouterError::DeviceCapacity {
                                 name: name.to_string(),
-                                devices: c.devices,
+                                held: c.held,
+                                need: c.need,
                                 capacity: c.capacity,
                             },
                             None => RouterError::Io(std::io::Error::other(e)),
@@ -3836,15 +3843,15 @@ impl ExportRouter {
         };
 
         #[cfg(all(target_os = "linux", feature = "ublk"))]
-        let (ublk_devices, ublk_device_capacity) = {
+        let (ublk_queues, ublk_queue_capacity) = {
             let ublk = self.ublk_server.lock().await;
             (
-                ublk.device_count(),
-                Some(ublk.device_capacity().map_or(self.max_exports, |c| c.min(self.max_exports))),
+                ublk.queues_held(),
+                Some(ublk.queue_capacity().unwrap_or_else(|| self.max_exports.saturating_mul(usize::from(ublk.nr_queues())))),
             )
         };
         #[cfg(not(all(target_os = "linux", feature = "ublk")))]
-        let (ublk_devices, ublk_device_capacity) = (0, None);
+        let (ublk_queues, ublk_queue_capacity) = (0, None);
 
         AggregateStats {
             ssd_utilization: self.ssd_utilization(),
@@ -3853,8 +3860,8 @@ impl ExportRouter {
             total_cache_misses,
             total_dirty_bytes,
             exports_count: self.exports.len(),
-            ublk_devices,
-            ublk_device_capacity,
+            ublk_queues,
+            ublk_queue_capacity,
         }
     }
 
@@ -4208,7 +4215,7 @@ impl ExportRouter {
     async fn resize_export_claimed(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
         validate_export_name(name)?;
         // Get current export info from the per-shard guard.
-        let (current_size, readonly, block_size, orig_s3_prefix, transport, compaction_cooldown) = {
+        let (current_size, readonly, block_size, orig_s3_prefix, transport, compaction_cooldown, ublk_queues) = {
             let entry = self
                 .exports
                 .get(name)
@@ -4221,6 +4228,7 @@ impl ExportRouter {
                 state.s3_prefix.clone(),
                 state.transport.clone(),
                 state.compaction_cooldown,
+                state.ublk_queues,
             )
         };
 
@@ -4275,6 +4283,7 @@ impl ExportRouter {
             compaction_cooldown: (compaction_cooldown != 0).then_some(compaction_cooldown),
             source: prior_source,
             kind: prior_kind,
+            ublk_queues,
         };
 
         self.create_export(config.clone(), readonly, Some(name), None)
@@ -5159,6 +5168,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.create_export(make("a"), false, None, None).await.unwrap();
         router.create_export(make("b"), false, None, None).await.unwrap();
@@ -5252,6 +5262,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         }
     }
 
@@ -5797,6 +5808,7 @@ mod tests {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             },
             ExportConfig {
                 name: "discover-vol2".to_string(),
@@ -5809,6 +5821,7 @@ mod tests {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             },
             ExportConfig {
                 name: "discover-vol3".to_string(),
@@ -5821,6 +5834,7 @@ mod tests {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             },
         ];
 
@@ -6562,6 +6576,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("source"), None)
@@ -6691,6 +6706,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("bases/rootfs-abc123"), None)
@@ -6764,6 +6780,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("src"), None)
@@ -6819,6 +6836,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("src"), None)
@@ -6855,6 +6873,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
 
         let result = router
@@ -6896,6 +6915,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(b_config, false, Some("a"), None)
@@ -6920,6 +6940,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(c_config, false, Some("b"), None)
@@ -7041,6 +7062,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("parent"), None)
@@ -7343,6 +7365,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.create_export(config, false, None, None).await.unwrap();
 
@@ -7395,6 +7418,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.create_export(config, false, None, None).await.unwrap();
 
@@ -7441,6 +7465,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         assert_eq!(
             manual.flush_threshold_or(500),
@@ -7459,6 +7484,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         assert_eq!(custom.flush_threshold_or(500), 1000, "export override wins");
 
@@ -7473,6 +7499,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         assert_eq!(
             default.flush_threshold_or(500),
@@ -7498,6 +7525,7 @@ mod tests {
             compaction_cooldown: Some(8),
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.save_export(&config).await.unwrap();
 
@@ -7798,6 +7826,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         fork_router
             .create_export(fork_config, false, Some("parent"), None)
@@ -7877,6 +7906,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         }).await.unwrap();
         drop(child);
 
@@ -7914,6 +7944,7 @@ mod tests {
                     compaction_cooldown: None,
                     source: None,
                     kind: None,
+                    ublk_queues: None,
                 },
                 false,
                 Some("child"),
@@ -8030,6 +8061,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("parent"), None)

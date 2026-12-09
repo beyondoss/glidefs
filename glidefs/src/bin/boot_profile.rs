@@ -296,7 +296,7 @@ async fn profile_layered(
             .with_read_tracer(Some(Arc::clone(&tracer))),
         );
         let dev_name = format!("proflyr-{i}");
-        let dev = server.add_device(&dev_name, Arc::clone(&handler)).await?;
+        let dev = server.add_device(&dev_name, Arc::clone(&handler), None).await?;
         let lower = tmp.path().join(format!("lower{i}"));
         std::fs::create_dir_all(&lower)?;
         eprintln!("[layered] L{i} {} → {} ({:.1} MB)", &digest[..19.min(digest.len())], dev.display(), device_size as f64 / 1e6);

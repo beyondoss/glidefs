@@ -353,7 +353,7 @@ mod tests {
         let handler = Arc::new(handler);
         let mut server = crate::block::ublk::UblkServer::new();
         let dev = server
-            .add_device("erofs-serve-test", Arc::clone(&handler))
+            .add_device("erofs-serve-test", Arc::clone(&handler), None)
             .await
             .expect("register ublk device");
         eprintln!("serving glid(ero)fs EROFS over real ublk device {}", dev.display());
@@ -502,7 +502,7 @@ mod tests {
         let handler = Arc::new(handler);
         let mut server = crate::block::ublk::UblkServer::new();
         let dev = server
-            .add_device("erofs-aligned", Arc::clone(&handler))
+            .add_device("erofs-aligned", Arc::clone(&handler), None)
             .await
             .expect("register ublk device");
 

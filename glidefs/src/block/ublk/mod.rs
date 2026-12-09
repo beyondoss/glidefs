@@ -72,13 +72,14 @@ struct ProbedDev {
     nr_queues: u16,
 }
 
-/// The server holds as many devices as it can give queues to. Returned (inside the `anyhow::Error`
+/// The server holds as many queues as its pool has slots for. Returned (inside the `anyhow::Error`
 /// from [`UblkServer::add_device`]) before any kernel device exists, so a caller can tell "full"
 /// from "failed" with `downcast_ref`.
 #[derive(Debug, thiserror::Error)]
-#[error("ublk device capacity reached: {devices} of {capacity} devices")]
+#[error("ublk queue capacity reached: {held} of {capacity} queue slots held, {need} needed")]
 pub struct DeviceCapacity {
-    pub devices: usize,
+    pub held: usize,
+    pub need: usize,
     pub capacity: usize,
 }
 
@@ -188,28 +189,31 @@ impl UblkServer {
         self
     }
 
-    /// Devices this server can hold, or `None` when nothing but the host bounds it. On the zero-copy
-    /// transport every queue takes a slot on a ZC worker's ring (`K * ZC_MAX_QUEUES` in all), so the
-    /// pool holds `queues / nr_queues` devices; `max_devices` can only lower that.
-    pub fn device_capacity(&self) -> Option<usize> {
-        let zc = self
-            .features
-            .zero_copy
-            .then(|| self.pool.zc_queue_capacity() / usize::from(self.nr_queues.max(1)));
-        match (zc, self.max_devices) {
+    /// Queues a device gets when its export names none.
+    pub fn nr_queues(&self) -> u16 {
+        self.nr_queues
+    }
+
+    /// Queue slots this server can hold, or `None` when nothing but the host bounds it. On the zero-copy transport every queue takes a
+    /// slot on a ZC worker's ring (`K * ZC_MAX_QUEUES` in all); `max_devices` can only lower that, counted at the server's default queues
+    /// per device. A device takes as many slots as it has queues (`add_device`'s `queues`), so how many devices fit depends on the guests.
+    pub fn queue_capacity(&self) -> Option<usize> {
+        let zc = self.features.zero_copy.then(|| self.pool.zc_queue_capacity());
+        let cfg = self.max_devices.map(|m| m.saturating_mul(usize::from(self.nr_queues.max(1))));
+        match (zc, cfg) {
             (Some(z), Some(m)) => Some(z.min(m)),
             (z, m) => z.or(m),
         }
     }
 
-    /// Devices that hold the server's capacity: those registered, and on the zero-copy transport those still being torn down, whose queues keep
-    /// their slots until the queues end. A node that read only the registered count would admit creates the pool cannot place.
-    pub fn device_count(&self) -> usize {
+    /// Queue slots held: those of the registered devices, and on the zero-copy transport those of devices still being torn down, whose
+    /// queues keep their slots until the queues end. A node that read only the registered devices would admit creates the pool cannot place.
+    pub fn queues_held(&self) -> usize {
+        let registered: usize = self.devices.values().map(|d| usize::from(d.nr_queues())).sum();
         if self.features.zero_copy {
-            let queues = usize::from(self.nr_queues.max(1));
-            self.devices.len().max(self.pool.zc_queues_in_use().div_ceil(queues))
+            registered.max(self.pool.zc_queues_in_use())
         } else {
-            self.devices.len()
+            registered
         }
     }
 
@@ -306,6 +310,7 @@ impl UblkServer {
         &mut self,
         export_name: &str,
         handler: Arc<BlockHandler>,
+        queues: Option<u16>,
     ) -> anyhow::Result<PathBuf> {
         if self.devices.contains_key(export_name) {
             anyhow::bail!(
@@ -313,27 +318,6 @@ impl UblkServer {
                 export_name
             );
         }
-        if let Some(capacity) = self.device_capacity()
-            && self.devices.len() >= capacity
-        {
-            return Err(DeviceCapacity { devices: self.devices.len(), capacity }.into());
-        }
-        // Slots, not the device list: a device taken for removal leaves the list at once but its queues hold their slots until they end, and a
-        // device admitted past the pool is refused at its last queue with the earlier ones hosted. Refused here, no kernel device exists.
-        if self.features.zero_copy
-            && !glidefs_kernels::ublk_admit_kernel::admit(
-                self.pool.zc_queues_in_use() as u64,
-                u64::from(self.nr_queues.max(1)),
-                self.pool.zc_queue_capacity() as u64,
-            )
-        {
-            return Err(DeviceCapacity {
-                devices: self.device_count(),
-                capacity: self.device_capacity().unwrap_or(self.devices.len()),
-            }
-            .into());
-        }
-
         if self.startup_ids.is_none() {
             self.startup_ids = Some(self.load_persisted_indices());
         }
@@ -347,6 +331,18 @@ impl UblkServer {
             Some(dev_id) => probe_quiesced_glidefs(dev_id, export_name).await,
             None => None,
         };
+
+        // Slots, not devices: a device takes its queues, and a device taken for removal leaves the list at once but its queues hold their
+        // slots until they end. A device admitted past the pool is refused at its last queue with the earlier ones hosted. Refused here, no
+        // kernel device exists.
+        // A quiesced device recovered in place keeps the queues it has.
+        let need = quiesced_nr_queues.unwrap_or_else(|| queues.unwrap_or(self.nr_queues)).max(1);
+        let held = self.queues_held();
+        if let Some(capacity) = self.queue_capacity()
+            && !glidefs_kernels::ublk_admit_kernel::admit(held as u64, u64::from(need), capacity as u64)
+        {
+            return Err(DeviceCapacity { held, need: usize::from(need), capacity }.into());
+        }
 
         let name = export_name.to_string();
         let device = if let (Some(dev_id), Some(nr_queues)) =
@@ -369,7 +365,7 @@ impl UblkServer {
         } else {
             device::UblkDevice::register(
                 handler,
-                self.nr_queues,
+                need,
                 name.clone(),
                 &self.features,
                 preferred_id,

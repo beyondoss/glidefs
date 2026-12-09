@@ -210,3 +210,15 @@ fn ua6_only_a_missing_device_counts_as_deleted() {
     assert!(!gone_errno(-5));
     assert!(!gone_errno(0));
 }
+
+#[test]
+fn ua7_a_ublk_queues_request_is_valid_from_one_to_the_cap() {
+    use glidefs_kernels::ublk_admit_kernel::{queues_request_ok, MAX_DEVICE_QUEUES};
+    assert_eq!(MAX_DEVICE_QUEUES, 4);
+    assert!(!queues_request_ok(0));
+    for q in 1..=4 {
+        assert!(queues_request_ok(q), "{q} queues");
+    }
+    assert!(!queues_request_ok(5), "one above the cap");
+    assert!(!queues_request_ok(u16::MAX));
+}
