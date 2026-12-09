@@ -1261,6 +1261,27 @@ impl ExportRouter {
         Ok(())
     }
 
+    /// [`Self::save_export`] for a create or fork whose name this request just found undefined (`fresh`): the definition is put create-only
+    /// at once (`publish_mode` of an absent key), with no read of the key first. A definition that appeared since makes the store refuse the
+    /// PUT (`PreconditionFailed`), and the save then takes the checked path, so a racing writer is never replaced unread. That
+    /// drops the GET and the HEAD the checked path pays before the PUT: two round trips of the create's critical path.
+    pub async fn save_new_export(&self, config: &ExportConfig, fresh: bool) -> Result<(), RouterError> {
+        use glidefs_kernels::manifest_publish::{Mode, publish_mode};
+        if fresh && publish_mode(crate::block::content_store::ManifestSeen::Absent.kind()) == Mode::CreateOnly {
+            let path = self.export_json_path(&config.name);
+            let json = serde_json::to_vec(config)?;
+            match self.object_store.put_opts(&path, object_store::PutPayload::from(json), object_store::PutOptions::from(object_store::PutMode::Create)).await {
+                Ok(_) => {
+                    debug!("Saved new export definition to S3: {}", path);
+                    return Ok(());
+                }
+                Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.save_export(config).await
+    }
+
     /// Load export definition from S3.
     async fn load_export(&self, name: &str) -> Result<Option<ExportConfig>, RouterError> {
         let path = self.export_json_path(name);
@@ -6615,6 +6636,26 @@ mod tests {
         let mut resized = a.clone();
         resized.size_gb = a.size_gb + 1.0;
         router.save_export(&resized).await.unwrap();
+    }
+
+    /// A create's definition is put create-only with no read first, and never replaces one that appeared since: a definition under another
+    /// pool is refused as a repoint (the checked path), the same pool is saved by it, and a missing one is created.
+    #[tokio::test]
+    async fn test_save_new_export_creates_and_never_replaces_unread() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let mut a = test_export_config("vol1");
+        a.s3_prefix = Some("pool-a".to_string());
+        router.save_new_export(&a, true).await.unwrap();
+        assert_eq!(router.load_export("vol1").await.unwrap().unwrap().s3_prefix(), "pool-a");
+        // The name was found undefined, but another writer defined it since: the create-only PUT is refused and the checked path decides.
+        let mut b = a.clone();
+        b.s3_prefix = Some("pool-b".to_string());
+        assert!(router.save_new_export(&b, true).await.is_err(), "a racing definition under another pool is a repoint");
+        assert_eq!(router.load_export("vol1").await.unwrap().unwrap().s3_prefix(), "pool-a");
+        router.save_new_export(&a, true).await.unwrap();
+        // Not fresh (a re-attach): the checked path alone.
+        router.save_new_export(&a, false).await.unwrap();
     }
 
     #[tokio::test]

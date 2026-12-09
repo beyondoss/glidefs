@@ -512,7 +512,11 @@ async fn create_or_attach_volume(
     // if this volume already exists in S3 (created on another node, or before
     // this node booted), recover its pool and ATTACH the real data — never
     // create a fresh empty volume at the wrong pool. Resolve-by-name.
-    let resolved = match router.resolve_export(name).await {
+    // The source is read in the same round trip (its answer is used only when the name is not already defined): the two reads are
+    // independent, and a create or fork pays for the slower one, not both.
+    let (resolved, source) = tokio::join!(router.resolve_export(name), router.resolve_source(from));
+    let fresh = matches!(resolved, Ok(None));
+    let resolved = match resolved {
         Ok(r) => r,
         Err(e) => {
             return error_response(
@@ -548,7 +552,7 @@ async fn create_or_attach_volume(
         // CREATE or FORK: resolve the logical source to physical coordinates.
         // The source's pool becomes the new volume's pool so CoW pack sharing
         // works; blank volumes get their own pool (= their name).
-        let src = match router.resolve_source(from).await {
+        let src = match source {
             Ok(s) => s,
             Err(RouterError::SourceNotFound(s)) => {
                 return error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}"));
@@ -632,7 +636,7 @@ async fn create_or_attach_volume(
             }
             #[cfg(target_os = "linux")]
             let (save_result, register_result) = tokio::join!(
-                router.save_export(&effective),
+                router.save_new_export(&effective, fresh),
                 router.register_device(name, &transport),
             );
             #[cfg(target_os = "linux")]
@@ -640,7 +644,7 @@ async fn create_or_attach_volume(
                 attach.registering = false;
             }
             #[cfg(not(target_os = "linux"))]
-            let save_result = router.save_export(&effective).await;
+            let save_result = router.save_new_export(&effective, fresh).await;
             attach.saved = save_result.is_ok();
             #[cfg(target_os = "linux")]
             {

@@ -842,6 +842,8 @@ exists, GlideFS adopts the persisted pool + geometry and attaches the real data 
 creating a fresh empty volume at the wrong pool. (`router.rs:resolve_export`,
 `router.rs:resolve_source`, `api.rs:create_or_attach_volume`.)
 
+The create path's serial store round trips are its latency (a clone is ~5 of them: the two reads, the source manifest's ETag, the child manifest PUT, the fork-source recheck, the definition PUT). The name's definition (`resolve_export`) and the source (`resolve_source`) are read concurrently, one round trip: a re-attach ignores the source's answer. A name found undefined is saved with `save_new_export`: a create-only PUT with no read before it (`publish_mode` of an absent key); a definition that appeared since makes the store refuse the PUT, and the save takes `save_export`'s checked path, so nothing is replaced unread. (`router.rs:save_new_export`.)
+
 **Remaining physical surface (build-time admin only).** A few endpoints still take a
 `{s3_prefix}` path segment — `HEAD /api/manifests/{s3_prefix}/{name}` and
 `POST|GET /api/profile/{s3_prefix}/{name}`. These are image-authoring/admin operations, not
