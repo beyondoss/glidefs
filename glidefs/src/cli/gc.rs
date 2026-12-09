@@ -406,13 +406,13 @@ async fn reconcile_snapshot_index(
             async move {
                 let meta = listed.map_err(|e| anyhow::anyhow!("failed to list the snapshot index: {e}"))?;
                 let aged = now.signed_duration_since(meta.last_modified) >= grace;
-                let state = snapshot_manifest_state(&store, db_path, &meta.location).await;
-                Ok::<_, anyhow::Error>((meta.location, state, aged))
+                let (state, read_etag) = snapshot_manifest_state(&store, db_path, &meta.location).await;
+                Ok::<_, anyhow::Error>((meta.location, state, aged, read_etag))
             }
         })
         .buffer_unordered(INDEX_SWEEP_CONCURRENCY);
     while let Some(item) = results.next().await {
-        let (path, state, aged) = item?;
+        let (path, state, aged, read_etag) = item?;
         stats.index_entries_checked += 1;
         if state == ManifestState::Absent {
             stats.index_orphans_found += 1;
@@ -431,8 +431,15 @@ async fn reconcile_snapshot_index(
         if !try_claim_delete_slot(budget) {
             break;
         }
-        match object_store.delete(&ObjectPath::from(target.key())).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+        // A volume name that is purged and created again restarts its snapshot sequences, so a cut can write this very key again after the
+        // read above: the entry is deleted only while the store still holds the version the sweep decided on.
+        let Some(read_etag) = read_etag else {
+            warn!(key = %path, "the snapshot index entry's version is unknown; it is left");
+            continue;
+        };
+        match delete_entry_if_unchanged(object_store, &ObjectPath::from(target.key()), &read_etag).await {
+            Ok(false) => info!(key = %path, "a snapshot index entry changed since it was read; it is left"),
+            Ok(true) => {
                 stats.index_orphans_deleted += 1;
                 info!(key = %path, "deleted an orphaned snapshot index entry (its manifest is gone)");
             }
@@ -442,44 +449,68 @@ async fn reconcile_snapshot_index(
     Ok(stats)
 }
 
+/// Delete `key` only if its version is still `read_etag` (the one the sweep decided on): `Ok(false)` is an entry replaced since, `Ok(true)` one
+/// deleted or already gone. `object_store` has no conditional delete (0.12), so the version is checked by a HEAD right before the DELETE, which
+/// leaves one round trip in which a cut's write of the same key (a recreated volume reaching the same sequence) can still land and be
+/// deleted; the cut's retry writes the entry again (an owned cut is idempotent and always listed by its owner).
+async fn delete_entry_if_unchanged(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    key: &ObjectPath,
+    read_etag: &str,
+) -> Result<bool, object_store::Error> {
+    match object_store.head(key).await {
+        Ok(meta) if cfg!(feature = "mut_sweep_ignores_version") || meta.e_tag.as_deref() == Some(read_etag) => {}
+        Ok(_) => return Ok(false),
+        Err(object_store::Error::NotFound { .. }) => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    match object_store.delete(key).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// What the store says about the manifest of the snapshot index entry at `entry_path`: [`ManifestState::Unknown`] unless the entry was read, is the
-/// entry its key names, and the manifest's HEAD answered.
+/// entry its key names, and the manifest's HEAD answered. With it, the version (ETag) of the entry that was read.
 async fn snapshot_manifest_state(
     object_store: &Arc<dyn object_store::ObjectStore>,
     db_path: &str,
     entry_path: &ObjectPath,
-) -> glidefs_kernels::purge_index::ManifestState {
+) -> (glidefs_kernels::purge_index::ManifestState, Option<String>) {
     use crate::block::content_store::StoreHead;
     use glidefs_kernels::purge_index::ManifestState;
-    let bytes = match object_store.get(entry_path).await {
-        Ok(r) => match r.bytes().await {
-            Ok(b) => b,
-            Err(_) => return ManifestState::Unknown,
-        },
+    let (bytes, etag) = match object_store.get(entry_path).await {
+        Ok(r) => {
+            let etag = r.meta.e_tag.clone();
+            match r.bytes().await {
+                Ok(b) => (b, etag),
+                Err(_) => return (ManifestState::Unknown, None),
+            }
+        }
         // Deleted since the listing (a purge, or another sweep).
-        Err(object_store::Error::NotFound { .. }) => return ManifestState::Present,
+        Err(object_store::Error::NotFound { .. }) => return (ManifestState::Present, None),
         Err(e) => {
             warn!(key = %entry_path, error = %e, "cannot read a snapshot index entry; it is left");
-            return ManifestState::Unknown;
+            return (ManifestState::Unknown, None);
         }
     };
     let Ok(entry) = serde_json::from_slice::<crate::block::registry::SnapshotEntry>(&bytes) else {
         warn!(key = %entry_path, "a snapshot index entry does not parse; it is left");
-        return ManifestState::Unknown;
+        return (ManifestState::Unknown, None);
     };
     // The entry must be the one its key names, or its fields say nothing about this key.
     let key_is_its_own = entry_path.as_ref() == crate::block::registry::snapshot_index_path(db_path, &crate::block::registry::snapshot_id(&entry.volume, entry.sequence)).as_ref();
     if !key_is_its_own || entry.pool.is_empty() || entry.pool.contains('/') {
         warn!(key = %entry_path, "a snapshot index entry does not name its own key; it is left");
-        return ManifestState::Unknown;
+        return (ManifestState::Unknown, None);
     }
     let cs = ContentStore::new(Arc::clone(object_store), &format!("{db_path}/exports/{}", entry.pool));
     match cs.head_snapshot_etag(&entry.volume, entry.sequence).await {
-        Ok(StoreHead::Absent) => ManifestState::Absent,
-        Ok(_) => ManifestState::Present,
+        Ok(StoreHead::Absent) => (ManifestState::Absent, etag),
+        Ok(_) => (ManifestState::Present, None),
         Err(e) => {
             warn!(key = %entry_path, error = %e, "cannot HEAD a snapshot manifest; its index entry is left");
-            ManifestState::Unknown
+            (ManifestState::Unknown, None)
         }
     }
 }
@@ -1487,6 +1518,22 @@ impl GcTestReport {
 
 #[cfg(test)]
 mod tests {
+    /// The sweep's delete spares an entry written again since it was read (a recreated volume's cut reaching the same sequence), and
+    /// removes one that is unchanged. Red under `mut_sweep_ignores_version`.
+    #[tokio::test]
+    async fn the_index_sweep_never_deletes_an_entry_written_since_it_was_read() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let key = ObjectPath::from("db/index/snapshots/vol@1.json");
+        store.put(&key, bytes::Bytes::from_static(b"old").into()).await.unwrap();
+        let read = store.get(&key).await.unwrap().meta.e_tag.clone().unwrap();
+        store.put(&key, bytes::Bytes::from_static(b"fresh").into()).await.unwrap();
+        assert!(!delete_entry_if_unchanged(&store, &key, &read).await.unwrap(), "a replaced entry is left");
+        assert!(store.get(&key).await.is_ok(), "the fresh entry survives");
+        let now = store.head(&key).await.unwrap().e_tag.unwrap();
+        assert!(delete_entry_if_unchanged(&store, &key, &now).await.unwrap());
+        assert!(matches!(store.get(&key).await, Err(object_store::Error::NotFound { .. })), "an unchanged orphan is deleted");
+    }
+
     use super::*;
     use std::sync::Arc;
 
