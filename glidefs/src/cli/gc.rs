@@ -194,6 +194,10 @@ struct GcStats {
     live_oci_blobs: usize,
     oci_blobs_dead_found: usize,
     oci_blobs_deleted: usize,
+    // The snapshot index (`index/snapshots/`): entries read, those whose manifest is gone, those deleted.
+    index_entries_checked: usize,
+    index_orphans_found: usize,
+    index_orphans_deleted: usize,
 }
 
 impl GcStats {
@@ -214,6 +218,9 @@ impl GcStats {
         self.live_oci_blobs += other.live_oci_blobs;
         self.oci_blobs_dead_found += other.oci_blobs_dead_found;
         self.oci_blobs_deleted += other.oci_blobs_deleted;
+        self.index_entries_checked += other.index_entries_checked;
+        self.index_orphans_found += other.index_orphans_found;
+        self.index_orphans_deleted += other.index_orphans_deleted;
     }
 }
 
@@ -303,6 +310,9 @@ pub async fn run_gc(
     println!("Dead layers found:       {}", stats.dead_layers_found);
     println!("Eligible layers:         {}", stats.eligible_layers);
     println!("Layers deleted:          {}", stats.layers_deleted);
+    println!("Index entries checked:   {}", stats.index_entries_checked);
+    println!("Orphan index entries:    {}", stats.index_orphans_found);
+    println!("Orphan entries deleted:  {}", stats.index_orphans_deleted);
 
     Ok(())
 }
@@ -361,7 +371,117 @@ async fn gc_orchestrate(
     state.apply_delta(layer_delta);
     stats.merge(layer_stats);
 
+    // Sweep the snapshot index entries whose manifest is gone (see `reconcile_snapshot_index`).
+    stats.merge(reconcile_snapshot_index(object_store, db_path, grace_period, &budget, dry_run).await?);
+
     Ok(stats)
+}
+
+/// How many index entries are read (a GET of the entry, a HEAD of its manifest) at once: the sweep's rate bound, beside the shared delete budget.
+const INDEX_SWEEP_CONCURRENCY: usize = 8;
+
+/// Sweep the orphaned snapshot index entries: `index/snapshots/{volume}@{sequence}.json` whose manifest `exports/{pool}/snapshots/{volume}/{sequence}`
+/// is absent. A delete order older than `purge_index` removed the manifest first, and a crash before the entry left one no purge lists (a purge finds
+/// an entry through its manifest's listing, so the hot path never LISTs the shared index prefix). The decision is `purge_index::sweep_orphan`: only an
+/// entry older than the grace period whose manifest the store answered is absent; an entry or manifest that cannot be read, or an entry that does not
+/// name its own key, is left. Each delete passes `purge_gate` and takes a slot of the shared delete budget; reads are bounded by
+/// [`INDEX_SWEEP_CONCURRENCY`]. Idempotent: a pass cut short leaves the rest for the next one. A listing that fails ends the pass with an error
+/// (nothing is deleted from a listing that is not complete in order).
+async fn reconcile_snapshot_index(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    db_path: &str,
+    grace_period: Duration,
+    budget: &AtomicUsize,
+    dry_run: bool,
+) -> Result<GcStats> {
+    use glidefs_kernels::purge_index::{ManifestState, sweep_orphan};
+    let root = ObjectPath::from(format!("{db_path}/index/snapshots"));
+    let grace = chrono::Duration::from_std(grace_period).unwrap_or(chrono::Duration::MAX);
+    let now = Utc::now();
+    let mut stats = GcStats::default();
+    let mut results = object_store
+        .list(Some(&root))
+        .map(|listed| {
+            let store = Arc::clone(object_store);
+            async move {
+                let meta = listed.map_err(|e| anyhow::anyhow!("failed to list the snapshot index: {e}"))?;
+                let aged = now.signed_duration_since(meta.last_modified) >= grace;
+                let state = snapshot_manifest_state(&store, db_path, &meta.location).await;
+                Ok::<_, anyhow::Error>((meta.location, state, aged))
+            }
+        })
+        .buffer_unordered(INDEX_SWEEP_CONCURRENCY);
+    while let Some(item) = results.next().await {
+        let (path, state, aged) = item?;
+        stats.index_entries_checked += 1;
+        if state == ManifestState::Absent {
+            stats.index_orphans_found += 1;
+        }
+        if !sweep_orphan(state, aged) {
+            continue;
+        }
+        let Some(target) = glidefs_kernels::purge_gate::purge_gate(db_path, path.as_ref()) else {
+            warn!(key = %path, "the snapshot index sweep was refused a key");
+            continue;
+        };
+        if dry_run {
+            info!(key = %path, "DRY RUN: would delete an orphaned snapshot index entry");
+            continue;
+        }
+        if !try_claim_delete_slot(budget) {
+            break;
+        }
+        match object_store.delete(&ObjectPath::from(target.key())).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                stats.index_orphans_deleted += 1;
+                info!(key = %path, "deleted an orphaned snapshot index entry (its manifest is gone)");
+            }
+            Err(e) => warn!(key = %path, error = %e, "failed to delete an orphaned snapshot index entry"),
+        }
+    }
+    Ok(stats)
+}
+
+/// What the store says about the manifest of the snapshot index entry at `entry_path`: [`ManifestState::Unknown`] unless the entry was read, is the
+/// entry its key names, and the manifest's HEAD answered.
+async fn snapshot_manifest_state(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    db_path: &str,
+    entry_path: &ObjectPath,
+) -> glidefs_kernels::purge_index::ManifestState {
+    use crate::block::content_store::StoreHead;
+    use glidefs_kernels::purge_index::ManifestState;
+    let bytes = match object_store.get(entry_path).await {
+        Ok(r) => match r.bytes().await {
+            Ok(b) => b,
+            Err(_) => return ManifestState::Unknown,
+        },
+        // Deleted since the listing (a purge, or another sweep).
+        Err(object_store::Error::NotFound { .. }) => return ManifestState::Present,
+        Err(e) => {
+            warn!(key = %entry_path, error = %e, "cannot read a snapshot index entry; it is left");
+            return ManifestState::Unknown;
+        }
+    };
+    let Ok(entry) = serde_json::from_slice::<crate::block::registry::SnapshotEntry>(&bytes) else {
+        warn!(key = %entry_path, "a snapshot index entry does not parse; it is left");
+        return ManifestState::Unknown;
+    };
+    // The entry must be the one its key names, or its fields say nothing about this key.
+    let key_is_its_own = entry_path.as_ref() == crate::block::registry::snapshot_index_path(db_path, &crate::block::registry::snapshot_id(&entry.volume, entry.sequence)).as_ref();
+    if !key_is_its_own || entry.pool.is_empty() || entry.pool.contains('/') {
+        warn!(key = %entry_path, "a snapshot index entry does not name its own key; it is left");
+        return ManifestState::Unknown;
+    }
+    let cs = ContentStore::new(Arc::clone(object_store), &format!("{db_path}/exports/{}", entry.pool));
+    match cs.head_snapshot_etag(&entry.volume, entry.sequence).await {
+        Ok(StoreHead::Absent) => ManifestState::Absent,
+        Ok(_) => ManifestState::Present,
+        Err(e) => {
+            warn!(key = %entry_path, error = %e, "cannot HEAD a snapshot manifest; its index entry is left");
+            ManifestState::Unknown
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3065,5 +3185,69 @@ mod tests {
         }
         let prefixes = discover_s3_prefixes(&*s3, "db").await.unwrap();
         assert_eq!(prefixes.len(), count);
+    }
+
+    /// The collector sweeps an index entry whose manifest is gone (the old delete order, then a crash: a purge lists manifests, so it never
+    /// finds the entry) and keeps one whose manifest exists, one it cannot read or that does not name its own key, and one inside the grace
+    /// period; a dry run and an empty budget delete nothing; a second pass finds nothing. Red under `mut_sweep_ignores_manifest`,
+    /// `mut_sweep_deletes_unknown` and `mut_sweep_ignores_age`.
+    #[tokio::test]
+    async fn test_the_gc_sweeps_an_orphaned_snapshot_index_entry_and_keeps_a_live_one() {
+        use crate::block::registry::{snapshot_id, snapshot_index_path, SnapshotEntry};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let db = "test";
+        let put = |path: ObjectPath, bytes: Vec<u8>| {
+            let s3 = Arc::clone(&s3);
+            async move { s3.put(&path, bytes.into()).await.unwrap() }
+        };
+        let entry = |volume: &str, sequence: u64| SnapshotEntry {
+            id: snapshot_id(volume, sequence),
+            pool: "pool1".to_string(),
+            volume: volume.to_string(),
+            sequence,
+            label: None,
+            parent: None,
+        };
+        let manifest = |volume: &str, sequence: u64| ObjectPath::from(format!("{db}/exports/pool1/{}", crate::block::manifest::snapshot_s3_key(volume, sequence)));
+        // live@3: entry and manifest. orphan@5: the entry only (its manifest was deleted first).
+        for (volume, sequence, with_manifest) in [("live", 3, true), ("orphan", 5, false)] {
+            put(snapshot_index_path(db, &snapshot_id(volume, sequence)), serde_json::to_vec(&entry(volume, sequence)).unwrap()).await;
+            if with_manifest {
+                put(manifest(volume, sequence), b"manifest".to_vec()).await;
+            }
+        }
+        // An entry that does not parse, and one whose fields name another key (and whose own manifest is absent): neither is read as "absent".
+        put(snapshot_index_path(db, "junk@1"), b"not json".to_vec()).await;
+        put(snapshot_index_path(db, "liar@2"), serde_json::to_vec(&entry("someone", 9)).unwrap()).await;
+        let exists = |path: ObjectPath| {
+            let s3 = Arc::clone(&s3);
+            async move { s3.head(&path).await.is_ok() }
+        };
+        let live = snapshot_index_path(db, "live@3");
+        let orphan = snapshot_index_path(db, "orphan@5");
+        let sweep = |grace: Duration, max: usize, dry_run: bool| {
+            let s3 = Arc::clone(&s3);
+            async move { reconcile_snapshot_index(&s3, db, grace, &AtomicUsize::new(max), dry_run).await.unwrap() }
+        };
+
+        // Inside the grace period nothing goes.
+        let fresh = sweep(Duration::from_secs(3600), 100, false).await;
+        assert_eq!((fresh.index_entries_checked, fresh.index_orphans_found, fresh.index_orphans_deleted), (4, 1, 0));
+        assert!(exists(orphan.clone()).await, "a fresh entry waits out the grace period");
+        // A dry run and an empty budget delete nothing.
+        assert_eq!(sweep(Duration::ZERO, 100, true).await.index_orphans_deleted, 0);
+        assert_eq!(sweep(Duration::ZERO, 0, false).await.index_orphans_deleted, 0);
+        assert!(exists(orphan.clone()).await);
+        // The real pass: the orphan goes; the live, unreadable and mismatched entries and the live manifest stay.
+        let report = sweep(Duration::ZERO, 100, false).await;
+        assert_eq!(report.index_orphans_deleted, 1);
+        assert!(!exists(orphan).await, "the orphaned entry is swept");
+        assert!(exists(live).await, "an entry whose manifest exists is never swept");
+        assert!(exists(manifest("live", 3)).await);
+        assert!(exists(snapshot_index_path(db, "junk@1")).await, "an unreadable entry is left");
+        assert!(exists(snapshot_index_path(db, "liar@2")).await, "an entry that does not name its own key is left");
+        // Idempotent: nothing more to find.
+        let again = sweep(Duration::ZERO, 100, false).await;
+        assert_eq!((again.index_orphans_found, again.index_orphans_deleted), (0, 0));
     }
 }

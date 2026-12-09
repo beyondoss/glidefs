@@ -765,7 +765,7 @@ CRC32 is stored in `crc_map: SparseCrcMap` on `CacheInner` — a lock-free two-l
 | `glidefs init [path]` | Generate a default `glidefs.toml` config file |
 | `glidefs run -c glidefs.toml` | Start the block server (NBD + optional ublk) with HTTP management API |
 | `glidefs bless --image disk.raw --name ubuntu-22.04 --s3-prefix bases -c glidefs.toml` | Convert a raw disk image into a content-addressed base image in S3 |
-| `glidefs gc -c glidefs.toml [--dry-run] [--grace-period 24h] [--max-deletes 100000] [--state-file gc-state.json]` | Delete orphaned packs in S3 |
+| `glidefs gc -c glidefs.toml [--dry-run] [--grace-period 24h] [--max-deletes 100000] [--state-file gc-state.json]` | Delete orphaned packs in S3, and snapshot index entries whose manifest is gone |
 
 ### Bless Pipeline
 
@@ -839,7 +839,7 @@ was throttled by S3 at ~150 creates/s on one node). Only a purge of a name whose
 already gone (the pool is unknown) still lists `index/snapshots/{name}@` (export names cannot
 contain `@`). Purge order is manifest, snapshot manifests with their index entries, the image
 entry, and last the export definition, which is the retry handle: a purge that fails part-way
-leaves it, so the next purge reruns every step. `glidefs gc` does not touch `index/`. A new
+leaves it, so the next purge reruns every step. `glidefs gc` sweeps `index/snapshots/` off every hot path (`reconcile_snapshot_index`): an entry whose manifest the store answers is absent, and which is older than the grace period, is deleted through `purge_gate` under the shared delete budget (`purge_index::sweep_orphan`, proven: never an entry whose manifest exists or could not be read). That reclaims the entries an older delete order stranded (manifest deleted, crash before the entry), which no purge lists. A new
 volume's definition is one `GET` (`resolve_export`) and one create-only `PUT` (`save_new_export`).
 
 Re-attach: a `PUT` for a volume not held locally consults the volume index first; if it
@@ -951,6 +951,7 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 |---------|----------------------|---------|
 | S3 PUT fails during flush | Blocks stay SYNCING in flushing file. Exponential backoff (1s → 30s max). Manifest sync skipped. Checkpoint still runs (prevents WAL growth). | Retry on next checkpoint fire (5s interval, demand-driven) or next flush trigger. Blocks are not lost — WAL + SSD preserve them. |
 | S3 GET fails during read | Guest receives EIO. Block stays NOT_PRESENT. No retry in read path. | Next read attempt retries S3. Circuit breaker opens after 5 consecutive failures → fast-fail for 30s. |
+| A crash between a snapshot manifest's delete and its index entry's (the order before `purge_index`) | The entry `index/snapshots/{volume}@{sequence}.json` outlives its manifest; no purge lists it (a purge finds entries through the manifest listing). `glidefs gc` lists the index prefix, reads each entry (GET) and HEADs its manifest (reads bounded to 8 in flight), and deletes the entry only when the HEAD says absent and the entry is older than `--grace-period`; an entry it cannot read or HEAD, or that does not name its own key, stays and is logged. Counted in the GC report (`Index entries checked`, `Orphan index entries`, `Orphan entries deleted`); `--dry-run` deletes nothing | Run `glidefs gc`; a pass cut short by the delete budget resumes on the next |
 | Manifest PUT fails after pack upload | Packs are orphaned in S3 (uploaded but not referenced). `manifest_pending` flag set. | Retry on next checkpoint fire (5s interval, active while manifest pending). On drain/snapshot: 3 retries with exponential backoff. GC grace period (24h) prevents premature deletion of orphaned packs. |
 | SSD full (>95%) | New-block writes rejected with ENOSPC. Overwrites succeed. At 90%: pressure-flush dirtiest exports every 5s. | Automatic: pressure-flush frees SSD space. Normal mode resumes when utilization drops below 80%. |
 | WAL append fails | Write returns error to guest. Block state changes are not committed. | Guest retries the write. If SSD is the issue, capacity monitor will pressure-flush. |

@@ -15,9 +15,15 @@
 //!   `ManifestOnly` or `Absent` and is still listed or already gone ([`thm_a_purge_cut_short_is_found_again`]); run to the end it is `Absent`
 //!   ([`thm_a_purge_leaves_nothing`]). `mut_purge_manifest_first` (the old delete order) turns the first red.
 //!
+//! * [`sweep_orphan`]: an entry whose manifest an earlier version deleted first (the old `delete_export_snapshot` order, then a crash) is listed
+//!   by no purge. The collector (`glidefs gc`, off every hot path) lists the index prefix and sweeps exactly the entries whose manifest is
+//!   [`ManifestState::Absent`] and which are older than the grace period; an entry whose manifest is present, or whose manifest or entry could not
+//!   be read ([`ManifestState::Unknown`]), is never deleted ([`thm_a_sweep_deletes_only_an_aged_entry_whose_manifest_is_absent`]; liveness: every
+//!   such entry is). `mut_sweep_ignores_manifest` (deletes a live entry), `mut_sweep_deletes_unknown` (deletes on a failed read),
+//!   `mut_sweep_ignores_age` (deletes a fresh entry) turn it red.
+//!
 //! Premises: the manifest listing is complete (`purge_tally` makes a failed listing an incomplete purge); a cut and a purge of one disk are
-//! serialized (the lifecycle gate); an entry for a sequence whose manifest an earlier version deleted first (the old `delete_export_snapshot`
-//! order) and then crashed is not swept: a clean break, accepted (no data predates it).
+//! serialized (the lifecycle gate); a cut writes the manifest before its entry, so an entry without a manifest is never a cut in flight.
 
 use vstd::prelude::*;
 
@@ -48,6 +54,75 @@ pub fn index_to_delete(listed: u64) -> (r: Option<u64>)
         r == Some(listed),
 {
     if listed < u64::MAX { Some(listed + 1) } else { None }
+}
+
+/// What the collector learned about the manifest of an index entry it lists.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum ManifestState {
+    /// The manifest exists.
+    Present,
+    /// The store answered: no such manifest.
+    Absent,
+    /// The entry or the manifest could not be read or does not name its own key: nothing is known.
+    Unknown,
+}
+
+pub open spec fn sweep_spec(m: ManifestState, aged: bool) -> bool {
+    m == ManifestState::Absent && aged
+}
+
+/// Whether the collector deletes an index entry: its manifest is absent and the entry is older than the grace period.
+#[cfg(not(any(feature = "mut_sweep_ignores_manifest", feature = "mut_sweep_deletes_unknown", feature = "mut_sweep_ignores_age")))]
+pub fn sweep_orphan(m: ManifestState, aged: bool) -> (r: bool)
+    ensures
+        r == sweep_spec(m, aged),
+{
+    match m {
+        ManifestState::Absent => aged,
+        _ => false,
+    }
+}
+
+/// Mutation: the manifest is not consulted (a live entry is deleted).
+#[cfg(feature = "mut_sweep_ignores_manifest")]
+pub fn sweep_orphan(m: ManifestState, aged: bool) -> (r: bool)
+    ensures
+        r == sweep_spec(m, aged),
+{
+    aged
+}
+
+/// Mutation: a manifest that could not be read counts as absent.
+#[cfg(all(feature = "mut_sweep_deletes_unknown", not(feature = "mut_sweep_ignores_manifest")))]
+pub fn sweep_orphan(m: ManifestState, aged: bool) -> (r: bool)
+    ensures
+        r == sweep_spec(m, aged),
+{
+    match m {
+        ManifestState::Present => false,
+        _ => aged,
+    }
+}
+
+/// Mutation: a fresh entry is deleted.
+#[cfg(all(feature = "mut_sweep_ignores_age", not(any(feature = "mut_sweep_ignores_manifest", feature = "mut_sweep_deletes_unknown"))))]
+pub fn sweep_orphan(m: ManifestState, aged: bool) -> (r: bool)
+    ensures
+        r == sweep_spec(m, aged),
+{
+    match m {
+        ManifestState::Absent => true,
+        _ => false,
+    }
+}
+
+/// The sweep deletes only an aged entry whose manifest is absent; every such entry is deleted.
+pub proof fn thm_a_sweep_deletes_only_an_aged_entry_whose_manifest_is_absent(m: ManifestState, aged: bool)
+    ensures
+        sweep_spec(m, aged) ==> (m == ManifestState::Absent && aged),
+        (m == ManifestState::Absent && aged) ==> sweep_spec(m, aged),
+        m != ManifestState::Absent ==> !sweep_spec(m, aged),
+{
 }
 
 /// One sequence's store state: which of its two objects exist.
