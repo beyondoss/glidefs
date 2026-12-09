@@ -445,53 +445,84 @@ impl UblkDevice {
 
                 // AddQueue dispatch via blocking sends. Each worker's
                 // mpsc::Sender accepts blocking_send from a sync ctx.
+                //
+                // From the first dispatch on, a worker may host a queue of this device, and a hosted
+                // queue maps the char device and holds an `Arc<UblkDev>`, which the kernel's
+                // `DEL_DEV` waits out (`ublk_ctrl_del_dev`). So every failure below, wherever it
+                // happens, leaves through `rollback`, which removes every dispatched queue before the
+                // `ctrl` drop deletes the device. (Returning with `?` here once left queues hosted
+                // and the delete in the kernel for ever.)
+                let dev_id_i32 = i32::try_from(dev.dev_info.dev_id)
+                    .map_err(|_| anyhow::anyhow!("dev_id overflows i32"))?;
                 let t = std::time::Instant::now();
-                let mut readys = Vec::with_capacity(actual_nr_queues as usize);
+                let mut failure: Option<anyhow::Error> = None;
+                let mut dispatched: Vec<(u16, usize, tokio::sync::oneshot::Receiver<Result<(), String>>)> =
+                    Vec::with_capacity(actual_nr_queues as usize);
                 for qid in 0..actual_nr_queues {
                     let (worker_idx, snap) = &worker_dispatch[qid as usize];
                     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                    snap.inbox
+                    if snap
+                        .inbox
                         .blocking_send(super::worker_pool::WorkerMsg::AddQueue {
                             dev: Arc::clone(&dev),
                             handler: Arc::clone(&handler_for_workers),
                             qid,
                             ready: ready_tx,
                         })
-                        .map_err(|_| anyhow::anyhow!("worker {worker_idx} channel closed"))?;
+                        .is_err()
+                    {
+                        failure = Some(anyhow::anyhow!("worker {worker_idx} channel closed"));
+                        break;
+                    }
                     super::device::signal_eventfd(snap.eventfd.fd());
-                    readys.push((*worker_idx, ready_rx));
+                    dispatched.push((qid, *worker_idx, ready_rx));
                 }
                 timings.addqueue_send_us = t.elapsed().as_micros();
 
-                for (qid_, (worker_idx, ready_rx)) in readys.into_iter().enumerate() {
+                // Every dispatched queue is answered (placed, or refused), and every answer is read:
+                // a refusal does not stop the loop, because the queues after it are hosted all the same.
+                let mut dispatched_qids: Vec<u16> = Vec::with_capacity(dispatched.len());
+                for (qid_, worker_idx, ready_rx) in dispatched {
                     let t_recv = std::time::Instant::now();
-                    let result = ready_rx
-                        .blocking_recv()
-                        .map_err(|_| anyhow::anyhow!("worker {worker_idx} dropped ready sender"))?;
+                    let result = ready_rx.blocking_recv();
                     timings.ready_recv_us += t_recv.elapsed().as_micros();
-                    result
-                        .map_err(|s| anyhow::anyhow!("worker {worker_idx} AddQueue failed: {s}"))?;
-                    // `configure_queue` records the queue's owner thread
-                    // tid and, on the last queue, calls `build_json` —
-                    // which is what populates `/run/ublksrvd/{dev_id}.json`
-                    // with `target_data.export_name`. Without it the next
-                    // daemon's recover_quiesced_devices can't identify
-                    // which export each kernel device belongs to.
-                    //
-                    // We pass `0` as the tid because under the worker-
-                    // pool model many queues share one worker thread —
-                    // there's no meaningful 1:1 mapping. The tid is only
-                    // used for diagnostics; recovery doesn't depend on it.
-                    let t_cfg = std::time::Instant::now();
-                    let _ = ctrl.configure_queue(&dev, qid_ as u16, 0);
-                    let cfg_us = t_cfg.elapsed().as_micros();
-                    // The last configure_queue triggers build_json (one
-                    // ioctl per qid for queue_affinity) — track it
-                    // separately so we can see if it dominates.
-                    if (qid_ as u16) + 1 == actual_nr_queues {
-                        timings.configure_queue_last_us = cfg_us;
-                    } else {
-                        timings.configure_queue_us += cfg_us;
+                    dispatched_qids.push(qid_);
+                    match result {
+                        Err(_) => {
+                            failure.get_or_insert_with(|| {
+                                anyhow::anyhow!("worker {worker_idx} dropped ready sender")
+                            });
+                        }
+                        Ok(Err(s)) => {
+                            failure.get_or_insert_with(|| {
+                                anyhow::anyhow!("worker {worker_idx} AddQueue failed: {s}")
+                            });
+                        }
+                        Ok(Ok(())) if failure.is_none() => {
+                            // `configure_queue` records the queue's owner thread
+                            // tid and, on the last queue, calls `build_json` —
+                            // which is what populates `/run/ublksrvd/{dev_id}.json`
+                            // with `target_data.export_name`. Without it the next
+                            // daemon's recover_quiesced_devices can't identify
+                            // which export each kernel device belongs to.
+                            //
+                            // We pass `0` as the tid because under the worker-
+                            // pool model many queues share one worker thread —
+                            // there's no meaningful 1:1 mapping. The tid is only
+                            // used for diagnostics; recovery doesn't depend on it.
+                            let t_cfg = std::time::Instant::now();
+                            let _ = ctrl.configure_queue(&dev, qid_, 0);
+                            let cfg_us = t_cfg.elapsed().as_micros();
+                            // The last configure_queue triggers build_json (one
+                            // ioctl per qid for queue_affinity) — track it
+                            // separately so we can see if it dominates.
+                            if (qid_) + 1 == actual_nr_queues {
+                                timings.configure_queue_last_us = cfg_us;
+                            } else {
+                                timings.configure_queue_us += cfg_us;
+                            }
+                        }
+                        Ok(Ok(())) => {}
                     }
                 }
 
@@ -499,9 +530,18 @@ impl UblkDevice {
                 // END_USER_RECOVERY for the recovery path; ublk-core's
                 // start_dev() picks based on device state).
                 let t = std::time::Instant::now();
-                ctrl.start_dev(&dev)
-                    .map_err(|e| anyhow::anyhow!("start_dev failed: {e:?}"))?;
+                if failure.is_none()
+                    && let Err(e) = ctrl.start_dev(&dev)
+                {
+                    failure = Some(anyhow::anyhow!("start_dev failed: {e:?}"));
+                }
                 timings.start_dev_us = t.elapsed().as_micros();
+
+                if let Some(e) = failure {
+                    rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids);
+                    // `ctrl` drops on return and deletes the device: nothing hosts it any more.
+                    return Err(e);
+                }
 
                 let dev_id = i32::try_from(ctrl.dev_info().dev_id)
                     .map_err(|_| anyhow::anyhow!("dev_id overflows i32"))?;
@@ -693,6 +733,8 @@ impl UblkDevice {
         // have reported done, we explicitly drop `_dev` for (c), then
         // call `del_dev` on a blocking thread for (d).
         use futures::stream::{FuturesUnordered, StreamExt};
+        let dispatched = worker_handles.len() as u64;
+        let mut removed: u64 = 0;
         let mut remove_acks = FuturesUnordered::new();
         for (qid, handle) in worker_handles.iter().enumerate() {
             let key = super::worker_pool::QueueKey {
@@ -701,20 +743,22 @@ impl UblkDevice {
             };
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let msg = super::worker_pool::WorkerMsg::RemoveQueue { key, done: done_tx };
-            match handle.inbox.try_send(msg) {
+            // Await room in the inbox: a removal that is dropped because the inbox is full leaves the
+            // worker's `hosted` Rc (and its mapping of the char device) alive for ever, and `DEL_DEV`
+            // then waits in the kernel for ever (`ublk_ctrl_del_dev`). A closed inbox means the worker
+            // thread is gone with its ring, so its queue is already removed.
+            match handle.inbox.send(msg).await {
                 Ok(()) => {
                     signal_eventfd(handle.eventfd.fd());
                     remove_acks.push(done_rx);
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!(dev_id, qid, "worker inbox full during unregister");
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(_) => {
                     tracing::warn!(
                         dev_id,
                         qid,
-                        "worker inbox closed during unregister (worker thread exited?)"
+                        "worker inbox closed during unregister (worker thread exited)"
                     );
+                    removed += 1;
                 }
             }
         }
@@ -729,12 +773,20 @@ impl UblkDevice {
         });
 
         // Await (b) acks + (a). Either alone is insufficient.
-        while remove_acks.next().await.is_some() {}
+        // An ack, or a worker that dropped its sender because it exited, both mean the queue is gone.
+        while remove_acks.next().await.is_some() {
+            removed += 1;
+        }
         let t_acks = t0.elapsed();
         kill_handle
             .await?
             .map_err(|e| anyhow::anyhow!("ublk kill_dev failed: {}", e))?;
         let t_kill = t0.elapsed();
+        // The kernel delete waits for every queue's mapping; it never runs ahead of the removals.
+        anyhow::ensure!(
+            glidefs_kernels::ublk_admit_kernel::del_may_run(dispatched, removed),
+            "ublk device {dev_id}: {removed} of {dispatched} queues removed; the delete would wait for ever"
+        );
 
         // (c) Drop the daemon's last `Arc<UblkDev>` so the kernel cdev
         //     fd is `close()`d before we ask the kernel to remove it.
@@ -876,6 +928,67 @@ impl Drop for EventFd {
         unsafe {
             libc::close(self.0);
         }
+    }
+}
+
+/// Undo a registration that failed after its queues were handed to workers: remove every dispatched queue (the worker drops its `Rc<UblkQueue>`
+/// once `STOP_DEV` has aborted the queue's FETCHes), close the daemon's own `Arc<UblkDev>`, and only then let the caller's `ctrl` drop delete the
+/// kernel device. `ublk_admit_kernel::del_may_run` is the gate: the kernel's `DEL_DEV` waits for the char device's last file and mapping, so a delete
+/// ahead of the removals waits for ever (and the device and its queue slots stay held).
+///
+/// Runs on the ctrl thread (`CTRL_URING` is thread local). Waits for the workers' acks; they answer within a worker tick.
+fn rollback(
+    ctrl: &UblkCtrl,
+    dev: Arc<UblkDev>,
+    dev_id: i32,
+    dispatch: &[(usize, super::worker_pool::WorkerHandleSnapshot)],
+    dispatched_qids: &[u16],
+) {
+    let dispatched = dispatched_qids.len() as u64;
+    let mut removed: u64 = 0;
+    let mut pending = Vec::with_capacity(dispatched_qids.len());
+    for &qid in dispatched_qids {
+        let snap = &dispatch[qid as usize].1;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let key = super::worker_pool::QueueKey { dev_id, qid };
+        // Blocking send: waits for room (a dropped removal is a queue that stays hosted). A closed inbox is a worker gone with its ring.
+        match snap.inbox.blocking_send(super::worker_pool::WorkerMsg::RemoveQueue { key, done: done_tx }) {
+            Ok(()) => {
+                signal_eventfd(snap.eventfd.fd());
+                pending.push(done_rx);
+            }
+            Err(_) => removed += 1,
+        }
+    }
+    // STOP_DEV aborts the queues' pending FETCHes, which is what lets each worker finish dropping its queue. On a device that never started it
+    // only cancels (`ublk_stop_dev` returns early for a device that is DEAD).
+    if let Err(e) = ctrl.kill_dev() {
+        tracing::error!(dev_id, error = ?e, "ublk rollback: STOP_DEV failed; the device is left for the startup orphan scan, not deleted");
+        ctrl.disarm_drop();
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut last_warn = t0;
+    while !pending.is_empty() {
+        pending.retain_mut(|rx| {
+            let gone = !matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+            removed += u64::from(gone);
+            !gone
+        });
+        if pending.is_empty() {
+            break;
+        }
+        if last_warn.elapsed() >= std::time::Duration::from_secs(5) {
+            tracing::warn!(dev_id, waiting = pending.len(), waited_s = t0.elapsed().as_secs(), "ublk rollback: waiting for workers to remove queues");
+            last_warn = std::time::Instant::now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    // The daemon's own cdev fd closes here, before the delete.
+    drop(dev);
+    if !glidefs_kernels::ublk_admit_kernel::del_may_run(dispatched, removed) {
+        tracing::error!(dev_id, removed, dispatched, "ublk rollback: queues still hosted; the device is not deleted");
+        ctrl.disarm_drop();
     }
 }
 

@@ -254,6 +254,9 @@ mut_flush_unwritten = []
 mut_writer_stops_early = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
+# ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
+mut_admit_ignores_need = []
+mut_del_before_removed = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 

@@ -201,9 +201,15 @@ impl UblkServer {
         }
     }
 
-    /// Devices currently registered.
+    /// Devices that hold the server's capacity: those registered, and on the zero-copy transport those still being torn down, whose queues keep
+    /// their slots until the queues end. A node that read only the registered count would admit creates the pool cannot place.
     pub fn device_count(&self) -> usize {
-        self.devices.len()
+        if self.features.zero_copy {
+            let queues = usize::from(self.nr_queues.max(1));
+            self.devices.len().max(self.pool.zc_queues_in_use().div_ceil(queues))
+        } else {
+            self.devices.len()
+        }
     }
 
     /// Set the cache directory for persisting device ID mappings.
@@ -310,6 +316,21 @@ impl UblkServer {
             && self.devices.len() >= capacity
         {
             return Err(DeviceCapacity { devices: self.devices.len(), capacity }.into());
+        }
+        // Slots, not the device list: a device taken for removal leaves the list at once but its queues hold their slots until they end, and a
+        // device admitted past the pool is refused at its last queue with the earlier ones hosted. Refused here, no kernel device exists.
+        if self.features.zero_copy
+            && !glidefs_kernels::ublk_admit_kernel::admit(
+                self.pool.zc_queues_in_use() as u64,
+                u64::from(self.nr_queues.max(1)),
+                self.pool.zc_queue_capacity() as u64,
+            )
+        {
+            return Err(DeviceCapacity {
+                devices: self.device_count(),
+                capacity: self.device_capacity().unwrap_or(self.devices.len()),
+            }
+            .into());
         }
 
         if self.startup_ids.is_none() {

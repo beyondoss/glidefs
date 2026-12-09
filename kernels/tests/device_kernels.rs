@@ -143,3 +143,24 @@ fn dm2_the_writer_writes_while_the_newest_change_is_past_the_last_write() {
     assert!(!needs_write(3, 3));
     assert!(!needs_write(0, 0));
 }
+
+#[test]
+fn ua1_a_device_is_admitted_only_when_all_its_queues_fit() {
+    use glidefs_kernels::ublk_admit_kernel::admit;
+    assert!(admit(0, 4, 8192));
+    assert!(admit(8188, 4, 8192), "the last device fits exactly");
+    assert!(!admit(8189, 4, 8192), "one slot free is not four");
+    assert!(!admit(8192, 4, 8192));
+    assert!(!admit(0, 4, 3), "a device larger than the pool never fits");
+    assert!(!admit(u64::MAX, 4, 8192));
+}
+
+#[test]
+fn ua2_a_delete_waits_for_every_dispatched_queue() {
+    use glidefs_kernels::ublk_admit_kernel::del_may_run;
+    assert!(!del_may_run(4, 0));
+    assert!(!del_may_run(4, 1), "one of four removed: the kernel would wait for the other three");
+    assert!(!del_may_run(4, 3));
+    assert!(del_may_run(4, 4));
+    assert!(del_may_run(0, 0), "nothing dispatched, nothing to wait for");
+}

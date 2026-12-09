@@ -41,4 +41,5 @@ pub mod snapshot_put;
 pub mod store_probe;
 pub mod write_guard;
 pub mod write_order;
+pub mod ublk_admit_kernel;
 pub mod ublk_ctrl_kernel;

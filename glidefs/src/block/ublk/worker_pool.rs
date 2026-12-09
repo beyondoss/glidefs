@@ -366,6 +366,11 @@ impl WorkerPool {
         self.zc.queue_capacity()
     }
 
+    /// Zero-copy queue slots in use (see `ZcPool::queues_in_use`).
+    pub(super) fn zc_queues_in_use(&self) -> usize {
+        self.zc.queues_in_use()
+    }
+
     pub(super) fn num_workers(&self) -> usize {
         self.nodes.iter().map(|n| n.len()).sum()
     }
@@ -1646,5 +1651,50 @@ mod tests {
         tokio::task::spawn_blocking(move || ctrl_thread.join().unwrap())
             .await
             .unwrap();
+    }
+
+    /// A registration whose last queue is refused (the pool has room for 6 of a device's 4+4 queues) must fail and delete its device, not leave
+    /// the queues it did place hosted with `DEL_DEV` waiting in the kernel for ever. Real ZC kernel and root only (skipped otherwise).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_registration_that_cannot_place_its_last_queue_deletes_its_device() {
+        let features = crate::block::ublk::device::detect_features();
+        if !std::path::Path::new("/dev/ublk-control").exists()
+            || unsafe { libc::geteuid() } != 0
+            || !features.zero_copy
+        {
+            eprintln!("skip: needs root, /dev/ublk-control and a zero-copy kernel");
+            return;
+        }
+        let devs = || std::fs::read_dir("/dev").unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("ublkc")).count();
+        let before = devs();
+        let pool = WorkerPool::new_with_zc_limit(1, single_node_topo(), 6).expect("spawn pool");
+        let (handler, _tmp) = crate::block::handler::tests::test_handler().await;
+        let handler = Arc::new(handler);
+        let first = crate::block::ublk::device::UblkDevice::register(
+            Arc::clone(&handler), 4, "fits".into(), &features, None, None, &pool,
+        )
+        .await
+        .expect("the first device fits");
+        assert_eq!(pool.zc_queues_in_use(), 4);
+        // A hang here is the bug: the rollback must return.
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            crate::block::ublk::device::UblkDevice::register(
+                Arc::clone(&handler), 4, "does-not-fit".into(), &features, None, None, &pool,
+            ),
+        )
+        .await
+        .expect("the failed registration returned (its delete did not wait for ever)");
+        assert!(second.is_err(), "two queues are not four");
+        assert_eq!(devs(), before + 1, "the failed device is deleted, the first one stays");
+        // Its slots come back once the aborted queues end.
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while pool.zc_queues_in_use() != 4 && Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pool.zc_queues_in_use(), 4, "the failed device gives its slots back");
+        first.unregister().await.expect("the first device deletes");
+        assert_eq!(devs(), before);
+        pool.shutdown().await.expect("shutdown");
     }
 }
