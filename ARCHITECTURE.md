@@ -829,13 +829,18 @@ into GlideFS. Lineage (`ExportConfig::source`, and a snapshot entry's `parent`) 
 `from` ref so GlideFS, not the caller, owns the parent/child graph.
 
 **Snapshot index lifetime.** The entry is read once, by `resolve_source()`, when a fork is
-created; a running child never consults it. It is deleted with its snapshot
-(`delete_export_snapshot`) and, on `remove_export(purge=true)`, by prefix
-`index/snapshots/{name}@` (export names cannot contain `@`, so the prefix names one volume).
-Purge order is manifest, snapshot manifests, index entries, and last the export definition,
-which is the retry handle: a purge that fails part-way leaves it, so the next purge reruns
-every step. Index entries are keyed by name alone, so they are swept even when the
-definition is already gone. `glidefs gc` does not touch `index/`.
+created; a running child never consults it. An entry exists only while its snapshot manifest
+does: a cut writes the manifest, then the entry; a delete (`delete_export_snapshot`) and a purge
+delete the entry, then the manifest (`purge_index`, proven: no crash point strands an entry
+without a manifest). `remove_export(purge=true)` therefore finds a volume's entries through the
+`snapshots/{name}/` listing `delete_all_snapshots` already makes, one entry per listed sequence
+(`purge_index::index_to_delete`), and never LISTs the shared `index/snapshots/` prefix (that LIST
+was throttled by S3 at ~150 creates/s on one node). Only a purge of a name whose definition is
+already gone (the pool is unknown) still lists `index/snapshots/{name}@` (export names cannot
+contain `@`). Purge order is manifest, snapshot manifests with their index entries, the image
+entry, and last the export definition, which is the retry handle: a purge that fails part-way
+leaves it, so the next purge reruns every step. `glidefs gc` does not touch `index/`. A new
+volume's definition is one `GET` (`resolve_export`) and one create-only `PUT` (`save_new_export`).
 
 Re-attach: a `PUT` for a volume not held locally consults the volume index first; if it
 exists, GlideFS adopts the persisted pool + geometry and attaches the real data instead of
