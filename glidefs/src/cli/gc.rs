@@ -268,6 +268,12 @@ pub async fn run_gc(
     )?;
     let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
         std::sync::Arc::from(object_store);
+    let index_delete = crate::parse_object_store::s3_conditional_delete(
+        &url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
     let db_path = path_from_url.to_string();
 
     if let Some(base) = abandon_bless {
@@ -286,6 +292,7 @@ pub async fn run_gc(
         grace_period,
         max_deletes,
         dry_run,
+        index_delete.as_ref(),
     )
     .await?;
 
@@ -336,6 +343,7 @@ async fn gc_orchestrate(
     grace_period: Duration,
     max_deletes: usize,
     dry_run: bool,
+    index_delete: Option<&crate::parse_object_store::S3Delete>,
 ) -> Result<GcStats> {
     let prefixes = discover_s3_prefixes(&**object_store, db_path).await?;
     info!(count = prefixes.len(), "discovered S3 prefixes");
@@ -372,7 +380,7 @@ async fn gc_orchestrate(
     stats.merge(layer_stats);
 
     // Sweep the snapshot index entries whose manifest is gone (see `reconcile_snapshot_index`).
-    stats.merge(reconcile_snapshot_index(object_store, db_path, grace_period, &budget, dry_run).await?);
+    stats.merge(reconcile_snapshot_index(object_store, db_path, grace_period, &budget, dry_run, index_delete).await?);
 
     Ok(stats)
 }
@@ -393,6 +401,7 @@ async fn reconcile_snapshot_index(
     grace_period: Duration,
     budget: &AtomicUsize,
     dry_run: bool,
+    index_delete: Option<&crate::parse_object_store::S3Delete>,
 ) -> Result<GcStats> {
     use glidefs_kernels::purge_index::{ManifestState, sweep_orphan};
     let root = ObjectPath::from(format!("{db_path}/index/snapshots"));
@@ -437,7 +446,7 @@ async fn reconcile_snapshot_index(
             warn!(key = %path, "the snapshot index entry's version is unknown; it is left");
             continue;
         };
-        match delete_entry_if_unchanged(object_store, &ObjectPath::from(target.key()), &read_etag).await {
+        match delete_index_entry(object_store, index_delete, &ObjectPath::from(target.key()), &read_etag).await {
             Ok(false) => info!(key = %path, "a snapshot index entry changed since it was read; it is left"),
             Ok(true) => {
                 stats.index_orphans_deleted += 1;
@@ -449,17 +458,36 @@ async fn reconcile_snapshot_index(
     Ok(stats)
 }
 
-/// Delete `key` only if its version is still `read_etag` (the one the sweep decided on): `Ok(false)` is an entry replaced since, `Ok(true)` one
-/// deleted or already gone. `object_store` has no conditional delete (0.12), so the version is checked by a HEAD right before the DELETE, which
-/// leaves one round trip in which a cut's write of the same key (a recreated volume reaching the same sequence) can still land and be
-/// deleted; the cut's retry writes the entry again (an owned cut is idempotent and always listed by its owner).
-async fn delete_entry_if_unchanged(
+/// Delete `key` only if its version is still `read_etag` (the one the sweep decided on): `Ok(false)` is an entry replaced since (a 412), `Ok(true)`
+/// one deleted or already gone. The condition is the store's own: S3's `DeleteObject` with `If-Match` (`S3Delete`), because a volume name that is
+/// purged and created again restarts its snapshot sequences, so a cut can write this very key after the read. A store with no conditional
+/// DELETE fails closed: the entry is left (the next pass sees it again).
+async fn delete_index_entry(
+    _object_store: &Arc<dyn object_store::ObjectStore>,
+    index_delete: Option<&crate::parse_object_store::S3Delete>,
+    key: &ObjectPath,
+    read_etag: &str,
+) -> Result<bool, String> {
+    if let Some(d) = index_delete {
+        return d.delete_if_match(key, read_etag).await;
+    }
+    #[cfg(test)]
+    {
+        // An in-memory store has no concurrent writer: a HEAD then the DELETE is exact there.
+        return head_then_delete(_object_store, key, read_etag).await.map_err(|e| e.to_string());
+    }
+    #[cfg(not(test))]
+    Err("this store has no conditional DELETE".into())
+}
+
+#[cfg(test)]
+async fn head_then_delete(
     object_store: &Arc<dyn object_store::ObjectStore>,
     key: &ObjectPath,
     read_etag: &str,
 ) -> Result<bool, object_store::Error> {
     match object_store.head(key).await {
-        Ok(meta) if cfg!(feature = "mut_sweep_ignores_version") || meta.e_tag.as_deref() == Some(read_etag) => {}
+        Ok(meta) if meta.e_tag.as_deref() == Some(read_etag) => {}
         Ok(_) => return Ok(false),
         Err(object_store::Error::NotFound { .. }) => return Ok(true),
         Err(e) => return Err(e),
@@ -1519,7 +1547,7 @@ impl GcTestReport {
 #[cfg(test)]
 mod tests {
     /// The sweep's delete spares an entry written again since it was read (a recreated volume's cut reaching the same sequence), and
-    /// removes one that is unchanged. Red under `mut_sweep_ignores_version`.
+    /// removes one that is unchanged (the in-memory stand-in for the conditional DELETE).
     #[tokio::test]
     async fn the_index_sweep_never_deletes_an_entry_written_since_it_was_read() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -1527,10 +1555,10 @@ mod tests {
         store.put(&key, bytes::Bytes::from_static(b"old").into()).await.unwrap();
         let read = store.get(&key).await.unwrap().meta.e_tag.clone().unwrap();
         store.put(&key, bytes::Bytes::from_static(b"fresh").into()).await.unwrap();
-        assert!(!delete_entry_if_unchanged(&store, &key, &read).await.unwrap(), "a replaced entry is left");
+        assert!(!head_then_delete(&store, &key, &read).await.unwrap(), "a replaced entry is left");
         assert!(store.get(&key).await.is_ok(), "the fresh entry survives");
         let now = store.head(&key).await.unwrap().e_tag.unwrap();
-        assert!(delete_entry_if_unchanged(&store, &key, &now).await.unwrap());
+        assert!(head_then_delete(&store, &key, &now).await.unwrap());
         assert!(matches!(store.get(&key).await, Err(object_store::Error::NotFound { .. })), "an unchanged orphan is deleted");
     }
 
@@ -3078,6 +3106,7 @@ mod tests {
             Duration::ZERO, // zero grace → eligible immediately
             2,              // global budget across all 3 prefixes
             false,
+            None,
         )
         .await
         .unwrap();
@@ -3274,7 +3303,7 @@ mod tests {
         let orphan = snapshot_index_path(db, "orphan@5");
         let sweep = |grace: Duration, max: usize, dry_run: bool| {
             let s3 = Arc::clone(&s3);
-            async move { reconcile_snapshot_index(&s3, db, grace, &AtomicUsize::new(max), dry_run).await.unwrap() }
+            async move { reconcile_snapshot_index(&s3, db, grace, &AtomicUsize::new(max), dry_run, None).await.unwrap() }
         };
 
         // Inside the grace period nothing goes.

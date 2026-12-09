@@ -44,6 +44,7 @@ use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
@@ -216,18 +217,7 @@ where
     let store: Box<dyn ObjectStore> = match scheme {
         ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()),
         ObjectStoreScheme::Memory => Box::new(InMemory::new()),
-        ObjectStoreScheme::AmazonS3 => {
-            let builder = options.into_iter().fold(
-                object_store::aws::AmazonS3Builder::new()
-                    .with_url(url.to_string())
-                    .with_client_options(client_options),
-                |builder, (key, value)| match key.as_ref().parse() {
-                    Ok(k) => builder.with_config(k, value),
-                    Err(_) => builder,
-                },
-            );
-            Box::new(builder.build()?)
-        }
+        ObjectStoreScheme::AmazonS3 => Box::new(aws_builder(url, options, client_options).build()?),
         ObjectStoreScheme::GoogleCloudStorage => {
             let builder = options.into_iter().fold(
                 object_store::gcp::GoogleCloudStorageBuilder::new()
@@ -261,6 +251,108 @@ where
     };
 
     Ok((store, path))
+}
+
+fn aws_builder<I, K, V>(url: &Url, options: I, client_options: ClientOptions) -> object_store::aws::AmazonS3Builder
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    options.into_iter().fold(
+        object_store::aws::AmazonS3Builder::new().with_url(url.to_string()).with_client_options(client_options),
+        |builder, (key, value)| match key.as_ref().parse() {
+            Ok(k) => builder.with_config(k, value),
+            Err(_) => builder,
+        },
+    )
+}
+
+/// The conditional DELETE for the S3 store `parse_url_opts` builds from the same arguments: `None` for any other scheme, which has none.
+pub fn s3_conditional_delete<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+) -> Result<Option<S3Delete>, object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    let (scheme, _) = ObjectStoreScheme::parse(url)?;
+    if !matches!(scheme, ObjectStoreScheme::AmazonS3) {
+        return Ok(None);
+    }
+    let client_options = ClientOptions::default()
+        .with_connect_timeout(connect_timeout.unwrap_or(Duration::from_secs(10)))
+        .with_timeout(request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
+    let builder = aws_builder(url, options, client_options);
+    let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
+    Ok(Some(S3Delete::new(Arc::new(builder.build()?), region)))
+}
+
+/// DeleteObject conditioned by `If-Match`, which `object_store` (0.12) has no call for (the same as instd's `state_backup::S3Delete`, which can
+/// move here later). The object's URL is the one the store itself would sign (its endpoint, bucket and addressing style, asked of
+/// `Signer::signed_url` with the query dropped), the request is signed with the credentials the store holds (`AwsAuthorizer`, the signer its
+/// own requests go through) and sent over reqwest. `Ok(false)` is a 412, a newer writer: the object is left to them; a 404 is gone.
+#[derive(Clone)]
+pub struct S3Delete {
+    store: Arc<object_store::aws::AmazonS3>,
+    region: String,
+    http: reqwest::Client,
+}
+
+impl S3Delete {
+    /// `region` is the one the store was built with (`us-east-1` when it names none).
+    pub fn new(store: Arc<object_store::aws::AmazonS3>, region: Option<String>) -> Self {
+        Self { store, region: region.unwrap_or_else(|| "us-east-1".into()), http: reqwest::Client::new() }
+    }
+
+    /// The signed request: `DELETE <url>` with `If-Match: <etag>`.
+    pub fn request(
+        &self,
+        url: &Url,
+        etag: &str,
+        credential: &object_store::aws::AwsCredential,
+    ) -> Result<object_store::client::HttpRequest, String> {
+        let mut req = object_store::client::HttpRequest::new(object_store::client::HttpRequestBody::empty());
+        *req.method_mut() = http::Method::DELETE;
+        *req.uri_mut() = url.as_str().parse().map_err(|e: http::uri::InvalidUri| e.to_string())?;
+        // Mutation: the version is not asked for, so the delete is unconditional.
+        if !cfg!(feature = "mut_sweep_ignores_version") {
+            req.headers_mut().insert(http::header::IF_MATCH, http::HeaderValue::from_str(etag).map_err(|e| e.to_string())?);
+        }
+        object_store::aws::AwsAuthorizer::new(credential, "s3", &self.region).authorize(&mut req, None);
+        Ok(req)
+    }
+
+    async fn object_url(&self, key: &Path) -> Result<Url, String> {
+        use object_store::signer::Signer;
+        let mut url = self.store.signed_url(http::Method::GET, key, Duration::from_secs(60)).await.map_err(|e| e.to_string())?;
+        url.set_query(None);
+        Ok(url)
+    }
+
+    /// Delete `key` only if it is still at `etag`: `Ok(true)` removed or already gone, `Ok(false)` replaced since.
+    pub async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
+        use object_store::CredentialProvider;
+        let credential = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
+        let req = self.request(&self.object_url(key).await?, etag, &credential)?;
+        let (parts, _) = req.into_parts();
+        let resp = self
+            .http
+            .request(parts.method, parts.uri.to_string())
+            .headers(parts.headers)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        match resp.status().as_u16() {
+            200 | 204 | 404 => Ok(true),
+            412 => Ok(false),
+            s => Err(format!("conditional DELETE returned {s}")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -529,5 +621,111 @@ mod slack_tests {
         let (declared, received, end) = tokio::time::timeout(Duration::from_secs(30), server).await.expect("the store saw the connection").unwrap();
         assert!(end, "the client closed the connection");
         assert!(received < declared, "the client stopped sending: {received} of {declared} bytes arrived");
+    }
+
+    /// A fake S3 holding one object: `DELETE` with `If-Match` answers 412 unless it names the object's current ETag (and leaves it), 204
+    /// when it does (the object is removed), 404 when gone; with no `If-Match` it deletes (as S3 does). Records what it was asked.
+    mod fake_s3 {
+        use std::sync::{Arc, Mutex};
+        pub struct Fake {
+            pub etag: Mutex<Option<String>>,
+            pub asked: Mutex<Vec<Option<String>>>,
+        }
+        pub async fn serve(fake: Arc<Fake>) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else { return };
+                    let fake = Arc::clone(&fake);
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let fake = Arc::clone(&fake);
+                            async move {
+                                let want = req.headers().get("if-match").map(|v| v.to_str().unwrap().to_string());
+                                fake.asked.lock().unwrap().push(want.clone());
+                                let mut cur = fake.etag.lock().unwrap();
+                                let status = match (&*cur, want) {
+                                    (None, _) => 404,
+                                    (Some(c), Some(w)) if *c != w => 412,
+                                    _ => {
+                                        *cur = None;
+                                        204
+                                    }
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder().status(status).body(http_body_util::Empty::<bytes::Bytes>::new()).unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(sock), svc)
+                            .await;
+                    });
+                }
+            });
+            addr
+        }
+    }
+
+    fn s3_at(endpoint: &str) -> S3Delete {
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_region("eu-west-1")
+            .with_bucket_name("bk")
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .with_access_key_id("AKIDEXAMPLE")
+            .with_secret_access_key("secret")
+            .build()
+            .unwrap();
+        S3Delete::new(Arc::new(store), Some("eu-west-1".into()))
+    }
+
+    /// The conditional DELETE leaves an object a newer writer replaced (412) and removes the one at the version it read; a gone object is
+    /// a finished delete. Red under `mut_sweep_ignores_version`, which sends no `If-Match`.
+    #[tokio::test]
+    async fn the_conditional_delete_leaves_a_replaced_object() {
+        let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default() });
+        let addr = fake_s3::serve(Arc::clone(&fake)).await;
+        let d = s3_at(&format!("http://{addr}"));
+        let key = Path::from("index/snapshots/vol@1.json");
+        assert!(!d.delete_if_match(&key, "\"v1\"").await.unwrap(), "a stale version is a newer writer's object");
+        assert_eq!(fake.etag.lock().unwrap().as_deref(), Some("\"v2\""), "the replacement survives");
+        assert!(d.delete_if_match(&key, "\"v2\"").await.unwrap());
+        assert!(fake.etag.lock().unwrap().is_none(), "the current version is removed");
+        assert!(d.delete_if_match(&key, "\"v2\"").await.unwrap(), "a repeat finds it gone");
+        assert!(fake.asked.lock().unwrap().iter().all(|h| h.is_some()), "every DELETE carried If-Match");
+    }
+
+    /// The signed request carries `If-Match` as a signed header on the key's URL.
+    #[tokio::test]
+    async fn the_s3_delete_signs_if_match() {
+        let d = s3_at("http://127.0.0.1:1");
+        let cred = object_store::aws::AwsCredential { key_id: "AKIDEXAMPLE".into(), secret_key: "secret".into(), token: None };
+        let url = d.object_url(&Path::from("a/b")).await.unwrap();
+        let req = d.request(&url, "\"abc\"", &cred).unwrap();
+        assert_eq!(req.method(), http::Method::DELETE);
+        assert_eq!(req.headers().get("if-match").unwrap(), "\"abc\"");
+        assert!(req.headers().get("authorization").unwrap().to_str().unwrap().contains("if-match"));
+    }
+
+    /// Against real S3 (`BEYOND_S3_TEST_BUCKET`, ambient AWS credentials; a live test outside the gate, run with `-- --ignored`): a delete at a
+    /// stale ETag is refused and leaves the object, and at the current one removes it.
+    #[tokio::test]
+    #[ignore = "live: needs a real S3 bucket (BEYOND_S3_TEST_BUCKET)"]
+    async fn if_match_delete_against_real_s3() {
+        use object_store::{ObjectStore, PutMode, PutOptions};
+        let bucket = std::env::var("BEYOND_S3_TEST_BUCKET").expect("BEYOND_S3_TEST_BUCKET");
+        let url: Url = format!("s3://{bucket}/glidefs-cond-delete").parse().unwrap();
+        let (store, base) = parse_url_opts(&url, std::iter::empty::<(String, String)>(), None, None).unwrap();
+        let d = s3_conditional_delete(&url, std::iter::empty::<(String, String)>(), None, None).unwrap().expect("an S3 url");
+        let key = base.child("probe");
+        let first = store.put_opts(&key, "one".into(), PutOptions { mode: PutMode::Overwrite, ..Default::default() }).await.unwrap().e_tag.unwrap();
+        let second = store.put_opts(&key, "two".into(), PutOptions { mode: PutMode::Overwrite, ..Default::default() }).await.unwrap().e_tag.unwrap();
+        assert_ne!(first, second);
+        assert!(!d.delete_if_match(&key, &first).await.unwrap(), "the 412");
+        assert!(store.get(&key).await.is_ok(), "the object is still there");
+        assert!(d.delete_if_match(&key, &second).await.unwrap());
+        assert!(matches!(store.get(&key).await, Err(object_store::Error::NotFound { .. })));
     }
 }
