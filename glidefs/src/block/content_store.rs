@@ -1120,7 +1120,7 @@ impl ContentStore {
                     // The snapshot's index entry `index/snapshots/{name}@{sequence}.json` goes first, from the sequence this listing names (no
                     // LIST of the shared index prefix): an index entry exists only while its manifest does, so a purge cut short here leaves a
                     // manifest the retry lists again, never an entry nothing lists. Idempotent; the key passes the gate like every other.
-                    if let Some(seq) = meta.location.filename().and_then(|f| f.parse::<u64>().ok()) {
+                    if let Some(seq) = meta.location.filename().and_then(|f| f.parse::<u64>().ok()).and_then(glidefs_kernels::purge_index::index_to_delete) {
                         let index_path = crate::block::registry::snapshot_index_path(&db, &crate::block::registry::snapshot_id(&name, seq));
                         let Some(index_target) = glidefs_kernels::purge_gate::purge_gate(&db, index_path.as_ref()) else {
                             tracing::error!(name = %name, sequence = seq, "purge refused a snapshot index entry");

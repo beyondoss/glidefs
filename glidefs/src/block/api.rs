@@ -3848,6 +3848,11 @@ mod tests {
         let resp = request(&router, Method::PUT, "/api/exports/fork1", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         eprintln!("== FORK requests ==\n{}", store.table());
+        // A new volume's definition is read once (`resolve_export`) and written once, create-only: no second read, no HEAD.
+        assert_eq!(store.count("GET", "/fork1/export.json"), 1, "{}", store.table());
+        assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
+        assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
+        assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         store.reset();
@@ -3855,6 +3860,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         eprintln!("== PURGE requests ==\n{}", store.table());
         eprintln!("PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
-        let _ = store.count("GET", "");
+        // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
+        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
+        assert_eq!(store.total("LIST"), 2, "{}", store.table());
     }
 }

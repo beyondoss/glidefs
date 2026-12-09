@@ -182,7 +182,7 @@ mut_clears_stale_claim = []
 # The delete ignores a snapshot that names the pack.
 mut_delete_ignores_snapshots = []
 # Purge-index (`purge_index`): the entry of each listed snapshot goes with it, entry before manifest.
-# No entry goes with a listed manifest: Verus red on `purge_index::index_to_delete`; glidefs `a_purge_deletes_each_listed_snapshots_index_entry`.
+# No entry goes with a listed manifest: Verus red on `purge_index::index_to_delete`; glidefs integration `test_purge_deletes_snapshot_index_entries`.
 mut_index_skips_listed = []
 # The next sequence's entry goes instead: Verus red on `purge_index::index_to_delete`; the same glidefs test.
 mut_index_off_by_one = []
