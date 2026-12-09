@@ -752,9 +752,9 @@ impl UblkDevice {
         let t0 = std::time::Instant::now();
         // A worker whose inbox stays full or that never answers must not hang the caller (a wedged DELETE): the wait is bounded, the caller
         // fails visibly, and the device is torn down in the background until `DEL_DEV` succeeds.
-        let finished = tokio::task::spawn_blocking(move || td.run_inline(super::teardown::INLINE_BUDGET)).await?;
-        if let Err(unfinished) = finished {
-            unfinished.detach("unregister");
+        // The blocking closure detaches an unfinished teardown itself (`Teardown::finish`): the device's fate does not depend on this future
+        // being polled to its end.
+        if !td.finish(super::teardown::INLINE_BUDGET, "unregister").await? {
             anyhow::bail!(
                 "ublk device {dev_id}: teardown did not finish; it continues in the background and the device keeps its queue slots until DEL_DEV succeeds"
             );
