@@ -3,6 +3,7 @@
 
 use glidefs_kernels::backfill_kernel::{Probe, Wait, clean_wait, needs_backfill};
 use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
+use glidefs_kernels::device_map_kernel::{covered, needs_write};
 use glidefs_kernels::ublk_ctrl_kernel::{Add, Ctrl, Scan, add_verdict, ctrl_verdict, scan_verdict};
 
 const QUIESCED: u32 = 2;
@@ -125,4 +126,20 @@ fn a_release_gives_back_only_its_own_claim() {
     assert_eq!(release_verdict(Some(7), 7), Release::Yes);
     assert_eq!(release_verdict(Some(8), 7), Release::No);
     assert_eq!(release_verdict(None, 7), Release::No);
+}
+
+#[test]
+fn dm1_a_change_is_covered_only_by_a_write_at_least_as_new() {
+    assert!(!covered(0, 1), "nothing written yet");
+    assert!(!covered(3, 4), "an older write does not cover a newer change");
+    assert!(covered(4, 4));
+    assert!(covered(9, 4), "a newer write holds every older change");
+}
+
+#[test]
+fn dm2_the_writer_writes_while_the_newest_change_is_past_the_last_write() {
+    assert!(needs_write(1, 0));
+    assert!(needs_write(7, 3), "a change that arrived during write 3 is written");
+    assert!(!needs_write(3, 3));
+    assert!(!needs_write(0, 0));
 }

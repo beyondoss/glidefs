@@ -249,6 +249,9 @@ mut_dv6_today = []
 
 # `add_device` recovers a parked device without comparing the export it records: Verus red on `ublk_ctrl_kernel::add_verdict`.
 mut_dv4_today = []
+# device_map_kernel: a change is covered before it is written / the writer stops with a change unwritten: glidefs `ublk::device_map::tests`.
+mut_flush_unwritten = []
+mut_writer_stops_early = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.

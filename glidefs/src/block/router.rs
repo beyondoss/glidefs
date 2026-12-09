@@ -3599,17 +3599,26 @@ impl ExportRouter {
                     .get_handler(name)
                     .await
                     .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-                let mut ublk = self.ublk_server.lock().await;
-                let path = ublk.add_device(name, handler).await.map_err(|e| {
-                    match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
-                        Some(c) => RouterError::DeviceCapacity {
-                            name: name.to_string(),
-                            devices: c.devices,
-                            capacity: c.capacity,
-                        },
-                        None => RouterError::Io(std::io::Error::other(e)),
-                    }
-                })?;
+                let t_lock = Instant::now();
+                let (path, flush, lock_wait_ms, add_device_ms) = {
+                    let mut ublk = self.ublk_server.lock().await;
+                    let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
+                    let t_add = Instant::now();
+                    let path = ublk.add_device(name, handler).await.map_err(|e| {
+                        match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+                            Some(c) => RouterError::DeviceCapacity {
+                                name: name.to_string(),
+                                devices: c.devices,
+                                capacity: c.capacity,
+                            },
+                            None => RouterError::Io(std::io::Error::other(e)),
+                        }
+                    })?;
+                    (path, ublk.flush(), lock_wait_ms, t_add.elapsed().as_millis() as u64)
+                };
+                // The device map names this device before the caller is told it exists, written with the mutex dropped.
+                flush.wait().await;
+                info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
                 info!(export = %name, path = %path.display(), "ublk device registered");
                 Ok(())
             }
@@ -3636,10 +3645,12 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             "ublk" => {
                 // Phase 1: take the device under the lock (microseconds).
-                let device = {
+                let (device, flush) = {
                     let mut ublk = self.ublk_server.lock().await;
-                    ublk.take_device(name)
+                    (ublk.take_device(name), ublk.flush())
                 };
+                // The device map no longer names the device before it is killed (a restart in between never finds it).
+                flush.wait().await;
                 // Phase 2: kill_dev outside the lock (seconds). Other
                 // concurrent DELETEs reach this point in parallel and
                 // each waits on its own device's STOP_DEV drain rather
