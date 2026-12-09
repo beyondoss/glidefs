@@ -522,6 +522,8 @@ async fn create_or_attach_volume(
         }
     };
 
+    // The definition was read as absent: a new volume's definition is written create-only, with no second read of the key.
+    let defined = resolved.is_some();
     let (config, fork_manifest, fork_seq) = if let Some(existing) = resolved {
         // RE-ATTACH: adopt the persisted pool + on-disk geometry (these MUST
         // match the stored data); honor runtime prefs; never re-fork, never
@@ -632,7 +634,7 @@ async fn create_or_attach_volume(
             }
             #[cfg(target_os = "linux")]
             let (save_result, register_result) = tokio::join!(
-                router.save_export(&effective),
+                save_definition(router, &effective, defined),
                 router.register_device(name, &transport),
             );
             #[cfg(target_os = "linux")]
@@ -640,7 +642,7 @@ async fn create_or_attach_volume(
                 attach.registering = false;
             }
             #[cfg(not(target_os = "linux"))]
-            let save_result = router.save_export(&effective).await;
+            let save_result = save_definition(router, &effective, defined).await;
             attach.saved = save_result.is_ok();
             #[cfg(target_os = "linux")]
             {
@@ -712,6 +714,11 @@ async fn create_or_attach_volume(
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+/// Write a volume's definition: create-only when the request read it as absent (`defined` false), else the read-and-compare save.
+async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: bool) -> Result<(), RouterError> {
+    if defined { router.save_export(config).await } else { router.save_new_export(config).await }
 }
 
 /// The attach of a volume between `create_export` and the end of `create_or_attach_volume`. If the future is dropped before
@@ -3834,7 +3841,7 @@ mod tests {
         let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        let id = body["id"].as_str().unwrap_or_else(|| panic!("snapshot reply: {body}")).to_string();
+        let id = body["snapshot_id"].as_str().unwrap_or_else(|| panic!("snapshot reply: {body}")).to_string();
 
         store.reset();
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);

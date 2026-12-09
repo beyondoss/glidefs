@@ -1,0 +1,168 @@
+//! Which snapshot index entries a disk's purge deletes, and the order that leaves none behind. Pure, proven with Verus
+//! (`scripts/verify-kernels.sh`), called by `ContentStore::delete_all_snapshots` and `ExportRouter::delete_export_snapshot`.
+//!
+//! A snapshot has two store objects: its manifest `snapshots/{name}/{seq}` and its index entry `index/snapshots/{name}@{seq}.json`. A cut
+//! writes the manifest, then the entry. A purge used to LIST the shared `index/snapshots/` prefix for a disk's entries (one LIST per delete,
+//! throttled by S3 at ~150 creates/s on one node). It now deletes the entry of each snapshot its manifest listing names, so the entries a purge
+//! deletes are a function of the listing.
+//!
+//! * [`index_to_delete`]: the sequence whose entry a listed manifest takes with it: the listed one, and no other (`mut_index_skips_listed`
+//!   deletes none, `mut_index_off_by_one` a key the listing does not name).
+//! * [`Phase`] is one sequence's pair (manifest, entry). The four steps (cut manifest, cut entry, delete entry, delete manifest) never produce
+//!   `IndexOnly` ([`thm_no_step_orphans_an_entry`], from any state that is not `IndexOnly`), so every entry has a manifest the purge lists
+//!   ([`thm_every_entry_is_found_by_the_listing`]).
+//! * A purge of a listed sequence deletes the entry, then the manifest ([`purge_phase`]). Cut short after the entry, the sequence is
+//!   `ManifestOnly` or `Absent` and is still listed or already gone ([`thm_a_purge_cut_short_is_found_again`]); run to the end it is `Absent`
+//!   ([`thm_a_purge_leaves_nothing`]). `mut_purge_manifest_first` (the old delete order) turns the first red.
+//!
+//! Premises: the manifest listing is complete (`purge_tally` makes a failed listing an incomplete purge); a cut and a purge of one disk are
+//! serialized (the lifecycle gate); an entry for a sequence whose manifest an earlier version deleted first (the old `delete_export_snapshot`
+//! order) and then crashed is not swept: a clean break, accepted (no data predates it).
+
+use vstd::prelude::*;
+
+verus! {
+
+/// The entry a listed snapshot's purge deletes along with its manifest.
+#[cfg(not(any(feature = "mut_index_skips_listed", feature = "mut_index_off_by_one")))]
+pub fn index_to_delete(listed: u64) -> (r: Option<u64>)
+    ensures
+        r == Some(listed),
+{
+    Some(listed)
+}
+
+/// Mutation: no entry goes with a listed manifest (the leak).
+#[cfg(feature = "mut_index_skips_listed")]
+pub fn index_to_delete(listed: u64) -> (r: Option<u64>)
+    ensures
+        r == Some(listed),
+{
+    None
+}
+
+/// Mutation: the entry of the next sequence goes (a key the listing does not name).
+#[cfg(all(feature = "mut_index_off_by_one", not(feature = "mut_index_skips_listed")))]
+pub fn index_to_delete(listed: u64) -> (r: Option<u64>)
+    ensures
+        r == Some(listed),
+{
+    if listed < u64::MAX { Some(listed + 1) } else { None }
+}
+
+/// One sequence's store state: which of its two objects exist.
+#[derive(PartialEq, Eq)]
+pub enum Phase {
+    Absent,
+    ManifestOnly,
+    Both,
+    IndexOnly,
+}
+
+pub open spec fn has_manifest(p: Phase) -> bool {
+    p == Phase::ManifestOnly || p == Phase::Both
+}
+
+pub open spec fn has_index(p: Phase) -> bool {
+    p == Phase::IndexOnly || p == Phase::Both
+}
+
+/// The invariant: no entry without its manifest.
+pub open spec fn inv(p: Phase) -> bool {
+    p != Phase::IndexOnly
+}
+
+/// A cut writes the manifest (if absent), then the entry.
+pub open spec fn cut_manifest(p: Phase) -> Phase {
+    if p == Phase::Absent { Phase::ManifestOnly } else { p }
+}
+
+pub open spec fn cut_entry(p: Phase) -> Phase {
+    if p == Phase::ManifestOnly { Phase::Both } else { p }
+}
+
+/// A delete (or purge) of the sequence: the entry, then the manifest.
+pub open spec fn delete_entry(p: Phase) -> Phase {
+    if p == Phase::Both { Phase::ManifestOnly } else if p == Phase::IndexOnly { Phase::Absent } else { p }
+}
+
+pub open spec fn delete_manifest(p: Phase) -> Phase {
+    if p == Phase::ManifestOnly { Phase::Absent } else if p == Phase::Both { Phase::IndexOnly } else { p }
+}
+
+/// What a purge of a listed sequence leaves after its first step. Mutation `mut_purge_manifest_first`: the old order, the manifest before the
+/// entry (a purge cut short between them strands an entry nothing lists).
+#[cfg(not(feature = "mut_purge_manifest_first"))]
+pub open spec fn purge_first(p: Phase) -> Phase {
+    delete_entry(p)
+}
+
+#[cfg(feature = "mut_purge_manifest_first")]
+pub open spec fn purge_first(p: Phase) -> Phase {
+    delete_manifest(p)
+}
+
+#[cfg(not(feature = "mut_purge_manifest_first"))]
+pub open spec fn purge_second(p: Phase) -> Phase {
+    delete_manifest(p)
+}
+
+#[cfg(feature = "mut_purge_manifest_first")]
+pub open spec fn purge_second(p: Phase) -> Phase {
+    delete_entry(p)
+}
+
+/// A purge of one listed sequence, run to the end.
+pub open spec fn purge_phase(p: Phase) -> Phase {
+    purge_second(purge_first(p))
+}
+
+/// The manifest listing names the sequence exactly when its manifest exists.
+pub open spec fn listed(p: Phase) -> bool {
+    has_manifest(p)
+}
+
+/// No step of a cut, a delete or a purge produces an entry without its manifest.
+pub proof fn thm_no_step_orphans_an_entry(p: Phase)
+    requires
+        inv(p),
+    ensures
+        inv(cut_manifest(p)),
+        inv(cut_entry(p)),
+        inv(delete_entry(p)),
+        inv(purge_first(p)),
+        inv(purge_phase(p)),
+{
+}
+
+/// Every entry that exists has a manifest, so the listing names it.
+pub proof fn thm_every_entry_is_found_by_the_listing(p: Phase)
+    requires
+        inv(p),
+        has_index(p),
+    ensures
+        listed(p),
+{
+}
+
+/// A purge cut short after its first step leaves a sequence that is still listed (its manifest remains) or gone: the retry finds it.
+pub proof fn thm_a_purge_cut_short_is_found_again(p: Phase)
+    requires
+        inv(p),
+    ensures
+        inv(purge_first(p)),
+        has_index(purge_first(p)) ==> listed(purge_first(p)),
+        purge_second(purge_first(p)) == Phase::Absent,
+{
+}
+
+/// A purge run to the end leaves neither object.
+pub proof fn thm_a_purge_leaves_nothing(p: Phase)
+    requires
+        inv(p),
+    ensures
+        purge_phase(p) == Phase::Absent,
+{
+}
+
+} // verus!

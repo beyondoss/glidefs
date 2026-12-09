@@ -267,6 +267,19 @@ pub async fn put_json_guarded(
     Ok(())
 }
 
+/// PUT a small JSON object of the store that the caller read as absent: create-only, no HEAD first (`publish_mode(Absent)` is create-only, the
+/// mode [`put_json_guarded`] takes for an absent key). A writer that created the key since makes the PUT fail with
+/// [`ContentStoreError::PreconditionFailed`] and nothing is replaced: the caller decides again with a read.
+pub async fn put_json_create(store: &dyn ObjectStore, path: &ObjectPath, json: Vec<u8>) -> Result<(), ContentStoreError> {
+    use glidefs_kernels::manifest_publish::{Mode, publish_mode};
+    let opts = match publish_mode(ManifestSeen::Absent.kind()) {
+        Mode::CreateOnly => PutOptions::from(PutMode::Create),
+        Mode::Conditional | Mode::Refuse | Mode::Overwrite => return Err(ContentStoreError::ManifestUnversioned(path.to_string())),
+    };
+    store.put_opts(path, PutPayload::from(json), opts).await?;
+    Ok(())
+}
+
 /// GET a JSON object of the store (the snapshot index entry).
 pub async fn get_json_object<T: serde::de::DeserializeOwned>(
     store: &dyn ObjectStore,
@@ -1086,6 +1099,7 @@ impl ContentStore {
         let store = Arc::clone(&self.object_store);
         let cb = self.circuit_breaker.clone();
         let db = db.to_string();
+        let name = name.to_string();
 
         let tally = self
             .object_store
@@ -1094,6 +1108,7 @@ impl ContentStore {
                 let store = Arc::clone(&store);
                 let cb = cb.clone();
                 let db = db.clone();
+                let name = name.clone();
                 async move {
                     let meta = match result {
                         Ok(m) => m,
@@ -1102,6 +1117,23 @@ impl ContentStore {
                             return PurgeItem::ListFailed;
                         }
                     };
+                    // The snapshot's index entry `index/snapshots/{name}@{sequence}.json` goes first, from the sequence this listing names (no
+                    // LIST of the shared index prefix): an index entry exists only while its manifest does, so a purge cut short here leaves a
+                    // manifest the retry lists again, never an entry nothing lists. Idempotent; the key passes the gate like every other.
+                    if let Some(seq) = meta.location.filename().and_then(|f| f.parse::<u64>().ok()) {
+                        let index_path = crate::block::registry::snapshot_index_path(&db, &crate::block::registry::snapshot_id(&name, seq));
+                        let Some(index_target) = glidefs_kernels::purge_gate::purge_gate(&db, index_path.as_ref()) else {
+                            tracing::error!(name = %name, sequence = seq, "purge refused a snapshot index entry");
+                            return PurgeItem::Refused;
+                        };
+                        match store.delete(&ObjectPath::from(index_target.key())).await {
+                            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                            Err(e) => {
+                                tracing::warn!(error = %e, "failed to delete a snapshot index entry during purge");
+                                return PurgeItem::DeleteFailed;
+                            }
+                        }
+                    }
                     let Some(target) = glidefs_kernels::purge_gate::purge_gate(&db, meta.location.as_ref()) else {
                         tracing::error!(key = %meta.location, "purge refused a snapshot that is a pack's key");
                         return PurgeItem::Refused;
@@ -1887,7 +1919,7 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".delete_manifest(", ".delete_all_snapshots(", ".delete_snapshot_index_entries(", ".delete_own_image_entry(", ".delete_export_definition("] {
+        for call in [".delete_manifest(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
@@ -1895,7 +1927,6 @@ mod tests {
         let deleters = [
             body(store, "pub async fn delete_manifest("),
             body(store, "pub async fn delete_all_snapshots("),
-            body(router, "async fn delete_snapshot_index_entries("),
             body(router, "async fn delete_own_image_entry("),
             body(router, "async fn delete_export_definition("),
         ];
