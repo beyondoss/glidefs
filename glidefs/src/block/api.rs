@@ -537,6 +537,8 @@ async fn create_or_attach_volume(
         }
     };
 
+    // The definition was read as absent: a new volume's definition is written create-only, with no second read of the key.
+    let defined = resolved.is_some();
     let (config, fork_manifest, fork_seq) = if let Some(existing) = resolved {
         // RE-ATTACH: adopt the persisted pool + on-disk geometry (these MUST
         // match the stored data); honor runtime prefs; never re-fork, never
@@ -649,7 +651,7 @@ async fn create_or_attach_volume(
             }
             #[cfg(target_os = "linux")]
             let (save_result, register_result) = tokio::join!(
-                router.save_export(&effective),
+                save_definition(router, &effective, defined),
                 router.register_device(name, &transport),
             );
             #[cfg(target_os = "linux")]
@@ -657,7 +659,7 @@ async fn create_or_attach_volume(
                 attach.registering = false;
             }
             #[cfg(not(target_os = "linux"))]
-            let save_result = router.save_export(&effective).await;
+            let save_result = save_definition(router, &effective, defined).await;
             attach.saved = save_result.is_ok();
             #[cfg(target_os = "linux")]
             {
@@ -729,6 +731,11 @@ async fn create_or_attach_volume(
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+/// Write a volume's definition: create-only when the request read it as absent (`defined` false), else the read-and-compare save.
+async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: bool) -> Result<(), RouterError> {
+    if defined { router.save_export(config).await } else { router.save_new_export(config).await }
 }
 
 /// The attach of a volume between `create_export` and the end of `create_or_attach_volume`. If the future is dropped before
@@ -3860,5 +3867,161 @@ mod tests {
         let info: ExportInfoResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(info.name, "vol1");
         assert_eq!(info.transport, "nbd");
+    }
+
+    /// An object store that counts every request by (verb, key shape): the store a create or a delete cycle is measured against.
+    /// A key's shape is the key with the export names replaced by `<n>`, so a count reads "one GET of an `export.json`".
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        inner: object_store::memory::InMemory,
+        seen: std::sync::Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingStore")
+        }
+    }
+
+    impl CountingStore {
+        fn note(&self, verb: &'static str, key: &object_store::path::Path) {
+            self.seen.lock().unwrap().push((verb, key.to_string()));
+        }
+        /// Forget what was counted so far (the next phase starts at zero).
+        fn reset(&self) {
+            self.seen.lock().unwrap().clear();
+        }
+        /// Count of `verb` requests whose key contains `needle`.
+        fn count(&self, verb: &str, needle: &str) -> usize {
+            self.seen.lock().unwrap().iter().filter(|(v, k)| *v == verb && k.contains(needle)).count()
+        }
+        /// Index in the request log of the first `verb` request whose key contains `needle`.
+        fn position(&self, verb: &str, needle: &str) -> Option<usize> {
+            self.seen.lock().unwrap().iter().position(|(v, k)| *v == verb && k.contains(needle))
+        }
+        fn total(&self, verb: &str) -> usize {
+            self.seen.lock().unwrap().iter().filter(|(v, _)| *v == verb).count()
+        }
+        /// `verb key` lines, sorted, for a failure message and the before/after table.
+        fn table(&self) -> String {
+            let mut lines: Vec<String> = self.seen.lock().unwrap().iter().map(|(v, k)| format!("{v} {k}")).collect();
+            lines.sort();
+            lines.join("\n")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.note("PUT", location);
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.note("PUT", location);
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.note(if options.head { "HEAD" } else { "GET" }, location);
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("DELETE", location);
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+            offset: &object_store::path::Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("COPY", to);
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("COPY", to);
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// One restore-create (a fork of a snapshot) then its purge, against a counting store: the S3 requests of each, by verb and key.
+    #[tokio::test]
+    async fn s3_requests_of_a_fork_and_of_its_purge() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap_or_else(|| panic!("snapshot reply: {body}")).to_string();
+
+        store.reset();
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/fork1", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        eprintln!("== FORK requests ==\n{}", store.table());
+        // A new volume's definition is read once (`resolve_export`) and written once, create-only: no second read, no HEAD.
+        assert_eq!(store.count("GET", "/fork1/export.json"), 1, "{}", store.table());
+        assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
+        assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
+        assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
+        eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/fork1?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        eprintln!("== PURGE requests ==\n{}", store.table());
+        eprintln!("PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+        // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
+        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
+        assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.
+    /// `mut_purge_manifest_first` swaps the two and turns this red.
+    #[tokio::test]
+    async fn a_purge_deletes_a_snapshots_index_entry_before_its_manifest() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/vol/snapshot", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let entry = store.position("DELETE", "index/snapshots/vol@0.json").unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
+        let manifest = store.position("DELETE", "snapshots/vol/00000000000000000000").unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
+        assert!(entry < manifest, "the index entry goes before its manifest (entry at {entry}, manifest at {manifest})");
+        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
     }
 }

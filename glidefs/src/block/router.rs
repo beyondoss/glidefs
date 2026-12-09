@@ -1265,6 +1265,21 @@ impl ExportRouter {
         Ok(())
     }
 
+    /// [`Self::save_export`] for a definition `resolve_export` just read as absent: one create-only PUT (no read of the key, no HEAD). If the
+    /// key exists by the time of the PUT (a racing creator), the PUT is refused and the save runs as `save_export` does, reading what is there.
+    pub async fn save_new_export(&self, config: &ExportConfig) -> Result<(), RouterError> {
+        let path = self.export_json_path(&config.name);
+        let json = serde_json::to_vec(config)?;
+        match crate::block::content_store::put_json_create(self.object_store.as_ref(), &path, json).await {
+            Ok(()) => {
+                debug!("Saved export definition to S3: {}", path);
+                Ok(())
+            }
+            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => self.save_export(config).await,
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Load export definition from S3.
     async fn load_export(&self, name: &str) -> Result<Option<ExportConfig>, RouterError> {
         let path = self.export_json_path(name);
@@ -1661,10 +1676,6 @@ impl ExportRouter {
         if let Err(e) = cs.delete_all_snapshots(&self.db_path, name).await {
             warn!("Failed to delete snapshots from S3: {}", e);
             first_err.get_or_insert(RouterError::ContentStore(e));
-        }
-        if let Err(e) = self.delete_snapshot_index_entries(name).await {
-            warn!("Failed to delete snapshot index entries from S3: {}", e);
-            first_err.get_or_insert(e);
         }
         if let Err(e) = self.delete_own_image_entry(name, pool).await {
             warn!("Failed to delete the image index entry from S3: {}", e);
@@ -3444,18 +3455,15 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             Arc::clone(&entry.value().content_store)
         };
-        cs.delete_snapshot(name, sequence)
-            .await
-            .map_err(RouterError::ContentStore)?;
-        // The logical index entry written at snapshot time goes with the snapshot; nothing else
-        // ever removes it, and it would otherwise outlive the snapshot and its volume forever.
-        // Idempotent: a missing entry is success, any other failure is returned so the caller
-        // retries the whole (idempotent) delete.
+        // The logical index entry written at snapshot time goes first, then the snapshot: an index entry exists only while its manifest does
+        // (a purge finds the entry through the manifest's listing). Idempotent: a missing entry is success, any other failure is returned so the
+        // caller retries the whole (idempotent) delete.
         let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, sequence));
         match self.object_store.delete(&path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
         }
+        cs.delete_snapshot(name, sequence).await.map_err(RouterError::ContentStore)
     }
 
     /// Get info for a single export.
