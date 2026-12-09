@@ -524,21 +524,21 @@ async fn snapshot_manifest_state(
     };
     let Ok(entry) = serde_json::from_slice::<crate::block::registry::SnapshotEntry>(&bytes) else {
         warn!(key = %entry_path, "a snapshot index entry does not parse; it is left");
-        return (ManifestState::Unknown, None);
+        return (ManifestState::Unknown, etag);
     };
     // The entry must be the one its key names, or its fields say nothing about this key.
     let key_is_its_own = entry_path.as_ref() == crate::block::registry::snapshot_index_path(db_path, &crate::block::registry::snapshot_id(&entry.volume, entry.sequence)).as_ref();
     if !key_is_its_own || entry.pool.is_empty() || entry.pool.contains('/') {
         warn!(key = %entry_path, "a snapshot index entry does not name its own key; it is left");
-        return (ManifestState::Unknown, None);
+        return (ManifestState::Unknown, etag);
     }
     let cs = ContentStore::new(Arc::clone(object_store), &format!("{db_path}/exports/{}", entry.pool));
     match cs.head_snapshot_etag(&entry.volume, entry.sequence).await {
         Ok(StoreHead::Absent) => (ManifestState::Absent, etag),
-        Ok(_) => (ManifestState::Present, None),
+        Ok(_) => (ManifestState::Present, etag),
         Err(e) => {
             warn!(key = %entry_path, error = %e, "cannot HEAD a snapshot manifest; its index entry is left");
-            (ManifestState::Unknown, None)
+            (ManifestState::Unknown, etag)
         }
     }
 }
