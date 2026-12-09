@@ -765,7 +765,7 @@ CRC32 is stored in `crc_map: SparseCrcMap` on `CacheInner` — a lock-free two-l
 | `glidefs init [path]` | Generate a default `glidefs.toml` config file |
 | `glidefs run -c glidefs.toml` | Start the block server (NBD + optional ublk) with HTTP management API |
 | `glidefs bless --image disk.raw --name ubuntu-22.04 --s3-prefix bases -c glidefs.toml` | Convert a raw disk image into a content-addressed base image in S3 |
-| `glidefs gc -c glidefs.toml [--dry-run] [--grace-period 24h] [--max-deletes 100000] [--state-file gc-state.json]` | Delete orphaned packs in S3 |
+| `glidefs gc -c glidefs.toml [--dry-run] [--grace-period 24h] [--max-deletes 100000] [--state-file gc-state.json]` | Delete orphaned packs in S3, and snapshot index entries whose manifest is gone |
 
 ### Bless Pipeline
 
@@ -829,20 +829,25 @@ into GlideFS. Lineage (`ExportConfig::source`, and a snapshot entry's `parent`) 
 `from` ref so GlideFS, not the caller, owns the parent/child graph.
 
 **Snapshot index lifetime.** The entry is read once, by `resolve_source()`, when a fork is
-created; a running child never consults it. It is deleted with its snapshot
-(`delete_export_snapshot`) and, on `remove_export(purge=true)`, by prefix
-`index/snapshots/{name}@` (export names cannot contain `@`, so the prefix names one volume).
-Purge order is manifest, snapshot manifests, index entries, and last the export definition,
-which is the retry handle: a purge that fails part-way leaves it, so the next purge reruns
-every step. Index entries are keyed by name alone, so they are swept even when the
-definition is already gone. `glidefs gc` does not touch `index/`.
+created; a running child never consults it. An entry exists only while its snapshot manifest
+does: a cut writes the manifest, then the entry; a delete (`delete_export_snapshot`) and a purge
+delete the entry, then the manifest (`purge_index`, proven: no crash point strands an entry
+without a manifest). `remove_export(purge=true)` therefore finds a volume's entries through the
+`snapshots/{name}/` listing `delete_all_snapshots` already makes, one entry per listed sequence
+(`purge_index::index_to_delete`), and never LISTs the shared `index/snapshots/` prefix (that LIST
+was throttled by S3 at ~150 creates/s on one node). Only a purge of a name whose definition is
+already gone (the pool is unknown) still lists `index/snapshots/{name}@` (export names cannot
+contain `@`). Purge order is manifest, snapshot manifests with their index entries, the image
+entry, and last the export definition, which is the retry handle: a purge that fails part-way
+leaves it, so the next purge reruns every step. `glidefs gc` sweeps `index/snapshots/` off every hot path (`reconcile_snapshot_index`): an entry whose manifest the store answers is absent, and which is older than the grace period, is deleted through `purge_gate` under the shared delete budget (`purge_index::sweep_orphan`, proven: never an entry whose manifest exists or could not be read), and only while the entry is still the version the sweep read: the DELETE is S3's own conditional `DeleteObject` with `If-Match` (`parse_object_store::S3Delete`, signed with the store's credentials because `object_store` 0.12 has no such call; instd's `state_backup::S3Delete` is the same and can reuse this one). A 412 is a newer writer (a purge and recreate restarts a name's sequences, so a new cut can write the same key after the read): the entry is left; a 404 is gone. A store with no conditional DELETE (anything but S3) fails closed: the entry is left for the next pass. Tests `the_conditional_delete_leaves_a_replaced_object` (a fake S3 answering 412 on a stale ETag; red under `mut_sweep_ignores_version`, which sends no `If-Match`) and, live and outside the gate, `if_match_delete_against_real_s3` (`BEYOND_S3_TEST_BUCKET`, run with `-- --ignored`). That reclaims the entries an older delete order stranded (manifest deleted, crash before the entry), which no purge lists. A new
+volume's definition is one `GET` (`resolve_export`) and one create-only `PUT` (`save_new_export`).
 
 Re-attach: a `PUT` for a volume not held locally consults the volume index first; if it
 exists, GlideFS adopts the persisted pool + geometry and attaches the real data instead of
 creating a fresh empty volume at the wrong pool. (`router.rs:resolve_export`,
 `router.rs:resolve_source`, `api.rs:create_or_attach_volume`.)
 
-The create path's serial store round trips are its latency (a clone is ~5 of them: the two reads, the source manifest's ETag, the child manifest PUT, the fork-source recheck, the definition PUT). The name's definition (`resolve_export`) and the source (`resolve_source`) are read concurrently, one round trip: a re-attach ignores the source's answer. A name found undefined is saved with `save_new_export`: a create-only PUT with no read before it (`publish_mode` of an absent key); a definition that appeared since makes the store refuse the PUT, and the save takes `save_export`'s checked path, so nothing is replaced unread. (`router.rs:save_new_export`.)
+The create path's serial store round trips are its latency. The name's definition (`resolve_export`) and the source (`resolve_source`) are read concurrently, so a create or fork pays for the slower of the two reads, not both (the same requests, one fewer serial round trip; a re-attach ignores the source's answer, and a failed source read is reported only when the name is undefined). A name found undefined is written by one create-only PUT (`save_new_export`). (`api.rs:create_or_attach_volume`; test `s3_requests_of_a_fork_and_of_its_purge` makes the two reads wait for each other, `mut_serial_resolve` turns it red.)
 
 **Remaining physical surface (build-time admin only).** A few endpoints still take a
 `{s3_prefix}` path segment — `HEAD /api/manifests/{s3_prefix}/{name}` and
@@ -948,6 +953,7 @@ Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 |---------|----------------------|---------|
 | S3 PUT fails during flush | Blocks stay SYNCING in flushing file. Exponential backoff (1s → 30s max). Manifest sync skipped. Checkpoint still runs (prevents WAL growth). | Retry on next checkpoint fire (5s interval, demand-driven) or next flush trigger. Blocks are not lost — WAL + SSD preserve them. |
 | S3 GET fails during read | Guest receives EIO. Block stays NOT_PRESENT. No retry in read path. | Next read attempt retries S3. Circuit breaker opens after 5 consecutive failures → fast-fail for 30s. |
+| A crash between a snapshot manifest's delete and its index entry's (the order before `purge_index`) | The entry `index/snapshots/{volume}@{sequence}.json` outlives its manifest; no purge lists it (a purge finds entries through the manifest listing). `glidefs gc` lists the index prefix, reads each entry (GET) and HEADs its manifest (reads bounded to 8 in flight), and deletes the entry only when the HEAD says absent and the entry is older than `--grace-period`; an entry it cannot read or HEAD, or that does not name its own key, stays and is logged. Counted in the GC report (`Index entries checked`, `Orphan index entries`, `Orphan entries deleted`); `--dry-run` deletes nothing | Run `glidefs gc`; a pass cut short by the delete budget resumes on the next |
 | Manifest PUT fails after pack upload | Packs are orphaned in S3 (uploaded but not referenced). `manifest_pending` flag set. | Retry on next checkpoint fire (5s interval, active while manifest pending). On drain/snapshot: 3 retries with exponential backoff. GC grace period (24h) prevents premature deletion of orphaned packs. |
 | SSD full (>95%) | New-block writes rejected with ENOSPC. Overwrites succeed. At 90%: pressure-flush dirtiest exports every 5s. | Automatic: pressure-flush frees SSD space. Normal mode resumes when utilization drops below 80%. |
 | WAL append fails | Write returns error to guest. Block state changes are not committed. | Guest retries the write. If SSD is the issue, capacity monitor will pressure-flush. |

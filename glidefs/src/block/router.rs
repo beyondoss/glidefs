@@ -215,12 +215,13 @@ pub enum RouterError {
         max: usize,
     },
 
-    /// The ublk server holds as many devices as it can give queues to. The export was not created
+    /// The ublk server's pool has no room for the device's queues. The export was not created
     /// with a device; nothing a retry on this node can fix until a device is deleted.
-    #[error("ublk device capacity reached for '{name}': {devices} of {capacity} devices")]
+    #[error("ublk queue capacity reached for '{name}': {held} of {capacity} queue slots held, {need} needed")]
     DeviceCapacity {
         name: String,
-        devices: usize,
+        held: usize,
+        need: usize,
         capacity: usize,
     },
 
@@ -347,10 +348,10 @@ pub struct AggregateStats {
     pub total_cache_misses: u64,
     pub total_dirty_bytes: u64,
     pub exports_count: usize,
-    /// ublk devices registered now, and the most this node can hold (`None`: no device-bearing
-    /// transport, or nothing bounds it). instd refuses to bid at the cap.
-    pub ublk_devices: usize,
-    pub ublk_device_capacity: Option<usize>,
+    /// ublk queue slots held now (a device holds as many as it has queues, and a device being torn down holds its own until they end),
+    /// and the most this node can hold (`None`: no device-bearing transport, or nothing bounds it). instd refuses to bid at the cap.
+    pub ublk_queues: usize,
+    pub ublk_queue_capacity: Option<usize>,
 }
 
 /// Response from a snapshot operation.
@@ -386,6 +387,9 @@ pub struct ExportState {
     /// resize (remove + recreate) preserves the knob instead of silently
     /// resetting it.
     pub compaction_cooldown: u64,
+    /// ublk queues of this export's device ([`ExportConfig::ublk_queues`]); `None` = the server's default. Kept so a resize
+    /// (remove + recreate) and a device registered after the export (startup, a heal) get the same count.
+    pub ublk_queues: Option<u16>,
     flush_shutdown_tx: watch::Sender<bool>,
     /// Supervised flush task. `Ok(Ok(()))` = clean exit, `Ok(Err(_))` =
     /// caught panic (already logged + counted by spawn_supervised),
@@ -1261,25 +1265,19 @@ impl ExportRouter {
         Ok(())
     }
 
-    /// [`Self::save_export`] for a create or fork whose name this request just found undefined (`fresh`): the definition is put create-only
-    /// at once (`publish_mode` of an absent key), with no read of the key first. A definition that appeared since makes the store refuse the
-    /// PUT (`PreconditionFailed`), and the save then takes the checked path, so a racing writer is never replaced unread. That
-    /// drops the GET and the HEAD the checked path pays before the PUT: two round trips of the create's critical path.
-    pub async fn save_new_export(&self, config: &ExportConfig, fresh: bool) -> Result<(), RouterError> {
-        use glidefs_kernels::manifest_publish::{Mode, publish_mode};
-        if fresh && publish_mode(crate::block::content_store::ManifestSeen::Absent.kind()) == Mode::CreateOnly {
-            let path = self.export_json_path(&config.name);
-            let json = serde_json::to_vec(config)?;
-            match self.object_store.put_opts(&path, object_store::PutPayload::from(json), object_store::PutOptions::from(object_store::PutMode::Create)).await {
-                Ok(_) => {
-                    debug!("Saved new export definition to S3: {}", path);
-                    return Ok(());
-                }
-                Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => {}
-                Err(e) => return Err(e.into()),
+    /// [`Self::save_export`] for a definition `resolve_export` just read as absent: one create-only PUT (no read of the key, no HEAD). If the
+    /// key exists by the time of the PUT (a racing creator), the PUT is refused and the save runs as `save_export` does, reading what is there.
+    pub async fn save_new_export(&self, config: &ExportConfig) -> Result<(), RouterError> {
+        let path = self.export_json_path(&config.name);
+        let json = serde_json::to_vec(config)?;
+        match crate::block::content_store::put_json_create(self.object_store.as_ref(), &path, json).await {
+            Ok(()) => {
+                debug!("Saved export definition to S3: {}", path);
+                Ok(())
             }
+            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => self.save_export(config).await,
+            Err(e) => Err(e.into()),
         }
-        self.save_export(config).await
     }
 
     /// Load export definition from S3.
@@ -1678,10 +1676,6 @@ impl ExportRouter {
         if let Err(e) = cs.delete_all_snapshots(&self.db_path, name).await {
             warn!("Failed to delete snapshots from S3: {}", e);
             first_err.get_or_insert(RouterError::ContentStore(e));
-        }
-        if let Err(e) = self.delete_snapshot_index_entries(name).await {
-            warn!("Failed to delete snapshot index entries from S3: {}", e);
-            first_err.get_or_insert(e);
         }
         if let Err(e) = self.delete_own_image_entry(name, pool).await {
             warn!("Failed to delete the image index entry from S3: {}", e);
@@ -2485,6 +2479,7 @@ impl ExportRouter {
             s3_prefix: orig_s3_prefix,
             transport: transport.clone(),
             compaction_cooldown,
+            ublk_queues: config.ublk_queues,
             flush_shutdown_tx,
             flush_handle,
             prefetch_handle,
@@ -3460,18 +3455,15 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             Arc::clone(&entry.value().content_store)
         };
-        cs.delete_snapshot(name, sequence)
-            .await
-            .map_err(RouterError::ContentStore)?;
-        // The logical index entry written at snapshot time goes with the snapshot; nothing else
-        // ever removes it, and it would otherwise outlive the snapshot and its volume forever.
-        // Idempotent: a missing entry is success, any other failure is returned so the caller
-        // retries the whole (idempotent) delete.
+        // The logical index entry written at snapshot time goes first, then the snapshot: an index entry exists only while its manifest does
+        // (a purge finds the entry through the manifest's listing). Idempotent: a missing entry is success, any other failure is returned so the
+        // caller retries the whole (idempotent) delete.
         let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, sequence));
         match self.object_store.delete(&path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
         }
+        cs.delete_snapshot(name, sequence).await.map_err(RouterError::ContentStore)
     }
 
     /// Get info for a single export.
@@ -3620,17 +3612,28 @@ impl ExportRouter {
                     .get_handler(name)
                     .await
                     .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-                let mut ublk = self.ublk_server.lock().await;
-                let path = ublk.add_device(name, handler).await.map_err(|e| {
-                    match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
-                        Some(c) => RouterError::DeviceCapacity {
-                            name: name.to_string(),
-                            devices: c.devices,
-                            capacity: c.capacity,
-                        },
-                        None => RouterError::Io(std::io::Error::other(e)),
-                    }
-                })?;
+                let queues = self.exports.get(name).and_then(|e| e.value().ublk_queues);
+                let t_lock = Instant::now();
+                let (path, flush, lock_wait_ms, add_device_ms) = {
+                    let mut ublk = self.ublk_server.lock().await;
+                    let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
+                    let t_add = Instant::now();
+                    let path = ublk.add_device(name, handler, queues).await.map_err(|e| {
+                        match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+                            Some(c) => RouterError::DeviceCapacity {
+                                name: name.to_string(),
+                                held: c.held,
+                                need: c.need,
+                                capacity: c.capacity,
+                            },
+                            None => RouterError::Io(std::io::Error::other(e)),
+                        }
+                    })?;
+                    (path, ublk.flush(), lock_wait_ms, t_add.elapsed().as_millis() as u64)
+                };
+                // The device map names this device before the caller is told it exists, written with the mutex dropped.
+                flush.wait().await;
+                info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
                 info!(export = %name, path = %path.display(), "ublk device registered");
                 Ok(())
             }
@@ -3657,10 +3660,12 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             "ublk" => {
                 // Phase 1: take the device under the lock (microseconds).
-                let device = {
+                let (device, flush) = {
                     let mut ublk = self.ublk_server.lock().await;
-                    ublk.take_device(name)
+                    (ublk.take_device(name), ublk.flush())
                 };
+                // The device map no longer names the device before it is killed (a restart in between never finds it).
+                flush.wait().await;
                 // Phase 2: kill_dev outside the lock (seconds). Other
                 // concurrent DELETEs reach this point in parallel and
                 // each waits on its own device's STOP_DEV drain rather
@@ -3838,15 +3843,15 @@ impl ExportRouter {
         };
 
         #[cfg(all(target_os = "linux", feature = "ublk"))]
-        let (ublk_devices, ublk_device_capacity) = {
+        let (ublk_queues, ublk_queue_capacity) = {
             let ublk = self.ublk_server.lock().await;
             (
-                ublk.device_count(),
-                Some(ublk.device_capacity().map_or(self.max_exports, |c| c.min(self.max_exports))),
+                ublk.queues_held(),
+                Some(ublk.queue_capacity().unwrap_or_else(|| self.max_exports.saturating_mul(usize::from(ublk.nr_queues())))),
             )
         };
         #[cfg(not(all(target_os = "linux", feature = "ublk")))]
-        let (ublk_devices, ublk_device_capacity) = (0, None);
+        let (ublk_queues, ublk_queue_capacity) = (0, None);
 
         AggregateStats {
             ssd_utilization: self.ssd_utilization(),
@@ -3855,8 +3860,8 @@ impl ExportRouter {
             total_cache_misses,
             total_dirty_bytes,
             exports_count: self.exports.len(),
-            ublk_devices,
-            ublk_device_capacity,
+            ublk_queues,
+            ublk_queue_capacity,
         }
     }
 
@@ -4210,7 +4215,7 @@ impl ExportRouter {
     async fn resize_export_claimed(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
         validate_export_name(name)?;
         // Get current export info from the per-shard guard.
-        let (current_size, readonly, block_size, orig_s3_prefix, transport, compaction_cooldown) = {
+        let (current_size, readonly, block_size, orig_s3_prefix, transport, compaction_cooldown, ublk_queues) = {
             let entry = self
                 .exports
                 .get(name)
@@ -4223,6 +4228,7 @@ impl ExportRouter {
                 state.s3_prefix.clone(),
                 state.transport.clone(),
                 state.compaction_cooldown,
+                state.ublk_queues,
             )
         };
 
@@ -4277,6 +4283,7 @@ impl ExportRouter {
             compaction_cooldown: (compaction_cooldown != 0).then_some(compaction_cooldown),
             source: prior_source,
             kind: prior_kind,
+            ublk_queues,
         };
 
         self.create_export(config.clone(), readonly, Some(name), None)
@@ -5161,6 +5168,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.create_export(make("a"), false, None, None).await.unwrap();
         router.create_export(make("b"), false, None, None).await.unwrap();
@@ -5254,6 +5262,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         }
     }
 
@@ -5799,6 +5808,7 @@ mod tests {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             },
             ExportConfig {
                 name: "discover-vol2".to_string(),
@@ -5811,6 +5821,7 @@ mod tests {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             },
             ExportConfig {
                 name: "discover-vol3".to_string(),
@@ -5823,6 +5834,7 @@ mod tests {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             },
         ];
 
@@ -6564,6 +6576,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("source"), None)
@@ -6638,26 +6651,6 @@ mod tests {
         router.save_export(&resized).await.unwrap();
     }
 
-    /// A create's definition is put create-only with no read first, and never replaces one that appeared since: a definition under another
-    /// pool is refused as a repoint (the checked path), the same pool is saved by it, and a missing one is created.
-    #[tokio::test]
-    async fn test_save_new_export_creates_and_never_replaces_unread() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-        let mut a = test_export_config("vol1");
-        a.s3_prefix = Some("pool-a".to_string());
-        router.save_new_export(&a, true).await.unwrap();
-        assert_eq!(router.load_export("vol1").await.unwrap().unwrap().s3_prefix(), "pool-a");
-        // The name was found undefined, but another writer defined it since: the create-only PUT is refused and the checked path decides.
-        let mut b = a.clone();
-        b.s3_prefix = Some("pool-b".to_string());
-        assert!(router.save_new_export(&b, true).await.is_err(), "a racing definition under another pool is a repoint");
-        assert_eq!(router.load_export("vol1").await.unwrap().unwrap().s3_prefix(), "pool-a");
-        router.save_new_export(&a, true).await.unwrap();
-        // Not fresh (a re-attach): the checked path alone.
-        router.save_new_export(&a, false).await.unwrap();
-    }
-
     #[tokio::test]
     async fn test_promote_snapshot_to_base() {
         let temp_dir = TempDir::new().unwrap();
@@ -6713,6 +6706,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("bases/rootfs-abc123"), None)
@@ -6786,6 +6780,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("src"), None)
@@ -6841,6 +6836,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("src"), None)
@@ -6877,6 +6873,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
 
         let result = router
@@ -6918,6 +6915,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(b_config, false, Some("a"), None)
@@ -6942,6 +6940,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(c_config, false, Some("b"), None)
@@ -7063,6 +7062,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("parent"), None)
@@ -7365,6 +7365,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.create_export(config, false, None, None).await.unwrap();
 
@@ -7417,6 +7418,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.create_export(config, false, None, None).await.unwrap();
 
@@ -7463,6 +7465,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         assert_eq!(
             manual.flush_threshold_or(500),
@@ -7481,6 +7484,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         assert_eq!(custom.flush_threshold_or(500), 1000, "export override wins");
 
@@ -7495,6 +7499,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         assert_eq!(
             default.flush_threshold_or(500),
@@ -7520,6 +7525,7 @@ mod tests {
             compaction_cooldown: Some(8),
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router.save_export(&config).await.unwrap();
 
@@ -7820,6 +7826,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         fork_router
             .create_export(fork_config, false, Some("parent"), None)
@@ -7899,6 +7906,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         }).await.unwrap();
         drop(child);
 
@@ -7936,6 +7944,7 @@ mod tests {
                     compaction_cooldown: None,
                     source: None,
                     kind: None,
+                    ublk_queues: None,
                 },
                 false,
                 Some("child"),
@@ -8052,6 +8061,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(fork_config, false, Some("parent"), None)

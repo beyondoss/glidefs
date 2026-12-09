@@ -20,8 +20,10 @@
 
 pub mod buffer_pool;
 pub mod device;
+mod device_map;
 mod ffi_layout;
 pub mod numa;
+pub(crate) mod teardown;
 mod worker_pool;
 mod zc_pool;
 
@@ -29,6 +31,7 @@ use worker_pool::WorkerPool;
 
 use crate::block::handler::BlockHandler;
 pub use device::KernelFeatures;
+pub use device_map::Flush;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,13 +72,14 @@ struct ProbedDev {
     nr_queues: u16,
 }
 
-/// The server holds as many devices as it can give queues to. Returned (inside the `anyhow::Error`
+/// The server holds as many queues as its pool has slots for. Returned (inside the `anyhow::Error`
 /// from [`UblkServer::add_device`]) before any kernel device exists, so a caller can tell "full"
 /// from "failed" with `downcast_ref`.
 #[derive(Debug, thiserror::Error)]
-#[error("ublk device capacity reached: {devices} of {capacity} devices")]
+#[error("ublk queue capacity reached: {held} of {capacity} queue slots held, {need} needed")]
 pub struct DeviceCapacity {
-    pub devices: usize,
+    pub held: usize,
+    pub need: usize,
     pub capacity: usize,
 }
 
@@ -92,6 +96,10 @@ pub struct UblkServer {
     devices: HashMap<String, device::UblkDevice>,
     /// Directory for persisting device ID mapping (enables stable device paths).
     cache_dir: Option<PathBuf>,
+    /// The device-id map's file, written off this server's mutex (`device_map`).
+    device_map: Arc<device_map::DeviceMap>,
+    /// The ids the previous run persisted, read once: a lookup per add used to read and parse the file under the mutex.
+    startup_ids: Option<HashMap<String, i32>>,
     /// Cached NUMA node of `cache_dir`'s backing block device, resolved
     /// once on first `add_device` / `recover`. `Some(None)` = resolved
     /// and the device reports `numa_node = -1` (single-node host,
@@ -145,6 +153,8 @@ impl UblkServer {
             features,
             devices: HashMap::new(),
             cache_dir: None,
+            device_map: device_map::DeviceMap::new(None),
+            startup_ids: None,
             cache_dir_numa_node: std::sync::OnceLock::new(),
             pool,
         }
@@ -179,28 +189,38 @@ impl UblkServer {
         self
     }
 
-    /// Devices this server can hold, or `None` when nothing but the host bounds it. On the zero-copy
-    /// transport every queue takes a slot on a ZC worker's ring (`K * ZC_MAX_QUEUES` in all), so the
-    /// pool holds `queues / nr_queues` devices; `max_devices` can only lower that.
-    pub fn device_capacity(&self) -> Option<usize> {
-        let zc = self
-            .features
-            .zero_copy
-            .then(|| self.pool.zc_queue_capacity() / usize::from(self.nr_queues.max(1)));
-        match (zc, self.max_devices) {
+    /// Queues a device gets when its export names none.
+    pub fn nr_queues(&self) -> u16 {
+        self.nr_queues
+    }
+
+    /// Queue slots this server can hold, or `None` when nothing but the host bounds it. On the zero-copy transport every queue takes a
+    /// slot on a ZC worker's ring (`K * ZC_MAX_QUEUES` in all); `max_devices` can only lower that, counted at the server's default queues
+    /// per device. A device takes as many slots as it has queues (`add_device`'s `queues`), so how many devices fit depends on the guests.
+    pub fn queue_capacity(&self) -> Option<usize> {
+        let zc = self.features.zero_copy.then(|| self.pool.zc_queue_capacity());
+        let cfg = self.max_devices.map(|m| m.saturating_mul(usize::from(self.nr_queues.max(1))));
+        match (zc, cfg) {
             (Some(z), Some(m)) => Some(z.min(m)),
             (z, m) => z.or(m),
         }
     }
 
-    /// Devices currently registered.
-    pub fn device_count(&self) -> usize {
-        self.devices.len()
+    /// Queue slots held: those of the registered devices, and on the zero-copy transport those of devices still being torn down, whose
+    /// queues keep their slots until the queues end. A node that read only the registered devices would admit creates the pool cannot place.
+    pub fn queues_held(&self) -> usize {
+        let registered: usize = self.devices.values().map(|d| usize::from(d.nr_queues())).sum();
+        if self.features.zero_copy {
+            registered.max(self.pool.zc_queues_in_use())
+        } else {
+            registered
+        }
     }
 
     /// Set the cache directory for persisting device ID mappings.
     /// Required for stable device paths across restarts.
     pub fn with_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.device_map = device_map::DeviceMap::new(Some(dir.join(DEVICE_MAP_FILE)));
         self.cache_dir = Some(dir);
         self
     }
@@ -253,25 +273,16 @@ impl UblkServer {
         map
     }
 
-    /// Persist current device mapping to disk.
+    /// Record the current device mapping for the writer (`device_map`); no I/O. Await [`Self::flush`] with the mutex dropped to know it
+    /// is on disk.
     fn persist_devices(&self) {
-        let Some(ref cache_dir) = self.cache_dir else {
-            return;
-        };
-        let map: HashMap<&str, i32> = self
-            .devices
-            .iter()
-            .map(|(name, dev)| (name.as_str(), dev.dev_id()))
-            .collect();
-        let path = cache_dir.join(DEVICE_MAP_FILE);
-        match serde_json::to_string(&map) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
-                    tracing::warn!(path = %path.display(), error = %e, "failed to persist ublk device map");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to serialize ublk device map"),
-        }
+        let ids = self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_id())).collect();
+        self.device_map.record(ids);
+    }
+
+    /// What to await, after dropping the mutex, for every change so far to be in `ublk_devices.json`.
+    pub fn flush(&self) -> Flush {
+        self.device_map.flush()
     }
 
     /// Register a ublk device for an export. Returns the `/dev/ublkbN` path.
@@ -299,6 +310,7 @@ impl UblkServer {
         &mut self,
         export_name: &str,
         handler: Arc<BlockHandler>,
+        queues: Option<u16>,
     ) -> anyhow::Result<PathBuf> {
         if self.devices.contains_key(export_name) {
             anyhow::bail!(
@@ -306,14 +318,10 @@ impl UblkServer {
                 export_name
             );
         }
-        if let Some(capacity) = self.device_capacity()
-            && self.devices.len() >= capacity
-        {
-            return Err(DeviceCapacity { devices: self.devices.len(), capacity }.into());
+        if self.startup_ids.is_none() {
+            self.startup_ids = Some(self.load_persisted_indices());
         }
-
-        let preferred_id = self.load_persisted_indices()
-            .get(export_name).copied();
+        let preferred_id = self.startup_ids.as_ref().and_then(|m| m.get(export_name).copied());
         let preferred_node = self.preferred_node();
 
         // Probe the kernel for a QUIESCED glidefs-owned device at our
@@ -323,6 +331,18 @@ impl UblkServer {
             Some(dev_id) => probe_quiesced_glidefs(dev_id, export_name).await,
             None => None,
         };
+
+        // Slots, not devices: a device takes its queues, and a device taken for removal leaves the list at once but its queues hold their
+        // slots until they end. A device admitted past the pool is refused at its last queue with the earlier ones hosted. Refused here, no
+        // kernel device exists.
+        // A quiesced device recovered in place keeps the queues it has.
+        let need = quiesced_nr_queues.unwrap_or_else(|| queues.unwrap_or(self.nr_queues)).max(1);
+        let held = self.queues_held();
+        if let Some(capacity) = self.queue_capacity()
+            && !glidefs_kernels::ublk_admit_kernel::admit(held as u64, u64::from(need), capacity as u64)
+        {
+            return Err(DeviceCapacity { held, need: usize::from(need), capacity }.into());
+        }
 
         let name = export_name.to_string();
         let device = if let (Some(dev_id), Some(nr_queues)) =
@@ -345,7 +365,7 @@ impl UblkServer {
         } else {
             device::UblkDevice::register(
                 handler,
-                self.nr_queues,
+                need,
                 name.clone(),
                 &self.features,
                 preferred_id,
@@ -355,6 +375,9 @@ impl UblkServer {
             .await?
         };
         let path = device.dev_path().to_path_buf();
+        if let Some(m) = self.startup_ids.as_mut() {
+            m.remove(&name);
+        }
         self.devices.insert(name, device);
         self.persist_devices();
 
@@ -493,31 +516,11 @@ pub async fn unregister_device(
 ) -> anyhow::Result<()> {
     tracing::info!(export = %export_name, "removing ublk device");
     let dev_id = device.dev_id();
-    if let Err(e) = device.unregister().await {
-        // Unregister failed (e.g., worker thread stuck). Force-kill the kernel
-        // device so add_device can reuse the dev_id without hitting EBUSY.
-        tracing::warn!(
-            export = %export_name,
-            dev_id,
-            error = %e,
-            "ublk unregister failed — force-killing kernel device"
-        );
-        if let Err(kill_err) = tokio::task::spawn_blocking(move || {
-            let ctrl = ublk_core::ctrl::UblkCtrl::new_simple(dev_id)?;
-            ctrl.kill_dev()?;
-            // Give kernel a moment to release the device
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?
-        {
-            tracing::warn!(
-                dev_id,
-                error = %kill_err,
-                "force kill also failed — device may be leaked"
-            );
-        }
-    }
+    // A device that cannot be torn down in time is already handed to the background teardown (`teardown::Teardown::detach`), which retries
+    // until `DEL_DEV` succeeds and keeps the device's queue slots counted; the caller sees the error.
+    device.unregister().await.inspect_err(|e| {
+        tracing::warn!(export = %export_name, dev_id, error = %e, "ublk unregister did not finish; the teardown continues in the background");
+    })?;
     Ok(())
 }
 

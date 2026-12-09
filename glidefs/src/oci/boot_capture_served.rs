@@ -281,7 +281,7 @@ async fn capture_once(
 
     let dev_name = format!("profile-{base_name}-{run}").replace('/', "-");
     let mut server = UblkServer::new();
-    let dev = match server.add_device(&dev_name, Arc::clone(&handler)).await {
+    let dev = match server.add_device(&dev_name, Arc::clone(&handler), None).await {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(error = %e, "boot profiling: ublk add_device failed; skipping");

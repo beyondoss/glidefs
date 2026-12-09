@@ -87,6 +87,10 @@ pub struct CreateVolumeRequest {
     /// The export's kind, recorded in its definition ([`ExportConfig::kind`]): `"data_volume"` for a data volume. Omit for none.
     #[serde(default)]
     pub kind: Option<ExportKind>,
+    /// ublk queues for this export's device ([`ExportConfig::ublk_queues`]). Taken at the device's creation: a PUT that finds the
+    /// device attached keeps its queues. A re-attach records the request's, so the stored count follows the caller's. Omit for the server's default.
+    #[serde(default)]
+    pub ublk_queues: Option<u16>,
 }
 
 /// Optional request body for POST /api/exports/{name}/snapshot.
@@ -425,6 +429,17 @@ async fn create_or_attach_volume(
     req: &CreateVolumeRequest,
     from: &FromRef,
 ) -> Response<BoxBody> {
+    if let Some(q) = req.ublk_queues
+        && !glidefs_kernels::ublk_admit_kernel::queues_request_ok(q)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "ublk_queues_invalid: ublk_queues must be from 1 to {}, got {q}",
+                glidefs_kernels::ublk_admit_kernel::MAX_DEVICE_QUEUES
+            ),
+        );
+    }
     // Hold the export set steady against a handoff: the predecessor fences it
     // from HELLO on, so an export is either in the snapshot the successor
     // takes over or created after the successor serves. Held across create,
@@ -514,8 +529,13 @@ async fn create_or_attach_volume(
     // create a fresh empty volume at the wrong pool. Resolve-by-name.
     // The source is read in the same round trip (its answer is used only when the name is not already defined): the two reads are
     // independent, and a create or fork pays for the slower one, not both.
+    #[cfg(not(feature = "mut_serial_resolve"))]
     let (resolved, source) = futures::future::join(router.resolve_export(name), router.resolve_source(from)).await;
-    let fresh = matches!(resolved, Ok(None));
+    #[cfg(feature = "mut_serial_resolve")]
+    let (resolved, source) = {
+        let resolved = router.resolve_export(name).await;
+        (resolved, router.resolve_source(from).await)
+    };
     let resolved = match resolved {
         Ok(r) => r,
         Err(e) => {
@@ -526,6 +546,8 @@ async fn create_or_attach_volume(
         }
     };
 
+    // The definition was read as absent: a new volume's definition is written create-only, with no second read of the key.
+    let defined = resolved.is_some();
     let (config, fork_manifest, fork_seq) = if let Some(existing) = resolved {
         // RE-ATTACH: adopt the persisted pool + on-disk geometry (these MUST
         // match the stored data); honor runtime prefs; never re-fork, never
@@ -541,6 +563,7 @@ async fn create_or_attach_volume(
             compaction_cooldown: req.compaction_cooldown.or(existing.compaction_cooldown),
             source: existing.source.clone(),
             kind: ExportKind::on_reattach(existing.kind, req.kind),
+            ublk_queues: req.ublk_queues.or(existing.ublk_queues),
         };
         info!(
             export = %name,
@@ -570,6 +593,7 @@ async fn create_or_attach_volume(
             compaction_cooldown: req.compaction_cooldown,
             source: from.as_source(),
             kind: req.kind,
+            ublk_queues: req.ublk_queues,
         };
         (config, src.manifest_name, src.snapshot_sequence)
     };
@@ -636,7 +660,7 @@ async fn create_or_attach_volume(
             }
             #[cfg(target_os = "linux")]
             let (save_result, register_result) = tokio::join!(
-                router.save_new_export(&effective, fresh),
+                save_definition(router, &effective, defined),
                 router.register_device(name, &transport),
             );
             #[cfg(target_os = "linux")]
@@ -644,7 +668,7 @@ async fn create_or_attach_volume(
                 attach.registering = false;
             }
             #[cfg(not(target_os = "linux"))]
-            let save_result = router.save_new_export(&effective, fresh).await;
+            let save_result = save_definition(router, &effective, defined).await;
             attach.saved = save_result.is_ok();
             #[cfg(target_os = "linux")]
             {
@@ -716,6 +740,11 @@ async fn create_or_attach_volume(
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+/// Write a volume's definition: create-only when the request read it as absent (`defined` false), else the read-and-compare save.
+async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: bool) -> Result<(), RouterError> {
+    if defined { router.save_export(config).await } else { router.save_new_export(config).await }
 }
 
 /// The attach of a volume between `create_export` and the end of `create_or_attach_volume`. If the future is dropped before
@@ -1678,6 +1707,21 @@ where
                 let pools = GLOBAL_POOLS_INITIALIZED.load(Ordering::Relaxed);
                 let heap_fallbacks = GLOBAL_HEAP_FALLBACKS.load(Ordering::Relaxed);
                 let heap_alloc_failures = GLOBAL_HEAP_ALLOC_FAILURES.load(Ordering::Relaxed);
+                {
+                    use crate::block::ublk::teardown::{TEARDOWNS_BACKGROUNDED, TEARDOWNS_COMPLETED, TEARDOWN_ATTEMPTS_FAILED};
+                    let bg = TEARDOWNS_BACKGROUNDED.load(Ordering::Relaxed);
+                    let done = TEARDOWNS_COMPLETED.load(Ordering::Relaxed);
+                    let failed = TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed);
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardowns_backgrounded_total ublk devices whose teardown (rollback or DELETE) did not finish in time or failed a control command and was handed to the background retry");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardowns_backgrounded_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_teardowns_backgrounded_total {bg}");
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardowns_pending ublk devices in background teardown, not yet deleted; each keeps its queue slots counted. Non-zero for minutes means DEL_DEV keeps failing");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardowns_pending gauge");
+                    let _ = writeln!(output, "glidefs_ublk_teardowns_pending {}", bg.saturating_sub(done));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardown_attempts_failed_total STOP_DEV or DEL_DEV commands of a teardown that failed (retried)");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardown_attempts_failed_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_teardown_attempts_failed_total {failed}");
+                }
                 let _ = writeln!(
                     output,
                     "# HELP glidefs_ublk_buffer_pool_acquires_total USER_COPY bounce buffers acquired from per-worker pool"
@@ -2007,6 +2051,28 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    /// `ublk_queues` outside 1..=4 is a typed 400 before any export exists; 1 and 4 are accepted. Red under `mut_queues_unbounded`.
+    #[tokio::test]
+    async fn a_ublk_queues_request_outside_one_to_four_is_a_typed_400() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        for (i, q) in [0u32, 5, 17, 65535].into_iter().enumerate() {
+            let body = format!(r#"{{"size_gb": 0.01, "ublk_queues": {q}}}"#);
+            let resp = request(&router, Method::PUT, &format!("/api/exports/bad-{i}"), Some(&body)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "ublk_queues {q}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(v["error"].as_str().unwrap().starts_with("ublk_queues_invalid"), "{v}");
+            let gone = request(&router, Method::GET, &format!("/api/exports/bad-{i}"), None).await;
+            assert_eq!(gone.status(), StatusCode::NOT_FOUND, "a refused request leaves no export");
+        }
+        for (i, q) in [1u32, 4].into_iter().enumerate() {
+            let body = format!(r#"{{"size_gb": 0.01, "ublk_queues": {q}}}"#);
+            let resp = request(&router, Method::PUT, &format!("/api/exports/ok-{i}"), Some(&body)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "ublk_queues {q}");
+        }
+    }
+
     #[tokio::test]
     async fn test_put_creates_export() {
         let temp = TempDir::new().unwrap();
@@ -2075,6 +2141,7 @@ mod tests {
             compaction_cooldown: None,
             source: Some(format!("volume:{pool}")),
             kind: None,
+            ublk_queues: None,
         }
     }
 
@@ -2700,7 +2767,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn device_registration_failures_are_never_a_created() {
-        let full = RouterError::DeviceCapacity { name: "v".into(), devices: 4, capacity: 4 };
+        let full = RouterError::DeviceCapacity { name: "v".into(), held: 4, need: 1, capacity: 4 };
         assert_eq!(device_error_response("v", &full).status(), StatusCode::INSUFFICIENT_STORAGE);
         let other = RouterError::Io(std::io::Error::other("boom"));
         assert_eq!(device_error_response("v", &other).status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -2756,6 +2823,87 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     const UBLK_CAP: usize = 16;
 
+    /// The pool counts queue slots, not devices: with 16 slots, a 4-queue device takes four of them, so three 4-queue devices and four 1-queue
+    /// devices fill it, and a fifth 1-queue device (or a second 4-queue one past 12 slots) is refused 507. `ublk_queues` is the stats' count.
+    /// Needs root and /dev/ublk-control; fails (never skips) without them. Run: `sudo -E cargo test -p glidefs --lib ublk_queue_slots -- --ignored`.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs root and /dev/ublk-control"]
+    async fn ublk_queue_slots_are_what_the_pool_counts() {
+        assert!(
+            ExportRouter::device_available("ublk") && std::fs::File::open("/dev/ublk-control").is_ok(),
+            "needs root and /dev/ublk-control"
+        );
+        let temp = TempDir::new().unwrap();
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = Arc::new(
+            ExportRouter::new(RouterConfig {
+                object_store: s3,
+                db_path: "test".to_string(),
+                cache_dir: temp.path().to_path_buf(),
+                block_size: 128 * 1024,
+                clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
+                pack_index_cache: None,
+                max_s3_uploads: 0,
+                max_s3_downloads: 0,
+                default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
+                ublk_nr_queues: 1,
+                ublk_max_devices: Some(UBLK_CAP),
+                nbd_dead_conn_timeout: 0,
+                max_exports: 10_000,
+                manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                profile: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let checks = tokio::spawn(ublk_queue_slot_checks(Arc::clone(&router)));
+        let result = checks.await;
+        for i in 0..8 {
+            request(&router, Method::DELETE, &format!("/api/exports/q-{i}"), None).await;
+        }
+        if let Err(e) = result {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn ublk_queue_slot_checks(router: Arc<ExportRouter>) {
+        let put = |i: usize, queues: u16| {
+            let router = Arc::clone(&router);
+            async move {
+                let body = format!(r#"{{"size_gb": 0.01, "transport": "ublk", "ublk_queues": {queues}}}"#);
+                request(&router, Method::PUT, &format!("/api/exports/q-{i}"), Some(&body)).await
+            }
+        };
+        for i in 0..3 {
+            let r = put(i, 4).await;
+            let status = r.status();
+            assert_eq!(status, StatusCode::CREATED, "4-queue device {i}: {}", body_json(r).await);
+        }
+        let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
+        assert_eq!(stats["ublk_queues"], 12, "three 4-queue devices hold 12 slots, not 3");
+        // Past the per-device cap is the caller's mistake, not a full pool.
+        let r = put(3, 5).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // Four 1-queue devices fit in the 4 free slots.
+        for i in 3..7 {
+            let r = put(i, 1).await;
+            let status = r.status();
+            assert_eq!(status, StatusCode::CREATED, "1-queue device {i}: {}", body_json(r).await);
+        }
+        let r = put(7, 1).await;
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE, "16 of 16 slots held");
+        let r = put(7, 4).await;
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE, "a 4-queue device does not fit either, and leaves nothing behind");
+        let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
+        assert_eq!(stats["ublk_queues"], 16);
+        assert_eq!(stats["ublk_queue_capacity"], 16);
+        // Zero queues is the caller's mistake, not a device.
+        let r = put(7, 0).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     async fn ublk_capacity_checks(router: Arc<ExportRouter>) {
         const CAP: usize = UBLK_CAP;
@@ -2792,8 +2940,8 @@ mod tests {
         let listed = body_json(request(&router, Method::GET, "/api/exports", None).await).await;
         assert_eq!(listed["exports"].as_array().unwrap().len(), CAP, "refused exports must not stay registered");
         let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
-        assert_eq!(stats["ublk_devices"], CAP);
-        assert_eq!(stats["ublk_device_capacity"], CAP);
+        assert_eq!(stats["ublk_queues"], CAP, "one queue each");
+        assert_eq!(stats["ublk_queue_capacity"], CAP);
 
         // Free one: the next PUT, which was refused before, now gets a device.
         let resp = request(&router, Method::DELETE, "/api/exports/cap-0", None).await;
@@ -3728,5 +3876,177 @@ mod tests {
         let info: ExportInfoResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(info.name, "vol1");
         assert_eq!(info.transport, "nbd");
+    }
+
+    /// An object store that counts every request by (verb, key shape): the store a create or a delete cycle is measured against.
+    /// A key's shape is the key with the export names replaced by `<n>`, so a count reads "one GET of an `export.json`".
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        inner: object_store::memory::InMemory,
+        seen: std::sync::Mutex<Vec<(&'static str, String)>>,
+        /// When set, a GET of a key containing the first string and a GET of a key containing the second wait for each other (2 s): the two
+        /// reads are in flight together or the one that arrives first fails the request.
+        rendezvous: std::sync::Mutex<Option<(&'static str, &'static str, Arc<tokio::sync::Barrier>)>>,
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingStore")
+        }
+    }
+
+    impl CountingStore {
+        fn note(&self, verb: &'static str, key: &object_store::path::Path) {
+            self.seen.lock().unwrap().push((verb, key.to_string()));
+        }
+        /// Forget what was counted so far (the next phase starts at zero).
+        fn reset(&self) {
+            self.seen.lock().unwrap().clear();
+        }
+        /// Count of `verb` requests whose key contains `needle`.
+        fn count(&self, verb: &str, needle: &str) -> usize {
+            self.seen.lock().unwrap().iter().filter(|(v, k)| *v == verb && k.contains(needle)).count()
+        }
+        /// Index in the request log of the first `verb` request whose key contains `needle`.
+        fn position(&self, verb: &str, needle: &str) -> Option<usize> {
+            self.seen.lock().unwrap().iter().position(|(v, k)| *v == verb && k.contains(needle))
+        }
+        fn total(&self, verb: &str) -> usize {
+            self.seen.lock().unwrap().iter().filter(|(v, _)| *v == verb).count()
+        }
+        /// `verb key` lines, sorted, for a failure message and the before/after table.
+        fn table(&self) -> String {
+            let mut lines: Vec<String> = self.seen.lock().unwrap().iter().map(|(v, k)| format!("{v} {k}")).collect();
+            lines.sort();
+            lines.join("\n")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.note("PUT", location);
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.note("PUT", location);
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.note(if options.head { "HEAD" } else { "GET" }, location);
+            let gate = self.rendezvous.lock().unwrap().as_ref().and_then(|(a, b, bar)| {
+                let k = location.to_string();
+                (!options.head && (k.contains(a) || k.contains(b))).then(|| Arc::clone(bar))
+            });
+            if let Some(bar) = gate {
+                if tokio::time::timeout(std::time::Duration::from_secs(2), bar.wait()).await.is_err() {
+                    return Err(object_store::Error::Generic { store: "CountingStore", source: "rendezvous: the other read was never started".into() });
+                }
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("DELETE", location);
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+            offset: &object_store::path::Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("COPY", to);
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("COPY", to);
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// One restore-create (a fork of a snapshot) then its purge, against a counting store: the S3 requests of each, by verb and key.
+    #[tokio::test]
+    async fn s3_requests_of_a_fork_and_of_its_purge() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap_or_else(|| panic!("snapshot reply: {body}")).to_string();
+
+        store.reset();
+        // The name's definition and the source's index entry are read together: each GET waits for the other to be in flight, so a serial
+        // resolve (`mut_serial_resolve`) fails its first read and the fork is not created.
+        *store.rendezvous.lock().unwrap() = Some(("/fork1/export.json", "index/snapshots/", Arc::new(tokio::sync::Barrier::new(2))));
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/fork1", Some(&from)).await;
+        *store.rendezvous.lock().unwrap() = None;
+        assert_eq!(resp.status(), StatusCode::CREATED, "the fork's two reads are concurrent");
+        eprintln!("== FORK requests ==\n{}", store.table());
+        // A new volume's definition is read once (`resolve_export`) and written once, create-only: no second read, no HEAD.
+        assert_eq!(store.count("GET", "/fork1/export.json"), 1, "{}", store.table());
+        assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
+        assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
+        assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
+        eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/fork1?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        eprintln!("== PURGE requests ==\n{}", store.table());
+        eprintln!("PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+        // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
+        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
+        assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.
+    /// `mut_purge_manifest_first` swaps the two and turns this red.
+    #[tokio::test]
+    async fn a_purge_deletes_a_snapshots_index_entry_before_its_manifest() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/vol/snapshot", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let entry = store.position("DELETE", "index/snapshots/vol@0.json").unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
+        let manifest = store.position("DELETE", "snapshots/vol/00000000000000000000").unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
+        assert!(entry < manifest, "the index entry goes before its manifest (entry at {entry}, manifest at {manifest})");
+        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
     }
 }

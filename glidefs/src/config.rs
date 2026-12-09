@@ -379,7 +379,7 @@ pub struct NbdConfig {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub max_exports: Option<usize>,
 
-    /// Maximum concurrent HTTP API connections (default: 256).
+    /// Maximum concurrent HTTP API connections (default: 1024).
     /// Same OOM-protection rationale as `max_connections`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub api_max_connections: Option<usize>,
@@ -450,6 +450,12 @@ pub struct ExportConfig {
     /// (`ExportKind::on_reattach`). `None`: undeclared (an instance's disk, a snapshot fork, a base).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub kind: Option<ExportKind>,
+
+    /// ublk I/O queues of this export's device (each takes a slot in the zero-copy worker pool). The creator sizes it to the guest's
+    /// vCPUs (instd: `min(vcpus, cap)`); recorded here so a restart registers the device with the same count. `None`: the server's
+    /// `[servers.ublk] nr_queues`. Ignored by the NBD transport.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ublk_queues: Option<u16>,
 }
 
 /// The kind an export's creator declared ([`ExportConfig::kind`]).
@@ -574,7 +580,10 @@ impl NbdConfig {
     /// steady-state. Operators should still tune this via
     /// `[servers.nbd] max_exports` for smaller instances.
     pub const DEFAULT_MAX_EXPORTS: usize = 20_000;
-    pub const DEFAULT_API_MAX_CONNECTIONS: usize = 256;
+    /// One permit per open API connection (`block/api.rs`, held until the client closes), and a connection past the cap is dropped, so a caller
+    /// sees a reset. Its callers' own pools must fit under it: instd alone holds up to 200 general + 64 delete requests (and keeps idle ones
+    /// pooled), which 256 left no room beyond; at 50 creates/s with every fork queued behind the ublk mutex, 7% of creates failed here.
+    pub const DEFAULT_API_MAX_CONNECTIONS: usize = 1024;
 
     /// Cap on concurrent NBD client connections (TCP + Unix).
     pub fn max_connections(&self) -> usize {
@@ -612,6 +621,7 @@ impl NbdConfig {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             }];
         }
 
@@ -627,6 +637,7 @@ impl NbdConfig {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         }]
     }
 }
@@ -952,6 +963,7 @@ impl Settings {
                         compaction_cooldown: None,
                         source: None,
                         kind: None,
+                        ublk_queues: None,
                     }],
                     device_name: None,
                     device_size_gb: None,
@@ -1007,6 +1019,18 @@ mod tests {
     use super::*;
     use std::env;
     use tempfile::NamedTempFile;
+
+    /// An export's ublk queues are part of its definition: written to `export.json`, read back for the device a restart registers, and
+    /// absent (not `null`) for an export that names none, so a definition written before the field existed reads as the server's default.
+    #[test]
+    fn an_exports_ublk_queues_survive_its_definition() {
+        let mut c: ExportConfig = serde_json::from_str(r#"{"name":"vm-1","size_gb":1.0}"#).unwrap();
+        assert_eq!(c.ublk_queues, None, "a definition without the field names none");
+        assert!(!serde_json::to_string(&c).unwrap().contains("ublk_queues"));
+        c.ublk_queues = Some(3);
+        let back: ExportConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.ublk_queues, Some(3));
+    }
 
     #[test]
     fn test_env_var_expansion() {

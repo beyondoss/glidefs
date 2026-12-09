@@ -178,6 +178,8 @@ pub struct UblkDevice {
     /// underlying mmaps + control fd alive while workers' UblkQueues
     /// reference it. Dropped in `unregister`/`Drop`.
     _dev: Arc<UblkDev>,
+    /// The pool's hold for devices in background teardown (see `teardown`).
+    teardown_held: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl UblkDevice {
@@ -365,6 +367,8 @@ impl UblkDevice {
 
         let export_for_json = export_name.clone();
         let handler_for_workers = Arc::clone(&handler);
+        let teardown_held = pool.teardown_held();
+        let teardown_held_for_rollback = Arc::clone(&teardown_held);
 
         // All control-plane ops in one blocking task — same thread for
         // build, UblkDev::new, start_dev, and the original ctrl's Drop.
@@ -445,53 +449,84 @@ impl UblkDevice {
 
                 // AddQueue dispatch via blocking sends. Each worker's
                 // mpsc::Sender accepts blocking_send from a sync ctx.
+                //
+                // From the first dispatch on, a worker may host a queue of this device, and a hosted
+                // queue maps the char device and holds an `Arc<UblkDev>`, which the kernel's
+                // `DEL_DEV` waits out (`ublk_ctrl_del_dev`). So every failure below, wherever it
+                // happens, leaves through `rollback`, which removes every dispatched queue before the
+                // `ctrl` drop deletes the device. (Returning with `?` here once left queues hosted
+                // and the delete in the kernel for ever.)
+                let dev_id_i32 = i32::try_from(dev.dev_info.dev_id)
+                    .map_err(|_| anyhow::anyhow!("dev_id overflows i32"))?;
                 let t = std::time::Instant::now();
-                let mut readys = Vec::with_capacity(actual_nr_queues as usize);
+                let mut failure: Option<anyhow::Error> = None;
+                let mut dispatched: Vec<(u16, usize, tokio::sync::oneshot::Receiver<Result<(), String>>)> =
+                    Vec::with_capacity(actual_nr_queues as usize);
                 for qid in 0..actual_nr_queues {
                     let (worker_idx, snap) = &worker_dispatch[qid as usize];
                     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                    snap.inbox
+                    if snap
+                        .inbox
                         .blocking_send(super::worker_pool::WorkerMsg::AddQueue {
                             dev: Arc::clone(&dev),
                             handler: Arc::clone(&handler_for_workers),
                             qid,
                             ready: ready_tx,
                         })
-                        .map_err(|_| anyhow::anyhow!("worker {worker_idx} channel closed"))?;
+                        .is_err()
+                    {
+                        failure = Some(anyhow::anyhow!("worker {worker_idx} channel closed"));
+                        break;
+                    }
                     super::device::signal_eventfd(snap.eventfd.fd());
-                    readys.push((*worker_idx, ready_rx));
+                    dispatched.push((qid, *worker_idx, ready_rx));
                 }
                 timings.addqueue_send_us = t.elapsed().as_micros();
 
-                for (qid_, (worker_idx, ready_rx)) in readys.into_iter().enumerate() {
+                // Every dispatched queue is answered (placed, or refused), and every answer is read:
+                // a refusal does not stop the loop, because the queues after it are hosted all the same.
+                let mut dispatched_qids: Vec<u16> = Vec::with_capacity(dispatched.len());
+                for (qid_, worker_idx, ready_rx) in dispatched {
                     let t_recv = std::time::Instant::now();
-                    let result = ready_rx
-                        .blocking_recv()
-                        .map_err(|_| anyhow::anyhow!("worker {worker_idx} dropped ready sender"))?;
+                    let result = ready_rx.blocking_recv();
                     timings.ready_recv_us += t_recv.elapsed().as_micros();
-                    result
-                        .map_err(|s| anyhow::anyhow!("worker {worker_idx} AddQueue failed: {s}"))?;
-                    // `configure_queue` records the queue's owner thread
-                    // tid and, on the last queue, calls `build_json` —
-                    // which is what populates `/run/ublksrvd/{dev_id}.json`
-                    // with `target_data.export_name`. Without it the next
-                    // daemon's recover_quiesced_devices can't identify
-                    // which export each kernel device belongs to.
-                    //
-                    // We pass `0` as the tid because under the worker-
-                    // pool model many queues share one worker thread —
-                    // there's no meaningful 1:1 mapping. The tid is only
-                    // used for diagnostics; recovery doesn't depend on it.
-                    let t_cfg = std::time::Instant::now();
-                    let _ = ctrl.configure_queue(&dev, qid_ as u16, 0);
-                    let cfg_us = t_cfg.elapsed().as_micros();
-                    // The last configure_queue triggers build_json (one
-                    // ioctl per qid for queue_affinity) — track it
-                    // separately so we can see if it dominates.
-                    if (qid_ as u16) + 1 == actual_nr_queues {
-                        timings.configure_queue_last_us = cfg_us;
-                    } else {
-                        timings.configure_queue_us += cfg_us;
+                    dispatched_qids.push(qid_);
+                    match result {
+                        Err(_) => {
+                            failure.get_or_insert_with(|| {
+                                anyhow::anyhow!("worker {worker_idx} dropped ready sender")
+                            });
+                        }
+                        Ok(Err(s)) => {
+                            failure.get_or_insert_with(|| {
+                                anyhow::anyhow!("worker {worker_idx} AddQueue failed: {s}")
+                            });
+                        }
+                        Ok(Ok(())) if failure.is_none() => {
+                            // `configure_queue` records the queue's owner thread
+                            // tid and, on the last queue, calls `build_json` —
+                            // which is what populates `/run/ublksrvd/{dev_id}.json`
+                            // with `target_data.export_name`. Without it the next
+                            // daemon's recover_quiesced_devices can't identify
+                            // which export each kernel device belongs to.
+                            //
+                            // We pass `0` as the tid because under the worker-
+                            // pool model many queues share one worker thread —
+                            // there's no meaningful 1:1 mapping. The tid is only
+                            // used for diagnostics; recovery doesn't depend on it.
+                            let t_cfg = std::time::Instant::now();
+                            let _ = ctrl.configure_queue(&dev, qid_, 0);
+                            let cfg_us = t_cfg.elapsed().as_micros();
+                            // The last configure_queue triggers build_json (one
+                            // ioctl per qid for queue_affinity) — track it
+                            // separately so we can see if it dominates.
+                            if (qid_) + 1 == actual_nr_queues {
+                                timings.configure_queue_last_us = cfg_us;
+                            } else {
+                                timings.configure_queue_us += cfg_us;
+                            }
+                        }
+                        Ok(Ok(())) => {}
                     }
                 }
 
@@ -499,9 +534,17 @@ impl UblkDevice {
                 // END_USER_RECOVERY for the recovery path; ublk-core's
                 // start_dev() picks based on device state).
                 let t = std::time::Instant::now();
-                ctrl.start_dev(&dev)
-                    .map_err(|e| anyhow::anyhow!("start_dev failed: {e:?}"))?;
+                if failure.is_none()
+                    && let Err(e) = ctrl.start_dev(&dev)
+                {
+                    failure = Some(anyhow::anyhow!("start_dev failed: {e:?}"));
+                }
                 timings.start_dev_us = t.elapsed().as_micros();
+
+                if let Some(e) = failure {
+                    rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids, teardown_held_for_rollback);
+                    return Err(e);
+                }
 
                 let dev_id = i32::try_from(ctrl.dev_info().dev_id)
                     .map_err(|_| anyhow::anyhow!("dev_id overflows i32"))?;
@@ -603,7 +646,13 @@ impl UblkDevice {
             export_name,
             worker_handles,
             _dev: dev,
+            teardown_held,
         })
+    }
+
+    /// Queues this device holds slots for (what the kernel allocated, which is what the pool counts).
+    pub fn nr_queues(&self) -> u16 {
+        self.nr_queues
     }
 
     /// The kernel-assigned device ID.
@@ -653,6 +702,7 @@ impl UblkDevice {
         let dev_id = this.dev_id;
         let worker_handles = unsafe { std::ptr::read(&this.worker_handles) };
         let _dev = unsafe { std::ptr::read(&this._dev) };
+        let teardown_held = unsafe { std::ptr::read(&this.teardown_held) };
         // Drop the remaining `Copy`/leaf fields. `dev_path` is a
         // `PathBuf` — it must be dropped to free its allocation. Same
         // for `export_name`.
@@ -692,86 +742,30 @@ impl UblkDevice {
         // worker's tick processes the abort CQEs from (a)). Once both
         // have reported done, we explicitly drop `_dev` for (c), then
         // call `del_dev` on a blocking thread for (d).
-        use futures::stream::{FuturesUnordered, StreamExt};
-        let mut remove_acks = FuturesUnordered::new();
-        for (qid, handle) in worker_handles.iter().enumerate() {
-            let key = super::worker_pool::QueueKey {
-                dev_id,
-                qid: qid as u16,
-            };
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            let msg = super::worker_pool::WorkerMsg::RemoveQueue { key, done: done_tx };
-            match handle.inbox.try_send(msg) {
-                Ok(()) => {
-                    signal_eventfd(handle.eventfd.fd());
-                    remove_acks.push(done_rx);
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!(dev_id, qid, "worker inbox full during unregister");
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    tracing::warn!(
-                        dev_id,
-                        qid,
-                        "worker inbox closed during unregister (worker thread exited?)"
-                    );
-                }
-            }
-        }
-
-        // (a) STOP_DEV on a blocking thread, in parallel with the
-        //     worker-side drain.
+        let td = super::teardown::Teardown::new(
+            dev_id,
+            worker_handles.iter().cloned().enumerate().map(|(qid, snap)| (qid as u16, snap)),
+            Some(_dev),
+            teardown_held,
+            Arc::new(super::teardown::KernelOps),
+        );
         let t0 = std::time::Instant::now();
-        let kill_handle = tokio::task::spawn_blocking(move || -> Result<(), UblkError> {
-            let ctrl = UblkCtrl::new_simple(dev_id)?;
-            ctrl.kill_dev()?;
-            Ok(())
-        });
-
-        // Await (b) acks + (a). Either alone is insufficient.
-        while remove_acks.next().await.is_some() {}
-        let t_acks = t0.elapsed();
-        kill_handle
-            .await?
-            .map_err(|e| anyhow::anyhow!("ublk kill_dev failed: {}", e))?;
-        let t_kill = t0.elapsed();
-
-        // (c) Drop the daemon's last `Arc<UblkDev>` so the kernel cdev
-        //     fd is `close()`d before we ask the kernel to remove it.
-        //     With the worker queues' `Arc<UblkDev>` clones already
-        //     dropped (in step (b)), this Arc is the last reference —
-        //     `UblkDev::Drop` runs synchronously here, closes the fd,
-        //     and only then does the cdev's kernel-side `f_count`
-        //     reach 0.
-        drop(_dev);
-        let t_dropdev = t0.elapsed();
-
-        // (d) DEL_DEV on a blocking thread. With (c) done, this
-        //     returns in milliseconds. Without (c) it deadlocks the
-        //     kernel io_wq worker.
-        tokio::task::spawn_blocking(move || -> Result<(), UblkError> {
-            let ctrl = UblkCtrl::new_simple(dev_id)?;
-            ctrl.del_dev()?;
-            Ok(())
-        })
-        .await?
-        .map_err(|e| anyhow::anyhow!("ublk del_dev failed: {}", e))?;
+        // A worker whose inbox stays full or that never answers must not hang the caller (a wedged DELETE): the wait is bounded, the caller
+        // fails visibly, and the device is torn down in the background until `DEL_DEV` succeeds.
+        // The blocking closure detaches an unfinished teardown itself (`Teardown::finish`): the device's fate does not depend on this future
+        // being polled to its end.
+        if !td.finish(super::teardown::INLINE_BUDGET, "unregister").await? {
+            anyhow::bail!(
+                "ublk device {dev_id}: teardown did not finish; it continues in the background and the device keeps its queue slots until DEL_DEV succeeds"
+            );
+        }
         let t_del = t0.elapsed();
 
-        #[allow(clippy::cast_possible_truncation)]
-        let ms_acks = t_acks.as_millis() as u64; // timing < u64::MAX millis (reasonable)
-        #[allow(clippy::cast_possible_truncation)]
-        let ms_kill = t_kill.as_millis() as u64; // timing < u64::MAX millis
-        #[allow(clippy::cast_possible_truncation)]
-        let ms_dropdev = t_dropdev.as_millis() as u64; // timing < u64::MAX millis
         #[allow(clippy::cast_possible_truncation)]
         let ms_total = t_del.as_millis() as u64; // timing < u64::MAX millis
 
         tracing::info!(
             dev_id,
-            ms_acks,
-            ms_kill,
-            ms_dropdev,
             ms_total,
             "unregister timing"
         );
@@ -876,6 +870,37 @@ impl Drop for EventFd {
         unsafe {
             libc::close(self.0);
         }
+    }
+}
+
+/// Undo a registration that failed after its queues went to workers: a [`Teardown`] removes every dispatched queue (the worker drops its
+/// `Rc<UblkQueue>` once `STOP_DEV` has aborted the queue's FETCHes), closes the daemon's own `Arc<UblkDev>`, and only then deletes the kernel
+/// device (`ublk_admit_kernel::teardown_step`: the kernel's `DEL_DEV` waits for the char device's last file and mapping).
+///
+/// Runs on the ctrl thread (`CTRL_URING` is thread local) for at most `INLINE_BUDGET`. A step that fails (`STOP_DEV`, `DEL_DEV`, a worker that does
+/// not answer) hands the device to the background teardown, which retries until `DEL_DEV` succeeds and keeps the device's queue slots counted
+/// until then: the failed registration is reported at once and the device is never left for a restart.
+///
+/// [`Teardown`]: super::teardown::Teardown
+fn rollback(
+    ctrl: &UblkCtrl,
+    dev: Arc<UblkDev>,
+    dev_id: i32,
+    dispatch: &[(usize, super::worker_pool::WorkerHandleSnapshot)],
+    dispatched_qids: &[u16],
+    teardown_held: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let td = super::teardown::Teardown::new(
+        dev_id,
+        dispatched_qids.iter().map(|&qid| (qid, dispatch[qid as usize].1.clone())),
+        Some(dev),
+        teardown_held,
+        Arc::new(super::teardown::KernelOps),
+    );
+    // The teardown deletes the device itself; the ctrl's own destructive Drop must not race it.
+    ctrl.disarm_drop();
+    if let Err(unfinished) = td.run_inline(super::teardown::INLINE_BUDGET) {
+        unfinished.detach("registration rollback");
     }
 }
 
@@ -2027,18 +2052,55 @@ fn build_read_chunks_in_file(
 /// the rest of the process — never explicitly dropped (no clean point).
 fn zc_dispatch_runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .max(4);
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(cpus)
-            .thread_name("glidefs-zc-dispatch")
-            .enable_all()
-            .build()
-            .expect("failed to build ZC dispatch runtime")
-    })
+    RT.get_or_init(build_zc_dispatch_runtime)
+}
+
+/// Built on whichever thread places the first queue, so its threads must not keep that thread's CPU pin. The first queue is
+/// placed by `place_zero_copy` on a worker pinned to one CPU (`worker_pool::worker_thread_main`), and a thread inherits its
+/// creator's affinity: without the reset every dispatch thread shares that one CPU, one core serves every device's reads (a
+/// single CPU at ~100% from ~75 creates/s while 95 others idled: the wall150 profile). The mask to restore is the process's
+/// own: the main thread's, which no worker's pin changes.
+fn build_zc_dispatch_runtime() -> tokio::runtime::Runtime {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(4);
+    let mask = process_cpu_mask();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cpus)
+        .thread_name("glidefs-zc-dispatch")
+        .on_thread_start(move || {
+            if let Some(m) = &mask {
+                set_thread_cpu_mask(m);
+            }
+        })
+        .enable_all()
+        .build()
+        .expect("failed to build ZC dispatch runtime")
+}
+
+/// The CPUs the process may run on: the main thread's affinity (`tid == pid`), which no worker's pin changes.
+fn process_cpu_mask() -> Option<libc::cpu_set_t> {
+    // SAFETY: `cpu_set_t` is plain data (zero is a valid empty set); `getpid` names this process's main thread; the
+    // size matches the libc type.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let ret = libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &mut set);
+        if ret != 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "ZC dispatch runtime: the process CPU mask is unreadable; its threads keep their creator's");
+            return None;
+        }
+        Some(set)
+    }
+}
+
+/// Give the calling thread `mask`. Best-effort: a refusal leaves the inherited mask (slower, never wrong).
+fn set_thread_cpu_mask(mask: &libc::cpu_set_t) {
+    // SAFETY: `mask` is a valid `cpu_set_t`; pid 0 is the calling thread.
+    let ret = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), mask) };
+    if ret != 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "ZC dispatch thread could not reset its CPU mask; it keeps its creator's");
+    }
 }
 
 /// Where a ZC queue's ring lives: the shared ZC worker pool and the worker
@@ -3013,5 +3075,49 @@ mod tests {
             exe.spawn(async {}).unwrap_err(),
             SpawnError::AtCapacity { .. }
         ));
+    }
+
+    /// The dispatch runtime is built on a worker pinned to one CPU and must still run on every CPU the process may use. Before
+    /// the reset, every dispatch thread inherited the pin: one core served all devices (the wall150 profile).
+    #[test]
+    fn the_dispatch_runtime_built_on_a_pinned_thread_is_not_pinned() {
+        let allowed = process_cpu_mask().expect("sched_getaffinity");
+        let n_allowed = (0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &allowed) }).count();
+        if n_allowed < 2 {
+            panic!("needs a host with at least two CPUs to tell a pinned runtime from an unpinned one");
+        }
+        let first = (0..libc::CPU_SETSIZE as usize).find(|&c| unsafe { libc::CPU_ISSET(c, &allowed) }).unwrap();
+        let counts = std::thread::spawn(move || {
+            // The pin `worker_thread_main` gives the thread that places the first queue.
+            let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::CPU_SET(first, &mut one) };
+            set_thread_cpu_mask(&one);
+            let rt = build_zc_dispatch_runtime();
+            // Every worker reports the CPUs it may run on.
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let joins: Vec<_> = (0..4)
+                .map(|_| {
+                    let (seen, barrier) = (seen.clone(), barrier.clone());
+                    rt.spawn(async move {
+                        // A blocking wait holds this worker until four tasks run at once: four distinct workers.
+                        barrier.wait();
+                        let mut m: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut m) };
+                        let n = (0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &m) }).count();
+                        seen.lock().unwrap().insert((unsafe { libc::gettid() }, n));
+                    })
+                })
+                .collect();
+            rt.block_on(async { for j in joins { j.await.unwrap(); } });
+            let v: Vec<(i32, usize)> = seen.lock().unwrap().iter().copied().collect();
+            v
+        })
+        .join()
+        .unwrap();
+        assert!(counts.len() >= 2, "expected several distinct dispatch threads, saw {counts:?}");
+        for (tid, n) in &counts {
+            assert_eq!(*n, n_allowed, "dispatch thread {tid} may run on {n} of the process's {n_allowed} CPUs: it kept its creator's pin");
+        }
     }
 }

@@ -3,6 +3,7 @@
 
 use glidefs_kernels::backfill_kernel::{Probe, Wait, clean_wait, needs_backfill};
 use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
+use glidefs_kernels::device_map_kernel::{covered, needs_write};
 use glidefs_kernels::ublk_ctrl_kernel::{Add, Ctrl, Scan, add_verdict, ctrl_verdict, scan_verdict};
 
 const QUIESCED: u32 = 2;
@@ -125,4 +126,99 @@ fn a_release_gives_back_only_its_own_claim() {
     assert_eq!(release_verdict(Some(7), 7), Release::Yes);
     assert_eq!(release_verdict(Some(8), 7), Release::No);
     assert_eq!(release_verdict(None, 7), Release::No);
+}
+
+#[test]
+fn dm1_a_change_is_covered_only_by_a_write_at_least_as_new() {
+    assert!(!covered(0, 1), "nothing written yet");
+    assert!(!covered(3, 4), "an older write does not cover a newer change");
+    assert!(covered(4, 4));
+    assert!(covered(9, 4), "a newer write holds every older change");
+}
+
+#[test]
+fn dm2_the_writer_writes_while_the_newest_change_is_past_the_last_write() {
+    assert!(needs_write(1, 0));
+    assert!(needs_write(7, 3), "a change that arrived during write 3 is written");
+    assert!(!needs_write(3, 3));
+    assert!(!needs_write(0, 0));
+}
+
+#[test]
+fn ua1_a_device_is_admitted_only_when_all_its_queues_fit() {
+    use glidefs_kernels::ublk_admit_kernel::admit;
+    assert!(admit(0, 4, 8192));
+    assert!(admit(8188, 4, 8192), "the last device fits exactly");
+    assert!(!admit(8189, 4, 8192), "one slot free is not four");
+    assert!(!admit(8192, 4, 8192));
+    assert!(!admit(0, 4, 3), "a device larger than the pool never fits");
+    assert!(!admit(u64::MAX, 4, 8192));
+}
+
+#[test]
+fn ua2_a_delete_waits_for_every_dispatched_queue() {
+    use glidefs_kernels::ublk_admit_kernel::del_may_run;
+    assert!(!del_may_run(4, 0));
+    assert!(!del_may_run(4, 1), "one of four removed: the kernel would wait for the other three");
+    assert!(!del_may_run(4, 3));
+    assert!(del_may_run(4, 4));
+    assert!(del_may_run(0, 0), "nothing dispatched, nothing to wait for");
+}
+
+#[test]
+fn ua3_a_background_delete_runs_only_after_the_stop_and_every_queue_removal() {
+    use glidefs_kernels::ublk_admit_kernel::{teardown_step, TeardownStep};
+    assert_eq!(teardown_step(false, 4, 0), TeardownStep::Stop);
+    assert_eq!(teardown_step(false, 4, 4), TeardownStep::Stop, "queues removed but the stop failed: stop again, never delete");
+    assert_eq!(teardown_step(false, 0, 0), TeardownStep::Stop);
+    assert_eq!(teardown_step(true, 4, 3), TeardownStep::Wait);
+    assert_eq!(teardown_step(true, 4, 4), TeardownStep::Delete);
+    assert_eq!(teardown_step(true, 0, 0), TeardownStep::Delete);
+}
+
+#[test]
+fn ua4_a_device_in_teardown_holds_its_slots_until_it_is_deleted() {
+    use glidefs_kernels::ublk_admit_kernel::teardown_holds_slots;
+    assert!(teardown_holds_slots(false), "the delete has not happened: the slots stay counted");
+    assert!(!teardown_holds_slots(true));
+}
+
+#[test]
+fn ua5_the_teardown_wait_is_bounded_and_grows() {
+    use glidefs_kernels::ublk_admit_kernel::{backoff_ms, BACKOFF_BASE_MS, BACKOFF_CAP_MS};
+    let mut w = 0;
+    let mut seen_cap = false;
+    for _ in 0..64 {
+        let next = backoff_ms(w);
+        assert!(next >= BACKOFF_BASE_MS && next <= BACKOFF_CAP_MS, "{w} -> {next}");
+        if w < BACKOFF_CAP_MS {
+            assert!(next > w, "it grows while below the cap");
+        }
+        seen_cap |= next == BACKOFF_CAP_MS;
+        w = next;
+    }
+    assert!(seen_cap && w == BACKOFF_CAP_MS);
+    assert_eq!(backoff_ms(u64::MAX), BACKOFF_CAP_MS);
+}
+
+#[test]
+fn ua6_only_a_missing_device_counts_as_deleted() {
+    use glidefs_kernels::ublk_admit_kernel::gone_errno;
+    assert!(gone_errno(-2));
+    assert!(gone_errno(-19));
+    assert!(!gone_errno(-16), "-EBUSY is not a deleted device");
+    assert!(!gone_errno(-5));
+    assert!(!gone_errno(0));
+}
+
+#[test]
+fn ua7_a_ublk_queues_request_is_valid_from_one_to_the_cap() {
+    use glidefs_kernels::ublk_admit_kernel::{queues_request_ok, MAX_DEVICE_QUEUES};
+    assert_eq!(MAX_DEVICE_QUEUES, 4);
+    assert!(!queues_request_ok(0));
+    for q in 1..=4 {
+        assert!(queues_request_ok(q), "{q} queues");
+    }
+    assert!(!queues_request_ok(5), "one above the cap");
+    assert!(!queues_request_ok(u16::MAX));
 }

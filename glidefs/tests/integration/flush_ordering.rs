@@ -68,6 +68,7 @@ fn test_export_config(name: &str) -> ExportConfig {
         compaction_cooldown: None,
         source: None,
         kind: None,
+        ublk_queues: None,
     }
 }
 

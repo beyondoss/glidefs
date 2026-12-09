@@ -97,6 +97,12 @@ impl ZcPool {
         self.slots.len() * self.max_queues
     }
 
+    /// Queue slots reserved or hosted across all workers. A queue's slot is held until the queue has ended, so the queues of a device being
+    /// torn down are still counted here although the server no longer lists the device.
+    pub(super) fn queues_in_use(&self) -> usize {
+        self.slots.iter().map(|s| s.queues.load(Ordering::Acquire)).sum()
+    }
+
     /// Workers that have been started (threads that exist).
     #[cfg(test)]
     pub(super) fn started_workers(&self) -> usize {

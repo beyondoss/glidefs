@@ -53,6 +53,7 @@ async fn test_prefetch_chunk_metas_cold_start() {
         compaction_cooldown: None,
         source: None,
         kind: None,
+        ublk_queues: None,
     };
     router1
         .create_export(config.clone(), false, None, None)

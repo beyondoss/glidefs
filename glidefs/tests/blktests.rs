@@ -248,6 +248,7 @@ mod blktests {
                     compaction_cooldown: None,
                     source: None,
                     kind: None,
+                    ublk_queues: None,
                 };
                 router
                     .create_export(nbd_config, false, None, None)
@@ -279,6 +280,7 @@ mod blktests {
                     compaction_cooldown: None,
                     source: None,
                     kind: None,
+                    ublk_queues: None,
                 };
                 router
                     .create_export(ublk_config, false, None, None)

@@ -116,6 +116,7 @@ async fn setup_router_full(
         compaction_cooldown: None,
         source: None,
         kind: None,
+        ublk_queues: None,
     };
     router
         .create_export(config, false, None, None)
@@ -326,7 +327,7 @@ async fn zc_glidefs_soak() {
 
     let mut ublk_server = UblkServer::new();
     let dev_path = ublk_server
-        .add_device(EXPORT_NAME, handler)
+        .add_device(EXPORT_NAME, handler, None)
         .await
         .expect("ublk register");
     eprintln!("[zc-soak] ublk device: {} (duration: {:?})", dev_path.display(), duration);
@@ -493,6 +494,7 @@ async fn zc_glidefs_multi_device_soak() {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(cfg, false, None, None)
@@ -546,7 +548,7 @@ async fn zc_glidefs_multi_device_soak() {
     for name in &export_names {
         let handler = router.get_handler(name).await.expect("handler");
         let dev = ublk_server
-            .add_device(name, handler)
+            .add_device(name, handler, None)
             .await
             .expect("ublk register");
         dev_paths.push(dev);
@@ -824,7 +826,7 @@ async fn zc_glidefs_concurrent_rw_race_on_evicted_block() {
 
     let mut ublk_server = UblkServer::new();
     let dev_path = ublk_server
-        .add_device(EXPORT_NAME, handler)
+        .add_device(EXPORT_NAME, handler, None)
         .await
         .expect("ublk register");
     eprintln!("[zc-rw-race] ublk device: {}", dev_path.display());
@@ -883,7 +885,7 @@ async fn zc_glidefs_cold_reads_release_scratch() {
     let handler = router.get_handler(EXPORT_NAME).await.expect("handler");
     let mut ublk_server = UblkServer::new();
     let dev_path = ublk_server
-        .add_device(EXPORT_NAME, handler)
+        .add_device(EXPORT_NAME, handler, None)
         .await
         .expect("ublk register");
 
@@ -1059,7 +1061,7 @@ async fn zc_glidefs_rotation_race_under_load() {
 
     let mut ublk_server = UblkServer::new();
     let dev_path = ublk_server
-        .add_device(EXPORT_NAME, handler)
+        .add_device(EXPORT_NAME, handler, None)
         .await
         .expect("ublk register");
     eprintln!("[zc-rotation-race] ublk device: {}", dev_path.display());
@@ -1194,7 +1196,7 @@ async fn zc_glidefs_flush_rotation_deadlock() {
 
     let mut ublk_server = UblkServer::new();
     let dev_path = ublk_server
-        .add_device(EXPORT_NAME, handler)
+        .add_device(EXPORT_NAME, handler, None)
         .await
         .expect("ublk register");
     eprintln!("[zc-flush-deadlock] ublk device: {}", dev_path.display());
@@ -1304,7 +1306,7 @@ where
         eprintln!("[{name}] forcing USER_COPY transport (test-only)");
     }
     let dev_path = ublk_server
-        .add_device(EXPORT_NAME, handler)
+        .add_device(EXPORT_NAME, handler, None)
         .await
         .expect("ublk register");
     eprintln!("[{name}] ublk device: {}", dev_path.display());
