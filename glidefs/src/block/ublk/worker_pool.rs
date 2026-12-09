@@ -257,6 +257,8 @@ pub(super) struct WorkerPool {
     /// Zero-copy workers, paired by index with the workers above. Lazily
     /// started, so a host without kernel ZC never creates a thread.
     zc: Arc<ZcPool>,
+    /// Queue slots of devices in background teardown that the pool has freed but whose kernel device is not yet deleted (see `teardown`).
+    teardown_held: Arc<AtomicUsize>,
 }
 
 impl WorkerPool {
@@ -358,7 +360,7 @@ impl WorkerPool {
             per_node,
             "ublk worker pool spawned"
         );
-        Ok(Self { nodes, topology, zc })
+        Ok(Self { nodes, topology, zc, teardown_held: Arc::new(AtomicUsize::new(0)) })
     }
 
     /// Zero-copy queues the host can hold (`K * ZC_MAX_QUEUES`).
@@ -366,9 +368,15 @@ impl WorkerPool {
         self.zc.queue_capacity()
     }
 
-    /// Zero-copy queue slots in use (see `ZcPool::queues_in_use`).
+    /// Zero-copy queue slots in use (see `ZcPool::queues_in_use`), plus the slots of devices in background teardown that are freed but whose kernel
+    /// device is not yet deleted: admission counts a device until it is really gone.
     pub(super) fn zc_queues_in_use(&self) -> usize {
-        self.zc.queues_in_use()
+        self.zc.queues_in_use() + self.teardown_held.load(Ordering::Acquire)
+    }
+
+    /// The hold a `teardown::Teardown` adds to while its device is not deleted.
+    pub(super) fn teardown_held(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.teardown_held)
     }
 
     pub(super) fn num_workers(&self) -> usize {

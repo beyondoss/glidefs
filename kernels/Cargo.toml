@@ -257,6 +257,11 @@ mut_scan_ignores_ownership = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
 mut_admit_ignores_need = []
 mut_del_before_removed = []
+# ublk_admit_kernel background teardown: deletes before the stop / frees slots before the delete / unbounded wait / any error is `gone`: `device_kernels.rs` ua3..ua6.
+mut_teardown_deletes_unstopped = []
+mut_teardown_releases_before_delete = []
+mut_backoff_unbounded = []
+mut_any_error_is_gone = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 

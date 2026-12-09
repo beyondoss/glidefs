@@ -1674,6 +1674,21 @@ where
                 let pools = GLOBAL_POOLS_INITIALIZED.load(Ordering::Relaxed);
                 let heap_fallbacks = GLOBAL_HEAP_FALLBACKS.load(Ordering::Relaxed);
                 let heap_alloc_failures = GLOBAL_HEAP_ALLOC_FAILURES.load(Ordering::Relaxed);
+                {
+                    use crate::block::ublk::teardown::{TEARDOWNS_BACKGROUNDED, TEARDOWNS_COMPLETED, TEARDOWN_ATTEMPTS_FAILED};
+                    let bg = TEARDOWNS_BACKGROUNDED.load(Ordering::Relaxed);
+                    let done = TEARDOWNS_COMPLETED.load(Ordering::Relaxed);
+                    let failed = TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed);
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardowns_backgrounded_total ublk devices whose teardown (rollback or DELETE) did not finish in time or failed a control command and was handed to the background retry");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardowns_backgrounded_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_teardowns_backgrounded_total {bg}");
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardowns_pending ublk devices in background teardown, not yet deleted; each keeps its queue slots counted. Non-zero for minutes means DEL_DEV keeps failing");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardowns_pending gauge");
+                    let _ = writeln!(output, "glidefs_ublk_teardowns_pending {}", bg.saturating_sub(done));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardown_attempts_failed_total STOP_DEV or DEL_DEV commands of a teardown that failed (retried)");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardown_attempts_failed_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_teardown_attempts_failed_total {failed}");
+                }
                 let _ = writeln!(
                     output,
                     "# HELP glidefs_ublk_buffer_pool_acquires_total USER_COPY bounce buffers acquired from per-worker pool"
