@@ -90,26 +90,57 @@ pub open spec fn delete_manifest(p: Phase) -> Phase {
     if p == Phase::ManifestOnly { Phase::Absent } else if p == Phase::Both { Phase::IndexOnly } else { p }
 }
 
-/// What a purge of a listed sequence leaves after its first step. Mutation `mut_purge_manifest_first`: the old order, the manifest before the
-/// entry (a purge cut short between them strands an entry nothing lists).
+/// One store delete of a purge of a listed sequence.
+#[derive(PartialEq, Eq)]
+pub enum Step {
+    DeleteEntry,
+    DeleteManifest,
+}
+
+pub open spec fn apply(p: Phase, s: Step) -> Phase {
+    if s == Step::DeleteEntry { delete_entry(p) } else { delete_manifest(p) }
+}
+
+/// The purge's first and second delete. Mutation `mut_purge_manifest_first`: the old order, the manifest before the entry (a purge cut short
+/// between them strands an entry nothing lists).
 #[cfg(not(feature = "mut_purge_manifest_first"))]
-pub open spec fn purge_first(p: Phase) -> Phase {
-    delete_entry(p)
+pub open spec fn first_step() -> Step { Step::DeleteEntry }
+
+#[cfg(not(feature = "mut_purge_manifest_first"))]
+pub open spec fn second_step() -> Step { Step::DeleteManifest }
+
+#[cfg(feature = "mut_purge_manifest_first")]
+pub open spec fn first_step() -> Step { Step::DeleteManifest }
+
+#[cfg(feature = "mut_purge_manifest_first")]
+pub open spec fn second_step() -> Step { Step::DeleteEntry }
+
+/// The two deletes a purge of a listed sequence issues, in order: `delete_all_snapshots` runs exactly these.
+#[cfg(not(feature = "mut_purge_manifest_first"))]
+pub fn purge_steps() -> (r: (Step, Step))
+    ensures
+        r.0 == first_step(),
+        r.1 == second_step(),
+{
+    (Step::DeleteEntry, Step::DeleteManifest)
 }
 
 #[cfg(feature = "mut_purge_manifest_first")]
+pub fn purge_steps() -> (r: (Step, Step))
+    ensures
+        r.0 == first_step(),
+        r.1 == second_step(),
+{
+    (Step::DeleteManifest, Step::DeleteEntry)
+}
+
+/// What a purge of a listed sequence leaves after its first step, and after both.
 pub open spec fn purge_first(p: Phase) -> Phase {
-    delete_manifest(p)
+    apply(p, first_step())
 }
 
-#[cfg(not(feature = "mut_purge_manifest_first"))]
 pub open spec fn purge_second(p: Phase) -> Phase {
-    delete_manifest(p)
-}
-
-#[cfg(feature = "mut_purge_manifest_first")]
-pub open spec fn purge_second(p: Phase) -> Phase {
-    delete_entry(p)
+    apply(p, second_step())
 }
 
 /// A purge of one listed sequence, run to the end.

@@ -1117,42 +1117,53 @@ impl ContentStore {
                             return PurgeItem::ListFailed;
                         }
                     };
-                    // The snapshot's index entry `index/snapshots/{name}@{sequence}.json` goes first, from the sequence this listing names (no
-                    // LIST of the shared index prefix): an index entry exists only while its manifest does, so a purge cut short here leaves a
-                    // manifest the retry lists again, never an entry nothing lists. Idempotent; the key passes the gate like every other.
-                    if let Some(seq) = meta.location.filename().and_then(|f| f.parse::<u64>().ok()).and_then(glidefs_kernels::purge_index::index_to_delete) {
-                        let index_path = crate::block::registry::snapshot_index_path(&db, &crate::block::registry::snapshot_id(&name, seq));
-                        let Some(index_target) = glidefs_kernels::purge_gate::purge_gate(&db, index_path.as_ref()) else {
-                            tracing::error!(name = %name, sequence = seq, "purge refused a snapshot index entry");
-                            return PurgeItem::Refused;
-                        };
-                        match store.delete(&ObjectPath::from(index_target.key())).await {
-                            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                            Err(e) => {
-                                tracing::warn!(error = %e, "failed to delete a snapshot index entry during purge");
-                                return PurgeItem::DeleteFailed;
+                    // A listed snapshot's purge is two deletes, in the order `purge_index::purge_steps` gives: the index entry
+                    // `index/snapshots/{name}@{sequence}.json` (named by the sequence this listing names: no LIST of the shared index prefix),
+                    // then the manifest. An index entry exists only while its manifest does, so a purge cut short between them leaves a
+                    // manifest the retry lists again, never an entry nothing lists. Idempotent; each key passes the gate like every other.
+                    let seq = meta.location.filename().and_then(|f| f.parse::<u64>().ok());
+                    let (first, second) = glidefs_kernels::purge_index::purge_steps();
+                    for step in [first, second] {
+                        match step {
+                            glidefs_kernels::purge_index::Step::DeleteEntry => {
+                                let Some(seq) = seq.and_then(glidefs_kernels::purge_index::index_to_delete) else { continue };
+                                let index_path = crate::block::registry::snapshot_index_path(&db, &crate::block::registry::snapshot_id(&name, seq));
+                                let Some(index_target) = glidefs_kernels::purge_gate::purge_gate(&db, index_path.as_ref()) else {
+                                    tracing::error!(name = %name, sequence = seq, "purge refused a snapshot index entry");
+                                    return PurgeItem::Refused;
+                                };
+                                match store.delete(&ObjectPath::from(index_target.key())).await {
+                                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "failed to delete a snapshot index entry during purge");
+                                        return PurgeItem::DeleteFailed;
+                                    }
+                                }
+                            }
+                            glidefs_kernels::purge_index::Step::DeleteManifest => {
+                                let Some(target) = glidefs_kernels::purge_gate::purge_gate(&db, meta.location.as_ref()) else {
+                                    tracing::error!(key = %meta.location, "purge refused a snapshot that is a pack's key");
+                                    return PurgeItem::Refused;
+                                };
+                                let result = store.delete(&ObjectPath::from(target.key())).await;
+                                if let Some(cb) = &cb {
+                                    match &result {
+                                        Ok(_) => cb.record_success(),
+                                        Err(e) if is_connectivity_error(e) => cb.record_failure(),
+                                        Err(_) => cb.record_success(),
+                                    }
+                                }
+                                match result {
+                                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                                    Err(e) => {
+                                        tracing::warn!(key = %meta.location, error = %e, "failed to delete a snapshot during purge");
+                                        return PurgeItem::DeleteFailed;
+                                    }
+                                }
                             }
                         }
                     }
-                    let Some(target) = glidefs_kernels::purge_gate::purge_gate(&db, meta.location.as_ref()) else {
-                        tracing::error!(key = %meta.location, "purge refused a snapshot that is a pack's key");
-                        return PurgeItem::Refused;
-                    };
-                    let result = store.delete(&ObjectPath::from(target.key())).await;
-                    if let Some(cb) = &cb {
-                        match &result {
-                            Ok(_) => cb.record_success(),
-                            Err(e) if is_connectivity_error(e) => cb.record_failure(),
-                            Err(_) => cb.record_success(),
-                        }
-                    }
-                    match result {
-                        Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
-                        Err(e) => {
-                            tracing::warn!(key = %meta.location, error = %e, "failed to delete a snapshot during purge");
-                            PurgeItem::DeleteFailed
-                        }
-                    }
+                    PurgeItem::Gone
                 }
             })
             .buffer_unordered(16)

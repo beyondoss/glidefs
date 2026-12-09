@@ -3759,6 +3759,10 @@ mod tests {
         fn count(&self, verb: &str, needle: &str) -> usize {
             self.seen.lock().unwrap().iter().filter(|(v, k)| *v == verb && k.contains(needle)).count()
         }
+        /// Index in the request log of the first `verb` request whose key contains `needle`.
+        fn position(&self, verb: &str, needle: &str) -> Option<usize> {
+            self.seen.lock().unwrap().iter().position(|(v, k)| *v == verb && k.contains(needle))
+        }
         fn total(&self, verb: &str) -> usize {
             self.seen.lock().unwrap().iter().filter(|(v, _)| *v == verb).count()
         }
@@ -3863,5 +3867,25 @@ mod tests {
         // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.
+    /// `mut_purge_manifest_first` swaps the two and turns this red.
+    #[tokio::test]
+    async fn a_purge_deletes_a_snapshots_index_entry_before_its_manifest() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/vol/snapshot", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let entry = store.position("DELETE", "index/snapshots/vol@0.json").unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
+        let manifest = store.position("DELETE", "snapshots/vol/00000000000000000000").unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
+        assert!(entry < manifest, "the index entry goes before its manifest (entry at {entry}, manifest at {manifest})");
+        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
     }
 }

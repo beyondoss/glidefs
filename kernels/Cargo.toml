@@ -186,7 +186,7 @@ mut_delete_ignores_snapshots = []
 mut_index_skips_listed = []
 # The next sequence's entry goes instead: Verus red on `purge_index::index_to_delete`; the same glidefs test.
 mut_index_off_by_one = []
-# A purge deletes the manifest before the entry (the old order): Verus red on `purge_index::thm_a_purge_cut_short_is_found_again`.
+# A purge deletes the manifest before the entry (the old order): Verus red on `purge_index::thm_a_purge_cut_short_is_found_again`; glidefs `a_purge_deletes_a_snapshots_index_entry_before_its_manifest`.
 mut_purge_manifest_first = []
 # The collector never claims an unnamed pack: nothing is reclaimed (the liveness mutant).
 mut_never_claims = []
