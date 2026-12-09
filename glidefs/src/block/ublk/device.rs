@@ -2052,18 +2052,55 @@ fn build_read_chunks_in_file(
 /// the rest of the process — never explicitly dropped (no clean point).
 fn zc_dispatch_runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .max(4);
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(cpus)
-            .thread_name("glidefs-zc-dispatch")
-            .enable_all()
-            .build()
-            .expect("failed to build ZC dispatch runtime")
-    })
+    RT.get_or_init(build_zc_dispatch_runtime)
+}
+
+/// Built on whichever thread places the first queue, so its threads must not keep that thread's CPU pin. The first queue is
+/// placed by `place_zero_copy` on a worker pinned to one CPU (`worker_pool::worker_thread_main`), and a thread inherits its
+/// creator's affinity: without the reset every dispatch thread shares that one CPU, one core serves every device's reads (a
+/// single CPU at ~100% from ~75 creates/s while 95 others idled: the wall150 profile). The mask to restore is the process's
+/// own: the main thread's, which no worker's pin changes.
+fn build_zc_dispatch_runtime() -> tokio::runtime::Runtime {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(4);
+    let mask = process_cpu_mask();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cpus)
+        .thread_name("glidefs-zc-dispatch")
+        .on_thread_start(move || {
+            if let Some(m) = &mask {
+                set_thread_cpu_mask(m);
+            }
+        })
+        .enable_all()
+        .build()
+        .expect("failed to build ZC dispatch runtime")
+}
+
+/// The CPUs the process may run on: the main thread's affinity (`tid == pid`), which no worker's pin changes.
+fn process_cpu_mask() -> Option<libc::cpu_set_t> {
+    // SAFETY: `cpu_set_t` is plain data (zero is a valid empty set); `getpid` names this process's main thread; the
+    // size matches the libc type.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let ret = libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &mut set);
+        if ret != 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "ZC dispatch runtime: the process CPU mask is unreadable; its threads keep their creator's");
+            return None;
+        }
+        Some(set)
+    }
+}
+
+/// Give the calling thread `mask`. Best-effort: a refusal leaves the inherited mask (slower, never wrong).
+fn set_thread_cpu_mask(mask: &libc::cpu_set_t) {
+    // SAFETY: `mask` is a valid `cpu_set_t`; pid 0 is the calling thread.
+    let ret = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), mask) };
+    if ret != 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "ZC dispatch thread could not reset its CPU mask; it keeps its creator's");
+    }
 }
 
 /// Where a ZC queue's ring lives: the shared ZC worker pool and the worker
@@ -3038,5 +3075,49 @@ mod tests {
             exe.spawn(async {}).unwrap_err(),
             SpawnError::AtCapacity { .. }
         ));
+    }
+
+    /// The dispatch runtime is built on a worker pinned to one CPU and must still run on every CPU the process may use. Before
+    /// the reset, every dispatch thread inherited the pin: one core served all devices (the wall150 profile).
+    #[test]
+    fn the_dispatch_runtime_built_on_a_pinned_thread_is_not_pinned() {
+        let allowed = process_cpu_mask().expect("sched_getaffinity");
+        let n_allowed = (0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &allowed) }).count();
+        if n_allowed < 2 {
+            panic!("needs a host with at least two CPUs to tell a pinned runtime from an unpinned one");
+        }
+        let first = (0..libc::CPU_SETSIZE as usize).find(|&c| unsafe { libc::CPU_ISSET(c, &allowed) }).unwrap();
+        let counts = std::thread::spawn(move || {
+            // The pin `worker_thread_main` gives the thread that places the first queue.
+            let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::CPU_SET(first, &mut one) };
+            set_thread_cpu_mask(&one);
+            let rt = build_zc_dispatch_runtime();
+            // Every worker reports the CPUs it may run on.
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let joins: Vec<_> = (0..4)
+                .map(|_| {
+                    let (seen, barrier) = (seen.clone(), barrier.clone());
+                    rt.spawn(async move {
+                        // A blocking wait holds this worker until four tasks run at once: four distinct workers.
+                        barrier.wait();
+                        let mut m: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut m) };
+                        let n = (0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &m) }).count();
+                        seen.lock().unwrap().insert((unsafe { libc::gettid() }, n));
+                    })
+                })
+                .collect();
+            rt.block_on(async { for j in joins { j.await.unwrap(); } });
+            let v: Vec<(i32, usize)> = seen.lock().unwrap().iter().copied().collect();
+            v
+        })
+        .join()
+        .unwrap();
+        assert!(counts.len() >= 2, "expected several distinct dispatch threads, saw {counts:?}");
+        for (tid, n) in &counts {
+            assert_eq!(*n, n_allowed, "dispatch thread {tid} may run on {n} of the process's {n_allowed} CPUs: it kept its creator's pin");
+        }
     }
 }
