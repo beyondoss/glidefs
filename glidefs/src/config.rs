@@ -1020,6 +1020,18 @@ mod tests {
     use std::env;
     use tempfile::NamedTempFile;
 
+    /// An export's ublk queues are part of its definition: written to `export.json`, read back for the device a restart registers, and
+    /// absent (not `null`) for an export that names none, so a definition written before the field existed reads as the server's default.
+    #[test]
+    fn an_exports_ublk_queues_survive_its_definition() {
+        let mut c: ExportConfig = serde_json::from_str(r#"{"name":"vm-1","size_gb":1.0}"#).unwrap();
+        assert_eq!(c.ublk_queues, None, "a definition without the field names none");
+        assert!(!serde_json::to_string(&c).unwrap().contains("ublk_queues"));
+        c.ublk_queues = Some(3);
+        let back: ExportConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.ublk_queues, Some(3));
+    }
+
     #[test]
     fn test_env_var_expansion() {
         unsafe {
