@@ -164,3 +164,49 @@ fn ua2_a_delete_waits_for_every_dispatched_queue() {
     assert!(del_may_run(4, 4));
     assert!(del_may_run(0, 0), "nothing dispatched, nothing to wait for");
 }
+
+#[test]
+fn ua3_a_background_delete_runs_only_after_the_stop_and_every_queue_removal() {
+    use glidefs_kernels::ublk_admit_kernel::{teardown_step, TeardownStep};
+    assert_eq!(teardown_step(false, 4, 0), TeardownStep::Stop);
+    assert_eq!(teardown_step(false, 4, 4), TeardownStep::Stop, "queues removed but the stop failed: stop again, never delete");
+    assert_eq!(teardown_step(false, 0, 0), TeardownStep::Stop);
+    assert_eq!(teardown_step(true, 4, 3), TeardownStep::Wait);
+    assert_eq!(teardown_step(true, 4, 4), TeardownStep::Delete);
+    assert_eq!(teardown_step(true, 0, 0), TeardownStep::Delete);
+}
+
+#[test]
+fn ua4_a_device_in_teardown_holds_its_slots_until_it_is_deleted() {
+    use glidefs_kernels::ublk_admit_kernel::teardown_holds_slots;
+    assert!(teardown_holds_slots(false), "the delete has not happened: the slots stay counted");
+    assert!(!teardown_holds_slots(true));
+}
+
+#[test]
+fn ua5_the_teardown_wait_is_bounded_and_grows() {
+    use glidefs_kernels::ublk_admit_kernel::{backoff_ms, BACKOFF_BASE_MS, BACKOFF_CAP_MS};
+    let mut w = 0;
+    let mut seen_cap = false;
+    for _ in 0..64 {
+        let next = backoff_ms(w);
+        assert!(next >= BACKOFF_BASE_MS && next <= BACKOFF_CAP_MS, "{w} -> {next}");
+        if w < BACKOFF_CAP_MS {
+            assert!(next > w, "it grows while below the cap");
+        }
+        seen_cap |= next == BACKOFF_CAP_MS;
+        w = next;
+    }
+    assert!(seen_cap && w == BACKOFF_CAP_MS);
+    assert_eq!(backoff_ms(u64::MAX), BACKOFF_CAP_MS);
+}
+
+#[test]
+fn ua6_only_a_missing_device_counts_as_deleted() {
+    use glidefs_kernels::ublk_admit_kernel::gone_errno;
+    assert!(gone_errno(-2));
+    assert!(gone_errno(-19));
+    assert!(!gone_errno(-16), "-EBUSY is not a deleted device");
+    assert!(!gone_errno(-5));
+    assert!(!gone_errno(0));
+}
