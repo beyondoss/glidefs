@@ -3725,4 +3725,129 @@ mod tests {
         assert_eq!(info.name, "vol1");
         assert_eq!(info.transport, "nbd");
     }
+
+    /// An object store that counts every request by (verb, key shape): the store a create or a delete cycle is measured against.
+    /// A key's shape is the key with the export names replaced by `<n>`, so a count reads "one GET of an `export.json`".
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        inner: object_store::memory::InMemory,
+        seen: std::sync::Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingStore")
+        }
+    }
+
+    impl CountingStore {
+        fn note(&self, verb: &'static str, key: &object_store::path::Path) {
+            self.seen.lock().unwrap().push((verb, key.to_string()));
+        }
+        /// Forget what was counted so far (the next phase starts at zero).
+        fn reset(&self) {
+            self.seen.lock().unwrap().clear();
+        }
+        /// Count of `verb` requests whose key contains `needle`.
+        fn count(&self, verb: &str, needle: &str) -> usize {
+            self.seen.lock().unwrap().iter().filter(|(v, k)| *v == verb && k.contains(needle)).count()
+        }
+        fn total(&self, verb: &str) -> usize {
+            self.seen.lock().unwrap().iter().filter(|(v, _)| *v == verb).count()
+        }
+        /// `verb key` lines, sorted, for a failure message and the before/after table.
+        fn table(&self) -> String {
+            let mut lines: Vec<String> = self.seen.lock().unwrap().iter().map(|(v, k)| format!("{v} {k}")).collect();
+            lines.sort();
+            lines.join("\n")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.note("PUT", location);
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.note("PUT", location);
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.note(if options.head { "HEAD" } else { "GET" }, location);
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("DELETE", location);
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+            offset: &object_store::path::Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+            self.note("LIST", &prefix.cloned().unwrap_or_default());
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("COPY", to);
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+            self.note("COPY", to);
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// One restore-create (a fork of a snapshot) then its purge, against a counting store: the S3 requests of each, by verb and key.
+    #[tokio::test]
+    async fn s3_requests_of_a_fork_and_of_its_purge() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["id"].as_str().unwrap_or_else(|| panic!("snapshot reply: {body}")).to_string();
+
+        store.reset();
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/fork1", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        eprintln!("== FORK requests ==\n{}", store.table());
+        eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/fork1?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        eprintln!("== PURGE requests ==\n{}", store.table());
+        eprintln!("PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+        let _ = store.count("GET", "");
+    }
 }
