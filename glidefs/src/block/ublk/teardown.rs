@@ -239,6 +239,29 @@ impl Teardown {
         }
     }
 
+    /// Run to the end on a blocking thread, whatever becomes of the caller: the blocking closure detaches an unfinished teardown itself,
+    /// so a caller that is dropped (its client went away) or whose await is cancelled cannot leave the device in the kernel with no
+    /// retry and its slots released. `Ok(true)`: deleted inline. `Ok(false)`: unfinished, now owned by the background thread.
+    pub(super) async fn finish(self, budget: Duration, why: &'static str) -> Result<bool, tokio::task::JoinError> {
+        if cfg!(feature = "mut_teardown_detach_in_caller") {
+            return Ok(match tokio::task::spawn_blocking(move || self.run_inline(budget)).await? {
+                Ok(()) => true,
+                Err(unfinished) => {
+                    unfinished.detach(why);
+                    false
+                }
+            });
+        }
+        tokio::task::spawn_blocking(move || match self.run_inline(budget) {
+            Ok(()) => true,
+            Err(unfinished) => {
+                unfinished.detach(why);
+                false
+            }
+        })
+        .await
+    }
+
     /// Hand the unfinished teardown to a thread that retries until `DEL_DEV` succeeds. The queues already removed stay counted against the
     /// pool until then.
     pub(super) fn detach(mut self, why: &str) {
@@ -363,6 +386,44 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// A teardown whose caller goes away mid-run is still finished: the blocking closure owns the retry. The workers answer only after the
+    /// caller is aborted, and the first `DEL_DEV` fails, so the inline run ends unfinished with nobody awaiting it. Red under
+    /// `mut_teardown_detach_in_caller` (the caller detaches, and is gone).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_caller_dropped_mid_teardown_does_not_strand_the_device() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ops = Fake::new(0, 1);
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut queues = Vec::new();
+        for q in 0..2u16 {
+            let (snap, mut rx) = worker(8);
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                while let Some(msg) = rx.blocking_recv() {
+                    while !gate.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if let WorkerMsg::RemoveQueue { done, .. } = msg {
+                        let _ = done.send(());
+                    }
+                }
+            });
+            queues.push((q, snap));
+        }
+        let td = Teardown::new(7, queues, None, Arc::clone(&counter), Arc::clone(&ops) as Arc<dyn CtrlOps>);
+        let caller = tokio::spawn(td.finish(Duration::from_secs(30), "test"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        gate.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ops.deleted.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the device was never deleted: its teardown was dropped with its caller");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        wait_for(|| counter.load(Ordering::SeqCst) == 0);
     }
 
     /// A teardown whose `STOP_DEV` fails is not left behind: it is handed to the background, retried, and ends with the device deleted; the stop
