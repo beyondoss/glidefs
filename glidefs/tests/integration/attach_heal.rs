@@ -163,6 +163,7 @@ mod ublk {
                     compaction_cooldown: None,
                     source: None,
                     kind: None,
+                    ublk_queues: None,
                 },
                 false,
                 None,
