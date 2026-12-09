@@ -889,7 +889,7 @@ async fn test_fs_crash_fsync_honored_ublk() {
     let mut ublk = glidefs::block::ublk::UblkServer::new()
         .with_cache_dir(cache_dir.path().to_path_buf());
     let dev_path = ublk
-        .add_device("vol1", Arc::clone(&handler))
+        .add_device("vol1", Arc::clone(&handler), None)
         .await
         .expect("ublk add_device");
     drop(handler);
@@ -936,7 +936,7 @@ async fn test_fs_crash_fsync_honored_ublk() {
     let mut ublk2 = glidefs::block::ublk::UblkServer::new()
         .with_cache_dir(cache_dir.path().to_path_buf());
     let dev_path2 = ublk2
-        .add_device("vol1", Arc::clone(&handler2))
+        .add_device("vol1", Arc::clone(&handler2), None)
         .await
         .expect("ublk add_device (recover)");
     drop(handler2);
