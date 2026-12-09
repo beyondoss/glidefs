@@ -23,6 +23,7 @@ pub mod device;
 mod device_map;
 mod ffi_layout;
 pub mod numa;
+pub(crate) mod teardown;
 mod worker_pool;
 mod zc_pool;
 
@@ -515,31 +516,11 @@ pub async fn unregister_device(
 ) -> anyhow::Result<()> {
     tracing::info!(export = %export_name, "removing ublk device");
     let dev_id = device.dev_id();
-    if let Err(e) = device.unregister().await {
-        // Unregister failed (e.g., worker thread stuck). Force-kill the kernel
-        // device so add_device can reuse the dev_id without hitting EBUSY.
-        tracing::warn!(
-            export = %export_name,
-            dev_id,
-            error = %e,
-            "ublk unregister failed — force-killing kernel device"
-        );
-        if let Err(kill_err) = tokio::task::spawn_blocking(move || {
-            let ctrl = ublk_core::ctrl::UblkCtrl::new_simple(dev_id)?;
-            ctrl.kill_dev()?;
-            // Give kernel a moment to release the device
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?
-        {
-            tracing::warn!(
-                dev_id,
-                error = %kill_err,
-                "force kill also failed — device may be leaked"
-            );
-        }
-    }
+    // A device that cannot be torn down in time is already handed to the background teardown (`teardown::Teardown::detach`), which retries
+    // until `DEL_DEV` succeeds and keeps the device's queue slots counted; the caller sees the error.
+    device.unregister().await.inspect_err(|e| {
+        tracing::warn!(export = %export_name, dev_id, error = %e, "ublk unregister did not finish; the teardown continues in the background");
+    })?;
     Ok(())
 }
 

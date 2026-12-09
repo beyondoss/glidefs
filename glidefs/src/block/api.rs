@@ -429,8 +429,16 @@ async fn create_or_attach_volume(
     req: &CreateVolumeRequest,
     from: &FromRef,
 ) -> Response<BoxBody> {
-    if req.ublk_queues == Some(0) {
-        return error_response(StatusCode::BAD_REQUEST, "ublk_queues must be at least 1");
+    if let Some(q) = req.ublk_queues
+        && !glidefs_kernels::ublk_admit_kernel::queues_request_ok(q)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "ublk_queues_invalid: ublk_queues must be from 1 to {}, got {q}",
+                glidefs_kernels::ublk_admit_kernel::MAX_DEVICE_QUEUES
+            ),
+        );
     }
     // Hold the export set steady against a handoff: the predecessor fences it
     // from HELLO on, so an export is either in the snapshot the successor
@@ -1683,6 +1691,21 @@ where
                 let pools = GLOBAL_POOLS_INITIALIZED.load(Ordering::Relaxed);
                 let heap_fallbacks = GLOBAL_HEAP_FALLBACKS.load(Ordering::Relaxed);
                 let heap_alloc_failures = GLOBAL_HEAP_ALLOC_FAILURES.load(Ordering::Relaxed);
+                {
+                    use crate::block::ublk::teardown::{TEARDOWNS_BACKGROUNDED, TEARDOWNS_COMPLETED, TEARDOWN_ATTEMPTS_FAILED};
+                    let bg = TEARDOWNS_BACKGROUNDED.load(Ordering::Relaxed);
+                    let done = TEARDOWNS_COMPLETED.load(Ordering::Relaxed);
+                    let failed = TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed);
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardowns_backgrounded_total ublk devices whose teardown (rollback or DELETE) did not finish in time or failed a control command and was handed to the background retry");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardowns_backgrounded_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_teardowns_backgrounded_total {bg}");
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardowns_pending ublk devices in background teardown, not yet deleted; each keeps its queue slots counted. Non-zero for minutes means DEL_DEV keeps failing");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardowns_pending gauge");
+                    let _ = writeln!(output, "glidefs_ublk_teardowns_pending {}", bg.saturating_sub(done));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_teardown_attempts_failed_total STOP_DEV or DEL_DEV commands of a teardown that failed (retried)");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_teardown_attempts_failed_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_teardown_attempts_failed_total {failed}");
+                }
                 let _ = writeln!(
                     output,
                     "# HELP glidefs_ublk_buffer_pool_acquires_total USER_COPY bounce buffers acquired from per-worker pool"
@@ -2010,6 +2033,28 @@ mod tests {
         let router = create_test_router(&temp).await;
         let resp = request(&router, Method::GET, "/nonexistent", None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `ublk_queues` outside 1..=4 is a typed 400 before any export exists; 1 and 4 are accepted. Red under `mut_queues_unbounded`.
+    #[tokio::test]
+    async fn a_ublk_queues_request_outside_one_to_four_is_a_typed_400() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        for (i, q) in [0u32, 5, 17, 65535].into_iter().enumerate() {
+            let body = format!(r#"{{"size_gb": 0.01, "ublk_queues": {q}}}"#);
+            let resp = request(&router, Method::PUT, &format!("/api/exports/bad-{i}"), Some(&body)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "ublk_queues {q}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(v["error"].as_str().unwrap().starts_with("ublk_queues_invalid"), "{v}");
+            let gone = request(&router, Method::GET, &format!("/api/exports/bad-{i}"), None).await;
+            assert_eq!(gone.status(), StatusCode::NOT_FOUND, "a refused request leaves no export");
+        }
+        for (i, q) in [1u32, 4].into_iter().enumerate() {
+            let body = format!(r#"{{"size_gb": 0.01, "ublk_queues": {q}}}"#);
+            let resp = request(&router, Method::PUT, &format!("/api/exports/ok-{i}"), Some(&body)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "ublk_queues {q}");
+        }
     }
 
     #[tokio::test]
@@ -2822,10 +2867,10 @@ mod tests {
         }
         let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
         assert_eq!(stats["ublk_queues"], 12, "three 4-queue devices hold 12 slots, not 3");
-        // 12 held of 16: a 5-queue device does not fit and leaves nothing behind.
+        // Past the per-device cap is the caller's mistake, not a full pool.
         let r = put(3, 5).await;
-        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
-        // Four 1-queue devices do.
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // Four 1-queue devices fit in the 4 free slots.
         for i in 3..7 {
             let r = put(i, 1).await;
             let status = r.status();
@@ -2833,6 +2878,8 @@ mod tests {
         }
         let r = put(7, 1).await;
         assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE, "16 of 16 slots held");
+        let r = put(7, 4).await;
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE, "a 4-queue device does not fit either, and leaves nothing behind");
         let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
         assert_eq!(stats["ublk_queues"], 16);
         assert_eq!(stats["ublk_queue_capacity"], 16);
