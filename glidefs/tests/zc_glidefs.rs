@@ -116,6 +116,7 @@ async fn setup_router_full(
         compaction_cooldown: None,
         source: None,
         kind: None,
+        ublk_queues: None,
     };
     router
         .create_export(config, false, None, None)
@@ -493,6 +494,7 @@ async fn zc_glidefs_multi_device_soak() {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router
             .create_export(cfg, false, None, None)

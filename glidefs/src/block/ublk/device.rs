@@ -650,6 +650,11 @@ impl UblkDevice {
         })
     }
 
+    /// Queues this device holds slots for (what the kernel allocated, which is what the pool counts).
+    pub fn nr_queues(&self) -> u16 {
+        self.nr_queues
+    }
+
     /// The kernel-assigned device ID.
     pub fn dev_id(&self) -> i32 {
         self.dev_id

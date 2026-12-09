@@ -549,6 +549,7 @@ mod tests {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         }
     }
 

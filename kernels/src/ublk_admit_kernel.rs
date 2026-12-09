@@ -13,6 +13,9 @@
 //!   after the stop and every queue's removal; the device's slots stay held until the delete has happened; the wait between attempts is bounded;
 //!   `-ENOENT` / `-ENODEV` mean the kernel device is already gone (idempotent).
 //!
+//! * [`queues_request_ok`]: an export's `ublk_queues` request is valid only in `1..=MAX_DEVICE_QUEUES` (4, the most one device may spread over; what
+//!   the orchestrator's placement assumes). The API answers a typed 400 `ublk_queues_invalid` for anything else, before any export exists.
+//!
 //! Theorems (the rows' whole text, no bound on the counters):
 //! * [`thm_an_admitted_device_fits_the_pool`]: `admit` implies `held + need <= capacity`; liveness: whenever it fits, it is admitted.
 //! * [`thm_a_device_is_deleted_only_after_every_dispatched_queue_is_removed`]: `del_may_run` implies `removed >= dispatched`; liveness: once
@@ -24,7 +27,10 @@
 //! * [`thm_the_teardown_wait_is_bounded_and_grows_to_its_cap`]: `backoff_ms` never exceeds `BACKOFF_CAP_MS`, is at least `BACKOFF_BASE_MS`, and grows while below the cap.
 //! * [`thm_only_a_missing_device_counts_as_deleted`]: `gone_errno` holds only for `-ENOENT` and `-ENODEV`; liveness: both do.
 //!
+//! * [`thm_a_queue_request_is_valid_only_between_one_and_the_cap`]: `queues_request_ok(q)` iff `1 <= q <= MAX_DEVICE_QUEUES` (so every valid request is accepted and nothing above the cap is).
+//!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and the glidefs test named beside it fail):
+//! `mut_queues_unbounded` (any positive count is valid: `tests/device_kernels.rs::ua7_...`, `block::api::tests::a_ublk_queues_request_outside_one_to_four_is_a_typed_400`),
 //! `mut_admit_ignores_need` (a device is admitted while one slot is free: `tests/device_kernels.rs::ua1_a_device_is_admitted_only_when_all_its_queues_fit`),
 //! `mut_del_before_removed` (the delete runs with queues still hosted: `tests/device_kernels.rs::ua2_a_delete_waits_for_every_dispatched_queue`; the live `worker_pool::tests::a_registration_that_cannot_place_its_queues_deletes_its_device` hangs on the code before this change).
 
@@ -224,6 +230,38 @@ pub fn gone_errno(res: i32) -> (r: bool)
         r == (res == NEG_ENOENT || res == NEG_ENODEV),
 {
     res < 0
+}
+
+pub const MAX_DEVICE_QUEUES: u16 = 4;
+
+pub open spec fn queues_request_ok_spec(q: u16) -> bool {
+    1 <= q && q <= MAX_DEVICE_QUEUES
+}
+
+/// Whether an export may ask for `q` ublk queues.
+#[cfg(not(feature = "mut_queues_unbounded"))]
+pub fn queues_request_ok(q: u16) -> (r: bool)
+    ensures
+        r == queues_request_ok_spec(q),
+{
+    1 <= q && q <= MAX_DEVICE_QUEUES
+}
+
+/// Mutation: any positive count is valid.
+#[cfg(feature = "mut_queues_unbounded")]
+pub fn queues_request_ok(q: u16) -> (r: bool)
+    ensures
+        r == queues_request_ok_spec(q),
+{
+    q >= 1
+}
+
+pub proof fn thm_a_queue_request_is_valid_only_between_one_and_the_cap(q: u16)
+    ensures
+        queues_request_ok_spec(q) <==> (1 <= q && q <= 4),
+        // Liveness partner: every count from one to the cap is accepted.
+        (q == 1 || q == 2 || q == 3 || q == 4) ==> queues_request_ok_spec(q),
+{
 }
 
 pub proof fn thm_a_background_teardown_deletes_only_a_stopped_device_with_every_queue_removed(

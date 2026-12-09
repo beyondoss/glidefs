@@ -152,6 +152,7 @@ fn test_export_config(name: &str) -> ExportConfig {
         compaction_cooldown: None,
         source: None,
         kind: None,
+        ublk_queues: None,
     }
 }
 
@@ -1031,6 +1032,7 @@ async fn test_readahead_prefetches_next_pack_index() {
         compaction_cooldown: None,
         source: None,
         kind: None,
+        ublk_queues: None,
     };
     router
         .create_export(config.clone(), false, None, None)
