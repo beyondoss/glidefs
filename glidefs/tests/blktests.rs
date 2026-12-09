@@ -294,7 +294,7 @@ mod blktests {
 
                 let mut srv = UblkServer::new();
                 let dev = srv
-                    .add_device("blktest-ublk", handler)
+                    .add_device("blktest-ublk", handler, None)
                     .await
                     .expect("failed to register ublk device");
                 eprintln!("[blktests] ublk device ready: {}", dev.display());

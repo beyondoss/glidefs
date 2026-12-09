@@ -195,9 +195,11 @@ async fn test_ublk_device_stable_after_crash() {
     let mut ublk1 = glidefs::block::ublk::UblkServer::new()
         .with_cache_dir(cache_dir.path().to_path_buf());
 
-    let path1 = phase("first add_device", ublk1.add_device("stable-test", Arc::clone(&handler)))
+    let path1 = phase("first add_device", ublk1.add_device("stable-test", Arc::clone(&handler), None))
         .await
         .expect("first registration should succeed");
+    // The map is written off the server mutex: await its flush, as the router does before it reports the device (router.rs register).
+    phase("first map flush", ublk1.flush().wait()).await;
 
     let map_path = cache_dir.path().join("ublk_devices.json");
     assert!(map_path.exists(), "ublk_devices.json must exist after add_device");
@@ -229,7 +231,7 @@ async fn test_ublk_device_stable_after_crash() {
     let mut ublk2 = glidefs::block::ublk::UblkServer::new()
         .with_cache_dir(cache_dir.path().to_path_buf());
 
-    let path2 = phase("second add_device", ublk2.add_device("stable-test", Arc::clone(&handler)))
+    let path2 = phase("second add_device", ublk2.add_device("stable-test", Arc::clone(&handler), None))
         .await
         .expect("second registration should succeed");
 

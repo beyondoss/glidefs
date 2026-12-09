@@ -711,7 +711,7 @@ impl TestServer {
                 .server
                 .lock()
                 .await
-                .add_device(name, handler)
+                .add_device(name, handler, None)
                 .await
                 .unwrap_or_else(|e| panic!("failed to register ublk device for '{name}': {e}"));
             ublk.dev_paths
