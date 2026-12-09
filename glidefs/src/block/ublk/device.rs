@@ -178,6 +178,8 @@ pub struct UblkDevice {
     /// underlying mmaps + control fd alive while workers' UblkQueues
     /// reference it. Dropped in `unregister`/`Drop`.
     _dev: Arc<UblkDev>,
+    /// The pool's hold for devices in background teardown (see `teardown`).
+    teardown_held: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl UblkDevice {
@@ -365,6 +367,8 @@ impl UblkDevice {
 
         let export_for_json = export_name.clone();
         let handler_for_workers = Arc::clone(&handler);
+        let teardown_held = pool.teardown_held();
+        let teardown_held_for_rollback = Arc::clone(&teardown_held);
 
         // All control-plane ops in one blocking task — same thread for
         // build, UblkDev::new, start_dev, and the original ctrl's Drop.
@@ -538,8 +542,7 @@ impl UblkDevice {
                 timings.start_dev_us = t.elapsed().as_micros();
 
                 if let Some(e) = failure {
-                    rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids);
-                    // `ctrl` drops on return and deletes the device: nothing hosts it any more.
+                    rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids, teardown_held_for_rollback);
                     return Err(e);
                 }
 
@@ -643,6 +646,7 @@ impl UblkDevice {
             export_name,
             worker_handles,
             _dev: dev,
+            teardown_held,
         })
     }
 
@@ -693,6 +697,7 @@ impl UblkDevice {
         let dev_id = this.dev_id;
         let worker_handles = unsafe { std::ptr::read(&this.worker_handles) };
         let _dev = unsafe { std::ptr::read(&this._dev) };
+        let teardown_held = unsafe { std::ptr::read(&this.teardown_held) };
         // Drop the remaining `Copy`/leaf fields. `dev_path` is a
         // `PathBuf` — it must be dropped to free its allocation. Same
         // for `export_name`.
@@ -732,98 +737,30 @@ impl UblkDevice {
         // worker's tick processes the abort CQEs from (a)). Once both
         // have reported done, we explicitly drop `_dev` for (c), then
         // call `del_dev` on a blocking thread for (d).
-        use futures::stream::{FuturesUnordered, StreamExt};
-        let dispatched = worker_handles.len() as u64;
-        let mut removed: u64 = 0;
-        let mut remove_acks = FuturesUnordered::new();
-        for (qid, handle) in worker_handles.iter().enumerate() {
-            let key = super::worker_pool::QueueKey {
-                dev_id,
-                qid: qid as u16,
-            };
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            let msg = super::worker_pool::WorkerMsg::RemoveQueue { key, done: done_tx };
-            // Await room in the inbox: a removal that is dropped because the inbox is full leaves the
-            // worker's `hosted` Rc (and its mapping of the char device) alive for ever, and `DEL_DEV`
-            // then waits in the kernel for ever (`ublk_ctrl_del_dev`). A closed inbox means the worker
-            // thread is gone with its ring, so its queue is already removed.
-            match handle.inbox.send(msg).await {
-                Ok(()) => {
-                    signal_eventfd(handle.eventfd.fd());
-                    remove_acks.push(done_rx);
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        dev_id,
-                        qid,
-                        "worker inbox closed during unregister (worker thread exited)"
-                    );
-                    removed += 1;
-                }
-            }
-        }
-
-        // (a) STOP_DEV on a blocking thread, in parallel with the
-        //     worker-side drain.
-        let t0 = std::time::Instant::now();
-        let kill_handle = tokio::task::spawn_blocking(move || -> Result<(), UblkError> {
-            let ctrl = UblkCtrl::new_simple(dev_id)?;
-            ctrl.kill_dev()?;
-            Ok(())
-        });
-
-        // Await (b) acks + (a). Either alone is insufficient.
-        // An ack, or a worker that dropped its sender because it exited, both mean the queue is gone.
-        while remove_acks.next().await.is_some() {
-            removed += 1;
-        }
-        let t_acks = t0.elapsed();
-        kill_handle
-            .await?
-            .map_err(|e| anyhow::anyhow!("ublk kill_dev failed: {}", e))?;
-        let t_kill = t0.elapsed();
-        // The kernel delete waits for every queue's mapping; it never runs ahead of the removals.
-        anyhow::ensure!(
-            glidefs_kernels::ublk_admit_kernel::del_may_run(dispatched, removed),
-            "ublk device {dev_id}: {removed} of {dispatched} queues removed; the delete would wait for ever"
+        let td = super::teardown::Teardown::new(
+            dev_id,
+            worker_handles.iter().cloned().enumerate().map(|(qid, snap)| (qid as u16, snap)),
+            Some(_dev),
+            teardown_held,
+            Arc::new(super::teardown::KernelOps),
         );
-
-        // (c) Drop the daemon's last `Arc<UblkDev>` so the kernel cdev
-        //     fd is `close()`d before we ask the kernel to remove it.
-        //     With the worker queues' `Arc<UblkDev>` clones already
-        //     dropped (in step (b)), this Arc is the last reference —
-        //     `UblkDev::Drop` runs synchronously here, closes the fd,
-        //     and only then does the cdev's kernel-side `f_count`
-        //     reach 0.
-        drop(_dev);
-        let t_dropdev = t0.elapsed();
-
-        // (d) DEL_DEV on a blocking thread. With (c) done, this
-        //     returns in milliseconds. Without (c) it deadlocks the
-        //     kernel io_wq worker.
-        tokio::task::spawn_blocking(move || -> Result<(), UblkError> {
-            let ctrl = UblkCtrl::new_simple(dev_id)?;
-            ctrl.del_dev()?;
-            Ok(())
-        })
-        .await?
-        .map_err(|e| anyhow::anyhow!("ublk del_dev failed: {}", e))?;
+        let t0 = std::time::Instant::now();
+        // A worker whose inbox stays full or that never answers must not hang the caller (a wedged DELETE): the wait is bounded, the caller
+        // fails visibly, and the device is torn down in the background until `DEL_DEV` succeeds.
+        let finished = tokio::task::spawn_blocking(move || td.run_inline(super::teardown::INLINE_BUDGET)).await?;
+        if let Err(unfinished) = finished {
+            unfinished.detach("unregister");
+            anyhow::bail!(
+                "ublk device {dev_id}: teardown did not finish; it continues in the background and the device keeps its queue slots until DEL_DEV succeeds"
+            );
+        }
         let t_del = t0.elapsed();
 
-        #[allow(clippy::cast_possible_truncation)]
-        let ms_acks = t_acks.as_millis() as u64; // timing < u64::MAX millis (reasonable)
-        #[allow(clippy::cast_possible_truncation)]
-        let ms_kill = t_kill.as_millis() as u64; // timing < u64::MAX millis
-        #[allow(clippy::cast_possible_truncation)]
-        let ms_dropdev = t_dropdev.as_millis() as u64; // timing < u64::MAX millis
         #[allow(clippy::cast_possible_truncation)]
         let ms_total = t_del.as_millis() as u64; // timing < u64::MAX millis
 
         tracing::info!(
             dev_id,
-            ms_acks,
-            ms_kill,
-            ms_dropdev,
             ms_total,
             "unregister timing"
         );
@@ -931,64 +868,34 @@ impl Drop for EventFd {
     }
 }
 
-/// Undo a registration that failed after its queues were handed to workers: remove every dispatched queue (the worker drops its `Rc<UblkQueue>`
-/// once `STOP_DEV` has aborted the queue's FETCHes), close the daemon's own `Arc<UblkDev>`, and only then let the caller's `ctrl` drop delete the
-/// kernel device. `ublk_admit_kernel::del_may_run` is the gate: the kernel's `DEL_DEV` waits for the char device's last file and mapping, so a delete
-/// ahead of the removals waits for ever (and the device and its queue slots stay held).
+/// Undo a registration that failed after its queues went to workers: a [`Teardown`] removes every dispatched queue (the worker drops its
+/// `Rc<UblkQueue>` once `STOP_DEV` has aborted the queue's FETCHes), closes the daemon's own `Arc<UblkDev>`, and only then deletes the kernel
+/// device (`ublk_admit_kernel::teardown_step`: the kernel's `DEL_DEV` waits for the char device's last file and mapping).
 ///
-/// Runs on the ctrl thread (`CTRL_URING` is thread local). Waits for the workers' acks; they answer within a worker tick.
+/// Runs on the ctrl thread (`CTRL_URING` is thread local) for at most `INLINE_BUDGET`. A step that fails (`STOP_DEV`, `DEL_DEV`, a worker that does
+/// not answer) hands the device to the background teardown, which retries until `DEL_DEV` succeeds and keeps the device's queue slots counted
+/// until then: the failed registration is reported at once and the device is never left for a restart.
+///
+/// [`Teardown`]: super::teardown::Teardown
 fn rollback(
     ctrl: &UblkCtrl,
     dev: Arc<UblkDev>,
     dev_id: i32,
     dispatch: &[(usize, super::worker_pool::WorkerHandleSnapshot)],
     dispatched_qids: &[u16],
+    teardown_held: Arc<std::sync::atomic::AtomicUsize>,
 ) {
-    let dispatched = dispatched_qids.len() as u64;
-    let mut removed: u64 = 0;
-    let mut pending = Vec::with_capacity(dispatched_qids.len());
-    for &qid in dispatched_qids {
-        let snap = &dispatch[qid as usize].1;
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let key = super::worker_pool::QueueKey { dev_id, qid };
-        // Blocking send: waits for room (a dropped removal is a queue that stays hosted). A closed inbox is a worker gone with its ring.
-        match snap.inbox.blocking_send(super::worker_pool::WorkerMsg::RemoveQueue { key, done: done_tx }) {
-            Ok(()) => {
-                signal_eventfd(snap.eventfd.fd());
-                pending.push(done_rx);
-            }
-            Err(_) => removed += 1,
-        }
-    }
-    // STOP_DEV aborts the queues' pending FETCHes, which is what lets each worker finish dropping its queue. On a device that never started it
-    // only cancels (`ublk_stop_dev` returns early for a device that is DEAD).
-    if let Err(e) = ctrl.kill_dev() {
-        tracing::error!(dev_id, error = ?e, "ublk rollback: STOP_DEV failed; the device is left for the startup orphan scan, not deleted");
-        ctrl.disarm_drop();
-        return;
-    }
-    let t0 = std::time::Instant::now();
-    let mut last_warn = t0;
-    while !pending.is_empty() {
-        pending.retain_mut(|rx| {
-            let gone = !matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
-            removed += u64::from(gone);
-            !gone
-        });
-        if pending.is_empty() {
-            break;
-        }
-        if last_warn.elapsed() >= std::time::Duration::from_secs(5) {
-            tracing::warn!(dev_id, waiting = pending.len(), waited_s = t0.elapsed().as_secs(), "ublk rollback: waiting for workers to remove queues");
-            last_warn = std::time::Instant::now();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    // The daemon's own cdev fd closes here, before the delete.
-    drop(dev);
-    if !glidefs_kernels::ublk_admit_kernel::del_may_run(dispatched, removed) {
-        tracing::error!(dev_id, removed, dispatched, "ublk rollback: queues still hosted; the device is not deleted");
-        ctrl.disarm_drop();
+    let td = super::teardown::Teardown::new(
+        dev_id,
+        dispatched_qids.iter().map(|&qid| (qid, dispatch[qid as usize].1.clone())),
+        Some(dev),
+        teardown_held,
+        Arc::new(super::teardown::KernelOps),
+    );
+    // The teardown deletes the device itself; the ctrl's own destructive Drop must not race it.
+    ctrl.disarm_drop();
+    if let Err(unfinished) = td.run_inline(super::teardown::INLINE_BUDGET) {
+        unfinished.detach("registration rollback");
     }
 }
 
