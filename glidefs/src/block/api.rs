@@ -514,7 +514,7 @@ async fn create_or_attach_volume(
     // create a fresh empty volume at the wrong pool. Resolve-by-name.
     // The source is read in the same round trip (its answer is used only when the name is not already defined): the two reads are
     // independent, and a create or fork pays for the slower one, not both.
-    let (resolved, source) = tokio::join!(router.resolve_export(name), router.resolve_source(from));
+    let (resolved, source) = futures::future::join(router.resolve_export(name), router.resolve_source(from)).await;
     let fresh = matches!(resolved, Ok(None));
     let resolved = match resolved {
         Ok(r) => r,
