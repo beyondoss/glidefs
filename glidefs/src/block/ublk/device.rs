@@ -2174,7 +2174,11 @@ fn process_cpu_mask() -> Option<libc::cpu_set_t> {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         let ret = libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &mut set);
-        (ret == 0).then_some(set)
+        if ret != 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "ZC dispatch runtime: the process CPU mask is unreadable; its threads keep their creator's");
+            return None;
+        }
+        Some(set)
     }
 }
 
