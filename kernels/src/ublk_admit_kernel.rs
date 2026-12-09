@@ -15,7 +15,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and the glidefs test named beside it fail):
 //! `mut_admit_ignores_need` (a device is admitted while one slot is free: `tests/device_kernels.rs::ua1_a_device_is_admitted_only_when_all_its_queues_fit`),
-//! `mut_del_before_removed` (the delete runs with queues still hosted: `tests/device_kernels.rs::ua2_a_delete_waits_for_every_dispatched_queue`; the live `worker_pool::tests::a_registration_that_cannot_place_its_last_queue_deletes_its_device` hangs on the code before this change).
+//! `mut_del_before_removed` (the delete runs with queues still hosted: `tests/device_kernels.rs::ua2_a_delete_waits_for_every_dispatched_queue`; the live `worker_pool::tests::a_registration_that_cannot_place_its_queues_deletes_its_device` hangs on the code before this change).
 
 use vstd::prelude::*;
 
