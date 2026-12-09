@@ -193,7 +193,9 @@ A worker's io_uring registers a sparse fixed-file table of `MAX_FIXED_FILES` slo
 
 ### Device persistence
 
-`UblkServer` stores an `export_name → device_id` map to `ublk_devices.json` in `cache_dir`. On restart, the preferred device ID is passed to the kernel so `/dev/ublkbN` stays stable across daemon restarts. Stale IDs in the map are harmless — the kernel auto-assigns a new ID if the preferred one is taken.
+`UblkServer` stores an `export_name → device_id` map to `ublk_devices.json` in `cache_dir`. On restart, the preferred device ID is passed to the kernel so `/dev/ublkbN` stays stable across daemon restarts. Stale IDs in the map are harmless — the kernel auto-assigns a new ID if the preferred one is taken. The previous run's map is read once (`startup_ids`), not per add.
+
+The file is written **off the `UblkServer` mutex** (`device_map.rs`, decisions in `glidefs_kernels::device_map_kernel`, Verus). The mutex holder only records the new map and a change number (`DeviceMap::record`: a copy, no I/O); a writer task writes the newest snapshot, one write for every change that arrived while the last one ran. A caller that must not answer before its change is on disk awaits `Flush::wait` with the mutex dropped: `register_device` (the 201 names a device the file lists) and `remove_device` (the device is gone from the file before `kill_dev`). A flush resolves only when a write of at least its change landed (`covered`), and the writer stops only when none is past the last write (`needs_write`). Before, every add and delete rewrote the whole file with `std::fs::write` under the mutex: 7.8 ms (add) and 9.5 ms (take) on average at 50 creates/s on ext4, 76% of the mutex's hold time, a create waiting p50 311 ms / p95 3.8 s for it.
 
 ## State Machines
 
@@ -240,7 +242,7 @@ for each match (in parallel):
                         send AddQueue → worker_for(name, qid)
                 END_USER_RECOVERY(dev_id)
         }
-persist_devices()
+persist_devices()   (records; the writer task writes it)
 returns recovered_count
 
 [orphan sweep]
@@ -309,7 +311,8 @@ On hardware where the kernel can't identify the backing device's node (single-so
 
 | File | What It Does |
 |------|-------------|
-| `mod.rs` | `UblkServer`: add/remove/recover devices; owns the `WorkerPool`; persists export→device-ID map to `ublk_devices.json`; probes `KernelFeatures` at startup; orphan sweep on recovery |
+| `mod.rs` | `UblkServer`: add/remove/recover devices; owns the `WorkerPool`; records the export→device-ID map for `device_map.rs`; probes `KernelFeatures` at startup; orphan sweep on recovery |
+| `device_map.rs` | `DeviceMap`: writes `ublk_devices.json` off the server mutex, coalescing changes; `Flush` is what a caller awaits for its change to be on disk |
 | `worker_pool.rs` | `WorkerPool` + `Worker` + `WorkerMsg`: fixed-size thread pool, mpsc message routing, CPU affinity, runtime-sized `WakeupBits`, hash-based queue assignment |
 | `zc_pool.rs` | `ZcPool`: lazily started ZC worker threads paired by index with `WorkerPool` workers; queue placement with spill-over; `shutdown` closes every ZC ring |
 | `../../../ublk-core/src/zc.rs` | `run_zc_worker`: the multiplexed zero-copy io_uring loop (slots, buffer-index ranges, CQE routing, retire, io-wq cap) |
@@ -346,7 +349,7 @@ On hardware where the kernel can't identify the backing device's node (single-so
 | Daemon graceful exit (SIGTERM) | Worker pool dropped; same path as crash. **`kill_dev` is intentionally not called.** | Same as crash |
 | Worker thread panics outside `tick()` | Worker join handle reports the error on shutdown | Pool exits; daemon restarts via systemd; recovery reattaches devices |
 | `kill_dev()` fails during explicit `remove_device` | Warning logged; best-effort cleanup; export is removed from the API | Orphan sweep on the next daemon start kills the leftover kernel device |
-| `persist_devices()` write fails | Warning logged; operation succeeds; device IDs may change on next restart | New IDs on restart; exports still functional |
+| The device-map write fails | Warning logged (`device_map::write_file`); the flush still resolves and the operation succeeds; device IDs may change on next restart | New IDs on restart; exports still functional |
 
 ## Graceful handoff (Cooperative Recovery Handoff)
 

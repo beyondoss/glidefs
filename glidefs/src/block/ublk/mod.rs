@@ -20,6 +20,7 @@
 
 pub mod buffer_pool;
 pub mod device;
+mod device_map;
 mod ffi_layout;
 pub mod numa;
 mod worker_pool;
@@ -29,6 +30,7 @@ use worker_pool::WorkerPool;
 
 use crate::block::handler::BlockHandler;
 pub use device::KernelFeatures;
+pub use device_map::Flush;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,6 +94,10 @@ pub struct UblkServer {
     devices: HashMap<String, device::UblkDevice>,
     /// Directory for persisting device ID mapping (enables stable device paths).
     cache_dir: Option<PathBuf>,
+    /// The device-id map's file, written off this server's mutex (`device_map`).
+    device_map: Arc<device_map::DeviceMap>,
+    /// The ids the previous run persisted, read once: a lookup per add used to read and parse the file under the mutex.
+    startup_ids: Option<HashMap<String, i32>>,
     /// Cached NUMA node of `cache_dir`'s backing block device, resolved
     /// once on first `add_device` / `recover`. `Some(None)` = resolved
     /// and the device reports `numa_node = -1` (single-node host,
@@ -145,6 +151,8 @@ impl UblkServer {
             features,
             devices: HashMap::new(),
             cache_dir: None,
+            device_map: device_map::DeviceMap::new(None),
+            startup_ids: None,
             cache_dir_numa_node: std::sync::OnceLock::new(),
             pool,
         }
@@ -201,6 +209,7 @@ impl UblkServer {
     /// Set the cache directory for persisting device ID mappings.
     /// Required for stable device paths across restarts.
     pub fn with_cache_dir(mut self, dir: PathBuf) -> Self {
+        self.device_map = device_map::DeviceMap::new(Some(dir.join(DEVICE_MAP_FILE)));
         self.cache_dir = Some(dir);
         self
     }
@@ -253,25 +262,16 @@ impl UblkServer {
         map
     }
 
-    /// Persist current device mapping to disk.
+    /// Record the current device mapping for the writer (`device_map`); no I/O. Await [`Self::flush`] with the mutex dropped to know it
+    /// is on disk.
     fn persist_devices(&self) {
-        let Some(ref cache_dir) = self.cache_dir else {
-            return;
-        };
-        let map: HashMap<&str, i32> = self
-            .devices
-            .iter()
-            .map(|(name, dev)| (name.as_str(), dev.dev_id()))
-            .collect();
-        let path = cache_dir.join(DEVICE_MAP_FILE);
-        match serde_json::to_string(&map) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
-                    tracing::warn!(path = %path.display(), error = %e, "failed to persist ublk device map");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to serialize ublk device map"),
-        }
+        let ids = self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_id())).collect();
+        self.device_map.record(ids);
+    }
+
+    /// What to await, after dropping the mutex, for every change so far to be in `ublk_devices.json`.
+    pub fn flush(&self) -> Flush {
+        self.device_map.flush()
     }
 
     /// Register a ublk device for an export. Returns the `/dev/ublkbN` path.
@@ -312,8 +312,10 @@ impl UblkServer {
             return Err(DeviceCapacity { devices: self.devices.len(), capacity }.into());
         }
 
-        let preferred_id = self.load_persisted_indices()
-            .get(export_name).copied();
+        if self.startup_ids.is_none() {
+            self.startup_ids = Some(self.load_persisted_indices());
+        }
+        let preferred_id = self.startup_ids.as_ref().and_then(|m| m.get(export_name).copied());
         let preferred_node = self.preferred_node();
 
         // Probe the kernel for a QUIESCED glidefs-owned device at our
@@ -355,6 +357,9 @@ impl UblkServer {
             .await?
         };
         let path = device.dev_path().to_path_buf();
+        if let Some(m) = self.startup_ids.as_mut() {
+            m.remove(&name);
+        }
         self.devices.insert(name, device);
         self.persist_devices();
 
