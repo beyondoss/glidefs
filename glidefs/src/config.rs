@@ -450,6 +450,12 @@ pub struct ExportConfig {
     /// (`ExportKind::on_reattach`). `None`: undeclared (an instance's disk, a snapshot fork, a base).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub kind: Option<ExportKind>,
+
+    /// ublk I/O queues of this export's device (each takes a slot in the zero-copy worker pool). The creator sizes it to the guest's
+    /// vCPUs (instd: `min(vcpus, cap)`); recorded here so a restart registers the device with the same count. `None`: the server's
+    /// `[servers.ublk] nr_queues`. Ignored by the NBD transport.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub ublk_queues: Option<u16>,
 }
 
 /// The kind an export's creator declared ([`ExportConfig::kind`]).
@@ -615,6 +621,7 @@ impl NbdConfig {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             }];
         }
 
@@ -630,6 +637,7 @@ impl NbdConfig {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         }]
     }
 }
@@ -955,6 +963,7 @@ impl Settings {
                         compaction_cooldown: None,
                         source: None,
                         kind: None,
+                        ublk_queues: None,
                     }],
                     device_name: None,
                     device_size_gb: None,

@@ -108,6 +108,7 @@ mod fio_verify {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             };
             router
                 .create_export(config, false, None, None)
@@ -381,6 +382,7 @@ mod fio_verify {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router2
             .create_export(config, false, Some("verify"), None)
@@ -518,6 +520,7 @@ mod fio_verify {
                 compaction_cooldown: None,
                 source: None,
                 kind: None,
+                ublk_queues: None,
             };
             router2
                 .create_export(config, false, Some("verify"), None)
@@ -632,6 +635,7 @@ mod fio_verify {
             compaction_cooldown: None,
             source: None,
             kind: None,
+            ublk_queues: None,
         };
         router2
             .create_export(config, false, Some("verify"), None)

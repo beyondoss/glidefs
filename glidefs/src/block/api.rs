@@ -87,6 +87,10 @@ pub struct CreateVolumeRequest {
     /// The export's kind, recorded in its definition ([`ExportConfig::kind`]): `"data_volume"` for a data volume. Omit for none.
     #[serde(default)]
     pub kind: Option<ExportKind>,
+    /// ublk queues for this export's device ([`ExportConfig::ublk_queues`]). Taken at the device's creation: a PUT that finds the
+    /// device attached keeps its queues. A re-attach records the request's, so the stored count follows the caller's. Omit for the server's default.
+    #[serde(default)]
+    pub ublk_queues: Option<u16>,
 }
 
 /// Optional request body for POST /api/exports/{name}/snapshot.
@@ -425,6 +429,9 @@ async fn create_or_attach_volume(
     req: &CreateVolumeRequest,
     from: &FromRef,
 ) -> Response<BoxBody> {
+    if req.ublk_queues == Some(0) {
+        return error_response(StatusCode::BAD_REQUEST, "ublk_queues must be at least 1");
+    }
     // Hold the export set steady against a handoff: the predecessor fences it
     // from HELLO on, so an export is either in the snapshot the successor
     // takes over or created after the successor serves. Held across create,
@@ -537,6 +544,7 @@ async fn create_or_attach_volume(
             compaction_cooldown: req.compaction_cooldown.or(existing.compaction_cooldown),
             source: existing.source.clone(),
             kind: ExportKind::on_reattach(existing.kind, req.kind),
+            ublk_queues: req.ublk_queues.or(existing.ublk_queues),
         };
         info!(
             export = %name,
@@ -566,6 +574,7 @@ async fn create_or_attach_volume(
             compaction_cooldown: req.compaction_cooldown,
             source: from.as_source(),
             kind: req.kind,
+            ublk_queues: req.ublk_queues,
         };
         (config, src.manifest_name, src.snapshot_sequence)
     };
@@ -2071,6 +2080,7 @@ mod tests {
             compaction_cooldown: None,
             source: Some(format!("volume:{pool}")),
             kind: None,
+            ublk_queues: None,
         }
     }
 
@@ -2696,7 +2706,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn device_registration_failures_are_never_a_created() {
-        let full = RouterError::DeviceCapacity { name: "v".into(), devices: 4, capacity: 4 };
+        let full = RouterError::DeviceCapacity { name: "v".into(), held: 4, need: 1, capacity: 4 };
         assert_eq!(device_error_response("v", &full).status(), StatusCode::INSUFFICIENT_STORAGE);
         let other = RouterError::Io(std::io::Error::other("boom"));
         assert_eq!(device_error_response("v", &other).status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -2752,6 +2762,85 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     const UBLK_CAP: usize = 16;
 
+    /// The pool counts queue slots, not devices: with 16 slots, a 4-queue device takes four of them, so three 4-queue devices and four 1-queue
+    /// devices fill it, and a fifth 1-queue device (or a second 4-queue one past 12 slots) is refused 507. `ublk_queues` is the stats' count.
+    /// Needs root and /dev/ublk-control; fails (never skips) without them. Run: `sudo -E cargo test -p glidefs --lib ublk_queue_slots -- --ignored`.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs root and /dev/ublk-control"]
+    async fn ublk_queue_slots_are_what_the_pool_counts() {
+        assert!(
+            ExportRouter::device_available("ublk") && std::fs::File::open("/dev/ublk-control").is_ok(),
+            "needs root and /dev/ublk-control"
+        );
+        let temp = TempDir::new().unwrap();
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = Arc::new(
+            ExportRouter::new(RouterConfig {
+                object_store: s3,
+                db_path: "test".to_string(),
+                cache_dir: temp.path().to_path_buf(),
+                block_size: 128 * 1024,
+                clean_cache: Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)),
+                pack_index_cache: None,
+                max_s3_uploads: 0,
+                max_s3_downloads: 0,
+                default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
+                ublk_nr_queues: 1,
+                ublk_max_devices: Some(UBLK_CAP),
+                nbd_dead_conn_timeout: 0,
+                max_exports: 10_000,
+                manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                profile: None,
+            })
+            .await
+            .unwrap(),
+        );
+        let checks = tokio::spawn(ublk_queue_slot_checks(Arc::clone(&router)));
+        let result = checks.await;
+        for i in 0..8 {
+            request(&router, Method::DELETE, &format!("/api/exports/q-{i}"), None).await;
+        }
+        if let Err(e) = result {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn ublk_queue_slot_checks(router: Arc<ExportRouter>) {
+        let put = |i: usize, queues: u16| {
+            let router = Arc::clone(&router);
+            async move {
+                let body = format!(r#"{{"size_gb": 0.01, "transport": "ublk", "ublk_queues": {queues}}}"#);
+                request(&router, Method::PUT, &format!("/api/exports/q-{i}"), Some(&body)).await
+            }
+        };
+        for i in 0..3 {
+            let r = put(i, 4).await;
+            let status = r.status();
+            assert_eq!(status, StatusCode::CREATED, "4-queue device {i}: {}", body_json(r).await);
+        }
+        let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
+        assert_eq!(stats["ublk_queues"], 12, "three 4-queue devices hold 12 slots, not 3");
+        // 12 held of 16: a 5-queue device does not fit and leaves nothing behind.
+        let r = put(3, 5).await;
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
+        // Four 1-queue devices do.
+        for i in 3..7 {
+            let r = put(i, 1).await;
+            let status = r.status();
+            assert_eq!(status, StatusCode::CREATED, "1-queue device {i}: {}", body_json(r).await);
+        }
+        let r = put(7, 1).await;
+        assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE, "16 of 16 slots held");
+        let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
+        assert_eq!(stats["ublk_queues"], 16);
+        assert_eq!(stats["ublk_queue_capacity"], 16);
+        // Zero queues is the caller's mistake, not a device.
+        let r = put(7, 0).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     async fn ublk_capacity_checks(router: Arc<ExportRouter>) {
         const CAP: usize = UBLK_CAP;
@@ -2788,8 +2877,8 @@ mod tests {
         let listed = body_json(request(&router, Method::GET, "/api/exports", None).await).await;
         assert_eq!(listed["exports"].as_array().unwrap().len(), CAP, "refused exports must not stay registered");
         let stats = body_json(request(&router, Method::GET, "/api/stats", None).await).await;
-        assert_eq!(stats["ublk_devices"], CAP);
-        assert_eq!(stats["ublk_device_capacity"], CAP);
+        assert_eq!(stats["ublk_queues"], CAP, "one queue each");
+        assert_eq!(stats["ublk_queue_capacity"], CAP);
 
         // Free one: the next PUT, which was refused before, now gets a device.
         let resp = request(&router, Method::DELETE, "/api/exports/cap-0", None).await;
