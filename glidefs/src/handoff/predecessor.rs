@@ -105,6 +105,28 @@ pub async fn run_predecessor(
         .set_all_caches_phase(crate::block::write_cache::HandoffPhase::Warming)
         .await;
 
+    // One exit path: whatever happens from here (a successor that cannot be spawned, that never connects, a protocol outcome), the caches'
+    // phase is settled by `end_handoff`. The early returns used to skip it, leaving every flush gate frozen and the WAL growing.
+    let result = run_with_successor(&coord, &listener, socket_path, successor_binary, config_path, timeouts, dry_run, started).await;
+    let _ = std::fs::remove_file(socket_path);
+    end_handoff(&coord, &result).await;
+    result
+}
+
+/// Spawn the successor, accept its connection and run the protocol. The successor is put down on every outcome except `Succeeded` (where it
+/// keeps serving) and `NotServed` (where `abort_after_freeze` already tried to reap it): a successor that never connected, or that the
+/// predecessor aborted on, must not outlive the attempt holding ublk devices or WAL handles.
+#[allow(clippy::too_many_arguments)]
+async fn run_with_successor(
+    coord: &Arc<crate::handoff::HandoffCoordinator>,
+    listener: &UnixDatagram,
+    socket_path: &Path,
+    successor_binary: &Path,
+    config_path: &Path,
+    timeouts: HandoffTimeouts,
+    dry_run: bool,
+    started: Instant,
+) -> Result<HandoffOutcome> {
     // Detect kernel features for strategy selection.
     let per_io_daemon = coord.is_per_io_daemon_supported();
     let strategy = strategy::select(per_io_daemon);
@@ -120,19 +142,17 @@ pub async fn run_predecessor(
     // returns ENOTCONN. Accept gives us the actual connected socket.
     let connected = match tokio::time::timeout(
         timeouts.warming + timeouts.ready_wait,
-        accept_seqpacket(&listener),
+        accept_seqpacket(listener),
     )
     .await
     {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            let _ = std::fs::remove_file(socket_path);
-            drop_successor(successor).await;
+            successor.reap().await;
             return Err(anyhow!("handoff: accept failed: {e}"));
         }
         Err(_) => {
-            let _ = std::fs::remove_file(socket_path);
-            drop_successor(successor).await;
+            successor.reap().await;
             return Ok(HandoffOutcome::Aborted {
                 reason: "timeout waiting for successor to connect".into(),
                 duration: started.elapsed(),
@@ -140,24 +160,21 @@ pub async fn run_predecessor(
         }
     };
 
-    // Run the protocol; capture all errors so we can clean up.
-    let result = run_protocol(
-        &connected,
-        coord.clone(),
-        &*strategy,
-        timeouts,
-        started,
-        &mut successor,
-    )
-    .await;
+    let result = run_protocol(&connected, coord.clone(), &*strategy, timeouts, started, &mut successor).await;
 
-    let _ = std::fs::remove_file(socket_path);
-
-    // Reap the successor regardless of outcome — it's our child.
-    drop_successor(successor).await;
-
-    end_handoff(&coord, &result).await;
-
+    match &result {
+        // The successor keeps serving; it is detached (the parent's exit reparents it).
+        Ok(HandoffOutcome::Succeeded { .. }) => {
+            if let Ok(Some(status)) = successor.try_wait() {
+                tracing::info!(?status, "successor process already exited");
+            }
+        }
+        // `abort_after_freeze` already tried to reap it.
+        Ok(HandoffOutcome::NotServed { .. }) => {}
+        _ => {
+            successor.reap().await;
+        }
+    }
     result
 }
 
@@ -591,17 +608,6 @@ fn spawn_successor(
     Ok(child)
 }
 
-async fn drop_successor(mut child: tokio::process::Child) {
-    // We've already exchanged ALIVE (or are aborting). Either way, don't
-    // hang on the successor — it has its own life now.
-    if let Ok(Some(status)) = child.try_wait() {
-        tracing::info!(?status, "successor process already exited");
-    }
-    // On Succeeded path, the successor doesn't exit — it keeps serving.
-    // Detach (don't wait), but ensure we don't leak zombies via systemd
-    // reaping (the parent's exit will reparent to init/systemd).
-}
-
 fn bind_seqpacket(path: &Path) -> std::io::Result<UnixDatagram> {
     use std::os::fd::FromRawFd;
 
@@ -1001,5 +1007,71 @@ mod tests {
         assert!(Successor::reap(&mut child).await);
         assert!(child.try_wait().unwrap().is_some());
         assert!(Successor::reap(&mut child).await, "reaping an already reaped successor is a no-op that still answers true");
+    }
+
+    async fn router_with_vol() -> (Arc<ExportRouter>, Arc<crate::handoff::HandoffCoordinator>) {
+        let router = Arc::new(ExportRouter::new_for_test().await);
+        router
+            .create_export(
+                ExportConfig {
+                    name: "vol".to_string(),
+                    size_gb: 0.01,
+                    s3_prefix: None,
+                    block_size: None,
+                    flush_threshold: None,
+                    flush_mode: None,
+                    transport: None,
+                    compaction_cooldown: None,
+                    source: None,
+                    kind: None,
+                    ublk_queues: None,
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
+        (router, coord)
+    }
+
+    /// A handoff that ends before the protocol (the successor cannot be spawned, or never connects) put every cache in `Warming` with its
+    /// flush gate frozen, and returned without settling them: flushes and checkpoints never resumed and the WAL grew without bound.
+    async fn flush_is_admitted_after(binary: &str, timeouts: HandoffTimeouts) -> (Result<HandoffOutcome>, bool) {
+        let (router, coord) = router_with_vol().await;
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_predecessor(
+            Arc::clone(&coord),
+            &dir.path().join("handoff.sock"),
+            Path::new(binary),
+            &dir.path().join("glidefs.toml"),
+            timeouts,
+            false,
+        )
+        .await;
+        let state = router.exports_map().get("vol").unwrap();
+        let put = state.cache.flush_to_s3(&state.content_store, &state.pack_index_cache, &state.volume_manifest).await;
+        (outcome, !matches!(put, Err(crate::block::write_cache::CacheError::HandoffInProgress)))
+    }
+
+    #[tokio::test]
+    async fn a_successor_that_cannot_be_spawned_leaves_the_flush_gate_open() {
+        let (outcome, admitted) = flush_is_admitted_after("/nonexistent/glidefs", HandoffTimeouts::default()).await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(admitted, "the flush gate must reopen when the handoff ends before the protocol");
+    }
+
+    #[tokio::test]
+    async fn a_successor_that_never_connects_leaves_the_flush_gate_open() {
+        let timeouts = HandoffTimeouts {
+            warming: std::time::Duration::from_millis(50),
+            ready_wait: std::time::Duration::from_millis(50),
+            ..HandoffTimeouts::default()
+        };
+        // `sleep` rejects the successor's arguments and exits: it never connects.
+        let (outcome, admitted) = flush_is_admitted_after("/bin/sleep", timeouts).await;
+        assert!(matches!(outcome, Ok(HandoffOutcome::Aborted { .. })), "{outcome:?}");
+        assert!(admitted, "the flush gate must reopen when the handoff ends before the protocol");
     }
 }
