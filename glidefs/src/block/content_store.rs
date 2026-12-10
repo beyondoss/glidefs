@@ -195,19 +195,6 @@ pub enum StoreHead {
     Etag(String),
 }
 
-impl StoreHead {
-    /// Whether a manifest cached at `cached` is the object the store holds now (`manifest_publish::cache_verdict`).
-    pub fn serves(&self, cached: Option<&str>) -> bool {
-        use glidefs_kernels::manifest_publish::{CacheVerdict, Head, cache_verdict};
-        let head = match self {
-            Self::Absent => Head::Absent,
-            Self::NoEtag => Head::NoEtag,
-            Self::Etag(e) => Head::Etag(e.as_bytes()),
-        };
-        cache_verdict(cached.map(str::as_bytes), head) == CacheVerdict::Serve
-    }
-}
-
 /// A snapshot manifest PUT the store acknowledged: its ETag and the manifest as the store now holds it.
 pub struct PutAcked {
     pub etag: Option<String>,
@@ -759,11 +746,6 @@ impl ContentStore {
             Err(object_store::Error::NotFound { .. }) => Ok(StoreHead::Absent),
             Err(e) => Err(e.into()),
         }
-    }
-
-    /// HEAD a volume or base manifest: the version the store holds now.
-    pub async fn head_manifest_etag(&self, name: &str) -> Result<StoreHead, ContentStoreError> {
-        self.head_key(format!("{}/{}", self.base_path, manifest_s3_key(name))).await
     }
 
     /// HEAD a versioned snapshot manifest: the version the store holds now.
@@ -2377,16 +2359,6 @@ mod tests {
         assert!(store.get_manifest("vol").await.unwrap().is_none());
     }
 
-    /// A cached manifest is served only at the store's ETag (`mut_cache_serves_unchecked`).
-    #[test]
-    fn a_cached_manifest_is_served_only_at_the_stores_etag() {
-        assert!(StoreHead::Etag("e1".into()).serves(Some("e1")));
-        assert!(!StoreHead::Etag("e2".into()).serves(Some("e1")), "a re-bless or a recreate changes the ETag");
-        assert!(!StoreHead::Absent.serves(Some("e1")));
-        assert!(!StoreHead::NoEtag.serves(Some("e1")));
-        assert!(!StoreHead::Etag("e1".into()).serves(None));
-    }
-
     /// OCI-8 (`mut_oci8_today`), the path every CLI bless takes: a base is published into a free name, the same content under another fence stamp
     /// is already there, and other content under a taken name is a conflict that leaves the base as it was.
     #[tokio::test]
@@ -2400,14 +2372,15 @@ mod tests {
         assert_eq!(store.publish_base("bases/x", manifest_at(9, 3)).await.unwrap().0, Promote::AlreadyThere);
     }
 
-    /// The store's ETag moves when a base is blessed again, so a cached entry is not served stale.
+    /// The store's ETag moves when a base is blessed again, so a fork that copied a cached entry finds its source changed (`fork_source_verdict`).
     #[tokio::test]
     async fn a_reblessed_base_changes_its_etag() {
         let store = test_store("db");
         store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
         let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
-        assert!(store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
+        let seen = |head: Option<Option<String>>| fork_source_verdict(first.version(), &head);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Commit);
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
-        assert!(!store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Rollback);
     }
 }

@@ -120,6 +120,12 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    /// A fork's source was rewritten or deleted between its read and the recheck after the child manifest was PUT (`fork_source_verdict`
+    /// is `Rollback`); the child is deleted. `cached`: the source was read from `manifest_cache` without a HEAD, so the entry was stale and
+    /// is evicted: one retry reads the store.
+    #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
+    ForkSourceChanged { name: String, source_name: String, cached: bool },
+
     /// A resize holds the export (`export_lifecycle::lifecycle_gate`): create, attach, detach, purge and promote of it wait for the resize to end.
     #[error("Export '{0}' is being resized")]
     Resizing(String),
@@ -1900,19 +1906,10 @@ impl ExportRouter {
         Ok(LocalExports { configs, map_unreadable, load_failed })
     }
 
-    /// The cached manifest at `key`, if the store's object still has the ETag it was cached at: `head` is one HEAD of that object, and
-    /// `manifest_publish::cache_verdict` (through [`crate::block::content_store::StoreHead::serves`]) decides. `None` means fetch.
-    async fn served_from_cache(
-        &self,
-        key: &str,
-        head: impl std::future::Future<Output = Result<crate::block::content_store::StoreHead, crate::block::content_store::ContentStoreError>>,
-    ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, crate::block::content_store::ContentStoreError> {
-        let Some(entry) = self.manifest_cache.get(key) else {
-            return Ok(None);
-        };
-        let cached = entry.value().clone();
-        let head = head.await?;
-        Ok(head.serves(cached.version()).then_some(cached))
+    /// The manifest cached at `key`, with no check against the store: a fork's recheck after its child is PUT (`fork_source_verdict`)
+    /// is the check, and `create_export` retries once on a stale entry.
+    fn cached_manifest(&self, key: &str) -> Option<StoreObject<Arc<VolumeManifest>>> {
+        self.manifest_cache.get(key).map(|e| e.value().clone())
     }
 
     /// Create a new export.
@@ -1926,6 +1923,24 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export already exists, returns Ok(()) without error.
     pub async fn create_export(
+        &self,
+        config: ExportConfig,
+        readonly: bool,
+        manifest_name: Option<&str>,
+        snapshot_sequence: Option<u64>,
+    ) -> Result<(), RouterError> {
+        // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
+        // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
+        // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
+        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence).await {
+            Err(RouterError::ForkSourceChanged { cached: true, .. }) => {
+                self.create_export_once(config, readonly, manifest_name, snapshot_sequence).await
+            }
+            r => r,
+        }
+    }
+
+    async fn create_export_once(
         &self,
         config: ExportConfig,
         readonly: bool,
@@ -2014,15 +2029,11 @@ impl ExportRouter {
             // `manifest_publish::cache_verdict`): a re-bless replaces a base, and a purge and recreate of a name restarts its snapshot
             // sequences, so neither key names one object for ever.
             let mut source_seen: Option<ManifestSeen> = None;
+            let mut source_cache_key: Option<String> = None;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
                 let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
-                let served = self
-                    .served_from_cache(&snap_key, content_store.head_snapshot_etag(manifest_name, seq))
-                    .await
-                    .map_err(|e| {
-                        RouterError::Manifest(format!("snapshot '{}' seq={} fetch error: {}", manifest_name, seq, e))
-                    })?;
-                if let Some(obj) = served {
+                source_cache_key = Some(snap_key.clone());
+                if let Some(obj) = self.cached_manifest(&snap_key) {
                     debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
                     manifest_cache_hit = Some(true);
                     obj
@@ -2049,11 +2060,8 @@ impl ExportRouter {
                 }
             } else if is_base {
                 let cache_key = base_manifest_cache_key(&s3_prefix, manifest_name);
-                let served = self
-                    .served_from_cache(&cache_key, content_store.head_manifest_etag(manifest_name))
-                    .await
-                    .map_err(|e| RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e)))?;
-                if let Some(obj) = served {
+                source_cache_key = Some(cache_key.clone());
+                if let Some(obj) = self.cached_manifest(&cache_key) {
                     debug!(manifest = %manifest_name, "base manifest cache hit");
                     manifest_cache_hit = Some(true);
                     obj
@@ -2177,10 +2185,12 @@ impl ExportRouter {
                 };
                 if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback {
                     content_store.delete_manifest(&self.db_path, &name).await?;
-                    return Err(RouterError::Manifest(format!(
-                        "fork source '{}' changed or vanished while '{}' was created from it",
-                        manifest_name, name
-                    )));
+                    // A source served from the cache is stale: evict it so the retry reads the store.
+                    let cached = manifest_cache_hit == Some(true);
+                    if let (true, Some(key)) = (cached, &source_cache_key) {
+                        self.manifest_cache.remove(key);
+                    }
+                    return Err(RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string(), cached });
                 }
             }
 
@@ -6518,7 +6528,7 @@ mod tests {
             "the manifest cache holds only what the store returned or acknowledged"
         );
         assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
-        let create = body(src, "pub async fn create_export(");
+        let create = body(src, "async fn create_export_once(");
         assert!(create.contains("let fork_vm = fork_manifest(source);"), "a fork takes its source manifest through the fork's manifest intake");
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
