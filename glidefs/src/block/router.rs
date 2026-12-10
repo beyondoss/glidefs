@@ -668,6 +668,9 @@ pub struct ExportRouter {
     /// Shared with BlockHandler instances for write rejection at high utilization.
     ssd_utilization: Arc<AtomicU64>, // f64 bits via to_bits()/from_bits()
 
+    /// Forks that found their cached source stale at the recheck and retried against the store (`glidefs_fork_stale_cache_retries_total`).
+    fork_stale_cache_retries: AtomicU64,
+
     /// NBD kernel device manager (Linux only).
     #[cfg(target_os = "linux")]
     nbd_devices: tokio::sync::Mutex<crate::block::nbd::NbdDeviceManager>,
@@ -993,6 +996,7 @@ impl ExportRouter {
             download_semaphore,
             flush_semaphore,
             ssd_utilization: Arc::new(AtomicU64::new(0f64.to_bits())),
+            fork_stale_cache_retries: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -1906,6 +1910,11 @@ impl ExportRouter {
         Ok(LocalExports { configs, map_unreadable, load_failed })
     }
 
+    /// Forks that retried once after a stale cached source (`glidefs_fork_stale_cache_retries_total`).
+    pub fn fork_stale_cache_retries(&self) -> u64 {
+        self.fork_stale_cache_retries.load(Ordering::Relaxed)
+    }
+
     /// The manifest cached at `key`, with no check against the store: a fork's recheck after its child is PUT (`fork_source_verdict`)
     /// is the check, and `create_export` retries once on a stale entry.
     fn cached_manifest(&self, key: &str) -> Option<StoreObject<Arc<VolumeManifest>>> {
@@ -1933,7 +1942,9 @@ impl ExportRouter {
         // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
         // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
         match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence).await {
-            Err(RouterError::ForkSourceChanged { cached: true, .. }) => {
+            Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
+                self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
+                warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
                 self.create_export_once(config, readonly, manifest_name, snapshot_sequence).await
             }
             r => r,

@@ -1624,6 +1624,12 @@ where
                 );
                 let _ = writeln!(output, "glidefs_scrubber_blocks_evicted_total {evicted}");
             }
+            {
+                use std::fmt::Write;
+                let _ = writeln!(output, "# HELP glidefs_fork_stale_cache_retries_total Forks that found their cached source manifest stale at the recheck and retried against the store");
+                let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
+                let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
+            }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
                 use crate::circuit_breaker::CircuitState;
@@ -4080,8 +4086,10 @@ mod tests {
         store.inner.put(&path, bytes.into()).await.unwrap();
 
         store.reset();
+        assert_eq!(router.fork_stale_cache_retries(), 0);
         let resp = request(&router, Method::PUT, "/api/exports/stale1", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "the fork survives a stale cache entry");
+        assert_eq!(router.fork_stale_cache_retries(), 1, "the retry is counted");
         // Attempt 1 (cached): PUT child, HEAD recheck (moved), DELETE child. Attempt 2 (store): GET source, PUT child, HEAD recheck, PUT definition.
         assert_eq!(store.count("HEAD", "/snapshots/base/"), 2, "{}", store.table());
         assert_eq!(store.count("DELETE", "manifests/stale1"), 1, "the first child is rolled back:\n{}", store.table());
@@ -4094,6 +4102,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(store.count("HEAD", "/snapshots/base/"), 1, "{}", store.table());
         assert_eq!(store.count("DELETE", "manifests/"), 0, "{}", store.table());
+        assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
     }
 
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
