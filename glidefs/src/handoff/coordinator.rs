@@ -226,7 +226,9 @@ impl HandoffCoordinator {
                     (m.generation, m.lease_revision)
                 };
                 if crate::block::fence::adopt_seed(stored_gen, stored_lease, snap.generation, snap.lease_revision) {
-                    state.cache.seed_held_token(snap.generation, snap.lease_revision);
+                    if state.cache.seed_held_token(snap.generation, snap.lease_revision).is_err() && !failed.contains(&snap.name) {
+                        failed.push(snap.name.clone());
+                    }
                 } else if !failed.contains(&snap.name) {
                     failed.push(snap.name.clone());
                 }

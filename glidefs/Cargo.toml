@@ -51,6 +51,7 @@ mut_x8_block_order = ["glidefs-kernels/mut_x8_block_order"]
 # OCI-3: a failed bless leaves its scratch manifest (today); `test_a_failed_bless_removes_its_scratch_manifest` fails.
 mut_oci3_today = []
 mut_attach_stamp_unconditional = ["glidefs-kernels/mut_attach_stamp_unconditional"]
+mut_restart_forgets_token = []
 mut_count_by_deltas = ["glidefs-kernels/mut_count_by_deltas"]
 mut_move_forgets_syncing = ["glidefs-kernels/mut_move_forgets_syncing"]
 mut_retry_answers_bare_marker = ["glidefs-kernels/mut_retry_answers_bare_marker"]
