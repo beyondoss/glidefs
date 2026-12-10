@@ -32,10 +32,12 @@ const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// is encouraged when the coordinator needs to be shared across tasks.
 pub struct HandoffCoordinator {
     router: Arc<ExportRouter>,
-    /// PREDS_DEAD was sent: from here the successor may be replaying the WAL tail.
-    preds_dead_sent: std::sync::atomic::AtomicBool,
-    /// The successor was killed and reaped.
-    successor_reaped: std::sync::atomic::AtomicBool,
+    /// Test seam: the next `revive_after_failed_handoff` fails.
+    #[cfg(test)]
+    pub(crate) fail_revival: std::sync::atomic::AtomicBool,
+    /// Test seam: `(expected, brought_back)` device names, in place of the snapshot's and the revived server's.
+    #[cfg(test)]
+    pub(crate) devices_seam: std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>,
 }
 
 impl HandoffCoordinator {
@@ -45,26 +47,11 @@ impl HandoffCoordinator {
     pub fn new(router: Arc<ExportRouter>) -> Self {
         Self {
             router,
-            preds_dead_sent: std::sync::atomic::AtomicBool::new(false),
-            successor_reaped: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_revival: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            devices_seam: std::sync::Mutex::new(None),
         }
-    }
-
-    /// PREDS_DEAD went to the successor.
-    pub fn note_preds_dead_sent(&self) {
-        self.preds_dead_sent.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// The successor was killed and reaped: it replays nothing from here.
-    pub fn note_successor_reaped(&self) {
-        self.successor_reaped.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Whether the successor cannot be replaying: PREDS_DEAD was not sent, or the successor was reaped (the `successor_quiet` of
-    /// `handoff_phase::unfreeze`).
-    fn successor_quiet(&self) -> bool {
-        use std::sync::atomic::Ordering::Acquire;
-        !self.preds_dead_sent.load(Acquire) || self.successor_reaped.load(Acquire)
     }
 
     /// Borrow the underlying router. Used where existing code paths
@@ -101,6 +88,15 @@ impl HandoffCoordinator {
     }
 
     /// Snapshot of exports for the predecessor to send in `HelloAck`.
+    /// The exports whose ublk device the predecessor holds: what a revival must bring back (`handoff_phase::revival_complete`).
+    pub fn expected_devices(&self, exports: &[ExportSnapshot]) -> Vec<String> {
+        #[cfg(test)]
+        if let Some((expected, _)) = self.devices_seam.lock().unwrap().as_ref() {
+            return expected.clone();
+        }
+        exports.iter().filter(|e| e.ublk_dev_id.is_some()).map(|e| e.name.clone()).collect()
+    }
+
     pub async fn snapshot(&self) -> Vec<ExportSnapshot> {
         let mut out: Vec<ExportSnapshot> = Vec::new();
 
@@ -239,24 +235,37 @@ impl HandoffCoordinator {
         failed
     }
 
-    /// Set the per-export handoff phase on every WriteCache.
-    /// Replaces the older `set_all_caches_freeze(bool)` setter.
+    /// Set the per-export handoff phase on every WriteCache and freeze its flush gate (any phase but `Idle`: [`Self::reopen_caches`]).
     pub async fn set_all_caches_phase(&self, phase: HandoffPhase) {
+        debug_assert!(!matches!(phase, HandoffPhase::Idle), "Idle goes through reopen_caches");
         let caches: Vec<Arc<WriteCache<Active>>> = self
             .router
             .exports_map()
             .iter()
             .map(|e| Arc::clone(&e.value().cache))
             .collect();
-        let successor_quiet = self.successor_quiet();
         for c in caches {
             c.set_handoff_phase(phase).await;
-            // The flush gate follows the phase: any handoff phase freezes it; Idle reopens it (a cut gate only for a quiet successor).
-            if matches!(phase, HandoffPhase::Idle) {
-                c.unfreeze_flushes(successor_quiet);
-            } else {
-                c.freeze_flushes();
-            }
+            c.freeze_flushes();
+        }
+    }
+
+    /// The handoff ended: every cache goes back to `Idle` and its flush gate reopens (a checkpoint may truncate the WAL, a PUT may go out) when
+    /// `reopen` says so. `reopen` is `handoff_phase::end_reopens` for the predecessor (never after a successor took over or may be
+    /// replaying), and `true` for the successor itself once it owns the WAL. With `reopen` false nothing changes.
+    pub async fn reopen_caches(&self, reopen: bool) {
+        if !reopen {
+            return;
+        }
+        let caches: Vec<Arc<WriteCache<Active>>> = self
+            .router
+            .exports_map()
+            .iter()
+            .map(|e| Arc::clone(&e.value().cache))
+            .collect();
+        for c in caches {
+            c.set_handoff_phase(HandoffPhase::Idle).await;
+            c.unfreeze_flushes(reopen);
         }
     }
 
@@ -361,9 +370,9 @@ impl HandoffCoordinator {
     /// Reverse [`Self::freeze_all`]. Called on the predecessor's
     /// revival path if the successor crashes between PREDS_DEAD and
     /// ALIVE.
-    /// A cut gate reopens only while the successor is quiet: PREDS_DEAD was not sent, or the successor was killed and reaped.
-    pub async fn unfreeze_all(&self) {
-        let successor_quiet = self.successor_quiet();
+    /// Reopen every gate: a cut gate reopens only when `successor_quiet` (the kernel's `abort_quiet`: PREDS_DEAD was not sent, or the successor
+    /// was reaped). Called only when `handoff_phase::gate_after` says to open them.
+    pub async fn unfreeze_all(&self, successor_quiet: bool) {
         let states: Vec<(Arc<BlockHandler>, Arc<WriteCache<Active>>)> = self
             .router
             .exports_map()
@@ -500,8 +509,12 @@ impl HandoffCoordinator {
     /// dropped our UblkServer. Spin up a fresh UblkServer and recover
     /// our own QUIESCED devices via the standard crash-recovery path.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub async fn revive_after_failed_handoff(&self) -> Result<usize, RouterError> {
+    pub async fn revive_after_failed_handoff(&self) -> Result<Vec<String>, RouterError> {
         info!("handoff: reviving after failed handoff");
+        #[cfg(test)]
+        if let Some(r) = self.revival_seam() {
+            return r;
+        }
         let mut server = self.router.ublk_server_mutex().lock().await;
         *server = crate::block::ublk::UblkServer::new()
             .with_cache_dir(self.router.cache_dir_path().to_path_buf());
@@ -510,8 +523,18 @@ impl HandoffCoordinator {
             exports.get(name).map(|e| Arc::clone(&e.value().handler))
         };
         let recovered = server.recover_quiesced_devices(get_handler).await;
+        let back: Vec<String> = server.snapshot_dev_ids().into_iter().map(|(_, name)| name).collect();
         info!(recovered, "handoff: revival complete");
-        Ok(recovered)
+        Ok(back)
+    }
+
+    /// The test seam of a revival: an injected failure, or the injected set of devices brought back.
+    #[cfg(all(test, target_os = "linux", feature = "ublk"))]
+    fn revival_seam(&self) -> Option<Result<Vec<String>, RouterError>> {
+        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() }));
+        }
+        self.devices_seam.lock().unwrap().as_ref().map(|(_, back)| Ok(back.clone()))
     }
 
     // --- Stubs for non-ublk builds ---
@@ -527,8 +550,21 @@ impl HandoffCoordinator {
         Ok(0)
     }
     #[cfg(not(all(target_os = "linux", feature = "ublk")))]
-    pub async fn revive_after_failed_handoff(&self) -> Result<usize, RouterError> {
-        Ok(0)
+    pub async fn revive_after_failed_handoff(&self) -> Result<Vec<String>, RouterError> {
+        #[cfg(test)]
+        if let Some(r) = self.revival_seam() {
+            return r;
+        }
+        Ok(Vec::new())
+    }
+
+    /// The test seam of a revival: an injected failure, or the injected set of devices brought back.
+    #[cfg(all(test, not(all(target_os = "linux", feature = "ublk"))))]
+    fn revival_seam(&self) -> Option<Result<Vec<String>, RouterError>> {
+        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() }));
+        }
+        self.devices_seam.lock().unwrap().as_ref().map(|(_, back)| Ok(back.clone()))
     }
 }
 
