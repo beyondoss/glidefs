@@ -235,9 +235,9 @@ impl HandoffCoordinator {
         failed
     }
 
-    /// Set the per-export handoff phase on every WriteCache.
-    /// Replaces the older `set_all_caches_freeze(bool)` setter.
+    /// Set the per-export handoff phase on every WriteCache and freeze its flush gate (any phase but `Idle`: [`Self::reopen_caches`]).
     pub async fn set_all_caches_phase(&self, phase: HandoffPhase) {
+        debug_assert!(!matches!(phase, HandoffPhase::Idle), "Idle goes through reopen_caches");
         let caches: Vec<Arc<WriteCache<Active>>> = self
             .router
             .exports_map()
@@ -246,13 +246,26 @@ impl HandoffCoordinator {
             .collect();
         for c in caches {
             c.set_handoff_phase(phase).await;
-            // The flush gate follows the phase: any handoff phase freezes it; Idle reopens it. Idle is set only where the successor is
-            // quiet or gone: the successor itself after takeover, the predecessor after an outcome that is not `NotServed`.
-            if matches!(phase, HandoffPhase::Idle) {
-                c.unfreeze_flushes(true);
-            } else {
-                c.freeze_flushes();
-            }
+            c.freeze_flushes();
+        }
+    }
+
+    /// The handoff ended: every cache goes back to `Idle` and its flush gate reopens (a checkpoint may truncate the WAL, a PUT may go out) when
+    /// `reopen` says so. `reopen` is `handoff_phase::end_reopens` for the predecessor (never after a successor took over or may be
+    /// replaying), and `true` for the successor itself once it owns the WAL. With `reopen` false nothing changes.
+    pub async fn reopen_caches(&self, reopen: bool) {
+        if !reopen {
+            return;
+        }
+        let caches: Vec<Arc<WriteCache<Active>>> = self
+            .router
+            .exports_map()
+            .iter()
+            .map(|e| Arc::clone(&e.value().cache))
+            .collect();
+        for c in caches {
+            c.set_handoff_phase(HandoffPhase::Idle).await;
+            c.unfreeze_flushes(reopen);
         }
     }
 
@@ -357,10 +370,9 @@ impl HandoffCoordinator {
     /// Reverse [`Self::freeze_all`]. Called on the predecessor's
     /// revival path if the successor crashes between PREDS_DEAD and
     /// ALIVE.
-    /// Reopen every gate. Called only when `handoff_phase::gate_after` says so (the successor is quiet: PREDS_DEAD was not sent or it was
-    /// reaped, and the devices are served), so a cut gate reopens here without a further check; a handoff that must stay cut does not call it.
-    pub async fn unfreeze_all(&self) {
-        let successor_quiet = true;
+    /// Reopen every gate: a cut gate reopens only when `successor_quiet` (the kernel's `abort_quiet`: PREDS_DEAD was not sent, or the successor
+    /// was reaped). Called only when `handoff_phase::gate_after` says to open them.
+    pub async fn unfreeze_all(&self, successor_quiet: bool) {
         let states: Vec<(Arc<BlockHandler>, Arc<WriteCache<Active>>)> = self
             .router
             .exports_map()
