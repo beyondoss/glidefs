@@ -1532,7 +1532,11 @@ impl UblkCtrlInner {
         //
         // 2) this is new command which has been issued via ioctl encoding
         // already
-        if res >= 0 || res == -libc::EBUSY || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2) {
+        // Only the kernel's answer to an opcode it does not know (`-EINVAL`) is asked again with the legacy one
+        // (`ublk_ctrl_kernel::legacy_retry`): any other failure is the command's own answer. A kernel built without
+        // `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES` answers the retry `-EOPNOTSUPP`, which used to replace the real error
+        // (`-EEXIST`, `-ENOMEM`) as `UringIOError(-95)`. A command that is already legacy-encoded is never asked again.
+        if !glidefs_kernels::ublk_ctrl_kernel::legacy_retry(res) || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2) {
             false
         } else {
             *new_data = *data;

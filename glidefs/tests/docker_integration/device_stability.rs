@@ -260,14 +260,14 @@ async fn test_ublk_device_stable_after_crash() {
     server.shutdown().await;
 }
 
-/// A registration whose `ADD_DEV` fails must leave the device at its id alone. The persisted id of an
-/// export can name another export's live device (the id was freed and taken again, or the host
-/// rebooted and its devices were created in another order); `ADD_DEV` then fails with `-EEXIST`, and
-/// the half-built control handle used to `DEL_DEV` that id on drop: it deleted, or blocked for ever on,
-/// the other device. Deterministic: the persisted id is the live device's own.
+/// A persisted id is a hint. The persisted id of an export can name another export's live device (the id was freed and taken again, or the
+/// host rebooted and its devices were created in another order): `ADD_DEV` then fails with `-EEXIST`, which a kernel built without
+/// `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES` used to report as `UringIOError(-95)` (the legacy retry's answer replaced it), and every add of that
+/// export failed. The add now asks again for any id, and the device at the taken id is left alone (the half-built control handle used to
+/// `DEL_DEV` that id on drop). Deterministic: the persisted id is the live device's own.
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_ublk_failed_add_leaves_live_device_alone() {
+async fn test_ublk_taken_id_hint_adds_at_any_id_and_leaves_live_device_alone() {
     use crate::ublk_client::UblkClient;
 
     if !crate::ublk_available() {
@@ -308,16 +308,23 @@ async fn test_ublk_failed_add_leaves_live_device_alone() {
     .unwrap();
     let mut ublk_intruder =
         glidefs::block::ublk::UblkServer::new().with_cache_dir(intruder_cache.path().to_path_buf());
-    let refused = phase("intruder add_device", ublk_intruder.add_device("intruder", intruder, None)).await;
-    assert!(refused.is_err(), "ADD_DEV at a live device's id must fail, got {refused:?}");
+    let before = glidefs::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed);
+    let intruder_path = phase("intruder add_device", ublk_intruder.add_device("intruder", intruder, None))
+        .await
+        .expect("a taken id hint adds the device at any id");
+    assert_ne!(intruder_path, owner_path, "the intruder got its own device");
+    assert!(glidefs::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed) > before, "the taken hint is counted");
 
     // The owner's device is untouched: still serving, same data.
-    let readback = phase("owner read after refused add", client.read(0, BLOCK_SIZE as u32))
+    let readback = phase("owner read after the intruder's add", client.read(0, BLOCK_SIZE as u32))
         .await
         .expect("the owner's device must still serve I/O");
     assert_eq!(readback, pattern, "owner data must be intact");
 
     drop(client);
+    phase("intruder remove_device", ublk_intruder.remove_device("intruder"))
+        .await
+        .expect("intruder remove should succeed");
     phase("owner remove_device", ublk_owner.remove_device("owner"))
         .await
         .expect("owner remove should succeed");

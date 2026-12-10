@@ -33,6 +33,10 @@ const REGISTER_CONCURRENCY: usize = 16;
 static REGISTER_PERMITS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(REGISTER_CONCURRENCY);
 
+/// Devices whose export's previous id was taken by another device when it was added, so they were added at any id
+/// (`glidefs_ublk_id_hint_taken_total`).
+pub static UBLK_ID_HINT_TAKEN: AtomicU64 = AtomicU64::new(0);
+
 /// Per-queue I/O depth (max inflight commands per queue).
 ///
 /// Empirically (see plan: we-do-not-need-dazzling-dewdrop) depth=64 captures
@@ -366,6 +370,7 @@ impl UblkDevice {
         }
 
         let export_for_json = export_name.clone();
+        let export_for_log = export_name.clone();
         let handler_for_workers = Arc::clone(&handler);
         let teardown_held = pool.teardown_held();
         let teardown_held_for_rollback = Arc::clone(&teardown_held);
@@ -399,16 +404,31 @@ impl UblkDevice {
                 let mut timings = RegTimings::default();
 
                 let t = std::time::Instant::now();
-                let ctrl = UblkCtrlBuilder::default()
-                    .name("glidefs")
-                    .id(preferred_dev_id)
-                    .nr_queues(nr_queues_max)
-                    .depth(QUEUE_DEPTH)
-                    .io_buf_bytes(IO_BUF_BYTES)
-                    .dev_flags(dev_flags)
-                    .ctrl_flags(ctrl_flags)
-                    .build()
-                    .map_err(|e| anyhow::anyhow!("ublk ctrl build failed: {e:?}"))?;
+                // The id is a hint: the one this export's device had before a restart, kept so `/dev/ublkbN` is stable. An id the kernel
+                // already gave to another device (`-EEXIST`) asks again for any id, once (`ublk_ctrl_kernel::add_id_after`).
+                let build = |id: i32| {
+                    UblkCtrlBuilder::default()
+                        .name("glidefs")
+                        .id(id)
+                        .nr_queues(nr_queues_max)
+                        .depth(QUEUE_DEPTH)
+                        .io_buf_bytes(IO_BUF_BYTES)
+                        .dev_flags(dev_flags)
+                        .ctrl_flags(ctrl_flags)
+                        .build()
+                };
+                let ctrl = match build(preferred_dev_id) {
+                    Err(UblkError::UringIOError(res))
+                        if glidefs_kernels::ublk_ctrl_kernel::add_id_after(res, preferred_dev_id)
+                                == glidefs_kernels::ublk_ctrl_kernel::AddId::AnyId =>
+                    {
+                        tracing::warn!(export = %export_for_log, dev_id = preferred_dev_id, "ublk: the export's previous device id is taken; adding at any id");
+                        UBLK_ID_HINT_TAKEN.fetch_add(1, Ordering::Relaxed);
+                        build(glidefs_kernels::ublk_ctrl_kernel::ANY_ID)
+                    }
+                    other => other,
+                }
+                .map_err(|e| anyhow::anyhow!("ublk ctrl build failed: {e:?}"))?;
                 timings.ctrl_build_us = t.elapsed().as_micros();
 
                 let tgt_init = move |d: &mut UblkDev| {

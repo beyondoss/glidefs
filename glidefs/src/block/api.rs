@@ -1630,6 +1630,13 @@ where
                 let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
                 let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
             }
+            #[cfg(all(feature = "ublk", target_os = "linux"))]
+            {
+                use std::fmt::Write;
+                let _ = writeln!(output, "# HELP glidefs_ublk_id_hint_taken_total Devices added at any id because the export's previous device id was taken by another device");
+                let _ = writeln!(output, "# TYPE glidefs_ublk_id_hint_taken_total counter");
+                let _ = writeln!(output, "glidefs_ublk_id_hint_taken_total {}", crate::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed));
+            }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
                 use crate::circuit_breaker::CircuitState;
