@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, cached_source_serves, get_json_object};
 use glidefs_kernels::gc_liveness::ForkVerdict;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
@@ -2183,10 +2183,13 @@ impl ExportRouter {
                         return Err(e.into());
                     }
                 };
-                if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback {
+                let cached = manifest_cache_hit == Some(true);
+                // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
+                if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback
+                    || (cached && !cached_source_serves(source_version.as_deref(), &recheck))
+                {
                     content_store.delete_manifest(&self.db_path, &name).await?;
-                    // A source served from the cache is stale: evict it so the retry reads the store.
-                    let cached = manifest_cache_hit == Some(true);
+                    // Evict the stale entry so the retry reads the store.
                     if let (true, Some(key)) = (cached, &source_cache_key) {
                         self.manifest_cache.remove(key);
                     }

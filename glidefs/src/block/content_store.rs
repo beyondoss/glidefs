@@ -195,6 +195,19 @@ pub enum StoreHead {
     Etag(String),
 }
 
+impl StoreHead {
+    /// Whether a manifest cached at `cached` is the object the store holds now (`manifest_publish::cache_verdict`).
+    pub fn serves(&self, cached: Option<&str>) -> bool {
+        use glidefs_kernels::manifest_publish::{CacheVerdict, Head, cache_verdict};
+        let head = match self {
+            Self::Absent => Head::Absent,
+            Self::NoEtag => Head::NoEtag,
+            Self::Etag(e) => Head::Etag(e.as_bytes()),
+        };
+        cache_verdict(cached.map(str::as_bytes), head) == CacheVerdict::Serve
+    }
+}
+
 /// A snapshot manifest PUT the store acknowledged: its ETag and the manifest as the store now holds it.
 pub struct PutAcked {
     pub etag: Option<String>,
@@ -218,6 +231,17 @@ pub fn fork_source_verdict(
     let found = now.is_some();
     let same = matches!((read_version, now), (Some(read), Some(Some(head))) if read == head.as_str());
     glidefs_kernels::gc_liveness::fork_verdict(found, same)
+}
+
+/// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
+/// recheck's answer through `manifest_publish::cache_verdict` (`StoreHead::serves`).
+pub fn cached_source_serves(read_version: Option<&str>, now: &Option<Option<String>>) -> bool {
+    match now {
+        None => StoreHead::Absent,
+        Some(None) => StoreHead::NoEtag,
+        Some(Some(e)) => StoreHead::Etag(e.clone()),
+    }
+    .serves(read_version)
 }
 
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
@@ -2357,6 +2381,16 @@ mod tests {
         let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, 0).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::ManifestGone(_)), "{err}");
         assert!(store.get_manifest("vol").await.unwrap().is_none());
+    }
+
+    /// A cached manifest is served only at the store's ETag (`mut_cache_serves_unchecked`).
+    #[test]
+    fn a_cached_manifest_is_served_only_at_the_stores_etag() {
+        assert!(StoreHead::Etag("e1".into()).serves(Some("e1")));
+        assert!(!StoreHead::Etag("e2".into()).serves(Some("e1")), "a re-bless or a recreate changes the ETag");
+        assert!(!StoreHead::Absent.serves(Some("e1")));
+        assert!(!StoreHead::NoEtag.serves(Some("e1")));
+        assert!(!StoreHead::Etag("e1".into()).serves(None));
     }
 
     /// OCI-8 (`mut_oci8_today`), the path every CLI bless takes: a base is published into a free name, the same content under another fence stamp
