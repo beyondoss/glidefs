@@ -4028,9 +4028,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry and its manifest), 1 PUT, 0 HEAD, 0 LIST: the same
-        // requests whether the first two run serially (main) or together (this branch); only the depth of the chain differs.
-        assert_eq!((store.total("GET"), store.total("PUT"), store.total("HEAD"), store.total("LIST")), (3, 1, 0, 0), "{}", store.table());
+        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 2 HEADs (the snapshot's manifest,
+        // checked twice), 2 PUTs (the child manifest, the definition), 0 LISTs. Main and this branch send the same requests; only the depth of the
+        // chain differs (`export.json` and the index entry are one round trip here, two on main).
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 2, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         store.reset();
