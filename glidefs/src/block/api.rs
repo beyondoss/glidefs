@@ -1624,6 +1624,12 @@ where
                 );
                 let _ = writeln!(output, "glidefs_scrubber_blocks_evicted_total {evicted}");
             }
+            {
+                use std::fmt::Write;
+                let _ = writeln!(output, "# HELP glidefs_fork_stale_cache_retries_total Forks that found their cached source manifest stale at the recheck and retried against the store");
+                let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
+                let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
+            }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
                 use crate::circuit_breaker::CircuitState;
@@ -4028,10 +4034,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 2 HEADs (the snapshot's manifest,
-        // checked twice), 2 PUTs (the child manifest, the definition), 0 LISTs. Main and this branch send the same requests; only the depth of the
-        // chain differs (`export.json` and the index entry are one round trip here, two on main).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 2, 2, 0), "{}", store.table());
+        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
+        // snapshot's manifest after the child is PUT: the source is served from the cache with no HEAD of its own), 2 PUTs (the child
+        // manifest, the definition), 0 LISTs.
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -4059,6 +4065,46 @@ mod tests {
         assert_eq!(store.total("LIST"), 2, "{}", store.table());
     }
 
+    /// A fork copies a cached source with no HEAD of its own. When the store's object moved since it was cached, the recheck after the child
+    /// is PUT rolls the child back, the stale entry is evicted, and one retry forks the source the store holds now.
+    #[tokio::test]
+    async fn a_fork_of_a_stale_cached_source_retries_once_against_the_store() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
+        // The snapshot's manifest is in the cache (its PUT put it there). Rewrite the object: same bytes, a new ETag.
+        let key = store.seen.lock().unwrap().iter().rev().find(|(v, k)| *v == "PUT" && k.contains("/snapshots/base/")).map(|(_, k)| k.clone()).expect("the snapshot PUT");
+        let path = object_store::path::Path::from(key.as_str());
+        use object_store::ObjectStore as _;
+        let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        store.inner.put(&path, bytes.into()).await.unwrap();
+
+        store.reset();
+        assert_eq!(router.fork_stale_cache_retries(), 0);
+        let resp = request(&router, Method::PUT, "/api/exports/stale1", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "the fork survives a stale cache entry");
+        assert_eq!(router.fork_stale_cache_retries(), 1, "the retry is counted");
+        // Attempt 1 (cached): PUT child, HEAD recheck (moved), DELETE child. Attempt 2 (store): GET source, PUT child, HEAD recheck, PUT definition.
+        assert_eq!(store.count("HEAD", "/snapshots/base/"), 2, "{}", store.table());
+        assert_eq!(store.count("DELETE", "manifests/stale1"), 1, "the first child is rolled back:\n{}", store.table());
+        assert_eq!(store.count("GET", "/snapshots/base/"), 1, "the retry reads the store:\n{}", store.table());
+        assert_eq!(store.count("PUT", "/stale1/export.json"), 1, "{}", store.table());
+
+        // Cached again by the retry: the next fork is the plain path.
+        store.reset();
+        let resp = request(&router, Method::PUT, "/api/exports/stale2", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(store.count("HEAD", "/snapshots/base/"), 1, "{}", store.table());
+        assert_eq!(store.count("DELETE", "manifests/"), 0, "{}", store.table());
+        assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
+    }
+
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
     /// Prints p50 and p95 of the PUT's latency; `--features mut_serial_resolve` is the serial "before".
     #[tokio::test]
@@ -4072,7 +4118,8 @@ mod tests {
         let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
         let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let id = body["snapshot_id"].as_str().unwrap().to_string();
-        store.latency_ms.store(10, std::sync::atomic::Ordering::Relaxed);
+        let rtt: u64 = std::env::var("BENCH_RTT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        store.latency_ms.store(rtt, std::sync::atomic::Ordering::Relaxed);
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
         let mut ms = Vec::new();
         for i in 0..60 {
@@ -4082,7 +4129,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::CREATED);
         }
         ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        eprintln!("BENCH fork PUT n=60 10ms/request: p50 {:.1} ms p95 {:.1} ms", ms[29], ms[56]);
+        eprintln!("BENCH fork PUT n=60 {rtt}ms/request: p50 {:.1} ms p95 {:.1} ms", ms[29], ms[56]);
     }
 
     /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.

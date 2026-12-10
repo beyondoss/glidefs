@@ -233,6 +233,17 @@ pub fn fork_source_verdict(
     glidefs_kernels::gc_liveness::fork_verdict(found, same)
 }
 
+/// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
+/// recheck's answer through `manifest_publish::cache_verdict` (`StoreHead::serves`).
+pub fn cached_source_serves(read_version: Option<&str>, now: &Option<Option<String>>) -> bool {
+    match now {
+        None => StoreHead::Absent,
+        Some(None) => StoreHead::NoEtag,
+        Some(Some(e)) => StoreHead::Etag(e.clone()),
+    }
+    .serves(read_version)
+}
+
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
 pub fn fork_entry<T>(obj: StoreObject<T>) -> T {
     obj.inner
@@ -759,11 +770,6 @@ impl ContentStore {
             Err(object_store::Error::NotFound { .. }) => Ok(StoreHead::Absent),
             Err(e) => Err(e.into()),
         }
-    }
-
-    /// HEAD a volume or base manifest: the version the store holds now.
-    pub async fn head_manifest_etag(&self, name: &str) -> Result<StoreHead, ContentStoreError> {
-        self.head_key(format!("{}/{}", self.base_path, manifest_s3_key(name))).await
     }
 
     /// HEAD a versioned snapshot manifest: the version the store holds now.
@@ -2400,14 +2406,15 @@ mod tests {
         assert_eq!(store.publish_base("bases/x", manifest_at(9, 3)).await.unwrap().0, Promote::AlreadyThere);
     }
 
-    /// The store's ETag moves when a base is blessed again, so a cached entry is not served stale.
+    /// The store's ETag moves when a base is blessed again, so a fork that copied a cached entry finds its source changed (`fork_source_verdict`).
     #[tokio::test]
     async fn a_reblessed_base_changes_its_etag() {
         let store = test_store("db");
         store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
         let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
-        assert!(store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
+        let seen = |head: Option<Option<String>>| fork_source_verdict(first.version(), &head);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Commit);
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
-        assert!(!store.head_manifest_etag("bases/x").await.unwrap().serves(first.version()));
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Rollback);
     }
 }
