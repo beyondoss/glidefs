@@ -375,7 +375,18 @@ async fn run_protocol(
     crate::handoff::fault::inject("p_crash_during_freeze");
 
     // CUTOVER: tell successor we're about to drop, then drop.
-    send_one(sock, &HandoffMessage::Cutover).await.context("send CUTOVER")?;
+    if let Err(e) = send_one(sock, &HandoffMessage::Cutover).await {
+        // The successor is gone (it exited after READY, so the socket is closed) or unreachable. Nothing was cut over and PREDS_DEAD was not
+        // sent, so the successor is quiet once reaped: reopen the gates this process froze. Returning the error here would leave every handler
+        // frozen, and the predecessor would serve no I/O.
+        tracing::error!(error = %e, "handoff: send CUTOVER failed; aborting and reopening the gates");
+        successor.kill().await.ok();
+        coord.unfreeze_all().await;
+        return Ok(HandoffOutcome::Aborted {
+            reason: format!("send CUTOVER: {e}"),
+            duration: started.elapsed(),
+        });
+    }
     tracing::info!("handoff: CUTOVER sent; running predecessor cutover step");
 
     let mut cutover_ctx = PredecessorCutoverCtx { coord: coord.clone() };
@@ -398,7 +409,17 @@ async fn run_protocol(
 
     // Noted before the send: once the message may have left, the successor may replay.
     coord.note_preds_dead_sent();
-    send_one(sock, &HandoffMessage::PredsDead).await.context("send PREDS_DEAD")?;
+    if let Err(e) = send_one(sock, &HandoffMessage::PredsDead).await {
+        // The devices are already QUIESCED and the gates cut: the successor is reaped, the gates reopen and the devices come back, as for any
+        // failure after PREDS_DEAD. Returning the error here would leave the handlers frozen and the devices with no server.
+        tracing::error!(error = %e, "handoff: send PREDS_DEAD failed; reviving");
+        revive_with_successor_reaped(&coord, successor)
+            .await
+            .context("revival after PREDS_DEAD send failure")?;
+        return Ok(HandoffOutcome::RevivedFromFailedHandoff {
+            duration: started.elapsed(),
+        });
+    }
     tracing::info!("handoff: PREDS_DEAD sent; awaiting ALIVE");
 
     // Wait for ALIVE — successor finished takeover.
@@ -666,5 +687,111 @@ async fn accept_seqpacket(listener: &UnixDatagram) -> std::io::Result<UnixDatagr
             std::os::unix::net::UnixDatagram::from_raw_fd(connected_fd)
         };
         return UnixDatagram::from_std(std_sock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::router::ExportRouter;
+    use crate::config::ExportConfig;
+    use crate::handoff::strategy::SuccessorTakeoverCtx;
+
+    /// A strategy whose cutover must never run in the test below: the protocol ends before CUTOVER is delivered.
+    struct NeverCutover;
+
+    #[async_trait::async_trait]
+    impl CutoverStrategy for NeverCutover {
+        fn name(&self) -> &'static str {
+            "crh"
+        }
+        async fn predecessor_cutover(&self, _: &mut PredecessorCutoverCtx) -> Result<()> {
+            panic!("the successor was gone before CUTOVER; no cutover may run");
+        }
+        async fn successor_takeover(&self, _: &mut SuccessorTakeoverCtx) -> Result<usize> {
+            unreachable!("predecessor side only")
+        }
+    }
+
+    fn seqpacket_pair() -> (UnixDatagram, UnixDatagram) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid two-int out-parameter; both returned descriptors are adopted exactly once below.
+        let rc = unsafe {
+            libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr())
+        };
+        assert_eq!(rc, 0, "socketpair: {}", std::io::Error::last_os_error());
+        // SAFETY: each fd is a fresh, open, owned socket (see above).
+        let (a, b) = unsafe {
+            (
+                std::os::unix::net::UnixDatagram::from_raw_fd(fds[0]),
+                std::os::unix::net::UnixDatagram::from_raw_fd(fds[1]),
+            )
+        };
+        (UnixDatagram::from_std(a).unwrap(), UnixDatagram::from_std(b).unwrap())
+    }
+
+    /// The successor exits right after READY (the `s_crash_after_ready` fault point), so its end of the socket is closed before the predecessor
+    /// has frozen its handlers and sends CUTOVER. That send fails. The protocol must abort and reopen the gates: it used to return the error
+    /// with every handler still frozen, so the predecessor served no I/O and a client's next write hung for good.
+    ///
+    /// The successor's end is closed in the same poll that sends READY, on this single-threaded runtime, so the send always fails (no race with
+    /// the freeze).
+    #[tokio::test]
+    async fn successor_gone_after_ready_reopens_the_gates() {
+        let router = Arc::new(ExportRouter::new_for_test().await);
+        router
+            .create_export(
+                ExportConfig {
+                    name: "vol".to_string(),
+                    size_gb: 0.01,
+                    s3_prefix: None,
+                    block_size: None,
+                    flush_threshold: None,
+                    flush_mode: None,
+                    transport: None,
+                    compaction_cooldown: None,
+                    source: None,
+                    kind: None,
+                    ublk_queues: None,
+                },
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let handler = router.get_handler("vol").await.unwrap();
+        let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
+        let (pred_sock, succ_sock) = seqpacket_pair();
+        let mut successor = tokio::process::Command::new("sleep").arg("600").kill_on_drop(true).spawn().unwrap();
+
+        let successor_script = async {
+            send_one(
+                &succ_sock,
+                &HandoffMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    capabilities: Capabilities::current(),
+                    successor_pid: 1,
+                    dry_run: false,
+                },
+            )
+            .await
+            .unwrap();
+            let ack = recv_one(&succ_sock).await.unwrap();
+            assert!(matches!(ack, HandoffMessage::HelloAck { .. }), "got {ack:?}");
+            send_one(&succ_sock, &HandoffMessage::Ready).await.unwrap();
+            drop(succ_sock); // no await between READY and the close
+        };
+        let timeouts = HandoffTimeouts::default();
+        let (outcome, ()) = tokio::join!(
+            run_protocol(&pred_sock, Arc::clone(&coord), &NeverCutover, timeouts, Instant::now(), &mut successor),
+            successor_script,
+        );
+
+        let outcome = outcome.expect("a successor that is gone aborts the handoff; it is not a protocol error");
+        assert!(matches!(outcome, HandoffOutcome::Aborted { .. }), "got {outcome:?}");
+        assert!(!handler.is_frozen(), "the handler must serve again after the abort");
+        assert!(successor.try_wait().unwrap().is_some(), "the successor is reaped, so it is quiet");
     }
 }
