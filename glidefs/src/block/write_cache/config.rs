@@ -53,6 +53,12 @@ impl WriteCacheConfig {
         self.cache_dir.join(format!("{}.rotation", self.device_name))
     }
 
+    /// Path to the held fencing token: 16 bytes, `generation` then `lease_revision`, little-endian. Written (atomically, durably) before an
+    /// attach is granted, so a writer that restarts (a kill -9 included) recovers owning the token the store carries instead of `0/0`.
+    pub fn token_path(&self) -> PathBuf {
+        self.cache_dir.join(format!("{}.token", self.device_name))
+    }
+
     /// Validate configuration. Guards against zero block_size which would
     /// cause division-by-zero in num_blocks().
     pub fn validate(&self) -> Result<(), CacheError> {
