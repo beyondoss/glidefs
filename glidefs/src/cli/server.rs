@@ -674,14 +674,14 @@ async fn serve_with_router_inner(
                 };
                 let Ok(_guard) = handoff_in_progress.clone().try_lock_owned() else {
                     warn!("control-socket handoff request but one already in flight; ignoring");
-                    let _ = reply.send(Err("a handoff is already in flight".into()));
+                    let _ = reply_ctl(reply, Err("a handoff is already in flight".into()), false).await;
                     continue;
                 };
                 info!(dry_run, "Received control-socket handoff request");
                 let (cutover, result) =
                     dispatch_handoff(&router, &config_path, dry_run, &mut handoff_succeeded).await;
-                // Before breaking: on success this process is about to exit.
-                let _ = reply.send(result);
+                // Before breaking: on success this process is about to exit, so the verdict must reach the CLI first.
+                reply_ctl(reply, result, cutover).await;
                 if cutover {
                     break;
                 }
@@ -834,8 +834,19 @@ async fn dispatch_handoff(
 /// One `glidefs handoff` request from the control socket to the signal loop.
 struct CtlRequest {
     dry_run: bool,
-    /// The outcome, for the CLI that is waiting on it.
-    reply: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+    /// The outcome, for the CLI that is waiting on it, with the channel on which the connection task reports that it wrote the verdict.
+    reply: tokio::sync::oneshot::Sender<(std::result::Result<(), String>, tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// Give the waiting CLI its verdict. With `exiting`, wait until the connection task has written it: the process exits right after a
+/// successful handoff, and a verdict still queued on that task is lost, so the CLI would report "closed the control socket without an
+/// outcome" for a handoff that succeeded. The wait ends when the task acknowledges or drops the acknowledgement (a task that is gone
+/// cannot be waited on); a write to a CLI that hung up fails at once, so it never blocks the exit.
+async fn reply_ctl(reply: tokio::sync::oneshot::Sender<(std::result::Result<(), String>, tokio::sync::oneshot::Sender<()>)>, result: std::result::Result<(), String>, exiting: bool) {
+    let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+    if reply.send((result, written_tx)).is_ok() && exiting {
+        let _ = written_rx.await;
+    }
 }
 
 async fn run_predecessor_handoff_with_opts(
@@ -1083,9 +1094,10 @@ async fn run_handoff_control_socket(
             // Hold the connection until the handoff has an outcome. A caller
             // that doesn't wait (`POST /admin/handoff`) just hangs up; the
             // handoff runs regardless.
-            let outcome = reply_rx
-                .await
-                .unwrap_or_else(|_| Err("the daemon dropped the request".into()));
+            let (outcome, written) = match reply_rx.await {
+                Ok((outcome, written)) => (outcome, Some(written)),
+                Err(_) => (Err("the daemon dropped the request".into()), None),
+            };
             let _ = match outcome {
                 Ok(()) => {
                     stream.write_all(&[crate::cli::handoff_cmd::wire::RESPONSE_OK]).await
@@ -1097,6 +1109,54 @@ async fn run_handoff_control_socket(
                 }
             };
             let _ = stream.shutdown().await;
+            if let Some(written) = written {
+                let _ = written.send(());
+            }
         });
+    }
+}
+
+#[cfg(test)]
+mod ctl_tests {
+    use super::*;
+    use std::io::Read;
+    use std::io::Write;
+
+    /// A handoff that succeeds ends the process right after the loop replies. The verdict must already be written by then: the
+    /// daemon's runtime is dropped the moment the "main loop" returns (here a current-thread runtime whose `block_on` returns), as the
+    /// process exit drops the connection task, and the CLI must still read RESPONSE_OK, not EOF ("closed the control socket without an
+    /// outcome" for a handoff that succeeded, `handoff_export_churn_frozen_crh` on CI).
+    #[test]
+    fn a_successful_handoff_verdict_is_written_before_the_daemon_exits() {
+        use crate::cli::handoff_cmd::wire::{REQUEST_HANDOFF, RESPONSE_ACCEPTED, RESPONSE_OK};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ctl.sock");
+        let client_sock = sock.clone();
+        let client = std::thread::spawn(move || {
+            let mut stream = loop {
+                match std::os::unix::net::UnixStream::connect(&client_sock) {
+                    Ok(s) => break s,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            };
+            stream.write_all(&[REQUEST_HANDOFF]).unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).unwrap();
+            got
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<CtlRequest>(1);
+            tokio::spawn(run_handoff_control_socket(sock, tx));
+            let CtlRequest { dry_run, reply } = rx.recv().await.unwrap();
+            assert!(!dry_run);
+            // The loop's exit path: reply, then return (the process exits).
+            reply_ctl(reply, Ok(()), true).await;
+        });
+        drop(rt); // the exit: every task still queued is dropped
+
+        let got = client.join().unwrap();
+        assert_eq!(got, [RESPONSE_ACCEPTED, RESPONSE_OK], "the CLI must read the verdict, not EOF");
     }
 }
