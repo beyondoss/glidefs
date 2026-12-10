@@ -15,10 +15,15 @@
 //! * [`lemma_a_frozen_gate_reaches_cut`], [`lemma_a_quiet_successor_lets_the_cut_gate_serve`], [`lemma_serving_admits`]: the liveness partners of
 //!   the three refusals. Axiom (environment, named): every admitted write completes, and a successor that died is eventually reaped.
 //!
+//! * [`abort_verdict`] (the handoff failed after the freeze): what the predecessor does and may claim. [`thm_never_served_unless_the_gate_is_open_and_the_successor_is_reaped_or_never_cut_over`].
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and the glidefs `handoff::gate` test fails):
 //! `mut_w2_today` (a frozen or cut gate admits writes: the handler's freeze does not gate), `mut_w2_cut_ignores_inflight` (a cut with writes in
 //! flight), `mut_w2_revive_while_successor_lives` (a cut gate serves again while the successor may be replaying),
 //! `mut_w2_serving_refuses` (liveness: a serving gate refuses), `mut_w2_frozen_never_cuts` (liveness: an idle frozen gate never cuts).
+//! `abort_verdict`, red in `handoff::predecessor::tests` too: `mut_h_serves_unreaped` (a successor told PREDS_DEAD and not reaped is reported
+//! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
+//! (devices already cut over are reported serving without a revival).
 
 use vstd::prelude::*;
 
@@ -450,6 +455,107 @@ pub open spec fn local_empty_when_absent(fetch: Fetch, empty: bool) -> bool {
     fetch is Absent && empty
 }
 
+/// Where the handoff failed after the freeze.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failed {
+    /// CUTOVER was not delivered (the send failed): the devices are up and PREDS_DEAD was not sent.
+    CutoverSend,
+    /// The cutover step failed: the devices may be dropped (QUIESCED); PREDS_DEAD was not sent.
+    CutoverStep,
+    /// PREDS_DEAD may have left (the send failed after the cutover): the devices are dropped and the successor may be replaying.
+    PredsDeadSend,
+    /// The successor failed, timed out or aborted after PREDS_DEAD: the devices are dropped and the successor may be replaying.
+    AfterPredsDead,
+}
+
+/// What the predecessor does after a failure, and so what it may report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Abort {
+    /// Reopen the gates: the devices were never cut over, so the predecessor serves as before.
+    Serve,
+    /// Reopen the gates and recover the devices the cutover dropped: the predecessor serves again once they are back.
+    Revive,
+    /// The successor may still be replaying and was not reaped: the gates stay cut and nothing is served. Fail loud.
+    NotServed,
+}
+
+/// Whether PREDS_DEAD may have reached the successor (from there it may be replaying the WAL tail).
+pub open spec fn preds_dead_may_be_sent(f: Failed) -> bool {
+    f is PredsDeadSend || f is AfterPredsDead
+}
+
+/// The `successor_quiet` of [`unfreeze`] for a failure: PREDS_DEAD cannot have been sent, or the successor was reaped.
+#[cfg(not(feature = "mut_h_serves_unreaped"))]
+pub open spec fn quiet_spec(f: Failed, reaped: bool) -> bool {
+    !preds_dead_may_be_sent(f) || reaped
+}
+
+/// Mutation: an unreaped successor counts as quiet.
+#[cfg(feature = "mut_h_serves_unreaped")]
+pub open spec fn quiet_spec(f: Failed, reaped: bool) -> bool {
+    true
+}
+
+#[cfg(not(any(feature = "mut_h_cutover_send_revives", feature = "mut_h_never_revives")))]
+pub open spec fn abort_spec(f: Failed, reaped: bool) -> Abort {
+    if !quiet_spec(f, reaped) {
+        Abort::NotServed
+    } else if f is CutoverSend {
+        Abort::Serve
+    } else {
+        Abort::Revive
+    }
+}
+
+/// Mutation: a CUTOVER that never left revives devices that were never cut over.
+#[cfg(feature = "mut_h_cutover_send_revives")]
+pub open spec fn abort_spec(f: Failed, reaped: bool) -> Abort {
+    if !quiet_spec(f, reaped) { Abort::NotServed } else { Abort::Revive }
+}
+
+/// Mutation: devices already cut over are reported serving, no revival.
+#[cfg(feature = "mut_h_never_revives")]
+pub open spec fn abort_spec(f: Failed, reaped: bool) -> Abort {
+    if !quiet_spec(f, reaped) { Abort::NotServed } else { Abort::Serve }
+}
+
+/// The predecessor's answer to a failure after the freeze, given whether the successor was killed and reaped. Every failure path of
+/// `run_protocol` takes it; the production code reopens the gates and revives exactly as it says.
+pub fn abort_verdict(f: Failed, reaped: bool) -> (r: Abort)
+    ensures
+        r == abort_spec(f, reaped),
+{
+    let sent = matches!(f, Failed::PredsDeadSend | Failed::AfterPredsDead);
+    let quiet = if cfg!(feature = "mut_h_serves_unreaped") { true } else { !sent || reaped };
+    if !quiet {
+        Abort::NotServed
+    } else if cfg!(feature = "mut_h_never_revives") {
+        Abort::Serve
+    } else if matches!(f, Failed::CutoverSend) && !cfg!(feature = "mut_h_cutover_send_revives") {
+        Abort::Serve
+    } else {
+        Abort::Revive
+    }
+}
+
+/// P.handoff.glidefs-never-served-unless-the-gate-is-open-and-the-successor-is-reaped-or-never-cut-over: after a failure past the freeze, the
+/// predecessor reports itself serving (`Serve` or `Revive`) only when `unfreeze` reopens a cut gate, i.e. the successor is quiet: PREDS_DEAD
+/// cannot have been sent, or the successor was reaped; `NotServed` leaves the gate cut. `Serve` (no revival) only when the devices were never
+/// cut over; every other quiet failure revives them. Liveness partner: a reaped successor, or a failure before PREDS_DEAD, always ends serving.
+pub proof fn thm_never_served_unless_the_gate_is_open_and_the_successor_is_reaped_or_never_cut_over(f: Failed, reaped: bool, inflight: int)
+    ensures
+        abort_spec(f, reaped) !is NotServed ==> quiet_spec(f, reaped),
+        abort_spec(f, reaped) !is NotServed ==> unfreeze_spec(Gate { phase: Phase::Cut, inflight: inflight as u64 }, quiet_spec(f, reaped)).phase is Serving,
+        abort_spec(f, reaped) is NotServed ==> unfreeze_spec(Gate { phase: Phase::Cut, inflight: inflight as u64 }, quiet_spec(f, reaped)).phase is Cut,
+        abort_spec(f, reaped) !is NotServed ==> reaped || !preds_dead_may_be_sent(f),
+        abort_spec(f, reaped) is Serve ==> f is CutoverSend,
+        (f is CutoverStep || f is PredsDeadSend || f is AfterPredsDead) && quiet_spec(f, reaped) ==> abort_spec(f, reaped) is Revive,
+        f is CutoverSend ==> abort_spec(f, reaped) is Serve,
+        // Liveness: a reaped successor, or no PREDS_DEAD, never ends not serving.
+        (reaped || !preds_dead_may_be_sent(f)) ==> abort_spec(f, reaped) !is NotServed,
+{
+}
+
 } // verus!
 
 #[cfg(test)]
@@ -518,5 +624,18 @@ mod tests {
         assert_eq!(takeover_verdict(10, 10, Fetch::Absent, false), Takeover::Refuse, "no store manifest but a warmed one");
         assert_eq!(takeover_verdict(10, 10, Fetch::Fetched, false), Takeover::Adopt);
         assert_eq!(takeover_verdict(11, 10, Fetch::Absent, true), Takeover::Adopt);
+    }
+
+    /// `thm_never_served_unless_the_gate_is_open_and_the_successor_is_reaped_or_never_cut_over`.
+    #[test]
+    fn a_failure_is_served_only_by_a_quiet_successor() {
+        for reaped in [false, true] {
+            assert_eq!(abort_verdict(Failed::CutoverSend, reaped), Abort::Serve);
+            assert_eq!(abort_verdict(Failed::CutoverStep, reaped), Abort::Revive);
+        }
+        assert_eq!(abort_verdict(Failed::PredsDeadSend, false), Abort::NotServed, "told PREDS_DEAD, not reaped");
+        assert_eq!(abort_verdict(Failed::AfterPredsDead, false), Abort::NotServed);
+        assert_eq!(abort_verdict(Failed::PredsDeadSend, true), Abort::Revive);
+        assert_eq!(abort_verdict(Failed::AfterPredsDead, true), Abort::Revive);
     }
 }

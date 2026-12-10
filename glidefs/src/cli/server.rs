@@ -618,6 +618,8 @@ async fn serve_with_router_inner(
     // Set to true when a successful handoff completes; the signal loop
     // breaks and the daemon proceeds to shutdown.
     let mut handoff_succeeded = false;
+    // Set when a handoff failed past the freeze and this daemon cannot serve: it exits non-zero.
+    let mut not_served: Option<String> = None;
     // Mutex to ensure only one handoff runs at a time.
     let handoff_in_progress = Arc::new(tokio::sync::Mutex::new(()));
 
@@ -662,30 +664,23 @@ async fn serve_with_router_inner(
                     continue;
                 };
                 info!("Received SIGHUP, initiating graceful handoff...");
-                if dispatch_handoff(&router, &config_path, false, &mut handoff_succeeded).await.0 {
+                if dispatch_handoff(&router, &config_path, false, &mut handoff_succeeded, &mut not_served).await.0 {
                     break;
                 }
                 drop(_guard);
             }
             ctrl = ctrl_rx.recv() => {
-                let Some(CtlRequest { dry_run, reply }) = ctrl else {
+                let Some(request) = ctrl else {
                     warn!("handoff control socket channel closed");
                     continue;
                 };
-                let Ok(_guard) = handoff_in_progress.clone().try_lock_owned() else {
-                    warn!("control-socket handoff request but one already in flight; ignoring");
-                    let _ = reply_ctl(reply, Err("a handoff is already in flight".into()), false).await;
-                    continue;
-                };
-                info!(dry_run, "Received control-socket handoff request");
-                let (cutover, result) =
-                    dispatch_handoff(&router, &config_path, dry_run, &mut handoff_succeeded).await;
-                // Before breaking: on success this process is about to exit, so the verdict must reach the CLI first.
-                reply_ctl(reply, result, cutover).await;
-                if cutover {
+                let exit = serve_ctl_request(request, &handoff_in_progress, |dry_run| {
+                    dispatch_handoff(&router, &config_path, dry_run, &mut handoff_succeeded, &mut not_served)
+                })
+                .await;
+                if exit {
                     break;
                 }
-                drop(_guard);
             }
         }
     }
@@ -711,7 +706,11 @@ async fn serve_with_router_inner(
             }
         }
 
-        if handoff_succeeded {
+        if not_served.is_some() {
+            // The gates are cut: a drain would wait on the cut flush gate, and the successor may own the state.
+            warn!("Not-serving shutdown: skipping S3 drain");
+            Ok::<(), crate::block::router::RouterError>(())
+        } else if handoff_succeeded {
             // Handoff path: successor inherits every export's state
             // (including any dirty blocks the predecessor hadn't yet
             // flushed). Draining here is redundant — it would re-upload
@@ -750,6 +749,9 @@ async fn serve_with_router_inner(
     };
 
     info!("Shutdown complete");
+    if let Some(reason) = not_served {
+        return Err(anyhow::anyhow!("handoff failed and the daemon is not serving its devices: {reason}"));
+    }
     shutdown_result
 }
 
@@ -775,6 +777,7 @@ async fn dispatch_handoff(
     config_path: &PathBuf,
     dry_run: bool,
     handoff_succeeded: &mut bool,
+    not_served: &mut Option<String>,
 ) -> (bool, std::result::Result<(), String>) {
     use crate::handoff::HandoffOutcome;
     let router = Arc::clone(router);
@@ -782,10 +785,17 @@ async fn dispatch_handoff(
     let (cutover, result) = match run_predecessor_handoff_with_opts(router, cfg, dry_run).await {
         Ok(outcome) => {
             tracing::info!(?outcome, dry_run, "handoff complete");
-            let cutover = !dry_run && matches!(outcome, HandoffOutcome::Succeeded { .. });
+            let mut cutover = !dry_run && matches!(outcome, HandoffOutcome::Succeeded { .. });
             if cutover {
                 info!("handoff succeeded — predecessor exiting to release listener fds");
                 *handoff_succeeded = true;
+            }
+            if let HandoffOutcome::NotServed { reason, .. } = &outcome {
+                // The gates are cut and the successor may be replaying: this process serves nothing and must not claim to. Exit non-zero
+                // (no drain: the flush gate is cut) so the supervisor and the operator see it.
+                tracing::error!(%reason, "handoff failed and this daemon is NOT serving its devices; exiting for operator action");
+                *not_served = Some(reason.clone());
+                cutover = true;
             }
             // Otherwise: DryRunPassed, Aborted or Revived — keep serving.
             let result = match outcome {
@@ -795,11 +805,16 @@ async fn dispatch_handoff(
                     "successor failed after cutover; predecessor revived its devices and is serving"
                         .into(),
                 ),
+                HandoffOutcome::NotServed { reason, .. } => Err(format!(
+                    "the handoff failed and the daemon is NOT serving its devices (operator action needed): {reason}"
+                )),
             };
             (cutover, result)
         }
         Err(e) => {
-            tracing::error!(error = %e, dry_run, "handoff failed; predecessor continues serving");
+            // Every `Err` is from before the freeze (a failure past it is an `Aborted`, `Revived` or `NotServed` outcome): the gates were
+            // never closed, so the predecessor is serving.
+            tracing::error!(error = %e, dry_run, "handoff failed before the freeze; predecessor continues serving");
             (false, Err(format!("{e:#}")))
         }
     };
@@ -836,6 +851,26 @@ struct CtlRequest {
     dry_run: bool,
     /// The outcome, for the CLI that is waiting on it, with the channel on which the connection task reports that it wrote the verdict.
     reply: tokio::sync::oneshot::Sender<(std::result::Result<(), String>, tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// One control-socket handoff request, as the signal loop serves it: refuse it while another handoff runs, otherwise run `dispatch` and
+/// give the CLI its verdict. Returns whether the daemon exits (a handoff that cut over, or failed without serving): the verdict is then
+/// written before this returns, since the process exits right after.
+async fn serve_ctl_request<F, Fut>(request: CtlRequest, in_progress: &Arc<tokio::sync::Mutex<()>>, dispatch: F) -> bool
+where
+    F: FnOnce(bool) -> Fut,
+    Fut: std::future::Future<Output = (bool, std::result::Result<(), String>)>,
+{
+    let CtlRequest { dry_run, reply } = request;
+    let Ok(_guard) = in_progress.clone().try_lock_owned() else {
+        warn!("control-socket handoff request but one already in flight; ignoring");
+        reply_ctl(reply, Err("a handoff is already in flight".into()), false).await;
+        return false;
+    };
+    info!(dry_run, "Received control-socket handoff request");
+    let (exit, result) = dispatch(dry_run).await;
+    reply_ctl(reply, result, exit).await;
+    exit
 }
 
 /// Give the waiting CLI its verdict. With `exiting`, wait until the connection task has written it: the process exits right after a
@@ -1149,10 +1184,15 @@ mod ctl_tests {
         rt.block_on(async {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<CtlRequest>(1);
             tokio::spawn(run_handoff_control_socket(sock, tx));
-            let CtlRequest { dry_run, reply } = rx.recv().await.unwrap();
-            assert!(!dry_run);
-            // The loop's exit path: reply, then return (the process exits).
-            reply_ctl(reply, Ok(()), true).await;
+            let request = rx.recv().await.unwrap();
+            // The loop's own call site: a handoff that cut over, so the daemon exits right after.
+            let guard = Arc::new(tokio::sync::Mutex::new(()));
+            let exit = serve_ctl_request(request, &guard, |dry_run| async move {
+                assert!(!dry_run);
+                (true, Ok(()))
+            })
+            .await;
+            assert!(exit);
         });
         drop(rt); // the exit: every task still queued is dropped
 
