@@ -23,7 +23,7 @@
 //! `mut_w2_serving_refuses` (liveness: a serving gate refuses), `mut_w2_frozen_never_cuts` (liveness: an idle frozen gate never cuts).
 //! `abort_verdict`, red in `handoff::predecessor::tests` too: `mut_h_serves_unreaped` (a successor told PREDS_DEAD and not reaped is reported
 //! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
-//! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed).
+//! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed), `mut_h_partial_revival_ok` (a revival that left a device missing counts as served).
 
 use vstd::prelude::*;
 
@@ -596,6 +596,41 @@ pub proof fn thm_after_a_failure_the_gates_open_only_with_preds_dead_unsent_or_t
 {
 }
 
+/// Whether a revival brought every device back: none of the `expected` devices (the exports whose ublk device the predecessor held at the
+/// freeze) is `missing` from the server after the recovery. A partial revival is not a revival.
+#[cfg(not(feature = "mut_h_partial_revival_ok"))]
+pub open spec fn revival_complete_spec(expected: u64, missing: u64) -> bool {
+    missing == 0
+}
+
+/// Mutation: a revival that brought some devices back counts as served.
+#[cfg(feature = "mut_h_partial_revival_ok")]
+pub open spec fn revival_complete_spec(expected: u64, missing: u64) -> bool {
+    missing < expected || missing == 0
+}
+
+pub fn revival_complete(expected: u64, missing: u64) -> (r: bool)
+    ensures
+        r == revival_complete_spec(expected, missing),
+{
+    if cfg!(feature = "mut_h_partial_revival_ok") {
+        missing < expected || missing == 0
+    } else {
+        missing == 0
+    }
+}
+
+/// P.handoff.glidefs-a-revival-is-served-only-when-no-device-is-missing: a revival counts as served (`revival_complete`, the `revived` of
+/// `gate_after`) only when no expected device is missing, so the gates reopen only then (`gate_after_spec`, [`thm_after_a_failure_the_gates_open_only_with_preds_dead_unsent_or_the_successor_reaped_and_the_devices_served`]).
+/// Liveness partner: a revival with nothing missing always counts.
+pub proof fn thm_a_revival_is_served_only_when_no_device_is_missing(expected: u64, missing: u64)
+    ensures
+        revival_complete_spec(expected, missing) ==> missing == 0,
+        missing > 0 ==> !gate_after_spec(Abort::Revive, revival_complete_spec(expected, missing)),
+        missing == 0 ==> revival_complete_spec(expected, missing) && gate_after_spec(Abort::Revive, revival_complete_spec(expected, missing)),
+{
+}
+
 } // verus!
 
 #[cfg(test)]
@@ -677,6 +712,15 @@ mod tests {
         assert_eq!(abort_verdict(Failed::AfterPredsDead, false), Abort::NotServed);
         assert_eq!(abort_verdict(Failed::PredsDeadSend, true), Abort::Revive);
         assert_eq!(abort_verdict(Failed::AfterPredsDead, true), Abort::Revive);
+    }
+
+    /// `thm_a_revival_is_served_only_when_no_device_is_missing`.
+    #[test]
+    fn a_revival_with_a_device_missing_is_not_served() {
+        assert!(revival_complete(2, 0));
+        assert!(revival_complete(0, 0));
+        assert!(!revival_complete(2, 1), "one of two missing");
+        assert!(!revival_complete(2, 2));
     }
 
     /// The gates reopen after a revival only if it succeeded; `Serve` at once; `NotServed` never.

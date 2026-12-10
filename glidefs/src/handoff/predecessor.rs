@@ -29,7 +29,7 @@ use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
-use glidefs_kernels::handoff_phase::{abort_verdict, gate_after, Abort, Failed};
+use glidefs_kernels::handoff_phase::{abort_verdict, gate_after, revival_complete, Abort, Failed};
 
 /// Buffer size for reading bincode-serialized HandoffMessages. Empirically
 /// the largest message (HelloAck with N exports) is ~200 bytes per export
@@ -264,6 +264,8 @@ async fn run_protocol(
 
     // Build snapshot of our exports.
     let exports = coord.snapshot().await;
+    // The devices a revival must bring back: the exports whose ublk device this process holds now.
+    let expected = coord.expected_devices(&exports);
     tracing::info!(count = exports.len(), "handoff: built export snapshot");
 
     let predecessor_pid = std::process::id() as i32;
@@ -385,7 +387,7 @@ async fn run_protocol(
     if let Err(e) = send_one(sock, &HandoffMessage::Cutover).await {
         // The successor is gone (it exited after READY, so the socket is closed) or unreachable: CUTOVER was not delivered.
         tracing::error!(error = %e, "handoff: send CUTOVER failed; aborting");
-        return abort_after_freeze(&coord, successor, Failed::CutoverSend, format!("send CUTOVER: {e}"), started).await;
+        return abort_after_freeze(&coord, successor, Failed::CutoverSend, format!("send CUTOVER: {e}"), started, &expected).await;
     }
     tracing::info!("handoff: CUTOVER sent; running predecessor cutover step");
 
@@ -393,7 +395,7 @@ async fn run_protocol(
     if let Err(e) = strategy.predecessor_cutover(&mut cutover_ctx).await {
         // The cutover failed. We may already have dropped the UblkServer (kernel devices QUIESCED).
         tracing::error!(error = %e, "handoff: predecessor cutover failed; attempting revival");
-        return abort_after_freeze(&coord, successor, Failed::CutoverStep, format!("predecessor cutover failed: {e:#}"), started).await;
+        return abort_after_freeze(&coord, successor, Failed::CutoverStep, format!("predecessor cutover failed: {e:#}"), started, &expected).await;
     }
 
     #[cfg(feature = "test-fault-injection")]
@@ -401,7 +403,7 @@ async fn run_protocol(
 
     if let Err(e) = send_one(sock, &HandoffMessage::PredsDead).await {
         tracing::error!(error = %e, "handoff: send PREDS_DEAD failed");
-        return abort_after_freeze(&coord, successor, Failed::PredsDeadSend, format!("send PREDS_DEAD: {e}"), started).await;
+        return abort_after_freeze(&coord, successor, Failed::PredsDeadSend, format!("send PREDS_DEAD: {e}"), started, &expected).await;
     }
     tracing::info!("handoff: PREDS_DEAD sent; awaiting ALIVE");
 
@@ -411,11 +413,11 @@ async fn run_protocol(
         Ok(Err(e)) => {
             // Socket EOF / error after PREDS_DEAD — successor likely crashed.
             tracing::error!(error = %e, "handoff: socket error after PREDS_DEAD");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("socket error after PREDS_DEAD: {e}"), started).await;
+            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("socket error after PREDS_DEAD: {e}"), started, &expected).await;
         }
         Err(_) => {
             tracing::error!("handoff: timeout waiting for ALIVE");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, "timeout waiting for ALIVE".into(), started).await;
+            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, "timeout waiting for ALIVE".into(), started, &expected).await;
         }
     };
 
@@ -423,11 +425,11 @@ async fn run_protocol(
         HandoffMessage::Alive { recovered_count } => recovered_count,
         HandoffMessage::Abort(r) => {
             tracing::error!(reason = ?r, "handoff: successor aborted after PREDS_DEAD");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("successor aborted after PREDS_DEAD: {r:?}"), started).await;
+            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("successor aborted after PREDS_DEAD: {r:?}"), started, &expected).await;
         }
         other => {
             tracing::error!(?other, "handoff: unexpected message after PREDS_DEAD");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("unexpected message after PREDS_DEAD: {other:?}"), started).await;
+            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("unexpected message after PREDS_DEAD: {other:?}"), started, &expected).await;
         }
     };
 
@@ -513,9 +515,11 @@ async fn abort_after_freeze(
     failed: Failed,
     cause: String,
     started: Instant,
+    expected: &[String],
 ) -> Result<HandoffOutcome> {
     let reaped = successor.reap().await;
     let not_served = |reason: String| {
+        tracing::error!(%reason, "handoff: NOT serving the devices");
         crate::handoff::metrics::record_outcome(crate::handoff::metrics::HandoffOutcomeKind::Failed);
         Ok(HandoffOutcome::NotServed { reason, duration: started.elapsed() })
     };
@@ -531,11 +535,20 @@ async fn abort_after_freeze(
             // Devices first, with the gates still cut (a write to a recovered device waits at the gate); the gates reopen only once the
             // revival succeeded. A failed revival leaves them cut: nothing is admitted to devices that are not served.
             match coord.revive_after_failed_handoff().await {
-                Ok(_) => {
-                    if gate_after(verdict, true) {
+                Ok(back) => {
+                    // A revival that left a device missing is not a revival (`handoff_phase::revival_complete`): the gates stay cut for every
+                    // export (the daemon exits for operator action, so serving only the recovered ones would admit writes a restart then
+                    // replays), and the outcome names what is missing.
+                    let missing: Vec<&String> = expected.iter().filter(|n| !back.contains(n)).collect();
+                    let complete = revival_complete(expected.len() as u64, missing.len() as u64);
+                    if gate_after(verdict, complete) {
                         coord.unfreeze_all().await;
                     }
-                    Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() })
+                    if complete {
+                        Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() })
+                    } else {
+                        not_served(format!("{cause}; the revival brought back {} of {} devices, missing: {missing:?}", expected.len() - missing.len(), expected.len()))
+                    }
                 }
                 Err(rev) => {
                     if gate_after(verdict, false) {
@@ -803,6 +816,10 @@ mod tests {
     /// `run_protocol` against a scripted successor on a single-threaded runtime: the successor's end is closed in the poll that sends the
     /// message it stops after, so the next send of the predecessor always fails (no race with the freeze).
     async fn drive(gone: SuccessorGone, reaps: bool, fail_revival: bool) -> Run {
+        drive_with(gone, reaps, fail_revival, None).await
+    }
+
+    async fn drive_with(gone: SuccessorGone, reaps: bool, fail_revival: bool, devices: Option<(Vec<String>, Vec<String>)>) -> Run {
         let router = Arc::new(ExportRouter::new_for_test().await);
         router
             .create_export(
@@ -828,6 +845,7 @@ mod tests {
         let handler = router.get_handler("vol").await.unwrap();
         let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
         coord.fail_revival.store(fail_revival, Ordering::SeqCst);
+        *coord.devices_seam.lock().unwrap() = devices;
         let (pred_sock, succ_sock) = seqpacket_pair();
         let mut successor = FakeSuccessor { reaps, reap_calls: 0 };
         let strategy = StubCutover { ran: AtomicBool::new(false) };
@@ -914,6 +932,28 @@ mod tests {
         let outcome = run.outcome.expect("an unserved predecessor is an outcome");
         assert!(matches!(outcome, HandoffOutcome::NotServed { .. }), "got {outcome:?}");
         assert!(run.handler.is_frozen(), "the gate stays cut: the devices are not served");
+    }
+
+    /// The revival brings back one of two devices the predecessor held: a partial revival is not served, so the gates stay cut and the
+    /// outcome names the missing device (it used to count as a revival: `revive_after_failed_handoff` returned Ok whatever it recovered).
+    #[tokio::test]
+    async fn a_partial_revival_serves_nothing_and_names_the_missing_device() {
+        let run = drive_with(SuccessorGone::AfterCutover, true, false, Some((vec!["a".into(), "b".into()], vec!["a".into()]))).await;
+        let outcome = run.outcome.expect("an unserved predecessor is an outcome");
+        match outcome {
+            HandoffOutcome::NotServed { reason, .. } => assert!(reason.contains("\"b\"") && !reason.contains("\"a\""), "{reason}"),
+            other => panic!("got {other:?}"),
+        }
+        assert!(run.handler.is_frozen(), "the gates stay cut: a device is missing");
+    }
+
+    /// Every expected device is back: served.
+    #[tokio::test]
+    async fn a_complete_revival_serves() {
+        let run = drive_with(SuccessorGone::AfterCutover, true, false, Some((vec!["a".into(), "b".into()], vec!["b".into(), "a".into()]))).await;
+        let outcome = run.outcome.unwrap();
+        assert!(matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }), "got {outcome:?}");
+        assert!(!run.handler.is_frozen());
     }
 
     /// `Successor for Child`: a live process is killed and reaped; the call returns only once it is gone.

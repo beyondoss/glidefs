@@ -35,6 +35,9 @@ pub struct HandoffCoordinator {
     /// Test seam: the next `revive_after_failed_handoff` fails.
     #[cfg(test)]
     pub(crate) fail_revival: std::sync::atomic::AtomicBool,
+    /// Test seam: `(expected, brought_back)` device names, in place of the snapshot's and the revived server's.
+    #[cfg(test)]
+    pub(crate) devices_seam: std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>,
 }
 
 impl HandoffCoordinator {
@@ -46,6 +49,8 @@ impl HandoffCoordinator {
             router,
             #[cfg(test)]
             fail_revival: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            devices_seam: std::sync::Mutex::new(None),
         }
     }
 
@@ -83,6 +88,15 @@ impl HandoffCoordinator {
     }
 
     /// Snapshot of exports for the predecessor to send in `HelloAck`.
+    /// The exports whose ublk device the predecessor holds: what a revival must bring back (`handoff_phase::revival_complete`).
+    pub fn expected_devices(&self, exports: &[ExportSnapshot]) -> Vec<String> {
+        #[cfg(test)]
+        if let Some((expected, _)) = self.devices_seam.lock().unwrap().as_ref() {
+            return expected.clone();
+        }
+        exports.iter().filter(|e| e.ublk_dev_id.is_some()).map(|e| e.name.clone()).collect()
+    }
+
     pub async fn snapshot(&self) -> Vec<ExportSnapshot> {
         let mut out: Vec<ExportSnapshot> = Vec::new();
 
@@ -483,11 +497,11 @@ impl HandoffCoordinator {
     /// dropped our UblkServer. Spin up a fresh UblkServer and recover
     /// our own QUIESCED devices via the standard crash-recovery path.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub async fn revive_after_failed_handoff(&self) -> Result<usize, RouterError> {
+    pub async fn revive_after_failed_handoff(&self) -> Result<Vec<String>, RouterError> {
         info!("handoff: reviving after failed handoff");
         #[cfg(test)]
-        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() });
+        if let Some(r) = self.revival_seam() {
+            return r;
         }
         let mut server = self.router.ublk_server_mutex().lock().await;
         *server = crate::block::ublk::UblkServer::new()
@@ -497,8 +511,18 @@ impl HandoffCoordinator {
             exports.get(name).map(|e| Arc::clone(&e.value().handler))
         };
         let recovered = server.recover_quiesced_devices(get_handler).await;
+        let back: Vec<String> = server.snapshot_dev_ids().into_iter().map(|(_, name)| name).collect();
         info!(recovered, "handoff: revival complete");
-        Ok(recovered)
+        Ok(back)
+    }
+
+    /// The test seam of a revival: an injected failure, or the injected set of devices brought back.
+    #[cfg(all(test, target_os = "linux", feature = "ublk"))]
+    fn revival_seam(&self) -> Option<Result<Vec<String>, RouterError>> {
+        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() }));
+        }
+        self.devices_seam.lock().unwrap().as_ref().map(|(_, back)| Ok(back.clone()))
     }
 
     // --- Stubs for non-ublk builds ---
@@ -514,12 +538,21 @@ impl HandoffCoordinator {
         Ok(0)
     }
     #[cfg(not(all(target_os = "linux", feature = "ublk")))]
-    pub async fn revive_after_failed_handoff(&self) -> Result<usize, RouterError> {
+    pub async fn revive_after_failed_handoff(&self) -> Result<Vec<String>, RouterError> {
         #[cfg(test)]
-        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() });
+        if let Some(r) = self.revival_seam() {
+            return r;
         }
-        Ok(0)
+        Ok(Vec::new())
+    }
+
+    /// The test seam of a revival: an injected failure, or the injected set of devices brought back.
+    #[cfg(all(test, not(all(target_os = "linux", feature = "ublk"))))]
+    fn revival_seam(&self) -> Option<Result<Vec<String>, RouterError>> {
+        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
+            return Some(Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() }));
+        }
+        self.devices_seam.lock().unwrap().as_ref().map(|(_, back)| Ok(back.clone()))
     }
 }
 
