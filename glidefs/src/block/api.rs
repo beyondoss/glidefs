@@ -527,7 +527,16 @@ async fn create_or_attach_volume(
     // if this volume already exists in S3 (created on another node, or before
     // this node booted), recover its pool and ATTACH the real data — never
     // create a fresh empty volume at the wrong pool. Resolve-by-name.
-    let resolved = match router.resolve_export(name).await {
+    // The source is read in the same round trip (its answer is used only when the name is not already defined): the two reads are
+    // independent, and a create or fork pays for the slower one, not both.
+    #[cfg(not(feature = "mut_serial_resolve"))]
+    let (resolved, source) = futures::future::join(router.resolve_export(name), router.resolve_source(from)).await;
+    #[cfg(feature = "mut_serial_resolve")]
+    let (resolved, source) = {
+        let resolved = router.resolve_export(name).await;
+        (resolved, router.resolve_source(from).await)
+    };
+    let resolved = match resolved {
         Ok(r) => r,
         Err(e) => {
             return error_response(
@@ -566,7 +575,7 @@ async fn create_or_attach_volume(
         // CREATE or FORK: resolve the logical source to physical coordinates.
         // The source's pool becomes the new volume's pool so CoW pack sharing
         // works; blank volumes get their own pool (= their name).
-        let src = match router.resolve_source(from).await {
+        let src = match source {
             Ok(s) => s,
             Err(RouterError::SourceNotFound(s)) => {
                 return error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}"));
@@ -3875,6 +3884,11 @@ mod tests {
     struct CountingStore {
         inner: object_store::memory::InMemory,
         seen: std::sync::Mutex<Vec<(&'static str, String)>>,
+        /// When set, a GET of a key containing the first string and a GET of a key containing the second wait for each other (2 s): the two
+        /// reads are in flight together or the one that arrives first fails the request.
+        rendezvous: std::sync::Mutex<Option<(&'static str, &'static str, Arc<tokio::sync::Barrier>)>>,
+        /// Milliseconds every GET, HEAD and PUT waits before it is served: a stand-in for an S3 round trip.
+        latency_ms: std::sync::atomic::AtomicU64,
     }
 
     impl std::fmt::Display for CountingStore {
@@ -3884,6 +3898,12 @@ mod tests {
     }
 
     impl CountingStore {
+        async fn rtt(&self) {
+            let ms = self.latency_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
         fn note(&self, verb: &'static str, key: &object_store::path::Path) {
             self.seen.lock().unwrap().push((verb, key.to_string()));
         }
@@ -3919,6 +3939,7 @@ mod tests {
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
             self.note("PUT", location);
+            self.rtt().await;
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(
@@ -3935,6 +3956,16 @@ mod tests {
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
             self.note(if options.head { "HEAD" } else { "GET" }, location);
+            let gate = self.rendezvous.lock().unwrap().as_ref().and_then(|(a, b, bar)| {
+                let k = location.to_string();
+                (!options.head && (k.contains(a) || k.contains(b))).then(|| Arc::clone(bar))
+            });
+            if let Some(bar) = gate {
+                if tokio::time::timeout(std::time::Duration::from_secs(2), bar.wait()).await.is_err() {
+                    return Err(object_store::Error::Generic { store: "CountingStore", source: "rendezvous: the other read was never started".into() });
+                }
+            }
+            self.rtt().await;
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
@@ -3984,17 +4015,40 @@ mod tests {
         let id = body["snapshot_id"].as_str().unwrap_or_else(|| panic!("snapshot reply: {body}")).to_string();
 
         store.reset();
+        // The name's definition and the source's index entry are read together: each GET waits for the other to be in flight, so a serial
+        // resolve (`mut_serial_resolve`) fails its first read and the fork is not created.
+        *store.rendezvous.lock().unwrap() = Some(("/fork1/export.json", "index/snapshots/", Arc::new(tokio::sync::Barrier::new(2))));
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
         let resp = request(&router, Method::PUT, "/api/exports/fork1", Some(&from)).await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        *store.rendezvous.lock().unwrap() = None;
+        assert_eq!(resp.status(), StatusCode::CREATED, "the fork's two reads are concurrent");
         eprintln!("== FORK requests ==\n{}", store.table());
         // A new volume's definition is read once (`resolve_export`) and written once, create-only: no second read, no HEAD.
         assert_eq!(store.count("GET", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
+        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 2 HEADs (the snapshot's manifest,
+        // checked twice), 2 PUTs (the child manifest, the definition), 0 LISTs. Main and this branch send the same requests; only the depth of the
+        // chain differs (`export.json` and the index entry are one round trip here, two on main).
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 2, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
+        // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
+        // is blank and costs no request: no index entry is read.
+        let temp2 = TempDir::new().unwrap();
+        let router2 = create_test_router_with_store(&temp2, store.clone()).await;
+        store.reset();
+        let resp = request(&router2, Method::PUT, "/api/exports/fork1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert!(resp.status().is_success(), "re-attach: {}", resp.status());
+        assert_eq!(store.count("GET", "index/snapshots/"), 0, "a re-attach with no `from` reads no source:\n{}", store.table());
+        // A fork PUT re-sent to a node that does not hold the volume (`from` still set) also reads the source, in the same round trip as the
+        // definition: one extra GET and no extra latency. Callers that re-attach send no `from` (instd's `fork_inner`).
+        let router3 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        store.reset();
+        let resp = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
+        assert!(resp.status().is_success(), "re-sent fork: {}", resp.status());
+        assert_eq!(store.count("GET", "index/snapshots/"), 1, "{}", store.table());
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/fork1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -4003,6 +4057,32 @@ mod tests {
         // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
+    /// Prints p50 and p95 of the PUT's latency; `--features mut_serial_resolve` is the serial "before".
+    #[tokio::test]
+    #[ignore]
+    async fn bench_fork_put_with_store_latency() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        store.latency_ms.store(10, std::sync::atomic::Ordering::Relaxed);
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
+        let mut ms = Vec::new();
+        for i in 0..60 {
+            let t = std::time::Instant::now();
+            let resp = request(&router, Method::PUT, &format!("/api/exports/bf{i}"), Some(&from)).await;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("BENCH fork PUT n=60 10ms/request: p50 {:.1} ms p95 {:.1} ms", ms[29], ms[56]);
     }
 
     /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.
