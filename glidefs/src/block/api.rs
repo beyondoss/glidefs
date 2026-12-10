@@ -3887,6 +3887,8 @@ mod tests {
         /// When set, a GET of a key containing the first string and a GET of a key containing the second wait for each other (2 s): the two
         /// reads are in flight together or the one that arrives first fails the request.
         rendezvous: std::sync::Mutex<Option<(&'static str, &'static str, Arc<tokio::sync::Barrier>)>>,
+        /// Milliseconds every GET, HEAD and PUT waits before it is served: a stand-in for an S3 round trip.
+        latency_ms: std::sync::atomic::AtomicU64,
     }
 
     impl std::fmt::Display for CountingStore {
@@ -3896,6 +3898,12 @@ mod tests {
     }
 
     impl CountingStore {
+        async fn rtt(&self) {
+            let ms = self.latency_ms.load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
         fn note(&self, verb: &'static str, key: &object_store::path::Path) {
             self.seen.lock().unwrap().push((verb, key.to_string()));
         }
@@ -3931,6 +3939,7 @@ mod tests {
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
             self.note("PUT", location);
+            self.rtt().await;
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(
@@ -3956,6 +3965,7 @@ mod tests {
                     return Err(object_store::Error::Generic { store: "CountingStore", source: "rendezvous: the other read was never started".into() });
                 }
             }
+            self.rtt().await;
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
@@ -4018,6 +4028,9 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
+        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry and its manifest), 1 PUT, 0 HEAD, 0 LIST: the same
+        // requests whether the first two run serially (main) or together (this branch); only the depth of the chain differs.
+        assert_eq!((store.total("GET"), store.total("PUT"), store.total("HEAD"), store.total("LIST")), (3, 1, 0, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         store.reset();
@@ -4028,6 +4041,32 @@ mod tests {
         // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
+    /// Prints p50 and p95 of the PUT's latency; `--features mut_serial_resolve` is the serial "before".
+    #[tokio::test]
+    #[ignore]
+    async fn bench_fork_put_with_store_latency() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        store.latency_ms.store(10, std::sync::atomic::Ordering::Relaxed);
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
+        let mut ms = Vec::new();
+        for i in 0..60 {
+            let t = std::time::Instant::now();
+            let resp = request(&router, Method::PUT, &format!("/api/exports/bf{i}"), Some(&from)).await;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("BENCH fork PUT n=60 10ms/request: p50 {:.1} ms p95 {:.1} ms", ms[29], ms[56]);
     }
 
     /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.
