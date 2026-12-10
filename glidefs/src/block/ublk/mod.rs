@@ -412,20 +412,6 @@ impl UblkServer {
         self.devices.get(export_name).map(|d| d.dev_path())
     }
 
-    /// Unregister a kernel device without updating the persisted map.
-    ///
-    /// Simulates a crash: the device dies but `ublk_devices.json` still has the
-    /// old ID. Used in tests to prove device path stability across restarts.
-    #[cfg(feature = "test-utils")]
-    pub async fn crash_remove(&mut self, export_name: &str) -> anyhow::Result<()> {
-        if let Some(device) = self.devices.remove(export_name) {
-            tracing::info!(export = %export_name, "crash_remove: killing ublk device (map preserved)");
-            device.unregister().await?;
-        }
-        // Intentionally NOT calling persist_devices() — the map still has the old ID.
-        Ok(())
-    }
-
     /// Remove a ublk device for an export — *legacy combined API*.
     ///
     /// **Production callers should use the two-phase
@@ -439,8 +425,8 @@ impl UblkServer {
     /// The two-phase variant lets the router release the mutex between
     /// "remove from map" (microseconds) and "kill_dev" (seconds), so
     /// deletes parallelize across whatever concurrency the API
-    /// receives. We keep this method only for `crash_remove`-style
-    /// internal callers that already hold a tight scope on the lock.
+    /// receives. We keep this method only for callers that already
+    /// hold a tight scope on the lock.
     ///
     /// Idempotent: returns `Ok(())` if no device is registered for this export.
     pub async fn remove_device(&mut self, export_name: &str) -> anyhow::Result<()> {
