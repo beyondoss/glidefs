@@ -515,6 +515,10 @@ impl HandoffCoordinator {
     }
     #[cfg(not(all(target_os = "linux", feature = "ublk")))]
     pub async fn revive_after_failed_handoff(&self) -> Result<usize, RouterError> {
+        #[cfg(test)]
+        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() });
+        }
         Ok(0)
     }
 }
