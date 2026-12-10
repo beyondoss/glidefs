@@ -3,7 +3,7 @@
 //!
 //! Each test:
 //! 1. Register a kernel device, write a known data pattern through it
-//! 2. Kill the kernel device via crash_disconnect/crash_remove (map preserved)
+//! 2. Kill the kernel device via crash_disconnect (NBD) or UblkServer::shutdown (ublk): the kernel device stays QUIESCED, map preserved
 //! 3. New device manager from the same cache dir (simulates process restart)
 //! 4. Register again — assert same device path
 //! 5. Read through the new device — assert data matches
@@ -218,12 +218,13 @@ async fn test_ublk_device_stable_after_crash() {
     }
 
     // --- Phase 2: Simulate crash ---
-    // `crash_remove` is the full graceful `unregister`: RemoveQueue acks, STOP_DEV,
-    // cdev close, DEL_DEV. Each can block without a deadline, hence the phase.
-    phase("crash_remove (unregister)", ublk1.crash_remove("stable-test"))
+    // A crash closes the daemon's io_uring fds and leaves the kernel device QUIESCED, holding its id.
+    // `shutdown` is that: it drops the worker pool and waits for the QUIESCED transition. A graceful
+    // `unregister` (DEL_DEV) would free the id for any concurrent test's `ADD_DEV` to take, and the
+    // restart's `ADD_DEV` at that id would then hit someone else's device.
+    phase("crash (shutdown)", ublk1.shutdown())
         .await
-        .expect("crash_remove should succeed");
-    drop(ublk1);
+        .expect("shutdown should succeed");
 
     assert!(map_path.exists(), "ublk_devices.json must survive crash");
 
@@ -256,5 +257,69 @@ async fn test_ublk_device_stable_after_crash() {
     phase("cleanup remove_device", ublk2.remove_device("stable-test"))
         .await
         .expect("cleanup remove should succeed");
+    server.shutdown().await;
+}
+
+/// A registration whose `ADD_DEV` fails must leave the device at its id alone. The persisted id of an
+/// export can name another export's live device (the id was freed and taken again, or the host
+/// rebooted and its devices were created in another order); `ADD_DEV` then fails with `-EEXIST`, and
+/// the half-built control handle used to `DEL_DEV` that id on drop: it deleted, or blocked for ever on,
+/// the other device. Deterministic: the persisted id is the live device's own.
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ublk_failed_add_leaves_live_device_alone() {
+    use crate::ublk_client::UblkClient;
+
+    if !crate::ublk_available() {
+        eprintln!("skipping: ublk_drv not available or insufficient privileges");
+        return;
+    }
+
+    let ctx = TestContext::new().await;
+    let server = TestServer::start(Arc::clone(&ctx.object_store), "ublk-foreign", Transport::Nbd).await;
+    server.create_export("owner", 0.01).await;
+    server.create_export("intruder", 0.01).await;
+    let owner = server.router.get_handler("owner").await.expect("handler must exist");
+    let intruder = server.router.get_handler("intruder").await.expect("handler must exist");
+    let size = owner.device_size();
+
+    let owner_cache = tempfile::TempDir::new().unwrap();
+    let mut ublk_owner = glidefs::block::ublk::UblkServer::new().with_cache_dir(owner_cache.path().to_path_buf());
+    let owner_path = phase("owner add_device", ublk_owner.add_device("owner", owner, None))
+        .await
+        .expect("owner registration should succeed");
+    let owner_id: i32 = owner_path
+        .to_string_lossy()
+        .trim_start_matches("/dev/ublkb")
+        .parse()
+        .expect("device path is /dev/ublkbN");
+
+    let pattern: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
+    let mut client = UblkClient::open(&owner_path, size).unwrap();
+    phase("owner write", client.write(0, &pattern)).await.unwrap();
+    phase("owner flush", client.flush()).await.unwrap();
+
+    // The intruder's persisted id is the owner's live device.
+    let intruder_cache = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        intruder_cache.path().join("ublk_devices.json"),
+        format!("{{\"intruder\": {owner_id}}}"),
+    )
+    .unwrap();
+    let mut ublk_intruder =
+        glidefs::block::ublk::UblkServer::new().with_cache_dir(intruder_cache.path().to_path_buf());
+    let refused = phase("intruder add_device", ublk_intruder.add_device("intruder", intruder, None)).await;
+    assert!(refused.is_err(), "ADD_DEV at a live device's id must fail, got {refused:?}");
+
+    // The owner's device is untouched: still serving, same data.
+    let readback = phase("owner read after refused add", client.read(0, BLOCK_SIZE as u32))
+        .await
+        .expect("the owner's device must still serve I/O");
+    assert_eq!(readback, pattern, "owner data must be intact");
+
+    drop(client);
+    phase("owner remove_device", ublk_owner.remove_device("owner"))
+        .await
+        .expect("owner remove should succeed");
     server.shutdown().await;
 }

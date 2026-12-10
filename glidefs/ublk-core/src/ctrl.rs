@@ -1145,6 +1145,15 @@ impl UblkCtrlInner {
         self.dev_flags |= Self::UBLK_CTRL_DEV_DELETED;
     }
 
+    /// `ADD_DEV` failed, so this handle never owned the kernel device its `dev_id` names (the id may be another
+    /// device's: `-EEXIST`). `Drop` must not `DEL_DEV` it: that deleted, or blocked for ever on, a live device
+    /// that belongs to someone else.
+    fn forget_unadded(&mut self) {
+        if self.for_add_dev() {
+            self.mark_deleted();
+        }
+    }
+
     /// Detect and store driver features
     fn detect_features(&mut self) {
         self.features = match self.__get_features() {
@@ -1251,7 +1260,10 @@ impl UblkCtrlInner {
 
         dev.detect_features();
         dev.maybe_enable_zero_copy();
-        dev.handle_device_lifecycle(config.id)?;
+        if let Err(e) = dev.handle_device_lifecycle(config.id) {
+            dev.forget_unadded();
+            return Err(e);
+        }
 
         log::info!(
             "ctrl: device {} flags {:x} created",
@@ -1296,7 +1308,10 @@ impl UblkCtrlInner {
 
         dev.detect_features_async().await;
         dev.maybe_enable_zero_copy();
-        dev.handle_device_lifecycle_async(config.id).await?;
+        if let Err(e) = dev.handle_device_lifecycle_async(config.id).await {
+            dev.forget_unadded();
+            return Err(e);
+        }
 
         log::info!(
             "ctrl/async: device {} flags {:x} created",
