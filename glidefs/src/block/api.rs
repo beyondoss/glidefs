@@ -4034,6 +4034,23 @@ mod tests {
         assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 2, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
+        // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
+        // is blank and costs no request: one GET of the name's `export.json`, no index entry, no manifest write.
+        let temp2 = TempDir::new().unwrap();
+        let router2 = create_test_router_with_store(&temp2, store.clone()).await;
+        store.reset();
+        let resp = request(&router2, Method::PUT, "/api/exports/fork1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert!(resp.status().is_success(), "re-attach: {}", resp.status());
+        assert_eq!(store.count("GET", "index/snapshots/"), 0, "a re-attach with no `from` reads no source:\n{}", store.table());
+        assert_eq!(store.count("GET", "/fork1/export.json"), 1, "{}", store.table());
+        // A fork PUT re-sent to a node that does not hold the volume (`from` still set) also reads the source, in the same round trip as the
+        // definition: one extra GET and no extra latency. Callers that re-attach send no `from` (instd's `fork_inner`).
+        let router3 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        store.reset();
+        let resp = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
+        assert!(resp.status().is_success(), "re-sent fork: {}", resp.status());
+        assert_eq!(store.count("GET", "index/snapshots/"), 1, "{}", store.table());
+        assert_eq!(store.count("PUT", "/fork1/export.json"), 0, "a re-attach rewrites no definition:\n{}", store.table());
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/fork1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
