@@ -95,7 +95,7 @@ mod fio_bench {
                 ublk_server.force_user_copy_transport();
             }
             let dev_path = ublk_server
-                .add_device("bench", handler)
+                .add_device("bench", handler, None)
                 .await
                 .expect("failed to register ublk device");
 
