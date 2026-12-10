@@ -405,7 +405,8 @@ pub enum TEvent {
     SelfAttach(int, bool),
     /// This writer's manifest sync (`sync_stamp`).
     Sync,
-    /// The writer's process restarted: its cache seeds `0/0` until an attach or a handoff snapshot gives it a token.
+    /// The writer's process restarted (kill -9 included): its cache recovers the token it installed, which was durable before the grant
+    /// (`WriteCache::install_held_token`, `<name>.token`), so `held` survives; the latch is process state and clears.
     Restart,
     /// A handoff successor seeded its cache from the predecessor's `ExportSnapshot` token `t` (only when `adopt_spec` holds).
     Seed(int),
@@ -468,13 +469,13 @@ pub open spec fn tstep(w: Tok, e: TEvent) -> Tok {
             Some(s) => Tok { stored: s, ..w },
             None => Tok { latched: true, ..w },
         },
-        TEvent::Restart => Tok { held: 0, latched: false, ..w },
+        TEvent::Restart => Tok { latched: false, ..w },
         TEvent::Seed(t) => if adopt_spec(w.stored, t) { Tok { held: t, ..w } } else { w },
         TEvent::Observe => Tok { latched: w.latched || latch_spec(w.held, w.stored), ..w },
     }
 }
 
-/// P.volume.glidefs-the-stored-token-never-falls: whichever event runs (an attach by anyone, a sync, a restart that seeds `0/0`, a handoff
+/// P.volume.glidefs-the-stored-token-never-falls: whichever event runs (an attach by anyone, a sync, a restart that recovers its token, a handoff
 /// seed, a lost-race observation), the token the store carries after is at least the one before: a restarted or stale writer's sync cannot lower it.
 pub proof fn thm_the_stored_token_never_falls(w: Tok, e: TEvent)
     ensures

@@ -519,6 +519,63 @@ async fn test_sync_fence_supersedes_incumbent() {
     }
 }
 
+/// A kill -9 and restart: the writer recovers the token the store carries (`<name>.token`, written when the token was installed), so its next
+/// manifest sync is stamped, not FENCED (before: it recovered `0/0` against a stored `1/0`, and every sync of every recovered export was
+/// refused). A volume a newer holder took while it was down still refuses it.
+#[tokio::test]
+async fn test_a_restarted_writer_recovers_its_token_and_flushes() {
+    let h = V2Harness::new().await;
+    h.cache.install_held_token(1, 0).unwrap();
+    h.cache.write(0, b"first").unwrap();
+    h.try_flush().await.expect("first flush at token 1 succeeds");
+    assert_eq!(h.manifest().generation, 1);
+    let config = h.cache.inner.config.clone();
+
+    // kill -9: no shutdown, no save; the process's state is gone, the files stay. (The WAL lock is the process's: release it by dropping.)
+    let V2Harness { cache, content_store, pack_index_cache, dir, .. } = h;
+    drop(cache);
+
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    assert_eq!(cache.held_token(), (1, 0), "the restarted writer holds the token it held");
+    let (data, etag) = content_store.get_manifest("test").await.unwrap().unwrap();
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
+    cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag.clone()));
+    cache.write(8192, b"second").unwrap();
+    cache.flush_to_s3(&content_store, &pack_index_cache, &vm).await.expect("a recovered writer owns its export and flushes");
+
+    // Down again; a newer holder (token 2) takes the volume meanwhile: the recovered writer is refused, not stamped over it.
+    drop(cache);
+    let (data, etag) = content_store.get_manifest("test").await.unwrap().unwrap();
+    let mut theirs = VolumeManifest::deserialize(&data).unwrap();
+    theirs.generation = 2;
+    content_store
+        .publish_manifest("test", theirs.serialize().unwrap(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
+        .await
+        .unwrap();
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    assert_eq!(cache.held_token(), (1, 0));
+    let (data, etag) = content_store.get_manifest("test").await.unwrap().unwrap();
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
+    cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
+    cache.write(16384, b"third").unwrap();
+    match cache.flush_to_s3(&content_store, &pack_index_cache, &vm).await {
+        Err(CacheError::Fenced { held: 1, superseded_by: 2 }) => {}
+        other => panic!("expected Fenced, got {other:?}"),
+    }
+    drop(dir);
+}
+
+/// A token file that cannot be read whole is an error at open, never `0/0`.
+#[tokio::test]
+async fn test_a_torn_token_file_fails_the_open() {
+    let dir = TempDir::new().unwrap();
+    let config = WriteCacheConfig { cache_dir: dir.path().to_path_buf(), device_name: "torn".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+    std::fs::write(config.token_path(), [1u8; 7]).unwrap();
+    assert!(matches!(WriteCache::<Initializing>::open(config), Err(CacheError::InvalidMetadata)));
+}
+
 /// NEW-5: another writer's version under a LOWER token (a version at the writer's own token is its own lineage: it rebases, see
 /// `a_lost_response_then_newer_bytes_is_rebased_not_fenced`) is a conflict this writer can never resolve by publishing: the flush refuses (nothing
 /// replaced) and the write path stops acking writes that can never commit (`publish_error` latches `fenced`); before, the scheduler stopped and

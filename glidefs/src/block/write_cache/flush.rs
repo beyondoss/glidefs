@@ -430,9 +430,28 @@ impl WriteCache<Active> {
     }
 
     /// A handoff successor adopts the token the predecessor held (carried by `ExportSnapshot`).
-    pub fn seed_held_token(&self, generation: u64, lease_revision: u64) {
+    pub fn seed_held_token(&self, generation: u64, lease_revision: u64) -> Result<(), CacheError> {
+        self.install_held_token(generation, lease_revision)
+    }
+
+    /// Hold `(generation, lease_revision)`: durable first (`WriteCacheConfig::token_path`, written whole to a temp file, synced, renamed over
+    /// the old one, the directory synced), then in memory. A grant is reported only after this returns, so a process that dies right after
+    /// still recovers the token the store carries; a failure holds nothing and the attach fails visibly.
+    pub fn install_held_token(&self, generation: u64, lease_revision: u64) -> Result<(), CacheError> {
+        use std::io::Write;
+        let path = self.inner.config.token_path();
+        let tmp = path.with_extension("token.tmp");
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&generation.to_le_bytes());
+        bytes[8..].copy_from_slice(&lease_revision.to_le_bytes());
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         *self.inner.current_generation.lock() = generation;
         *self.inner.current_lease_revision.lock() = lease_revision;
+        Ok(())
     }
 
     /// Read the current handoff phase.

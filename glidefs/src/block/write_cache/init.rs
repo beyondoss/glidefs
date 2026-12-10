@@ -39,6 +39,7 @@ impl WriteCache<Initializing> {
         let (state_map, persisted_max_seq, rotation_seq) =
             CacheInner::load_metadata(&config)?;
         let present_count = state_map.count_present();
+        let held_token = Self::read_held_token(&config)?;
 
         let wal_path = config.wal_path();
         let export_name = config.device_name.clone();
@@ -413,8 +414,8 @@ impl WriteCache<Initializing> {
             flush_lock: tokio::sync::Mutex::new(()),
             manifest_seen: parking_lot::Mutex::new(crate::block::content_store::ManifestSeen::Absent),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
-            current_generation: parking_lot::Mutex::new(0),
-            current_lease_revision: parking_lot::Mutex::new(0),
+            current_generation: parking_lot::Mutex::new(held_token.0),
+            current_lease_revision: parking_lot::Mutex::new(held_token.1),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();
@@ -464,6 +465,25 @@ impl WriteCache<Initializing> {
             inner,
             _state: PhantomData,
         })
+    }
+
+    /// The fencing token this export held when the process last ran (`WriteCacheConfig::token_path`), `0/0` when none was ever granted.
+    /// A restarted writer is the same writer: it recovers its token, so its syncs are stamped when the store still carries it and refused
+    /// when a newer holder took the volume. A file that cannot be read whole is an error, never `0/0`.
+    pub(crate) fn read_held_token(config: &WriteCacheConfig) -> Result<(u64, u64), CacheError> {
+        // Mutation: the restarted writer starts at `0/0` (main before this fix).
+        if cfg!(feature = "mut_restart_forgets_token") {
+            return Ok((0, 0));
+        }
+        match std::fs::read(config.token_path()) {
+            Ok(b) if b.len() == 16 => Ok((
+                u64::from_le_bytes(b[..8].try_into().expect("8 bytes")),
+                u64::from_le_bytes(b[8..].try_into().expect("8 bytes")),
+            )),
+            Ok(_) => Err(CacheError::InvalidMetadata),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, 0)),
+            Err(e) => Err(CacheError::Io(e)),
+        }
     }
 
     /// The rotation marker's boundary, if the file holds one.
@@ -528,6 +548,12 @@ impl WriteCache<Initializing> {
         // `.meta` listing SYNCING or DIRTY blocks, or one that cannot be read) would be replayed by the next `open()` as DIRTY over stale
         // cache bytes. Refuse and touch nothing (`flushing_file::fresh_open_verdict`).
         Self::refuse_stale_state(&config)?;
+        // A fresh volume holds no token: one left by an earlier export of this name is not its.
+        match std::fs::remove_file(config.token_path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CacheError::Io(e)),
+        }
 
         let data_file =
             super::inner::SyncFile::open(&config.data_path(), true, config.device_size)?;

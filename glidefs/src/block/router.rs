@@ -1402,15 +1402,16 @@ impl ExportRouter {
             // The token is installed in the cache (and the fenced latch cleared) only after the proven kernel says so
             // (`fence_kernel::attach_install`): a grant with nothing to stamp (an equal-token re-attach, which includes a fully
             // non-participating 0/0 caller), or one whose stamp won its `If-Match` CAS. A lost or failed CAS installs nothing.
-            let install = |put_won: bool| {
+            let install = |put_won: bool| -> Result<(), RouterError> {
                 if crate::block::fence::attach_install(d.fence, d.seize, put_won) {
-                    *cache.inner.current_generation.lock() = effective_gen;
-                    *cache.inner.current_lease_revision.lock() = effective_lease;
+                    // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
+                    cache.install_held_token(effective_gen, effective_lease)?;
                     cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
                 }
+                Ok(())
             };
             if !d.seize {
-                install(false);
+                install(false)?;
                 return Ok(Fence::Grant);
             }
 
@@ -1435,7 +1436,7 @@ impl ExportRouter {
                 crate::block::fence::PutMode::Overwrite => {
                     // Today's stamp: whatever the object is.
                     content_store.seed_manifest(name, bytes).await.map_err(RouterError::ContentStore)?;
-                    install(true);
+                    install(true)?;
                     return Ok(Fence::Grant);
                 }
             };
@@ -1447,7 +1448,7 @@ impl ExportRouter {
                         m.lease_revision = effective_lease;
                     }
                     cache.set_manifest_seen(now);
-                    install(true);
+                    install(true)?;
                     info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
                     return Ok(Fence::Grant);
                 }
@@ -4417,7 +4418,7 @@ impl ExportRouter {
     /// and never removes it, so a purge that skipped it leaked one file per
     /// export). Call after the export's WAL is dropped.
     fn remove_local_files(&self, name: &str) {
-        for ext in ["cache", "flushing", "meta", "wal", "wal.lock", "rotation"] {
+        for ext in ["cache", "flushing", "meta", "wal", "wal.lock", "rotation", "token", "token.tmp"] {
             remove_file_if_exists(&self.cache_dir.join(format!("{name}.{ext}")));
         }
     }
