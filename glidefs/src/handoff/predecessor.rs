@@ -29,7 +29,7 @@ use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
-use glidefs_kernels::handoff_phase::{abort_verdict, Abort, Failed};
+use glidefs_kernels::handoff_phase::{abort_verdict, gate_after, Abort, Failed};
 
 /// Buffer size for reading bincode-serialized HandoffMessages. Empirically
 /// the largest message (HelloAck with N exports) is ~200 bytes per export
@@ -48,8 +48,8 @@ pub enum HandoffOutcome {
     Aborted { reason: String, duration: std::time::Duration },
     /// Successor crashed after CUTOVER; predecessor revived. Still SERVING.
     RevivedFromFailedHandoff { duration: std::time::Duration },
-    /// The handoff failed past the freeze and this process cannot serve: the successor may be replaying and could not be reaped (the gates
-    /// stay cut), or the devices could not be revived. Nothing is served until an operator acts; the daemon exits non-zero.
+    /// The handoff failed past the freeze and this process cannot serve: the successor may be replaying and could not be reaped, or the
+    /// devices could not be revived; the gates stay cut either way. The daemon exits non-zero (see `ARCHITECTURE.md`, "After `NotServed`").
     NotServed { reason: String, duration: std::time::Duration },
 }
 
@@ -399,8 +399,6 @@ async fn run_protocol(
     #[cfg(feature = "test-fault-injection")]
     crate::handoff::fault::inject("p_crash_after_cutover");
 
-    // Noted before the send: once the message may have left, the successor may replay.
-    coord.note_preds_dead_sent();
     if let Err(e) = send_one(sock, &HandoffMessage::PredsDead).await {
         tracing::error!(error = %e, "handoff: send PREDS_DEAD failed");
         return abort_after_freeze(&coord, successor, Failed::PredsDeadSend, format!("send PREDS_DEAD: {e}"), started).await;
@@ -496,7 +494,8 @@ impl Successor for tokio::process::Child {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return false;
+                // The last kill may have landed after the last wait.
+                return matches!(self.try_wait(), Ok(Some(_)));
             }
             if let Ok(Ok(_)) = tokio::time::timeout(left.min(REAP_RETRY), self.wait()).await {
                 return true;
@@ -516,23 +515,34 @@ async fn abort_after_freeze(
     started: Instant,
 ) -> Result<HandoffOutcome> {
     let reaped = successor.reap().await;
-    if reaped {
-        coord.note_successor_reaped();
-    }
     let not_served = |reason: String| {
         crate::handoff::metrics::record_outcome(crate::handoff::metrics::HandoffOutcomeKind::Failed);
         Ok(HandoffOutcome::NotServed { reason, duration: started.elapsed() })
     };
-    match abort_verdict(failed, reaped) {
+    let verdict = abort_verdict(failed, reaped);
+    match verdict {
         Abort::Serve => {
-            coord.unfreeze_all().await;
+            if gate_after(verdict, false) {
+                coord.unfreeze_all().await;
+            }
             Ok(HandoffOutcome::Aborted { reason: cause, duration: started.elapsed() })
         }
         Abort::Revive => {
-            coord.unfreeze_all().await;
+            // Devices first, with the gates still cut (a write to a recovered device waits at the gate); the gates reopen only once the
+            // revival succeeded. A failed revival leaves them cut: nothing is admitted to devices that are not served.
             match coord.revive_after_failed_handoff().await {
-                Ok(_) => Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() }),
-                Err(rev) => not_served(format!("{cause}; reviving the devices failed: {rev:#}")),
+                Ok(_) => {
+                    if gate_after(verdict, true) {
+                        coord.unfreeze_all().await;
+                    }
+                    Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() })
+                }
+                Err(rev) => {
+                    if gate_after(verdict, false) {
+                        coord.unfreeze_all().await;
+                    }
+                    not_served(format!("{cause}; reviving the devices failed: {rev:#}"))
+                }
             }
         }
         Abort::NotServed => not_served(format!(
@@ -792,7 +802,7 @@ mod tests {
 
     /// `run_protocol` against a scripted successor on a single-threaded runtime: the successor's end is closed in the poll that sends the
     /// message it stops after, so the next send of the predecessor always fails (no race with the freeze).
-    async fn drive(gone: SuccessorGone, reaps: bool) -> Run {
+    async fn drive(gone: SuccessorGone, reaps: bool, fail_revival: bool) -> Run {
         let router = Arc::new(ExportRouter::new_for_test().await);
         router
             .create_export(
@@ -817,6 +827,7 @@ mod tests {
             .unwrap();
         let handler = router.get_handler("vol").await.unwrap();
         let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
+        coord.fail_revival.store(fail_revival, Ordering::SeqCst);
         let (pred_sock, succ_sock) = seqpacket_pair();
         let mut successor = FakeSuccessor { reaps, reap_calls: 0 };
         let strategy = StubCutover { ran: AtomicBool::new(false) };
@@ -854,7 +865,7 @@ mod tests {
     /// so the predecessor served no I/O and a client's next write hung for good. Nothing was cut over, so no revival.
     #[tokio::test]
     async fn successor_gone_after_ready_reopens_the_gates() {
-        let run = drive(SuccessorGone::AfterReady, true).await;
+        let run = drive(SuccessorGone::AfterReady, true, false).await;
         let outcome = run.outcome.expect("a successor that is gone aborts the handoff; it is not a protocol error");
         assert!(matches!(outcome, HandoffOutcome::Aborted { .. }), "got {outcome:?}");
         assert!(!run.handler.is_frozen(), "the handler must serve again after the abort");
@@ -866,7 +877,7 @@ mod tests {
     /// does not hold the gates cut.
     #[tokio::test]
     async fn an_unreapable_successor_that_never_got_cutover_still_leaves_the_gates_open() {
-        let run = drive(SuccessorGone::AfterReady, false).await;
+        let run = drive(SuccessorGone::AfterReady, false, false).await;
         let outcome = run.outcome.unwrap();
         assert!(matches!(outcome, HandoffOutcome::Aborted { .. }), "got {outcome:?}");
         assert!(!run.handler.is_frozen());
@@ -876,7 +887,7 @@ mod tests {
     /// reopen and the devices are revived.
     #[tokio::test]
     async fn a_failed_preds_dead_send_with_a_reaped_successor_revives() {
-        let run = drive(SuccessorGone::AfterCutover, true).await;
+        let run = drive(SuccessorGone::AfterCutover, true, false).await;
         assert!(run.cutover_ran);
         let outcome = run.outcome.expect("a failed PREDS_DEAD send is an outcome, not an error");
         assert!(matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }), "got {outcome:?}");
@@ -887,11 +898,22 @@ mod tests {
     /// served (it used to report the predecessor serving while every write stalled).
     #[tokio::test]
     async fn a_failed_preds_dead_send_with_an_unreaped_successor_serves_nothing() {
-        let run = drive(SuccessorGone::AfterCutover, false).await;
+        let run = drive(SuccessorGone::AfterCutover, false, false).await;
         assert!(run.cutover_ran);
         let outcome = run.outcome.expect("an unserved predecessor is an outcome");
         assert!(matches!(outcome, HandoffOutcome::NotServed { .. }), "got {outcome:?}");
         assert!(run.handler.is_frozen(), "the gate stays cut: the successor may be replaying");
+    }
+
+    /// The successor is reaped but the devices cannot be revived: nothing is served, so the gates stay cut (they used to reopen before the
+    /// revival ran, admitting writes to devices that were not back) and the outcome says so.
+    #[tokio::test]
+    async fn a_failed_revival_leaves_the_gates_cut() {
+        let run = drive(SuccessorGone::AfterCutover, true, true).await;
+        assert!(run.cutover_ran);
+        let outcome = run.outcome.expect("an unserved predecessor is an outcome");
+        assert!(matches!(outcome, HandoffOutcome::NotServed { .. }), "got {outcome:?}");
+        assert!(run.handler.is_frozen(), "the gate stays cut: the devices are not served");
     }
 
     /// `Successor for Child`: a live process is killed and reaped; the call returns only once it is gone.

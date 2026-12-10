@@ -305,6 +305,7 @@ mut_w2_frozen_never_cuts = []
 mut_h_serves_unreaped = []
 mut_h_cutover_send_revives = []
 mut_h_never_revives = []
+mut_h_opens_before_revive = []
 
 # `fence_kernel` sync and latch (area W, W-3): each red in Verus on the named lemma and in the glidefs `block::fence` test.
 # Every sync stamps the writer's token, a lower one included: Verus red on `fence_kernel::thm_the_stored_token_never_falls`.

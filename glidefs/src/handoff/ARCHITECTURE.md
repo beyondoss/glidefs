@@ -71,7 +71,9 @@ DEAD (exit 0)                            set_freeze_in_progress(false)
 
 ### One writer through a handoff (`handoff_phase`, theorem W)
 
-Per export the predecessor's gate is `Serving`, `Frozen` (the freeze began: no write admitted, admitted ones may be in flight) or `Cut` (frozen with nothing in flight). The successor replays the WAL tail only after PREDS_DEAD, which is sent only after every handler answered `cut`; so a replaying successor means the predecessor admits no write and has none in flight (`thm_one_writer_through_a_handoff`). A cut gate reopens (`unfreeze_all`) only when the successor is quiet: PREDS_DEAD was not sent, or the successor was killed and reaped. Every failure past the freeze (the CUTOVER send, the cutover step, the PREDS_DEAD send, and a socket error, ALIVE timeout or Abort after it) goes through `abort_after_freeze`: it kills and reaps the successor (the kill is retried for 10 s), then does what `handoff_phase::abort_verdict` says, proven in Verus: `Serve` (CUTOVER never left, so the devices are untouched: reopen the gates), `Revive` (the devices were cut over and the successor is reaped: reopen the gates, recover the devices), or `NotServed` (PREDS_DEAD may have left and the successor could not be reaped: the gates stay cut, `HandoffOutcome::NotServed`). A revival that fails is `NotServed` too. The daemon reports `NotServed` truthfully (the control-socket verdict says the devices are not served), skips the drain and exits non-zero for operator action; it never claims to be serving unless the gates are open and the successor is reaped or never received CUTOVER (`thm_never_served_unless_the_gate_is_open_and_the_successor_is_reaped_or_never_cut_over`). An ALIVE timeout no longer leaves a slow successor replaying beside the revived predecessor. A zero-copy write counts as in flight while it holds the data file's rotation gate (`BlockHandler::cut_for_handoff`); the zero-copy entries check the gate under that guard. A freeze that cannot cut within 30 s fails (Abort(FreezeFailed), gates reopen); it never proceeds past a flush in flight.
+Per export the predecessor's gate is `Serving`, `Frozen` (the freeze began: no write admitted, admitted ones may be in flight) or `Cut` (frozen with nothing in flight). The successor replays the WAL tail only after PREDS_DEAD, which is sent only after every handler answered `cut`; so a replaying successor means the predecessor admits no write and has none in flight (`thm_one_writer_through_a_handoff`). Every failure past the freeze (the CUTOVER send, the cutover step, the PREDS_DEAD send, and a socket error, ALIVE timeout or Abort after it) goes through `abort_after_freeze`: it kills and reaps the successor (the kill is retried for 10 s, with a final check), then does what `handoff_phase::abort_verdict` and `gate_after` say, proven in Verus. `Serve` (CUTOVER never left, so the devices are untouched): reopen the gates. `Revive` (the devices were cut over and the successor is reaped): recover the devices with the gates still cut (a write to a recovered device waits at the gate), and reopen them only once the revival succeeded. `NotServed` (PREDS_DEAD may have left and the successor could not be reaped, or the revival failed): the gates stay cut and the outcome is `HandoffOutcome::NotServed`. The gates reopen only through `gate_after`, so the proven decision is the only source of the gate's state (`thm_after_a_failure_the_gates_open_only_with_preds_dead_unsent_or_the_successor_reaped_and_the_devices_served`). That a successor that never got CUTOVER cannot write rests on `successor.rs` (it replays and serves only after PREDS_DEAD, which is not sent on a CUTOVER failure). The daemon reports `NotServed` truthfully (the control-socket verdict says the devices are not served), skips the drain and exits non-zero.
+
+An ALIVE timeout no longer leaves a slow successor replaying beside the revived predecessor. A zero-copy write counts as in flight while it holds the data file's rotation gate (`BlockHandler::cut_for_handoff`); the zero-copy entries check the gate under that guard. A freeze that cannot cut within 30 s fails (Abort(FreezeFailed), gates reopen); it never proceeds past a flush in flight.
 
 The cache has a second gate of the same kernel type, the flush gate (`WriteCache::flush_gate`, `handoff_phase::flush_enter`): every path that PUTs to the store (`flush_dirty_inner`, which both the background `flush_packs` and the snapshot/drain `flush_until_no_skips` call; `flush_to_s3`; `snapshot_owned`; `sync_manifest`; the attach stamp) holds a guard from it. `set_all_caches_phase` freezes it for every phase but Idle, `freeze_all` cuts it with the write gate, and the successor's starts frozen. So the predecessor issues no PUT and runs no rotation once PREDS_DEAD is sent (`thm_no_put_after_preds_dead`).
 
@@ -86,13 +88,18 @@ The successor adopts each export, ublk or NBD, only after `HandoffCoordinator::t
       │
       ├── kill + reap the successor (it may be replaying the WAL tail)
       │
-      ├── unfreeze_all() (reopens a cut gate: the successor was reaped)
-      │
-      ├── revive_after_failed_handoff()
+      ├── revive_after_failed_handoff() with the gates still cut
       │   recover_quiesced_devices() — reattaches QUIESCED devices to P's own router
       │
-      └── P: set_all_caches_freeze(false) → RevivedFromFailedHandoff; SERVING
+      └── on success unfreeze_all() (gate_after) → RevivedFromFailedHandoff; SERVING
+          on failure the gates stay cut → NotServed
 ```
+
+### After `NotServed`: how the node gets back to serving
+
+`NotServed` means the predecessor holds its gates cut because the successor may still be replaying (or the devices did not come back). The daemon logs at ERROR level (`handoff failed and this daemon is NOT serving its devices; exiting for operator action`), answers the `glidefs handoff` CLI with `F` and the reason (so a deploy gate fails), skips the drain (the flush gate is cut) and exits non-zero. The unit (`deploy/systemd/glidefs.service`: `Restart=on-failure`, `RestartSec=10`, `KillMode=mixed`, `StartLimitBurst=1` per 60 s) then restarts it: `KillMode=mixed` SIGKILLs the rest of the cgroup, which kills an unreaped successor, and the cold start scans the kernel for QUIESCED ublk devices and runs `recover_quiesced_devices` against the device map and each export's `export.json` (`cli/server.rs`, "Recovering this node's exports from local device map"), replaying each WAL. If the restart lands inside a 60 s start-limit window of an earlier start, systemd refuses it (`start-limit-hit`): the unit stays `failed`, the devices stay QUIESCED and I/O to them stalls until an operator runs `systemctl reset-failed glidefs && systemctl start glidefs`. The unit's restart policy is unchanged by this fix.
+
+What fires: the ERROR log line, the non-zero exit (the unit goes `failed`, `systemctl status`), and the CLI's non-zero exit. `glidefs_handoff_outcome_total{result="failed"}` is also incremented, but `handoff::metrics::render_prometheus` is not wired to any endpoint yet and the process exits right after, so no Prometheus metric or alert fires from this repo; an alert on `glidefs.service` entering `failed` is the platform's to add.
 
 ## Concepts & Terminology
 
@@ -356,7 +363,7 @@ The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned b
 | Predecessor cutover fails | P detects error; calls `revive_after_failed_handoff()`; `unfreeze_all()` | `RevivedFromFailedHandoff` — brief stall, no I/O errors if revival succeeds |
 | S crashes after PREDS_DEAD (before ALIVE) | Socket EOF; P calls `revive_after_failed_handoff()` + unfreeze | `RevivedFromFailedHandoff` — P reattaches QUIESCED devices and resumes |
 | ALIVE timeout (S hung in recovery) | alive_wait (60 s) expires; P kills and reaps S, reopens the gates, then calls `revive_after_failed_handoff()` | Same as above; S is dead before P serves again |
-| `revive_after_failed_handoff()` fails | P propagates Err; daemon exits abnormally | Manual operator intervention; cold-start recovery via `recover_quiesced_devices` on next start |
+| `revive_after_failed_handoff()` fails, or S cannot be reaped after PREDS_DEAD | `NotServed`: gates stay cut, ERROR log "NOT serving its devices", control-socket verdict `F...`, daemon exits non-zero | See "After `NotServed`" below |
 | Listener fd count mismatch in HelloAck | S logs warn, uses `InheritedFds::default()` | S calls `bind()` fresh; clients see 1 RST per listener, then reconnect |
 
 ## Observed Performance

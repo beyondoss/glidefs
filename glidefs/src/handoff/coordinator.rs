@@ -32,10 +32,9 @@ const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// is encouraged when the coordinator needs to be shared across tasks.
 pub struct HandoffCoordinator {
     router: Arc<ExportRouter>,
-    /// PREDS_DEAD was sent: from here the successor may be replaying the WAL tail.
-    preds_dead_sent: std::sync::atomic::AtomicBool,
-    /// The successor was killed and reaped.
-    successor_reaped: std::sync::atomic::AtomicBool,
+    /// Test seam: the next `revive_after_failed_handoff` fails.
+    #[cfg(test)]
+    pub(crate) fail_revival: std::sync::atomic::AtomicBool,
 }
 
 impl HandoffCoordinator {
@@ -45,26 +44,9 @@ impl HandoffCoordinator {
     pub fn new(router: Arc<ExportRouter>) -> Self {
         Self {
             router,
-            preds_dead_sent: std::sync::atomic::AtomicBool::new(false),
-            successor_reaped: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_revival: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    /// PREDS_DEAD went to the successor.
-    pub fn note_preds_dead_sent(&self) {
-        self.preds_dead_sent.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// The successor was killed and reaped: it replays nothing from here.
-    pub fn note_successor_reaped(&self) {
-        self.successor_reaped.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Whether the successor cannot be replaying: PREDS_DEAD was not sent, or the successor was reaped (the `successor_quiet` of
-    /// `handoff_phase::unfreeze`).
-    fn successor_quiet(&self) -> bool {
-        use std::sync::atomic::Ordering::Acquire;
-        !self.preds_dead_sent.load(Acquire) || self.successor_reaped.load(Acquire)
     }
 
     /// Borrow the underlying router. Used where existing code paths
@@ -248,12 +230,12 @@ impl HandoffCoordinator {
             .iter()
             .map(|e| Arc::clone(&e.value().cache))
             .collect();
-        let successor_quiet = self.successor_quiet();
         for c in caches {
             c.set_handoff_phase(phase).await;
-            // The flush gate follows the phase: any handoff phase freezes it; Idle reopens it (a cut gate only for a quiet successor).
+            // The flush gate follows the phase: any handoff phase freezes it; Idle reopens it. Idle is set only where the successor is
+            // quiet or gone: the successor itself after takeover, the predecessor after an outcome that is not `NotServed`.
             if matches!(phase, HandoffPhase::Idle) {
-                c.unfreeze_flushes(successor_quiet);
+                c.unfreeze_flushes(true);
             } else {
                 c.freeze_flushes();
             }
@@ -361,9 +343,10 @@ impl HandoffCoordinator {
     /// Reverse [`Self::freeze_all`]. Called on the predecessor's
     /// revival path if the successor crashes between PREDS_DEAD and
     /// ALIVE.
-    /// A cut gate reopens only while the successor is quiet: PREDS_DEAD was not sent, or the successor was killed and reaped.
+    /// Reopen every gate. Called only when `handoff_phase::gate_after` says so (the successor is quiet: PREDS_DEAD was not sent or it was
+    /// reaped, and the devices are served), so a cut gate reopens here without a further check; a handoff that must stay cut does not call it.
     pub async fn unfreeze_all(&self) {
-        let successor_quiet = self.successor_quiet();
+        let successor_quiet = true;
         let states: Vec<(Arc<BlockHandler>, Arc<WriteCache<Active>>)> = self
             .router
             .exports_map()
@@ -502,6 +485,10 @@ impl HandoffCoordinator {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub async fn revive_after_failed_handoff(&self) -> Result<usize, RouterError> {
         info!("handoff: reviving after failed handoff");
+        #[cfg(test)]
+        if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() });
+        }
         let mut server = self.router.ublk_server_mutex().lock().await;
         *server = crate::block::ublk::UblkServer::new()
             .with_cache_dir(self.router.cache_dir_path().to_path_buf());
