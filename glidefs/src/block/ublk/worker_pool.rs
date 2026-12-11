@@ -525,11 +525,16 @@ impl WorkerPool {
                 })
             })
             .collect();
-        let panicked: Vec<usize> = futures::future::join_all(join_futs).await.into_iter().filter_map(|r| match r {
-            Ok(panicked) => panicked,
-            // The join task itself failed (it cannot have run the thread's join to its end): reported as an unknown worker.
-            Err(_) => Some(usize::MAX),
-        }).collect();
+        let mut panicked: Vec<usize> = Vec::new();
+        let mut join_failed = 0usize;
+        for r in futures::future::join_all(join_futs).await {
+            match r {
+                Ok(Some(idx)) => panicked.push(idx),
+                Ok(None) => {}
+                // The blocking task that joins the thread failed (cancelled or panicked itself): the thread's outcome is unknown.
+                Err(_) => join_failed += 1,
+            }
+        }
 
         // The workers' executors are gone, so every ZC queue has been told
         // to stop. Close the ZC rings too: the kernel moves a device to
@@ -537,17 +542,8 @@ impl WorkerPool {
         self.zc.shutdown().await;
 
         tracing::info!(count = total, "ublk worker pool shut down");
-        shutdown_result(&panicked)
+        crate::task::worker_stop_result(&panicked, join_failed)
     }
-}
-
-/// The outcome of a pool shutdown: a worker thread that panicked is counted (`task::record_panic`) and fails the shutdown, naming it, so
-/// the caller does not report a clean stop (`mut_worker_panic_forgiven`).
-fn shutdown_result(panicked: &[usize]) -> std::io::Result<()> {
-    if panicked.is_empty() || cfg!(feature = "mut_worker_panic_forgiven") {
-        return Ok(());
-    }
-    Err(std::io::Error::other(format!("{} ublk worker thread(s) panicked during shutdown: {panicked:?}", panicked.len())))
 }
 
 impl Drop for WorkerPool {
@@ -1170,14 +1166,6 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
-    /// `mut_worker_panic_forgiven`: a worker thread that panicked fails the pool's shutdown, naming it.
-    #[test]
-    fn a_worker_that_panicked_fails_the_shutdown() {
-        shutdown_result(&[]).expect("no panic is a clean stop");
-        let err = shutdown_result(&[2, 5]).expect_err("a panicked worker is not a clean stop");
-        assert!(err.to_string().contains("2 ublk worker thread(s) panicked") && err.to_string().contains("[2, 5]"), "{err}");
-    }
-
     use super::*;
     use crate::block::ublk::numa::FakeTopology;
 

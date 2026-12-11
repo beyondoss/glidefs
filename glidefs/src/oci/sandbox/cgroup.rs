@@ -23,9 +23,9 @@ const PARENT: &str = "glidefs-profile";
 /// with processes the kill did not reach, is counted instead of passing silently.
 pub static CGROUP_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn fail_cgroup(what: &str, dir: &Path, detail: &dyn std::fmt::Display) {
+fn fail_cgroup(failures: &std::sync::atomic::AtomicU64, what: &str, dir: &Path, detail: &dyn std::fmt::Display) {
     if !cfg!(feature = "mut_cgroup_failure_uncounted") {
-        CGROUP_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     warn!(what, dir = %dir.display(), error = %detail, "profiling cgroup step failed");
 }
@@ -36,6 +36,9 @@ pub struct CgroupGuard {
     /// Absolute path to the leaf cgroup dir, or `None` if cgroup v2 was
     /// unavailable (the guard then no-ops).
     dir: Option<PathBuf>,
+    /// Where this guard counts a failed step: production [`CGROUP_FAILURES`] (exported); a test gives its own, so parallel tests cannot move
+    /// each other's count.
+    failures: &'static std::sync::atomic::AtomicU64,
 }
 
 impl CgroupGuard {
@@ -45,7 +48,7 @@ impl CgroupGuard {
     pub fn create(name: &str, rand: u64, limits: &ResourceLimits) -> Self {
         if !is_cgroup_v2() {
             debug!("cgroup v2 unified hierarchy not present — profiling without resource limits");
-            return Self { dir: None };
+            return Self { dir: None, failures: &CGROUP_FAILURES };
         }
         let parent = Path::new(CGROUP_ROOT).join(PARENT);
         // Best-effort: make sure the controllers we need are delegated to our
@@ -59,23 +62,23 @@ impl CgroupGuard {
             .collect();
         let dir = parent.join(format!("{safe}-{rand:x}"));
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            warn!(error = %e, dir = %dir.display(), "failed to create profiling cgroup — running without limits");
-            return Self { dir: None };
+            fail_cgroup(&CGROUP_FAILURES, "create", &dir, &format!("running without limits: {e}"));
+            return Self { dir: None, failures: &CGROUP_FAILURES };
         }
 
         if let Some(max) = limits.memory_max_bytes {
-            write_limit(&dir, "memory.max", &max.to_string());
+            write_limit(&CGROUP_FAILURES, &dir, "memory.max", &max.to_string());
         }
         if let Some(max) = limits.pids_max {
-            write_limit(&dir, "pids.max", &max.to_string());
+            write_limit(&CGROUP_FAILURES, &dir, "pids.max", &max.to_string());
         }
         if let Some(pct) = limits.cpu_max_percent {
             // cpu.max is "<quota_us> <period_us>"; period 100000us = 100ms.
             let quota = u64::from(pct) * 1000;
-            write_limit(&dir, "cpu.max", &format!("{quota} 100000"));
+            write_limit(&CGROUP_FAILURES, &dir, "cpu.max", &format!("{quota} 100000"));
         }
         debug!(dir = %dir.display(), "created profiling cgroup");
-        Self { dir: Some(dir) }
+        Self { dir: Some(dir), failures: &CGROUP_FAILURES }
     }
 
     /// Path to write a pid into to join this cgroup, if active. The namespace
@@ -90,7 +93,7 @@ impl CgroupGuard {
         if let Some(dir) = &self.dir
             && let Err(e) = std::fs::write(dir.join("cgroup.kill"), b"1")
         {
-            fail_cgroup("kill", dir, &e);
+            fail_cgroup(self.failures, "kill", dir, &e);
         }
     }
 }
@@ -101,7 +104,7 @@ impl Drop for CgroupGuard {
         // Kill anything still alive, then remove the (now-empty) cgroup. rmdir
         // fails with EBUSY until the last process exits, so retry briefly.
         if let Err(e) = std::fs::write(dir.join("cgroup.kill"), b"1") {
-            fail_cgroup("kill", &dir, &e);
+            fail_cgroup(self.failures, "kill", &dir, &e);
         }
         for _ in 0..50 {
             match std::fs::remove_dir(&dir) {
@@ -110,13 +113,13 @@ impl Drop for CgroupGuard {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
         }
-        fail_cgroup("remove", &dir, &"did not become removable: leaked");
+        fail_cgroup(self.failures, "remove", &dir, &"did not become removable: leaked");
     }
 }
 
-fn write_limit(dir: &Path, file: &str, val: &str) {
+fn write_limit(failures: &std::sync::atomic::AtomicU64, dir: &Path, file: &str, val: &str) {
     if let Err(e) = std::fs::write(dir.join(file), val.as_bytes()) {
-        fail_cgroup(file, dir, &format!("could not apply {val} (controller not delegated?): {e}"));
+        fail_cgroup(failures, file, dir, &format!("could not apply {val} (controller not delegated?): {e}"));
     }
 }
 
@@ -131,16 +134,16 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    /// `mut_cgroup_failure_uncounted`: a limit that cannot be written and a kill that cannot be sent are counted, never silent. The counter is
-    /// process-wide, so the test asserts it rose, not by how much.
+    /// `mut_cgroup_failure_uncounted`: a limit that cannot be written and a kill that cannot be sent are counted, never silent (exact
+    /// deltas on the test's own counter).
     #[test]
     fn a_limit_or_kill_that_fails_is_counted() {
         let missing = std::env::temp_dir().join(format!("glidefs-no-such-cgroup-{}", std::process::id()));
-        let before = CGROUP_FAILURES.load(Ordering::Relaxed);
-        write_limit(&missing, "memory.max", "1");
-        let after_limit = CGROUP_FAILURES.load(Ordering::Relaxed);
-        assert!(after_limit > before, "the failed limit write is counted");
-        CgroupGuard { dir: Some(missing) }.kill_all();
-        assert!(CGROUP_FAILURES.load(Ordering::Relaxed) > after_limit, "the failed kill is counted");
+        // This test's own counter: parallel tests cannot move it.
+        let own: &'static std::sync::atomic::AtomicU64 = Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        write_limit(own, &missing, "memory.max", "1");
+        assert_eq!(own.load(Ordering::Relaxed), 1, "the failed limit write is counted");
+        CgroupGuard { dir: Some(missing), failures: own }.kill_all();
+        assert_eq!(own.load(Ordering::Relaxed), 3, "the failed kill_all and the failed kill of the guard's drop are each counted");
     }
 }

@@ -430,7 +430,8 @@ impl NbdDeviceManager {
             Err(e) if !disconnect_means_gone(&e) => {
                 return Err(anyhow::anyhow!("crash_disconnect of '{export_name}': netlink disconnect of index {index} failed: {e}"));
             }
-            Ok(()) | Err(_) => {}
+            Err(e) => info!(export = %export_name, index, error = %e, "crash_disconnect: nbd device already gone"),
+            Ok(()) => {}
         }
         // Intentionally NOT calling persist_devices() — the map still has the old index.
         Ok(())
