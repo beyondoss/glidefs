@@ -286,7 +286,8 @@ mod tests {
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new(TEST_FILE_PREFIX));
         let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
-        let stale = Path::from("db").child(format!("{TEST_FILE_PREFIX}old"));
+        // `list(Some(prefix))` is by path segment: only objects under `db/{TEST_FILE_PREFIX}/` are found as stale.
+        let stale = Path::from("db").child(TEST_FILE_PREFIX).child("old");
         store.put(&stale, "x".into()).await.unwrap();
         let before = count(Leak::ProbeObject);
         let _ = check_once(&store, "db").await;
