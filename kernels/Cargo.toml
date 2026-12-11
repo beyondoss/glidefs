@@ -485,6 +485,14 @@ mut_x13_copy_ignores_token = []
 mut_x14_evict_without_drain = []
 # A promoter that saw the block in another state goes on over a CLEAN block that is another writer's: glidefs `write_cache::tests::a_promote_reread_of_a_clean_block_bails`.
 mut_x15_reread_clean_proceeds = []
+# An eviction takes a block a zero-copy write is preparing (the flusher wins the race the pin closes): glidefs `write_cache::tests::a_pinned_block_is_not_evicted`; red in Verus on `evict_admitted`'s `pinned ==> !r`.
+mut_zc1_evict_ignores_pin = []
+# The zero-copy prepare's eviction retry has no bound tied to the range (the loop can spin or give up with a block it could still win): `kernels/tests/attempts.rs`.
+mut_zc2_evict_retry_off_by_one = []
+# A refused zero-copy promote retries at once while a sibling's materialization holds the block's promote slot (the hot spin that spent the retries in microseconds): `kernels/tests/backfill_slot_wait.rs`; red in Verus on `slot_wait`.
+mut_zc3_slot_wait_proceeds = []
+# The slot wait ignores its deadline (a sibling's hung fetch holds the write and its pin for as long as it hangs): `kernels/tests/backfill_slot_wait.rs`, glidefs `block::handler::tests::a_zc_write_held_past_the_slot_deadline_fails_eio` (needs `--features ublk,test-utils`); red in Verus on `slot_wait`.
+mut_zc4_slot_wait_ignores_deadline = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

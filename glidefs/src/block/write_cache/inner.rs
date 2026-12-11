@@ -353,6 +353,8 @@ impl HandoffPhase {
 pub(crate) struct PromoteClaimBitmap {
     in_flight: parking_lot::Mutex<std::collections::HashMap<usize, ClaimSlot>>,
     released: parking_lot::Condvar,
+    /// Async twin of `released`: woken on every release, for a zero-copy write that waits a slot out (`zc_prepare_write`).
+    released_async: tokio::sync::Notify,
     next_token: AtomicU64,
 }
 
@@ -373,6 +375,7 @@ impl PromoteClaimBitmap {
         Self {
             in_flight: parking_lot::Mutex::new(std::collections::HashMap::new()),
             released: parking_lot::Condvar::new(),
+            released_async: tokio::sync::Notify::new(),
             next_token: AtomicU64::new(1),
         }
     }
@@ -477,15 +480,22 @@ impl PromoteClaimBitmap {
     pub(super) fn release(&self, idx: usize) {
         self.in_flight.lock().remove(&idx);
         self.released.notify_all();
+            self.released_async.notify_waiters();
     }
 
     /// Release `idx` only if `token` is still the live claim on it. A claim
     /// that was taken over (a promoter took it over: `promote::claim_attempt`) is no
     /// longer its original holder's to release.
+    /// Woken (`notify_waiters`) whenever any slot is released.
+    pub(super) fn released_async(&self) -> &tokio::sync::Notify {
+        &self.released_async
+    }
+
     pub(super) fn release_token(&self, idx: usize, token: ClaimToken) {
         let mut g = self.in_flight.lock();
         if Self::step(&mut g, idx, glidefs_kernels::preimage::CEv::Release { token: token.0 }) {
             self.released.notify_all();
+            self.released_async.notify_waiters();
         }
     }
 
@@ -619,6 +629,11 @@ pub(crate) struct CacheInner {
     /// re-claimed by someone else never knocks the later claim back.
     pub(super) clean_owners: parking_lot::Mutex<std::collections::HashMap<usize, u64>>,
     pub(super) next_owner: AtomicU64,
+
+    /// The blocks a zero-copy write is preparing, with how many writes pin each (`zc_pin`). An eviction of a SYNCING block skips a pinned one
+    /// (`promote::evict_admitted`: the block stays SYNCING and the write's promote copies it back from the flushing file), so a write never loses a
+    /// block to the flusher between its backfill and its rotation gate.
+    pub(super) zc_pins: parking_lot::Mutex<std::collections::HashMap<usize, u32>>,
 
     /// Number of blocks (for bounds checking)
     pub(super) num_blocks: usize,
@@ -1415,7 +1430,8 @@ impl CacheInner {
     #[inline]
     pub(super) fn evict_synced(&self, _drained: &Drained<'_>, idx: usize, covered: bool) -> bool {
         // The kernel's decision (`promote::evict_admitted`): with the data-file write lock held, so that no promoter's claimed state flips under it.
-        let admitted = glidefs_kernels::promote::evict_admitted(self.data_file.is_locked_exclusive(), covered);
+        let pinned = glidefs_kernels::promote::is_pinned(self.zc_pins.lock().get(&idx).copied().unwrap_or(0));
+        let admitted = glidefs_kernels::promote::evict_admitted(self.data_file.is_locked_exclusive(), covered, pinned);
         if self.state_map.evict_synced(idx, admitted) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
             self.evicted_epoch.fetch_add(1, Ordering::AcqRel);

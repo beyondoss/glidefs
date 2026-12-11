@@ -4827,12 +4827,33 @@ async fn an_eviction_needs_the_write_lock() {
     {
         // A writer inside the gate holds the read lock: the write lock is not held, the kernel admits no eviction.
         let _writer = inner.data_file.read();
-        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
+        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
     }
     let drained = inner.drain();
-    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
-    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false));
+    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
+    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false, false));
     assert!(inner.evict_synced(&drained, 0, true));
+    assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+}
+
+/// A block a zero-copy write has pinned is not evicted: the eviction of a covered SYNCING block under the drain leaves it SYNCING, and goes through
+/// once the pin drops. Red under `mut_zc1_evict_ignores_pin`.
+#[tokio::test]
+async fn a_pinned_block_is_not_evicted() {
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+    h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
+    let inner = &h.cache.inner;
+    let pin = h.cache.zc_pin(0, 512);
+    {
+        let drained = inner.drain();
+        assert!(!inner.evict_synced(&drained, 0, true), "the flusher evicted a block a write is preparing");
+    }
+    assert_eq!(inner.state_map.get(0), SparseBlockState::SYNCING);
+    drop(pin);
+    let drained = inner.drain();
+    assert!(inner.evict_synced(&drained, 0, true), "the pin must not outlive its write");
     assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 }
 

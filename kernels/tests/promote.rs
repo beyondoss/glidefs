@@ -80,7 +80,14 @@ fn a_copy_lands_only_what_the_flushing_file_really_holds_under_a_live_claim() {
 /// X14: an eviction needs the data-file write lock and the manifest that names the upload.
 #[test]
 fn an_eviction_needs_the_write_lock_and_the_manifest() {
-    assert!(evict_admitted(true, true));
-    assert!(!evict_admitted(false, true), "a writer is inside the gate");
-    assert!(!evict_admitted(true, false), "the manifest does not name the upload");
+    assert!(evict_admitted(true, true, false));
+    assert!(!evict_admitted(false, true, false), "a writer is inside the gate");
+    assert!(!evict_admitted(true, false, false), "the manifest does not name the upload");
+}
+
+/// ZC1: a block a zero-copy write is preparing is never evicted, whatever else admits it. Red under `mut_zc1_evict_ignores_pin`.
+#[test]
+fn a_pinned_block_is_never_evicted() {
+    assert!(!evict_admitted(true, true, true), "the flusher took a block a write is preparing");
+    assert!(!evict_admitted(false, false, true));
 }
