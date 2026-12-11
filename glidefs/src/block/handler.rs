@@ -1723,7 +1723,10 @@ impl BlockHandler {
                             }
                             SlotWait::Again => {
                                 let left = std::time::Duration::from_millis(self.zc_slot_wait_deadline_ms.saturating_sub(waited_ms));
-                                let _ = tokio::time::timeout(left, released).await;
+                                // A release or the rest of the deadline: either way look again (the verdict above ends the wait).
+                                match tokio::time::timeout(left, released).await {
+                                    Ok(()) | Err(_) => {}
+                                }
                             }
                         }
                     }
