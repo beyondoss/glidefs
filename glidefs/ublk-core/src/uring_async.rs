@@ -304,8 +304,11 @@ where
     })
 }
 
+/// # Safety
+/// As [`ublk_submit_sqe_async`]: every address `sqe` names must stay valid until its CQE is reaped, even if the returned future is
+/// dropped first.
 #[inline]
-pub(crate) fn __ublk_submit_sqe_async(
+pub(crate) unsafe fn __ublk_submit_sqe_async(
     ring: &WorkerRing,
     sqe: io_uring::squeue::Entry,
     user_data: u64,
@@ -314,6 +317,8 @@ pub(crate) fn __ublk_submit_sqe_async(
     let sqe = sqe.user_data(f.user_data);
 
     loop {
+        // SAFETY: the caller of this unsafe fn guarantees every address `sqe` names stays valid until its CQE arrives
+        // (see `# Safety`); `push` copies the entry itself into the ring.
         let res = ring.with_mut(|r| unsafe { r.submission().push(&sqe) });
 
         let _ = match res {
@@ -332,12 +337,19 @@ pub(crate) fn __ublk_submit_sqe_async(
 ///
 /// Returns a future that resolves to the CQE result. The ring must be the
 /// one owned by the worker thread invoking this — single-issuer applies.
-pub async fn ublk_submit_sqe_async(
+///
+/// # Safety
+/// The kernel may still be using every address `sqe` names after the returned future is dropped: dropping it does not
+/// cancel the operation (`UblkUringOpFuture` has no `Drop`; only its slab slot lingers until the CQE). The caller must keep
+/// that memory valid until the CQE is reaped, not merely until the await ends. An entry that names no memory (a
+/// `PollAdd` on a held fd) satisfies this trivially.
+pub async unsafe fn ublk_submit_sqe_async(
     ring: &WorkerRing,
     sqe: io_uring::squeue::Entry,
     user_data: u64,
 ) -> Result<i32, UblkError> {
-    let f = __ublk_submit_sqe_async(ring, sqe, user_data)?;
+    // SAFETY: forwarded from this fn's own contract.
+    let f = unsafe { __ublk_submit_sqe_async(ring, sqe, user_data) }?;
 
     Ok(f.await)
 }

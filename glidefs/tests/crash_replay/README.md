@@ -24,6 +24,13 @@ On a machine that already has them (root): `python3 tests/crash_replay/crash_rep
 It needs `dmsetup`, `losetup`, `mkfs.ext4`, `fsfreeze`, `inotifywait` and python3 (stdlib only).
 The harness owns every ublk device on the host while it runs (`ublk_cleanup --filter ""` between states).
 
+`--s3-fault-rate F` makes the stub answer a fraction `F` of the recording run's S3 requests `503 SlowDown` before they touch the store
+or the journal (a faulted request leaves no mark, so the crash states stay exact); replay always uses a clean store. The oracle is unchanged:
+glidefs may be slow under 503s, never wrong. Draws are seeded but taken in request arrival order, so a faulted run is not reproducible under concurrency (the seed fixes the generator, not which request gets a fault). GET, HEAD, PUT, DELETE, bulk delete and LIST are all faulted. Any INVALID row, or a driver error while recording, fails the run; an fs that will not mount at a crash point is a FAIL.
+
+**Nightly.** `.github/workflows/crash-replay.yml` runs it every night on a GitHub runner (clean, and `--s3-fault-rate 0.1`), fails the job on
+any FAIL or RECOVERY_FAIL, and fails (never skips) when `dm_log_writes` or `ublk_drv` is missing or fewer than ten scenario rows printed.
+
 ## How it works
 
 ```

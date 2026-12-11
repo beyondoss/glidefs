@@ -270,12 +270,29 @@ impl UblkQueueAffinity {
         1024 / 8
     }
 
-    pub fn addr(&self) -> *const u8 {
-        self.affinity.as_bytes().as_ptr()
+    /// Replace this mask with the CPUs thread `tid` may run on (`sched_getaffinity`). The whole mask is replaced, so a
+    /// reused bitmap keeps no stale CPUs; on `Err(errno)` it is left unchanged.
+    pub(crate) fn read_thread(&mut self, tid: libc::pid_t) -> Result<(), i32> {
+        // SAFETY: an all-zero `cpu_set_t` is a valid empty set (plain bit array).
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is a live, exclusively borrowed `cpu_set_t` and `size_of` is its exact size; the kernel writes only it.
+        let rc = unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        let mut fresh = Bitmap::<1024>::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: CPU_ISSET reads bit `cpu` < CPU_SETSIZE of the live `set`.
+            if unsafe { libc::CPU_ISSET(cpu, &set) } {
+                fresh.set(cpu, true);
+            }
+        }
+        self.affinity = fresh;
+        Ok(())
     }
 
-    fn addr_mut(&mut self) -> *mut u8 {
-        self.affinity.as_bytes().as_ptr() as *mut u8
+    pub fn addr(&self) -> *const u8 {
+        self.affinity.as_bytes().as_ptr()
     }
 
     pub fn to_bits_vec(&self) -> Vec<usize> {
@@ -295,9 +312,8 @@ impl UblkQueueAffinity {
             .unwrap_or_default()
             .as_nanos() as usize;
 
-        unsafe {
-            seed = seed.wrapping_add(libc::gettid() as usize);
-        }
+        // SAFETY: gettid(2) takes no arguments, cannot fail and reads no caller memory.
+        seed = seed.wrapping_add(unsafe { libc::gettid() } as usize);
 
         Some(cpus[seed % cpus.len()])
     }
@@ -334,6 +350,14 @@ impl UblkQueueAffinity {
     pub fn get_first_cpu(&self) -> Option<usize> {
         self.to_bits_vec().first().copied()
     }
+}
+
+/// Queue one control SQE. `Err(-EBUSY)` when the SQ is full (the caller must fail the command, never wait on it).
+fn push_ctrl_sqe(ring: &mut IoUring<squeue::Entry128>, sqe: &squeue::Entry128) -> Result<(), UblkError> {
+    // SAFETY: the SQE is a 128-byte UringCmd80 whose payload is inline (copied into the ring slot by `push`) and whose
+    // fd is `UblkCtrlInner::file`, open for as long as the caller's `&mut self` borrow; the only pointer it can carry
+    // is the command's `addr`, which `ublk_ctrl_cmd{,_async}` keeps alive until the command completes.
+    unsafe { ring.submission().push(sqe) }.map_err(|_| UblkError::OtherError(-libc::EBUSY))
 }
 
 #[repr(C)]
@@ -442,34 +466,30 @@ impl UblkCtrlCmdData {
             return (0, None);
         }
 
-        let (buf, new_buf) = {
-            let size = {
-                if self.flags & CTRL_CMD_HAS_BUF != 0 {
-                    self.len as usize + CTRL_UBLKC_PATH_MAX
-                } else {
-                    CTRL_UBLKC_PATH_MAX
-                }
-            };
-            let mut v = vec![0_u8; size];
-
-            (v.as_mut_ptr(), v)
+        let size = if self.flags & CTRL_CMD_HAS_BUF != 0 {
+            self.len as usize + CTRL_UBLKC_PATH_MAX
+        } else {
+            CTRL_UBLKC_PATH_MAX
         };
+        // zeroed, so the NUL padding after the path needs no memset
+        let mut new_buf = vec![0_u8; size];
+        let buf = new_buf.as_mut_ptr();
 
         let path_str = dev.get_cdev_path().to_string();
         assert!(path_str.len() <= CTRL_UBLKC_PATH_MAX);
+        new_buf[..path_str.len()].copy_from_slice(path_str.as_bytes());
 
-        unsafe {
-            libc::memset(buf as *mut libc::c_void, 0, CTRL_UBLKC_PATH_MAX);
-            libc::memcpy(
-                buf as *mut libc::c_void,
-                path_str.as_ptr() as *const libc::c_void,
-                path_str.len(),
-            );
-
-            if self.flags & CTRL_CMD_HAS_BUF != 0 {
-                libc::memcpy(
-                    (buf as u64 + CTRL_UBLKC_PATH_MAX as u64) as *mut libc::c_void,
-                    self.addr as *const libc::c_void,
+        if self.flags & CTRL_CMD_HAS_BUF != 0 {
+            // SAFETY: `self.addr` is the caller's buffer for this command and is valid for `self.len` bytes (the
+            // `new_*_cmd` constructors take `addr`/`len` as a pair; callers pass a live `&mut` / `&[u8]` of that length
+            // that outlives the command: `ublk_ctrl_cmd{,_async}` hold it across submit and completion). The
+            // destination `new_buf[32..]` has exactly `self.len` bytes (`size` above) and is a fresh Vec, so the ranges
+            // cannot overlap. The Vec is returned to the caller, which keeps it alive until `unprep` (ctrl.rs
+            // `ublk_ctrl_cmd{,_async}`: the `_new` binding), and moving a Vec does not move `buf`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.addr as *const u8,
+                    buf.add(CTRL_UBLKC_PATH_MAX),
                     self.len as usize,
                 );
             }
@@ -495,12 +515,13 @@ impl UblkCtrlCmdData {
         let addr = self.addr + CTRL_UBLKC_PATH_MAX as u64;
         let len = self.len - CTRL_UBLKC_PATH_MAX as u32;
         if self.flags & CTRL_CMD_BUF_READ != 0 {
+            // SAFETY: `buf` is the caller's original buffer (`prep_un_privileged_dev_path` returned it as `old_buf`),
+            // valid for the original `self.len` bytes and still borrowed by the caller; `addr` is the temporary Vec
+            // `new_buf` plus 32, which is `len` = (original len) bytes long and still alive (`_new` in
+            // `ublk_ctrl_cmd{,_async}`). The kernel has completed the command (poll_cmd / the awaited future returned),
+            // so it no longer writes `addr`. Two distinct allocations: no overlap.
             unsafe {
-                libc::memcpy(
-                    buf as *mut libc::c_void,
-                    addr as *const libc::c_void,
-                    len as usize,
-                );
+                std::ptr::copy_nonoverlapping(addr as *const u8, buf as *mut u8, len as usize);
             }
         }
     }
@@ -1078,7 +1099,7 @@ impl UblkCtrlInner {
             queue_depth: depth as u16,
             max_io_buf_bytes: io_buf_bytes,
             dev_id: id as u32,
-            ublksrv_pid: unsafe { libc::getpid() } as i32,
+            ublksrv_pid: std::process::id() as i32,
             flags,
             ublksrv_flags: tgt_flags,
             ..Default::default()
@@ -1097,11 +1118,9 @@ impl UblkCtrlInner {
     /// Initialize queue data structures
     fn init_queue_data(nr_queues: u32) -> (Vec<i32>, Vec<usize>) {
         let queue_tids = {
-            let mut tids = Vec::<i32>::with_capacity(nr_queues as usize);
-            unsafe {
-                tids.set_len(nr_queues as usize);
-            }
-            tids
+            // zero = "queue thread not started yet": `validate_thread_id` and the device json read these before
+            // `store_queue_tid` runs, so they must be initialised
+            vec![0_i32; nr_queues as usize]
         };
         let queue_selected_cpus = vec![0; nr_queues as usize];
         (queue_tids, queue_selected_cpus)
@@ -1439,9 +1458,14 @@ impl UblkCtrlInner {
             dev_path_len: data.dev_path_len,
             ..Default::default()
         };
-        let c_cmd = CtrlCmd { ctrl_cmd: cmd };
+        // zero the whole 80-byte payload first: `ublksrv_ctrl_cmd` is 32 bytes, and reading `buf` below must not
+        // expose the union's uninitialised tail
+        let mut c_cmd = CtrlCmd { buf: [0; 80] };
+        c_cmd.ctrl_cmd = cmd;
 
         opcode::UringCmd80::new(types::Fd(fd), data.cmd_op)
+            // SAFETY: both union fields are `repr(C)` plain data with no padding-sensitive invariants, `buf` covers the
+            // whole union (80 bytes), and every byte was initialised above (zeroed, then `ctrl_cmd` written)
             .cmd(unsafe { c_cmd.buf })
             .build()
             .user_data(token)
@@ -1453,18 +1477,19 @@ impl UblkCtrlInner {
         let f = UblkUringOpFuture::new(0);
         let sqe = self.ublk_ctrl_prep_cmd(fd, dev_id, data, f.user_data);
 
-        let pushed = unsafe {
-            with_ctrl_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry128>| {
-                if let Err(e) = ring.submission().push(&sqe) {
-                    eprintln!("Warning: Failed to push SQE to submission queue: {:?}", e);
-                }
-            })
-        };
-        if pushed.is_err() {
+        let pushed = with_ctrl_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry128>| push_ctrl_sqe(ring, &sqe));
+        match pushed {
+            Ok(Ok(())) => {}
+            // SQ full: the SQE was never queued, so no CQE will ever complete the future. Fail it now (loudly) rather
+            // than leave the caller awaiting forever.
+            Ok(Err(e)) => {
+                log::error!("ublk ctrl cmd {:x}: {}", data.cmd_op, e);
+                f.set_result(-libc::EBUSY);
+            }
             // Ring not initialized on this thread — the SQE was never queued, so
             // the future will never be completed by a CQE. Complete it inline
             // with an error code that flows through `ublk_err_to_result`.
-            f.set_result(-libc::ENODEV);
+            Err(_) => f.set_result(-libc::ENODEV),
         }
         f
     }
@@ -1486,14 +1511,11 @@ impl UblkCtrlInner {
         let sqe = self.ublk_ctrl_prep_cmd(fd, dev_id, data, token);
 
         with_ctrl_ring_mut_internal!(|r: &mut IoUring<squeue::Entry128>| {
-            unsafe {
-                if let Err(e) = r.submission().push(&sqe) {
-                    eprintln!("Warning: Failed to push SQE to submission queue: {:?}", e);
-                    return;
-                }
-            };
+            // a full SQ means the command was never queued: poll_cmd(token) would wait for a CQE that cannot come
+            push_ctrl_sqe(r, &sqe)?;
             let _ = r.submit_and_wait(to_wait);
-        })?;
+            Ok::<(), UblkError>(())
+        })??;
         Ok(token)
     }
 
@@ -1981,9 +2003,9 @@ impl UblkCtrlInner {
         self.prep_start_dev_async(dev).await?;
 
         if self.dev_info.state != sys::UBLK_S_DEV_QUIESCED as u16 {
-            self.start_async(unsafe { libc::getpid() as i32 }).await
+            self.start_async(std::process::id() as i32).await
         } else if self.for_recover_dev() {
-            self.end_user_recover_async(unsafe { libc::getpid() as i32 })
+            self.end_user_recover_async(std::process::id() as i32)
                 .await
         } else {
             Err(crate::UblkError::OtherError(-libc::EINVAL))
@@ -2213,6 +2235,7 @@ impl UblkCtrlInner {
         Self::validate_param(nr_queues <= sys::UBLK_MAX_NR_QUEUES)?;
         Self::validate_param(depth <= sys::UBLK_MAX_QUEUE_DEPTH)?;
 
+        // SAFETY: sysconf(_SC_PAGESIZE) takes a constant, reads no memory, and always succeeds on Linux.
         let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32;
         Self::validate_param(io_buf_bytes <= MAX_BUF_SZ && (io_buf_bytes & (page_sz - 1)) == 0)?;
 
@@ -2544,19 +2567,10 @@ impl UblkCtrl {
         // Check if the thread has been configured (tid != 0)
         UblkCtrlInner::validate_thread_id(tid)?;
 
-        // Use sched_getaffinity to get the actual thread affinity
-        let result = unsafe {
-            libc::sched_getaffinity(
-                tid,
-                affinity.buf_len(),
-                affinity.addr_mut() as *mut libc::cpu_set_t,
-            )
-        };
-
-        if result == 0 {
-            Ok(0)
-        } else {
-            UblkCtrlInner::sys_result_to_error(-unsafe { *libc::__errno_location() })
+        // Use sched_getaffinity to get the actual thread affinity; `affinity` is replaced whole, never merged
+        match affinity.read_thread(tid) {
+            Ok(()) => Ok(0),
+            Err(errno) => UblkCtrlInner::sys_result_to_error(-errno),
         }
     }
 
@@ -2615,9 +2629,9 @@ impl UblkCtrl {
 
         let t_start = std::time::Instant::now();
         let result = if ctrl.dev_info.state != sys::UBLK_S_DEV_QUIESCED as u16 {
-            ctrl.start(unsafe { libc::getpid() as i32 })
+            ctrl.start(std::process::id() as i32)
         } else if ctrl.for_recover_dev() {
-            ctrl.end_user_recover(unsafe { libc::getpid() as i32 })
+            ctrl.end_user_recover(std::process::id() as i32)
         } else {
             Err(crate::UblkError::OtherError(-libc::EINVAL))
         };
@@ -2736,12 +2750,17 @@ impl UblkCtrl {
         // Calculate and set affinity using the thread ID
         let affinity = self.calculate_queue_affinity(qid);
 
-        unsafe {
+        // SAFETY: `affinity.addr()` points at the `buf_len()` = 128 bytes of the owned 1024-bit bitmap (same layout and
+        // size as `cpu_set_t`) and `affinity` outlives the call; the kernel only reads it.
+        let rc = unsafe {
             libc::sched_setaffinity(
                 tid,
                 affinity.buf_len(),
                 affinity.addr() as *const libc::cpu_set_t,
-            );
+            )
+        };
+        if rc != 0 {
+            log::warn!("queue {} tid {}: sched_setaffinity failed: {}", qid, tid, std::io::Error::last_os_error());
         }
     }
 
@@ -2750,9 +2769,13 @@ impl UblkCtrl {
     /// This function sets up the basic thread properties and returns
     /// the thread ID for external affinity configuration.
     pub fn init_queue_thread() -> libc::pid_t {
+        // SAFETY: gettid(2) takes no arguments and cannot fail.
         let tid = unsafe { libc::gettid() };
 
         // Set IO flusher property for the queue thread
+        // SAFETY: prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0) takes only integers and touches no memory; it flags the calling
+        // thread so memory reclaim cannot deadlock on this device's own writeback. Failure (no CAP_SYS_RESOURCE) only
+        // forgoes that protection and the thread still serves IO.
         unsafe {
             const PR_SET_IO_FLUSHER: i32 = 57; // include/uapi/linux/prctl.h
             libc::prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0);
@@ -2908,5 +2931,65 @@ mod legacy_retry_tests {
             assert!(!UblkCtrlInner::ublk_ctrl_need_retry(&mut new, &data, res), "{res} is the command's own answer");
             assert_eq!(new.cmd_op, data.cmd_op);
         }
+    }
+}
+
+#[cfg(test)]
+mod unsafe_audit_tests {
+    use super::*;
+
+    /// A queue whose thread has not started has tid 0: `validate_thread_id` refuses it and the device json writes 0, never
+    /// the contents of freshly allocated memory.
+    #[test]
+    fn queue_tids_start_zero_even_over_dirty_memory() {
+        // dirty the allocator's free lists with the pattern the old `set_len` would have exposed
+        for _ in 0..64 {
+            drop(vec![0xAB_u8; 4096 * 8]);
+        }
+        let (tids, cpus) = UblkCtrlInner::init_queue_data(4096);
+        assert!(tids.iter().all(|&t| t == 0));
+        assert!(cpus.iter().all(|&c| c == 0));
+        assert!(UblkCtrlInner::validate_thread_id(tids[0]).is_err());
+    }
+
+    /// A full control SQ fails the command with -EBUSY (the old code printed a warning and the command's future/poll
+    /// then waited for a CQE that could never come).
+    #[test]
+    fn a_full_ctrl_sq_fails_the_push_with_ebusy() {
+        let mut ring = IoUring::<squeue::Entry128>::builder().build(2).expect("io_uring_setup");
+        let sqe = opcode::UringCmd80::new(types::Fd(-1), 0).cmd([0; 80]).build();
+        let cap = ring.submission().capacity();
+        for _ in 0..cap {
+            push_ctrl_sqe(&mut ring, &sqe).expect("room in the SQ");
+        }
+        match push_ctrl_sqe(&mut ring, &sqe) {
+            Err(UblkError::OtherError(e)) => assert_eq!(e, -libc::EBUSY),
+            other => panic!("expected -EBUSY, got {other:?}"),
+        }
+    }
+
+    /// `read_thread` (what `get_queue_effective_affinity` calls) replaces a reused, dirty bitmap whole: the CPUs the thread
+    /// may not use are cleared, and a failed read leaves the bitmap as it was.
+    #[test]
+    fn read_thread_replaces_a_dirty_bitmap_whole() {
+        // SAFETY: gettid(2) takes no arguments and cannot fail.
+        let tid = unsafe { libc::gettid() };
+        let mut a = UblkQueueAffinity::new();
+        a.affinity.set(1023, true); // a CPU no test host has: must not survive
+        a.read_thread(tid).expect("sched_getaffinity on self");
+        assert!(!a.to_bits_vec().contains(&1023), "stale CPU kept");
+        assert!(!a.to_bits_vec().is_empty());
+        // SAFETY: an all-zero cpu_set_t is a valid empty set.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: fills the live `set` for the calling thread.
+        assert_eq!(unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) }, 0);
+        for c in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: CPU_ISSET reads bit c < CPU_SETSIZE of the live `set`.
+            assert_eq!(a.to_bits_vec().contains(&c), unsafe { libc::CPU_ISSET(c, &set) }, "cpu {c}");
+        }
+        // a thread that does not exist: Err(ESRCH), mask untouched
+        let before = a.to_bits_vec();
+        assert_eq!(a.read_thread(i32::MAX), Err(libc::ESRCH));
+        assert_eq!(a.to_bits_vec(), before);
     }
 }

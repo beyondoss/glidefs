@@ -722,11 +722,15 @@ fn worker_thread_main(
                     libc::POLLIN as u32,
                 )
                 .build();
-                let result = match ublk_core::uring_async::ublk_submit_sqe_async(
-                    &ring_for_daemon,
-                    sqe,
-                    UblkUringData::Target as u64,
-                )
+                // SAFETY: a PollAdd names only the eventfd number, no memory. The eventfd stays open for the daemon's life:
+                // the worker's `Arc<EventFd>` (`eventfd`) is dropped after `state` (and with it this daemon task).
+                let result = match unsafe {
+                    ublk_core::uring_async::ublk_submit_sqe_async(
+                        &ring_for_daemon,
+                        sqe,
+                        UblkUringData::Target as u64,
+                    )
+                }
                 .await
                 {
                     Ok(r) => r,

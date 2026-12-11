@@ -506,8 +506,19 @@ impl NbdDeviceManager {
         let mut failed: Vec<String> = Vec::new();
 
         // Remove persisted mapping first — devices are being disconnected.
+        // A map that cannot be removed is a failure of the shutdown (named in its error): a restart would read a map of devices this process
+        // disconnected. `NotFound` is done.
         if let Some(ref cache_dir) = self.cache_dir {
-            let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
+            let map = cache_dir.join(DEVICE_MAP_FILE);
+            match std::fs::remove_file(&map) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if !cfg!(feature = "mut_nbd_shutdown_forgives_map_removal") {
+                        failed.push(format!("device map {}: {e}", map.display()));
+                    }
+                }
+            }
         }
 
         for (name, device) in self.devices {
@@ -881,6 +892,17 @@ mod tests {
         mgr.take_down("a", ok).await.expect("the retry's disconnect worked");
         assert!(mgr.devices.is_empty(), "the device is gone after the second call that worked");
         mgr.take_down("a", eio).await.expect("nothing registered: idempotent");
+    }
+
+    /// `mut_nbd_shutdown_forgives_map_removal`: a device map that cannot be removed fails the shutdown, named in the error.
+    #[tokio::test]
+    async fn an_nbd_shutdown_whose_device_map_cannot_be_removed_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(DEVICE_MAP_FILE)).unwrap(); // remove_file on a directory fails
+        let err = manager().with_cache_dir(dir.path().to_path_buf()).shutdown().await.expect_err("the map could not be removed");
+        assert!(err.to_string().contains("device map"), "{err}");
+        let dir = tempfile::tempdir().unwrap();
+        manager().with_cache_dir(dir.path().to_path_buf()).shutdown().await.expect("no map is done");
     }
 
     /// A shutdown whose disconnect fails for a reason other than "already gone" returns it, counted, and still stops every session.
