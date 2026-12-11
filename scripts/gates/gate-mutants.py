@@ -56,7 +56,7 @@ for m, r in sorted(rows.items()):
     rust = r[2]
     if rust.startswith("glidefs:"):
         flt = rust[8:]; last = flt.split("::")[-1]
-        if not flt or not any(n == last or n.startswith(last) for _, n in tests): bad.append(f"NO-TEST {m}: filter `{flt}` names no test fn")
+        if not flt or not any(n == last for _, n in tests): bad.append(f"NO-TEST {m}: filter `{flt}` names no test fn")
     elif rust not in ("kernels", "-"): bad.append(f"BAD-ROW {m}: rust column {rust!r}")
     if (rust == "-" or r[1] == "claimed") and not re.match(r"^(GAPS:[A-D]\d+|[A-Za-z]+-\d+|#\d+)$", r[3]): bad.append(f"NO-TRACKER {m}: rust `-` or verus `claimed` needs a tracker row in ref")
 # CI holds no hand-written mutant list
@@ -70,13 +70,18 @@ inner = {m: "\n".join(t for f, t in srcs.items() if f.startswith("kernels/src/")
 for m in mods:
     if not re.search(rf"\b{m}::[\w{{]", prod) and not re.search(rf"\b{m}::[\w{{]", inner[m]): bad.append(f"KERNEL-UNUSED {m}: no production call (glidefs/src or another kernel names {m}::)")
 tracked = lambda rs: {m for m, r in rs.items() if r[2] == "-" or r[1] == "claimed"}
-if base:
-    try:
-        brows = {l.split("\t")[0]: l.split("\t") for l in rdbase(REG).split("\n") if l.strip() and not l.startswith("#") and len(l.split("\t")) >= 4}
-    except subprocess.CalledProcessError: brows = None
-    if brows is not None:
-        for m in sorted(tracked(rows) - tracked(brows)):
-            bad.append(f"TRACKED-GREW {m}: " + ("a new mutant has no red Rust test" if m not in brows else "tracked gap added vs " + base) + " (the tracked set only shrinks)")
+if not base: bad.append("NO-BASE: pass the base ref (origin/<base>); the ratchet cannot run without it")
+else:
+    if subprocess.call(["git", "-C", tree, "rev-parse", "--verify", "-q", base + "^{commit}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+        bad.append(f"BAD-BASE {base}: not a commit; the ratchet cannot run (fix the ref, never skip)")
+    elif subprocess.call(["git", "-C", tree, "cat-file", "-e", f"{base}:scripts/gates/gate-mutants.py"], stderr=subprocess.DEVNULL) != 0:
+        print(f"BOOTSTRAP: {base} has no scripts/gates/gate-mutants.py; this PR introduces the gates, so there is no baseline. Every later PR reads {base}'s {REG}.")
+    else:
+        try: brows = {l.split("\t")[0]: l.split("\t") for l in rdbase(REG).split("\n") if l.strip() and not l.startswith("#") and len(l.split("\t")) >= 4}
+        except subprocess.CalledProcessError: brows = None; bad.append(f"NO-BASE-ROWS: {base} has the gate but not {REG}; the ratchet cannot run")
+        if brows is not None:
+            for m in sorted(tracked(rows) - tracked(brows)):
+                bad.append(f"TRACKED-GREW {m}: " + ("a new mutant has no red Rust test" if m not in brows else "tracked gap added vs " + base) + " (the tracked set only shrinks)")
 n_rust = sum(1 for r in rows.values() if r[2] != "-"); n_y = sum(1 for r in rows.values() if r[1] == "y")
 print(f"gate-mutants: {len(rows)} mutants ({len(K)} kernels, {len(G)} glidefs); rust-red registered {n_rust}, verus-swept {n_y}; tracked {len(tracked(rows))} "
       f"(rust none {sum(1 for r in rows.values() if r[2]=='-')}, verus claimed-unswept {sum(1 for r in rows.values() if r[1]=='claimed')})")

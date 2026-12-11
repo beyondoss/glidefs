@@ -10,7 +10,7 @@ bound	glidefs/src/block/router.rs	enforce_attach_fence	for_bound	1	gap	GAPS:B4	k
 bound	glidefs/src/block/ublk/numa.rs	numa_node_for_path	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..4 {
 bound	glidefs/src/cli/gc.rs	acquire_lease	for_bound	1	gap	GAPS:B7	known: 12-11 audit B7 (GAPS.md)
 bound	glidefs/src/cli/server.rs	serve_with_router_inner	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..REGISTER_CONCURRENCY {
-bound	glidefs/src/handoff/fault.rs	pause	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..1200 {
+bound	glidefs/src/handoff/fault.rs	pause#1	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..1200 {
 bound	glidefs/src/oci/boot_set.rs	resolve_real	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..40 {
 bound	glidefs/src/oci/sandbox/cgroup.rs	drop	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..50 {
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..2 {
@@ -75,7 +75,7 @@ effect	glidefs/src/cli/gc.rs	save	fs_write	1	gap	UNREVIEWED	found by the gate, n
 effect	glidefs/src/cli/server.rs	install_ublk_udev_rule	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/cli/server.rs	run_handoff_control_socket	fs_remove	1	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
 effect	glidefs/src/config.rs	write_default_config	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
-effect	glidefs/src/handoff/fault.rs	pause	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
+effect	glidefs/src/handoff/fault.rs	pause#1	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/handoff/predecessor.rs	run_predecessor	fs_remove	2	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
 effect	glidefs/src/oci/blob_pool.rs	hold_blob_for_publish	store_delete	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = store.delete(&marker).await;
 effect	glidefs/src/oci/blob_pool.rs	hold_blob_for_publish	store_put	1	gap	UNREVIEWED	found by the gate, not yet read: store.put(&marker, PutPayload::from_static(b"")).await.context("put bl
@@ -98,11 +98,11 @@ effect	glidefs/src/oci/sandbox/namespaces.rs	run	fs_write	1	ok	-	install-time or
 effect	glidefs/src/storage_compatibility.rs	check_once	store_delete	2	ok	-	startup probe on the store's own probe key; the probe object holds nothing a volume owns
 effect	glidefs/src/storage_compatibility.rs	check_once	store_put	1	ok	-	startup probe on the store's own probe key; the probe object holds nothing a volume owns
 effect	glidefs/src/storage_compatibility.rs	run_probes	store_put	3	ok	-	startup probe on the store's own probe key; the probe object holds nothing a volume owns
-effect	glidefs/ublk-core/src/ctrl.rs	flush_json	fs_rename	1	ok	-	tmp+rename replace of a process-owned file with the error returned to the caller (atomic: readers see the old or the new file)
+effect	glidefs/ublk-core/src/ctrl.rs	flush_json#1	fs_rename	1	ok	-	tmp+rename replace of a process-owned file with the error returned to the caller (atomic: readers see the old or the new file)
 effect	glidefs/ublk-core/src/ctrl.rs	remove_file_if_present	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: match fs::remove_file(path) {
 failloud	glidefs/src/block/api.rs	start	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = http1::Builder::new()
-failloud	glidefs/src/block/cache.rs	close	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.inner.close().await {
-failloud	glidefs/src/block/cache.rs	get	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
+failloud	glidefs/src/block/cache.rs	close#2	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.inner.close().await {
+failloud	glidefs/src/block/cache.rs	get#1	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/capacity_monitor.rs	capacity_monitor	is_ok_bool	2	gap	UNREVIEWED	found by the gate, not yet read: if tokio::time::timeout(Duration::from_secs(30), router.pressure_flush
 failloud	glidefs/src/block/content_store.rs	delete_all_snapshots	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/content_store.rs	stream_chunk_pack	let_discard	4	gap	GAPS:D3	known: 12-11 audit D3 (GAPS.md)
@@ -187,7 +187,8 @@ failloud	glidefs/src/block/write_cache/flush.rs	sync_manifest_locked	log_only	1	
 failloud	glidefs/src/block/write_cache/init.rs	open	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = dir.sync_all() {
 failloud	glidefs/src/block/write_cache/init.rs	open_rotation_file	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = d.sync_all();
 failloud	glidefs/src/block/write_cache/init.rs	read_rotation_boundary	ok_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let bytes = std::fs::read(config.rotation_path()).ok()?;
-failloud	glidefs/src/block/write_cache/inner.rs	gate	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
+failloud	glidefs/src/block/write_cache/inner.rs	gate#1	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
+failloud	glidefs/src/block/write_cache/inner.rs	gate#2	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/write_cache/inner.rs	gate_sync	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/write_cache/inner.rs	save_block_states	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(&tmp_path);
 failloud	glidefs/src/block/write_cache/read.rs	prefetch_chunk	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => warn!(chunk_idx, pack_id, error = %e, "prefetch pack index f
@@ -217,7 +218,7 @@ failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	let_discard	3	gap	
 failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: std::fs::create_dir_all(parent).ok();
 failloud	glidefs/src/cli/server.rs	serve_with_router_inner	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = run_handoff_control_socket(p, ctrl_tx).await {
 failloud	glidefs/src/handoff/coordinator.rs	adopt_snapshot	ok_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let config = router.resolve_export(&snap.name).await.ok()??;
-failloud	glidefs/src/handoff/fault.rs	pause	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::write(dir.join(format!("{point}.reached")), b"");
+failloud	glidefs/src/handoff/fault.rs	pause#1	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::write(dir.join(format!("{point}.reached")), b"");
 failloud	glidefs/src/handoff/predecessor.rs	run_predecessor	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(socket_path); // tolerate stale
 failloud	glidefs/src/handoff/predecessor.rs	run_protocol	ok_discard	5	gap	UNREVIEWED	found by the gate, not yet read: send_one(sock, &HandoffMessage::Abort(reason.clone())).await.ok();
 failloud	glidefs/src/handoff/successor.rs	run_successor	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: .ok();

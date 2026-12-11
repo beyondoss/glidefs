@@ -14,7 +14,7 @@ behind an old listing. The row's status:
         read), why = the one line. The gap set only shrinks vs <base-ref>; fixing a site deletes its row (a gap row on a site that is
         now guarded or gone is STALE).
   ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
-        is ALLOW-GREW unless it was a gap there: guard the site); failloud and bound `ok` rows may be added, a reviewer reads the diff.
+        is ALLOW-GREW unless it was a gap there: guard the site); a new failloud/bound `ok` row (or a gap flipped to ok) must carry why = `visible: metric|error ...`, the outcome a reviewer sees.
 Beyond's dev/.scripts/gate-effect-sites.py is the model (scan, key, ratchet); EFFECTS and the families here are GlideFS's own."""
 import sys, os, re, subprocess, collections
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -86,6 +86,10 @@ def scan(read, files):
         if not SRC.match(f) or SKIP.search(f): continue
         t = drop_tests(code(read(f)))
         fns = [(m.start(), span(t, m.end()), m.group(1)) for m in FNRE.finditer(t)]
+        dup = collections.Counter(x[2] for x in fns); seen = collections.Counter(); uf = []
+        for s0, e0, n0 in fns:   # same-named fns in one file (two impls) are keyed name#ordinal, so one cannot hide the other
+            seen[n0] += 1; uf.append((s0, e0, f"{n0}#{seen[n0]}" if dup[n0] > 1 else n0))
+        fns = uf
         hits = collections.defaultdict(list)
         for fam, table in (("effect", EFFECTS), ("failloud", FAILLOUD), ("bound", BOUNDS)):
             for kind, rx in table.items():
@@ -128,6 +132,7 @@ def lsfiles():
     return [f for f in subprocess.check_output(["git", "-C", tree, "ls-files"]).decode().split("\n") if f.endswith(".rs")]
 rd = lambda f: open(os.path.join(tree, f), errors="replace").read()
 def rdbase(f): return subprocess.check_output(["git", "-C", tree, "show", f"{base}:{f}"], stderr=subprocess.DEVNULL).decode(errors="replace")
+nfiles = sum(1 for f in lsfiles() if SRC.match(f) and not SKIP.search(f))
 sites = scan(rd, lsfiles())
 rows = tab(rd(ROWS)) if os.path.exists(os.path.join(tree, ROWS)) else []
 bad = []
@@ -146,15 +151,27 @@ for k in sorted(listed):
     if k not in sites: bad.append(f"STALE-ROW {' '.join(map(str, k))}: no such site any more; delete the row")
     elif sites[k][0] == "GUARDED": bad.append(f"STALE-ROW {' '.join(map(str, k))}: now guarded; delete the row")
 new = sorted(k for k, v in verdict.items() if v == "NEW")
+if nfiles == 0: bad.append("NO-SOURCES: the scan matched no source file (SRC is tied to directory names; a rename would otherwise pass with 0 sites)")
+VIS = re.compile(r"^visible:\s*\S")   # a failloud/bound `ok` row says the visible outcome: `visible: metric <name>` or `visible: error <where>`
+if not base: bad.append("NO-BASE: pass the base ref (origin/<base>); the ratchet cannot run without it")
+else:
+    try: subprocess.check_output(["git", "-C", tree, "rev-parse", "--verify", "-q", base + "^{commit}"], stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError: bad.append(f"BAD-BASE {base}: not a commit; the ratchet cannot run (fix the ref, never skip)"); base = None
 if base:
-    try: brows = tab(rdbase(ROWS))
-    except subprocess.CalledProcessError: brows = None
-    if brows is not None:
-        bgap = {keyof(r) for r in brows if len(r) > 5 and r[5] == "gap"}; ball = {keyof(r) for r in brows if len(r) > 5}
+    has_gate = subprocess.call(["git", "-C", tree, "cat-file", "-e", f"{base}:scripts/gates/gate-sites.py"], stderr=subprocess.DEVNULL) == 0
+    if not has_gate:
+        print(f"BOOTSTRAP: {base} has no scripts/gates/gate-sites.py; this PR introduces the gates, so there is no baseline. Every later PR reads {base}'s {ROWS}.")
+    else:
+        try: brows = tab(rdbase(ROWS))
+        except subprocess.CalledProcessError: brows = None; bad.append(f"NO-BASE-ROWS: {base} has the gate but not {ROWS}; the ratchet cannot run")
+    if has_gate and brows is not None:
+        bgap = {keyof(r) for r in brows if len(r) > 5 and r[5] == "gap"}; bok = {keyof(r) for r in brows if len(r) > 5 and r[5] == "ok"}
         for k, r in sorted(listed.items()):
-            if r[5] == "gap" and k not in bgap: bad.append(f"GAP-GREW {' '.join(map(str, k))}: not a tracked gap on {base}; fix the site (the gap set only shrinks)")
-            if r[5] == "ok" and k[0] == "effect" and k not in ball: bad.append(f"ALLOW-GREW {' '.join(map(str, k))}: not listed on {base}; guard the site (kernel + lock/CAS)")
-            if r[5] == "ok" and k not in ball and k[0] != "effect": print(f"note: new ok row {' '.join(map(str, k))}: {r[7][:80]}")
+            ks = " ".join(map(str, k))
+            if r[5] == "gap" and k not in bgap: bad.append(f"GAP-GREW {ks}: not a tracked gap on {base}; fix the site (the gap set only shrinks)")
+            if r[5] == "ok" and k not in bok:
+                if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
+                elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")
 cnt = collections.Counter((k[0], v) for k, v in verdict.items())
 print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
 if tsv:
