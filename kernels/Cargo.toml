@@ -220,6 +220,8 @@ mut_sweep_deletes_unknown = []
 mut_sweep_ignores_age = []
 # The collector never claims an unnamed pack: nothing is reclaimed (the liveness mutant).
 mut_never_claims = []
+# A pass takes the prefix's collector lease although it has nothing to claim: the lease's CREATE resurrects a purged prefix (glidefs `test_a_prefix_with_nothing_to_claim_gets_no_lease`).
+mut_lease_always = []
 # Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
 mut_g2_today = []
 # A fork commits without re-reading its source.

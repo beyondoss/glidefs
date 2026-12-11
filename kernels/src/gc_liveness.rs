@@ -37,7 +37,7 @@
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
 //! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
 #[cfg(verus_only)]
@@ -253,6 +253,38 @@ pub fn claim_removable(owner: u64, who: u64, after_own_delete: bool) -> (r: bool
 {
     owner == who || (cfg!(feature = "mut_drops_older_claim") && owner < who)
         || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
+}
+
+/// Whether a pass takes the prefix's collector lease: only to claim a pack. The lease is a conditional PUT that CREATES `{prefix}/gc.lease`
+/// when absent, so taking it for a prefix that has nothing to claim resurrects a prefix its purge removed after the pass listed it
+/// (a lone 1-byte object no later pass or purge ever looks at).
+pub open spec fn lease_needed_spec(dry_run: bool, to_claim: nat) -> bool {
+    !dry_run && (to_claim > 0 || cfg!(feature = "mut_lease_always"))
+}
+
+pub fn lease_needed(dry_run: bool, to_claim: usize) -> (r: bool)
+    ensures
+        r == lease_needed_spec(dry_run, to_claim as nat),
+{
+    !dry_run && (to_claim > 0 || cfg!(feature = "mut_lease_always"))
+}
+
+/// Liveness partner: a pass that has a pack to claim always has the lease (its claim key carries the token), so the refusal above never
+/// strands a claim.
+pub proof fn lemma_a_claiming_pass_takes_the_lease(to_claim: nat)
+    requires
+        to_claim > 0,
+    ensures
+        lease_needed_spec(false, to_claim),
+{
+}
+
+/// The refusal: a prefix with nothing to claim takes no lease, so a pass never creates an object under a prefix it found empty
+/// (red under `mut_lease_always`).
+pub proof fn thm_a_pass_with_nothing_to_claim_takes_no_lease(dry_run: bool)
+    ensures
+        !lease_needed_spec(dry_run, 0),
+{
 }
 
 /// A kept pack's dead mark is void: any root (manifest or snapshot) that names it restarts its grace.

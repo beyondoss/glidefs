@@ -1082,9 +1082,9 @@ async fn reconcile_chunk_packs(
     let mut delta = GcStateDelta::default();
     let pass_start = Utc::now();
     let lease_key = format!("{}/gc.lease", content_store.base_path());
-    // This collector's token (unique per pass): its claim keys carry it. Safety does not read the lease: collectors never contend and
-    // never remove each other's claims, so any number of them may run at once; the lease only makes tokens unique.
-    let token = if dry_run { 0 } else { acquire_lease(content_store.object_store(), &lease_key).await? };
+    // This collector's token (unique per pass, taken below once there is a pack to claim): its claim keys carry it. Safety does not read the
+    // lease: collectors never contend and never remove each other's claims, so any number of them may run at once; the lease only makes
+    // tokens unique.
 
     // The listing: every pack with when its object was written, the claims of earlier passes, and the markers standing.
     let mut packs: HashMap<(u32, PackId), ListedPack> = HashMap::new();
@@ -1180,6 +1180,9 @@ async fn reconcile_chunk_packs(
         stats.prefixes_scanned += 1;
         return Ok((delta, stats));
     }
+
+    // The lease is taken only to claim (`gc_liveness::lease_needed`): its CREATE would resurrect a prefix a purge removed since the listing.
+    let token = if gc_liveness::lease_needed(dry_run, to_claim.len()) { acquire_lease(content_store.object_store(), &lease_key).await? } else { 0 };
 
     // Claim every chosen pack, then list its markers (removing those whose holder cannot publish): from here a writer that finds the
     // pack stored sees the claim and retries.
@@ -2923,6 +2926,27 @@ mod tests {
         assert!(!claim_removable(1, 2, false), "a newer collector does not drop an older collector's claim");
         assert!(!claim_removable(1, 2, true), "not even after its own delete: a paused collector still holds an unchecked delete");
         assert!(!claim_removable(2, 1, false));
+    }
+
+    /// A prefix the pass listed and a purge then removed (an instance deleted during the pass) has nothing to claim: the pass must not take
+    /// its lease, whose CREATE would leave `{prefix}/gc.lease` alone in the bucket for good (919 such prefixes after a 90,000-create churn).
+    /// A prefix with an unnamed pack still takes it. Red under `mut_lease_always`.
+    #[tokio::test]
+    async fn test_a_prefix_with_nothing_to_claim_gets_no_lease() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gone = ContentStore::new(Arc::clone(&s3), "test/exports/gone");
+        let mut state = GcState::default();
+        reconcile_prefix_for_test(&gone, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        let left: Vec<_> = s3.list(None).map(|m| m.unwrap().location.to_string()).collect().await;
+        assert!(left.is_empty(), "a pass over a purged prefix resurrected it: {left:?}");
+
+        // A prefix with an unnamed pack: the pass claims, so it holds the lease, and reclaims the pack.
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
+        let mut state = GcState::default();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 1);
+        assert!(s3.get(&ObjectPath::from("test/exports/vm1/gc.lease")).await.is_ok(), "a claiming pass takes the lease");
     }
 
     /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; red under `mut_never_claims`.

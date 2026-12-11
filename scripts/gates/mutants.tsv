@@ -139,6 +139,7 @@ mut_n3_install_before_cas	claimed	kernels	GATES-1
 mut_n4_today	-	glidefs:test_no_operation_runs_inside_a_resize	-
 mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	-	GAPS:C2
+mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
 mut_never_claims	-	kernels	-
 mut_new4_today	-	kernels	-
 mut_new7_today	-	kernels	-
