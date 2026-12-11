@@ -1,12 +1,8 @@
 # GlideFS site ratchet (scripts/gates/gate-sites.py): family, file, enclosing fn, kind, calls, status, ref, why.
 # gap = tracked work (ref: GAPS:<id> = 12-11 audit ~/.cache/tmp/perf1208/audit-glidefs/GAPS.md, UNREVIEWED = gate finding not yet read); the gap set only shrinks vs base.
 # ok = reviewed, fine (why >= 20 chars). Fixing a gap site deletes its row.
-bound	glidefs/src/block/content_store.rs	publish_manifest	for_bound	1	gap	GAPS:B1	known: 12-11 audit B1 (GAPS.md)
 bound	glidefs/src/block/content_store.rs	stream_chunk_pack	limit_const	1	gap	GAPS:A14	known: 12-11 audit A14 (GAPS.md)
 bound	glidefs/src/block/live_count.rs	stored_bytes_exact	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..ENSURE_ROUNDS {
-bound	glidefs/src/block/router.rs	admit_mutation	for_bound	1	gap	GAPS:B4	known: 12-11 audit B4 (GAPS.md)
-bound	glidefs/src/block/router.rs	drain_until_clean	for_bound	1	gap	GAPS:B5	known: 12-11 audit B5 (GAPS.md)
-bound	glidefs/src/block/router.rs	enforce_attach_fence	for_bound	1	gap	GAPS:B4	known: 12-11 audit B4 (GAPS.md)
 bound	glidefs/src/block/ublk/numa.rs	numa_node_for_path	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..4 {
 bound	glidefs/src/cli/gc.rs	acquire_lease	for_bound	1	gap	GAPS:B7	known: 12-11 audit B7 (GAPS.md)
 bound	glidefs/src/cli/server.rs	serve_with_router_inner	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..REGISTER_CONCURRENCY {
@@ -198,16 +194,10 @@ failloud	glidefs/src/block/write_trace.rs	finish	log_only	1	gap	UNREVIEWED	found
 failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.write_all(&buf)
 failloud	glidefs/src/cli/bless.rs	drop_scratch_manifest	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = content_store.delete_manifest(db_path, device_name).aw
 failloud	glidefs/src/cli/bless.rs	record_profile_sidecars	log_only	2	gap	GAPS:D6	known: 12-11 audit D6 (GAPS.md)
-failloud	glidefs/src/cli/gc.rs	markers_block	is_ok_bool	1	gap	GAPS:D7	known: 12-11 audit D7 (GAPS.md)
 failloud	glidefs/src/cli/gc.rs	markers_block	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: Some((data, _)) => VolumeManifest::deserialize(&data).ok().map(|vm| (v
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
-failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = content_store.delete_marker(&key).await;
-failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/cli/gc.rs	reconcile_layers	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: let own_claim = object_store.put(&claim_path, object_store::PutPayload
 failloud	glidefs/src/cli/gc.rs	reconcile_layers	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = object_store.delete(&claim_path).await;
-failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: let own_claim = store.put(&claim_path, object_store::PutPayload::from(
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = store.delete(&claim_path).await;
-failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/cli/gc.rs	reconcile_snapshot_index	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => warn!(key = %path, error = %e, "failed to delete an orphaned
 failloud	glidefs/src/cli/gc.rs	snapshot_manifest_state	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/cli/gc.rs	try_claim_delete_slot	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: .is_ok()
@@ -245,3 +235,6 @@ failloud	glidefs/src/storage_compatibility.rs	check_once	let_discard	2	ok	-	star
 failloud	glidefs/ublk-core/src/ctrl.rs	dump	is_ok_bool	2	gap	UNREVIEWED	found by the gate, not yet read: if ctrl.read_dev_info().is_err() {
 failloud	glidefs/ublk-core/src/ctrl.rs	dump_json	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if file.read_to_string(&mut json_str).is_err() {
 failloud	glidefs/ublk-core/src/zc.rs	send	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
+failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
+failloud	glidefs/src/cli/gc.rs	reconcile_layers	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
+failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	2	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report

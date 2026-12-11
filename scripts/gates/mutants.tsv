@@ -8,7 +8,11 @@ mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	-	GAPS:C2
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
 mut_attach_stamp_unconditional	claimed	glidefs:test_an_attach_stamp_cannot_overwrite_a_purge_claim	GATES-1
+mut_attempts_off_by_one	-	kernels	-
+mut_attempts_retries_permanent	-	kernels	-
+mut_attempts_unbounded	-	kernels	-
 mut_backoff_unbounded	-	kernels	-
+mut_backoff_uncapped	-	kernels	-
 mut_bless_drain_claimed_only	claimed	kernels	GATES-1
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
 mut_c2_close_owed	-	kernels	-
@@ -110,6 +114,8 @@ mut_m1_today	-	kernels	-
 mut_m2_today	-	kernels	-
 mut_m5_today	-	kernels	-
 mut_marker_never_reclaimed	-	-	GAPS:C2
+mut_marker_released_unnamed	-	kernels	-
+mut_marker_retired_unconfirmed	-	kernels	-
 mut_move_forgets_syncing	claimed	-	GAPS:C2
 mut_n10_ignores_replay_seq	claimed	kernels	GATES-1
 mut_n10_keeps_copy_on_fetch_error	-	kernels	-
@@ -170,6 +176,7 @@ mut_teardown_deletes_unstopped	-	kernels	-
 mut_teardown_detach_in_caller	-	-	GAPS:C2
 mut_teardown_releases_before_delete	-	kernels	-
 mut_token_revision_dominates	y	kernels	-
+mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_head_is_not_absent	-
 mut_unwind_removes_recovered_wal	claimed	kernels	GATES-1
 mut_w1_today	-	kernels	-
 mut_w2_cut_ignores_inflight	claimed	kernels	GATES-1
