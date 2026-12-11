@@ -2057,6 +2057,43 @@ pub(crate) mod tests {
         assert_eq!(handler.metrics.zc_prepare_gave_up.load(Ordering::Relaxed), 0);
     }
 
+    /// The pin is released when the write's future is dropped mid-prepare (a cancelled or timed-out request): the blocks it pinned evict at the next
+    /// flush. `ZcPin` is a drop guard held by `zc_prepare_write`'s frame, so every exit (return, `?`, drop, unwind) releases it.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_zc_prepare_releases_its_pin() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new(Arc::new(InMemory::new()), "test"));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        // The gap never ends: the write is parked there, pinned, until its future is dropped.
+        let hook: ZcGapHook = Arc::new(|_| Box::pin(std::future::pending()));
+        let handler = BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)) as Arc<dyn BlockCache>,
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            1024 * 1024,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        )
+        .with_zc_gap_hook(hook);
+        handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
+
+        let parked = tokio::time::timeout(std::time::Duration::from_millis(200), handler.zc_prepare_write(512, 512, false)).await;
+        assert!(parked.is_err(), "the write was meant to stay parked in the gap");
+        // Dropped: a flush now evicts block 0 (it would stay SYNCING if the pin leaked).
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert_eq!(cache.block_state(0), crate::block::block_map::SparseBlockState::NOT_PRESENT, "the pin outlived its dropped write");
+    }
+
     /// Red under `mut_x6_shard_out_of_range`: a block past the lock array's length locks a shard of the array (and a range locks each of its shards once).
     #[tokio::test]
     async fn a_range_past_the_lock_array_locks_shards_of_the_array() {

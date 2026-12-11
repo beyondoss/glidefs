@@ -277,6 +277,9 @@ pub struct Sys {
     pub flu_present: bool,
     pub next_ver: nat,
     pub next_tok: u64,
+    /// A zero-copy write is preparing the block (`CacheInner::zc_pins`): the flush may not evict it. Any block may be pinned or unpinned at any
+    /// step (a write can arrive at any time), so the model's pins over-approximate the code's: every pinned run is one the code can take.
+    pub pin: spec_fn(int) -> bool,
 }
 
 pub enum Ev {
@@ -311,6 +314,9 @@ pub enum Ev {
     Evict { b: int },
     Finish { b: int },
     Cleanup,
+    /// A zero-copy write begins preparing the block, or ends (`zc_pin` taken, dropped).
+    Pin { b: int },
+    Unpin { b: int },
 }
 
 pub open spec fn inside(p: Aph) -> bool {
@@ -362,7 +368,7 @@ pub open spec fn newer(old: nat, v: nat) -> nat {
 /// The eviction of a SYNCING block that the flush uploaded: its batch holds the data-file write lock, granted only when no writer is inside
 /// (AX-rwlock); `evict_spec` is the kernel's decision.
 pub open spec fn evict_ok(s: Sys, b: int) -> bool {
-    (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b) && evict_spec(quiet(s), (s.up)(b), false)
+    (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b) && evict_spec(quiet(s), (s.up)(b), (s.pin)(b))
 }
 
 /// A write may take the gate on block `b`: a present block, or a full-block write over a CLEAN or NOT_PRESENT one (it covers every byte).
@@ -438,6 +444,8 @@ pub open spec fn enabled(s: Sys, e: Ev) -> bool {
         Ev::Evict { b } => evict_ok(s, b),
         Ev::Finish { b } => (s.snap)(b) && (s.up)(b) && (s.phase)(b) != Phase::Syncing,
         Ev::Cleanup => s.flu_present && forall|b: int| !(#[trigger] (s.snap)(b)),
+        Ev::Pin { b } => true,
+        Ev::Unpin { b } => true,
     }
 }
 
@@ -641,6 +649,8 @@ pub open spec fn step(s: Sys, e: Ev) -> Sys {
         Ev::Evict { b } => st_evict(s, b),
         Ev::Finish { b } => st_finish(s, b),
         Ev::Cleanup => st_cleanup(s),
+        Ev::Pin { b } => Sys { pin: put(s.pin, b, true), ..s },
+        Ev::Unpin { b } => Sys { pin: put(s.pin, b, false), ..s },
     }
 }
 
@@ -2550,7 +2560,101 @@ pub proof fn lemma_x_a_step_keeps_the_invariant(s: Sys, e: Ev)
         Ev::Evict { b } => ev_evict(s, b),
         Ev::Finish { b } => ev_finish(s, b),
         Ev::Cleanup => ev_cleanup(s),
+        Ev::Pin { b } => ev_pin(s, b, true),
+        Ev::Unpin { b } => ev_pin(s, b, false),
     }
+}
+
+/// A pin or unpin changes only `pin`, which no part of the invariant reads.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(200)]
+pub proof fn ev_pin(s: Sys, b0: int, on: bool)
+    requires
+        inv(s),
+    ensures
+        inv(Sys { pin: put(s.pin, b0, on), ..s }),
+{
+    let t = Sys { pin: put(s.pin, b0, on), ..s };
+
+
+    assert forall|b: int, q: int| #[trigger] p1(t, b, q) by {
+        assert(p1(s, b, q));
+    }
+    assert forall|i: int| #[trigger] p2(t, i) by {
+        assert(p2(s, i));
+    }
+    assert forall|b: int| #[trigger] p3a(t, b) by {
+        assert(p3a(s, b));
+    }
+    assert forall|i: int| #[trigger] p3b(t, i) by {
+        assert(p3b(s, i));
+    }
+    assert forall|i: int, j: int| #[trigger] p3c(t, i, j) by {
+        assert(p3c(s, i, j));
+    }
+    assert forall|b: int, q: int| #[trigger] p3d(t, b, q) by {
+        assert(p3d(s, b, q));
+    }
+    assert forall|i: int| #[trigger] p3e(t, i) by {
+        assert(p3e(s, i));
+    }
+    assert forall|i: int| #[trigger] p4(t, i) by {
+        assert(p4(s, i));
+    }
+    assert forall|i: int, q: int| #[trigger] p5(t, i, q) by {
+        assert(p5(s, i, q));
+    }
+    assert forall|b: int| #[trigger] p6(t, b) by {
+        assert(p6(s, b));
+    }
+    assert forall|b: int, q: int| #[trigger] p7(t, b, q) by {
+        assert(p7(s, b, q));
+    }
+    assert forall|b: int, q: int| #[trigger] p8(t, b, q) by {
+        assert(p8(s, b, q));
+    }
+    assert forall|b: int, q: int| #[trigger] p9(t, b, q) by {
+        assert(p9(s, b, q));
+    }
+    assert forall|i: int| #[trigger] p10(t, i) by {
+        assert(p10(s, i));
+    }
+    assert forall|i: int| #[trigger] p12(t, i) by {
+        assert(p12(s, i));
+    }
+    assert forall|i: int| #[trigger] p13(t, i) by {
+        assert(p13(s, i));
+    }
+    assert forall|i: int, q: int| #[trigger] p14(t, i, q) by {
+        assert(p14(s, i, q));
+    }
+    assert forall|i: int, b: int| #[trigger] p15(t, i, b) by {
+        assert(p15(s, i, b));
+    }
+    assert forall|i: int| #[trigger] p16(t, i) by {
+        assert(p16(s, i));
+    }
+    assert forall|b: int| #[trigger] p17(t, b) by {
+        assert(p17(s, b));
+        if (s.slot)(b).is_some() && (t.slot)(b).is_some() && !(s.slot)(b).unwrap().materializing && !(t.slot)(b).unwrap().materializing
+            && (s.slot)(b).unwrap().token == (t.slot)(b).unwrap().token {
+            let w = choose|i: int| holds_slot(s, i, b);
+            assert(holds_slot(s, w, b));
+            assert(holds_slot(t, w, b));
+        }
+    }
+    assert(t.next_tok >= 1);
+    assert(t.next_ver >= 1);
+}
+
+/// A PINNED BLOCK IS NEVER EVICTED. An eviction enabled on a block means no zero-copy write has it pinned: the kernel's `evict_admitted` is the
+/// guard of `Ev::Evict` (red under `mut_zc1_evict_ignores_pin`).
+pub proof fn thm_x_a_a_pinned_block_is_never_evicted(s: Sys, b: int)
+    requires
+        enabled(s, Ev::Evict { b }),
+    ensures
+        !(s.pin)(b),
+{
 }
 
 /// A STALE PRE-IMAGE NEVER LANDS. A materialization's landing (enabled, deciding to land) is of the store's current content of the page, which
