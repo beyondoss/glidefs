@@ -609,7 +609,7 @@ async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
 }
 
 /// An object store whose manifest PUTs can lose their reply: while `down` is set, the first conditional manifest PUT lands and answers
-/// with an error, and every later one answers with an error without landing (the connection stays down).
+/// with an error, and every later one answers with an error without landing; manifest reads fail too (the connection stays down).
 #[derive(Debug)]
 struct LostReplyStore {
     inner: InMemory,
@@ -648,6 +648,11 @@ impl object_store::ObjectStore for LostReplyStore {
         self.inner.put_multipart_opts(location, opts).await
     }
     async fn get_opts(&self, location: &object_store::path::Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        // The connection is down for reads too: the writer cannot re-read after the lost reply to learn that its PUT landed
+        // (`manifest_publish::on_ambiguous` would adopt it), so the flush fails and pass 2 meets its own landed bytes through the refusal.
+        if location.as_ref().contains("manifests/") && self.down.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic { store: "LostReplyStore", source: "connection down".into() });
+        }
         self.inner.get_opts(location, options).await
     }
     async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
@@ -4822,12 +4827,33 @@ async fn an_eviction_needs_the_write_lock() {
     {
         // A writer inside the gate holds the read lock: the write lock is not held, the kernel admits no eviction.
         let _writer = inner.data_file.read();
-        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
+        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
     }
     let drained = inner.drain();
-    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
-    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false));
+    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
+    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false, false));
     assert!(inner.evict_synced(&drained, 0, true));
+    assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+}
+
+/// A block a zero-copy write has pinned is not evicted: the eviction of a covered SYNCING block under the drain leaves it SYNCING, and goes through
+/// once the pin drops. Red under `mut_zc1_evict_ignores_pin`.
+#[tokio::test]
+async fn a_pinned_block_is_not_evicted() {
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+    h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
+    let inner = &h.cache.inner;
+    let pin = h.cache.zc_pin(0, 512);
+    {
+        let drained = inner.drain();
+        assert!(!inner.evict_synced(&drained, 0, true), "the flusher evicted a block a write is preparing");
+    }
+    assert_eq!(inner.state_map.get(0), SparseBlockState::SYNCING);
+    drop(pin);
+    let drained = inner.drain();
+    assert!(inner.evict_synced(&drained, 0, true), "the pin must not outlive its write");
     assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 }
 

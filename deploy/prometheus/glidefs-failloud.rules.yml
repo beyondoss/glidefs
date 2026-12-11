@@ -1,0 +1,14 @@
+groups:
+  - name: glidefs-failloud
+    rules:
+      # An effect failed and left something behind: a bless scratch manifest (a GC root pinning packs), a pending-publish or OCI marker
+      # (pins its pack or blob while the holder lives), a base sidecar that did not land, a failing disk cache, a probe object.
+      # Each is retried by the next run of the same operation; a rise that does not stop means the store keeps refusing deletes or puts.
+      - alert: GlidefsFailLoudLeak
+        expr: sum by (instance, kind) (increase(glidefs_failloud_total[15m])) > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "glidefs {{ $labels.instance }}: {{ $labels.kind }} left behind by a failed effect"
+          runbook: "kind=scratch_manifest: delete manifests/bless-*-<name> (the log line names it) or run the bless again. pending_marker/oci_marker: the key is in the log; a marker pins its pack or blob until it is deleted or its holder is gone. sidecar: run the bless again. pack_index_cache: check the cache disk. probe_object: nothing pins it; remove .glidefs_compatibility_test_* objects."

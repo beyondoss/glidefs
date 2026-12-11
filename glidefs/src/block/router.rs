@@ -3322,10 +3322,16 @@ impl ExportRouter {
             // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
             return outcome;
         }
-        if let Err(e) = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await {
-            warn!(name = %name, error = %e, "bless scratch manifest not removed");
-        }
-        outcome
+        // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
+        // (`failloud::settle`). The base is published by then, so a rerun answers `BaseConflict` (a bless draws a fresh uuid); its own
+        // cleanup still runs on that exit and removes the scratch manifest: the error says so.
+        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
+            RouterError::Manifest(format!(
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} (it pins the bless's packs): {e}; \
+                 a second bless of '{name}' answers BaseConflict and removes it"
+            ))
+        });
+        crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, name)
     }
 
     async fn run_bless_oci_task_inner(
@@ -3430,7 +3436,7 @@ impl ExportRouter {
         ));
 
         // --- Pull + ingest OCI image ---
-        let uuid: [u8; 16] = rand::random();
+        let uuid = bless_uuid(&resolved.manifest_digest());
         let ingest_opts = IngestOptions {
             writer_options: vec![
                 WriterOption::MaximumDiskSize(device_size as i64),
@@ -5134,6 +5140,16 @@ fn extract_export_name(path: &str, db_path: &str) -> Option<String> {
         return Some(name.to_string());
     }
     None
+}
+
+/// The filesystem uuid of a bless, from the image's manifest digest (as `cli/bless.rs` does): the same image gives the same ext4 bytes and
+/// the same content-addressed packs, so a bless run again after a failed cleanup publishes identical manifest content (`publish_base`
+/// answers `AlreadyThere`) and succeeds. A random uuid makes the rerun a permanent `BaseConflict` (`mut_bless_uuid_random`).
+fn bless_uuid(manifest_digest: &str) -> [u8; 16] {
+    if cfg!(feature = "mut_bless_uuid_random") {
+        return rand::random();
+    }
+    crate::oci::ext4_store::deterministic_uuid(manifest_digest)
 }
 
 #[cfg(test)]
@@ -8327,6 +8343,17 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            // The outage covers manifest reads too: a PUT that errored and cannot be re-read stays an error (`manifest_publish::on_ambiguous`
+            // adopts only what the store shows; identical bytes already in the store are the manifest the writer wanted, so a readable store
+            // would make the failed PUT a success).
+            if location.as_ref().contains("manifests/")
+                && (self.fail_manifest.load(Ordering::SeqCst) || self.manifest_puts.load(Ordering::SeqCst) >= self.fail_from.load(Ordering::SeqCst))
+            {
+                return Err(object_store::Error::Generic {
+                    store: "ManifestFailingStore",
+                    source: Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "simulated manifest outage")),
+                });
+            }
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
@@ -8651,7 +8678,9 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (router, store, before) = fork_fault_setup(&temp).await;
 
+        // The re-read after the 503 also fails (the outage): the PUT is not known to have landed, so the fork fails and rolls the child back.
         store.land_then_fail.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         assert!(failed.is_err(), "the child's PUT answered with an error: {failed:?}");
         assert!(store.child_in_store.load(Ordering::SeqCst), "the PUT landed");
@@ -8659,6 +8688,23 @@ mod tests {
         assert_eq!(router.fork_rollback_failures(), 0);
 
         router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry creates the child afresh");
+    }
+
+    /// The child's PUT lands and answers 503 and the store is readable: the publish re-reads, finds exactly the bytes it sent, and owns the
+    /// child (`manifest_publish::on_ambiguous`), so the fork goes through and leaves exactly what a fork leaves (no leaked manifest: the
+    /// definition names it and a purge deletes it).
+    #[tokio::test]
+    async fn a_fork_whose_put_landed_and_errored_is_owned_and_completes() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+
+        store.land_then_fail.store(1, Ordering::SeqCst);
+        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the landed PUT is the fork's own");
+        assert!(store.child_in_store.load(Ordering::SeqCst));
+        assert_eq!(router.fork_rollback_failures(), 0);
+        router.save_export(&fork_child_config()).await.unwrap();
+        router.purge_export("child", 0, 0).await.unwrap();
+        assert_eq!(store.keys().await, before, "nothing of the fork is left after the purge");
     }
 
     /// The same end when the recheck of the source cannot run (its HEAD errors): the child goes, and the error is the HEAD's.
@@ -8697,6 +8743,7 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.land_then_fail.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
         store.fail_child_deletes.store(1, Ordering::SeqCst);
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         match &failed {
@@ -8726,7 +8773,7 @@ mod tests {
         let (router, store, _) = fork_fault_setup(&temp).await;
 
         store.land_then_fail.store(1, Ordering::SeqCst);
-        store.fail_child_gets.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(2, Ordering::SeqCst); // the publish's re-read after the 503, then the rollback's read
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         match &failed {
             Err(RouterError::ForkRollbackFailed { rollback, .. }) => assert!(rollback.contains("could not be read"), "{rollback}"),
@@ -8817,5 +8864,28 @@ mod tests {
 
         // Idempotent: the purge of a name with nothing at all is a no-op.
         router.purge_export("orphan", 0, 0).await.unwrap();
+    }
+
+    /// A bless whose scratch manifest could not be removed is run again: the uuid (so the manifest content) is the image's, the republish is
+    /// `AlreadyThere`, and the rerun removes the scratch manifest and succeeds (`mut_bless_uuid_random`: the uuid differs per run).
+    #[tokio::test]
+    async fn a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest() {
+        use crate::failloud::{settle, Leak, test_store::DeleteFailing};
+        assert_eq!(bless_uuid("sha256:abc"), bless_uuid("sha256:abc"), "the same image, the same uuid");
+        assert_ne!(bless_uuid("sha256:abc"), bless_uuid("sha256:def"));
+        let fail = Arc::new(DeleteFailing::new("bless-oci-"));
+        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let data = VolumeManifest::new(1 << 20, 4096).serialize().unwrap();
+        async fn run(cs: &ContentStore, data: &[u8]) -> Result<(), String> {
+            cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.ok();
+            let outcome = ExportRouter::publish_blessed_base(cs, "img", "bases/img", data.to_vec()).await.map_err(|e| e.to_string());
+            let cleanup = cs.delete_manifest("db", "bless-oci-img").await.map_err(|e| e.to_string());
+            settle(outcome, cleanup, Leak::ScratchManifest, "img")
+        }
+        assert!(run(&cs, &data).await.is_err(), "the base is published but the scratch manifest stays: the bless fails");
+        assert!(cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest is still there");
+        fail.heal();
+        run(&cs, &data).await.expect("the rerun publishes the same content (AlreadyThere) and removes the scratch manifest");
+        assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "no scratch manifest is left");
     }
 }

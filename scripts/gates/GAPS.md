@@ -92,3 +92,16 @@ Legend for ends: S = success, F = failure after a partial write, L = write error
 7. C2: 7 mutants with no red test; 16 more with no glidefs forward.
 8. A18/A19: local tmp files not in the purge list or any boot sweep.
 9. A7/A8: bases and their sidecars have no deleter at all (decide: immortal by design or a gap).
+
+## GFSB-1: gc.rs effect sites read, guard outside the gate's text check
+
+Read 12-11 (PR #211). Each is a `gap GFSB-1` row in `sites.tsv` because the gate's guard test (a kernel call plus a lock/CAS/fence name in the same fn) cannot see the guard; none is an open bug. Dropping a row needs the guard moved into the fn that acts.
+
+| fn | guard (where it actually is) |
+|---|---|
+| `abandon_bless_markers` (3 deletes) | operator-run, the operator asserts no bless or collector runs; deletes the named base's pending markers, every layer claim in the db (layer-claims has no per-base key), and the base's blob and pack markers; errors returned, rerun idempotent |
+| `acquire_lease` (put) | conditional PUT (`PutMode::Create` / `Update` with the read etag); a lost race retries, 16 tries (bound row GAPS:B7), then bails |
+| `delete_index_entry` | S3 `DeleteObject` with `If-Match` on the etag the sweep read (`S3Delete::delete_if_match`); no conditional DELETE returns Err and the entry is left |
+| `delete_layer_subtree` | called only after `gc_liveness::delete_decision == Delete` in `reconcile_layers`; NotFound is a delete done, any other error aborts the pass and the rerun lists what is left |
+| `head_then_delete` | `cfg(test)` only (an in-memory store has no concurrent writer); compiled out of the binary |
+| `GcState::save` | temp file in the state's own directory, `sync_all`, atomic persist, directory fsync; every error returned |

@@ -290,11 +290,8 @@ impl UblkServer {
     /// daemon vanishes, courtesy of `UBLK_F_USER_RECOVERY`), this call
     /// recovers that device in place instead of trying to add a new
     /// one. Without this, `UBLK_CMD_ADD_DEV` would fail with `-EEXIST`
-    /// (the requested dev_id is taken), and our libublk ctrl-cmd retry
-    /// would then re-issue the request with the legacy opcode, which
-    /// returns `-EOPNOTSUPP` on kernels built without
-    /// `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES` (default off on Ubuntu 24.04
-    /// CI runners and any 6.8+ distro kernel).
+    /// (the requested dev_id is taken); `add_device` then adds at any id, once
+    /// (`ublk_ctrl_kernel::add_id_after`), and the other device keeps serving.
     ///
     /// Production flow already calls [`Self::recover_quiesced_devices`]
     /// at startup before `add_device`, so this branch is a defensive

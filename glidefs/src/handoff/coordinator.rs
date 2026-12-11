@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::block::handler::BlockHandler;
 use crate::block::router::{ExportRouter, RouterError};
@@ -204,8 +204,24 @@ impl HandoffCoordinator {
         let failed: Vec<String> = stream::iter(to_warm)
             .map(|snap| async move {
                 let attach = async {
-                    let config = router.resolve_export(&snap.name).await.ok()??;
-                    router.create_export(config, snap.readonly, None, None).await.ok()
+                    let config = match router.resolve_export(&snap.name).await {
+                        Ok(Some(config)) => config,
+                        Ok(None) => {
+                            warn!(export = %snap.name, "handoff: the export the predecessor gained has no definition");
+                            return None;
+                        }
+                        Err(e) => {
+                            warn!(export = %snap.name, error = %e, "handoff: could not read the definition of an export the predecessor gained");
+                            return None;
+                        }
+                    };
+                    match router.create_export(config, snap.readonly, None, None).await {
+                        Ok(()) => Some(()),
+                        Err(e) => {
+                            warn!(export = %snap.name, error = %e, "handoff: could not attach an export the predecessor gained");
+                            None
+                        }
+                    }
                 };
                 attach.await.is_none().then(|| snap.name.clone())
             })

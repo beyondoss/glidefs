@@ -260,10 +260,21 @@ pub struct BlockHandler {
     /// between unrelated blocks are rare.
     block_write_locks: Box<[tokio::sync::Mutex<()>]>,
 
+    /// How long `zc_prepare_write` waits for a sibling's promote slot before it fails the write (`backfill_kernel::ZC_SLOT_WAIT_DEADLINE_MS`).
+    zc_slot_wait_deadline_ms: u64,
+
     /// Test-only: sync points for deterministic interleaving tests.
     #[cfg(feature = "test-utils")]
     backfill_sync: Option<Arc<BackfillSyncPoints>>,
+
+    /// Test-only: runs in `zc_prepare_write`'s gap between the backfill and the rotation gate (what a flush that completes there does).
+    #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+    zc_gap_hook: Option<ZcGapHook>,
 }
+
+/// Test-only: the attempt number (0 for the first), awaited in `zc_prepare_write`'s backfill-to-gate gap.
+#[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+pub type ZcGapHook = Arc<dyn Fn(u32) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// Number of shards for per-block write serialization. Power of two so the
 /// shard index is a cheap mask. Far larger than any realistic ublk queue count,
@@ -314,9 +325,26 @@ impl BlockHandler {
             block_write_locks: (0..WRITE_LOCK_SHARDS)
                 .map(|_| tokio::sync::Mutex::new(()))
                 .collect(),
+            zc_slot_wait_deadline_ms: glidefs_kernels::backfill_kernel::ZC_SLOT_WAIT_DEADLINE_MS,
             #[cfg(feature = "test-utils")]
             backfill_sync: None,
+            #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+            zc_gap_hook: None,
         }
+    }
+
+    /// Test-only: a shorter slot-wait deadline.
+    #[cfg(feature = "test-utils")]
+    pub fn with_zc_slot_wait_deadline_ms(mut self, ms: u64) -> Self {
+        self.zc_slot_wait_deadline_ms = ms;
+        self
+    }
+
+    /// Test-only: run `hook` in `zc_prepare_write`'s backfill-to-gate gap, each attempt.
+    #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+    pub fn with_zc_gap_hook(mut self, hook: ZcGapHook) -> Self {
+        self.zc_gap_hook = Some(hook);
+        self
     }
 
     /// Attach a read-fault recorder. Used ONLY by the disposable boot-fault
@@ -1627,57 +1655,87 @@ impl BlockHandler {
         length: u64,
         fua: bool,
     ) -> CommandResult<ZcWriteHold> {
-        // Bounded: a retry only happens when a flush eviction actually raced
-        // this write. A handful absorbs even pathological flush churn; the cap
-        // prevents an unbounded spin if something is wedged — we'd rather fail
-        // the IO loudly (-EIO) than hang the queue.
-        use glidefs_kernels::attempts::{bound, next_try, Next, Site};
-        // The bound is the kernel's (`attempts::Site::ZcBackfill`), and is a loud EIO at the end.
-        let mut raced = 0u32;
+        use glidefs_kernels::attempts::{bound, next_try, zc_refused_next, Next, Site};
+        use glidefs_kernels::backfill_kernel::{slot_wait, SlotWait};
+        // The blocks the write covers pin against eviction from before the first state read to the return (the gate held by the returned hold
+        // keeps the flusher out after that), so each block is refused at most once, by an eviction or by a sibling's held slot: the refusal loop
+        // below is bounded by the range (`attempts::zc_refused_next`, one ranking over the sum of both counts), the slot wait by its deadline
+        // (`backfill_kernel::slot_wait`), and the handoff retry by `Site::ZcBackfill`. Each bound ends in a loud EIO that drops the pin.
+        let _pin = self.cache.zc_pin(offset, length);
+        let block_size = self.cache.block_size() as u64;
+        let blocks = u32::try_from(if length == 0 { 1 } else { (offset + length - 1) / block_size - offset / block_size + 1 }).unwrap_or(u32::MAX);
+        let mut cut = 0u32;
+        let (mut held, mut evicted) = (0u32, 0u32);
+        // Time spent in slot waits so far, across refusals: the deadline is the write's, not each wait's.
+        let mut slot_waited = std::time::Duration::ZERO;
         loop {
-            let attempt = raced;
+            let attempt = cut + held + evicted;
             // Held (not failed) while the handoff gate is frozen or cut; see `cut_for_handoff` for the re-check under the rotation gate below.
             // Order: handoff gate first, then claims, so a frozen volume never takes a claim.
             self.gate.wait_admits().await;
             let claims = self.pre_write(offset, length, fua).await?;
+            #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+            if let Some(hook) = &self.zc_gap_hook {
+                hook(attempt).await;
+            }
             let gate = self.zc_inflight_enter();
             // Under the rotation gate just taken (see `cut_for_handoff`): a write the handoff gate refuses never reaches the kernel.
             if !self.gate.admits() {
                 drop(gate);
-                raced += 1;
-                if next_try(Site::ZcBackfill, raced, true) == Next::GiveUp {
-                    break;
+                cut += 1;
+                if next_try(Site::ZcBackfill, cut, true) == Next::GiveUp {
+                    tracing::error!(offset, length, retries = bound(Site::ZcBackfill), "ZC write: gave up after repeated handoff cuts");
+                    return Err(CommandError::IoError);
                 }
                 continue;
             }
             match self.zc_promote_for_write_with(&gate, offset, length) {
                 Ok(promoted) => return Ok(ZcWriteHold::new(claims, gate, promoted)),
                 Err(CommandError::BlockEvicted) => {
-                    // A flush evicted a block in the backfill→gate gap. Drop
-                    // the gate (so rotation can proceed) and re-backfill.
+                    // Drop the gate (so rotation can proceed) and our CLEANs (they invalidate a sibling's materialization token, but its slot
+                    // stays held), then classify the refusal: a held slot is a sibling's fetch in flight, anything else a flush eviction before
+                    // the pin was seen (or a stranded block).
                     drop(gate);
-                    tracing::debug!(
-                        offset,
-                        length,
-                        attempt,
-                        "ZC write: block evicted in backfill→gate gap; re-backfilling"
-                    );
-                    raced += 1;
-                    if next_try(Site::ZcBackfill, raced, true) == Next::GiveUp {
-                        break;
+                    drop(claims);
+                    let was_held = self.cache.zc_range_slot_held(offset, length);
+                    self.metrics.record_zc_refused(was_held);
+                    if was_held { held += 1 } else { evicted += 1 }
+                    tracing::debug!(offset, length, attempt, was_held, held, evicted, "ZC write: promote refused in backfill→gate gap; re-backfilling");
+                    if zc_refused_next(held, evicted, blocks) == Next::GiveUp {
+                        self.metrics.record_zc_prepare_gave_up();
+                        tracing::error!(offset, length, blocks, held, evicted, "ZC write: gave up, refused more often than its range allows despite its pin");
+                        return Err(CommandError::IoError);
                     }
+                    // Wait the held slot out before retrying (a retry before it ends is refused again), or fail at the deadline.
+                    let wait_start = std::time::Instant::now();
+                    loop {
+                        // Registered before the check, so a release between the check and the wait is not lost.
+                        let released = self.cache.zc_slot_released().notified();
+                        tokio::pin!(released);
+                        released.as_mut().enable();
+                        let waited_ms = u64::try_from((slot_waited + wait_start.elapsed()).as_millis()).unwrap_or(u64::MAX);
+                        match slot_wait(self.cache.zc_range_slot_held(offset, length), waited_ms, self.zc_slot_wait_deadline_ms) {
+                            SlotWait::Go => break,
+                            SlotWait::TimedOut => {
+                                self.metrics.record_zc_slot_wait_timeout();
+                                tracing::error!(offset, length, waited_ms, "ZC write: a sibling's promote slot was still held at the wait's deadline; failing the write");
+                                return Err(CommandError::IoError);
+                            }
+                            SlotWait::Again => {
+                                let left = std::time::Duration::from_millis(self.zc_slot_wait_deadline_ms.saturating_sub(waited_ms));
+                                // A release or the rest of the deadline: either way look again (the verdict above ends the wait).
+                                match tokio::time::timeout(left, released).await {
+                                    Ok(()) | Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    slot_waited += wait_start.elapsed();
                     continue;
                 }
                 Err(e) => return Err(e),
             }
         }
-        tracing::error!(
-            offset,
-            length,
-            retries = bound(Site::ZcBackfill),
-            "ZC write: gave up after repeated flush-eviction races during backfill"
-        );
-        Err(CommandError::IoError)
     }
 
     /// Phase 2 of ublk zero-copy write: metadata commit for kernel-completed
@@ -1974,6 +2032,188 @@ pub(crate) mod tests {
             handler.commit_after_zc_write_with(&gate, landed, 0, 4096, true),
             Err(CommandError::IoError)
         ));
+    }
+
+    /// A zero-copy write the guest issued lands: a flush that runs a whole cycle (rotate, upload, manifest, eviction) in EVERY backfill-to-gate
+    /// gap does not take the block the write is preparing. Before the pin, each attempt's backfill left the block DIRTY and the flush evicted it
+    /// before the gate: `BlockEvicted` 16 times, then EIO ("gave up after repeated flush-eviction races").
+    /// Red under `mut_zc1_evict_ignores_pin` (the flusher evicts the pinned block: EIO), and `mut_zc2_evict_retry_off_by_one` is red in the kernel.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zc_prepare_write_never_loses_to_the_flusher() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+
+        let flushes = Arc::new(AtomicU64::new(0));
+        let hook: ZcGapHook = {
+            let (cache, cs, pic, vm, flushes) = (Arc::clone(&cache), Arc::clone(&content_store), Arc::clone(&pack_index_cache), Arc::clone(&volume_manifest), Arc::clone(&flushes));
+            Arc::new(move |_attempt| {
+                let (cache, cs, pic, vm, flushes) = (Arc::clone(&cache), Arc::clone(&cs), Arc::clone(&pic), Arc::clone(&vm), Arc::clone(&flushes));
+                Box::pin(async move {
+                    cache.flush_to_s3(&cs, &pic, &vm).await.expect("the gap flush");
+                    flushes.fetch_add(1, Ordering::Relaxed);
+                })
+            })
+        };
+        let handler = BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            clean_cache,
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            1024 * 1024,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        )
+        .with_zc_gap_hook(hook);
+
+        // Block 0 lives only in the store: written, flushed, evicted.
+        handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert_eq!(cache.block_state(0), crate::block::block_map::SparseBlockState::NOT_PRESENT);
+
+        // A sub-block zero-copy write: its backfill must fetch the rest of the block, and a flush runs in the gap after it.
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(60), handler.zc_prepare_write(512, 512, false))
+            .await
+            .expect("zc_prepare_write hung")
+            .expect("the guest's write failed against our own flusher");
+        assert!(flushes.load(Ordering::Relaxed) >= 1, "the gap flush never ran: the test did not exercise the race");
+        // The kernel's WRITE_FIXED, then the commit.
+        hold.gate().write_all_at(&[0xBBu8; 512], 512).unwrap();
+        let landed = hold.landed().unwrap();
+        handler.commit_after_zc_write_with(hold.gate(), landed, 512, 512, false).unwrap();
+        drop(hold);
+
+        let got = handler.read(0, 4096).await.unwrap();
+        assert!(got[..512].iter().all(|&b| b == 0xAA), "the block's head was lost");
+        assert!(got[512..1024].iter().all(|&b| b == 0xBB), "the write did not land");
+        assert!(got[1024..].iter().all(|&b| b == 0xAA), "the block's tail was lost");
+        assert_eq!(handler.metrics.zc_prepare_gave_up.load(Ordering::Relaxed), 0);
+    }
+
+    /// The pin is released when the write's future is dropped mid-prepare (a cancelled or timed-out request): the blocks it pinned evict at the next
+    /// flush. `ZcPin` is a drop guard held by `zc_prepare_write`'s frame, so every exit (return, `?`, drop, unwind) releases it.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_zc_prepare_releases_its_pin() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new(Arc::new(InMemory::new()), "test"));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        // The gap never ends: the write is parked there, pinned, until its future is dropped.
+        let hook: ZcGapHook = Arc::new(|_| Box::pin(std::future::pending()));
+        let handler = BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)) as Arc<dyn BlockCache>,
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            1024 * 1024,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        )
+        .with_zc_gap_hook(hook);
+        handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
+
+        let parked = tokio::time::timeout(std::time::Duration::from_millis(200), handler.zc_prepare_write(512, 512, false)).await;
+        assert!(parked.is_err(), "the write was meant to stay parked in the gap");
+        // Dropped: a flush now evicts block 0 (it would stay SYNCING if the pin leaked).
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert_eq!(cache.block_state(0), crate::block::block_map::SparseBlockState::NOT_PRESENT, "the pin outlived its dropped write");
+    }
+
+    /// A handler whose gap hook parks `guard` (a sibling's promote slot on block 1) on the first attempt.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn slot_held_handler(deadline_ms: u64) -> (BlockHandler, Arc<WriteCache<crate::block::state::Active>>, Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>>, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new(Arc::new(InMemory::new()), "test"));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        let slot: Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>> = Arc::new(parking_lot::Mutex::new(None));
+        let hook: ZcGapHook = {
+            let (cache, slot) = (Arc::clone(&cache), Arc::clone(&slot));
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            Arc::new(move |attempt| {
+                if attempt == 0 && armed.swap(false, Ordering::SeqCst) {
+                    *slot.lock() = cache.hold_promote_slot_for_test(1);
+                }
+                Box::pin(async {})
+            })
+        };
+        let handler = BlockHandler::new(
+            Arc::clone(&cache),
+            content_store,
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)) as Arc<dyn BlockCache>,
+            pack_index_cache,
+            volume_manifest,
+            1024 * 1024,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        )
+        .with_zc_gap_hook(hook)
+        .with_zc_slot_wait_deadline_ms(deadline_ms);
+        (handler, cache, slot, temp_dir)
+    }
+
+    /// A sibling's promote slot held over the write's block refuses its promote; the write waits the slot out (woken by the release, not a spin) and
+    /// then proceeds. Red under `mut_zc3_slot_wait_proceeds` (the retries are spent against the held slot: EIO).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zc_write_waits_out_a_sibling_slot_then_proceeds() {
+        let (handler, _cache, slot, _t) = slot_held_handler(10_000).await;
+        let release = Arc::clone(&slot);
+        let start = std::time::Instant::now();
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(release.lock().take());
+        });
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false))
+            .await
+            .expect("hung")
+            .expect("the write must proceed once the sibling's slot is released");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(250), "the write did not wait for the slot");
+        drop(hold);
+        dropper.await.unwrap();
+        let m = handler.metrics.snapshot();
+        assert_eq!((m.zc_refused_held, m.zc_refused_evicted, m.zc_prepare_gave_up, m.zc_slot_wait_timeouts), (1, 0, 0, 0));
+    }
+
+    /// A slot held past the deadline fails the write with EIO, counted and logged, and the pin is released (the next write proceeds once the slot is
+    /// gone). Red under `mut_zc4_slot_wait_ignores_deadline` (the write hangs: the outer timeout fails the test).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zc_write_held_past_the_slot_deadline_fails_eio() {
+        let (handler, cache, slot, _t) = slot_held_handler(300).await;
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false)).await.expect("the wait ignored its deadline");
+        assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
+        assert_eq!(handler.metrics.snapshot().zc_slot_wait_timeouts, 1);
+        // The failed write released its pin; with the slot gone the next write goes through.
+        drop(slot.lock().take());
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false)).await.expect("hung").expect("the next write must proceed");
+        drop(hold);
+        assert!(!cache.zc_range_slot_held(4096, 4096));
     }
 
     /// Red under `mut_x6_shard_out_of_range`: a block past the lock array's length locks a shard of the array (and a range locks each of its shards once).

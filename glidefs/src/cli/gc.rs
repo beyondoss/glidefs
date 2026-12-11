@@ -611,7 +611,7 @@ async fn reconcile_layers(
     dry_run: bool,
 ) -> Result<(GcStateDelta, GcStats)> {
     let lease_key = format!("{}/gc.layers.lease", db_path.trim_end_matches('/'));
-    let token = if dry_run { 0 } else { acquire_lease(object_store, &lease_key).await? };
+    let fence_token = if dry_run { 0 } else { acquire_lease(object_store, &lease_key).await? };
     let live = collect_referenced_layers(object_store, db_path).await?;
     let present = list_layer_digests(object_store, db_path).await?;
 
@@ -650,8 +650,8 @@ async fn reconcile_layers(
             // Claim (own key), list the pending-publish markers, read the descriptors again, and only then delete: a bless that reused
             // the layer after our first read has its marker down (and lists the claims after it); one that wrote its descriptor and
             // removed its marker before our listing is seen by the second read (`gc_liveness::delete_decision`, the pack path's own).
-            let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest, token));
-            let own_claim = match object_store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await {
+            let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest, fence_token));
+            let own_claim = match object_store.put(&claim_path, object_store::PutPayload::from(fence_token.to_string())).await {
                 Ok(_) => true,
                 Err(e) => {
                     stats.claims_failed += 1;
@@ -670,8 +670,8 @@ async fn reconcile_layers(
                 delta.deleted_layers.push(digest.clone());
             }
             // Only the owner removes a claim.
-            if own_claim && gc_liveness::claim_removable(token, token, false) {
-                if !remove_own_claim(object_store, &claim_path).await {
+            if own_claim && gc_liveness::claim_removable(fence_token, fence_token, false) {
+                if !remove_own_claim(object_store, &claim_path, fence_token).await {
                     if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
                         stats.claims_undeleted += 1;
                     }
@@ -759,8 +759,14 @@ async fn delete_layer_subtree(
 /// Remove the collector's own claim at `path`: a failed delete is tried again up to `attempts::Site::ClaimRelease` times (only this pass's
 /// token may remove it, so no later pass can). `false` after the last failure: the caller counts it (`claims_undeleted`) and the claim stays
 /// until an operator's abandon. NotFound is a delete already done.
-async fn remove_own_claim(store: &Arc<dyn object_store::ObjectStore>, path: &ObjectPath) -> bool {
+async fn remove_own_claim(store: &Arc<dyn object_store::ObjectStore>, path: &ObjectPath, token: u64) -> bool {
     use glidefs_kernels::attempts::{next_try, Next, Site};
+    // Only the owner's token removes a claim (`claim_removable`), and a claim key ends in its owner's token.
+    let expected_suffix = format!("/{token}");
+    if !path.as_ref().ends_with(&expected_suffix) || !gc_liveness::claim_removable(token, token, false) {
+        warn!(key = %path, token, "refused to remove a claim that is not this collector's own");
+        return false;
+    }
     let mut failed = 0u32;
     loop {
         match store.delete(path).await {
@@ -1083,11 +1089,11 @@ async fn reconcile_oci_blobs(
     }
 
     // Claim (own key), list the markers, read the manifests again, and only then delete (`gc_liveness::delete_decision`).
-    let token = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/'))).await?;
+    let fence_token = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/'))).await?;
     let mut claimed: Vec<(String, bool, bool)> = Vec::new();
     for hex in to_claim {
-        let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
-        let own_claim = match store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await {
+        let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, fence_token));
+        let own_claim = match store.put(&claim_path, object_store::PutPayload::from(fence_token.to_string())).await {
             Ok(_) => true,
             Err(e) => {
                 stats.claims_failed += 1;
@@ -1102,7 +1108,7 @@ async fn reconcile_oci_blobs(
     let (second, complete2) = blob_pool::scan_manifests(store, &oci_base).await;
     for (hex, own_claim, blocking) in claimed {
         let named_now = blob_named(&second, hex.as_bytes());
-        let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
+        let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, fence_token));
         let deleted = if blob_delete(own_claim, blocking, named_now, complete2) == FinalAction::Delete {
             match store.delete(&ObjectPath::from(blob_pool::blob_key(&oci_base, &hex))).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
@@ -1120,8 +1126,8 @@ async fn reconcile_oci_blobs(
             delta.deleted_layers.push(state_key(&hex));
         }
         // Only the owner removes a claim.
-        if own_claim && gc_liveness::claim_removable(token, token, false) {
-            if !remove_own_claim(store, &claim_path).await {
+        if own_claim && gc_liveness::claim_removable(fence_token, fence_token, false) {
+            if !remove_own_claim(store, &claim_path, fence_token).await {
                 if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
                     stats.claims_undeleted += 1;
                 }
@@ -1143,9 +1149,9 @@ async fn reconcile_chunk_packs(
     let mut delta = GcStateDelta::default();
     let pass_start = Utc::now();
     let lease_key = format!("{}/gc.lease", content_store.base_path());
-    // This collector's token (unique per pass): its claim keys carry it. Safety does not read the lease: collectors never contend and
+    // This collector's fence_token (unique per pass): its claim keys carry it. Safety does not read the lease: collectors never contend and
     // never remove each other's claims, so any number of them may run at once; the lease only makes tokens unique.
-    let token = if dry_run { 0 } else { acquire_lease(content_store.object_store(), &lease_key).await? };
+    let fence_token = if dry_run { 0 } else { acquire_lease(content_store.object_store(), &lease_key).await? };
 
     // The listing: every pack with when its object was written, the claims of earlier passes, and the markers standing.
     let mut packs: HashMap<(u32, PackId), ListedPack> = HashMap::new();
@@ -1249,7 +1255,7 @@ async fn reconcile_chunk_packs(
     let mut claimed: Vec<((u32, PackId), bool, bool)> = Vec::new();
     for &(chunk_idx, pack_id) in &to_claim {
         // The collector's own claim key: no other collector's claim stops it, none of its own is ever removed by another.
-        let own_claim = match content_store.claim_pack(chunk_idx, pack_id, token).await {
+        let own_claim = match content_store.claim_pack(chunk_idx, pack_id, fence_token).await {
             Ok(()) => true,
             Err(e) => {
                 stats.claims_failed += 1;
@@ -1296,7 +1302,7 @@ async fn reconcile_chunk_packs(
             // After the delete (or on release): the collector drops its own claim, and only that one. A claim another collector left
             // (crashed, slow) stays: it retires the key for writers and blocks no collector.
             if own_claim {
-                content_store.clear_own_claim(chunk_idx, pack_id, token).await?;
+                content_store.clear_own_claim(chunk_idx, pack_id, fence_token).await?;
             }
             Ok(decision == FinalAction::Delete)
         }
@@ -2963,11 +2969,11 @@ mod tests {
         let path = ObjectPath::from("test/layer-claims/aa/7");
         s3.put(&path, vec![1u8].into()).await.unwrap();
         faulty.flaky_delete.lock().unwrap().push(("layer-claims".into(), 2));
-        assert!(remove_own_claim(&s3, &path).await, "two failures are retried");
+        assert!(remove_own_claim(&s3, &path, 7).await, "two failures are retried");
         assert!(s3.head(&path).await.is_err(), "and the claim is gone");
         s3.put(&path, vec![1u8].into()).await.unwrap();
         faulty.fail_delete.lock().unwrap().push("layer-claims".into());
-        assert!(!remove_own_claim(&s3, &path).await, "a delete that never works gives up after the bound");
+        assert!(!remove_own_claim(&s3, &path, 7).await, "a delete that never works gives up after the bound");
         assert!(s3.head(&path).await.is_ok());
     }
 

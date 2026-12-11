@@ -219,7 +219,7 @@ impl WriteCache<Initializing> {
         let block_size = config.block_size;
         let (zbb, zbh) = shared_zero_block(block_size);
         // Read the boundary before the file is opened for writing (a crash recovery needs the previous run's value).
-        let marker_boundary = Self::read_rotation_boundary(&config);
+        let marker_boundary = Self::read_rotation_boundary(&config)?;
         let rotation_file = Self::open_rotation_file(&config)?;
 
         // Crash recovery: if a flushing file exists, we crashed mid-flush.
@@ -381,6 +381,7 @@ impl WriteCache<Initializing> {
             state_map,
             promote_claim: super::inner::PromoteClaimBitmap::new(),
             clean_owners: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            zc_pins: parking_lot::Mutex::new(std::collections::HashMap::new()),
             next_owner: AtomicU64::new(1),
             num_blocks,
             dirty_block_count: AtomicU64::new(counts.dirty),
@@ -486,10 +487,15 @@ impl WriteCache<Initializing> {
         }
     }
 
-    /// The rotation marker's boundary, if the file holds one.
-    fn read_rotation_boundary(config: &WriteCacheConfig) -> Option<u64> {
-        let bytes = std::fs::read(config.rotation_path()).ok()?;
-        Some(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?))
+    /// The rotation marker's boundary, if the file holds one. No file, or one shorter than a boundary (created empty and not yet written),
+    /// holds none; a file that cannot be read is an error, never "no marker" (recovery would then run without the previous run's boundary).
+    fn read_rotation_boundary(config: &WriteCacheConfig) -> Result<Option<u64>, CacheError> {
+        let bytes = match std::fs::read(config.rotation_path()) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(bytes.first_chunk::<8>().map(|b| u64::from_le_bytes(*b)))
     }
 
     /// Open (creating, with the directory synced) the rotation marker file.
@@ -497,8 +503,9 @@ impl WriteCache<Initializing> {
         let path = config.rotation_path();
         let existed = path.exists();
         let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        if !existed && let Ok(d) = std::fs::File::open(&config.cache_dir) {
-            let _ = d.sync_all();
+        if !existed {
+            // The marker's directory entry is durable before it is trusted: an unsynced one is lost with the crash that needs it.
+            std::fs::File::open(&config.cache_dir)?.sync_all()?;
         }
         Ok(f)
     }
@@ -588,6 +595,7 @@ impl WriteCache<Initializing> {
             state_map,
             promote_claim: super::inner::PromoteClaimBitmap::new(),
             clean_owners: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            zc_pins: parking_lot::Mutex::new(std::collections::HashMap::new()),
             next_owner: AtomicU64::new(1),
             num_blocks,
             dirty_block_count: AtomicU64::new(0),
@@ -663,4 +671,29 @@ impl WriteCache<Initializing> {
         })
     }
 
+}
+
+#[cfg(test)]
+mod failloud_tests {
+    use super::*;
+
+    fn config(dir: &std::path::Path) -> WriteCacheConfig {
+        WriteCacheConfig { cache_dir: dir.to_path_buf(), device_name: "rot".to_string(), device_size: 1024 * 1024, block_size: 4096 }
+    }
+
+    /// No marker, and an empty one, hold no boundary; a marker that cannot be read is an error, never "no marker": recovery would then run
+    /// without the previous run's boundary.
+    #[test]
+    fn an_unreadable_rotation_marker_is_an_error_not_an_absent_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let c = config(dir.path());
+        assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), None, "no file");
+        std::fs::write(c.rotation_path(), b"").unwrap();
+        assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), None, "created empty, not yet written");
+        std::fs::write(c.rotation_path(), 7u64.to_le_bytes()).unwrap();
+        assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), Some(7));
+        std::fs::remove_file(c.rotation_path()).unwrap();
+        std::fs::create_dir(c.rotation_path()).unwrap(); // reading a directory: EISDIR, a read that fails
+        assert!(WriteCache::<Initializing>::read_rotation_boundary(&c).is_err(), "an unreadable marker is not an absent one");
+    }
 }
