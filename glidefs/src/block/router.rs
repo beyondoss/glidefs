@@ -53,6 +53,19 @@ const UBLK_DEVICE_MAP_FILE: &str = "ublk_devices.json";
 const NBD_DEVICE_MAP_FILE: &str = "nbd_devices.json";
 
 
+/// How long a fork may use an image-index entry it (or an earlier fork) read, for an entry that names a base (`bases/{name}`). A base is
+/// published once under its name and never deleted (ARCHITECTURE.md, "Bases are never deleted"), so its entry resolves to the same manifest;
+/// an entry that names anything else (a tag, which a later tag or a purge replaces or removes) is read every time. The fork's HEAD of the
+/// source manifest still runs on every create (`fork_source_verdict`).
+const IMAGE_ENTRY_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a fork may use a boot-set sidecar read by an earlier fork of the same base version. The sidecar only chooses which blocks the
+/// boot prefetch warms (the lazy tail faults on demand), so a profile that lands inside the window costs the forks in it a cold start, nothing more.
+const BOOT_SET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Entries each small-read cache holds (one per base).
+const SMALL_READ_CACHE_ENTRIES: usize = 256;
+
 /// Encodes a base-manifest key for the foyer manifest cache.
 fn base_manifest_cache_key(s3_prefix: &str, manifest_name: &str) -> String {
     format!("b:{s3_prefix}:{manifest_name}")
@@ -708,6 +721,10 @@ pub struct ExportRouter {
 
     /// Forks that found their cached source stale at the recheck and retried against the store (`glidefs_fork_stale_cache_retries_total`).
     fork_stale_cache_retries: AtomicU64,
+    /// Image-index entries of bases (`bases/{name}` manifests), read once per `IMAGE_ENTRY_TTL` rather than once per fork.
+    image_entries: crate::block::ttl_cache::TtlCache<ImageEntry>,
+    /// Boot-set sidecars (`None` = the base has none), read once per `BOOT_SET_TTL` per base version rather than once per fork.
+    boot_sets: Arc<crate::block::ttl_cache::TtlCache<Option<Arc<Vec<u8>>>>>,
     /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
@@ -1079,6 +1096,8 @@ impl ExportRouter {
             flush_semaphore,
             ssd_utilization: Arc::new(AtomicU64::new(0f64.to_bits())),
             fork_stale_cache_retries: AtomicU64::new(0),
+            image_entries: crate::block::ttl_cache::TtlCache::new(IMAGE_ENTRY_TTL, SMALL_READ_CACHE_ENTRIES),
+            boot_sets: Arc::new(crate::block::ttl_cache::TtlCache::new(BOOT_SET_TTL, SMALL_READ_CACHE_ENTRIES)),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-utils"))]
@@ -1663,10 +1682,19 @@ impl ExportRouter {
         match from {
             FromRef::Blank => Ok(ResolvedSource::blank()),
             FromRef::Image(name) => {
-                let entry = self
-                    .load_image_entry(name)
-                    .await?
-                    .ok_or_else(|| RouterError::SourceNotFound(format!("image:{name}")))?;
+                let entry = match self.image_entries.get(name) {
+                    Some(entry) => entry,
+                    None => {
+                        let entry = self
+                            .load_image_entry(name)
+                            .await?
+                            .ok_or_else(|| RouterError::SourceNotFound(format!("image:{name}")))?;
+                        if entry.manifest.starts_with("bases/") {
+                            self.image_entries.put(name.clone(), entry.clone());
+                        }
+                        entry
+                    }
+                };
                 Ok(ResolvedSource {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.manifest),
@@ -2082,6 +2110,16 @@ impl ExportRouter {
         }
     }
 
+    /// Boot-set sidecar lookups, and those the cache answered (`glidefs_small_read_cache_*`).
+    pub fn boot_set_lookups(&self) -> (u64, u64) {
+        (self.boot_sets.lookups(), self.boot_sets.hits())
+    }
+
+    /// Image-index entry lookups by forks, and those the cache answered.
+    pub fn image_entry_lookups(&self) -> (u64, u64) {
+        (self.image_entries.lookups(), self.image_entries.hits())
+    }
+
     /// Child manifests still owed a delete (`glidefs_owed_fork_children`).
     pub fn owed_fork_children(&self) -> usize {
         self.owed_fork_children.lock().len()
@@ -2233,6 +2271,8 @@ impl ExportRouter {
         let t_create_inner = Instant::now();
         let mut t_manifest_fetch_ms: u128 = 0;
         let mut manifest_cache_hit: Option<bool> = None;
+        // The version of the source manifest a fork read (the boot-set cache's key).
+        let mut fork_source_version: Option<String> = None;
         let mut t_cache_init_ms: u128 = 0;
 
         let (cache, volume_manifest) = if let Some(manifest_name) = manifest_name {
@@ -2323,6 +2363,7 @@ impl ExportRouter {
             };
             // What the fork read, for its recheck after the child manifest is PUT.
             let source_version = source.version().map(str::to_owned);
+            fork_source_version = source_version.clone();
             let fork_vm = fork_manifest(source);
             t_manifest_fetch_ms = t_manifest.elapsed().as_millis();
 
@@ -2571,6 +2612,9 @@ impl ExportRouter {
             let prefetch_len = volume_manifest.read().prefetch_len;
             // The base name for the `.boot-set` sidecar (strip the bless prefix).
             let boot_set_name = mname.strip_prefix("bases/").unwrap_or(mname).to_string();
+            // The sidecar is cached per base version: the key carries the source manifest's version, so a replaced base reads its own.
+            let boot_set_key = format!("{s3_prefix}/{boot_set_name}@{}", fork_source_version.as_deref().unwrap_or(""));
+            let boot_sets = Arc::clone(&self.boot_sets);
             // The manifest's REAL chunk indices (NOT block indices — see
             // volume_manifest::block_index_is_not_chunk_index).
             let chunk_indices: Vec<u64> =
@@ -2585,12 +2629,19 @@ impl ExportRouter {
                 // including EROFS once its exact blocks are captured at bless. Fall
                 // back to the contiguous `[0, prefetch_len)` range warm for EROFS
                 // bases that carry only the reorder hint (no captured block list).
-                let boot_set = match cs.get_boot_set(&boot_set_name).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!("failed to fetch boot set: {e}");
-                        None
-                    }
+                let boot_set = match boot_sets.get(&boot_set_key) {
+                    Some(cached) => cached,
+                    None => match cs.get_boot_set(&boot_set_name).await {
+                        Ok(d) => {
+                            let d = d.map(Arc::new);
+                            boot_sets.put(boot_set_key, d.clone());
+                            d
+                        }
+                        Err(e) => {
+                            warn!("failed to fetch boot set: {e}");
+                            None
+                        }
+                    },
                 };
                 if let Some(data) = boot_set {
                     match crate::block::manifest::deserialize_block_list(&data) {

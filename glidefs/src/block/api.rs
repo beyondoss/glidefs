@@ -1658,6 +1658,14 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_stale_cache_retries_total Forks that found their cached source manifest stale at the recheck and retried against the store");
                 let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
                 let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
+                let (bl, bh) = router.boot_set_lookups();
+                let (il, ih) = router.image_entry_lookups();
+                let _ = writeln!(output, "# HELP glidefs_small_read_cache_lookups_total Forks' reads of a base's boot-set sidecar or image-index entry, by object and result (hit = served without a store request)");
+                let _ = writeln!(output, "# TYPE glidefs_small_read_cache_lookups_total counter");
+                let _ = writeln!(output, "glidefs_small_read_cache_lookups_total{{object=\"boot_set\",result=\"hit\"}} {bh}");
+                let _ = writeln!(output, "glidefs_small_read_cache_lookups_total{{object=\"boot_set\",result=\"miss\"}} {}", bl - bh);
+                let _ = writeln!(output, "glidefs_small_read_cache_lookups_total{{object=\"image_entry\",result=\"hit\"}} {ih}");
+                let _ = writeln!(output, "glidefs_small_read_cache_lookups_total{{object=\"image_entry\",result=\"miss\"}} {}", il - ih);
                 let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_failures_total Failed steps of a failed create's unwind: its manifest may remain in the store until the purge of the name (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_failures_total counter");
                 let _ = writeln!(output, "glidefs_unsaved_unwind_failures_total {}", router.unsaved_unwind_failures());
@@ -4403,6 +4411,57 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         eprintln!("== TOKENED PURGE requests ==\n{}", store.table());
         eprintln!("TOKENED PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+    }
+
+    /// A fleet sandbox's create and delete (a tokened fork of a promoted base, then its tokened purge) costs 11 store requests in steady state,
+    /// where it cost 13 (the first fork of a base, with its base manifest read, 14): the base's image-index entry and its boot-set sidecar are read once and served from memory to the forks that follow
+    /// (`ExportRouter::image_entries`, `boot_sets`). A tag's entry (`manifest` = the tag, which a later tag or a purge replaces or removes) is
+    /// read by every fork. The table is the cycle's requests by verb and key.
+    #[tokio::test]
+    async fn s3_requests_per_create_delete_cycle_of_a_base_fork() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(request(&router, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/golden/snapshot", None).await;
+        let seq = body_json(resp).await["sequence"].as_u64().unwrap();
+        let promote = format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#);
+        assert_eq!(request(&router, Method::POST, "/api/exports/golden/promote-base", Some(&promote)).await.status(), StatusCode::OK);
+
+        let mut cycles = Vec::new();
+        for i in 1..=3u64 {
+            store.reset();
+            let name = format!("box{i}");
+            let from = r#"{"size_gb": 0.01, "from": "image:ubuntu", "generation": 2, "lease_revision": 1}"#;
+            let resp = request(&router, Method::PUT, &format!("/api/exports/{name}"), Some(from)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            // The boot prefetch runs in the background: it has asked for the sidecar once the cache has been asked `i` times.
+            let started = std::time::Instant::now();
+            while router.boot_set_lookups().0 < i {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20), "the boot prefetch of {name} never asked for its sidecar");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let resp = request(&router, Method::DELETE, &format!("/api/exports/{name}?purge=true&generation=2&lease_revision=1"), None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            eprintln!("== CYCLE {i} requests ==\n{}", store.table());
+            let total = store.total("GET") + store.total("LIST") + store.total("PUT") + store.total("HEAD") + store.total("DELETE");
+            eprintln!("CYCLE {i}: {total} requests: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+            cycles.push((total, store.count("GET", "index/images/ubuntu.json"), store.count("GET", "ubuntu.boot-set")));
+        }
+        // The first fork of a base also reads the base manifest (14); the HEAD recheck then serves every later fork from the manifest cache.
+        assert_eq!(cycles[0], (14, 1, 1), "the first fork of a base reads its entry and its sidecar");
+        assert_eq!(cycles[1], (11, 0, 0), "the next forks read neither");
+        assert_eq!(cycles[2], (11, 0, 0));
+        assert_eq!((router.image_entry_lookups(), router.boot_set_lookups()), ((3, 2), (3, 2)));
+
+        // A tag's entry is not cached: every fork of it reads the entry.
+        assert_eq!(request(&router, Method::POST, "/api/exports/golden/tag", Some(r#"{"tag": "t1"}"#)).await.status(), StatusCode::OK);
+        store.reset();
+        for name in ["tf1", "tf2"] {
+            let resp = request(&router, Method::PUT, &format!("/api/exports/{name}"), Some(r#"{"size_gb": 0.01, "from": "image:t1"}"#)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{}", store.table());
+        }
+        assert_eq!(store.count("GET", "index/images/t1.json"), 2, "{}", store.table());
     }
 
     /// A fork that carries an attach token PUTs its child manifest once, stamped with the caller's token and attempt nonce: the attach fence

@@ -24,6 +24,7 @@ pub mod protocol;
 pub mod router;
 pub mod server;
 pub mod state;
+pub mod ttl_cache;
 pub mod sync;
 #[allow(unsafe_code)] // O_APPEND + libc::write/ftruncate/fsync FFI
 pub mod wal;
