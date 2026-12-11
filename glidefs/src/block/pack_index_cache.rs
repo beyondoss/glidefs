@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use foyer::{
-    BlockEngineConfig, Code, DeviceBuilder, EvictionConfig, FsDeviceBuilder, HybridCache,
+    BlockEngineConfig, Code, DeviceBuilder, EvictionConfig, FileDeviceBuilder, HybridCache,
     HybridCacheBuilder, RecoverMode, S3FifoConfig,
 };
 
@@ -78,8 +78,36 @@ impl Code for CachedPackIndex {
 }
 
 /// Two-tier cache for pack indices, backed by foyer HybridCache.
+///
+/// foyer's engine tasks (flushers, reclaimers) hold each other alive through a reference cycle
+/// that is only broken when their runtime shuts down. On the caller's runtime that never
+/// happens, so a dropped cache kept its SSD file's fd and its tasks for the life of the
+/// process. The cache therefore owns the runtime its tasks run on: dropping the cache closes it
+/// (flushing the SSD tier) and shuts the runtime down, which drops the tasks and the fd.
 pub struct PackIndexCache {
     inner: HybridCache<PackId, CachedPackIndex>,
+    /// `Some` until `Drop` hands it to the closing thread.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for PackIndexCache {
+    fn drop(&mut self) {
+        let Some(rt) = self.runtime.take() else { return };
+        let inner = self.inner.clone();
+        // Never block (or drop a runtime) on the caller's async thread: a plain thread closes
+        // the cache on its own runtime, then shuts that runtime down.
+        let spawned = std::thread::Builder::new().name("pack-index-close".into()).spawn(move || {
+            if let Err(e) = rt.block_on(inner.close()) {
+                tracing::warn!(error = %e, "pack index cache close failed");
+            }
+            drop(inner);
+            rt.shutdown_background();
+        });
+        if let Err(e) = spawned {
+            // The closure (and its runtime) is dropped unrun; the runtime shuts down in the background.
+            tracing::error!(error = %e, "cannot spawn the pack index cache closer; its fd is released with the runtime");
+        }
+    }
 }
 
 impl PackIndexCache {
@@ -100,21 +128,39 @@ impl PackIndexCache {
         direct: bool,
         io_uring: bool,
     ) -> anyhow::Result<Self> {
-        let dir = cache_dir.join("foyer_pack_index_v2");
+        // foyer's FsDevice opens one file (one fd, held for the cache's life) per 16 MiB
+        // block: the 2 GiB default cost 128 fds per cache, so a handful of routers in one
+        // process hit EMFILE. FileDevice keeps the whole SSD tier in one file: one fd,
+        // whatever the capacity. The v2 directory layout is retired; its blocks are junk.
+        let legacy = cache_dir.join("foyer_pack_index_v2");
+        match std::fs::remove_dir_all(&legacy) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let dir = cache_dir.join("foyer_pack_index_v3");
         std::fs::create_dir_all(&dir)?;
+        let file = dir.join("pack_index.cache");
 
         let direct = direct && crate::block::foyer_engine::o_direct_supported(&dir);
 
         // Optionally prefer the io_uring I/O engine on Linux (falls back to
         // psync); the builder closure is reconstructed per attempt because
         // foyer's device and storage builders are consuming.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("pack-index-cache")
+            .enable_all()
+            .build()?;
+        let spawner = foyer::Spawner::from(runtime.handle().clone());
         let inner = crate::block::foyer_engine::build_preferring_uring(
             "glidefs-pack-index-cache",
             io_uring,
             |engine| {
-                let dir = &dir;
+                let file = &file;
+                let spawner = spawner.clone();
                 async move {
-                    let device = FsDeviceBuilder::new(dir)
+                    let device = FileDeviceBuilder::new(file)
                         .with_capacity(ssd_bytes)
                         .with_direct(direct)
                         .build()?;
@@ -126,6 +172,7 @@ impl PackIndexCache {
                             value.0.len() * std::mem::size_of::<PackIndexEntry>()
                         })
                         .storage()
+                        .with_spawner(spawner)
                         .with_engine_config(BlockEngineConfig::new(device));
                     let storage = match engine {
                         Some(e) => storage.with_io_engine_config(e),
@@ -137,7 +184,7 @@ impl PackIndexCache {
         )
         .await?;
 
-        Ok(Self { inner })
+        Ok(Self { inner, runtime: Some(runtime) })
     }
 
     /// Get all index entries for a pack.
