@@ -262,6 +262,9 @@ mod live_tests {
         let inc = stale_incarnation_is_refused(&ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child("inc") }, 1 << 41).await;
         clean(&store, &base).await;
         eprintln!("S3 Standard: {:?}", result.as_ref().map_err(|v| &v.0));
+        if let Ok(sum) = &result {
+            assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
+        }
         eprintln!("S3 Standard, stale incarnation: {inc:?}");
         inc.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
         result.unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
@@ -280,6 +283,7 @@ mod live_tests {
         let result = conformance(cfg, |seed| Arc::new(ddb.namespace(&format!("{run}/h{seed}")))).await;
         eprintln!("DynamoDB: {:?}", result.as_ref().map_err(|v| &v.0));
         let sum = result.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
+        assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
         stale_incarnation_is_refused(&ddb.namespace(&format!("{run}/inc")), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
         assert!(sum.calls > 0);
         // C13: an item over the 400 KB limit is refused visibly, never truncated

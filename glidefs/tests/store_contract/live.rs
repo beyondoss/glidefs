@@ -21,7 +21,9 @@ impl ConditionalDelete for S3Cd {
 /// The production store and conditional delete for a bucket.
 pub fn s3(bucket: &str) -> (Arc<dyn ObjectStore>, Arc<dyn ConditionalDelete>, Path) {
     let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{}", std::process::id()).parse().unwrap();
-    let opts = || Vec::<(String, String)>::new();
+    // the production builder reads no environment: the server is given its region in its config
+    let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-west-2".into());
+    let opts = move || vec![("aws_region".to_string(), region.clone())];
     let (store, base) = parse_url_opts(&url, opts(), None, None).expect("the production store builder");
     let cd = s3_conditional_delete(&url, opts(), None, None).expect("the production conditional delete").expect("an S3 url");
     (Arc::from(store), Arc::new(S3Cd(cd)), base)
