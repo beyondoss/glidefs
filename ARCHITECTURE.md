@@ -536,6 +536,8 @@ in
 
 (`write_cache/flush.rs:snapshot`, `content_store.rs`, `tests/integration/snapshots.rs`)
 
+**One claim per name.** `create_export` claims its name (`claim_for_create`, `detach_handoff::entry` with `Op::Create`) after the idempotent and cap checks and holds it, `Closing`, until the export is in the map or the create fails (a `ClosingMark` drops on every exit). A purge of a name nothing serves holds it the same way for its whole sweep (`claim_export` returns `Claim::Absent(Some(mark))`). So a purge cannot see a name absent while a create has its cache files open, a create cannot start under a purge's sweep, and a second concurrent create of one name is refused (`RouterError::Detaching`), each decided by the one kernel `entry`. A create or purge refused this way is retried by its caller.
+
 ## Device Lifecycle (Typestate)
 
 Compile-time enforcement via Rust's typestate pattern. `WriteCache<S>` is generic over a sealed state marker; only `WriteCache<Active>` exposes read/write/flush methods.

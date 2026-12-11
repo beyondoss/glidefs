@@ -26,6 +26,12 @@
 //! detach, purge and create requests (no bound), a name released (absent, or a detach reported) has no holder and no unflushed block, no create
 //! ran over an open cache, and no purged volume keeps a stranded cache. [`lemma_an_owed_detach_completes`] and its ranking are the liveness.
 //!
+//! A create and a purge of an absent name also claim it ([`claim_loc`]): the name is `Closing` while the create builds its export
+//! (`Absent -> Closing -> Serving`, [`WEvent::Created`], or back to `Absent` when it fails, [`WEvent::CreateFailed`]) and while a purge
+//! sweeps a name nothing serves (`Absent -> Closing -> Absent`, [`WEvent::Swept`]). Every other request on a `Closing` name is refused, so a
+//! purge never sees a name absent while a create has files open, and a create never starts under a sweep
+//! ([`thm_a_create_and_a_purge_of_one_name_never_overlap`]; liveness [`lemma_an_in_flight_create_or_sweep_ends`]).
+//!
 //! Axiom (environment only), FA-handoff-ends: a handoff eventually ends, completed or aborted: every clone it took is dropped, its flush gate
 //! reopens (`unfreeze_flushes`) or its process exits, and a retry of the detach runs in a gap between handoffs. Nothing here assumes anything
 //! about the detach's own code.
@@ -36,7 +42,8 @@
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_c2_today` (a teardown that owes leaves nothing behind: origin/main),
 //! `mut_c2_close_owed` (a cache that owes blocks is closed), `mut_c2_resume_done` (a retry against a stranded cache reports),
 //! `mut_c2_closing_done` (a detach during another's teardown reports), `mut_c2_create_over_strand` (a create over an open cache),
-//! `mut_c2_purge_keeps_strand` (a purge leaves the stranded record), and the liveness ones `mut_c2_never_resumes` (a stranded detach is
+//! `mut_c2_purge_keeps_strand` (a purge leaves the stranded record), `mut_c2_claim_skipped` (a create or a purge of an absent name does not claim it:
+//! `claim_loc` leaves `Absent`), and the liveness ones `mut_c2_never_resumes` (a stranded detach is
 //! refused forever), `mut_c2_closed_stays_stranded` (a closed cache stays recorded as owed), `mut_c2_held_retries` (a refused drain pass retries).
 
 use vstd::prelude::*;
@@ -110,6 +117,9 @@ pub open spec fn entry_spec(op: Op, loc: Loc) -> Act {
     }
 }
 
+/// A create on `Serving` is `Proceed` because the create path handles an existing export itself: it answers `Ok` (idempotent, no claim, [`claim_loc`] leaves
+/// `Serving`) and builds nothing. A create is refused only over a name whose cache is not closed (`Closing`, `Stranded`).
+///
 /// What a request on a name does, decided by where its state lives. `Router::remove_export` (detach and purge) and `Router::admit_lifecycle`
 /// (create, attach) call it with the loc they read.
 pub fn entry(op: Op, loc: Loc) -> (a: Act)
@@ -138,6 +148,32 @@ pub fn entry(op: Op, loc: Loc) -> (a: Act)
             Loc::Absent | Loc::Serving => Act::Proceed,
             Loc::Closing | Loc::Stranded => if cfg!(feature = "mut_c2_create_over_strand") { Act::Proceed } else { Act::Refuse },
         },
+    }
+}
+
+/// Where the name lives once a request `entry` admitted (`Proceed`) holds it: a create or a purge of an `Absent` name holds it `Closing` until it
+/// ends (`ExportRouter::claim_for_create`, `claim_export`); every other admitted request leaves the location as it was (a create of a `Serving`
+/// export is the create path's idempotent `Ok`; a purge of a `Serving` one is claimed by the teardown that removes it).
+pub open spec fn claim_loc_spec(op: Op, loc: Loc) -> Loc {
+    match loc {
+        Loc::Absent => match op {
+            Op::Detach => loc,
+            _ => if cfg!(feature = "mut_c2_claim_skipped") { Loc::Absent } else { Loc::Closing },
+        },
+        _ => loc,
+    }
+}
+
+pub fn claim_loc(op: Op, loc: Loc) -> (l: Loc)
+    ensures
+        l == claim_loc_spec(op, loc),
+{
+    match loc {
+        Loc::Absent => match op {
+            Op::Detach => loc,
+            _ => if cfg!(feature = "mut_c2_claim_skipped") { Loc::Absent } else { Loc::Closing },
+        },
+        _ => loc,
     }
 }
 
@@ -265,6 +301,10 @@ pub struct World {
     pub shadow: bool,
     /// The volume was purged and nothing recreated it since.
     pub purged: bool,
+    /// A create holds the name (`Closing`) and has not yet put its export in the map.
+    pub creating: bool,
+    /// A purge of a name nothing serves holds it (`Closing`) for its sweep.
+    pub sweeping: bool,
 }
 
 pub enum WEvent {
@@ -282,12 +322,18 @@ pub enum WEvent {
     Flush,
     /// A request arrives.
     Begin { op: Op },
+    /// A create that holds the name puts its export in the map.
+    Created,
+    /// A create that holds the name fails and cleans up: the name is absent again.
+    CreateFailed,
+    /// A purge that holds an absent name ends its sweep.
+    Swept,
     /// A teardown attempt ends: the drain's result is the world's `unflushed`, the clones' the world's `holders`.
     End { metadata_saved: bool },
 }
 
 pub open spec fn start() -> World {
-    World { loc: Loc::Absent, holders: 0, unflushed: 0, frozen: false, reported: false, shadow: false, purged: false }
+    World { loc: Loc::Absent, holders: 0, unflushed: 0, frozen: false, reported: false, shadow: false, purged: false, creating: false, sweeping: false }
 }
 
 pub open spec fn enabled(w: World, e: WEvent) -> bool {
@@ -299,7 +345,9 @@ pub open spec fn enabled(w: World, e: WEvent) -> bool {
         WEvent::Unfreeze => true,
         WEvent::Flush => (w.loc is Serving || w.loc is Closing) && !w.frozen,
         WEvent::Begin { op } => true,
-        WEvent::End { metadata_saved } => w.loc is Closing,
+        WEvent::Created | WEvent::CreateFailed => w.creating,
+        WEvent::Swept => w.sweeping,
+        WEvent::End { metadata_saved } => w.loc is Closing && !w.creating && !w.sweeping,
     }
 }
 
@@ -320,19 +368,31 @@ pub open spec fn step(w: World, e: WEvent) -> World {
                 // The purge discards the cache whole.
                 Op::Purge => if w.loc is Stranded {
                     World { purged: true, ..w }
+                } else if w.loc is Absent {
+                    // A purge of a name nothing serves holds it for its sweep (`claim_loc`), and ends it with `Swept`.
+                    World { loc: claim_loc_spec(Op::Purge, w.loc), sweeping: true, reported: false, purged: false, ..w }
                 } else {
                     World { loc: Loc::Absent, holders: 0, unflushed: 0, purged: true, ..w }
                 },
-                Op::Create => World {
-                    loc: Loc::Serving,
-                    reported: false,
-                    shadow: w.shadow || w.loc is Closing || w.loc is Stranded,
-                    purged: false,
-                    ..w
+                Op::Create => if w.loc is Absent {
+                    // A create of an absent name holds it while it builds its export (`claim_loc`), and ends with `Created` or `CreateFailed`.
+                    World {
+                        loc: claim_loc_spec(Op::Create, w.loc),
+                        creating: true,
+                        reported: false,
+                        purged: false,
+                        ..w
+                    }
+                } else {
+                    // A create of a served export is the create path's idempotent Ok: nothing changes.
+                    World { reported: false, shadow: w.shadow || w.loc is Closing || w.loc is Stranded, purged: false, ..w }
                 },
             },
             Act::DropStrand => World { loc: Loc::Absent, holders: 0, unflushed: 0, purged: true, ..w },
         },
+        WEvent::Created => World { loc: Loc::Serving, creating: false, reported: false, purged: false, ..w },
+        WEvent::CreateFailed => World { loc: Loc::Absent, creating: false, ..w },
+        WEvent::Swept => World { loc: Loc::Absent, sweeping: false, purged: true, ..w },
         WEvent::End { metadata_saved } => {
             let attempted = may_close_spec(w.unflushed, true);
             let r = end_spec(w.unflushed, attempted, metadata_saved, w.holders, true);
@@ -350,6 +410,11 @@ pub open spec fn inv(w: World) -> bool {
     &&& !w.shadow
     // A purged volume keeps no stranded cache.
     &&& w.loc is Stranded || w.loc is Serving || w.loc is Closing ==> !w.purged
+    // A create or a sweep holds its name `Closing`, and never both at once: a purge never sees a name absent while a create has files open.
+    &&& (w.creating || w.sweeping) ==> w.loc is Closing
+    &&& !(w.creating && w.sweeping)
+    // A name that is held for a create or a sweep was absent: it has no holder and owes no block.
+    &&& (w.creating || w.sweeping) ==> w.holders == 0 && w.unflushed == 0
 }
 
 pub proof fn lemma_the_start_is_in_the_invariant()
@@ -393,6 +458,39 @@ pub proof fn thm_a_detach_never_releases_a_volume_a_handoff_holds(w: World)
 {
 }
 
+/// A create of a name and a purge of it never overlap: in every reachable state, a create that holds the name has no sweep running on it and a
+/// name that is `Absent` has no create in flight, so a purge (which sweeps only an `Absent` name it then holds) cannot start under a create, and a
+/// create cannot start under a sweep.
+pub proof fn thm_a_create_and_a_purge_of_one_name_never_overlap(w: World)
+    requires
+        inv(w),
+    ensures
+        !(w.creating && w.sweeping),
+        w.creating ==> w.loc is Closing,
+        w.sweeping ==> w.loc is Closing,
+        w.loc is Absent ==> !w.creating && !w.sweeping,
+        // The admission of the other request while one holds the name is a refusal.
+        (w.creating || w.sweeping) ==> entry_spec(Op::Purge, w.loc) == Act::Refuse && entry_spec(Op::Create, w.loc) == Act::Refuse,
+{
+}
+
+/// Liveness partner of those refusals: a name held by a create or a sweep is released by that request's own end event, which is enabled and
+/// lowers the closing rank to zero, so the refused purge or create is then admitted. Axiom (environment, named) FA-create-ends: a create or a
+/// sweep that holds the name ends (its steps are bounded or fail), and its guard releases the name on every exit (panic and cancel included).
+pub proof fn lemma_an_in_flight_create_or_sweep_ends(w: World)
+    requires
+        inv(w),
+        w.creating || w.sweeping,
+    ensures
+        w.creating ==> enabled(w, WEvent::Created) && enabled(w, WEvent::CreateFailed),
+        w.sweeping ==> enabled(w, WEvent::Swept),
+        w.creating ==> closing_rank(step(w, WEvent::Created)) < closing_rank(w) && closing_rank(step(w, WEvent::CreateFailed)) < closing_rank(w),
+        w.sweeping ==> closing_rank(step(w, WEvent::Swept)) < closing_rank(w),
+        w.creating ==> step(w, WEvent::CreateFailed).loc is Absent,
+        w.sweeping ==> step(w, WEvent::Swept).loc is Absent,
+{
+}
+
 /// The wait of a name that is `Closing`: one while a teardown runs, zero otherwise.
 pub open spec fn closing_rank(w: World) -> int {
     if w.loc is Closing { 1int } else { 0int }
@@ -409,6 +507,7 @@ pub proof fn lemma_a_closing_name_leaves_closing(w: World, metadata_saved: bool)
     requires
         inv(w),
         w.loc is Closing,
+        !w.creating && !w.sweeping,
     ensures
         enabled(w, WEvent::End { metadata_saved }),
         closing_rank(step(w, WEvent::End { metadata_saved })) < closing_rank(w),
