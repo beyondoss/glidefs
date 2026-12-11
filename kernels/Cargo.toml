@@ -188,6 +188,14 @@ mut_index_skips_listed = []
 mut_index_off_by_one = []
 # A purge deletes the manifest before the entry (the old order): Verus red on `purge_index::thm_a_purge_cut_short_is_found_again`; glidefs `a_purge_deletes_a_snapshots_index_entry_before_its_manifest`.
 mut_purge_manifest_first = []
+# object_owner: a failed fork deletes the manifest another writer holds at the child's name: glidefs `a_fork_whose_publish_errored_never_deletes_another_writers_manifest`.
+mut_rollback_deletes_other = []
+# object_owner: a failed fork keeps the child manifest it wrote (the GC root that pins its packs): glidefs `a_fork_that_fails_after_its_put_leaves_no_manifest`.
+mut_rollback_keeps_sent = []
+# object_owner: a rollback whose re-read failed is a quiet success: glidefs `a_fork_rollback_that_cannot_read_the_child_reports_it`.
+mut_rollback_forgives_unread = []
+# object_owner: a marker whose delete failed is forgotten: glidefs `a_marker_whose_delete_failed_is_deleted_by_the_next_publish`.
+mut_marker_forgets_failed = []
 # The collector's sweep of orphaned snapshot index entries (`purge_index::sweep_orphan`): deletes a live entry / deletes on an unreadable manifest / deletes a fresh entry: Verus red; kernels `purge_index.rs` si1 and glidefs `cli::gc` tests.
 mut_sweep_ignores_manifest = []
 mut_sweep_deletes_unknown = []
