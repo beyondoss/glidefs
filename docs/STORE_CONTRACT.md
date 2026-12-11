@@ -9,8 +9,8 @@ suite (`checker.rs`, `suite.rs`) against any backend that implements `ContractSt
 * **Suite**: concurrent clients run random ops, the history is recorded, `checker.rs` (Wing-Gong-Luchangco with memoization, nondeterministic
   for ambiguous calls: Stateright's tester needs a deterministic spec) decides linearizability. `conformance(cfg, fresh)` is the one entry
   point; a new backend implements `ContractStore::call`.
-* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard, S3 Express One Zone, DynamoDB (nightly,
-  `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`, `BEYOND_S3_EXPRESS_TEST_BUCKET`, `BEYOND_DDB_TEST_TABLE`). A live leg fails, never skips, without its resource.
+* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard and DynamoDB (nightly,
+  `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`, `BEYOND_DDB_TEST_TABLE`; Express is out of this build, D17: the adapter seam takes it back unchanged). A live leg fails, never skips, without its resource.
   Each leg is 25 histories of 4 clients x 9 calls (about 900 requests), no ramp.
 
 ## Clauses and who relies on them
@@ -33,9 +33,11 @@ Axiom names are the ones in `kernels/`. `file:line` is glidefs `origin/main` at 
 | C11 durability | an acknowledged write is not lost. A documented premise for real stores, tested only on the fault store | everything | none: `DESIGN-v3` "C11 only proposed" |
 | C12 availability | 503/timeout before apply is the ambiguous outcome, not applied | all retry loops | `E-s3-available` (liveness) |
 | C13 size | an item over the backend's limit is refused visibly, never truncated (DynamoDB 400 KB) | manifests/heads on a non-S3 metastore | none |
+| C15 stale incarnation | an `If-Match` at the ETag of a deleted incarnation is refused on the key's next incarnation (`stale_incarnation_is_refused`; DynamoDB: `ver = :v AND inc = :inc`, S3: the ETag differs by nonce) | `publish_manifest` rebase after purge+create of one name; snapshot index (gc.rs:530 comment) | `E-s3-etag-content` allows A-B-A of the SAME bytes only |
+| C16 multipart create-only | `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key (`live_s3_multipart_create_only`) | `upload_pack` large-pack branch content_store.rs:1710: `put_multipart_opts(.., default)` carries no condition | see findings |
 | C14 spurious conflict | S3 may answer 409 (read as `AlreadyExists`) to a conditional write that raced another; not applied | `publish_manifest`'s re-read handles it | n/a |
 
-C11 per backend: S3 Standard 11 nines across >= 3 AZs; S3 Express the same inside ONE AZ (losing the AZ loses the data); DynamoDB
+C11 per backend: S3 Standard 11 nines across >= 3 AZs; S3 Express (not built) the same inside ONE AZ (losing the AZ loses the data); DynamoDB
 majority-of-three-replicas ack. Citations in `spec.rs`.
 
 ## The kernels against the spec

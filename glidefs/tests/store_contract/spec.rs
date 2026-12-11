@@ -33,6 +33,11 @@
 //!   applied or not, at any time after its call, even after the caller saw the error; a read that is ambiguous says nothing.
 //!   Further, with a retrying client between (object_store retries 5xx and 409; [`SpecCfg::lost_retry_rejects`]) a conditional write
 //!   answered `Precondition`/`AlreadyExists` may be the rejection of its OWN earlier landed attempt: it is then applied.
+//! * **C15 stale incarnation**: an `If-Match` at the ETag of a deleted incarnation of a key is refused on its next incarnation, even
+//!   if the new object has the same key. (S3: the ETag differs by nonce in the bytes; DynamoDB: `ver = :v AND inc = :inc`.) The
+//!   random histories cover it through the ETags clients keep across deletes; `stale_incarnation_is_refused` states it on its own.
+//! * **C16 multipart create-only**: `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key (probed live, S3 only:
+//!   `object_store`'s `put_multipart_opts` has no condition, so GlideFS's large-pack PUT does not use it).
 //! * **C14 spurious conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write racing another
 //!   conditional write on the key; object_store reads it as `AlreadyExists`. The write is then not applied, whatever the key holds.
 //! * **C11 durability** (an acknowledged write is not lost): a write that answered `PutOk`, or a delete that answered `Deleted`, stays
