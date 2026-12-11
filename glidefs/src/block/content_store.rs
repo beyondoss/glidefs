@@ -54,6 +54,11 @@ pub enum ContentStoreError {
     #[error("manifest '{0}' kept changing under this writer's own token; retry")]
     ManifestRaced(String),
 
+    /// A publish naming a pack whose marker is older than `gc_liveness::MAX_PUBLISH_SECS` is refused: a collector may have reaped the marker
+    /// and the pack (`gc_liveness::marker_stale`).
+    #[error("publish refused: the marker of pack {pack:016x} is {age_secs}s old, past the publish deadline")]
+    PublishTooLate { pack: u64, age_secs: u64 },
+
     /// A strictly newer fence token owns the manifest (`manifest_publish::on_conflict`: `Fenced`).
     #[error("manifest fenced by generation {generation} lease {lease_revision}")]
     ManifestFenced { generation: u64, lease_revision: u64 },
@@ -198,8 +203,8 @@ fn named_packs(data: &[u8]) -> Result<Vec<(u32, u64)>, ContentStoreError> {
 /// Markers of uploads whose manifest is not yet published; taken before the manifest is serialized, removed once it is in the store.
 #[derive(Debug)]
 pub struct PublishTicket {
-    keys: Vec<(ObjectPath, u32, u64)>,
-    home: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+    keys: Vec<(ObjectPath, u32, u64, std::time::Instant)>,
+    home: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64, std::time::Instant)>>>,
 }
 
 impl PublishTicket {
@@ -411,7 +416,7 @@ pub struct ContentStore {
     /// Global S3 download concurrency limit shared across all exports (read path).
     download_semaphore: Option<Arc<Semaphore>>,
     /// Markers of this store's uploads not yet released by a published manifest.
-    pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+    pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64, std::time::Instant)>>>,
     /// Keys whose PUT errored (so it may have landed) and whose take-back DELETE failed too: still owed a delete (a collector claim; a failed upload's
     /// marker is `stranded_markers`). Retried before every claim PUT and every `end_publish`.
     owed_takebacks: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
@@ -419,6 +424,9 @@ pub struct ContentStore {
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
 }
+
+/// Publishes refused past the deadline (`glidefs_publishes_too_late_total`).
+pub static PUBLISHES_TOO_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
 static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1621,6 +1629,7 @@ impl ContentStore {
             let path = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, id));
             // The marker goes down BEFORE the first byte of the pack: from here until the manifest naming the pack is published, no
             // collector deletes it (`gc_liveness`). Whatever happens next, a failed upload removes it.
+            let born = std::time::Instant::now();
             let marker = self.put_marker(chunk_idx, id, owner).await?;
             let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
                 Ok(entries) => entries,
@@ -1640,7 +1649,7 @@ impl ContentStore {
             };
             match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {
                 UploadVerdict::Proceed => {
-                    self.pending_markers.lock().push((marker, chunk_idx, id));
+                    self.pending_markers.lock().push((marker, chunk_idx, id, born));
                     return Ok((id, entries));
                 }
                 UploadVerdict::FreshId => {
@@ -2026,19 +2035,20 @@ impl ContentStore {
     }
 
     /// The markers standing on a pack: `(key, owner token)`.
-    pub async fn list_markers(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, String)>, ContentStoreError> {
+    pub async fn list_markers(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, String, chrono::DateTime<chrono::Utc>)>, ContentStoreError> {
         let prefix = self.pack_prefix(chunk_idx, pack_id);
         let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
         // The directory listing is sorted: start just before this pack's keys and stop at the first key past them.
         let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(prefix.trim_end_matches('.').to_string()));
         let mut out = Vec::new();
         while let Some(meta) = stream.next().await {
-            let key = meta?.location;
+            let meta = meta?;
+            let (key, modified) = (meta.location, meta.last_modified);
             let name = key.to_string();
             match name.strip_prefix(&prefix) {
                 Some(rest) => {
                     if let Some(owner) = rest.strip_suffix(".mk") {
-                        out.push((key.clone(), owner.to_string()));
+                        out.push((key.clone(), owner.to_string(), modified));
                     }
                 }
                 None if name.as_str() > prefix.as_str() => break,
@@ -2054,6 +2064,26 @@ impl ContentStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The writer's half of `gc_liveness`'s axiom `T-publish`: before the manifest PUT, every marker of the ticket whose pack the manifest names
+    /// must be younger than `MAX_PUBLISH_SECS` on this process's monotonic clock (`publish_in_time`). Past it a collector may have reaped the
+    /// marker and the pack (`marker_stale`), so the publish is refused (counted, logged at error); the markers stay for a later publish, which
+    /// is refused too until the operator re-attaches the volume. Never a silent commit over a possibly deleted pack.
+    pub fn check_publish_deadline(&self, ticket: &PublishTicket, named: &[(u32, u64)]) -> Result<(), ContentStoreError> {
+        let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
+        for (_, c, p, born) in &ticket.keys {
+            if !named.contains(&(*c, *p)) {
+                continue;
+            }
+            let age_secs = born.elapsed().as_secs();
+            if !glidefs_kernels::gc_liveness::publish_in_time(age_secs) {
+                PUBLISHES_TOO_LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::error!(base = %self.base_path, chunk = *c, pack = *p, age_secs, "publish refused: its pack's marker is past the publish deadline; a collector may have reclaimed the pack");
+                return Err(ContentStoreError::PublishTooLate { pack: *p, age_secs });
+            }
+        }
+        Ok(())
     }
 
     /// Take the markers of every upload so far, BEFORE the manifest that will name those packs is serialized.
@@ -2073,10 +2103,10 @@ impl ContentStore {
         let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
         // `marker_release::should_delete`: only a marker whose pack the published manifest names is released by this publish.
         let (done, keep): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut ticket.keys).into_iter().partition(|(_, c, p)| marker_release::should_delete(named.contains(&(*c, *p))));
+            std::mem::take(&mut ticket.keys).into_iter().partition(|(_, c, p, _)| marker_release::should_delete(named.contains(&(*c, *p))));
         self.pending_markers.lock().extend(keep);
         // One bulk request (S3 multi-delete takes up to 1000 keys) for every marker this manifest releases.
-        let keys = futures::stream::iter(done.iter().map(|(k, _, _)| Ok(k.clone()))).boxed();
+        let keys = futures::stream::iter(done.iter().map(|(k, _, _, _)| Ok(k.clone()))).boxed();
         let results: Vec<_> = self.object_store.delete_stream(keys).collect().await;
         let deleted: std::collections::HashSet<ObjectPath> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
         for e in results.iter().filter_map(|r| r.as_ref().err()) {
@@ -2085,9 +2115,9 @@ impl ContentStore {
         }
         // Whatever was not confirmed gone goes back for the next publish (a delete is idempotent): `marker_release::fate` retires a marker
         // only when it was named and the store confirmed the delete.
-        for (key, c, p) in done {
+        for (key, c, p, born) in done {
             if marker_release::fate(true, deleted.contains(&key)) == marker_release::Fate::Kept {
-                self.pending_markers.lock().push((key, c, p));
+                self.pending_markers.lock().push((key, c, p, born));
             }
         }
     }
@@ -2246,6 +2276,28 @@ mod tests {
         cs.end_publish(ticket, &[(0, 0xb1)]).await;
         assert_eq!(markers(&store), 1, "the marker was not deleted");
         assert_eq!(cs.pending_markers.lock().len(), 1, "an unconfirmed delete leaves the marker pending");
+    }
+
+    /// The writer's deadline (`gc_liveness::publish_in_time`): a publish naming a pack whose marker is older than `MAX_PUBLISH_SECS` is refused
+    /// and counted, the markers stay for a later publish; a younger marker, or one whose pack the manifest does not name, does not hold it up.
+    /// Red under `mut_publish_ignores_deadline`.
+    #[tokio::test]
+    async fn a_publish_naming_a_pack_past_its_deadline_is_refused() {
+        use glidefs_kernels::gc_liveness::MAX_PUBLISH_SECS;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(store, "test/exports/p");
+        let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(MAX_PUBLISH_SECS + 1)).expect("the clock has run that long");
+        let young = std::time::Instant::now();
+        cs.pending_markers.lock().push((ObjectPath::from("a.mk"), 0, 0xa1, old));
+        cs.pending_markers.lock().push((ObjectPath::from("b.mk"), 0, 0xb1, young));
+        let before = PUBLISHES_TOO_LATE.load(std::sync::atomic::Ordering::Relaxed);
+        let ticket = cs.begin_publish();
+        let err = cs.check_publish_deadline(&ticket, &[(0, 0xa1), (0, 0xb1)]).unwrap_err();
+        assert!(matches!(err, ContentStoreError::PublishTooLate { pack: 0xa1, .. }), "{err:?}");
+        assert!(PUBLISHES_TOO_LATE.load(std::sync::atomic::Ordering::Relaxed) > before, "the refusal is counted");
+        assert!(cs.check_publish_deadline(&ticket, &[(0, 0xb1)]).is_ok(), "a manifest that names only the young pack is not held up");
+        drop(ticket);
+        assert_eq!(cs.pending_markers.lock().len(), 2, "the markers stay");
     }
 
     /// A store whose multipart uploads are the ledger's: the `ListMultipartUploads` a pack's failure ends are judged by.

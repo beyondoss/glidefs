@@ -1,0 +1,33 @@
+//! `gc_liveness::{marker_stale, publish_in_time, marker_reclaimable_aged}`: the age rule that frees a live holder's stranded marker, and the
+//! writer's deadline that makes it safe. Red under `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`.
+
+use glidefs_kernels::gc_liveness::{Def, MAX_PUBLISH_SECS, REAP_MARGIN_SECS, marker_reclaimable_aged, marker_stale, publish_in_time};
+
+const BOUND: u64 = MAX_PUBLISH_SECS + REAP_MARGIN_SECS;
+
+#[test]
+fn a_marker_is_stale_only_past_the_deadline_and_the_margin() {
+    assert!(!marker_stale(0));
+    assert!(!marker_stale(MAX_PUBLISH_SECS + 1), "past the writer's deadline but inside the margin: its commit may still be landing");
+    assert!(!marker_stale(BOUND));
+    assert!(marker_stale(BOUND + 1));
+    assert!(marker_stale(u64::MAX));
+}
+
+#[test]
+fn the_writers_deadline_admits_the_bound_and_refuses_past_it() {
+    assert!(publish_in_time(0));
+    assert!(publish_in_time(MAX_PUBLISH_SECS));
+    assert!(!publish_in_time(MAX_PUBLISH_SECS + 1));
+    assert!(!publish_in_time(u64::MAX));
+}
+
+#[test]
+fn a_live_holders_marker_is_reclaimed_only_when_stale() {
+    let token = (3, 7);
+    assert!(!marker_reclaimable_aged(Some(token), Def::Found, token, BOUND), "the holder is live and the marker is not stale");
+    assert!(marker_reclaimable_aged(Some(token), Def::Found, token, BOUND + 1), "stranded past the bound: reclaimed");
+    // The fence rule still decides on its own at any age, and an unanswered definition keeps a young marker.
+    assert!(marker_reclaimable_aged(Some((4, 0)), Def::Found, token, 0));
+    assert!(!marker_reclaimable_aged(None, Def::Unknown, token, 0));
+}

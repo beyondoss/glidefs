@@ -1526,4 +1526,15 @@ pub proof fn lemma_a_young_marker_of_a_live_holder_is_kept(token: (u64, u64), ag
 {
 }
 
+/// Liveness partner of the stale bound (a validator's completeness): a marker one second past the bound is stale, one at the bound is not,
+/// and the writer's deadline refuses one second past `MAX_PUBLISH_SECS` and admits the bound itself.
+pub proof fn lemma_the_bounds_are_exact()
+    ensures
+        marker_stale_spec(MAX_PUBLISH_SECS as int + REAP_MARGIN_SECS as int + 1),
+        !marker_stale_spec(MAX_PUBLISH_SECS as int + REAP_MARGIN_SECS as int),
+        !publish_in_time_spec(MAX_PUBLISH_SECS as int + 1),
+        publish_in_time_spec(MAX_PUBLISH_SECS as int),
+{
+}
+
 } // verus!

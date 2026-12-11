@@ -563,6 +563,8 @@ impl WriteCache<Active> {
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),
         );
+        // `gc_liveness` axiom `T-publish`: no manifest naming a pack whose marker is past the deadline is committed (the ticket drops, the markers stay).
+        content_store.check_publish_deadline(&ticket, &named).map_err(CacheError::ContentStore)?;
         match content_store.publish_manifest(&self.inner.export_name, bytes, &seen, held).await {
             Ok(now) => {
                 *self.inner.manifest_seen.lock() = now;

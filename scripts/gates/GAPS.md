@@ -74,9 +74,9 @@ Legend for ends: S = success, F = failure after a partial write, L = write error
 
 Closed 12-11: the fork rollback and create unwind with a counted owed list (#199), multipart aborts on every end (#204; the bucket lifecycle rule is in infra/modules/{snapshot,checkpoint,artifact}-storage), a HEAD error is `Def::Unknown` and keeps the marker (#201), the ublk device map is atomic and retried (#206), the nbd device map uses the same writer and a failed write fails the add (this PR).
 
-1. A1/A2 residual: the owed fork child (`ExportRouter::owed_fork_children`) is in memory. A crash between the child's PUT and its rollback, or a restart with one owed, leaves a manifest with no definition that pins every pack it names; only a purge of the name (`purge_absent_export`) or a later create of it removes it, and nothing lists such manifests.
+1. A1/A2 residual (not covered by #217's owed-cleanups journal, which journals the create unwind and purge only): the owed fork child (`ExportRouter::owed_fork_children`) is in memory. A crash between the child's PUT and its rollback, or a restart with one owed, leaves a manifest with no definition that pins every pack it names; only a purge of the name (`purge_absent_export`) or a later create of it removes it, and nothing lists such manifests.
 2. B2/C7: the kernel cannot see a PUT that errored but landed; every writer returns `Err(e)` on 5xx (cs:480-483, 688-690). The known row is one instance (lane g-s3-slowdown).
-3. A13/D3: a stranded `.mk` marker on a live, idle volume pins its pack: the writer retries it only at its next publish or claim (`retry_stranded_markers`), and `marker_reclaimable` has no age rule (a time rule needs an axiom that no publish outlives T, enforced by the writer).
+3. A13/D3: closed in this PR (`gc_liveness::marker_stale`, `T-publish`; ARCHITECTURE.md). Residual: the writer's deadline refuses every later publish of a volume that outlived it until a re-attach (loud, counted); bless and layer markers have no age rule.
 4. C2: 7 mutants with no red test; 16 more with no glidefs forward.
 5. A18/A19: local tmp files not in the purge list or any boot sweep.
 6. A7/A8: bases and their sidecars have no deleter at all (decide: immortal by design or a gap).

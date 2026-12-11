@@ -136,6 +136,9 @@ mut_m2_today	-	kernels	-
 mut_m5_today	-	kernels	-
 mut_marker_forgets_failed	-	kernels	-
 mut_marker_never_reclaimed	-	-	GAPS:C2
+mut_marker_stale_never	y	glidefs:test_a_live_holders_marker_is_reclaimed_only_past_the_deadline_and_margin	-
+mut_stale_ignores_margin	y	glidefs:test_a_live_holders_marker_is_reclaimed_only_past_the_deadline_and_margin	-
+mut_publish_ignores_deadline	y	glidefs:a_publish_naming_a_pack_past_its_deadline_is_refused	-
 mut_marker_released_unnamed	-	kernels	-
 mut_marker_retired_unconfirmed	-	kernels	-
 mut_move_forgets_syncing	claimed	-	GAPS:C2

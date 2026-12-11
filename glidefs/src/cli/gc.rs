@@ -181,6 +181,8 @@ struct GcStats {
     manifest_errors: usize,
     /// Markers whose volume's definition the store did not answer for (a HEAD error that is not a 404): they block, the pass is blocked on them.
     markers_unknown: usize,
+    /// Markers of a live holder reclaimed because they outlived the publish deadline (`gc_liveness::marker_stale`).
+    markers_aged: usize,
     /// Packs blocked because their marker listing errored (kept, retried next pass).
     markers_unreadable: usize,
     /// Dead markers whose delete failed (they stay, retried next pass).
@@ -235,6 +237,7 @@ impl GcStats {
         self.manifests_scanned += other.manifests_scanned;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
+        self.markers_aged += other.markers_aged;
         self.markers_unreadable += other.markers_unreadable;
         self.markers_undeleted += other.markers_undeleted;
         self.claims_failed += other.claims_failed;
@@ -351,6 +354,7 @@ pub async fn run_gc(
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
+    println!("Markers reclaimed past the publish deadline: {}", stats.markers_aged);
     println!("Markers unreadable:      {}", stats.markers_unreadable);
     println!("Markers undeleted:       {}", stats.markers_undeleted);
     println!("Leases reaped:           {}", stats.leases_reaped);
@@ -1299,7 +1303,7 @@ async fn reconcile_chunk_packs(
         };
         // A marker blocks unless its holder was superseded or its volume is gone; only unnamed packs with markers are looked into.
         let blocked = if marked_packs.contains(&(chunk_idx, pack_id)) && !listed.in_manifest && !listed.in_snapshot {
-            match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
+            match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats, Utc::now()).await {
                 Ok((blocking, _)) => blocking,
                 Err(e) => {
                     stats.markers_unreadable += 1;
@@ -1382,7 +1386,7 @@ async fn reconcile_chunk_packs(
                 false
             }
         };
-        let blocking = match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
+        let blocking = match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats, Utc::now()).await {
             Ok((blocking, reclaim)) => {
                 for key in reclaim {
                     if let Err(e) = content_store.delete_marker(&key).await {
@@ -1584,10 +1588,11 @@ async fn markers_block(
     chunk_idx: u32,
     pack_id: PackId,
     stats: &mut GcStats,
+    now: DateTime<Utc>,
 ) -> Result<(bool, Vec<ObjectPath>)> {
     let mut blocking = false;
     let mut reclaim = Vec::new();
-    for (key, token) in content_store.list_markers(chunk_idx, pack_id).await? {
+    for (key, token, modified) in content_store.list_markers(chunk_idx, pack_id).await? {
         let reclaimable = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
                 // A manifest that exists but does not parse is unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One
@@ -1615,7 +1620,15 @@ async fn markers_block(
                     stats.markers_unknown += 1;
                     warn!(volume, chunk_idx, pack_id, "marker kept: the volume's definition could not be read (not a 404)");
                 }
-                !unparsed && gc_liveness::marker_reclaimable(stamp, definition, (generation, lease))
+                // A volume's marker older than the publish deadline plus the margin has no publish in flight (`gc_liveness::marker_stale`: the writer
+                // refuses a publish past its deadline). A base or layer name is not published by a volume's flush: no age rule for it.
+                let age_secs = if volume.contains('/') { 0 } else { u64::try_from((now - modified).num_seconds()).unwrap_or(0) };
+                let aged = gc_liveness::marker_reclaimable_aged(stamp, definition, (generation, lease), age_secs);
+                if aged && !gc_liveness::marker_reclaimable(stamp, definition, (generation, lease)) {
+                    stats.markers_aged += 1;
+                    warn!(volume, chunk_idx, pack_id, age_secs, "marker reclaimed: older than the publish deadline, its holder still holds the volume");
+                }
+                !unparsed && aged
             }
             None => false,
         };
@@ -1892,6 +1905,10 @@ impl GcTestReport {
         self.stats.leases_unreaped
     }
     /// Markers kept because their volume's definition could not be read (not a 404).
+    pub fn markers_aged(&self) -> usize {
+        self.stats.markers_aged
+    }
+
     pub fn markers_unknown(&self) -> usize {
         self.stats.markers_unknown
     }
@@ -3130,6 +3147,33 @@ mod tests {
         assert!(cs.list_claims(0, pack).await.unwrap().is_empty(), "the delete leaves no claim behind");
     }
 
+    /// A live, idle holder's marker (the volume's manifest carries the marker's own token) pins its pack until it is older than the publish
+    /// deadline plus the margin; then it is reclaimed and counted (`gc_liveness::marker_stale`). Red under `mut_marker_stale_never` (it never
+    /// goes) and `mut_stale_ignores_margin` (it goes inside the margin, while the holder's commit may still be landing).
+    #[tokio::test]
+    async fn test_a_live_holders_marker_is_reclaimed_only_past_the_deadline_and_margin() {
+        use glidefs_kernels::gc_liveness::{MAX_PUBLISH_SECS, REAP_MARGIN_SECS};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x4040404040404040;
+        cs.stream_chunk_pack(0, pack, one_block_pack(4), 4096, &owner("vm1", 1)).await.unwrap();
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.generation = 1;
+        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        let bound = (MAX_PUBLISH_SECS + REAP_MARGIN_SECS) as i64;
+        let at = |secs: i64| Utc::now() + chrono::Duration::seconds(secs);
+        for secs in [0, MAX_PUBLISH_SECS as i64 + 1, bound - 60] {
+            let mut stats = GcStats::default();
+            let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats, at(secs)).await.unwrap();
+            assert!(blocking && reclaim.is_empty(), "{secs}s old: the holder may still publish");
+            assert_eq!(stats.markers_aged, 0);
+        }
+        let mut stats = GcStats::default();
+        let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats, at(bound + 60)).await.unwrap();
+        assert!(!blocking && reclaim.len() == 1, "stranded past the deadline and the margin: reclaimed");
+        assert_eq!(stats.markers_aged, 1, "and counted");
+    }
+
     /// A marker whose holder is superseded (a newer fence token on the volume's manifest) or whose volume is gone is reclaimed with the
     /// pack; one whose volume has a definition and no manifest yet (its first manifest in flight) is not.
     #[tokio::test]
@@ -3210,7 +3254,7 @@ mod tests {
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays: an unparsable manifest is not 'no manifest'");
         // The marker's own verdict (the incomplete scan above holds the pack before it is asked): blocking, nothing to reclaim.
         let mut stats = GcStats::default();
-        let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats).await.unwrap();
+        let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats, Utc::now()).await.unwrap();
         assert!(blocking && reclaim.is_empty(), "an unparsable holder manifest blocks and its marker is not reclaimed");
     }
 

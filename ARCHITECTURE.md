@@ -674,8 +674,18 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
      A marker whose upload failed (the pack PUT, the claim listing, a retired key) is deleted at once; a delete the store did not
      confirm leaves the marker OWED (`object_owner::marker_fate`, `ContentStore::release_marker`): it stays in `stranded_markers`, is
      logged at error level and deleted again by the next `end_publish`, never forgotten (`mut_marker_forgets_failed`); the process total is the gauge `glidefs_owed_markers`. The list is in memory:
-     a crash with a marker owed leaves it standing, and `gc_liveness::marker_reclaimable` frees it only when a newer token holds the volume
-     or the volume is gone.
+     a crash with a marker owed leaves it standing, and `gc_liveness::marker_reclaimable_aged` frees it when a newer token holds the volume,
+     the volume is gone, or the marker is stale (below).
+   - The age rule (axiom `T-publish`, `gc_liveness::{MAX_PUBLISH_SECS = 24 h, REAP_MARGIN_SECS = 1 h}`): a marker whose holder still holds the volume
+     but stranded it (an idle volume whose owed delete is never retried, a lost list) pins its pack for ever without a clock. The writer keeps the
+     monotonic start of every marker (`pending_markers`) and `ContentStore::check_publish_deadline` refuses, before the manifest PUT, a publish
+     naming a pack whose marker is older than 24 h (`ContentStoreError::PublishTooLate`, `glidefs_publishes_too_late_total`, error log; the
+     markers stay and every later publish is refused too until the volume is re-attached). The collector reclaims a volume's marker (never a
+     base's or layer's) older than 24 h + 1 h by the store's `last_modified` (`marker_stale`; counted as `Markers reclaimed past the publish
+     deadline`); the margin covers the manifest PUT and the clock skew (`lemma_a_stale_marker_has_no_publish_in_flight`, no bound on either).
+     Failure modes: an S3 outage past 24 h with a pack uploaded wedges that volume's publishes, loudly (counted, error); a collector clock
+     more than the margin ahead of the writer's could reap a marker 1 h early (it is skew, not time, that the margin must cover). Mutants:
+     `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`.
 
 Collector, per export prefix, one pass (it takes a token from the collector lease `{prefix}/gc.lease`, advanced by a
 conditional PUT and seeded from the clock, so tokens never repeat):

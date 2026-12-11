@@ -1818,6 +1818,9 @@ where
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_quarantined_total startup files ublk_devices.json that existed and could not be read or parsed, set aside as .corrupt");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_quarantined_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_quarantined_total {}", QUARANTINED.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_publishes_too_late_total manifest publishes refused because a pack they name has a marker older than the publish deadline (gc_liveness axiom T-publish)");
+                    let _ = writeln!(output, "# TYPE glidefs_publishes_too_late_total counter");
+                    let _ = writeln!(output, "glidefs_publishes_too_late_total {}", crate::block::content_store::PUBLISHES_TOO_LATE.load(Ordering::Relaxed));
                 }
                 let _ = writeln!(
                     output,
