@@ -330,6 +330,16 @@ fn is_connectivity_error(e: &object_store::Error) -> bool {
     )
 }
 
+/// Markers of failed uploads whose delete the store has not confirmed, over every `ContentStore` of the process: each pins its pack until a
+/// publish deletes it (`object_owner::marker_fate`). Exported as the gauge `glidefs_owed_markers`; a value that stays above zero is a store
+/// that will not delete.
+static OWED_MARKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The process's owed markers (`glidefs_owed_markers`).
+pub fn owed_markers() -> u64 {
+    OWED_MARKERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct ContentStore {
     object_store: Arc<dyn ObjectStore>,
     base_path: String,
@@ -340,6 +350,9 @@ pub struct ContentStore {
     download_semaphore: Option<Arc<Semaphore>>,
     /// Markers of this store's uploads not yet released by a published manifest.
     pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+    /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
+    /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
+    stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
 }
 
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
@@ -357,6 +370,7 @@ impl ContentStore {
             upload_semaphore: None,
             download_semaphore: None,
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
@@ -1516,7 +1530,7 @@ impl ContentStore {
             let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
                 Ok(entries) => entries,
                 Err(e) => {
-                    let _ = self.object_store.delete(&marker).await;
+                    self.release_marker(marker).await;
                     return Err(e);
                 }
             };
@@ -1525,7 +1539,7 @@ impl ContentStore {
             let claim = match self.claims_standing(chunk_idx, id).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = self.object_store.delete(&marker).await;
+                    self.release_marker(marker).await;
                     return Err(e);
                 }
             };
@@ -1536,11 +1550,11 @@ impl ContentStore {
                 }
                 UploadVerdict::FreshId => {
                     // The pack at the claimed key stays for the collector; our marker goes.
-                    let _ = self.object_store.delete(&marker).await;
+                    self.release_marker(marker).await;
                     attempt += 1;
                 }
                 UploadVerdict::GiveUp => {
-                    let _ = self.object_store.delete(&marker).await;
+                    self.release_marker(marker).await;
                     return Err(ContentStoreError::PackClaimed { chunk_idx, pack_id: id });
                 }
             }
@@ -1617,14 +1631,17 @@ impl ContentStore {
             let upload = upload?;
 
             let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
-            let entries = stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer)
-                .await
-                .map_err(|e| {
-                    ContentStoreError::ObjectStore(object_store::Error::Generic {
+            let entries = match stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    // The upload exists: abort it (awaited, so no part outlives this call) before the error leaves.
+                    writer.abort().await;
+                    return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
                         store: "pack-stream",
                         source: Box::new(e),
-                    })
-                })?;
+                    }));
+                }
+            };
 
             let finish_result = writer.finish().await;
             self.record_s3_result(&finish_result);
@@ -1747,6 +1764,42 @@ impl ContentStore {
         ObjectPath::from(format!("{}claim.{}", self.pack_prefix(chunk_idx, pack_id), token))
     }
 
+    /// Delete the marker of an upload that did not go on to a publish. A delete the store did not confirm leaves the marker owed
+    /// (`object_owner::marker_fate`): it is kept in `stranded_markers`, logged at error level, and deleted again by the next publish
+    /// ([`Self::retry_stranded_markers`]); it is never dropped quietly, because a marker stands between the collector and its pack for as long
+    /// as the volume holds the token that wrote it (`gc_liveness::marker_reclaimable`).
+    async fn release_marker(&self, marker: ObjectPath) {
+        use glidefs_kernels::object_owner::{MarkerDelete, MarkerFate, marker_fate};
+        let result = self.object_store.delete(&marker).await;
+        self.record_s3_result(&result);
+        let deleted = match result {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => MarkerDelete::Gone,
+            Err(e) => {
+                tracing::error!(marker = %marker, error = %e, "could not delete the marker of a failed upload; it pins its pack until a later publish deletes it");
+                MarkerDelete::Failed
+            }
+        };
+        if marker_fate(deleted) == MarkerFate::Owed {
+            self.stranded_markers.lock().push(marker);
+            OWED_MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Delete again every marker an earlier failed delete left owed. Called by each publish; a marker the store still will not delete stays owed.
+    async fn retry_stranded_markers(&self) {
+        let owed = std::mem::take(&mut *self.stranded_markers.lock());
+        // Each one is counted again by `release_marker` if the store still will not delete it.
+        OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        for marker in owed {
+            self.release_marker(marker).await;
+        }
+    }
+
+    /// Markers of failed uploads whose delete is still owed by THIS store (the process total is [`owed_markers`], `glidefs_owed_markers`).
+    pub fn stranded_marker_count(&self) -> usize {
+        self.stranded_markers.lock().len()
+    }
+
     /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
     async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
         let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
@@ -1840,6 +1893,7 @@ impl ContentStore {
     /// serialized). A marker whose pack the manifest does not name (an upload that finished after the manifest was serialized, a
     /// compaction's pack) stays for the publish that does. A marker that cannot be removed now goes back for the next publish.
     pub async fn end_publish(&self, mut ticket: PublishTicket, named: &[(u32, u64)]) {
+        self.retry_stranded_markers().await;
         if ticket.keys.is_empty() {
             return;
         }
@@ -2018,6 +2072,85 @@ mod tests {
         cs.end_publish(ticket, &[(0, 0xb1)]).await;
         assert_eq!(markers(&store), 1, "the marker was not deleted");
         assert_eq!(cs.pending_markers.lock().len(), 1, "an unconfirmed delete leaves the marker pending");
+    }
+
+    /// A store whose multipart uploads are the ledger's: the `ListMultipartUploads` a pack's failure ends are judged by.
+    #[derive(Debug)]
+    struct LedgerStore {
+        inner: InMemory,
+        ledger: Arc<crate::block::pack::fake_multipart::Ledger>,
+    }
+
+    impl std::fmt::Display for LedgerStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "LedgerStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LedgerStore {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, _l: &ObjectPath, _o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            Ok(self.ledger.create())
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    /// A pack over the multipart cutoff whose part or `complete` fails leaves no upload open: `ListMultipartUploads` is empty afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_large_pack_leaves_no_multipart_upload() {
+        use crate::block::pack::fake_multipart::Ledger;
+        use std::sync::atomic::Ordering::SeqCst;
+        // 6 MiB of blocks no codec shrinks: over `MULTIPART_CUTOFF`, so `upload_pack` streams it.
+        let blocks: Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> = (0..48u32)
+            .map(|i| {
+                let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
+                let data: Vec<u8> = (0..128 * 1024)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        x as u8
+                    })
+                    .collect();
+                (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
+            })
+            .collect();
+        let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
+        for (fail_part, fail_complete) in [(Some(0), false), (None, true), (None, false)] {
+            let ledger = Arc::new(Ledger::default());
+            *ledger.fail_part.lock() = fail_part;
+            ledger.fail_complete.store(fail_complete, SeqCst);
+            let store = ContentStore::new(Arc::new(LedgerStore { inner: InMemory::new(), ledger: Arc::clone(&ledger) }), "db");
+            let r = store.upload_pack(&blocks, 131072, &path).await;
+            assert_eq!(r.is_err(), fail_part.is_some() || fail_complete, "part {fail_part:?}, complete failing {fail_complete}");
+            for _ in 0..200 {
+                if ledger.open() == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(ledger.open(), 0, "part {fail_part:?}, complete failing {fail_complete}: no multipart upload may stay open");
+        }
     }
 
     /// A purge deletes no pack (`glidefs_kernels::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`): the keys `ContentStore` writes a pack
@@ -2534,5 +2667,93 @@ mod tests {
         assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Commit);
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
         assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Rollback);
+    }
+
+    /// An object store that fails the next `fail_pack_puts` PUTs of a pack and the next `fail_mk_deletes` deletes of a marker.
+    #[derive(Debug)]
+    struct MarkerFaultStore {
+        inner: InMemory,
+        fail_pack_puts: std::sync::atomic::AtomicU32,
+        fail_mk_deletes: std::sync::atomic::AtomicU32,
+    }
+
+    impl MarkerFaultStore {
+        fn take(counter: &std::sync::atomic::AtomicU32) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            counter.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
+        }
+    }
+
+    impl std::fmt::Display for MarkerFaultStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "MarkerFaultStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for MarkerFaultStore {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            if location.as_ref().ends_with(".pack") && Self::take(&self.fail_pack_puts) {
+                return Err(object_store::Error::Generic { store: "MarkerFaultStore", source: Box::new(std::io::Error::other("503 SlowDown")) });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &ObjectPath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
+            if location.as_ref().ends_with(".mk") && Self::take(&self.fail_mk_deletes) {
+                return Err(object_store::Error::Generic { store: "MarkerFaultStore", source: Box::new(std::io::Error::other("500 InternalError")) });
+            }
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// A pack upload fails and so does the delete of its marker: the marker is owed (`object_owner::marker_fate`), counted and logged, and
+    /// the next publish deletes it. `mut_marker_forgets_failed` (today's `let _ = delete(..)`) drops it, so the marker stands for as long as
+    /// the volume holds its token and pins the pack (`gc_liveness::marker_reclaimable`).
+    #[tokio::test]
+    async fn a_marker_whose_delete_failed_is_deleted_by_the_next_publish() {
+        use futures::TryStreamExt;
+        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into() });
+        let store = ContentStore::new(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let chunk_size: u32 = 128 * 1024;
+        let data = vec![7u8; chunk_size as usize];
+        let blocks = vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))];
+        let markers = |fault: &Arc<MarkerFaultStore>| {
+            let fault = Arc::clone(fault);
+            async move {
+                let all: Vec<_> = fault.inner.list(None).try_collect().await.unwrap();
+                all.into_iter().filter(|m| m.location.as_ref().ends_with(".mk")).count()
+            }
+        };
+
+        let failed = store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &PublishOwner::new("vol", 1, 1)).await;
+        assert!(failed.is_err(), "the pack PUT was refused");
+        assert_eq!(markers(&fault).await, 1, "the marker's delete failed: it stands");
+        assert_eq!(store.stranded_marker_count(), 1, "and it is owed, not forgotten");
+        assert_eq!(owed_markers(), 1, "and the process gauge shows it");
+
+        // The next publish (any manifest PUT) deletes it.
+        let ticket = store.begin_publish();
+        store.end_publish(ticket, &[]).await;
+        assert_eq!(markers(&fault).await, 0, "the owed marker is gone after the next publish: nothing is left to pin the pack");
+        assert_eq!(store.stranded_marker_count(), 0);
+        assert_eq!(owed_markers(), 0, "and the gauge drains with it");
     }
 }

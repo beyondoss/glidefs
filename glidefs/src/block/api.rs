@@ -1673,6 +1673,25 @@ where
                 let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_pending Intents of failed creates whose store state is not yet deleted (alert: > 0 for 10m)");
                 let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_pending gauge");
                 let _ = writeln!(output, "glidefs_unsaved_unwind_pending {}", router.unsaved_unwind_pending());
+                let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
+                let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
+                let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
+                let _ = writeln!(output, "# HELP glidefs_owed_fork_children Child manifests of failed forks whose delete is owed: each pins its packs until the name is created again");
+                let _ = writeln!(output, "# TYPE glidefs_owed_fork_children gauge");
+                let _ = writeln!(output, "glidefs_owed_fork_children {}", router.owed_fork_children());
+                let _ = writeln!(output, "# HELP glidefs_owed_markers Pending-publish markers of failed uploads whose delete the store has not confirmed: each pins its pack until a later publish deletes it");
+                let _ = writeln!(output, "# TYPE glidefs_owed_markers gauge");
+                let _ = writeln!(output, "glidefs_owed_markers {}", crate::block::content_store::owed_markers());
+            }
+            {
+                use crate::block::pack::{ABORT_ABANDONED, ABORT_ABORTED, ABORT_RETRIED, ABORT_SHUTDOWN_PENDING, ABORT_UNSCHEDULED};
+                use std::fmt::Write;
+                use std::sync::atomic::Ordering;
+                let _ = writeln!(output, "# HELP glidefs_multipart_abort_total How multipart uploads that did not complete ended: aborted, retried (a failed abort attempt), abandoned (retries spent: parts stay billed until the bucket lifecycle rule runs), unscheduled (dropped with no runtime to abort on), shutdown_pending (a drop-spawned abort unfinished at shutdown)");
+                let _ = writeln!(output, "# TYPE glidefs_multipart_abort_total counter");
+                for (result, c) in [("aborted", &ABORT_ABORTED), ("retried", &ABORT_RETRIED), ("abandoned", &ABORT_ABANDONED), ("unscheduled", &ABORT_UNSCHEDULED), ("shutdown_pending", &ABORT_SHUTDOWN_PENDING)] {
+                    let _ = writeln!(output, "glidefs_multipart_abort_total{{result=\"{result}\"}} {}", c.load(Ordering::Relaxed));
+                }
             }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
@@ -1771,6 +1790,21 @@ where
                     let _ = writeln!(output, "# HELP glidefs_ublk_teardown_attempts_failed_total STOP_DEV or DEL_DEV commands of a teardown that failed (retried)");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_teardown_attempts_failed_total counter");
                     let _ = writeln!(output, "glidefs_ublk_teardown_attempts_failed_total {failed}");
+                }
+                {
+                    use crate::block::ublk::device_map::{GIVE_UPS, QUARANTINED, UNREGISTER_FAILURES, WRITE_FAILURES};
+                    let _ = writeln!(output, "# HELP glidefs_ublk_device_map_write_failures_total writes of ublk_devices.json that failed (each is retried with backoff; a create or delete waits on it). Rising means the cache dir is unwritable");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_write_failures_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_device_map_write_failures_total {}", WRITE_FAILURES.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_device_map_give_ups_total changes of ublk_devices.json given up on after bounded retries (the waiting create or delete got an error)");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_give_ups_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_device_map_give_ups_total {}", GIVE_UPS.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_unregister_failures_total ublk devices that could not be taken down after their device-map write failed at registration (each is leaked)");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_unregister_failures_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_unregister_failures_total {}", UNREGISTER_FAILURES.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_device_map_quarantined_total startup files ublk_devices.json that existed and could not be read or parsed, set aside as .corrupt");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_quarantined_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_device_map_quarantined_total {}", QUARANTINED.load(Ordering::Relaxed));
                 }
                 let _ = writeln!(
                     output,

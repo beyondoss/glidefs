@@ -189,6 +189,8 @@ mut_delete_ignores_marker = []
 mut_delete_without_claim = []
 # No marker is ever reclaimable: a dead holder's marker stays for ever (the leak).
 mut_marker_never_reclaimed = []
+# A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
+mut_unknown_reads_absent = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
@@ -202,6 +204,16 @@ mut_index_skips_listed = []
 mut_index_off_by_one = []
 # A purge deletes the manifest before the entry (the old order): Verus red on `purge_index::thm_a_purge_cut_short_is_found_again`; glidefs `a_purge_deletes_a_snapshots_index_entry_before_its_manifest`.
 mut_purge_manifest_first = []
+# object_owner: a failed fork deletes the manifest another writer holds at the child's name: glidefs `a_fork_whose_publish_errored_never_deletes_another_writers_manifest`.
+mut_rollback_deletes_other = []
+# object_owner: a failed fork keeps the child manifest it wrote (the GC root that pins its packs): glidefs `a_fork_that_fails_after_its_put_leaves_no_manifest`.
+mut_rollback_keeps_sent = []
+# object_owner: a rollback whose re-read failed is a quiet success: glidefs `a_fork_rollback_that_cannot_read_the_child_reports_it`.
+mut_rollback_forgives_unread = []
+# object_owner: a marker whose delete failed is forgotten: glidefs `a_marker_whose_delete_failed_is_deleted_by_the_next_publish`.
+mut_marker_forgets_failed = []
+# object_owner: a purge of a name with no definition does not look for the manifest a failed create left: glidefs `a_purge_of_a_name_with_no_definition_removes_the_manifest_a_failed_create_left`.
+mut_orphan_purge_skips_pool = []
 # The collector's sweep of orphaned snapshot index entries (`purge_index::sweep_orphan`): deletes a live entry / deletes on an unreadable manifest / deletes a fresh entry: Verus red; kernels `purge_index.rs` si1 and glidefs `cli::gc` tests.
 mut_sweep_ignores_manifest = []
 mut_sweep_deletes_unknown = []
@@ -227,6 +239,14 @@ mut_snapshot_refuses_identical = []
 mut_s11_probe_create_only = []
 # A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
 mut_probe_unreachable_is_unsupported = []
+# Today's multipart upload ends: only a failed part aborts; a failed stream, a dropped future (cancel, panic) leaves the upload and its billed parts: Verus red on `multipart_abort::thm_an_ended_upload_is_completed_or_aborted`; glidefs `pack::tests::a_failed_stream_aborts_the_upload`, `a_cancelled_upload_is_aborted`.
+mut_mp_open_not_aborted = []
+# A failed `complete` leaves the upload (it may not have landed): same theorem; glidefs `pack::tests::a_failed_complete_aborts_the_upload`.
+mut_mp_completing_not_aborted = []
+# Today's `let _ = abort()`: a failed abort is done: Verus red on `multipart_abort::thm_a_failed_abort_is_never_forgotten`; glidefs `pack::tests::a_failed_abort_is_retried_then_counted`.
+mut_mp_failed_abort_is_done = []
+# An abort that retries for ever (the liveness partner): Verus red on `multipart_abort::thm_a_failed_abort_ends_within_the_bound`; glidefs `pack::tests::a_failed_abort_is_retried_then_counted`.
+mut_mp_abort_never_gives_up = []
 # Today's purge: a failed listing, a failed delete and a refusal are lost and the purge reports done: Verus red on `purge_tally::thm_done_means_every_item_was_removed`.
 mut_s4_purge_swallows = []
 # A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.
@@ -277,6 +297,9 @@ mut_dv4_today = []
 # device_map_kernel: a change is covered before it is written / the writer stops with a change unwritten: glidefs `ublk::device_map::tests`.
 mut_flush_unwritten = []
 mut_writer_stops_early = []
+# device_map_kernel: a failed write is marked written / a file that does not parse is taken for no file: glidefs `ublk::device_map::tests`, `ublk::tests`.
+mut_failed_write_marked_written = []
+mut_corrupt_is_fresh = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
