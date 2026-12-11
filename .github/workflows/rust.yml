@@ -518,6 +518,28 @@ jobs:
       - name: Fuzz block decompress (LZ4 + zstd auto-detect)
         run: cargo fuzz run fuzz_decompress_block -- -max_total_time=30
 
+  # The rigor gates (scripts/gates/README.md): a new inline decision, a swallowed error, an inline give-up bound, a mutant that is not
+  # forwarded, vacuous or untested, and a kernel no production code calls, each fail here. Static and fast; the mutant sweep runs on AWS.
+  gates:
+    name: Rigor gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Gate self-tests
+        run: |
+          bash scripts/gates/test-gate-sites.sh
+          bash scripts/gates/test-gate-mutants.sh
+      - name: Site ratchet (effects, fail-loud, give-up bounds)
+        run: python3 scripts/gates/gate-sites.py . "${BASE_REF:-origin/main}"
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+      - name: Mutant registry
+        run: python3 scripts/gates/gate-mutants.py . "${BASE_REF:-origin/main}"
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+
   verus:
     name: Verus kernels
     runs-on: ubuntu-latest
@@ -525,14 +547,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prove the kernels
         run: scripts/verify-kernels.sh
-      - name: Each mutation goes red
+      # The mutants a Verus proof must go red under are the registry's `y` rows (scripts/gates/mutants.tsv), never a list written here
+      # (gate-mutants.py CI-HAND-LIST). The Rust-test half of each mutant is scripts/gates/sweep-mutants.sh, on AWS before a PR lands.
+      - name: Each Verus-swept mutation goes red
         run: |
-          for f in mut_list_ignores_owner mut_retry_answers_bare_marker mut_retry_answers_lowest mut_counter_wraps mut_closed_tag_still_cuts mut_closed_marker_removed_early mut_expired_cut_writes mut_store_config_unchecked mut_attach_admits_older mut_token_revision_dominates mut_seize_stamps_the_lower mut_detach_reports_before_flush mut_drained_ignores_syncing mut_detach_ignores_the_final_sync mut_export_leaves_before_the_final_sync; do
-            if scripts/verify-kernels.sh --features "$f"; then echo "mutation $f verified: the proof is vacuous"; exit 1; fi
-          done
-      - name: Each volume mutation goes red
-        run: |
-          for f in mut_evict_before_manifest mut_write_keeps_syncing mut_stranded_marked_absent mut_attach_keeps_deviceless mut_gc_reclaims_named mut_gc_ignores_manifests mut_drop_counts_inflight_registration mut_cut_steps_skip_the_lock mut_keep_omits_clock_skew mut_purge_gate_admits_packs; do
+          awk -F'\t' '!/^#/ && $2=="y" {print $1}' scripts/gates/mutants.tsv | while read -r f; do
             if scripts/verify-kernels.sh --features "$f"; then echo "mutation $f verified: the proof is vacuous"; exit 1; fi
           done
       - uses: dtolnay/rust-toolchain@stable

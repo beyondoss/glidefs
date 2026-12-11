@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""gate-sites.py <tree> [<base-ref>] [--tsv out] [--self-test]: GlideFS's site ratchet (12-11). Three families, one engine, one file
+(scripts/gates/sites.tsv). Decisions belong to a pure kernel (kernels/src/*.rs, proven in Verus); a shell reads facts, calls the
+kernel, acts. This gate keeps a new inline decision, a swallowed error, or an inline give-up bound from merging.
+  effect     a destructive or overwriting effect: store delete/put, local remove/rename. GUARDED when its enclosing fn calls a kernel
+             (a `glidefs_kernels::` path or a `<kernel module>::` call) AND names how the facts it read stay current to the act (a lock,
+             a CAS/If-Match/etag, a fence). Both are a text check; the reviewer still reads the fn.
+  failloud   a Result thrown away on an effect: `let _ = <effect>`, `.ok()` and `.is_ok()/.is_err()` as a bool on a store/S3/fs/channel
+             effect. Never GUARDED: handle the error, or list the site with a reason.
+  bound      an inline give-up bound (`for _ in 0..N`, a MAX_*/ATTEMPTS/RETRIES loop limit). GUARDED only when the bound is a kernel item.
+A site is keyed (family, file, enclosing fn, kind, call count in that fn): a new call in a fn changes its key, so it cannot hide
+behind an old listing. The row's status:
+  gap   tracked work: ref = the tracker row (GAPS:<id> = the 12-11 audit, a bead/PR id, or UNREVIEWED = found by this gate, not yet
+        read), why = the one line. The gap set only shrinks vs <base-ref>; fixing a site deletes its row (a gap row on a site that is
+        now guarded or gone is STALE).
+  ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
+        is ALLOW-GREW unless it was a gap there: guard the site); failloud and bound `ok` rows may be added, a reviewer reads the diff.
+Beyond's dev/.scripts/gate-effect-sites.py is the model (scan, key, ratchet); EFFECTS and the families here are GlideFS's own."""
+import sys, os, re, subprocess, collections
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+if "--self-test" in sys.argv:
+    sys.exit(subprocess.call(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-gate-sites.sh")]))
+tree = args[0]; tsv = sys.argv[sys.argv.index("--tsv") + 1] if "--tsv" in sys.argv else None
+if tsv: args = [a for a in args if a != tsv]
+base = args[1] if len(args) > 1 else None
+ROWS = "scripts/gates/sites.tsv"
+SKIP = re.compile(r"(^|/)(tests|benches|examples|fuzz|loom-tests|bin)/|_test\.rs$|_tests\.rs$|/tests\.rs$|_model\.rs$|/build\.rs$|test_utils|/testing/|^kernels/")
+SRC = re.compile(r"^(glidefs/src|glidefs/ublk-core|oci-registry/src|ext4/src)/.*\.rs$")
+VERB = (r"(?:\.await\b|\b(?:fs|File|OpenOptions|tokio::fs)::\w+\(|\.(?:delete|put|put_opts|put_multipart|head|get|get_opts|list|copy|rename|write|write_all|"
+        r"read|read_exact|sync_all|sync_data|set_len|flush|abort|send|remove|create|create_dir_all|metadata|persist|unlink)\w*\()")
+EFFECTS = {
+    "store_delete": r"\.delete\(|\.delete_(?:manifest|snapshot|all_snapshots|export_definition|own_image_entry|chunk_pack|marker|index_entry|layer_subtree|if_match)\(|\.purge_(?:s3_state|prefix)\(",
+    "fs_remove": r"\bremove_file\(|\bremove_dir_all\(|\bremove_dir\(",
+    "fs_write": r"\bfs::write\(",
+    "fs_rename": r"\bfs::rename\(|\.rename\(",
+    "store_put": r"\.put\(|\.put_opts\(",
+}
+FAILLOUD = {
+    "let_discard": r"\blet\s+_\s*=\s*[^;{}]*?" + VERB + r"[^;]*;",
+    "ok_discard": r"[^;{}]*?" + VERB + r"[^;]*?\.ok\(\)",
+    "is_ok_bool": r"[^;{}]*?" + VERB + r"[^;]*?\.is_(?:ok|err)\(\)",
+}
+# an `Err` arm or `if let Err` on an effect whose body only logs: the failure is not returned, counted or cleaned up (log_only)
+LOGMAC = re.compile(r"\b(?:tracing::)?(?:warn|error|info|debug|trace)!\(")
+ESCAPE = re.compile(r"\breturn\b|\?|\bErr\(|\bbreak\b|\bcontinue\b|\bpanic!|\bunreachable!|\.inc\(|\bmetrics?\b|\bcounter|\bfail\w*\(|\bbail!|\.store\(|\bset\(|\bsend\(|\bsend_replace\(|\b\w+ = ")
+BOUNDS = {
+    "for_bound": r"\bfor\s+_\w*\s+in\s+0\.\.(?:=)?\s*(?:\d\w*|[A-Z][A-Z0-9_]+)\b",
+    "limit_const": r"\b(?:MAX|HOLD)_[A-Z_]*(?:ATTEMPT|RETR|ITER|TRIES)S?[A-Z_]*\b(?=\s*[<>=!]|\s*\))",
+}
+def kernel_modules():
+    d = os.path.join(tree, "kernels/src")
+    return sorted(f[:-3] for f in os.listdir(d) if f.endswith(".rs") and f != "lib.rs") if os.path.isdir(d) else []
+MODS = kernel_modules()
+KERNEL = re.compile(r"\bglidefs_kernels\b|\b(?:" + "|".join(MODS or ["_no_kernels_"]) + r")::\w+")
+LOCK = re.compile(r"\.lock\(|\block_(?:owned|for|shared|write|read)\w*|\b(?:read|write)_lock\b|_lock\b|\.(?:read|write)\(\)\.await|\bcas\w*\(|compare_and|\bPutMode::(?:Update|Create)|"
+                  r"\bif_match|\bIfMatch|\betag\b|\be_tag\b|\bfence\w*|\bexpected_\w+|\bSemaphore|\.acquire\(")
+TOK = re.compile(r"""//[^\n]*|/\*.*?\*/|(?<![\w])b?r(#*)".*?"\1|b?"(?:[^"\\]|\\.)*"|b?'(?:[^'\\\n]|\\u\{[0-9a-fA-F_]+\}|\\x[0-9a-fA-F]{2}|\\.)'""", re.S)
+def code(t):  # text without comments and string/char literals, line numbers kept (one pass: a quote in a comment or a '"' char is not a string)
+    def sub(m):
+        x = m.group(0)
+        return "\n" * x.count("\n") if x.startswith("/") else '""' + "\n" * x.count("\n") if '"' in x[:3] or x.startswith(("r", "b")) else "''"
+    return TOK.sub(sub, t)
+def strip_logs(b):  # the body without its log macro calls (their `error = ?e` arguments are not an escape)
+    while True:
+        m = LOGMAC.search(b)
+        if not m: return b
+        d, j = 1, m.end()
+        while j < len(b) and d: d += (b[j] == "(") - (b[j] == ")"); j += 1
+        b = b[:m.start()] + b[j:]
+def span(t, i):
+    d = 1
+    while i < len(t) and d: d += (t[i] == "{") - (t[i] == "}"); i += 1
+    return i
+def drop_tests(t):  # blank `#[cfg(test)] mod x { .. }`, #[test] and #[tokio::test] fns
+    for pat in (r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+\s*\{", r"#\[(?:tokio::)?test[^\]]*\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+\w+[^{;]*\{"):
+        while True:
+            m = re.search(pat, t)
+            if not m: break
+            e = span(t, m.end()); t = t[:m.start()] + "\n" * t[m.start():e].count("\n") + t[e:]
+    return t
+FNRE = re.compile(r"\bfn\s+([A-Za-z_0-9]+)[^{;]*\{")
+def scan(read, files):
+    """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
+    out = {}
+    for f in files:
+        if not SRC.match(f) or SKIP.search(f): continue
+        t = drop_tests(code(read(f)))
+        fns = [(m.start(), span(t, m.end()), m.group(1)) for m in FNRE.finditer(t)]
+        hits = collections.defaultdict(list)
+        for fam, table in (("effect", EFFECTS), ("failloud", FAILLOUD), ("bound", BOUNDS)):
+            for kind, rx in table.items():
+                for m in re.finditer(rx, t):
+                    if re.search(r"\bfn\s+\w*$", t[max(0, m.start() - 12):m.start()]): continue
+                    if fam == "failloud" and kind != "let_discard": anchor = m.end()
+                    else: anchor = m.start()
+                    cand = [x for x in fns if x[0] <= anchor < x[1]]
+                    if not cand: continue
+                    s, e, fname = min(cand, key=lambda x: x[1] - x[0])
+                    hits[(fam, fname, kind, s, e)].append((t.count("\n", 0, anchor) + 1, m.group(0)))
+        for m in re.finditer(r"\bif\s+let\s+Err\(\s*\w+\s*\)\s*=\s*([^{;]*?)\{|\bErr\(\s*\w+\s*\)\s*=>\s*(\{)?", t):
+            if m.group(1) is not None:
+                if not re.search(VERB, m.group(1)): continue
+                body = t[m.end():span(t, m.end())]
+            else:
+                pre = t[max(0, m.start() - 500):m.start()]; k = pre.rfind("match ")
+                if k < 0 or not re.search(VERB, pre[k:]): continue
+                if m.group(2): body = t[m.end():span(t, m.end())]
+                else:
+                    j = m.end(); d = 0
+                    while j < len(t) and not (d == 0 and t[j] in ",}"): d += t[j] in "({[" ; d -= t[j] in ")}]"; j += 1
+                    body = t[m.end():j]
+            if not LOGMAC.search(body) or ESCAPE.search(strip_logs(body)): continue
+            cand = [x for x in fns if x[0] <= m.start() < x[1]]
+            if cand:
+                s_, e_, fname = min(cand, key=lambda x: x[1] - x[0])
+                hits[("failloud", fname, "log_only", s_, e_)].append((t.count("\n", 0, m.start()) + 1, m.group(0)))
+        for (fam, fname, kind, s, e), ms in hits.items():
+            body = t[s:e]
+            if fam == "effect": v = "GUARDED" if KERNEL.search(body) and LOCK.search(body) else "OPEN"
+            elif fam == "bound": v = "GUARDED" if any(re.search(r"(?:" + "|".join(MODS or ["_no_"]) + r")::\w+|_kernel::", m[1]) for m in ms) else "OPEN"
+            else: v = "OPEN"
+            out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
+    return out
+def tab(text):
+    return [l.split("\t") for l in text.split("\n") if l.strip() and not l.startswith("#")]
+def keyof(r): return (r[0], r[1], r[2], r[3], int(r[4]))
+def lsfiles():
+    return [f for f in subprocess.check_output(["git", "-C", tree, "ls-files"]).decode().split("\n") if f.endswith(".rs")]
+rd = lambda f: open(os.path.join(tree, f), errors="replace").read()
+def rdbase(f): return subprocess.check_output(["git", "-C", tree, "show", f"{base}:{f}"], stderr=subprocess.DEVNULL).decode(errors="replace")
+sites = scan(rd, lsfiles())
+rows = tab(rd(ROWS)) if os.path.exists(os.path.join(tree, ROWS)) else []
+bad = []
+listed = {}
+for r in rows:
+    if len(r) < 8 or r[5] not in ("gap", "ok") or not r[4].isdigit(): bad.append(f"BAD-ROW {' '.join(r[:5])}: want family file fn kind calls status(gap|ok) ref why"); continue
+    if r[0] not in ("effect", "failloud", "bound"): bad.append(f"BAD-ROW {' '.join(r[:5])}: family {r[0]}"); continue
+    if r[5] == "gap" and not re.match(r"^(GAPS:[A-D]\d+|UNREVIEWED|[A-Za-z]+-\d+|#\d+)$", r[6]): bad.append(f"BAD-GAP-REF {' '.join(r[:5])}: ref {r[6]!r} is not a tracker row (GAPS:D2, a bead id, #PR, or UNREVIEWED)")
+    if r[5] == "ok" and len(r[7].strip()) < 20: bad.append(f"BAD-OK-WHY {' '.join(r[:5])}: say what makes it fine (>= 20 chars)")
+    if keyof(r) in listed: bad.append(f"DUP-ROW {' '.join(r[:5])}")
+    listed[keyof(r)] = r
+verdict = {}
+for k, (v, lines) in sites.items():
+    verdict[k] = v if v == "GUARDED" else (listed[k][5].upper() if k in listed else "NEW")
+for k in sorted(listed):
+    if k not in sites: bad.append(f"STALE-ROW {' '.join(map(str, k))}: no such site any more; delete the row")
+    elif sites[k][0] == "GUARDED": bad.append(f"STALE-ROW {' '.join(map(str, k))}: now guarded; delete the row")
+new = sorted(k for k, v in verdict.items() if v == "NEW")
+if base:
+    try: brows = tab(rdbase(ROWS))
+    except subprocess.CalledProcessError: brows = None
+    if brows is not None:
+        bgap = {keyof(r) for r in brows if len(r) > 5 and r[5] == "gap"}; ball = {keyof(r) for r in brows if len(r) > 5}
+        for k, r in sorted(listed.items()):
+            if r[5] == "gap" and k not in bgap: bad.append(f"GAP-GREW {' '.join(map(str, k))}: not a tracked gap on {base}; fix the site (the gap set only shrinks)")
+            if r[5] == "ok" and k[0] == "effect" and k not in ball: bad.append(f"ALLOW-GREW {' '.join(map(str, k))}: not listed on {base}; guard the site (kernel + lock/CAS)")
+            if r[5] == "ok" and k not in ball and k[0] != "effect": print(f"note: new ok row {' '.join(map(str, k))}: {r[7][:80]}")
+cnt = collections.Counter((k[0], v) for k, v in verdict.items())
+print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
+if tsv:
+    with open(tsv, "w") as o:
+        for k in sorted(sites): o.write("\t".join([verdict[k], *map(str, k), ",".join(map(str, sites[k][1]))]) + "\n")
+for k in new: print(f"NEW-SITE {k[1]}:{sites[k][1][0]} in fn {k[2]}: {k[0]}/{k[3]} x{k[4]}: " + {"effect": "call a kernel on facts read under the same lock/CAS, then act", "failloud": "handle the error (return it, or fail visibly and clean up), or list the site with a reason", "bound": "the give-up bound is a kernel item (a proven liveness rank), not a literal"}[k[0]])
+for b in bad: print(b)
+if new or bad: print("GATE-SITES-RED"); sys.exit(1)
+print("gate-sites OK")
