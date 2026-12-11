@@ -20,7 +20,7 @@
 
 pub mod buffer_pool;
 pub mod device;
-mod device_map;
+pub(crate) mod device_map;
 mod ffi_layout;
 pub mod numa;
 pub(crate) mod teardown;
@@ -260,13 +260,7 @@ impl UblkServer {
             return HashMap::new();
         };
         let path = cache_dir.join(DEVICE_MAP_FILE);
-        let Ok(data) = std::fs::read_to_string(&path) else {
-            return HashMap::new();
-        };
-        let Ok(map): Result<HashMap<String, i32>, _> = serde_json::from_str(&data) else {
-            tracing::warn!("corrupt {DEVICE_MAP_FILE}, ignoring");
-            return HashMap::new();
-        };
+        let map = device_map::load(&path);
         for (name, dev_id) in &map {
             tracing::debug!(export = %name, dev_id, "loaded persisted ublk device id");
         }
