@@ -3,6 +3,7 @@
 //! in each module's `verus!` block and `scripts/verify-kernels.sh` checks them.
 
 pub mod attach_kernel;
+pub mod attempts;
 pub mod backfill_kernel;
 pub mod block_counters;
 pub mod claim_kernel;
@@ -20,6 +21,7 @@ pub mod manifest_cover;
 pub mod manifest_decode;
 pub mod manifest_publish;
 pub mod multipart_abort;
+pub mod marker_release;
 pub mod pack_index;
 pub mod gc_liveness;
 pub mod live_after;
