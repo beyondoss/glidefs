@@ -105,8 +105,13 @@ mut_g2_today	-	glidefs:test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark	-
 mut_g3_manifests_first	-	kernels	-
 mut_g3_no_recheck	-	glidefs:test_g3_a_fork_commits_only_if_its_source_is_unchanged	-
 mut_g4_skip_unreadable	-	kernels	-
+mut_gc_claim_delete_no_retry	-	glidefs:test_gc_retries_the_removal_of_its_own_claim	-
+mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
+mut_gc_claim_plain_put	-	glidefs:test_gc_refuses_a_claim_that_already_stands_under_its_token	-
 mut_gc_ignores_manifests	y	kernels	-
+mut_gc_index_failure_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
 mut_gc_reclaims_named	y	kernels	-
+mut_gc_unparsed_manifest_reclaims	-	glidefs:test_a_marker_whose_manifest_does_not_parse_keeps_the_pack_and_is_counted	-
 mut_h2_today	-	kernels	-
 mut_h4_today	-	kernels	-
 mut_h_cutover_send_revives	-	kernels	-
@@ -204,6 +209,8 @@ mut_teardown_detach_in_caller	-	-	GAPS:C2
 mut_teardown_releases_before_delete	-	kernels	-
 mut_token_revision_dominates	y	kernels	-
 mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_head_is_not_absent	-
+mut_unwind_ignores_identity	-	glidefs:an_unwind_never_purges_a_live_same_token_attach	-
+mut_unwind_keeps_manifest	-	glidefs:a_create_whose_definition_save_fails_leaves_no_object	-
 mut_unwind_removes_recovered_wal	claimed	kernels	GATES-1
 mut_w1_today	-	kernels	-
 mut_w2_cut_ignores_inflight	claimed	kernels	GATES-1
@@ -232,3 +239,7 @@ mut_x6_shard_out_of_range	-	kernels	-
 mut_x7_today	-	kernels	-
 mut_x8_block_order	-	kernels	-
 mut_x9_fetch_before_claim	-	kernels	-
+mut_zc1_evict_ignores_pin	y	glidefs:a_pinned_block_is_not_evicted	-
+mut_zc2_evict_retry_off_by_one	y	kernels	-
+mut_zc3_slot_wait_proceeds	y	kernels	-
+mut_zc4_slot_wait_ignores_deadline	y	kernels	-

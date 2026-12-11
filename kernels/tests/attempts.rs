@@ -2,10 +2,10 @@
 //! `mut_attempts_unbounded`, `mut_attempts_retries_permanent` and `mut_backoff_uncapped`
 //! (`cargo test -p glidefs-kernels --features mut_x --test attempts`).
 
-use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
+use glidefs_kernels::attempts::{backoff_after, bound, next_try, zc_refused_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 
-const SITES: [Site; 8] =
-    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite];
+const SITES: [Site; 9] =
+    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease];
 
 /// The loop every site runs: try, on a retryable failure ask the kernel, stop on `GiveUp`. A loop whose every try fails makes exactly `bound`
 /// tries (the liveness lemma, run). Capped at `bound + 2` so a mutant that never gives up fails the test instead of hanging it.
@@ -31,7 +31,7 @@ fn a_failing_loop_gives_up_after_exactly_its_bound() {
 #[test]
 fn the_bounds_are_the_ones_the_loops_had() {
     let got: Vec<u32> = SITES.iter().map(|s| bound(*s)).collect();
-    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8]);
+    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8, 3]);
 }
 
 /// A failure no retry cures costs no second try, at any count.
@@ -69,4 +69,19 @@ fn the_drain_backoff_doubles_to_its_cap_and_stays() {
     assert_eq!(&seen[..8], &[100, 200, 400, 800, 1600, 3200, 5000, 5000]);
     assert!(total <= 510_000, "{total} ms");
     assert_eq!(backoff_after(BACKOFF_CAP_MS), BACKOFF_CAP_MS);
+}
+
+/// A zero-copy write over `blocks` blocks refused at most once per block, of either kind (held slot or eviction), is never given up on, and one that
+/// keeps being refused is given up on at `blocks + 1` refusals. Red under `mut_zc2_evict_retry_off_by_one` (it gives up with a block still winnable).
+#[test]
+fn a_zero_copy_write_is_refused_at_most_once_per_block_and_never_given_up_on_for_it() {
+    for blocks in 1..=100u32 {
+        for held in 0..=blocks {
+            for evicted in 0..=(blocks - held) {
+                assert_eq!(zc_refused_next(held, evicted, blocks), Next::Again, "held {held} evicted {evicted} of {blocks}");
+            }
+            assert_eq!(zc_refused_next(held, blocks - held + 1, blocks), Next::GiveUp, "{blocks} blocks, {held} held");
+        }
+        assert_eq!(zc_refused_next(blocks + 1, 0, blocks), Next::GiveUp);
+    }
 }

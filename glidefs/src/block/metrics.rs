@@ -26,6 +26,18 @@ pub struct ExportMetrics {
     /// Total number of NBD write commands from guest
     pub guest_write_ops: AtomicU64,
 
+    /// Zero-copy promote refusals over a held promote slot (a sibling's materialization of the block in flight): each is waited out, then retried.
+    pub zc_refused_held: AtomicU64,
+
+    /// Zero-copy promote refusals with no slot held (a flush evicted the block before the pin was seen, or a stranded block): retried at once.
+    pub zc_refused_evicted: AtomicU64,
+
+    /// Zero-copy writes failed with EIO because the refusals ran past the range's bound (`attempts::zc_refused_next`). Expected 0.
+    pub zc_prepare_gave_up: AtomicU64,
+
+    /// Zero-copy writes failed with EIO because a sibling's slot was still held at the wait's deadline (`backfill_kernel::slot_wait`). Expected 0.
+    pub zc_slot_wait_timeouts: AtomicU64,
+
     /// Total bytes read by guest
     pub guest_bytes_read: AtomicU64,
 
@@ -363,6 +375,10 @@ impl Default for ExportMetrics {
         Self {
             guest_bytes_written: AtomicU64::new(0),
             guest_write_ops: AtomicU64::new(0),
+            zc_refused_held: AtomicU64::new(0),
+            zc_refused_evicted: AtomicU64::new(0),
+            zc_prepare_gave_up: AtomicU64::new(0),
+            zc_slot_wait_timeouts: AtomicU64::new(0),
             guest_bytes_read: AtomicU64::new(0),
             guest_read_ops: AtomicU64::new(0),
             s3_bytes_written: AtomicU64::new(0),
@@ -435,6 +451,21 @@ impl ExportMetrics {
     }
 
     /// Record a guest write operation.
+    /// A zero-copy promote was refused: over a held slot (`held`) or not.
+    pub fn record_zc_refused(&self, held: bool) {
+        if held { &self.zc_refused_held } else { &self.zc_refused_evicted }.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A zero-copy write was failed with EIO by `zc_prepare_write`'s refusal bound.
+    pub fn record_zc_prepare_gave_up(&self) {
+        self.zc_prepare_gave_up.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A zero-copy write was failed with EIO at its slot wait's deadline.
+    pub fn record_zc_slot_wait_timeout(&self) {
+        self.zc_slot_wait_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[inline]
     pub fn record_guest_write(&self, bytes: u64) {
         self.guest_bytes_written.fetch_add(bytes, Ordering::Relaxed);
@@ -603,6 +634,10 @@ impl ExportMetrics {
         MetricsSnapshot {
             guest_bytes_written,
             guest_write_ops,
+            zc_refused_held: self.zc_refused_held.load(Ordering::Relaxed),
+            zc_refused_evicted: self.zc_refused_evicted.load(Ordering::Relaxed),
+            zc_prepare_gave_up: self.zc_prepare_gave_up.load(Ordering::Relaxed),
+            zc_slot_wait_timeouts: self.zc_slot_wait_timeouts.load(Ordering::Relaxed),
             guest_bytes_read: self.guest_bytes_read.load(Ordering::Relaxed),
             guest_read_ops: self.guest_read_ops.load(Ordering::Relaxed),
             s3_bytes_written,
@@ -649,6 +684,10 @@ pub struct MetricsSnapshot {
     // Raw counters
     pub guest_bytes_written: u64,
     pub guest_write_ops: u64,
+    pub zc_refused_held: u64,
+    pub zc_refused_evicted: u64,
+    pub zc_prepare_gave_up: u64,
+    pub zc_slot_wait_timeouts: u64,
     pub guest_bytes_read: u64,
     pub guest_read_ops: u64,
     pub s3_bytes_written: u64,
@@ -767,6 +806,10 @@ impl MetricsSnapshot {
         // Guest I/O counters
         let _ = writeln!(out, "glidefs_guest_bytes_written_total{{{label}}} {}", self.guest_bytes_written);
         let _ = writeln!(out, "glidefs_guest_write_ops_total{{{label}}} {}", self.guest_write_ops);
+        let _ = writeln!(out, "glidefs_zc_refused_held_total{{{label}}} {}", self.zc_refused_held);
+        let _ = writeln!(out, "glidefs_zc_refused_evicted_total{{{label}}} {}", self.zc_refused_evicted);
+        let _ = writeln!(out, "glidefs_zc_prepare_gave_up_total{{{label}}} {}", self.zc_prepare_gave_up);
+        let _ = writeln!(out, "glidefs_zc_slot_wait_timeouts_total{{{label}}} {}", self.zc_slot_wait_timeouts);
         let _ = writeln!(out, "glidefs_guest_bytes_read_total{{{label}}} {}", self.guest_bytes_read);
         let _ = writeln!(out, "glidefs_guest_read_ops_total{{{label}}} {}", self.guest_read_ops);
 
@@ -887,6 +930,14 @@ pub fn prometheus_header() -> &'static str {
 # TYPE glidefs_guest_bytes_written_total counter
 # HELP glidefs_guest_write_ops_total Total NBD write commands from guest
 # TYPE glidefs_guest_write_ops_total counter
+# HELP glidefs_zc_refused_held_total Zero-copy promote refusals over a held promote slot (a sibling's fetch in flight); each is waited out
+# TYPE glidefs_zc_refused_held_total counter
+# HELP glidefs_zc_refused_evicted_total Zero-copy promote refusals with no slot held (an eviction before the pin, or a stranded block)
+# TYPE glidefs_zc_refused_evicted_total counter
+# HELP glidefs_zc_prepare_gave_up_total Zero-copy writes failed with EIO after more refusals than the range allows (expected 0)
+# TYPE glidefs_zc_prepare_gave_up_total counter
+# HELP glidefs_zc_slot_wait_timeouts_total Zero-copy writes failed with EIO at the deadline of the wait for a sibling's promote slot (expected 0)
+# TYPE glidefs_zc_slot_wait_timeouts_total counter
 # HELP glidefs_guest_bytes_read_total Total bytes read by guest
 # TYPE glidefs_guest_bytes_read_total counter
 # HELP glidefs_guest_read_ops_total Total NBD read commands from guest

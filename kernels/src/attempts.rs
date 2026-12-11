@@ -41,6 +41,9 @@ pub enum Site {
     NbdConnect,
     /// `ublk::device_map` writer: a write of `ublk_devices.json` that failed (full or unwritable cache dir); then every waiting flush gets the error.
     DeviceMapWrite,
+    /// `cli::gc::remove_own_claim`: the collector's delete of its own layer or blob claim failed; then the claim is counted and left (only the
+    /// owner's token may remove it, so a later pass cannot).
+    ClaimRelease,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -53,6 +56,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::HoldBlob => 5,
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
+        Site::ClaimRelease => 3,
     }
 }
 
@@ -71,6 +75,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::HoldBlob => 5,
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
+        Site::ClaimRelease => 3,
     }
 }
 
@@ -158,6 +163,41 @@ pub proof fn lemma_a_permanent_failure_gives_up_at_once(s: Site, failed: u32)
     ensures
         next_spec(s, failed, false) is GiveUp,
 {
+}
+
+/// How many refusals `Handler::zc_prepare_write` may take before it gives up: the sum of the refusals over a held promote slot (`held`: a sibling's
+/// materialization of the block in flight) and the refusals by a flush eviction (`evicted`), against the blocks the write covers (`blocks`). The write
+/// pins its range before its first state read (`promote::evict_admitted`: a pinned block is never evicted), and a refusal over a held slot is followed by
+/// the wait for that slot (`backfill_kernel::slot_wait`), so each block costs at most one refusal of either kind: the ranking is `blocks + 1 - (held +
+/// evicted)`, one over the sum, and the loop gives up when it reaches zero. Both counts include the refusal that just happened.
+#[cfg(not(feature = "mut_zc2_evict_retry_off_by_one"))]
+pub open spec fn zc_refused_spec(held: u32, evicted: u32, blocks: u32) -> Next {
+    if (held as int + evicted as int) <= (blocks as int) { Next::Again } else { Next::GiveUp }
+}
+
+/// Mutation: one refusal too few is allowed (a write that can still win its last block gives up).
+#[cfg(feature = "mut_zc2_evict_retry_off_by_one")]
+pub open spec fn zc_refused_spec(held: u32, evicted: u32, blocks: u32) -> Next {
+    if (held as int + evicted as int) < (blocks as int) { Next::Again } else { Next::GiveUp }
+}
+
+/// The verdict after the zero-copy prepare was refused (see [`zc_refused_spec`]).
+pub fn zc_refused_next(held: u32, evicted: u32, blocks: u32) -> (r: Next)
+    ensures
+        r == zc_refused_spec(held, evicted, blocks),
+        // Liveness: a write refused at most once per block it covers is never given up on.
+        (held as int + evicted as int) <= (blocks as int) ==> r is Again,
+        // Termination: the loop ends, as it gives up at `blocks + 1` refusals whatever the pin did.
+        (held as int + evicted as int) > (blocks as int) ==> r is GiveUp,
+{
+    #[cfg(not(feature = "mut_zc2_evict_retry_off_by_one"))]
+    {
+        if held > blocks { Next::GiveUp } else if evicted <= blocks - held { Next::Again } else { Next::GiveUp }
+    }
+    #[cfg(feature = "mut_zc2_evict_retry_off_by_one")]
+    {
+        if held >= blocks { Next::GiveUp } else if evicted < blocks - held { Next::Again } else { Next::GiveUp }
+    }
 }
 
 /// The first wait after a failed drain pass, and what a passing pass resets to.
