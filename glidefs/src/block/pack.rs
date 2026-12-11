@@ -475,6 +475,7 @@ impl Drop for BoundedMultipart {
             Ok(rt) => {
                 let mut guard = DropAbortGuard::new();
                 rt.spawn(async move {
+                    let mut guard = guard; // the whole guard moves in (a field-only capture would drop it here at once)
                     tasks.shutdown().await;
                     abort_upload(&mut upload).await;
                     guard.finished = true;
@@ -936,7 +937,7 @@ mod abort_tests {
         w.write(&[7u8; 2 * PART]).await.unwrap();
         drop(w);
         assert_eq!(drain_drop_aborts(Duration::from_secs(30)).await, 0);
-        assert_eq!(l.open(), 0, "the drain waited for the abort");
+        assert_eq!(l.open(), 0, "the drain waited for the abort (abort calls {}, pending {})", l.abort_calls.load(SeqCst), DROP_ABORTS_PENDING.load(SeqCst));
         assert_eq!(ABORT_SHUTDOWN_PENDING.load(SeqCst), pending);
         // An abort that cannot finish within the bound: counted as pending.
         let l = Arc::new(Ledger::default());
