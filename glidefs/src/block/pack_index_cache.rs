@@ -87,8 +87,30 @@ impl Code for CachedPackIndex {
 pub struct PackIndexCache {
     inner: HybridCache<PackId, CachedPackIndex>,
     /// `Some` until `Drop` hands it to the closing thread.
-    runtime: Option<tokio::runtime::Runtime>,
+    runtime: Option<OwnedRuntime>,
 }
+
+/// A tokio runtime that is never dropped on an async thread: dropping it (on any path,
+/// including an error return or a closure that never ran) shuts it down in the background,
+/// which never blocks. Dropping a bare `Runtime` there panics.
+struct OwnedRuntime(Option<tokio::runtime::Runtime>);
+
+impl OwnedRuntime {
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.0.as_ref().expect("runtime present until drop").handle().clone()
+    }
+}
+
+impl Drop for OwnedRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Closer threads that could not be spawned (the cache was shut down without a final flush).
+pub static CLOSER_SPAWN_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Drop for PackIndexCache {
     fn drop(&mut self) {
@@ -97,15 +119,17 @@ impl Drop for PackIndexCache {
         // Never block (or drop a runtime) on the caller's async thread: a plain thread closes
         // the cache on its own runtime, then shuts that runtime down.
         let spawned = std::thread::Builder::new().name("pack-index-close".into()).spawn(move || {
-            if let Err(e) = rt.block_on(inner.close()) {
+            if let Err(e) = rt.handle().block_on(inner.close()) {
                 tracing::warn!(error = %e, "pack index cache close failed");
             }
             drop(inner);
-            rt.shutdown_background();
+            drop(rt); // shutdown_background
         });
         if let Err(e) = spawned {
-            // The closure (and its runtime) is dropped unrun; the runtime shuts down in the background.
-            tracing::error!(error = %e, "cannot spawn the pack index cache closer; its fd is released with the runtime");
+            // The closure, and the `OwnedRuntime` it holds, is dropped unrun: the runtime shuts
+            // down in the background (no panic), the fd is released, the final flush is lost.
+            CLOSER_SPAWN_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!(error = %e, "cannot spawn the pack index cache closer; shut down without a final flush");
         }
     }
 }
@@ -147,12 +171,14 @@ impl PackIndexCache {
         // Optionally prefer the io_uring I/O engine on Linux (falls back to
         // psync); the builder closure is reconstructed per attempt because
         // foyer's device and storage builders are consuming.
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("pack-index-cache")
-            .enable_all()
-            .build()?;
-        let spawner = foyer::Spawner::from(runtime.handle().clone());
+        let runtime = OwnedRuntime(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("pack-index-cache")
+                .enable_all()
+                .build()?,
+        ));
+        let spawner = foyer::Spawner::from(runtime.handle());
         let inner = crate::block::foyer_engine::build_preferring_uring(
             "glidefs-pack-index-cache",
             io_uring,
@@ -409,6 +435,17 @@ mod tests {
             offset += comp_len;
         }
         entries
+    }
+
+    /// An error after the runtime is built must return Err from inside a tokio runtime, not
+    /// panic by dropping the cache's runtime on an async thread.
+    #[tokio::test]
+    async fn test_open_failure_after_runtime_build_is_an_error_not_a_panic() {
+        let tmp = TempDir::new().unwrap();
+        // The SSD file's path is a directory: the device build fails after the runtime exists.
+        std::fs::create_dir_all(tmp.path().join("foyer_pack_index_v3/pack_index.cache")).unwrap();
+        let r = PackIndexCache::open_with_sizes(tmp.path(), 1 << 20, 8 << 20, false, false).await;
+        assert!(r.is_err());
     }
 
     #[tokio::test]
