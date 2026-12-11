@@ -261,3 +261,6 @@ mut_zc1_evict_ignores_pin	y	glidefs:a_pinned_block_is_not_evicted	-
 mut_zc2_evict_retry_off_by_one	y	kernels	-
 mut_zc3_slot_wait_proceeds	y	kernels	-
 mut_zc4_slot_wait_ignores_deadline	y	kernels	-
+mut_wal_header_read_error_is_v1	-	glidefs:a_wal_header_that_cannot_be_read_is_an_error_not_v1	-
+mut_unlink_dir_sync_forgiven	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
+mut_checkpoint_failure_uncounted	-	glidefs:a_failed_scheduler_checkpoint_is_counted	-

@@ -73,6 +73,8 @@ pub struct ExportMetrics {
 
     /// Failed flush cycles (pack flush or manifest sync)
     pub flush_errors: AtomicU64,
+    /// Local checkpoints (block states and WAL truncate) that failed in the flush scheduler; the next cycle retries.
+    pub checkpoint_errors: AtomicU64,
 
     /// Blocks left dirty per flush due to concurrent-write CAS failures
     pub flush_blocks_cas_failed: AtomicU64,
@@ -391,6 +393,7 @@ impl Default for ExportMetrics {
             s3_put_errors: AtomicU64::new(0),
             s3_get_errors: AtomicU64::new(0),
             flush_errors: AtomicU64::new(0),
+            checkpoint_errors: AtomicU64::new(0),
             flush_blocks_cas_failed: AtomicU64::new(0),
             flush_blocks_crc_mismatched: AtomicU64::new(0),
             manifest_sync_errors: AtomicU64::new(0),
@@ -535,6 +538,12 @@ impl ExportMetrics {
         self.flush_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a failed local checkpoint (the WAL is not truncated, the next cycle retries).
+    #[inline]
+    pub fn record_checkpoint_error(&self) {
+        self.checkpoint_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record blocks left dirty due to concurrent-write CAS failure during flush.
     #[inline]
     pub fn record_flush_blocks_cas_failed(&self, count: usize) {
@@ -650,6 +659,7 @@ impl ExportMetrics {
             s3_put_errors: self.s3_put_errors.load(Ordering::Relaxed),
             s3_get_errors: self.s3_get_errors.load(Ordering::Relaxed),
             flush_errors: self.flush_errors.load(Ordering::Relaxed),
+            checkpoint_errors: self.checkpoint_errors.load(Ordering::Relaxed),
             flush_blocks_cas_failed: self.flush_blocks_cas_failed.load(Ordering::Relaxed),
             flush_blocks_crc_mismatched: self.flush_blocks_crc_mismatched.load(Ordering::Relaxed),
             manifest_sync_errors: self.manifest_sync_errors.load(Ordering::Relaxed),
@@ -700,6 +710,7 @@ pub struct MetricsSnapshot {
     pub s3_put_errors: u64,
     pub s3_get_errors: u64,
     pub flush_errors: u64,
+    pub checkpoint_errors: u64,
     pub flush_blocks_cas_failed: u64,
     pub flush_blocks_crc_mismatched: u64,
     pub manifest_sync_errors: u64,
@@ -828,6 +839,7 @@ impl MetricsSnapshot {
         let _ = writeln!(out, "glidefs_s3_put_errors_total{{{label}}} {}", self.s3_put_errors);
         let _ = writeln!(out, "glidefs_s3_get_errors_total{{{label}}} {}", self.s3_get_errors);
         let _ = writeln!(out, "glidefs_flush_errors_total{{{label}}} {}", self.flush_errors);
+        let _ = writeln!(out, "glidefs_checkpoint_errors_total{{{label}}} {}", self.checkpoint_errors);
         let _ = writeln!(out, "glidefs_flush_blocks_cas_failed_total{{{label}}} {}", self.flush_blocks_cas_failed);
         let _ = writeln!(out, "glidefs_flush_blocks_crc_mismatched_total{{{label}}} {}", self.flush_blocks_crc_mismatched);
         let _ = writeln!(out, "glidefs_manifest_sync_errors_total{{{label}}} {}", self.manifest_sync_errors);
@@ -976,6 +988,8 @@ pub fn prometheus_header() -> &'static str {
 # TYPE glidefs_s3_get_errors_total counter
 # HELP glidefs_flush_errors_total Failed flush cycles
 # TYPE glidefs_flush_errors_total counter
+# HELP glidefs_checkpoint_errors_total Local checkpoints that failed in the flush scheduler (the WAL is not truncated; the next cycle retries)
+# TYPE glidefs_checkpoint_errors_total counter
 # HELP glidefs_flush_blocks_cas_failed_total Blocks left dirty per flush due to concurrent-write CAS failures
 # TYPE glidefs_flush_blocks_cas_failed_total counter
 # HELP glidefs_flush_blocks_crc_mismatched_total Blocks skipped due to CRC mismatch while SYNCING (write race or SSD corruption)
