@@ -4363,6 +4363,38 @@ impl ExportRouter {
         }
     }
 
+    /// Unwind a create that never saved its definition, and delete what it wrote to the store. A new volume's manifest is in the store from
+    /// `create_export` (a fork) or from the attach's seize (a blank volume), and a seize PUT that errored may have landed: a name with no
+    /// definition is unreachable by a later purge (its pool is unknown), so the unwind that knows the pool deletes it, or nothing does.
+    /// The purge runs the gate a `DELETE ?purge=true` runs (`admit_mutation`: a newer token owns the volume -> nothing is deleted, the
+    /// manifest is not this create's), then [`Self::cleanup_failed_create`], then `purge_s3_state` on the pool read before the export left
+    /// the map. A purge that fails is returned (the manifest may remain): the caller reports it, never a quiet success.
+    ///
+    /// **Idempotent**: an export that is gone and a manifest already deleted are `Ok`.
+    pub async fn unwind_unsaved_create(&self, name: &str, transport: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
+        let pool = self.exports.get(name).map(|e| (Arc::clone(&e.value().content_store), e.value().s3_prefix.clone().unwrap_or_else(|| name.to_string())));
+        let admitted = if pool.is_some() {
+            match self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision).await {
+                Ok(()) => true,
+                Err(RouterError::Fenced { .. }) => {
+                    warn!(export = %name, "unwind of a failed create: a newer token owns the volume, its manifest is left");
+                    false
+                }
+                Err(e) => {
+                    self.cleanup_failed_create(name, transport).await;
+                    return Err(e);
+                }
+            }
+        } else {
+            false
+        };
+        self.cleanup_failed_create(name, transport).await;
+        match pool {
+            Some((cs, pool)) if admitted => self.purge_s3_state(name, &pool, &cs).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Hold the export set steady for the life of the returned guard: every
     /// `PUT` / `DELETE` of an export waits (see [`Self::lifecycle`]). Waits for
     /// in-flight ones to finish, so the caller learns of a stuck one.

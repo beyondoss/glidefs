@@ -613,7 +613,7 @@ async fn create_or_attach_volume(
             // From here the export is in the map without its definition or its device: if the client goes away (this future is dropped)
             // before the attach is whole, the guard asks `attach_kernel::attach_fate` and unwinds it.
             let needs_device = cfg!(target_os = "linux") && transport == "ublk";
-            let mut attach = AttachGuard::new(router, name, &transport, needs_device);
+            let mut attach = AttachGuard::new(router, name, &transport, needs_device, (!defined).then_some((my_gen, my_lease)));
             // Attach-time fence + seize, BEFORE persisting the index, registering
             // the device, or serving any I/O. A rejected attach has uploaded zero
             // data packs, so there is nothing to orphan — this is what prevents
@@ -623,7 +623,7 @@ async fn create_or_attach_volume(
                 Ok(crate::block::fence::Fence::Grant) => {}
                 Ok(crate::block::fence::Fence::Reject) => {
                     attach.finish();
-                    router.cleanup_failed_create(name, &transport).await;
+                    unwind_unsaved(router, name, &transport, defined, (my_gen, my_lease)).await;
                     return error_response(
                         StatusCode::CONFLICT,
                         &format!(
@@ -634,7 +634,7 @@ async fn create_or_attach_volume(
                 }
                 Err(e) => {
                     attach.finish();
-                    router.cleanup_failed_create(name, &transport).await;
+                    unwind_unsaved(router, name, &transport, defined, (my_gen, my_lease)).await;
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &format!("attach fence failed for '{name}': {e}"),
@@ -685,7 +685,7 @@ async fn create_or_attach_volume(
             // is not a failure.
             if attach_kernel::attach_fate(needs_device, attach.registered, attach.saved) == attach_kernel::Fate::Unwind {
                 attach.finish();
-                router.cleanup_failed_create(name, &transport).await;
+                unwind_unsaved(router, name, &transport, defined, (my_gen, my_lease)).await;
                 if let Err(e) = save_result {
                     return error_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -747,6 +747,17 @@ async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: 
     if defined { router.save_export(config).await } else { router.save_new_export(config).await }
 }
 
+/// Unwind a failed attach. A volume this create made (no definition before it: `defined` false) also loses the store state the create wrote
+/// (`unwind_unsaved_create`); a re-attach of a defined volume only leaves the map, its data is not this request's to delete. A failed purge
+/// is logged at error level: the manifest may remain, and nothing else can find it (the volume has no definition).
+async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, defined: bool, token: (u64, u64)) {
+    if defined || cfg!(feature = "mut_unwind_keeps_manifest") {
+        router.cleanup_failed_create(name, transport).await;
+    } else if let Err(e) = router.unwind_unsaved_create(name, transport, token.0, token.1).await {
+        error!(export = %name, error = %e, "unwind of a failed create could not delete what the create wrote to the store: its manifest may remain");
+    }
+}
+
 /// The attach of a volume between `create_export` and the end of `create_or_attach_volume`. If the future is dropped before
 /// [`Self::finish`] (the client went away, the request was cancelled), the drop asks `attach_kernel::attach_fate` with what the attach had
 /// done and, when it says `Unwind`, tears the export down in the background (`cleanup_failed_create`), so no export is left without its
@@ -756,6 +767,8 @@ struct AttachGuard {
     name: String,
     transport: String,
     needs_device: bool,
+    /// The caller's fence token, when the volume was new (no definition before this create): its unwind deletes what the create wrote.
+    new_volume: Option<(u64, u64)>,
     registered: bool,
     saved: bool,
     /// `register_device` is in flight (set before the join, cleared after it): true at a drop means the registration was cut off.
@@ -764,12 +777,13 @@ struct AttachGuard {
 }
 
 impl AttachGuard {
-    fn new(router: &Arc<ExportRouter>, name: &str, transport: &str, needs_device: bool) -> Self {
+    fn new(router: &Arc<ExportRouter>, name: &str, transport: &str, needs_device: bool, new_volume: Option<(u64, u64)>) -> Self {
         Self {
             router: Arc::clone(router),
             name: name.to_string(),
             transport: transport.to_string(),
             needs_device,
+            new_volume,
             registered: false,
             saved: false,
             registering: false,
@@ -793,9 +807,14 @@ impl Drop for AttachGuard {
         }
         warn!(export = %self.name, "attach interrupted before it was whole; tearing the export down");
         let router = Arc::clone(&self.router);
-        let (name, transport) = (std::mem::take(&mut self.name), std::mem::take(&mut self.transport));
+        let (name, transport, new_volume) = (std::mem::take(&mut self.name), std::mem::take(&mut self.transport), self.new_volume);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move { router.cleanup_failed_create(&name, &transport).await });
+            handle.spawn(async move {
+                match new_volume {
+                    Some((g, l)) => unwind_unsaved(&router, &name, &transport, false, (g, l)).await,
+                    None => router.cleanup_failed_create(&name, &transport).await,
+                }
+            });
         }
     }
 }
@@ -2582,6 +2601,8 @@ mod tests {
     struct PutFailingStore {
         inner: object_store::memory::InMemory,
         fail_puts: std::sync::atomic::AtomicBool,
+        /// The next this-many PUTs of a `manifests/vol1` object land in the store and then report an error (a 503 whose PUT was applied).
+        land_then_fail: std::sync::atomic::AtomicU32,
     }
 
     impl PutFailingStore {
@@ -2589,6 +2610,7 @@ mod tests {
             Self {
                 inner: object_store::memory::InMemory::new(),
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
+                land_then_fail: std::sync::atomic::AtomicU32::new(0),
             }
         }
 
@@ -2627,7 +2649,19 @@ mod tests {
                     )),
                 });
             }
-            self.inner.put_opts(location, payload, opts).await
+            let lands_then_fails = location.as_ref().ends_with("/manifests/vol1")
+                && self
+                    .land_then_fail
+                    .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+            let put = self.inner.put_opts(location, payload, opts).await;
+            if lands_then_fails && put.is_ok() {
+                return Err(object_store::Error::Generic {
+                    store: "PutFailingStore",
+                    source: Box::new(std::io::Error::other("503 SlowDown: the PUT was applied")),
+                });
+            }
+            put
         }
 
         async fn put_multipart_opts(
@@ -2766,6 +2800,30 @@ mod tests {
         // Confirm the export now exists in-memory.
         let resp = request(&router, Method::GET, "/api/exports/vol1", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A create whose attach-fence PUT of the new volume's manifest errors after it landed leaves nothing in the store: the unwind (the volume has
+    /// no definition, so no later purge can find its pool) deletes the manifest the create wrote. `exports/{pool}/manifests/{name}` stayed in S3
+    /// for ever when only the in-memory export was torn down (r150/s on i7i: 10 manifests).
+    #[tokio::test]
+    async fn a_create_whose_attach_fence_put_landed_then_failed_leaves_no_object() {
+        use futures::TryStreamExt;
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+
+        store.land_then_fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "the fence PUT's error is the create's");
+        assert_eq!(store.land_then_fail.load(std::sync::atomic::Ordering::SeqCst), 0, "the PUT was injected");
+
+        let left: Vec<object_store::ObjectMeta> = object_store::ObjectStore::list(store.as_ref(), None).try_collect().await.unwrap();
+        let left: Vec<_> = left.iter().map(|m| m.location.to_string()).collect();
+        assert!(left.is_empty(), "a failed create left objects in the store: {left:?}");
+
+        // The retry creates the volume afresh.
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
     }
 
     /// The mapping a full ublk server takes to the wire: 507 `ublk_capacity`, and any other
