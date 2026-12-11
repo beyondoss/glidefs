@@ -1641,6 +1641,16 @@ where
             }
             // Effects that failed and left something behind (failloud): alert on any increase.
             crate::failloud::write_prometheus(&mut output);
+            {
+                use crate::block::pack::{ABORT_ABANDONED, ABORT_ABORTED, ABORT_RETRIED, ABORT_SHUTDOWN_PENDING, ABORT_UNSCHEDULED};
+                use std::fmt::Write;
+                use std::sync::atomic::Ordering;
+                let _ = writeln!(output, "# HELP glidefs_multipart_abort_total How multipart uploads that did not complete ended: aborted, retried (a failed abort attempt), abandoned (retries spent: parts stay billed until the bucket lifecycle rule runs), unscheduled (dropped with no runtime to abort on), shutdown_pending (a drop-spawned abort unfinished at shutdown)");
+                let _ = writeln!(output, "# TYPE glidefs_multipart_abort_total counter");
+                for (result, c) in [("aborted", &ABORT_ABORTED), ("retried", &ABORT_RETRIED), ("abandoned", &ABORT_ABANDONED), ("unscheduled", &ABORT_UNSCHEDULED), ("shutdown_pending", &ABORT_SHUTDOWN_PENDING)] {
+                    let _ = writeln!(output, "glidefs_multipart_abort_total{{result=\"{result}\"}} {}", c.load(Ordering::Relaxed));
+                }
+            }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
                 use crate::circuit_breaker::CircuitState;
