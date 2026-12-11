@@ -66,6 +66,8 @@ mut_m5_today = ["glidefs-kernels/mut_m5_today"]
 mut_m2_today = ["glidefs-kernels/mut_m2_today"]
 mut_adopt_foreign = ["glidefs-kernels/mut_adopt_foreign"]
 mut_ambiguous_not_landed = ["glidefs-kernels/mut_ambiguous_not_landed"]
+# A failed take-back is forgotten, not owed: `a_failed_take_back_is_owed_counted_and_removed_on_retry`.
+mut_takeback_forgotten = []
 mut_own_conflict_ends_the_drain = ["glidefs-kernels/mut_own_conflict_ends_the_drain"]
 mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]

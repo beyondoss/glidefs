@@ -341,6 +341,17 @@ pub struct ContentStore {
     download_semaphore: Option<Arc<Semaphore>>,
     /// Markers of this store's uploads not yet released by a published manifest.
     pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+    /// Keys whose PUT errored (so it may have landed) and whose take-back DELETE failed too: still owed a delete. Retried before every marker or
+    /// claim PUT and every `end_publish`, so a standing claim or marker is removed by the next S3 call that works.
+    owed_takebacks: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+}
+
+/// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
+static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total failed take-back DELETEs since start.
+pub fn take_backs_failed() -> u64 {
+    TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
@@ -358,6 +369,7 @@ impl ContentStore {
             upload_semaphore: None,
             download_semaphore: None,
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
@@ -1764,6 +1776,7 @@ impl ContentStore {
 
     /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
     async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
+        self.settle_takebacks().await;
         let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
         let result = self.object_store.put(&path, PutPayload::from_static(b"")).await;
         self.record_s3_result(&result);
@@ -1802,6 +1815,7 @@ impl ContentStore {
     /// The collector's own claim on the key. Always its own key, so it never loses to another collector.
     pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
+        self.settle_takebacks().await;
         let path = self.claim_path(chunk_idx, pack_id, token);
         let result = self.object_store.put(&path, PutPayload::from(token.to_string())).await;
         self.record_s3_result(&result);
@@ -1813,13 +1827,38 @@ impl ContentStore {
         Ok(())
     }
 
-    /// Delete an object whose PUT errored and so may have landed (idempotent: 404 is done). A delete that fails too leaves the object, so it is
-    /// an error-level log naming the key: the one case the store cannot undo.
+    /// Delete an object whose PUT errored and so may have landed (idempotent: 404 is done). A delete that fails too puts the key on the owed
+    /// list (retried by `settle_takebacks`), counts it (`take_backs_failed`) and logs at error: the object is never forgotten.
     async fn take_back(&self, path: &ObjectPath, what: &str) {
         match self.object_store.delete(path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => tracing::error!(key = %path, error = %e, "could not take back a {what} whose PUT errored; it may stand"),
+            Err(e) => {
+                TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::error!(key = %path, error = %e, "could not take back a {what} whose PUT errored; owed, retried on the next marker, claim or publish");
+                if !cfg!(feature = "mut_takeback_forgotten") {
+                    self.owed_takebacks.lock().push(path.clone());
+                }
+            }
         }
+    }
+
+    /// Retry every owed take-back (idempotent). A key still not gone stays owed.
+    pub async fn settle_takebacks(&self) {
+        let owed = std::mem::take(&mut *self.owed_takebacks.lock());
+        for path in owed {
+            match self.object_store.delete(&path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    tracing::warn!(key = %path, error = %e, "owed take-back still failing; stays owed");
+                    self.owed_takebacks.lock().push(path);
+                }
+            }
+        }
+    }
+
+    /// Keys still owed a take-back delete.
+    pub fn owed_takebacks(&self) -> usize {
+        self.owed_takebacks.lock().len()
     }
 
     /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
@@ -1874,6 +1913,7 @@ impl ContentStore {
     /// serialized). A marker whose pack the manifest does not name (an upload that finished after the manifest was serialized, a
     /// compaction's pack) stays for the publish that does. A marker that cannot be removed now goes back for the next publish.
     pub async fn end_publish(&self, mut ticket: PublishTicket, named: &[(u32, u64)]) {
+        self.settle_takebacks().await;
         if ticket.keys.is_empty() {
             return;
         }
@@ -2429,6 +2469,8 @@ mod tests {
         err_before: std::sync::atomic::AtomicU32,
         /// Reads (`get_opts`, `head`) fail while set: the re-read after an ambiguous error cannot answer.
         reads_down: std::sync::atomic::AtomicBool,
+        /// Deletes fail (nothing applied) while set: the take-back cannot remove the key.
+        deletes_down: std::sync::atomic::AtomicBool,
     }
 
     impl EffectThenErr {
@@ -2438,6 +2480,7 @@ mod tests {
                 effect_then_err: 0.into(),
                 err_before: 0.into(),
                 reads_down: false.into(),
+                deletes_down: false.into(),
             })
         }
         fn take(counter: &std::sync::atomic::AtomicU32) -> bool {
@@ -2476,6 +2519,9 @@ mod tests {
             self.inner.get_opts(l, o).await
         }
         async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            if self.deletes_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Self::s3_503());
+            }
             if Self::take(&self.err_before) {
                 return Err(Self::s3_503());
             }
@@ -2584,6 +2630,33 @@ mod tests {
         store.claim_pack(0, 0xabc, 7).await.unwrap_err();
         assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "no claim outlives the failed claim");
         store.claim_pack(0, 0xabc, 7).await.expect("the retry claims");
+    }
+
+    /// A take-back whose DELETE fails too is owed, counted, and removed by the next call that reaches the store (mutant-free: asserts the
+    /// key stands while owed and is gone after the retry).
+    #[tokio::test]
+    async fn a_failed_take_back_is_owed_counted_and_removed_on_retry() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let before = take_backs_failed();
+        arm(&raw.effect_then_err);
+        raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        store.claim_pack(0, 0xabc, 7).await.unwrap_err();
+        assert!(take_backs_failed() > before, "the failed take-back is counted");
+        assert_eq!(store.owed_takebacks(), 1, "and the key is owed");
+        assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1, "it stands while the store cannot delete");
+        raw.deletes_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.settle_takebacks().await;
+        assert_eq!(store.owed_takebacks(), 0);
+        assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "the owed key is removed");
+        // The same through the next claim PUT, which settles first.
+        arm(&raw.effect_then_err);
+        raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        store.claim_pack(0, 0xdef, 7).await.unwrap_err();
+        raw.deletes_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.claim_pack(0, 0x123, 7).await.unwrap();
+        assert!(store.list_claims(0, 0xdef).await.unwrap().is_empty());
+        assert_eq!(store.owed_takebacks(), 0);
     }
 
     /// A snapshot manifest PUT that landed and answered 503 is reported failed (its cut's owner retry answers the same sequence), and the retry
