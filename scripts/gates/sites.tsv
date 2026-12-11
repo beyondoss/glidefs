@@ -175,7 +175,6 @@ failloud	glidefs/src/block/write_trace.rs	finish	log_only	1	gap	UNREVIEWED	found
 failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.write_all(&buf)
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
 failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
-failloud	glidefs/src/cli/gc.rs	reconcile_layers	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	2	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	snapshot_manifest_state	log_only	1	ok	-	visible: metric GcStats.index_unreadable, the sweep counts every entry this returns Unknown for (warned with the key); Unknown is never swept
 failloud	glidefs/src/cli/server.rs	reply_ctl	is_ok_bool	1	ok	-	channel send: a closed receiver means the requester gave up; nobody to tell
@@ -223,3 +222,5 @@ failloud	glidefs/src/block/ublk/device_map.rs	remove_stray_tmps	let_discard	1	ga
 failloud	glidefs/src/block/ublk/device_map.rs	write_file	let_discard	1	gap	UNREVIEWED	cleanup of the tmp after a failed write: the write error is returned, but a failed remove leaves the tmp uncounted until the next start's remove_stray_tmps
 failloud	glidefs/src/block/ublk/device_map.rs	write_loop	is_ok_bool	1	ok	-	visible: metric glidefs_ublk_device_map_write_failures_total counts every failed write (note_failure) and give-up logs ERROR; res.is_ok() only feeds written_after
 effect	glidefs/src/block/pack_index_cache.rs	open_with_sizes	fs_remove	1	gap	UNREVIEWED	retires the legacy foyer_pack_index_v2 dir at open: NotFound is fine, any other error is returned; no kernel, no lock; not yet reviewed
+
+effect	glidefs/src/cli/gc.rs	reconcile_chunk_packs	store_delete	2	gap	GFSB-1	the dead-marker delete is the marker_reclaimable kernel's verdict, a failure is counted (markers_undeleted); the pack delete runs only on gc_liveness::delete_decision == Delete after own claim (claim_pack), marker listing and a second scan; a failure leaves the pack for the next pass

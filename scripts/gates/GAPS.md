@@ -105,3 +105,4 @@ Read 12-11 (PR #211). Each is a `gap GFSB-1` row in `sites.tsv` because the gate
 | `delete_layer_subtree` | called only after `gc_liveness::delete_decision == Delete` in `reconcile_layers`; NotFound is a delete done, any other error aborts the pass and the rerun lists what is left |
 | `head_then_delete` | `cfg(test)` only (an in-memory store has no concurrent writer); compiled out of the binary |
 | `GcState::save` | temp file in the state's own directory, `sync_all`, atomic persist, directory fsync; every error returned |
+| `reconcile_chunk_packs` (marker and pack deletes) | `marker_reclaimable` and `gc_liveness::delete_decision` after `claim_pack`, the marker listing and a second scan; the claim is a plain put in `ContentStore::claim_pack` (content_store.rs), not yet create-if-absent like the layer and blob claims |
