@@ -677,6 +677,8 @@ impl ContentStore {
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
         // Decode before the bytes move into the PUT; the manifest is a StoreObject only once the store acknowledges.
+        // visible: bytes that do not decode are still the caller's to store (a snapshot is opaque here); `None` only means the ack carries no
+        // parsed manifest, so the caller re-reads it from the store; a manifest publish refuses them (`Undecodable`).
         let decoded = VolumeManifest::deserialize(&data).ok();
         // `snapshot_put` decides every step: a create-only PUT (a published snapshot is never replaced), an identical object already there is
         // an idempotent retry, other bytes there are a conflict.

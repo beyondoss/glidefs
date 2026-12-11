@@ -494,7 +494,7 @@ impl WriteCache<Initializing> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        Ok(bytes.get(..8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes"))))
+        Ok(bytes.first_chunk::<8>().map(|b| u64::from_le_bytes(*b)))
     }
 
     /// Open (creating, with the directory synced) the rotation marker file.

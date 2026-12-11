@@ -56,6 +56,13 @@ fn reply_of(result: &Result<object_store::PutResult, Error>, rejection: fn(&Erro
     }
 }
 
+/// A probe object that could not be removed or listed: counted and logged (never swallowed).
+fn leak(what: &str, e: &dyn std::fmt::Display) {
+    if !cfg!(feature = "mut_failloud_probe_uncounted") {
+        crate::failloud::record(crate::failloud::Leak::ProbeObject, what, e);
+    }
+}
+
 /// One compatibility check: does the provider enforce both conditional writes GlideFS's fences use (axiom `E-s3-cond`: create-only and
 /// `If-Match` update)? `store_probe` decides each step from the store's reply.
 async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Result<(), CheckFailure> {
@@ -66,11 +73,11 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
         match listed {
             Ok(meta) => {
                 if let Err(e) = crate::failloud::delete_idempotent(object_store.as_ref(), &meta.location).await {
-                    crate::failloud::record(crate::failloud::Leak::ProbeObject, meta.location.as_ref(), &e);
+                    leak(meta.location.as_ref(), &e);
                 }
             }
             Err(e) => {
-                crate::failloud::record(crate::failloud::Leak::ProbeObject, db_path, &e);
+                leak(db_path, &e);
                 break;
             }
         }
@@ -88,7 +95,7 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
 
     let outcome = run_probes(object_store, &test_path, initial.e_tag).await;
     if let Err(e) = crate::failloud::delete_idempotent(object_store.as_ref(), &test_path).await {
-        crate::failloud::record(crate::failloud::Leak::ProbeObject, test_path.as_ref(), &e);
+        leak(test_path.as_ref(), &e);
     }
     match outcome {
         Step::Pass => {
@@ -271,5 +278,24 @@ mod tests {
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match must fail startup at once: {result:?}"
         );
+    }
+
+    /// Each cleanup site of the probe counts: a stale object that cannot be removed, a listing that fails, the check's own object.
+    #[tokio::test]
+    async fn a_probe_object_that_cannot_be_removed_or_listed_is_counted() {
+        use crate::failloud::{Leak, count, test_store::DeleteFailing};
+        let fail = Arc::new(DeleteFailing::new(TEST_FILE_PREFIX));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
+        let stale = Path::from("db").child(format!("{TEST_FILE_PREFIX}old"));
+        store.put(&stale, "x".into()).await.unwrap();
+        let before = count(Leak::ProbeObject);
+        let _ = check_once(&store, "db").await;
+        // the stale object and the check's own object both stayed
+        assert_eq!(count(Leak::ProbeObject), before + 2, "stale delete + own delete are counted");
+        fail.heal();
+        fail.list_fails.store(true, Ordering::SeqCst);
+        let before = count(Leak::ProbeObject);
+        let _ = check_once(&store, "db").await;
+        assert_eq!(count(Leak::ProbeObject), before + 1, "a failed listing is counted");
     }
 }

@@ -52,6 +52,8 @@ mut_x8_block_order = ["glidefs-kernels/mut_x8_block_order"]
 mut_oci3_today = []
 # FAIL-LOUD: a cleanup that fails after a successful operation is logged and swallowed (today); the failloud, bless-scratch and marker tests fail.
 mut_failloud_cleanup_swallowed = []
+mut_failloud_cache_read_uncounted = []
+mut_failloud_probe_uncounted = []
 mut_attach_stamp_unconditional = ["glidefs-kernels/mut_attach_stamp_unconditional"]
 mut_restart_forgets_token = []
 mut_count_by_deltas = ["glidefs-kernels/mut_count_by_deltas"]

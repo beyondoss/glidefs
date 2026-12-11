@@ -3237,8 +3237,14 @@ impl ExportRouter {
             return outcome;
         }
         // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
-        // (`failloud::settle`); the retry removes it again (idempotent).
-        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(RouterError::ContentStore);
+        // (`failloud::settle`). The base is published by then, so a rerun answers `BaseConflict` (a bless draws a fresh uuid); its own
+        // cleanup still runs on that exit and removes the scratch manifest: the error says so.
+        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
+            RouterError::Manifest(format!(
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} (it pins the bless's packs): {e}; \
+                 a second bless of '{name}' answers BaseConflict and removes it"
+            ))
+        });
         crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, name)
     }
 

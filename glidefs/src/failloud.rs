@@ -39,6 +39,12 @@ const KINDS: [(Leak, &str); 6] = [
 
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
 
+#[cfg(test)]
+thread_local! {
+    /// Tests read their own thread's counts: a parallel test that leaks the same kind cannot move them (`#[tokio::test]` runs on one thread).
+    static LOCAL: [std::cell::Cell<u64>; KINDS.len()] = const { [const { std::cell::Cell::new(0) }; KINDS.len()] };
+}
+
 fn slot(kind: Leak) -> usize {
     KINDS.iter().position(|(k, _)| *k == kind).expect("every Leak is in KINDS")
 }
@@ -46,12 +52,30 @@ fn slot(kind: Leak) -> usize {
 /// Count a failed effect and log it, with what it left (`what`: a name or key).
 pub fn record(kind: Leak, what: &str, err: &dyn Display) {
     COUNTS[slot(kind)].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    LOCAL.with(|l| l[slot(kind)].set(l[slot(kind)].get() + 1));
     tracing::warn!(kind = KINDS[slot(kind)].1, what, error = %err, "an effect failed and left something behind (glidefs_failloud_total)");
 }
 
 /// How many effects of this kind failed since the process started.
 pub fn count(kind: Leak) -> u64 {
+    #[cfg(test)]
+    return LOCAL.with(|l| l[slot(kind)].get());
+    #[cfg(not(test))]
     COUNTS[slot(kind)].load(Ordering::Relaxed)
+}
+
+/// A cache read's reply as the caller sees it: an error is a miss, counted (`Leak::PackIndexCache`) and logged with what was read.
+pub fn cache_read<T, E: Display>(reply: Result<Option<T>, E>, what: &dyn Fn() -> String) -> Option<T> {
+    match reply {
+        Ok(v) => v,
+        Err(e) => {
+            if !cfg!(feature = "mut_failloud_cache_read_uncounted") {
+                record(Leak::PackIndexCache, &what(), &e);
+            }
+            None
+        }
+    }
 }
 
 /// An operation's outcome, then its cleanup's: the operation's error stands; a cleanup that failed after a success fails the operation.
@@ -100,11 +124,13 @@ pub(crate) mod test_store {
         pub inner: object_store::memory::InMemory,
         pub needle: &'static str,
         pub armed: AtomicBool,
+        /// While set, every listing yields an error.
+        pub list_fails: AtomicBool,
     }
 
     impl DeleteFailing {
         pub fn new(needle: &'static str) -> Self {
-            Self { inner: object_store::memory::InMemory::new(), needle, armed: AtomicBool::new(true) }
+            Self { inner: object_store::memory::InMemory::new(), needle, armed: AtomicBool::new(true), list_fails: AtomicBool::new(false) }
         }
         pub fn heal(&self) {
             self.armed.store(false, Ordering::SeqCst);
@@ -138,6 +164,11 @@ pub(crate) mod test_store {
             self.inner.delete(l).await
         }
         fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            if self.list_fails.load(Ordering::SeqCst) {
+                use futures::StreamExt;
+                let e = object_store::Error::Generic { store: "DeleteFailing", source: Box::new(std::io::Error::other("simulated list failure")) };
+                return futures::stream::iter([Err(e)]).boxed();
+            }
             self.inner.list(prefix)
         }
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -167,5 +198,15 @@ mod tests {
         let r: Result<u8, String> = settle(Err("op".into()), Err("cleanup".into()), Leak::ScratchManifest, "t");
         assert_eq!(r, Err("op".to_string()), "the operation's own error stands");
         assert_eq!(count(Leak::ScratchManifest), before + 2, "both leaks are counted");
+    }
+
+    #[test]
+    fn a_cache_read_error_is_a_counted_miss() {
+        let before = count(Leak::PackIndexCache);
+        assert_eq!(cache_read::<u8, String>(Ok(Some(1)), &|| "p".into()), Some(1));
+        assert_eq!(cache_read::<u8, String>(Ok(None), &|| "p".into()), None);
+        assert_eq!(count(Leak::PackIndexCache), before, "a hit and a miss are not leaks");
+        assert_eq!(cache_read::<u8, String>(Err("disk".into()), &|| "p".into()), None);
+        assert_eq!(count(Leak::PackIndexCache), before + 1, "an error is served as a miss and counted");
     }
 }

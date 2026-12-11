@@ -888,7 +888,6 @@ Per-export Prometheus metrics exposed at `/metrics`. Latency histograms are samp
 | `glidefs_s3_get_errors_total` | Counter | S3 fetch failures |
 | `glidefs_flush_errors_total` | Counter | Failed flush cycles |
 | `glidefs_flush_blocks_cas_failed_total` | Counter | Blocks left dirty per flush due to concurrent writes (flush starvation indicator) |
-
 | `glidefs_failloud_total{kind}` | Counter | An effect failed and left something behind (`failloud.rs`): `scratch_manifest`, `pending_marker`, `oci_marker`, `sidecar`, `pack_index_cache`, `probe_object`. Alert on any increase: `deploy/prometheus/glidefs-failloud.rules.yml` |
 
 Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
