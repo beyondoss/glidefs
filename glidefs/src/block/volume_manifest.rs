@@ -101,6 +101,8 @@ const LIVE_UNKNOWN: u32 = u32::MAX;
 /// trailer, before the CRC). Readers that predate it stop before the trailer
 /// and ignore it.
 const FLAG_LIVE_COUNTS: u8 = 1;
+/// Flags bit 1: a 16-byte writer nonce trailer follows the live-block counts ([`VolumeManifest::writer`]).
+const FLAG_WRITER: u8 = 2;
 
 /// Volume manifest v4: binary format mapping chunk indices to pack ID lists.
 ///
@@ -159,6 +161,11 @@ pub struct VolumeManifest {
     /// The mark of the last change to the packs this manifest names (`append_pack`, `replace_packs_cas`). The cache compares it with the mark of
     /// the manifest it last stored: a manifest ahead of the stored one is PUT before any block is evicted (`manifest_cover::needs_put`).
     pub pack_epoch: PackEpoch,
+    /// A random nonce a create/fork stamps on the manifest it PUTs under a new name (`0` = none, and then nothing is written). Two creators
+    /// of one name from one source otherwise PUT byte-identical manifests, and a create-only PUT refused for one reads as its own bytes
+    /// (`manifest_publish::on_conflict` `Adopt`); with a nonce a creator never adopts or deletes another creator's object
+    /// (`ExportRouter::rollback_fork_child`). Persisted as the flag-bit-1 trailer, so a manifest without one stays byte-identical to before.
+    pub writer: u128,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -195,6 +202,7 @@ impl VolumeManifest {
             generation: 0,
             lease_revision: 0,
             pack_epoch: PackEpoch(0),
+            writer: 0,
         }
     }
 
@@ -420,11 +428,13 @@ impl VolumeManifest {
             }
         };
         let live_trailer = self.chunks.len() * 4;
+        let writer_trailer = if self.writer != 0 { 16 } else { 0 };
         let total = GLVM_HEADER_SIZE
             + entries_size
             + prefetch_trailer
             + fence_trailer
             + live_trailer
+            + writer_trailer
             + 4; // +4 for CRC32
         // The format stores the chunk size in a u32: a size it cannot hold is refused, never truncated (`manifest_decode::chunk_size_fits`).
         if !glidefs_kernels::manifest_decode::chunk_size_fits(self.chunk_size) {
@@ -440,7 +450,7 @@ impl VolumeManifest {
         buf.extend_from_slice(&(self.chunk_size as u32).to_le_bytes()); // 4
         buf.extend_from_slice(&self.block_size.to_le_bytes()); // 4
         buf.extend_from_slice(&self.size.to_le_bytes()); // 8
-        buf.push(FLAG_LIVE_COUNTS); // reserved[0]: feature flags
+        buf.push(FLAG_LIVE_COUNTS | if self.writer != 0 { FLAG_WRITER } else { 0 }); // reserved[0]: feature flags
         buf.extend_from_slice(&[0u8; 5]); // 5 reserved
 
         // Chunk entries (sorted by chunk_idx via BTreeMap iteration order).
@@ -475,6 +485,9 @@ impl VolumeManifest {
         // Live-block counts, last so readers that predate them stop before it.
         for entry in self.chunks.values() {
             buf.extend_from_slice(&entry.live_blocks.unwrap_or(LIVE_UNKNOWN).to_le_bytes());
+        }
+        if self.writer != 0 {
+            buf.extend_from_slice(&self.writer.to_le_bytes());
         }
 
         // CRC32 trailer.
@@ -623,6 +636,18 @@ impl VolumeManifest {
             }
         }
 
+        // The writer nonce, after the live-block counts, when flag bit 1 says so.
+        let writer = if data[26] & FLAG_WRITER != 0 {
+            if pos + 16 > crc_offset {
+                return Err(VolumeManifestError::TooShort);
+            }
+            let w = u128::from_le_bytes(data[pos..pos + 16].try_into().unwrap());
+            pos += 16;
+            w
+        } else {
+            0
+        };
+
         // The trailers end exactly at the CRC: bytes between are refused, not ignored (`manifest_decode::exact_end`).
         if !glidefs_kernels::manifest_decode::exact_end(pos, crc_offset) {
             return Err(VolumeManifestError::TrailingBytes { extra: crc_offset.saturating_sub(pos) });
@@ -637,6 +662,7 @@ impl VolumeManifest {
             generation,
             lease_revision,
             pack_epoch: PackEpoch(0),
+            writer,
         })
     }
 }
@@ -644,6 +670,25 @@ impl VolumeManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A manifest with no writer nonce serializes exactly as before the field existed (flags bit 1 clear, no trailer: an old manifest parses and
+    /// re-serializes byte for byte), and one with a nonce round-trips it, so the nonce is told apart from a manifest that has none.
+    #[test]
+    fn the_writer_nonce_is_an_optional_trailer_old_manifests_parse_without() {
+        let mut m = VolumeManifest::new(8 * 1024 * 1024, 4096);
+        m.append_pack(0, 0xdead_beef, None);
+        let old = m.serialize().unwrap();
+        assert_eq!(old[26] & FLAG_WRITER, 0, "no nonce, no flag");
+        let parsed = VolumeManifest::deserialize(&old).unwrap();
+        assert_eq!(parsed.writer, 0, "an old manifest has no writer");
+        assert_eq!(parsed.serialize().unwrap(), old, "and re-serializes byte for byte");
+
+        m.writer = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+        let new = m.serialize().unwrap();
+        assert_eq!(new.len(), old.len() + 16);
+        assert_ne!(new, old, "two creators with different nonces PUT different bytes");
+        assert_eq!(VolumeManifest::deserialize(&new).unwrap().writer, m.writer);
+    }
 
     /// Without a prefetch hint, output stays byte-identical v5 (zero churn for
     /// existing exports) and round-trips to `None`.

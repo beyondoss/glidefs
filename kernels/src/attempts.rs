@@ -1,6 +1,6 @@
 //! How many times a loop tries before it gives up, and how long it waits between tries: pure over the count of failed tries, proven with
 //! Verus, called verbatim by every bounded retry in `glidefs` (the publish's rebase, the attach seize, the purge claim, the drain pass,
-//! the zero-copy backfill, the blob hold, the NBD connect). Each loop used to carry its own literal (`for _ in 0..3`), so "gives up after
+//! the zero-copy backfill, the blob hold, the NBD connect, the ublk device-map write). Each loop used to carry its own literal (`for _ in 0..3`), so "gives up after
 //! N" was a comment; now the bound is one named [`Site`] and the verdict one function.
 //!
 //! `failed` is the number of tries that have failed so far, counting the one that just did. [`next_try`] says [`Next::Again`] only while
@@ -39,6 +39,8 @@ pub enum Site {
     HoldBlob,
     /// `NbdServer::serve_client`'s netlink connect: the kernel still releases the device (EBUSY); then the error.
     NbdConnect,
+    /// `ublk::device_map` writer: a write of `ublk_devices.json` that failed (full or unwritable cache dir); then every waiting flush gets the error.
+    DeviceMapWrite,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -50,6 +52,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::ZcBackfill => 16,
         Site::HoldBlob => 5,
         Site::NbdConnect => 10,
+        Site::DeviceMapWrite => 8,
     }
 }
 
@@ -67,6 +70,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::ZcBackfill => 16,
         Site::HoldBlob => 5,
         Site::NbdConnect => 10,
+        Site::DeviceMapWrite => 8,
     }
 }
 

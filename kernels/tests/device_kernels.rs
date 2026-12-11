@@ -3,7 +3,7 @@
 
 use glidefs_kernels::backfill_kernel::{Probe, Wait, clean_wait, needs_backfill};
 use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
-use glidefs_kernels::device_map_kernel::{covered, needs_write};
+use glidefs_kernels::device_map_kernel::{Load, covered, load_verdict, needs_write, written_after};
 use glidefs_kernels::ublk_ctrl_kernel::{Add, Ctrl, Scan, add_verdict, ctrl_verdict, scan_verdict};
 
 const QUIESCED: u32 = 2;
@@ -221,4 +221,22 @@ fn ua7_a_ublk_queues_request_is_valid_from_one_to_the_cap() {
     }
     assert!(!queues_request_ok(5), "one above the cap");
     assert!(!queues_request_ok(u16::MAX));
+}
+
+/// Red under `mut_failed_write_marked_written`: a write that failed leaves the last-written change where it was, so the change is still to write.
+#[test]
+fn dm3_a_failed_write_marks_nothing_written() {
+    assert_eq!(written_after(4, 9, false), 4);
+    assert!(needs_write(9, written_after(4, 9, false)));
+    assert!(!covered(written_after(4, 9, false), 9));
+    assert_eq!(written_after(4, 9, true), 9);
+    assert!(!needs_write(9, written_after(4, 9, true)));
+}
+
+/// Red under `mut_corrupt_is_fresh`: a file that exists and does not parse is quarantined, not taken for no file.
+#[test]
+fn dm4_a_file_that_does_not_parse_is_quarantined() {
+    assert_eq!(load_verdict(true, false), Load::Fresh);
+    assert_eq!(load_verdict(false, true), Load::Use);
+    assert_eq!(load_verdict(false, false), Load::Quarantine);
 }
