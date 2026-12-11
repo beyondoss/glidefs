@@ -1,0 +1,85 @@
+# Theorem D, nightly: after any crash, every write acked and covered by an acked FLUSH, or written with FUA, reads
+# back unchanged or as a later write. The harness (glidefs/tests/crash_replay) replays crash states of the real
+# binary at sampled points and exits 1 on any FAIL or RECOVERY_FAIL. Never skips: a missing module, tool or result
+# file fails the job.
+name: Crash replay
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      ops:
+        description: "Driver ops per scenario"
+        default: "30000"
+      points:
+        description: "Crash points per scenario"
+        default: "60"
+
+jobs:
+  crash-replay:
+    name: crash-replay (${{ matrix.s3 }})
+    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - s3: clean
+            fault_rate: "0"
+          - s3: s3-503
+            fault_rate: "0.02"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          shared-key: "crash-replay"
+      - name: Install kernel modules + tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y inotify-tools e2fsprogs util-linux
+          # A runner kernel newer than the archive has no modules-extra package yet; its own modules are used.
+          sudo apt-get install -y linux-modules-extra-$(uname -r) || echo "no linux-modules-extra-$(uname -r); using the kernel's own modules"
+      - name: Load kernel modules
+        run: |
+          uname -r
+          sudo modprobe dm_log_writes || { echo "::error::dm_log_writes missing on this runner kernel"; exit 1; }
+          sudo modprobe ublk_drv
+          [ -e /dev/ublk-control ] || { echo "::error::/dev/ublk-control missing after modprobe ublk_drv"; exit 1; }
+      - name: Install ublk udev rule
+        run: |
+          sudo cp deploy/udev/99-glidefs-ublk.rules /etc/udev/rules.d/99-glidefs-ublk.rules
+          sudo udevadm control --reload-rules
+      - name: Build glidefs + ublk_cleanup
+        # The release workflow's profile, features and RUSTFLAGS.
+        env:
+          RUSTFLAGS: "--cfg=io_uring_skip_arch_check --cfg tokio_unstable"
+        run: cargo build -p glidefs --profile ci --features glidefs/ublk --bin glidefs --bin ublk_cleanup
+      - name: Crash replay (${{ matrix.s3 }})
+        run: |
+          set -o pipefail
+          sudo python3 glidefs/tests/crash_replay/crash_replay.py run \
+            --glidefs "$PWD/target/ci/glidefs" --ublk-cleanup "$PWD/target/ci/ublk_cleanup" \
+            --out "$RUNNER_TEMP/cr-out" \
+            --ops "${{ inputs.ops || '30000' }}" --points "${{ inputs.points || '60' }}" \
+            --s3-fault-rate "${{ matrix.fault_rate }}" 2>&1 | tee "$RUNNER_TEMP/run.log"
+          # A run that printed no per-scenario rows checked nothing.
+          test "$(grep -c '^== \(mixed\|flush\|norot\|flushnorot\|fua\) ' "$RUNNER_TEMP/run.log")" -ge 10
+      - name: Results
+        if: always()
+        run: |
+          sudo chown -R "$USER" "$RUNNER_TEMP/cr-out" 2>/dev/null || true
+          find "$RUNNER_TEMP/cr-out" \( -name log.img -o -name base.img -o -name s3journal \) -prune -o -type f -print | head -200
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crash-replay-${{ matrix.s3 }}
+          path: |
+            ${{ runner.temp }}/cr-out/**/summary.json
+            ${{ runner.temp }}/cr-out/**/fail-*.json
+            ${{ runner.temp }}/run.log
+      - name: Kernel logs (on failure)
+        if: failure()
+        run: sudo dmesg --color=never | tail -200

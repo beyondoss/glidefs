@@ -337,7 +337,8 @@ def record(a, zc):
     dm = DM(DM_NAME)
     journal = f"{out}/s3journal"
     os.makedirs(journal)
-    st = s3stub.State(mark=dm.mark, journal_dir=journal, delay=a.s3_delay_ms / 1000)
+    st = s3stub.State(mark=dm.mark, journal_dir=journal, delay=a.s3_delay_ms / 1000,
+                       fault_rate=a.s3_fault_rate, fault_seed=a.seed)
     srv = s3stub.serve(st, 19500)
     g = Glidefs(a, "crash", cache, 19500, 19000, f"{out}/glidefs-record.log", zc)
     watchers = []
@@ -380,7 +381,7 @@ def record(a, zc):
         with open(f"{out}/events.jsonl", "w") as f:
             for r in ev.rows:
                 f.write(json.dumps(r) + "\n")
-        print(f"[{zc}] recorded {a.ops} ops in {secs:.1f}s ({a.ops/secs:.0f}/s), s3 ops {st.n}, errors {len(errors)}", flush=True)
+        print(f"[{zc}] recorded {a.ops} ops in {secs:.1f}s ({a.ops/secs:.0f}/s), s3 ops {st.n}, s3 faults {st.faults}, errors {len(errors)}", flush=True)
     finally:
         for p in watchers:
             p.kill()
@@ -724,6 +725,8 @@ def main():
                     help="dirty blocks that trigger a rotation + pack upload")
     ap.add_argument("--s3-delay-ms", dest="s3_delay_ms", type=float, default=10,
                     help="delay the stub adds to every PUT while recording (widens the rotation->upload window)")
+    ap.add_argument("--s3-fault-rate", dest="s3_fault_rate", type=float, default=0.0,
+                    help="fraction of S3 requests the stub answers 503 SlowDown (seeded; no effect on the store)")
     ap.add_argument("--fs-mb", dest="fs_mb", type=int, default=2048)
     ap.add_argument("--points", type=int, default=100)
     ap.add_argument("--policies", default="min,rand",
