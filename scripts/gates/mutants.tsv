@@ -71,6 +71,7 @@ mut_detach_forgives_failed_close	claimed	kernels	GATES-1
 mut_detach_forgives_held_cache	claimed	kernels	GATES-1
 mut_detach_ignores_the_final_sync	y	-	GAPS:C2
 mut_detach_reports_before_flush	y	-	GAPS:C2
+mut_device_removal_forgiven	y	glidefs:an_export_whose_device_cannot_be_removed_stays_and_the_retry_removes_it	-
 mut_drained_ignores_syncing	y	kernels	-
 mut_drop_counts_inflight_registration	y	-	GAPS:C2
 mut_drops_older_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
@@ -154,8 +155,10 @@ mut_n4_today	-	glidefs:test_no_operation_runs_inside_a_resize	-
 mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	-	GAPS:C2
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
@@ -224,6 +227,7 @@ mut_teardown_deletes_unstopped	-	kernels	-
 mut_teardown_detach_in_caller	-	-	GAPS:C2
 mut_teardown_releases_before_delete	-	kernels	-
 mut_token_revision_dominates	y	kernels	-
+mut_ublk_forgets_failed_unregister	-	glidefs:a_ublk_device_whose_unregister_failed_is_not_reported_gone_until_the_kernel_says_so	-
 mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_head_is_not_absent	-
 mut_unwind_ignores_identity	-	glidefs:an_unwind_never_purges_a_live_same_token_attach	-
 mut_unwind_keeps_manifest	-	glidefs:a_create_whose_definition_save_fails_leaves_no_object	-

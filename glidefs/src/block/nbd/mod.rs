@@ -61,6 +61,11 @@ const DEVICE_MAP_FILE: &str = "nbd_devices.json";
 /// device. The kernel queues I/O during the restart window.
 pub struct NbdDeviceManager {
     devices: HashMap<String, NbdDevice>,
+    /// The kernel disconnect (`netlink::disconnect`; replaced by tests).
+    disconnect: fn(i32) -> std::io::Result<()>,
+    /// Where this manager counts a disconnect that failed. Production: the process-wide [`DISCONNECT_FAILURES`] (exported); tests give each manager
+    /// its own, so parallel tests cannot move each other's count.
+    failures: &'static std::sync::atomic::AtomicU64,
     dead_conn_timeout: u32,
     /// Directory for persisting device index mapping (enables hot reload).
     cache_dir: Option<PathBuf>,
@@ -69,7 +74,8 @@ pub struct NbdDeviceManager {
 struct NbdDevice {
     dev_index: i32,
     dev_path: PathBuf,
-    session_handle: JoinHandle<Result<(), task::Panicked>>,
+    /// The session task; `None` once it has been stopped by a teardown whose disconnect failed (the record stays so a retry disconnects again).
+    session_handle: Option<JoinHandle<Result<(), task::Panicked>>>,
     shutdown: CancellationToken,
 }
 
@@ -83,6 +89,8 @@ impl NbdDeviceManager {
     pub fn new() -> Self {
         Self {
             devices: HashMap::new(),
+            disconnect: netlink::disconnect,
+            failures: &DISCONNECT_FAILURES,
             dead_conn_timeout: DEFAULT_DEAD_CONN_TIMEOUT,
             cache_dir: None,
         }
@@ -369,7 +377,7 @@ impl NbdDeviceManager {
             NbdDevice {
                 dev_index,
                 dev_path: dev_path.clone(),
-                session_handle,
+                session_handle: Some(session_handle),
                 shutdown,
             },
         );
@@ -416,7 +424,7 @@ impl NbdDeviceManager {
         // Kill the userspace session first so any DISC the kernel emits
         // during the netlink disconnect lands on a dead socket.
         // No disconnect has reached the session yet: no drain to wait for (budget 0).
-        stop_session(device.shutdown, device.session_handle, false).await;
+        stop_session_of(device.shutdown, device.session_handle, false).await;
         if let Err(e) = tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
             warn!(export = %export_name, index, error = %e, "netlink disconnect failed");
         }
@@ -453,17 +461,24 @@ impl NbdDeviceManager {
                 (false, None)
             }
             Err(e) => {
-                DISCONNECT_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::error!(export = %export_name, index, error = %e, "nbd netlink disconnect failed: the kernel device may still be connected");
                 (false, Some(e))
             }
         };
 
         // Let the session finish the drain the disconnect started, then join it.
-        stop_session(device.shutdown, device.session_handle, disconnected).await;
+        stop_session_of(device.shutdown.clone(), device.session_handle, disconnected).await;
         match failure {
             None => Ok(()),
-            Some(e) => Err(anyhow::anyhow!("nbd disconnect of index {index} failed: {e}")),
+            Some(e) => {
+                // The kernel device may still be connected: the record stays, its session ended, so the retry disconnects again instead of
+                // finding nothing registered and reporting the device gone (`mut_nbd_forgets_failed_disconnect`).
+                if !cfg!(feature = "mut_nbd_forgets_failed_disconnect") {
+                    self.devices.insert(export_name.to_string(), NbdDevice { dev_index: index, dev_path: device.dev_path, session_handle: None, shutdown: device.shutdown });
+                }
+                Err(anyhow::anyhow!("nbd disconnect of index {index} failed: {e}"))
+            }
         }
     }
 
@@ -483,7 +498,11 @@ impl NbdDeviceManager {
     ///
     /// Removes the persisted device mapping. For hot reload, do NOT call this —
     /// just drop the manager so devices stay alive for reconfigure.
+    ///
+    /// Every device is tried; a disconnect that fails for a reason other than "already gone" ([`disconnect_means_gone`]) is counted
+    /// ([`DISCONNECT_FAILURES`]) and named in the error, after its session is stopped.
     pub async fn shutdown(self) -> anyhow::Result<()> {
+        let disconnect = self.disconnect;
         let mut failed: Vec<String> = Vec::new();
 
         // Remove persisted mapping first — devices are being disconnected.
@@ -495,24 +514,22 @@ impl NbdDeviceManager {
             info!(export = %name, index = device.dev_index, "shutting down nbd kernel device");
 
             let index = device.dev_index;
-            let disconnected = match tokio::task::spawn_blocking(move || netlink::disconnect(index)).await {
+            let disconnected = match tokio::task::spawn_blocking(move || disconnect(index)).await {
                 Err(e) => {
                     failed.push(format!("{name}: task join failed: {e}"));
                     continue;
                 }
+                Ok(Err(e)) if disconnect_means_gone(&e) => false,
                 Ok(Err(e)) => {
-                    warn!(
-                        export = %name,
-                        index,
-                        error = %e,
-                        "nbd netlink disconnect failed during shutdown (device may already be gone)"
-                    );
+                    self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!(export = %name, index, error = %e, "nbd netlink disconnect failed during shutdown: the kernel device may still be connected");
+                    failed.push(format!("{name}: disconnect of index {index} failed: {e}"));
                     false
                 }
                 Ok(Ok(())) => true,
             };
 
-            stop_session(device.shutdown, device.session_handle, disconnected).await;
+            stop_session_of(device.shutdown, device.session_handle, disconnected).await;
         }
 
         if !failed.is_empty() {
@@ -529,6 +546,13 @@ impl NbdDeviceManager {
 
 /// How long the drain a kernel disconnect starts (the export's final flush and manifest upload) may take.
 const DISCONNECT_DRAIN_BUDGET_MS: u64 = 60_000;
+
+/// [`stop_session`] for a record whose session may already have been stopped (`None`).
+async fn stop_session_of(shutdown: CancellationToken, session: Option<JoinHandle<Result<(), task::Panicked>>>, disconnected: bool) {
+    if let Some(session) = session {
+        stop_session(shutdown, session, disconnected).await;
+    }
+}
 
 /// End a device's session after the kernel disconnect: a disconnect that reached it makes the session
 /// drain the export (`Response::Disconnect`), so it is joined, and aborted only once it has outlived the
@@ -762,9 +786,16 @@ mod tests {
     use crate::block::device_map::WRITE_FAILURES;
     use std::sync::atomic::Ordering;
 
+    /// A manager with a counter of its own (parallel tests share no count).
+    fn manager() -> NbdDeviceManager {
+        let mut mgr = NbdDeviceManager::new();
+        mgr.failures = Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+        mgr
+    }
+
     /// A registered device with no kernel behind it: a session that has ended.
     fn fake(index: i32) -> NbdDevice {
-        NbdDevice { dev_index: index, dev_path: PathBuf::from(format!("/dev/nbd{index}")), session_handle: tokio::spawn(async { Ok(()) }), shutdown: CancellationToken::new() }
+        NbdDevice { dev_index: index, dev_path: PathBuf::from(format!("/dev/nbd{index}")), session_handle: Some(tokio::spawn(async { Ok(()) })), shutdown: CancellationToken::new() }
     }
 
     fn eio(_: i32) -> std::io::Result<()> {
@@ -782,7 +813,7 @@ mod tests {
     #[tokio::test]
     async fn the_nbd_map_round_trips_its_entries_and_leaves_no_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
-        let mut mgr = NbdDeviceManager::new().with_cache_dir(dir.path().to_path_buf());
+        let mut mgr = manager().with_cache_dir(dir.path().to_path_buf());
         mgr.devices.insert("a".into(), fake(3));
         mgr.devices.insert("b".into(), fake(7));
         mgr.persist_devices().await.unwrap();
@@ -797,7 +828,7 @@ mod tests {
     #[tokio::test]
     async fn an_nbd_map_that_cannot_be_written_is_an_error_and_counted() {
         let dir = tempfile::tempdir().unwrap();
-        let mgr = NbdDeviceManager::new().with_cache_dir(dir.path().join("no-such-dir"));
+        let mgr = manager().with_cache_dir(dir.path().join("no-such-dir"));
         let before = WRITE_FAILURES.load(Ordering::Relaxed);
         assert!(mgr.persist_devices().await.is_err());
         assert!(WRITE_FAILURES.load(Ordering::Relaxed) > before);
@@ -807,7 +838,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_map_write_rolls_the_registration_back() {
         let dir = tempfile::tempdir().unwrap();
-        let mut mgr = NbdDeviceManager::new().with_cache_dir(dir.path().join("no-such-dir"));
+        let mut mgr = manager().with_cache_dir(dir.path().join("no-such-dir"));
         mgr.devices.insert("a".into(), fake(3));
         let before = WRITE_FAILURES.load(Ordering::Relaxed);
         let e = mgr.persist_devices().await.unwrap_err();
@@ -821,18 +852,52 @@ mod tests {
     /// A disconnect that fails for a reason other than "already gone" is counted and named in the rollback's error; "already gone" is done.
     #[tokio::test]
     async fn a_rollback_whose_disconnect_fails_says_so_and_a_gone_device_is_done() {
-        let mut mgr = NbdDeviceManager::new();
+        let mut mgr = manager();
         mgr.devices.insert("a".into(), fake(3));
-        let before = DISCONNECT_FAILURES.load(Ordering::Relaxed);
+        let before = mgr.failures.load(Ordering::Relaxed);
         let err = mgr.roll_back_registration("a", std::io::Error::other("disk full"), eio).await;
-        assert!(mgr.devices.is_empty(), "the session is stopped and the entry dropped either way");
+        assert!(mgr.devices.contains_key("a"), "the kernel device may still be connected: the record stays (session ended) for the retry");
+        assert!(mgr.devices["a"].session_handle.is_none());
         let msg = err.to_string();
         assert!(msg.contains("rollback failed") && msg.contains("disconnect of index 3"), "{msg}");
-        assert_eq!(DISCONNECT_FAILURES.load(Ordering::Relaxed), before + 1);
+        assert_eq!(mgr.failures.load(Ordering::Relaxed), before + 1);
 
         mgr.devices.insert("b".into(), fake(4));
         let err = mgr.roll_back_registration("b", std::io::Error::other("disk full"), gone).await;
         assert!(!err.to_string().contains("rollback failed"), "{err}");
-        assert_eq!(DISCONNECT_FAILURES.load(Ordering::Relaxed), before + 1, "an already-gone device is not a failure");
+        assert_eq!(mgr.failures.load(Ordering::Relaxed), before + 1, "an already-gone device is not a failure");
+    }
+
+    /// `mut_nbd_forgets_failed_disconnect`: a take-down whose disconnect fails keeps the device findable, so the retry disconnects again and the
+    /// device is reported gone only after a disconnect that worked (the router lets the export leave on that second answer, not on "nothing registered").
+    #[tokio::test]
+    async fn a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked() {
+        let mut mgr = manager();
+        mgr.devices.insert("a".into(), fake(3));
+        mgr.take_down("a", eio).await.expect_err("the disconnect failed");
+        assert!(mgr.devices.contains_key("a"), "the record stays");
+        mgr.take_down("a", eio).await.expect_err("a retry that fails again still fails: the device is not reported gone");
+        assert!(mgr.devices.contains_key("a"));
+        mgr.take_down("a", ok).await.expect("the retry's disconnect worked");
+        assert!(mgr.devices.is_empty(), "the device is gone after the second call that worked");
+        mgr.take_down("a", eio).await.expect("nothing registered: idempotent");
+    }
+
+    /// A shutdown whose disconnect fails for a reason other than "already gone" returns it, counted, and still stops every session.
+    #[tokio::test]
+    async fn an_nbd_shutdown_returns_a_failed_disconnect_and_counts_it() {
+        let mut mgr = manager();
+        mgr.devices.insert("a".into(), fake(3));
+        let failures = mgr.failures;
+        let before = failures.load(Ordering::Relaxed);
+        let err = { mgr.disconnect = eio; mgr.shutdown().await }.expect_err("a failed disconnect fails the shutdown");
+        assert!(err.to_string().contains("disconnect of index 3"), "{err}");
+        assert_eq!(failures.load(Ordering::Relaxed), before + 1);
+        let mut mgr = manager();
+        mgr.devices.insert("b".into(), fake(4));
+        { mgr.disconnect = gone; mgr.shutdown().await }.expect("an already-gone device is done");
+        let mut mgr = manager();
+        mgr.devices.insert("c".into(), fake(5));
+        { mgr.disconnect = ok; mgr.shutdown().await }.expect("a clean shutdown is Ok");
     }
 }

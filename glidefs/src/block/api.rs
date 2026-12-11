@@ -1661,6 +1661,12 @@ where
                 let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_failures_total Failed steps of a failed create's unwind: its manifest may remain in the store until the purge of the name (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_failures_total counter");
                 let _ = writeln!(output, "glidefs_unsaved_unwind_failures_total {}", router.unsaved_unwind_failures());
+                let _ = writeln!(output, "# HELP glidefs_cleanup_failures_total Failed-create unwinds that left a kernel device or an owed teardown behind (alert: increase over 15m > 0)");
+                let _ = writeln!(output, "# TYPE glidefs_cleanup_failures_total counter");
+                let _ = writeln!(output, "glidefs_cleanup_failures_total {}", router.cleanup_failures());
+                let _ = writeln!(output, "# HELP glidefs_bless_failures_total Background OCI blesses that failed (the next poll starts one again)");
+                let _ = writeln!(output, "# TYPE glidefs_bless_failures_total counter");
+                let _ = writeln!(output, "glidefs_bless_failures_total {}", router.bless_failures());
                 let _ = writeln!(output, "# HELP glidefs_local_file_remove_failures_total Exports whose local cache, WAL or metadata file could not be removed by a failed-create unwind or a handoff forget: the file stays until the name is purged (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_local_file_remove_failures_total counter");
                 let _ = writeln!(output, "glidefs_local_file_remove_failures_total {}", router.local_file_remove_failures());
