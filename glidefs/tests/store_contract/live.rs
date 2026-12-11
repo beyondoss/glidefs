@@ -5,11 +5,10 @@ use glidefs::metastore::objects::ObjectMetaStore;
 use glidefs::metastore::{MetaStore, Versioned};
 use std::sync::Arc;
 
-/// S3 Standard, or an S3 Express directory bucket (`express`), under `glidefs-store-contract/{run}/{ns}/`.
-pub fn s3(bucket: &str, express: bool, run: &str, ns: &str) -> Arc<dyn MetaStore> {
+/// S3 Standard under `glidefs-store-contract/{run}/{ns}/`.
+pub fn s3(bucket: &str, run: &str, ns: &str) -> Arc<dyn MetaStore> {
     let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}/{ns}").parse().unwrap();
-    let opts = if express { vec![("aws_s3_express".to_string(), "true".to_string())] } else { vec![] };
-    Arc::new(ObjectMetaStore::s3(&url, opts, None, None).expect("the production store builder"))
+    Arc::new(ObjectMetaStore::s3(&url, vec![], None, None).expect("the production store builder"))
 }
 
 pub fn dynamo(table: &str) -> DynamoMetaStore {

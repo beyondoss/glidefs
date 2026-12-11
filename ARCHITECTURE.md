@@ -1074,10 +1074,10 @@ MetaStore: create(key, v) | put_if(key, etag, v) | delete_if(key, etag) | get(ke
 every call: Ok(reply) | Err(Ambiguous)  (Err(Refused): not applied and cannot be: value > 256 KiB, invalid key)
 ```
 
-Backends, chosen by `MetaStoreConfig` (`backend = "s3"` default, `"s3_express"`, `"dynamo"`):
+Backends, chosen by `MetaStoreConfig` (`backend = "s3"` default, `"dynamo"`; S3 Express is dropped, lead decision D17):
 
-* `objects::ObjectMetaStore`: S3 Standard and S3 Express directory buckets. One code path: `object_store` writes and reads plus `S3Delete` for the `If-Match` DELETE `object_store` lacks; Express differs only in the endpoint and session `parse_url_opts` builds from `aws_s3_express`.
-* `dynamo::DynamoMetaStore`: DynamoDB JSON API signed with SigV4. Always `ConsistentRead`; the ETag is a fresh random 128-bit `ver` attribute per write (never a counter); create is `attribute_not_exists(pk)`, put_if and delete_if are `ver = :e`; `ConditionalCheckFailedException` is the reply, everything else (throttle, 5xx, transport) is Ambiguous. One attempt per call: no SDK retry that could land twice unseen.
+* `objects::ObjectMetaStore`: S3 Standard. `object_store` writes and reads plus `S3Delete` for the `If-Match` DELETE `object_store` lacks.
+* `dynamo::DynamoMetaStore`: DynamoDB JSON API signed with SigV4. Always `ConsistentRead`; the incarnation `inc` is a random 128-bit nonce minted by the create itself, `ver` counts the incarnation's writes, the ETag is `{inc}.{ver}`; create is `attribute_not_exists(pk)`, put_if and delete_if are `ver = :v AND inc = :inc` (D18: a stale incarnation's CAS is refused even when the counters collide after a purge and re-create); `ConditionalCheckFailedException` is the reply, everything else (throttle, 5xx, transport) is Ambiguous. One attempt per call: no SDK retry that could land twice unseen.
 
 Contract clauses (`tests/store_contract/spec.rs` is the pure spec; the conformance suite checks histories of the production backends against it):
 
@@ -1088,11 +1088,12 @@ Contract clauses (`tests/store_contract/spec.rs` is the pure spec; the conforman
 | C3 atomic | `create`, `put_if`, `delete_if` | the condition and the write are one step |
 | C4 current reads | `get` | the value at the call's linearization point, or `None` (read your writes, monotonic reads) |
 | C5 etag names content | `get`, writes | one etag names one version; one version has one etag |
+| D18 incarnation | `put_if`, `delete_if` | a stale incarnation's write is refused after a purge and re-create (`a_stale_incarnation_is_refused`, on every backend) |
 | C7 delete-if-match | `delete_if` | removes iff the version matches; absent is `true`; another version is `false` and left |
 | C8 complete list | `list` | a key present throughout the call is in the answer; order NOT assumed; prefix is by whole segment |
 | C10 ambiguous | all | a transport error, timeout, 5xx or throttle may or may not have applied, at any later time; a retrying client may see its own landed write rejected |
 
-The suite sends only these five operations. Mutants (fault store, `tests/store_contract/fault_store.rs`) break one clause each and the suite must go red on every one. The startup probe (`probe.rs`) runs C1, C2, C3, C4, C5, C7 and C8 sequentially on one fresh key; it cannot show races, which the suite does. Counters: `glidefs_metastore_probe_refused_total{clause}`, `glidefs_metastore_ambiguous_total{backend}`. Live legs (`-- --ignored`) run at low volume by rule (at most 50 histories, under 2,000 calls a backend): never load against S3, Express or DynamoDB.
+The suite sends only these five operations. Fault-store mutants (`tests/store_contract/fault_store.rs`) break one clause each and the suite must go red on every one. The startup probe (`probe.rs`) runs C1, C2, C3, C4, C5, C7 and C8 sequentially on one fresh key; it cannot show races, which the suite does. Counters: `glidefs_metastore_probe_refused_total{clause}`, `glidefs_metastore_ambiguous_total{backend}`. Live legs (`-- --ignored`) run at low volume by rule (at most 50 histories, under 2,000 calls a backend): never load against S3 or DynamoDB.
 
 ## Design Decisions
 

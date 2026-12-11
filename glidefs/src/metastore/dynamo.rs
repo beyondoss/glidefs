@@ -3,11 +3,13 @@
 //!
 //! The design (metastore DESIGN.txt 2, 4.3, 7):
 //!
-//! * One table, hash key `pk` (the namespace), range key `sk` (the key). Items hold `ver` (S) and `body` (B).
-//! * `ver` is the ETag: a fresh random 128-bit value per write, never a counter, so a delete and a create can never mint a version a
-//!   stale writer holds (C5).
+//! * One table, hash key `pk` (the namespace), range key `sk` (the key). Items hold `inc` (S), `ver` (N) and `body` (B).
+//! * `inc` is the incarnation: a random 128-bit nonce minted by the create itself (never taken from the caller, so a redelivered create
+//!   cannot revive a dead incarnation) and kept by every write of that incarnation. `ver` counts the writes of an incarnation from 1. The ETag
+//!   is `{inc}.{ver}`: unique per version for ever (C5), because a purge and re-create restarts `ver` but mints a new `inc` (D18).
 //! * Every read is `ConsistentRead` (C4, C8). A key is read with `GetItem`, listed with a paginated `Query`.
-//! * Create is `attribute_not_exists(pk)`; put-if and delete-if are `ver = :e`; a failed condition is `ConditionalCheckFailedException`,
+//! * Create is `attribute_not_exists(pk)`; put-if and delete-if are `ver = :v AND inc = :inc` (see [`cas_condition`]), so a stale
+//!   incarnation's write is refused even when the counters collide; a failed condition is `ConditionalCheckFailedException`,
 //!   the one error that says "not applied" (a replay of a landed create reads as `AlreadyExists`, C10, exactly as on S3). Throttling (400
 //!   `ThrottlingException`, `ProvisionedThroughputExceededException`), 5xx and transport errors are ambiguous.
 use super::{Cas, Created, MetaStore, Result, Versioned, ambiguous, check_value, parse_key, parse_prefix};
@@ -34,6 +36,20 @@ fn s(v: &str) -> Value {
 }
 
 /// `ConditionalCheckFailedException` in an error body.
+/// The ETag `{inc}.{ver}` as its parts. Anything else (a stale or foreign etag) is parts no item holds: `ver` 0 is never written.
+fn etag_parts(etag: &str) -> (&str, u64) {
+    match etag.rsplit_once('.').and_then(|(i, v)| Some((i, v.parse::<u64>().ok()?))) {
+        Some((inc, ver)) if ver > 0 => (inc, ver),
+        _ => (etag, 0),
+    }
+}
+
+/// The condition of a conditional write or delete at `etag`: the version AND the incarnation (D18).
+pub fn cas_condition(etag: &str) -> (&'static str, Value) {
+    let (inc, ver) = etag_parts(etag);
+    ("ver = :v AND inc = :inc", json!({ ":v": { "N": ver.to_string() }, ":inc": s(inc) }))
+}
+
 fn failed_condition(v: &Value) -> bool {
     v["__type"].as_str().is_some_and(|t| t.ends_with("ConditionalCheckFailedException"))
 }
@@ -136,8 +152,8 @@ impl DynamoMetaStore {
         json!({ "pk": s(&self.namespace), "sk": s(key) })
     }
 
-    fn item(&self, key: &str, ver: &str, value: &Bytes) -> Value {
-        json!({ "pk": s(&self.namespace), "sk": s(key), "ver": s(ver), "body": { "B": B64.encode(value) } })
+    fn item(&self, key: &str, inc: &str, ver: u64, value: &Bytes) -> Value {
+        json!({ "pk": s(&self.namespace), "sk": s(key), "inc": s(inc), "ver": { "N": ver.to_string() }, "body": { "B": B64.encode(value) } })
     }
 
     /// One call: `Ok(Some(body))` on 200, `Ok(None)` on a failed condition (with the error body in `Err`'s place: see `cond_failed`),
@@ -152,7 +168,8 @@ impl DynamoMetaStore {
         }
     }
 
-    fn new_version() -> String {
+    /// A new incarnation, minted here by the create and nowhere else.
+    fn new_incarnation() -> String {
         format!("{:032x}", rand::random::<u128>())
     }
 }
@@ -162,10 +179,10 @@ impl MetaStore for DynamoMetaStore {
     async fn create(&self, key: &str, value: Bytes) -> Result<Created> {
         check_value(&value)?;
         parse_key(key)?;
-        let ver = Self::new_version();
-        let req = json!({ "Item": self.item(key, &ver, &value), "ConditionExpression": "attribute_not_exists(pk)" });
+        let inc = Self::new_incarnation();
+        let req = json!({ "Item": self.item(key, &inc, 1, &value), "ConditionExpression": "attribute_not_exists(pk)" });
         Ok(match self.call("create", "PutItem", req).await? {
-            Ok(_) => Created::Created(ver),
+            Ok(_) => Created::Created(format!("{inc}.1")),
             Err(_) => Created::AlreadyExists,
         })
     }
@@ -173,17 +190,19 @@ impl MetaStore for DynamoMetaStore {
     async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> Result<Cas> {
         check_value(&value)?;
         parse_key(key)?;
-        let ver = Self::new_version();
-        let req = json!({ "Item": self.item(key, &ver, &value), "ConditionExpression": "ver = :e", "ExpressionAttributeValues": { ":e": s(etag) } });
+        let (inc, ver) = etag_parts(etag);
+        let (cond, vals) = cas_condition(etag);
+        let req = json!({ "Item": self.item(key, inc, ver + 1, &value), "ConditionExpression": cond, "ExpressionAttributeValues": vals });
         Ok(match self.call("put_if", "PutItem", req).await? {
-            Ok(_) => Cas::Put(ver),
+            Ok(_) => Cas::Put(format!("{inc}.{}", ver + 1)),
             Err(_) => Cas::Precondition,
         })
     }
 
     async fn delete_if(&self, key: &str, etag: &str) -> Result<bool> {
         parse_key(key)?;
-        let req = json!({ "Key": self.key(key), "ConditionExpression": "ver = :e", "ExpressionAttributeValues": { ":e": s(etag) },
+        let (cond, vals) = cas_condition(etag);
+        let req = json!({ "Key": self.key(key), "ConditionExpression": cond, "ExpressionAttributeValues": vals,
                           "ReturnValuesOnConditionCheckFailure": "ALL_OLD" });
         Ok(match self.call("delete_if", "DeleteItem", req).await? {
             Ok(_) => true,
@@ -198,7 +217,10 @@ impl MetaStore for DynamoMetaStore {
             return Err(ambiguous("dynamo", "get", "a condition failed on a read"));
         };
         let Some(item) = v.get("Item").filter(|i| i.is_object()) else { return Ok(None) };
-        let etag = item["ver"]["S"].as_str().map(str::to_string);
+        let etag = match (item["inc"]["S"].as_str(), item["ver"]["N"].as_str()) {
+            (Some(inc), Some(ver)) => Some(format!("{inc}.{ver}")),
+            _ => None,
+        };
         let value = item["body"]["B"].as_str().and_then(|b| B64.decode(b).ok());
         match (etag, value) {
             (Some(etag), Some(value)) => Ok(Some(Versioned { value: value.into(), etag })),
@@ -235,3 +257,21 @@ impl MetaStore for DynamoMetaStore {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D18: the condition of a conditional write names the incarnation as well as the version, and a foreign etag names an item nobody holds.
+    #[test]
+    fn the_condition_names_the_version_and_the_incarnation() {
+        let (cond, vals) = cas_condition("abc.7");
+        assert_eq!(cond, "ver = :v AND inc = :inc");
+        assert_eq!(vals[":v"]["N"], "7");
+        assert_eq!(vals[":inc"]["S"], "abc");
+        assert_eq!(cas_condition("glidefs-probe-stale-etag").1[":v"]["N"], "0");
+        assert_eq!(cas_condition("\"stale-etag\"").1[":v"]["N"], "0");
+        // the same version of another incarnation is another etag
+        assert_ne!(cas_condition("abc.1").1[":inc"], cas_condition("def.1").1[":inc"]);
+    }
+}

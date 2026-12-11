@@ -15,8 +15,8 @@
 //! returned). A caller that gets `Ambiguous` reads the key back before it acts again; it never assumes either outcome. Only a failure that
 //! says the call did NOT apply (an oversized value, a key no backend can hold) is [`Failure::Refused`].
 //!
-//! Three backends, one config enum ([`MetaStoreConfig`], S3 Standard by default): [`objects::ObjectMetaStore`] on S3 Standard and on an S3
-//! Express directory bucket (the same code, a different endpoint and session), and [`dynamo::DynamoMetaStore`]. `tests/store_contract`
+//! Two backends, one config enum ([`MetaStoreConfig`], S3 Standard by default): [`objects::ObjectMetaStore`] on S3 Standard and
+//! [`dynamo::DynamoMetaStore`]. (S3 Express One Zone is not a backend: lead decision D17.) `tests/store_contract`
 //! runs the conformance suite on the production types; [`probe`] runs the clauses against the configured backend at startup.
 pub mod dynamo;
 pub mod objects;
@@ -146,9 +146,6 @@ pub enum MetaStoreConfig {
     /// S3 Standard: the `metastore/` prefix of the storage URL.
     #[default]
     S3,
-    /// An S3 Express One Zone directory bucket (`s3://name--usw2-az1--x-s3/prefix`): the same code as S3 Standard, with the express endpoint
-    /// and session.
-    S3Express { url: String },
     /// DynamoDB: one table (hash key `pk` S, range key `sk` S), one partition key per namespace. `endpoint` overrides the regional one.
     Dynamo { table: String, region: String, #[serde(default)] namespace: Option<String>, #[serde(default)] endpoint: Option<String> },
 }
@@ -167,12 +164,6 @@ pub fn open(
             let mut url = storage_url.clone();
             let path = format!("{}/metastore", url.path().trim_end_matches('/'));
             url.set_path(&path);
-            Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
-        }
-        MetaStoreConfig::S3Express { url } => {
-            let url: url::Url = url.parse()?;
-            let mut options = options;
-            options.push(("aws_s3_express".into(), "true".into()));
             Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
         }
         MetaStoreConfig::Dynamo { table, region, namespace, endpoint } => {

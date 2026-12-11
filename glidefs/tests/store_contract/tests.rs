@@ -8,7 +8,7 @@ use glidefs::metastore::objects::ObjectMetaStore;
 use object_store::path::Path;
 use std::sync::Arc;
 
-/// The production S3 backend over the fault store: the same `ObjectMetaStore` that runs on S3 Standard and Express.
+/// The production S3 backend over the fault store: the same `ObjectMetaStore` that runs on S3 Standard.
 fn meta(s: FaultStore) -> Arc<dyn MetaStore> {
     Arc::new(ObjectMetaStore::new(Arc::new(s.clone()), Arc::new(s), Path::from("c")))
 }
@@ -76,6 +76,26 @@ async fn an_oversized_value_and_an_invalid_key_are_refused_not_ambiguous() {
         assert!(matches!(m.get(bad).await, Err(Failure::Refused(_))), "{bad:?}");
     }
     assert!(m.create("k", bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES])).await.is_ok(), "the bound itself is accepted");
+}
+
+/// D18: a CAS or delete at a stale incarnation is refused. The key is purged and re-created, so the new incarnation's first version has the
+/// same counter as the old one's; only the incarnation tells them apart. Runs on every backend (the fault store here, S3 and DynamoDB live).
+pub async fn a_stale_incarnation_is_refused(m: Arc<dyn MetaStore>) {
+    use glidefs::metastore::{Cas, Created};
+    let v = |s: &'static [u8]| bytes::Bytes::from_static(s);
+    let Created::Created(old) = m.create("inc/k", v(b"one")).await.unwrap() else { panic!("create on an absent key") };
+    assert!(m.delete_if("inc/k", &old).await.unwrap(), "the purge");
+    let Created::Created(new) = m.create("inc/k", v(b"two")).await.unwrap() else { panic!("re-create after the purge") };
+    assert_ne!(old, new, "an etag names one incarnation's version");
+    assert_eq!(m.put_if("inc/k", &old, v(b"stale")).await.unwrap(), Cas::Precondition, "a stale incarnation's CAS");
+    assert!(!m.delete_if("inc/k", &old).await.unwrap(), "a stale incarnation's delete is refused and leaves the key");
+    assert_eq!(m.get("inc/k").await.unwrap().map(|g| (g.value, g.etag)), Some((v(b"two"), new.clone())));
+    assert!(matches!(m.put_if("inc/k", &new, v(b"three")).await.unwrap(), Cas::Put(_)), "the current incarnation's CAS");
+}
+
+#[tokio::test]
+async fn a_stale_incarnation_is_refused_by_the_production_backend() {
+    a_stale_incarnation_is_refused(meta(FaultStore::new(2, Faults::NONE, None))).await;
 }
 
 /// The list is by whole segment and complete: `a/b` is under `a`, `ab` is not, and `""` is everything.
@@ -302,7 +322,7 @@ mod live_tests {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
     fn histories() -> usize {
-        // Low volume by rule (user 12-11): never load against S3, Express or DynamoDB. 25 histories are 900 calls a backend; the cap is 50
+        // Low volume by rule (user 12-11): never load against S3 or DynamoDB. 25 histories are 900 calls a backend; the cap is 50
         // (1,800), so no environment value turns the live leg into a load test.
         std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(25).min(50)
     }
@@ -314,27 +334,17 @@ mod live_tests {
         SuiteCfg { histories: histories(), spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
     }
 
-    async fn s3_leg(bucket: &str, express: bool, name: &str) {
-        let run = run();
-        let result = conformance(s3_cfg(), |seed| Arc::new(MetaBackend(live::s3(bucket, express, &run, &format!("h{seed}"))))).await;
-        live::clean(live::s3(bucket, express, &run, "").as_ref()).await;
-        eprintln!("{name}: {:?}", result.as_ref().map_err(|v| &v.0));
-        result.unwrap_or_else(|v| panic!("{name} broke the contract:\n{}", v.0));
-    }
-
     /// S3 Standard (the default backend): `BEYOND_S3_TEST_BUCKET`, ambient credentials.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_standard_conforms() {
-        s3_leg(&env("BEYOND_S3_TEST_BUCKET"), false, "S3 Standard").await;
-    }
-
-    /// S3 Express One Zone (`BEYOND_S3_EXPRESS_TEST_BUCKET`, a directory bucket `name--usw2-azN--x-s3`): the same production code as S3 Standard.
-    /// Its conditional DELETE and its LIST (complete and strong) are the clauses most worth running: a failure of either is a finding.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "live: S3 Express One Zone (BEYOND_S3_EXPRESS_TEST_BUCKET)"]
-    async fn live_s3_express_conforms() {
-        s3_leg(&env("BEYOND_S3_EXPRESS_TEST_BUCKET"), true, "S3 Express").await;
+        let (bucket, run) = (env("BEYOND_S3_TEST_BUCKET"), run());
+        let result = conformance(s3_cfg(), |seed| Arc::new(MetaBackend(live::s3(&bucket, &run, &format!("h{seed}"))))).await;
+        let stale = std::panic::AssertUnwindSafe(super::a_stale_incarnation_is_refused(live::s3(&bucket, &run, "inc")));
+        futures::FutureExt::catch_unwind(stale).await.expect("a stale incarnation's CAS was accepted on S3");
+        live::clean(live::s3(&bucket, &run, "").as_ref()).await;
+        eprintln!("S3 Standard: {:?}", result.as_ref().map_err(|v| &v.0));
+        result.unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
     }
 
     /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version attribute for
@@ -349,17 +359,18 @@ mod live_tests {
         eprintln!("DynamoDB: {:?}", result.as_ref().map_err(|v| &v.0));
         let sum = result.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
         assert!(sum.calls > 0);
+        // D18: counters restart at 1 on a re-create, so only the incarnation tells the incarnations apart
+        super::a_stale_incarnation_is_refused(Arc::new(ddb.namespaced(&format!("{run}/inc")))).await;
     }
 
     /// The startup probe, on each live backend named in the environment: it passes on all of them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "live: the startup probe on every backend (BEYOND_S3_TEST_BUCKET, BEYOND_S3_EXPRESS_TEST_BUCKET, BEYOND_DDB_TEST_TABLE)"]
+    #[ignore = "live: the startup probe on every backend (BEYOND_S3_TEST_BUCKET, BEYOND_DDB_TEST_TABLE)"]
     async fn live_startup_probe_passes_on_every_backend() {
         let run = run();
         let ddb = live::dynamo(&env("BEYOND_DDB_TEST_TABLE")).namespaced(&format!("{run}/probe"));
         let stores: Vec<(&str, Arc<dyn MetaStore>)> = vec![
-            ("S3 Standard", live::s3(&env("BEYOND_S3_TEST_BUCKET"), false, &run, "probe")),
-            ("S3 Express", live::s3(&env("BEYOND_S3_EXPRESS_TEST_BUCKET"), true, &run, "probe")),
+            ("S3 Standard", live::s3(&env("BEYOND_S3_TEST_BUCKET"), &run, "probe")),
             ("DynamoDB", Arc::new(ddb)),
         ];
         for (name, store) in stores {

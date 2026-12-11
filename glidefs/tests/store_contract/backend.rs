@@ -1,5 +1,5 @@
 //! The one interface a backend is tested through: [`ContractStore`], the contract's calls in the contract's terms, and its one
-//! implementation, [`MetaBackend`]: it wraps the PRODUCTION `glidefs::metastore::MetaStore` (S3 Standard, S3 Express, DynamoDB, and S3
+//! implementation, [`MetaBackend`]: it wraps the PRODUCTION `glidefs::metastore::MetaStore` (S3 Standard, DynamoDB, and S3
 //! over the fault store). There is no test-only adapter of a store: the code under test is the code that runs.
 use super::spec::*;
 use async_trait::async_trait;

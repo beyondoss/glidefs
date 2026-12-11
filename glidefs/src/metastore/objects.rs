@@ -1,6 +1,5 @@
-//! S3 Standard and S3 Express One Zone: `object_store` for the writes and reads, and the conditional DELETE `object_store` has no call for
-//! (`parse_object_store::S3Delete`, `If-Match` on DELETE, the same signer). The two stores differ only in the endpoint and session
-//! `parse_url_opts` builds from `aws_s3_express`; this code does not tell them apart.
+//! S3 Standard: `object_store` for the writes and reads, and the conditional DELETE `object_store` has no call for
+//! (`parse_object_store::S3Delete`, `If-Match` on DELETE, the same signer).
 //!
 //! A key is the object `<base>/<key>`; its ETag is the object's. Which `object_store` error says "not applied" is the whole mapping:
 //! `AlreadyExists` (412 on `If-None-Match`, or the 409 of a racing conditional write, C11), `Precondition` (412 on `If-Match`) and `NotFound`
@@ -41,8 +40,7 @@ impl ObjectMetaStore {
         Self { store, cd, base }
     }
 
-    /// The production S3 store and conditional DELETE for `url` (`s3://bucket/prefix`; `aws_s3_express=true` in `options` for a directory
-    /// bucket), through the builders every other GlideFS store goes through.
+    /// The production S3 store and conditional DELETE for `url` (`s3://bucket/prefix`), through the builders every other GlideFS store goes through.
     pub fn s3(
         url: &url::Url,
         options: Vec<(String, String)>,
