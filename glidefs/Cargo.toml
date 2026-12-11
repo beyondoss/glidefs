@@ -207,6 +207,7 @@ mut_s4_purge_swallows = ["glidefs-kernels/mut_s4_purge_swallows"]
 mut_purge_refuses_clean = ["glidefs-kernels/mut_purge_refuses_clean"]
 mut_s11_probe_create_only = ["glidefs-kernels/mut_s11_probe_create_only"]
 mut_probe_unreachable_is_unsupported = ["glidefs-kernels/mut_probe_unreachable_is_unsupported"]
+mut_probe_skips_conditional_delete = ["glidefs-kernels/mut_probe_skips_conditional_delete"]
 mut_mp_open_not_aborted = ["glidefs-kernels/mut_mp_open_not_aborted"]
 mut_mp_completing_not_aborted = ["glidefs-kernels/mut_mp_completing_not_aborted"]
 mut_mp_failed_abort_is_done = ["glidefs-kernels/mut_mp_failed_abort_is_done"]
@@ -341,6 +342,7 @@ futures = "0.3"
 anyhow = "1.0"
 url = "2.5"
 http = "1"
+base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 deku = "0.20"
 thiserror = "2.0"

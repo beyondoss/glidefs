@@ -1,5 +1,6 @@
 use futures::StreamExt;
 use glidefs_kernels::store_probe::{ProbeState, Reply, Step, probe_step};
+use crate::metastore::CondDelete;
 use object_store::{Error, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,13 +26,14 @@ pub enum CheckFailure {
 /// conditional writes fails at once.
 pub async fn wait_for_if_match_support(
     object_store: &Arc<dyn ObjectStore>,
+    cond_delete: Option<&dyn CondDelete>,
     db_path: &str,
     initial: Duration,
     max: Duration,
 ) -> anyhow::Result<()> {
     let mut delay = initial;
     loop {
-        match check_once(object_store, db_path).await {
+        match check_once(object_store, cond_delete, db_path).await {
             Ok(()) => return Ok(()),
             Err(CheckFailure::Unsupported(e)) => return Err(e),
             Err(CheckFailure::Unreachable(e)) => {
@@ -64,8 +66,9 @@ fn leak(what: &str, e: &dyn std::fmt::Display) {
 }
 
 /// One compatibility check: does the provider enforce both conditional writes GlideFS's fences use (axiom `E-s3-cond`: create-only and
-/// `If-Match` update)? `store_probe` decides each step from the store's reply.
-async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Result<(), CheckFailure> {
+/// `If-Match` update), and, where it has one (`cond_delete`: S3), the conditional DELETE the sweeps use? `store_probe` decides each step from
+/// the store's reply.
+async fn check_once(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dyn CondDelete>, db_path: &str) -> Result<(), CheckFailure> {
     // Clean up any old test files from previous runs (best effort)
     let prefix_path = Path::from(db_path).child(TEST_FILE_PREFIX);
     let mut list = object_store.list(Some(&prefix_path));
@@ -93,7 +96,7 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
         .await
         .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
 
-    let outcome = run_probes(object_store, &test_path, initial.e_tag).await;
+    let outcome = run_probes(object_store, cond_delete, &test_path, initial.e_tag).await;
     if let Err(e) = crate::failloud::gone(object_store.delete(&test_path).await) {
         leak(test_path.as_ref(), &e);
     }
@@ -113,8 +116,10 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
 }
 
 /// Drive `store_probe` to a terminal step against the scratch object holding `etag`.
-async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Option<String>) -> Step {
+async fn run_probes(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dyn CondDelete>, path: &Path, etag: Option<String>) -> Step {
     let mut state = ProbeState::NeedCreate;
+    // The ETag the object holds after the matching update: what the delete probes are conditioned on.
+    let mut updated_etag: Option<String> = None;
     loop {
         let reply = match state {
             ProbeState::NeedCreate => {
@@ -132,11 +137,27 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Opti
                 Some(tag) => {
                     let update = PutMode::Update(UpdateVersion { e_tag: Some(tag.clone()), version: None });
                     let r = object_store.put_opts(path, "updated".into(), PutOptions::from(update)).await;
+                    if let Ok(put) = &r {
+                        updated_etag = put.e_tag.clone();
+                    }
                     reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
                 }
             },
+            // The object holds `updated_etag`: a delete at a stale ETag must be refused (`Ok(false)`, a 412) and a delete at the current one applied.
+            ProbeState::NeedDeleteStale | ProbeState::NeedDeleteMatch => match (cond_delete, &updated_etag) {
+                (Some(cd), Some(current)) => {
+                    let at = if state == ProbeState::NeedDeleteStale { "glidefs-probe-stale-etag" } else { current.as_str() };
+                    match cd.delete_if_match(path, at).await {
+                        Ok(true) => Reply::Accepted,
+                        Ok(false) => Reply::Rejected,
+                        Err(_) => Reply::Unreachable,
+                    }
+                }
+                // A store whose update returned no ETag cannot serve a conditional delete either.
+                _ => Reply::NotImplemented,
+            },
         };
-        match probe_step(state, reply) {
+        match probe_step(state, reply, cond_delete.is_some()) {
             Step::Continue(next) => state = next,
             terminal => return terminal,
         }
@@ -223,10 +244,10 @@ mod tests {
     async fn waits_out_unreachable_storage() {
         let store = Flaky::store(3, true);
         assert!(
-            matches!(check_once(&store, "wait").await, Err(CheckFailure::Unreachable(_))),
+            matches!(check_once(&store, None, "wait").await, Err(CheckFailure::Unreachable(_))),
             "a single attempt against unreachable storage fails as unreachable"
         );
-        let waited = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, "wait", QUICK, QUICK)).await;
+        let waited = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, "wait", QUICK, QUICK)).await;
         assert!(matches!(waited, Ok(Ok(()))), "the wait passes once storage answers: {waited:?}");
     }
 
@@ -236,7 +257,7 @@ mod tests {
     async fn unsupported_storage_fails_without_waiting() {
         let store = Flaky::store(0, false);
         let result =
-            tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, "unsupported", QUICK, QUICK)).await;
+            tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, "unsupported", QUICK, QUICK)).await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "an unsupported provider must fail at once, without waiting: {result:?}"
@@ -246,7 +267,7 @@ mod tests {
     #[tokio::test]
     async fn test_compatible_store_passes() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let result = check_once(&store, "test-compat").await;
+        let result = check_once(&store, None, "test-compat").await;
         assert!(result.is_ok(), "InMemory supports PutMode::Create: {:?}", result.err());
     }
 
@@ -255,8 +276,8 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
 
         // Run twice — second run should clean up files from the first
-        check_once(&store, "test-cleanup").await.unwrap();
-        check_once(&store, "test-cleanup").await.unwrap();
+        check_once(&store, None, "test-cleanup").await.unwrap();
+        check_once(&store, None, "test-cleanup").await.unwrap();
 
         // Verify no leftover test files
         let prefix = Path::from("test-cleanup").child(TEST_FILE_PREFIX);
@@ -273,10 +294,52 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_ignores_if_match_is_refused() {
         let store = Flaky::create_only();
-        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, "ifmatch", QUICK, QUICK)).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, "ifmatch", QUICK, QUICK)).await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match must fail startup at once: {result:?}"
+        );
+    }
+
+    /// A conditional DELETE over `store`, as S3's is (`honest`) or as a store that ignores `If-Match` on DELETE has it.
+    struct MemCd {
+        store: Arc<dyn ObjectStore>,
+        honest: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CondDelete for MemCd {
+        async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
+            if self.honest {
+                match self.store.head(key).await {
+                    Ok(m) if m.e_tag.as_deref() != Some(etag) => return Ok(false),
+                    Ok(_) | Err(Error::NotFound { .. }) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            crate::failloud::gone(self.store.delete(key).await).map(|()| true).map_err(|e| e.to_string())
+        }
+    }
+
+    /// A store with a conditional DELETE that enforces it passes, and its probe object is gone afterwards.
+    #[tokio::test]
+    async fn a_store_with_a_conditional_delete_that_enforces_it_passes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cd = MemCd { store: store.clone(), honest: true };
+        let result = check_once(&store, Some(&cd), "cd-ok").await;
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    /// `store_probe` (axiom `E-s3-cond-delete`): a store whose DELETE ignores `If-Match` is refused at once. The probe did not ask: the
+    /// sweeps' conditional deletes then removed a newer writer's object.
+    #[tokio::test]
+    async fn a_store_that_ignores_if_match_on_delete_is_refused() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cd = MemCd { store: store.clone(), honest: false };
+        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, Some(&cd), "cd-ignores", QUICK, QUICK)).await;
+        assert!(
+            matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
+            "a store that ignores If-Match on DELETE must fail startup at once: {result:?}"
         );
     }
 
@@ -290,13 +353,13 @@ mod tests {
         let stale = Path::from("db").child(TEST_FILE_PREFIX).child("old");
         store.put(&stale, "x".into()).await.unwrap();
         let before = count(Leak::ProbeObject);
-        let _ = check_once(&store, "db").await;
+        let _ = check_once(&store, None, "db").await;
         // the stale object and the check's own object both stayed
         assert_eq!(count(Leak::ProbeObject), before + 2, "stale delete + own delete are counted");
         fail.heal();
         fail.list_fails.store(true, Ordering::SeqCst);
         let before = count(Leak::ProbeObject);
-        let _ = check_once(&store, "db").await;
+        let _ = check_once(&store, None, "db").await;
         assert_eq!(count(Leak::ProbeObject), before + 1, "a failed listing is counted");
     }
 }

@@ -59,10 +59,10 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
         let key = KEYS[rng.below(nkeys)];
         let val = sh.next_val.fetch_add(1, SeqCst);
         let if_match = || -> Cond { Cond::IfMatch("\"stale-etag\"".into()) };
+        // The five operations of the trait: create, put_if (mostly at an etag this client saw, sometimes a stale one), get, delete_if, list.
         let op = match rng.below(100) {
-            0..=14 => Op::Put { key, val, cond: Cond::Overwrite },
-            15..=29 => Op::Put { key, val, cond: Cond::Create },
-            30..=49 => {
+            0..=29 => Op::Put { key, val, cond: Cond::Create },
+            30..=54 => {
                 let seen = etags.get(&key).filter(|v| !v.is_empty());
                 let cond = match seen {
                     Some(v) if rng.below(10) != 0 => Cond::IfMatch(v[rng.below(v.len())].clone()),
@@ -70,14 +70,8 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
                 };
                 Op::Put { key, val, cond }
             }
-            50..=57 => Op::Get { key },
-            58..=63 => Op::Head { key },
-            64..=70 => {
-                let start = rng.below(BODY_LEN - 1);
-                Op::GetRange { key, start, end: start + 1 + rng.below(BODY_LEN - start) }
-            }
-            71..=78 => Op::Delete { key },
-            79..=87 => {
+            55..=74 => Op::Get { key },
+            75..=89 => {
                 let seen = etags.get(&key).filter(|v| !v.is_empty());
                 let etag = match seen {
                     Some(v) if rng.below(8) != 0 => v[rng.below(v.len())].clone(),

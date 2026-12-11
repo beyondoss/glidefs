@@ -5,14 +5,13 @@
 //! errors are `Error::Generic`: the caller cannot tell them apart, which is the contract (C10, C12). LIST may answer from the
 //! snapshot it took at its call while writes land during its delay: S3 allows that (the list linearizes at its call). It does not
 //! allow a LIST that misses a write completed before it was called: that is the `ListStale` mutant.
-use super::backend::ConditionalDelete;
-use super::spec::BODY_LEN;
+use glidefs::metastore::CondDelete;
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    Error, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    Error, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use std::collections::HashMap;
@@ -49,28 +48,22 @@ pub enum Mutant {
     CondDeleteIgnoresEtag,
     /// C8: a LIST answers what the previous LIST saw.
     ListStale,
-    /// C8: a LIST is not in ascending order.
-    ListReversed,
     /// C4: a third of the reads answer the version before the last overwrite.
     StaleRead,
     /// C5: every version of a key has the same ETag.
     EtagCollides,
-    /// C9: a ranged GET is shifted by one byte.
-    RangeOffByOne,
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 10] = [
+    pub const ALL: [Mutant; 8] = [
         Mutant::IfMatchIgnoresEtag,
         Mutant::CreateOverwrites,
         Mutant::CasNotAtomic,
         Mutant::DeleteNotApplied,
         Mutant::CondDeleteIgnoresEtag,
         Mutant::ListStale,
-        Mutant::ListReversed,
         Mutant::StaleRead,
         Mutant::EtagCollides,
-        Mutant::RangeOffByOne,
     ];
 }
 
@@ -251,12 +244,6 @@ impl ObjectStore for FaultStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let fate = self.before().await?;
-        let mut options = options;
-        if self.is(Mutant::RangeOffByOne)
-            && let Some(GetRange::Bounded(r)) = &options.range
-        {
-            options.range = Some(GetRange::Bounded(r.start + 1..(r.end + 1).min(BODY_LEN as u64)));
-        }
         let stale = self.is(Mutant::StaleRead) && !options.head && options.range.is_none() && self.rand() % 3 == 0;
         let mut res = self.0.mem.get_opts(location, options).await?;
         if stale && let Some((b, e)) = self.0.prev.lock().unwrap().get(location).cloned() {
@@ -284,9 +271,6 @@ impl ObjectStore for FaultStore {
             let fate = this.before().await?;
             // The snapshot is taken here, at the call; writes that land during the delay below are not in it (allowed).
             let mut metas: Vec<ObjectMeta> = this.0.mem.list(prefix.as_ref()).try_collect().await?;
-            if this.is(Mutant::ListReversed) {
-                metas.reverse();
-            }
             if this.is(Mutant::ListStale) {
                 metas = std::mem::replace(this.0.last_list.lock().unwrap().entry(prefix.clone()).or_default(), metas);
             }
@@ -314,7 +298,7 @@ impl ObjectStore for FaultStore {
 }
 
 #[async_trait]
-impl ConditionalDelete for FaultStore {
+impl CondDelete for FaultStore {
     async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
         let fate = self.before().await.map_err(|e| e.to_string())?;
         let removed = {

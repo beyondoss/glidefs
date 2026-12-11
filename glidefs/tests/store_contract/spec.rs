@@ -69,6 +69,9 @@ pub enum Cond {
     IfMatch(String),
 }
 
+/// `GetRange`, `Head`, `Delete` and an overwriting `Put` are the object store's calls: the production `MetaStore` has no such call, and the
+/// conformance suite sends only create, put_if, delete_if, get and list. The checker still reads them (the spec is the object store's).
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Put { key: Key, val: Val, cond: Cond },

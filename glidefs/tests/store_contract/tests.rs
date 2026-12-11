@@ -1,14 +1,20 @@
 use super::checker::{Event, check};
-use super::backend::{ContractStore, ObjectBackend};
+use super::backend::{ContractStore, MetaBackend};
 use super::fault_store::{FaultStore, Faults, Mutant};
 use super::spec::*;
 use super::suite::{SuiteCfg, conformance};
-use object_store::ObjectStore;
+use glidefs::metastore::MetaStore;
+use glidefs::metastore::objects::ObjectMetaStore;
 use object_store::path::Path;
 use std::sync::Arc;
 
+/// The production S3 backend over the fault store: the same `ObjectMetaStore` that runs on S3 Standard and Express.
+fn meta(s: FaultStore) -> Arc<dyn MetaStore> {
+    Arc::new(ObjectMetaStore::new(Arc::new(s.clone()), Arc::new(s), Path::from("c")))
+}
+
 fn backend(s: FaultStore) -> Arc<dyn ContractStore> {
-    Arc::new(ObjectBackend { store: Arc::new(s.clone()), cd: Arc::new(s), base: Path::from("c") })
+    Arc::new(MetaBackend(meta(s)))
 }
 
 fn fresh(faults: Faults, mutant: Option<Mutant>) -> impl FnMut(u64) -> Arc<dyn ContractStore> {
@@ -55,6 +61,86 @@ async fn every_mutant_store_makes_the_suite_red() {
         }
     }
     assert!(green.is_empty(), "the suite stayed green on {green:?}");
+}
+
+/// The value bound is the trait's, not a backend's: an oversized value is refused (never truncated, never ambiguous), and so is a key no
+/// backend can hold.
+#[tokio::test]
+async fn an_oversized_value_and_an_invalid_key_are_refused_not_ambiguous() {
+    use glidefs::metastore::{Failure, MAX_VALUE_BYTES};
+    let m = meta(FaultStore::new(1, Faults::NONE, None));
+    let big = bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES + 1]);
+    assert!(matches!(m.create("k", big.clone()).await, Err(Failure::Refused(_))));
+    assert!(matches!(m.put_if("k", "e", big).await, Err(Failure::Refused(_))));
+    for bad in ["", "a//b", "a/../b", "/a"] {
+        assert!(matches!(m.get(bad).await, Err(Failure::Refused(_))), "{bad:?}");
+    }
+    assert!(m.create("k", bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES])).await.is_ok(), "the bound itself is accepted");
+}
+
+/// The list is by whole segment and complete: `a/b` is under `a`, `ab` is not, and `""` is everything.
+#[tokio::test]
+async fn a_list_is_by_whole_segment_and_complete() {
+    let m = meta(FaultStore::new(1, Faults::NONE, None));
+    for k in ["a/b", "a/c/d", "ab", "z"] {
+        m.create(k, bytes::Bytes::from_static(b"x")).await.unwrap();
+    }
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(m.list("a").await.unwrap()), ["a/b", "a/c/d"]);
+    assert_eq!(sorted(m.list("").await.unwrap()), ["a/b", "a/c/d", "ab", "z"]);
+    assert!(m.list("q").await.unwrap().is_empty());
+}
+
+// ---- the startup probe, on the production backend over the fault store ----
+
+mod probe_tests {
+    use super::*;
+    use glidefs::metastore::probe::{Clause, ProbeError, refused, run_once, startup};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn the_probe_passes_a_store_that_keeps_the_contract_and_leaves_nothing() {
+        let m = meta(FaultStore::new(3, Faults::NONE, None));
+        run_once(m.as_ref(), "dir").await.unwrap_or_else(|e| panic!("{e}"));
+        run_once(m.as_ref(), "dir").await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(m.list("").await.unwrap().is_empty(), "the probe left a key");
+    }
+
+    /// A store that does not answer is waited out, and the probe then passes: seeded 503s and timeouts before and after the apply.
+    #[tokio::test]
+    async fn the_probe_waits_out_a_store_that_does_not_answer() {
+        let m = meta(FaultStore::new(11, Faults { p_503: 0.04, p_timeout_before: 0.03, p_timeout_after: 0.05, max_delay_us: 100 }, None));
+        let q = Duration::from_millis(1);
+        tokio::time::timeout(Duration::from_secs(60), startup(m.as_ref(), "dir", q, q)).await.expect("no hang").unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Each mutant that breaks a clause the probe checks on a quiet key is refused, naming that clause, counted.
+    #[tokio::test]
+    async fn the_probe_refuses_a_store_that_breaks_a_clause_and_counts_it() {
+        let cases = [
+            (Mutant::CreateOverwrites, Clause::CreateOnly),
+            (Mutant::IfMatchIgnoresEtag, Clause::IfMatch),
+            (Mutant::CondDeleteIgnoresEtag, Clause::ConditionalDelete),
+            (Mutant::DeleteNotApplied, Clause::ConditionalDelete),
+            (Mutant::ListStale, Clause::CompleteList),
+            (Mutant::EtagCollides, Clause::StrongRead),
+        ];
+        for (mutant, clause) in cases {
+            let m = meta(FaultStore::new(5, Faults::NONE, Some(mutant)));
+            let before = refused(clause);
+            let q = Duration::from_millis(1);
+            let r = startup(m.as_ref(), "dir", q, q).await;
+            let e = r.expect_err(&format!("{mutant:?} passed the probe"));
+            assert!(
+                matches!(e.downcast_ref::<ProbeError>(), Some(ProbeError::Refused { clause: c, .. }) if *c == clause),
+                "{mutant:?}: {e}"
+            );
+            assert_eq!(refused(clause), before + 1, "{mutant:?}: the refusal is counted");
+        }
+    }
 }
 
 // ---- the checker on hand-written histories: what it must reject and what it must accept ----
@@ -169,7 +255,7 @@ fn the_startup_probe_reads_the_replies_the_spec_allows() {
     assert!(allowed(&stale, &Reply::Precondition) && !allowed(&stale, &Reply::PutOk { etag: "x".into() }));
     assert!(allowed(&cur, &Reply::PutOk { etag: "x".into() }) && !allowed(&cur, &Reply::Precondition));
     let mut s = ProbeState::NeedCreate;
-    let step = |s: &mut ProbeState, rep| match probe_step(*s, rep) {
+    let step = |s: &mut ProbeState, rep| match probe_step(*s, rep, false) {
         Step::Continue(n) => {
             *s = n;
             None
@@ -211,69 +297,76 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 mod live_tests {
     use super::*;
     use crate::live;
-    use futures::TryStreamExt;
 
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
     fn histories() -> usize {
-        std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(25)
+        // Low volume by rule (user 12-11): never load against S3, Express or DynamoDB. 25 histories are 900 calls a backend; the cap is 50
+        // (1,800), so no environment value turns the live leg into a load test.
+        std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(25).min(50)
+    }
+    fn run() -> String {
+        format!("run{}", std::process::id())
     }
     /// object_store retries 5xx and 409 on a conditional write (C10 second half, C11).
     fn s3_cfg() -> SuiteCfg {
         SuiteCfg { histories: histories(), spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
     }
-    async fn clean(store: &Arc<dyn ObjectStore>, base: &Path) {
-        let keys: Vec<_> = store.list(Some(base)).try_collect().await.unwrap_or_default();
-        for m in keys {
-            let _ = store.delete(&m.location).await;
-        }
+
+    async fn s3_leg(bucket: &str, express: bool, name: &str) {
+        let run = run();
+        let result = conformance(s3_cfg(), |seed| Arc::new(MetaBackend(live::s3(bucket, express, &run, &format!("h{seed}"))))).await;
+        live::clean(live::s3(bucket, express, &run, "").as_ref()).await;
+        eprintln!("{name}: {:?}", result.as_ref().map_err(|v| &v.0));
+        result.unwrap_or_else(|v| panic!("{name} broke the contract:\n{}", v.0));
     }
 
     /// S3 Standard (the default backend): `BEYOND_S3_TEST_BUCKET`, ambient credentials.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_standard_conforms() {
-        let (store, cd, base) = live::s3(&env("BEYOND_S3_TEST_BUCKET"), false);
-        let result = conformance(s3_cfg(), |seed| {
-            Arc::new(ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child(format!("h{seed}")) })
-        })
-        .await;
-        clean(&store, &base).await;
-        eprintln!("S3 Standard: {:?}", result.as_ref().map_err(|v| &v.0));
-        result.unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
+        s3_leg(&env("BEYOND_S3_TEST_BUCKET"), false, "S3 Standard").await;
     }
 
-    /// S3 Express One Zone (`BEYOND_S3_EXPRESS_TEST_BUCKET`, a directory bucket `name--usw2-azN--x-s3`). Its conditional DELETE is the
-    /// production `S3Delete` (C3: the probe nobody had run) and its LIST must be complete and strong (C7): a failure of either is a finding.
+    /// S3 Express One Zone (`BEYOND_S3_EXPRESS_TEST_BUCKET`, a directory bucket `name--usw2-azN--x-s3`): the same production code as S3 Standard.
+    /// Its conditional DELETE and its LIST (complete and strong) are the clauses most worth running: a failure of either is a finding.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Express One Zone (BEYOND_S3_EXPRESS_TEST_BUCKET)"]
     async fn live_s3_express_conforms() {
-        let (store, cd, base) = live::s3(&env("BEYOND_S3_EXPRESS_TEST_BUCKET"), true);
-        let result = conformance(s3_cfg(), |seed| {
-            Arc::new(ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child(format!("h{seed}")) })
-        })
-        .await;
-        clean(&store, &base).await;
-        eprintln!("S3 Express: {:?}", result.as_ref().map_err(|v| &v.0));
-        result.unwrap_or_else(|v| panic!("S3 Express broke the contract:\n{}", v.0));
+        s3_leg(&env("BEYOND_S3_EXPRESS_TEST_BUCKET"), true, "S3 Express").await;
     }
 
     /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version attribute for
-    /// the ETag, a 400 KB item limit.
+    /// the ETag. One attempt per call, so the spec needs no retry clauses.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
     async fn live_dynamodb_conforms() {
-        let table = env("BEYOND_DDB_TEST_TABLE");
-        let run = format!("run{}", std::process::id());
-        let ddb = Arc::new(live::Dynamo::new(&table).await);
-        // not retrying: the adapter makes one attempt per call
+        let ddb = live::dynamo(&env("BEYOND_DDB_TEST_TABLE"));
+        let run = run();
         let cfg = SuiteCfg { histories: histories(), ..SuiteCfg::CI };
-        let result = conformance(cfg, |seed| Arc::new(ddb.namespace(&format!("{run}/h{seed}")))).await;
+        let result = conformance(cfg, |seed| Arc::new(MetaBackend(Arc::new(ddb.namespaced(&format!("{run}/h{seed}")))))).await;
         eprintln!("DynamoDB: {:?}", result.as_ref().map_err(|v| &v.0));
         let sum = result.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
         assert!(sum.calls > 0);
-        // C13: an item over the 400 KB limit is refused visibly, never truncated
-        assert!(ddb.namespace(&format!("{run}/big")).put_oversized().await.is_err(), "an item over 400 KB was accepted");
+    }
+
+    /// The startup probe, on each live backend named in the environment: it passes on all of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: the startup probe on every backend (BEYOND_S3_TEST_BUCKET, BEYOND_S3_EXPRESS_TEST_BUCKET, BEYOND_DDB_TEST_TABLE)"]
+    async fn live_startup_probe_passes_on_every_backend() {
+        let run = run();
+        let ddb = live::dynamo(&env("BEYOND_DDB_TEST_TABLE")).namespaced(&format!("{run}/probe"));
+        let stores: Vec<(&str, Arc<dyn MetaStore>)> = vec![
+            ("S3 Standard", live::s3(&env("BEYOND_S3_TEST_BUCKET"), false, &run, "probe")),
+            ("S3 Express", live::s3(&env("BEYOND_S3_EXPRESS_TEST_BUCKET"), true, &run, "probe")),
+            ("DynamoDB", Arc::new(ddb)),
+        ];
+        for (name, store) in stores {
+            let r = glidefs::metastore::probe::run_once(store.as_ref(), "dir").await;
+            eprintln!("probe {name}: {r:?}");
+            live::clean(store.as_ref()).await;
+            r.unwrap_or_else(|e| panic!("the probe refused {name}: {e}"));
+        }
     }
 }

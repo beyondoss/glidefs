@@ -186,6 +186,7 @@ mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	-	GAPS:C2
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
+mut_probe_skips_conditional_delete	y	glidefs:a_store_that_ignores_if_match_on_delete_is_refused	GATES-1
 mut_probe_unreachable_is_unsupported	claimed	-	GAPS:C2
 mut_promote_admits_stale	-	kernels	-
 mut_purge_admits_stale	claimed	kernels	GATES-1
