@@ -37,7 +37,8 @@
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`.
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
+//! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
 #[cfg(verus_only)]
 use crate::pack_liveness::verdict_spec;
@@ -296,30 +297,48 @@ pub fn upload_verdict(claim: Slot, attempt: u32, max: u32) -> (v: UploadVerdict)
     }
 }
 
+/// What the store said about a volume's definition (`exports/{volume}/export.json`): the object is there, the store answered "not
+/// found" (a 404), or the store did not answer (a 503, a timeout, a reset). An answer that is not a 404 never reads as absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Def {
+    Found,
+    Absent,
+    Unknown,
+}
+
 /// A marker whose holder cannot publish: `stamp`: the (generation, lease) the volume's manifest carries now (`None`: no manifest);
-/// `definition_found`: the volume's definition exists; `token`: the (generation, lease) the marker was made under.
-/// Newer holder, or the volume gone (no manifest and no definition).
-pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, definition_found: bool, token: (u64, u64)) -> bool {
+/// `def`: what the store said about the volume's definition; `token`: the (generation, lease) the marker was made under.
+/// Newer holder, or the volume gone (no manifest and the definition ANSWERED absent). A definition the store did not answer for
+/// ([`Def::Unknown`]) is never "gone": the marker stays and blocks.
+pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> bool {
     if cfg!(feature = "mut_marker_never_reclaimed") {
         false
     } else {
         match stamp {
             Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
-            None => !definition_found,
+            None => match def {
+                Def::Absent => true,
+                Def::Found => false,
+                Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+            },
         }
     }
 }
 
-pub fn marker_reclaimable(stamp: Option<(u64, u64)>, definition_found: bool, token: (u64, u64)) -> (r: bool)
+pub fn marker_reclaimable(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> (r: bool)
     ensures
-        r == marker_reclaimable_spec(stamp, definition_found, token),
+        r == marker_reclaimable_spec(stamp, def, token),
 {
     if cfg!(feature = "mut_marker_never_reclaimed") {
         false
     } else {
         match stamp {
             Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
-            None => !definition_found,
+            None => match def {
+                Def::Absent => true,
+                Def::Found => false,
+                Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+            },
         }
     }
 }
@@ -418,7 +437,7 @@ pub enum Ev {
     WPublish,
     WRelease,
     WAbandon { from: Ph },
-    WFence { from: Ph, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64) },
+    WFence { from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64) },
     WUnname,
     SrcDrop,
     /// The source object is rewritten (a new version), still naming the pack or not.
@@ -749,7 +768,7 @@ proof fn ev_wabandon(s: PS, from: Ph)
     }
 }
 
-proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64))
+proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64))
     requires
         inv(s),
     ensures
@@ -1083,12 +1102,20 @@ pub proof fn lemma_a_complete_scan_never_holds(in_manifest: bool, in_snapshot: b
 
 /// Liveness partner of `Wait` (a blocked pack) and of the delete's refusal on a marker: a marker whose holder is superseded, or whose
 /// volume is gone, is reclaimable: the next claim's listing removes it and does not block.
-pub proof fn lemma_a_superseded_marker_is_reclaimable(sgen: u64, slease: u64, tgen: u64, tlease: u64, def: bool)
+pub proof fn lemma_a_superseded_marker_is_reclaimable(sgen: u64, slease: u64, tgen: u64, tlease: u64, def: Def)
     ensures
         sgen > tgen ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
         sgen == tgen && slease > tlease ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
-        marker_reclaimable_spec(None, false, (tgen, tlease)),
-        !marker_reclaimable_spec(None, true, (tgen, tlease)),
+        marker_reclaimable_spec(None, Def::Absent, (tgen, tlease)),
+        !marker_reclaimable_spec(None, Def::Found, (tgen, tlease)),
+{
+}
+
+/// Safety partner of the tri-state: a volume with no manifest whose definition the store did not answer for keeps its marker, whatever
+/// the token. Red under `mut_unknown_reads_absent`.
+pub proof fn lemma_an_unanswered_definition_never_reclaims_a_marker(token: (u64, u64))
+    ensures
+        !marker_reclaimable_spec(None, Def::Unknown, token),
 {
 }
 
@@ -1198,7 +1225,7 @@ pub open spec fn writers_finish(s: PS) -> bool {
 /// Fairness axiom `successor_arrives`: a holder that died is superseded (a newer fence token on its volume, a later bless of its base,
 /// which stamps a higher token into the base manifest) or its volume is gone. A bless that crashed and is never retried and whose base
 /// is never removed is outside this axiom: its markers stay until an operator abandons the base (`glidefs gc --abandon-bless`).
-pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: bool, token: (u64, u64)) -> bool {
+pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> bool {
     marker_reclaimable_spec(stamp, def, token)
 }
 
@@ -1208,7 +1235,7 @@ pub open spec fn markers(s: PS) -> int {
 
 /// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
 /// is superseded or gone, becomes reclaimable and the next marker listing removes it.
-pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, def: bool, token: (u64, u64), large: bool, w: int)
+pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), large: bool, w: int)
     requires
         inv(s),
         writers_finish(s),
