@@ -1639,6 +1639,8 @@ where
                 let _ = writeln!(output, "# TYPE glidefs_owed_markers gauge");
                 let _ = writeln!(output, "glidefs_owed_markers {}", crate::block::content_store::owed_markers());
             }
+            // Effects that failed and left something behind (failloud): alert on any increase.
+            crate::failloud::write_prometheus(&mut output);
             #[cfg(all(feature = "ublk", target_os = "linux"))]
             {
                 use std::fmt::Write;

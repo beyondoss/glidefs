@@ -88,6 +88,9 @@ pub struct PackIndexCache {
     inner: HybridCache<PackId, CachedPackIndex>,
     /// `Some` until `Drop` hands it to the closing thread.
     runtime: Option<OwnedRuntime>,
+    /// Tests: while set, every read answers an error, as a failing disk tier does.
+    #[cfg(test)]
+    read_fails: std::sync::atomic::AtomicBool,
 }
 
 /// A tokio runtime that is never dropped on an async thread: dropping it (on any path,
@@ -210,7 +213,21 @@ impl PackIndexCache {
         )
         .await?;
 
-        Ok(Self { inner, runtime: Some(runtime) })
+        Ok(Self {
+            inner,
+            runtime: Some(runtime),
+            #[cfg(test)]
+            read_fails: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The one read of the cache: an error is a counted miss (`failloud::cache_read`), the caller fetches the index from the store.
+    async fn read(&self, pack_id: PackId) -> Option<foyer::HybridCacheEntry<PackId, CachedPackIndex>> {
+        #[cfg(test)]
+        if self.read_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return crate::failloud::cache_read::<_, &str>(Err("injected read error"), &|| format!("pack {pack_id:016x}"));
+        }
+        crate::failloud::cache_read(self.inner.get(&pack_id).await, &|| format!("pack {pack_id:016x}"))
     }
 
     /// Get all index entries for a pack.
@@ -218,14 +235,8 @@ impl PackIndexCache {
     /// Returns an `Arc<[PackIndexEntry]>` — callers share the cached slice
     /// without cloning ~14 KB of entry data per call.
     pub async fn get_entries(&self, pack_id: PackId) -> Option<Arc<[PackIndexEntry]>> {
-        match self.inner.get(&pack_id).await {
-            Ok(Some(entry)) => Some(Arc::clone(&entry.value().0)),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(pack_id, error = %e, "pack index cache error, treating as miss");
-                None
-            }
-        }
+        let entry = self.read(pack_id).await?;
+        Some(Arc::clone(&entry.value().0))
     }
 
     /// Insert pack index entries into the cache (fire-and-forget).
@@ -242,7 +253,8 @@ impl PackIndexCache {
         pack_id: PackId,
         chunk_offset: u32,
     ) -> Option<(Blake3Hash, u32, u32)> {
-        let entry = self.inner.get(&pack_id).await.ok()??;
+        // A disk-cache read error is served as a miss (the caller fetches the index from the store), counted so a failing disk shows.
+        let entry = self.read(pack_id).await?;
         let entries = &entry.value().0;
         entries
             .binary_search_by_key(&chunk_offset, |e| e.chunk_offset)
@@ -748,5 +760,23 @@ mod tests {
         assert_eq!(live_blocks_after(&existing, [(1, false), (1, false)]), Some(1));
         assert_eq!(live_blocks_after(&existing, [(1, false), (1, true)]), Some(2));
         assert_eq!(live_blocks_after(&existing, [(7, true), (7, true)]), Some(3));
+    }
+
+    /// A read error of the disk tier is served as a miss and counted, on both read paths (a call site that drops the error is red).
+    #[tokio::test]
+    async fn a_failing_read_is_a_counted_miss_on_both_read_paths() {
+        use crate::failloud::{Leak, count};
+        let dir = TempDir::new().unwrap();
+        let cache = open_test_cache(dir.path()).await;
+        let pack = new_pack_id();
+        cache.insert_entries(pack, &[make_entry(1)]);
+        let before = count(Leak::PackIndexCache);
+        assert!(cache.get_entries(pack).await.is_some() && cache.lookup_block(pack, 1).await.is_some());
+        assert_eq!(count(Leak::PackIndexCache), before, "a healthy read is not a leak");
+        cache.read_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(cache.get_entries(pack).await.is_none());
+        assert_eq!(count(Leak::PackIndexCache), before + 1, "get_entries counts");
+        assert!(cache.lookup_block(pack, 1).await.is_none());
+        assert_eq!(count(Leak::PackIndexCache), before + 2, "lookup_block counts");
     }
 }

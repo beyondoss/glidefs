@@ -133,6 +133,12 @@ impl PublishOwner {
     }
 }
 
+/// The `(chunk, pack)` pairs a manifest about to be published names (the markers its publish releases). A manifest this store cannot decode
+/// is never published: an empty set would release no marker and the bytes would be one a reader refuses.
+fn named_packs(data: &[u8]) -> Result<Vec<(u32, u64)>, ContentStoreError> {
+    VolumeManifest::deserialize(data).map(|vm| vm.all_pack_ids()).map_err(|e| ContentStoreError::Undecodable(e.to_string()))
+}
+
 /// Markers of uploads whose manifest is not yet published; taken before the manifest is serialized, removed once it is in the store.
 #[derive(Debug)]
 pub struct PublishTicket {
@@ -547,7 +553,7 @@ impl ContentStore {
     /// markers of the packs the manifest names go once it is in the store (`begin_publish`/`end_publish`, the collector's publish ticket).
     pub async fn replace_manifest_published(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
         let ticket = self.begin_publish();
-        let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+        let named = named_packs(&data)?;
         let seen = self.replace_manifest(name, data).await?;
         self.end_publish(ticket, &named).await;
         Ok(seen)
@@ -582,7 +588,7 @@ impl ContentStore {
                     None => ManifestSeen::Absent,
                 };
                 let ticket = self.begin_publish();
-                let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+                let named = named_packs(&data)?;
                 match self.publish_manifest(name, data, &seen, 0).await {
                     Ok(done) => {
                         self.end_publish(ticket, &named).await;
@@ -629,7 +635,7 @@ impl ContentStore {
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn put_manifest_published(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
         let ticket = self.begin_publish();
-        let named = VolumeManifest::deserialize(&data).map(|vm| vm.all_pack_ids()).unwrap_or_default();
+        let named = named_packs(&data)?;
         let etag = self.put_manifest(name, data, expected_etag).await?;
         self.end_publish(ticket, &named).await;
         Ok(etag)
@@ -699,7 +705,8 @@ impl ContentStore {
         }
     }
 
-    // =========================================================================
+    // ==================================================================    }
+
     // Snapshot operations (versioned manifests)
     // =========================================================================
 
@@ -715,6 +722,8 @@ impl ContentStore {
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
         // Decode before the bytes move into the PUT; the manifest is a StoreObject only once the store acknowledges.
+        // visible: bytes that do not decode are still the caller's to store (a snapshot is opaque here); `None` only means the ack carries no
+        // parsed manifest, so the caller re-reads it from the store; a manifest publish refuses them (`Undecodable`).
         let decoded = VolumeManifest::deserialize(&data).ok();
         // `snapshot_put` decides every step: a create-only PUT (a published snapshot is never replaced), an identical object already there is
         // an idempotent retry, other bytes there are a conflict.
@@ -1990,8 +1999,9 @@ impl ContentStore {
         let keys = futures::stream::iter(done.iter().map(|(k, _, _)| Ok(k.clone()))).boxed();
         let results: Vec<_> = self.object_store.delete_stream(keys).collect().await;
         let deleted: std::collections::HashSet<ObjectPath> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
-        if let Some(e) = results.iter().find_map(|r| r.as_ref().err()) {
-            tracing::warn!(error = %e, "failed to remove a pending-publish marker; the next publish retries");
+        for e in results.iter().filter_map(|r| r.as_ref().err()) {
+            // Counted per marker: one that stays pins its pack while this volume lives; the next publish retries it, a crash forgets it.
+            crate::failloud::record(crate::failloud::Leak::PendingMarker, &self.base_path, e);
         }
         // Whatever was not confirmed gone goes back for the next publish (a delete is idempotent): `marker_release::fate` retires a marker
         // only when it was named and the store confirmed the delete.
@@ -2992,6 +3002,42 @@ mod tests {
         assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Commit);
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
         assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Rollback);
+    }
+
+    /// A manifest the store cannot decode is never published (an empty marker set would release nothing and the bytes would be unreadable).
+    #[tokio::test]
+    async fn an_undecodable_manifest_is_refused_before_it_is_published() {
+        let store = test_store("db/exports/vol");
+        let r = store.replace_manifest_published("vol", b"not a manifest".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::Undecodable(_))), "got {r:?}");
+        assert!(!store.head_manifest("vol").await.unwrap(), "nothing was written");
+    }
+
+    /// A pending-publish marker that cannot be removed is counted and kept for the next publish, which removes it.
+    #[tokio::test]
+    async fn a_marker_that_cannot_be_removed_is_counted_and_retried() {
+        use crate::block::block_map::{blake3_128, lz4_compress};
+        use crate::failloud::{Leak, count, test_store::DeleteFailing};
+        let fail = Arc::new(DeleteFailing::new(".mk"));
+        let store = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let data = vec![7u8; 4096];
+        let blocks = vec![(blake3_128(&data), 0u32, bytes::Bytes::from(lz4_compress(&data)))];
+        let (pack, _) = store.stream_chunk_pack(3, 0xab, blocks, 4096, &PublishOwner::new("t", 0, 0)).await.unwrap();
+        let marker_count = || futures::executor::block_on(async {
+            use futures::TryStreamExt;
+            let keys: Vec<_> = fail.inner.list(None).try_collect().await.unwrap();
+            keys.iter().filter(|m| m.location.as_ref().ends_with(".mk")).count()
+        });
+        assert_eq!(marker_count(), 1, "the upload left its marker");
+        let before = count(Leak::PendingMarker);
+        let ticket = store.begin_publish();
+        store.end_publish(ticket, &[(3, pack)]).await;
+        assert!(count(Leak::PendingMarker) > before, "a failed marker delete is counted");
+        assert_eq!(marker_count(), 1, "and the marker stays");
+        fail.heal();
+        let ticket = store.begin_publish();
+        store.end_publish(ticket, &[(3, pack)]).await;
+        assert_eq!(marker_count(), 0, "the next publish naming the pack removes it");
     }
 
     /// An object store that fails the next `fail_pack_puts` PUTs of a pack and the next `fail_mk_deletes` deletes of a marker.

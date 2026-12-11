@@ -3322,10 +3322,16 @@ impl ExportRouter {
             // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
             return outcome;
         }
-        if let Err(e) = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await {
-            warn!(name = %name, error = %e, "bless scratch manifest not removed");
-        }
-        outcome
+        // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
+        // (`failloud::settle`). The base is published by then, so a rerun answers `BaseConflict` (a bless draws a fresh uuid); its own
+        // cleanup still runs on that exit and removes the scratch manifest: the error says so.
+        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
+            RouterError::Manifest(format!(
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} (it pins the bless's packs): {e}; \
+                 a second bless of '{name}' answers BaseConflict and removes it"
+            ))
+        });
+        crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, name)
     }
 
     async fn run_bless_oci_task_inner(
@@ -3430,7 +3436,7 @@ impl ExportRouter {
         ));
 
         // --- Pull + ingest OCI image ---
-        let uuid: [u8; 16] = rand::random();
+        let uuid = bless_uuid(&resolved.manifest_digest());
         let ingest_opts = IngestOptions {
             writer_options: vec![
                 WriterOption::MaximumDiskSize(device_size as i64),
@@ -5134,6 +5140,16 @@ fn extract_export_name(path: &str, db_path: &str) -> Option<String> {
         return Some(name.to_string());
     }
     None
+}
+
+/// The filesystem uuid of a bless, from the image's manifest digest (as `cli/bless.rs` does): the same image gives the same ext4 bytes and
+/// the same content-addressed packs, so a bless run again after a failed cleanup publishes identical manifest content (`publish_base`
+/// answers `AlreadyThere`) and succeeds. A random uuid makes the rerun a permanent `BaseConflict` (`mut_bless_uuid_random`).
+fn bless_uuid(manifest_digest: &str) -> [u8; 16] {
+    if cfg!(feature = "mut_bless_uuid_random") {
+        return rand::random();
+    }
+    crate::oci::ext4_store::deterministic_uuid(manifest_digest)
 }
 
 #[cfg(test)]
@@ -8848,5 +8864,28 @@ mod tests {
 
         // Idempotent: the purge of a name with nothing at all is a no-op.
         router.purge_export("orphan", 0, 0).await.unwrap();
+    }
+
+    /// A bless whose scratch manifest could not be removed is run again: the uuid (so the manifest content) is the image's, the republish is
+    /// `AlreadyThere`, and the rerun removes the scratch manifest and succeeds (`mut_bless_uuid_random`: the uuid differs per run).
+    #[tokio::test]
+    async fn a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest() {
+        use crate::failloud::{settle, Leak, test_store::DeleteFailing};
+        assert_eq!(bless_uuid("sha256:abc"), bless_uuid("sha256:abc"), "the same image, the same uuid");
+        assert_ne!(bless_uuid("sha256:abc"), bless_uuid("sha256:def"));
+        let fail = Arc::new(DeleteFailing::new("bless-oci-"));
+        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let data = VolumeManifest::new(1 << 20, 4096).serialize().unwrap();
+        async fn run(cs: &ContentStore, data: &[u8]) -> Result<(), String> {
+            cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.ok();
+            let outcome = ExportRouter::publish_blessed_base(cs, "img", "bases/img", data.to_vec()).await.map_err(|e| e.to_string());
+            let cleanup = cs.delete_manifest("db", "bless-oci-img").await.map_err(|e| e.to_string());
+            settle(outcome, cleanup, Leak::ScratchManifest, "img")
+        }
+        assert!(run(&cs, &data).await.is_err(), "the base is published but the scratch manifest stays: the bless fails");
+        assert!(cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest is still there");
+        fail.heal();
+        run(&cs, &data).await.expect("the rerun publishes the same content (AlreadyThere) and removes the scratch manifest");
+        assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "no scratch manifest is left");
     }
 }
