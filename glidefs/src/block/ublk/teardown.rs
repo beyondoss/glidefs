@@ -1,12 +1,21 @@
 //! Tearing a ublk device down until it is really gone.
 //!
 //! A device is torn down in the order the kernel needs (`ublk_admit_kernel::teardown_step`): `STOP_DEV` (aborts the queues' FETCHes), every hosted
-//! queue removed from its worker, the daemon's own `Arc<UblkDev>` closed, `DEL_DEV`. The caller runs [`Teardown::run_inline`] for a bounded time.
+//! queue removed from its worker, `DEL_DEV_ASYNC` while the daemon's own `Arc<UblkDev>` still holds the char device open, then that handle closed
+//! and the kernel asked until the device number is free. The caller runs [`Teardown::run_inline`] for a bounded time.
+//!
+//! Why the delete is asynchronous and the handle outlives it: the kernel's `ublk_ctrl_del_dev` drops the device's last reference while it still holds
+//! the global `ublk_ctl_mutex` (which `ADD_DEV` and every other delete need), and the release of the last reference (`ublk_cdev_rel` ->
+//! `blk_mq_free_tag_set` -> `srcu_barrier`) waits an SRCU grace period, 2-8 ms. A synchronous delete with the handle closed first makes that the
+//! mutex's hold time: every create and delete queues behind it (measured on a loaded i7i.metal: 118 deletes/s, the lock held by a sleeping task 95% of
+//! the time). With our handle open the kernel's put is not the last, the delete returns after the 0.3 ms of real work, and the release runs in our
+//! own `close(2)` of the char device, on this thread, outside the mutex and in parallel with every other teardown.
 //! If a step fails (a control command, a worker whose inbox stays full or that never answers) the device is not left behind: [`Teardown::detach`]
 //! hands it to a thread that retries with a bounded backoff (`ublk_admit_kernel::backoff_ms`) until `DEL_DEV` succeeds. The queues it has
 //! removed stay counted against the pool's capacity until then (`SlotHold`, released only when `teardown_holds_slots` says the device is
 //! deleted), so admission never over-admits while a kernel device is still there. Each hand-off, failed attempt and completion is logged and counted.
 
+use std::any::Any;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +24,6 @@ use glidefs_kernels::ublk_admit_kernel as kernel;
 use glidefs_kernels::ublk_admit_kernel::TeardownStep;
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use ublk_core::ctrl::UblkCtrl;
-use ublk_core::io::UblkDev;
 use ublk_core::UblkError;
 
 use super::device::signal_eventfd;
@@ -31,11 +39,17 @@ pub static TEARDOWNS_COMPLETED: AtomicU64 = AtomicU64::new(0);
 /// Teardown attempts that failed a control command (`STOP_DEV` or `DEL_DEV`).
 pub static TEARDOWN_ATTEMPTS_FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// The two control commands a teardown issues. `Err` carries the negative errno.
+/// The control commands a teardown issues. `Err` carries the negative errno.
 pub(super) trait CtrlOps: Send + Sync {
     fn stop(&self, dev_id: i32) -> Result<(), i32>;
+    /// `DEL_DEV_ASYNC`: the device leaves the kernel's namespace and is released with its last open handle. Idempotent.
     fn delete(&self, dev_id: i32) -> Result<(), i32>;
+    /// `Ok` once the kernel no longer has the device (its number is free); `Err(-EBUSY)` while it still does after a bounded wait.
+    fn gone(&self, dev_id: i32) -> Result<(), i32>;
 }
+
+/// How long [`CtrlOps::gone`] waits for a device whose handles are closed to be released.
+const GONE_BUDGET: Duration = Duration::from_secs(5);
 
 /// The kernel's control device.
 pub(super) struct KernelOps;
@@ -56,7 +70,19 @@ impl CtrlOps for KernelOps {
 
     fn delete(&self, dev_id: i32) -> Result<(), i32> {
         let ctrl = UblkCtrl::new_simple(dev_id).map_err(|e| errno(&e))?;
-        ctrl.del_dev().map(|_| ()).map_err(|e| errno(&e))
+        ctrl.del_dev_async().map(|_| ()).map_err(|e| errno(&e))
+    }
+
+    fn gone(&self, dev_id: i32) -> Result<(), i32> {
+        let t0 = Instant::now();
+        loop {
+            match UblkCtrl::new_simple(dev_id) {
+                Err(e) if kernel::gone_errno(errno(&e)) => return Ok(()),
+                Err(e) => return Err(errno(&e)),
+                Ok(_) if t0.elapsed() >= GONE_BUDGET => return Err(-libc::EBUSY),
+                Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
     }
 }
 
@@ -103,8 +129,8 @@ pub(super) struct Teardown {
     dispatched: u64,
     removed: u64,
     stopped: bool,
-    /// The daemon's own handle on the char device; closed before `DEL_DEV`.
-    dev: Option<Arc<UblkDev>>,
+    /// The daemon's own handle on the char device (an `Arc<UblkDev>`); closed after `DEL_DEV_ASYNC`, which is what releases the device.
+    dev: Option<Arc<dyn Any + Send + Sync>>,
     held: Option<SlotHold>,
     counter: Arc<AtomicUsize>,
     ops: Arc<dyn CtrlOps>,
@@ -115,7 +141,7 @@ impl Teardown {
     pub(super) fn new(
         dev_id: i32,
         queues: impl IntoIterator<Item = (u16, WorkerHandleSnapshot)>,
-        dev: Option<Arc<UblkDev>>,
+        dev: Option<Arc<dyn Any + Send + Sync>>,
         counter: Arc<AtomicUsize>,
         ops: Arc<dyn CtrlOps>,
     ) -> Self {
@@ -196,12 +222,21 @@ impl Teardown {
                     return Step::Waiting;
                 }
                 TeardownStep::Delete => {
-                    // The cdev fd closes before the kernel is asked to remove the device.
-                    self.dev = None;
+                    // Under `mut_teardown_closes_before_delete` the handle closes first, so the kernel's put inside `DEL_DEV` is the last
+                    // one and the release (an SRCU grace period) runs under its global mutex.
+                    if cfg!(feature = "mut_teardown_closes_before_delete") {
+                        self.dev = None;
+                    }
                     match self.ops.delete(self.dev_id) {
                         Ok(()) => {}
                         Err(e) if kernel::gone_errno(e) => {}
-                        Err(e) => return self.failed("DEL_DEV", e),
+                        Err(e) => return self.failed("DEL_DEV_ASYNC", e),
+                    }
+                    // Closing the handle is what releases the device (outside the kernel's mutex); the device is deleted when its number is free.
+                    self.dev = None;
+                    match self.ops.gone(self.dev_id) {
+                        Ok(()) => {}
+                        Err(e) => return self.failed("DEL_DEV (device not released)", e),
                     }
                     self.settle(true);
                     return Step::Done;
@@ -313,6 +348,7 @@ mod tests {
         log: Mutex<Vec<&'static str>>,
         deleted: AtomicBool,
         del_errno: i32,
+        gone_fails: AtomicUsize,
     }
 
     impl Fake {
@@ -323,6 +359,7 @@ mod tests {
                 log: Mutex::new(Vec::new()),
                 deleted: AtomicBool::new(false),
                 del_errno: -libc::EBUSY,
+                gone_fails: AtomicUsize::new(0),
             })
         }
     }
@@ -347,6 +384,15 @@ mod tests {
                 return Err(self.del_errno);
             }
             self.log.lock().unwrap().push("del");
+            Ok(())
+        }
+
+        fn gone(&self, _: i32) -> Result<(), i32> {
+            if dec(&self.gone_fails) {
+                self.log.lock().unwrap().push("gone-fail");
+                return Err(-libc::EBUSY);
+            }
+            self.log.lock().unwrap().push("gone");
             self.deleted.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -440,7 +486,7 @@ mod tests {
         wait_for(|| ops.deleted.load(Ordering::SeqCst));
         wait_for(|| counter.load(Ordering::SeqCst) == 0);
         let log = ops.log.lock().unwrap().clone();
-        assert_eq!(log, ["stop-fail", "stop-fail", "stop-fail", "stop", "del"], "stop succeeds before the delete runs");
+        assert_eq!(log, ["stop-fail", "stop-fail", "stop-fail", "stop", "del", "gone"], "stop succeeds before the delete runs");
         assert!(TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed) >= failed0 + 3);
         assert!(TEARDOWNS_BACKGROUNDED.load(Ordering::Relaxed) > bg0);
     }
@@ -477,6 +523,7 @@ mod tests {
             log: Mutex::new(Vec::new()),
             deleted: AtomicBool::new(false),
             del_errno: -libc::ENODEV,
+            gone_fails: AtomicUsize::new(0),
         });
         let (td, _w) = job(Arc::clone(&ops), &counter, 2);
         assert!(td.run_inline(Duration::from_secs(5)).is_ok(), "-ENODEV on the delete is success");
@@ -513,7 +560,51 @@ mod tests {
         });
         wait_for(|| ops.deleted.load(Ordering::SeqCst));
         w.join().unwrap();
-        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del"]);
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del", "gone"]);
         wait_for(|| counter.load(Ordering::SeqCst) == 0);
+    }
+
+    /// The device's last open handle outlives `DEL_DEV_ASYNC`: the kernel's put inside the delete is then not the last one, and the release
+    /// (an SRCU grace period) runs in our `close(2)`, not under the kernel's global `ublk_ctl_mutex`. Red under `mut_teardown_closes_before_delete`.
+    #[test]
+    fn the_char_device_handle_closes_after_the_delete_not_before() {
+        struct Handle(Arc<Fake>);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                self.0.log.lock().unwrap().push("close");
+            }
+        }
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ops = Fake::new(0, 0);
+        let (td, _w) = job(Arc::clone(&ops), &counter, 2);
+        let mut td = td;
+        td.dev = Some(Arc::new(Handle(Arc::clone(&ops))));
+        assert!(td.run_inline(Duration::from_secs(5)).is_ok());
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del", "close", "gone"], "the handle is still open when the kernel is asked to delete, and closed before the device counts as gone");
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    /// A device the kernel has not released yet (a handle of ours or a worker's still open) is not deleted: its queue slots stay held and the
+    /// teardown retries until the kernel's number is free.
+    #[test]
+    fn a_device_the_kernel_has_not_released_keeps_its_slots_until_it_is() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ops = Fake::new(0, 0);
+        ops.gone_fails.store(3, Ordering::SeqCst);
+        let (td, _w) = job(Arc::clone(&ops), &counter, 4);
+        let td = td.run_inline(Duration::from_secs(5)).err().expect("the device is still there: unfinished");
+        td.detach("test");
+        loop {
+            let held = counter.load(Ordering::SeqCst);
+            if ops.deleted.load(Ordering::SeqCst) {
+                break;
+            }
+            assert_eq!(held, 4, "the kernel still has the device: its four queues stay counted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait_for(|| counter.load(Ordering::SeqCst) == 0);
+        let log = ops.log.lock().unwrap().clone();
+        assert_eq!(log.iter().filter(|l| **l == "gone-fail").count(), 3);
+        assert_eq!(log.last(), Some(&"gone"));
     }
 }
