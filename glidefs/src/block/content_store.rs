@@ -2440,7 +2440,9 @@ mod tests {
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new(".mk"));
         let store = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
-        store.put_chunk_pack(3, 0xab, vec![1, 2, 3]).await.unwrap();
+        let data = vec![7u8; 4096];
+        let blocks = vec![(blake3_128(&data), 0u32, bytes::Bytes::from(lz4_compress(&data)))];
+        let (pack, _) = store.stream_chunk_pack(3, 0xab, blocks, 4096, &PublishOwner::new("t", 0, 0)).await.unwrap();
         let marker_count = || futures::executor::block_on(async {
             use futures::TryStreamExt;
             let keys: Vec<_> = fail.inner.list(None).try_collect().await.unwrap();
@@ -2449,7 +2451,7 @@ mod tests {
         assert_eq!(marker_count(), 1, "the upload left its marker");
         let before = count(Leak::PendingMarker);
         let ticket = store.begin_publish();
-        store.end_publish(ticket, &[(3, 0xab)]).await;
+        store.end_publish(ticket, &[(3, pack)]).await;
         assert!(count(Leak::PendingMarker) > before, "a failed marker delete is counted");
         assert_eq!(marker_count(), 1, "and the marker stays");
         fail.heal();
