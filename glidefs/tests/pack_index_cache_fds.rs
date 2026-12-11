@@ -4,6 +4,9 @@
 
 use glidefs::block::pack_index_cache::PackIndexCache;
 
+/// The tests count this process's fds, so they must not overlap (the harness runs them in parallel).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn fds() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
@@ -29,6 +32,7 @@ async fn open_default(dir: &std::path::Path) -> PackIndexCache {
 /// fd), N open+drop cycles return to the baseline fd count exactly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_and_drop_cycles_return_to_the_baseline_exactly() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     drop(open_default(dir.path()).await);
     // Let the warm-up closer finish before taking the baseline.
@@ -48,6 +52,7 @@ async fn open_and_drop_cycles_return_to_the_baseline_exactly() {
 /// (128 fds per 2 GiB cache) fails this.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n_open_caches_cost_n_times_one() {
+    let _serial = SERIAL.lock().await;
     const N: usize = 8;
     let dirs: Vec<_> = (0..=N).map(|_| tempfile::tempdir().unwrap()).collect();
     // Warm-up so one-off process state is not charged to the single cache.
@@ -74,6 +79,7 @@ async fn n_open_caches_cost_n_times_one() {
 /// just before the drop is read back from the SSD tier by the next open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_flushes_the_ssd_tier() {
+    let _serial = SERIAL.lock().await;
     use glidefs::block::pack::PackIndexEntry;
     let dir = tempfile::tempdir().unwrap();
     let f0 = fds();
