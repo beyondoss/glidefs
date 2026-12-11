@@ -3429,7 +3429,8 @@ mod tests {
         let (id, _) = cs.stream_chunk_pack(0, stayed, one_block_pack(1), 4096, &owner("vm9", 1)).await.unwrap();
         assert_ne!(id, stayed, "a writer does not reuse a key whose DELETE may still land");
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!((report.packs_deleted(), report.pack_deletes_failed()), (1, 0), "the next pass reclaims it");
+        // The stayed pack, and the writer's fresh-id copy (its holder has no manifest and no definition: its marker is reclaimable).
+        assert_eq!((report.packs_deleted(), report.pack_deletes_failed()), (2, 0), "the next pass reclaims it");
         assert!(!list_all_packs(&cs).await.unwrap().contains(&(0, stayed)));
     }
 
