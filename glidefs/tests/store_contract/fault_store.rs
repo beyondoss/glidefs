@@ -47,9 +47,9 @@ pub enum Mutant {
     DeleteNotApplied,
     /// C7: a conditional delete ignores the version.
     CondDeleteIgnoresEtag,
-    /// C8: a LIST answers what the previous LIST saw.
+    /// C8a (`E-s3-list-current`): a LIST answers what the previous LIST saw.
     ListStale,
-    /// C8: a LIST is not in ascending order.
+    /// C8b: a LIST is not in ascending order.
     ListReversed,
     /// C4: a third of the reads answer the version before the last overwrite.
     StaleRead,
@@ -57,10 +57,12 @@ pub enum Mutant {
     EtagCollides,
     /// C9: a ranged GET is shifted by one byte.
     RangeOffByOne,
+    /// C11: a quarter of the acknowledged writes are lost right after the acknowledgement.
+    DropsAckedWrite,
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 10] = [
+    pub const ALL: [Mutant; 11] = [
         Mutant::IfMatchIgnoresEtag,
         Mutant::CreateOverwrites,
         Mutant::CasNotAtomic,
@@ -71,6 +73,7 @@ impl Mutant {
         Mutant::StaleRead,
         Mutant::EtagCollides,
         Mutant::RangeOffByOne,
+        Mutant::DropsAckedWrite,
     ];
 }
 
@@ -242,6 +245,9 @@ impl ObjectStore for FaultStore {
             self.0.mem.put_opts(location, payload, opts).await?
         };
         put.e_tag = self.out_etag(location, put.e_tag);
+        if self.is(Mutant::DropsAckedWrite) && self.rand() % 4 == 0 {
+            let _ = self.0.mem.delete(location).await; // acknowledged, then gone
+        }
         self.after(fate, put).await
     }
 

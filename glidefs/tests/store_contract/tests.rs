@@ -135,6 +135,18 @@ fn a_retried_conditional_write_may_be_rejected_by_its_own_landing_only_behind_a_
 }
 
 #[test]
+fn a_list_out_of_order_is_c8b_and_an_acknowledged_write_that_vanishes_is_rejected() {
+    let put1 = ev(0, 1, 2, put(0, 1, Cond::Overwrite), ok("e1"));
+    let put2 = ev(0, 3, 4, put(1, 2, Cond::Overwrite), ok("e2"));
+    let l = |k: Vec<Key>| ev(1, 5, 6, Op::List { group: None }, r(Reply::Listed(k)));
+    check(&[put1.clone(), put2.clone(), l(vec![0, 1])], NO).unwrap();
+    assert!(check(&[put1.clone(), put2.clone(), l(vec![1, 0])], NO).unwrap_err().0.contains("C8b"));
+    // C11: acknowledged, then gone with no delete
+    let get = ev(1, 5, 6, Op::Get { key: 0 }, r(Reply::NotFound));
+    assert!(check(&[put1, get], NO).is_err());
+}
+
+#[test]
 fn an_etag_that_names_two_versions_is_rejected() {
     let h = vec![ev(0, 1, 2, put(0, 1, Cond::Overwrite), ok("e")), ev(0, 3, 4, put(0, 2, Cond::Overwrite), ok("e"))];
     assert!(check(&h, NO).unwrap_err().0.contains("C5"));

@@ -22,19 +22,45 @@
 //!   absent key is also accepted: every call site accepts both).
 //! * **C7 delete-if-match**: `DeleteIfMatch(e)` removes the key iff it holds the version `e` names (`true`); an absent key is
 //!   `true` (404: gone); a present key at another version is `false` (412) and is left.
-//! * **C8 list**: one LIST page is an atomic snapshot of the keys under the prefix, in ascending byte order (strong consistency since
-//!   2020). A LIST that overlaps a write may see either side of it. Weaker, and all gc_liveness needs (the marker/claim handshake: "one
-//!   sees the other"): a key present throughout the call is in the answer.
+//! * **C8 list**, in two parts.
+//!   **C8a** is axiom `E-s3-list-current`, exactly as `metastore/DESIGN-v3.txt` section 14 states it (see below): one LIST is an atomic
+//!   snapshot, complete, of the keys under the prefix, so a LIST that overlaps a write may see either side of it. Weaker, and all
+//!   gc_liveness needs (the marker/claim handshake: "one sees the other"): a key present throughout the call is in the answer.
+//!   **C8b** the answer is in ascending byte order (`list_claims` and `list_markers` stop at the first key past their prefix). A
+//!   backend that lists unordered satisfies C8a and fails C8b: a finding, reported apart (S3 Express is documented to list unordered).
 //! * **C9 ranged GET**: `GetRange` returns exactly the bytes `[start, end)` of the version it answers for.
 //! * **C10 ambiguous** (E-s3-lost): a call that ends in a transport error, a timeout, a 5xx or a reset ("ambiguous") may have been
 //!   applied or not, at any time after its call, even after the caller saw the error; a read that is ambiguous says nothing.
 //!   Further, with a retrying client between (object_store retries 5xx and 409; [`SpecCfg::lost_retry_rejects`]) a conditional write
 //!   answered `Precondition`/`AlreadyExists` may be the rejection of its OWN earlier landed attempt: it is then applied.
-//! * **C11 spurious conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write racing another
+//! * **C14 spurious conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write racing another
 //!   conditional write on the key; object_store reads it as `AlreadyExists`. The write is then not applied, whatever the key holds.
+//! * **C11 durability** (an acknowledged write is not lost): a write that answered `PutOk`, or a delete that answered `Deleted`, stays
+//!   until another call changes the key. THE CLAUSE FAULT INJECTION CANNOT TEST AGAINST A REAL STORE: a real backend loses data
+//!   rarely, in ways no 25-history run reaches, so on S3 Standard, S3 Express and DynamoDB C11 is a DOCUMENTED PREMISE, not a
+//!   tested property. The suite checks it only on the fault store, where `Mutant::DropsAckedWrite` breaks it. Per backend:
+//!   S3 Standard: 99.999999999% annual object durability, data redundantly stored across at least three AZs (S3 User Guide, "Data
+//!   protection in Amazon S3"; the storage-class table at aws.amazon.com/s3/storage-classes). S3 Express One Zone: the same
+//!   per-object durability inside ONE AZ only; the loss of that AZ loses the data (S3 User Guide, "S3 Express One Zone": data is
+//!   "redundantly stored on multiple devices within a single Availability Zone"), so Express may hold only what can be rebuilt
+//!   (DESIGN-v3 section 4.4). DynamoDB on demand: a write is acknowledged after it is durable on a majority of the item's three
+//!   replicas across AZs (DynamoDB Developer Guide, "Consistency"; Service SLA); point-in-time recovery is separate and off here.
 //! * **C12 availability**: 503 SlowDown and timeouts BEFORE the store applied the call are the `Ambiguous` outcome with the call not
 //!   applied (indistinguishable to the caller); the store eventually answers (E-s3-available: liveness, not a safety clause).
 use std::collections::BTreeMap;
+
+/// Store axiom `E-s3-list-current`, as written in `metastore/DESIGN-v3.txt` section 14:
+///
+/// > the LIST of a prefix reflects every object whose PUT was acknowledged before the LIST began, and no object whose DELETE was
+/// > acknowledged before it began: the listing is a strongly consistent, COMPLETE enumeration of the prefix, not a sample, paginated to
+/// > the end with no error. A LIST that errors or is truncated is NOT a listing and yields no verdict.
+/// > Holds on S3 Standard (strong LIST since 2020-12). Does NOT hold unmodified on S3 Express (LIST is unordered, single-AZ).
+/// > Violation shape: a stale LIST misses a just-acked pack, GC deletes a live pack. Mutant: mut_list_axiom_stale (a fault-injecting
+/// > store that serves a LIST from before an acked PUT) must be caught by the conformance suite's linearizability checker.
+///
+/// The suite's [`Mutant::ListStale`](super::fault_store::Mutant) is that mutant; `State::step` on `Op::List` is the axiom.
+#[allow(dead_code)]
+pub const E_S3_LIST_CURRENT: &str = "E-s3-list-current";
 
 /// A key, by index; its name is `base/{group}/{n}` (see `suite.rs`).
 pub type Key = u8;
@@ -170,7 +196,7 @@ impl Obj {
 pub struct SpecCfg {
     /// C10, second half: a retrying client may see its own landed write rejected.
     pub lost_retry_rejects: bool,
-    /// C11.
+    /// C14.
     pub conflict_409: bool,
 }
 
@@ -242,7 +268,7 @@ impl State {
             (Op::Delete { key }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
             (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true)) if cur(key).is_none_or(|o| o.names(book, etag) != Tri::No) => vec![self.with(*key, None)],
             (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(false)) if cur(key).is_some_and(|o| o.names(book, etag) != Tri::Yes) => vec![self.clone()],
-            (Op::List { group }, Reply::Listed(keys)) if *keys == self.list(*group) => vec![self.clone()],
+            (Op::List { group }, Reply::Listed(keys)) if { let mut k = keys.clone(); k.sort_unstable(); k == self.list(*group) } => vec![self.clone()],
             _ => vec![],
         }
     }

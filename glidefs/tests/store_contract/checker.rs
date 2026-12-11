@@ -42,6 +42,9 @@ pub fn check(h: &[Event], cfg: SpecCfg) -> Result<(), Violation> {
             (Op::Put { val, .. }, Outcome::Reply(Reply::PutOk { etag })) | (_, Outcome::Reply(Reply::Got { val, etag })) => {
                 book.bind(*val, etag).map_err(|m| Violation(format!("{m}\n{}", dump(&h))))?
             }
+            (Op::List { .. }, Outcome::Reply(Reply::Listed(k))) if !k.windows(2).all(|w| w[0] < w[1]) => {
+                return Err(Violation(format!("C8b: a LIST answered out of ascending order {k:?}\n{}", dump(&h))))
+            }
             (_, Outcome::Reply(Reply::Corrupt)) => return Err(Violation(format!("C4: a read returned bytes no write produced\n{}", dump(&h)))),
             _ => {}
         }
