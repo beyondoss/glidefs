@@ -381,7 +381,8 @@ pub proof fn thm_an_owed_entry_is_retired_only_when_settled(o: Owed)
 {
 }
 
-/// Liveness partner: a name that is not live is attempted every pass, so an entry is retried until the store accepts the delete.
+/// Liveness partner under FA-owed-store (the store eventually accepts a retried delete): a name that is not live is attempted (at least every
+/// `OWED_BACKOFF_CAP_MS`), and a failure keeps the entry, so an entry is retried until the store accepts the delete.
 pub proof fn thm_a_failed_cleanup_is_tried_again(live: bool, o: Owed)
     ensures
         !live ==> attempts_spec(live),
@@ -394,6 +395,22 @@ pub proof fn thm_a_settled_cleanup_is_retired(o: Owed)
     ensures
         o == Owed::Settled ==> owed_spec(o) == OwedFate::Retire,
 {
+}
+
+/// The first wait before an owed entry is attempted again, and the longest (about 5 minutes: a persistent 503 is not fed by a retry every pass).
+pub const OWED_BACKOFF_START_MS: u64 = 1_000;
+pub const OWED_BACKOFF_CAP_MS: u64 = 300_000;
+
+/// The wait after an attempt on an entry that already waited `prev_ms`: doubled, at most the cap, never shorter than `prev_ms` below it.
+pub fn owed_backoff(prev_ms: u64) -> (r: u64)
+    requires
+        prev_ms <= OWED_BACKOFF_CAP_MS,
+    ensures
+        r <= OWED_BACKOFF_CAP_MS,
+        r >= prev_ms,
+        prev_ms >= 1 ==> r >= 1,
+{
+    if prev_ms >= OWED_BACKOFF_CAP_MS / 2 { OWED_BACKOFF_CAP_MS } else { prev_ms * 2 }
 }
 
 /// What the pool a blank create uses (the name) holds, for a purge of a name with no definition.

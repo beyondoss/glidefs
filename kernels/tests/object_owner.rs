@@ -1,4 +1,4 @@
-use glidefs_kernels::object_owner::{owed_attempts, owed_fate, Owed, OwedFate, child_rollback, claim_fate, ClaimFate, ClaimPut, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
+use glidefs_kernels::object_owner::{owed_backoff, OWED_BACKOFF_CAP_MS, OWED_BACKOFF_START_MS, owed_attempts, owed_fate, Owed, OwedFate, child_rollback, claim_fate, ClaimFate, ClaimPut, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
 
 #[test]
 fn oo1_a_rollback_deletes_only_the_bytes_the_fork_sent() {
@@ -41,4 +41,15 @@ fn oo6_a_failed_cleanup_stays_owed_and_a_live_name_is_never_attempted() {
     assert_eq!(owed_fate(Owed::Live), OwedFate::Retire, "a live name is its owner's: the entry leaves the books");
     assert!(!owed_attempts(true), "a live export is never purged by the pass");
     assert!(owed_attempts(false), "a name that is not live is attempted every pass");
+}
+
+#[test]
+fn oo7_an_owed_wait_doubles_and_never_passes_the_cap() {
+    let mut w = OWED_BACKOFF_START_MS;
+    for _ in 0..40 {
+        let n = owed_backoff(w);
+        assert!(n >= w && n <= OWED_BACKOFF_CAP_MS);
+        w = n;
+    }
+    assert_eq!(w, OWED_BACKOFF_CAP_MS);
 }

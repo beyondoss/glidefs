@@ -1667,6 +1667,12 @@ where
                 let _ = writeln!(output, "# HELP glidefs_owed_cleanups Cleanups of failed creates and purges the store would not take after its retries: each is replayed until it lands (alert: > 0 for 15m)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_cleanups gauge");
                 let _ = writeln!(output, "glidefs_owed_cleanups {}", router.owed_cleanups());
+                let _ = writeln!(output, "# HELP glidefs_owed_attempts_total Replays of owed cleanups attempted (a rate that stays up is a store that will not take the delete)");
+                let _ = writeln!(output, "# TYPE glidefs_owed_attempts_total counter");
+                let _ = writeln!(output, "glidefs_owed_attempts_total {}", router.owed_attempts_total());
+                let _ = writeln!(output, "# HELP glidefs_owed_oldest_age_seconds Age of the oldest owed cleanup, 0 when none (alert: > 3600)");
+                let _ = writeln!(output, "# TYPE glidefs_owed_oldest_age_seconds gauge");
+                let _ = writeln!(output, "glidefs_owed_oldest_age_seconds {}", router.owed_oldest_age_secs());
                 let _ = writeln!(output, "# HELP glidefs_owed_journal_failures_total Owed-cleanup journal writes or removals that failed: a restart would lose or replay the entry");
                 let _ = writeln!(output, "# TYPE glidefs_owed_journal_failures_total counter");
                 let _ = writeln!(output, "glidefs_owed_journal_failures_total {}", router.owed_journal_failures());
@@ -2988,9 +2994,18 @@ mod tests {
         assert_eq!(router.owed_cleanups(), 1);
         assert!(!keys(&store).await.is_empty());
 
+        // The first replay fails too (the store still 503s): the entry stays, is counted, and waits before the next attempt.
+        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        router.settle_owed().await;
+        assert_eq!((router.owed_cleanups(), router.owed_attempts_total()), (1, 1));
+        router.settle_owed().await;
+        assert_eq!(router.owed_attempts_total(), 1, "an entry still inside its wait was attempted again");
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+
         router.settle_owed().await;
         assert!(keys(&store).await.is_empty(), "the pass left objects: {:?}", keys(&store).await);
         assert_eq!(router.owed_cleanups(), 0);
+        assert_eq!(router.owed_attempts_total(), 2);
     }
 
     fn blank_config() -> crate::config::ExportConfig {
