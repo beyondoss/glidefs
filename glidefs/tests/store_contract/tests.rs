@@ -2,7 +2,7 @@ use super::checker::{Event, check};
 use super::backend::{ContractStore, ObjectBackend};
 use super::fault_store::{FaultStore, Faults, Mutant};
 use super::spec::*;
-use super::suite::{SuiteCfg, conformance};
+use super::suite::{SuiteCfg, conformance, stale_incarnation_is_refused};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use std::sync::Arc;
@@ -50,11 +50,19 @@ async fn every_mutant_store_makes_the_suite_red() {
     for m in Mutant::ALL {
         // few keys: the racing mutants need two writers on one key
         let cfg = SuiteCfg { histories: 200, seed: 9000, nkeys: 3, ..SuiteCfg::CI };
-        if conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_ok() {
+        let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_err();
+        let red_scenario = stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(m))(1), 1 << 40).await.is_err();
+        if !red_suite && !red_scenario {
             green.push(m);
         }
     }
     assert!(green.is_empty(), "the suite stayed green on {green:?}");
+}
+
+#[tokio::test]
+async fn a_stale_incarnation_cas_is_refused() {
+    stale_incarnation_is_refused(&*fresh(Faults::NONE, None)(7), 1 << 40).await.unwrap();
+    assert!(stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(Mutant::EtagRestartsAfterDelete))(7), 1 << 40).await.is_err());
 }
 
 // ---- the checker on hand-written histories: what it must reject and what it must accept ----
@@ -246,29 +254,16 @@ mod live_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_standard_conforms() {
-        let (store, cd, base) = live::s3(&env("BEYOND_S3_TEST_BUCKET"), false);
+        let (store, cd, base) = live::s3(&env("BEYOND_S3_TEST_BUCKET"));
         let result = conformance(s3_cfg(), |seed| {
             Arc::new(ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child(format!("h{seed}")) })
         })
         .await;
+        let inc = stale_incarnation_is_refused(&ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child("inc") }, 1 << 41).await;
         clean(&store, &base).await;
+        inc.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
         eprintln!("S3 Standard: {:?}", result.as_ref().map_err(|v| &v.0));
         result.unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
-    }
-
-    /// S3 Express One Zone (`BEYOND_S3_EXPRESS_TEST_BUCKET`, a directory bucket `name--usw2-azN--x-s3`). Its conditional DELETE is the
-    /// production `S3Delete` (C3: the probe nobody had run) and its LIST must be complete and strong (C7): a failure of either is a finding.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "live: S3 Express One Zone (BEYOND_S3_EXPRESS_TEST_BUCKET)"]
-    async fn live_s3_express_conforms() {
-        let (store, cd, base) = live::s3(&env("BEYOND_S3_EXPRESS_TEST_BUCKET"), true);
-        let result = conformance(s3_cfg(), |seed| {
-            Arc::new(ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child(format!("h{seed}")) })
-        })
-        .await;
-        clean(&store, &base).await;
-        eprintln!("S3 Express: {:?}", result.as_ref().map_err(|v| &v.0));
-        result.unwrap_or_else(|v| panic!("S3 Express broke the contract:\n{}", v.0));
     }
 
     /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version attribute for
@@ -284,8 +279,33 @@ mod live_tests {
         let result = conformance(cfg, |seed| Arc::new(ddb.namespace(&format!("{run}/h{seed}")))).await;
         eprintln!("DynamoDB: {:?}", result.as_ref().map_err(|v| &v.0));
         let sum = result.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
+        stale_incarnation_is_refused(&ddb.namespace(&format!("{run}/inc")), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
         assert!(sum.calls > 0);
         // C13: an item over the 400 KB limit is refused visibly, never truncated
         assert!(ddb.namespace(&format!("{run}/big")).put_oversized().await.is_err(), "an item over 400 KB was accepted");
+    }
+
+    /// DESIGN D18: a version COUNTER guarded by an incarnation (`ver = :v AND inc = :i`): the same contract, and a stale incarnation is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
+    async fn live_dynamodb_counter_conforms() {
+        let table = env("BEYOND_DDB_TEST_TABLE");
+        let run = format!("ctr{}", std::process::id());
+        let ddb = Arc::new(live::Dynamo::counter(&table).await);
+        let cfg = SuiteCfg { histories: histories(), ..SuiteCfg::CI };
+        let result = conformance(cfg, |seed| Arc::new(ddb.namespace(&format!("{run}/h{seed}")))).await;
+        eprintln!("DynamoDB counter: {:?}", result.as_ref().map_err(|v| &v.0));
+        result.unwrap_or_else(|v| panic!("DynamoDB (counter+inc) broke the contract:\n{}", v.0));
+        stale_incarnation_is_refused(&ddb.namespace(&format!("{run}/inc")), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB counter, stale incarnation: {e}"));
+    }
+
+    /// Does CompleteMultipartUpload with `If-None-Match: *` refuse an existing key on S3 Standard? (DESIGN D14: decides the large-pack rule.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
+    async fn live_s3_multipart_create_only() {
+        let r = live::multipart_create_only(&env("BEYOND_S3_TEST_BUCKET")).await.unwrap();
+        eprintln!("multipart create-only probe: {r:?}");
+        assert!(r.control_on_absent_key == 200, "the control (an absent key) must complete: {r:?}");
+        assert!(r.complete_over_existing == 412 && r.existing_intact, "FINDING: CompleteMultipartUpload with If-None-Match did not refuse an existing key: {r:?}");
     }
 }

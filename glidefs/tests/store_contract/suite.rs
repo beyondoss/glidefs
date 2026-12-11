@@ -139,3 +139,27 @@ where
 pub fn show(h: &[Event]) -> String {
     render(h)
 }
+
+/// C15, stale-incarnation CAS refused (DESIGN D18): a holder of the ETag of a deleted incarnation cannot update the key's next
+/// incarnation. Create, delete, create again, update at the first ETag: the update must be refused and the second incarnation stand.
+pub async fn stale_incarnation_is_refused(store: &dyn ContractStore, val_base: Val) -> Result<(), String> {
+    let (a, b, c) = (val_base, val_base + 1, val_base + 2);
+    let key = 0;
+    let put = |val, cond| Op::Put { key, val, cond };
+    let Outcome::Reply(Reply::PutOk { etag: e1 }) = store.call(&put(a, Cond::Create)).await else { return Err("first create".into()) };
+    if store.call(&Op::Delete { key }).await != Outcome::Reply(Reply::Deleted) {
+        return Err("delete".into());
+    }
+    let Outcome::Reply(Reply::PutOk { etag: e2 }) = store.call(&put(b, Cond::Create)).await else { return Err("second create".into()) };
+    if e1 == e2 {
+        return Err(format!("the second incarnation has the first's ETag {e1}"));
+    }
+    match store.call(&put(c, Cond::IfMatch(e1))).await {
+        Outcome::Reply(Reply::Precondition) => {}
+        o => return Err(format!("an update at the first incarnation's ETag answered {o:?}, not Precondition"))
+    }
+    match store.call(&Op::Get { key }).await {
+        Outcome::Reply(Reply::Got { val, .. }) if val == b => Ok(()),
+        o => Err(format!("the second incarnation does not stand: {o:?}")),
+    }
+}
