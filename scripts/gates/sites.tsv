@@ -55,7 +55,6 @@ effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_remove	1	gap	
 effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_rename	1	gap	GAPS:A18	known: 12-11 audit A18 (GAPS.md)
 effect	glidefs/src/cli/bless.rs	drop_scratch_manifest	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = content_store.delete_manifest(db_path, device_name).aw
 effect	glidefs/src/cli/gc.rs	abandon_bless_markers	store_delete	3	gap	GFSB-1	operator-run after asserting no bless or collector runs; deletes only keys listed under this base's marker and claim prefixes (and the base's own .mk); a delete error is returned with ? and the rerun is idempotent (list then delete)
-effect	glidefs/src/cli/gc.rs	acquire_lease	store_put	1	gap	GFSB-1	the lease is a counter advanced by a conditional PUT (PutMode::Create or Update with the read etag); a lost race retries (16 tries) then bails, any other error is returned
 effect	glidefs/src/cli/gc.rs	delete_index_entry	store_delete	1	gap	GFSB-1	S3 DeleteObject with If-Match on the etag the sweep read (S3Delete::delete_if_match): a replaced entry is a 412 and is left; a store with no conditional DELETE returns Err and the entry is left; the HEAD-then-delete path is cfg(test) on an in-memory store with no concurrent writer
 effect	glidefs/src/cli/gc.rs	delete_layer_subtree	store_delete	1	gap	GFSB-1	called only after gc_liveness::delete_decision == Delete (own claim, no pending marker, descriptors read again); NotFound is a delete already done, any other error is returned and aborts the pass, and the rerun lists what is left (idempotent)
 effect	glidefs/src/cli/gc.rs	head_then_delete	store_delete	1	gap	GFSB-1	cfg(test) only: the in-memory store's conditional delete; compiled out of the binary
@@ -176,6 +175,7 @@ failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
 failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	2	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
+failloud	glidefs/src/cli/gc.rs	settle_lease	log_only	1	ok	-	visible: error log plus metric GcStats.leases_unreaped (printed in the gc report); the lone lease stays and the next pass retries
 failloud	glidefs/src/cli/gc.rs	snapshot_manifest_state	log_only	1	ok	-	visible: metric GcStats.index_unreadable, the sweep counts every entry this returns Unknown for (warned with the key); Unknown is never swept
 failloud	glidefs/src/cli/server.rs	reply_ctl	is_ok_bool	1	ok	-	channel send: a closed receiver means the requester gave up; nobody to tell
 failloud	glidefs/src/cli/server.rs	reply_ctl	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell

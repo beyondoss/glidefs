@@ -213,7 +213,7 @@ pub async fn run_bless(
     // --- Stream image: read blocks, upload each chunk as it completes ---
     // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
     // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
-    let bless_token = super::gc::acquire_lease(&object_store, &format!("{}/bless-lease/bases/{}", db_path, name)).await?;
+    let bless_token = super::gc::acquire_lease(&object_store, &format!("{}/bless-lease/bases/{}", db_path, name), super::gc::now_ms()).await?.0;
     let (mut volume_manifest, stats) = store_ext4_stream(
         &content_store,
         file,
