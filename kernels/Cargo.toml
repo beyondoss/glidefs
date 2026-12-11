@@ -308,6 +308,10 @@ mut_dv6_today = []
 
 # `add_device` recovers a parked device without comparing the export it records: Verus red on `ublk_ctrl_kernel::add_verdict`.
 mut_dv4_today = []
+# `device_teardown`: a failed device removal lets the export leave the map: Verus red on `device_teardown::leaves_after_device`.
+mut_device_removal_forgiven = []
+# `device_teardown`: a failed device manager is reported done: Verus red on `device_teardown::shutdown_done`.
+mut_shutdown_devices_swallows = []
 # device_map_kernel: a change is covered before it is written / the writer stops with a change unwritten: glidefs `ublk::device_map::tests`.
 mut_flush_unwritten = []
 mut_writer_stops_early = []

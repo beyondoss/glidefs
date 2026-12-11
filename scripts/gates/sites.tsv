@@ -104,9 +104,6 @@ failloud	glidefs/src/block/nbd/mod.rs	persist_devices	log_only	2	gap	GAPS:A20	kn
 failloud	glidefs/src/block/nbd/mod.rs	remove_device	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/nbd/mod.rs	shutdown	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
 failloud	glidefs/src/block/nbd/mod.rs	stop_session	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/block/router.rs	bless_oci_image	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = router
-failloud	glidefs/src/block/router.rs	cleanup_failed_create	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = Self::teardown_export(name, state, true, retain).await;
-failloud	glidefs/src/block/router.rs	cleanup_failed_create	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.remove_device(name, transport).await {
 failloud	glidefs/src/block/router.rs	close_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: } else if let Err(e) = cache.sync_manifest(&content_store, &volume_man
 failloud	glidefs/src/block/router.rs	create_export_once	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/router.rs	discover_exports	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
@@ -114,20 +111,17 @@ failloud	glidefs/src/block/router.rs	drain_all	log_only	1	gap	UNREVIEWED	found b
 failloud	glidefs/src/block/router.rs	fence_export_set	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: .ok()
 failloud	glidefs/src/block/router.rs	forget_export	let_discard	3	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/router.rs	prefetch_chunk_metas	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/router.rs	pressure_flush	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cache.sync_manifest_locked(cs, vm).await {
 failloud	glidefs/src/block/router.rs	prewarm_base_caches	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => warn!(
 failloud	glidefs/src/block/router.rs	purge_s3_state	log_only	3	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cs.delete_manifest(&self.db_path, name).await {
 failloud	glidefs/src/block/router.rs	readiness_check	is_ok_bool	3	gap	UNREVIEWED	found by the gate, not yet read: tokio::fs::write(&probe, b"ok").await.is_ok()
 failloud	glidefs/src/block/router.rs	remove_export	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: let final_sync_ok = end == crate::block::detach::DrainEnd::Fenced || c
-failloud	glidefs/src/block/router.rs	remove_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.remove_device(name, &transport).await {
 failloud	glidefs/src/block/router.rs	remove_file_if_exists	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::remove_file(path)
 failloud	glidefs/src/block/router.rs	retry_withheld	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = self.boot_recover(config, w.save).await;
-failloud	glidefs/src/block/router.rs	shutdown_devices	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = nbd.shutdown().await {
 failloud	glidefs/src/block/router.rs	snapshot_export_owned_inner	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/router.rs	stop_flush_schedulers	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = handle.await;
 failloud	glidefs/src/block/router.rs	stop_flush_schedulers	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/router.rs	teardown_export	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = handle.await;
-failloud	glidefs/src/block/router.rs	teardown_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
+failloud	glidefs/src/block/router.rs	teardown_export	let_discard	2	ok	-	visible: error the joined prefetch task was aborted, so its JoinError is Cancelled by construction (a panic in it is caught and counted by spawn_supervised, task.rs record_panic); a closed shutdown channel means the scheduler already exited
+failloud	glidefs/src/block/router.rs	teardown_export	log_only	1	ok	-	visible: metric a scheduler panic is counted and logged ERROR by spawn_supervised (task.rs record_panic); the join error is then only the report of it, and the drain that follows flushes whatever the scheduler left, owed blocks are DrainIncomplete
 failloud	glidefs/src/block/server.rs	handle_transmission	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(join_err) => {
 failloud	glidefs/src/block/server.rs	request_reader_loop	let_discard	8	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/server.rs	request_reader_loop	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {

@@ -69,6 +69,7 @@ mut_detach_forgives_failed_close	claimed	kernels	GATES-1
 mut_detach_forgives_held_cache	claimed	kernels	GATES-1
 mut_detach_ignores_the_final_sync	y	-	GAPS:C2
 mut_detach_reports_before_flush	y	-	GAPS:C2
+mut_device_removal_forgiven	y	glidefs:an_export_whose_device_cannot_be_removed_stays_and_the_retry_removes_it	-
 mut_drained_ignores_syncing	y	kernels	-
 mut_drop_counts_inflight_registration	y	-	GAPS:C2
 mut_drops_older_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
@@ -152,6 +153,7 @@ mut_named_block_reads_zero	-	-	GAPS:C2
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-

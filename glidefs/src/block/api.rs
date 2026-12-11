@@ -1661,6 +1661,12 @@ where
                 let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_failures_total Failed steps of a failed create's unwind: its manifest may remain in the store until the purge of the name (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_failures_total counter");
                 let _ = writeln!(output, "glidefs_unsaved_unwind_failures_total {}", router.unsaved_unwind_failures());
+                let _ = writeln!(output, "# HELP glidefs_cleanup_failures_total Failed-create unwinds that left a kernel device or an owed teardown behind (alert: increase over 15m > 0)");
+                let _ = writeln!(output, "# TYPE glidefs_cleanup_failures_total counter");
+                let _ = writeln!(output, "glidefs_cleanup_failures_total {}", router.cleanup_failures());
+                let _ = writeln!(output, "# HELP glidefs_bless_failures_total Background OCI blesses that failed (the next poll starts one again)");
+                let _ = writeln!(output, "# TYPE glidefs_bless_failures_total counter");
+                let _ = writeln!(output, "glidefs_bless_failures_total {}", router.bless_failures());
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
