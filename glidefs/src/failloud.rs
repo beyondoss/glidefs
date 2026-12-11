@@ -11,6 +11,10 @@
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Handoff control socket listeners that exited with an error (`glidefs_handoff_ctl_socket_failures_total`): no handoff can be requested of this
+/// daemon while it is down, so an operator sees the count, not only a log line.
+pub static HANDOFF_CTL_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What a failed effect left behind. One counter each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leak {

@@ -643,7 +643,7 @@ async fn serve_with_router_inner(
         std::path::PathBuf::from(crate::handoff::DEFAULT_HANDOFF_CTL_SOCKET);
     {
         let p = ctrl_socket_path.clone();
-        tokio::spawn(run_handoff_control_socket_counted(p, ctrl_tx, &HANDOFF_CTL_FAILURES));
+        tokio::spawn(run_handoff_control_socket_counted(p, ctrl_tx, &crate::failloud::HANDOFF_CTL_FAILURES));
     }
 
     loop {
@@ -1083,10 +1083,6 @@ fn fail_server_task(join_err: &tokio::task::JoinError) {
     crate::task::record_panic();
     error!(error = %join_err, "server task panicked");
 }
-
-/// Handoff control socket listeners that exited with an error (`glidefs_handoff_ctl_socket_failures_total`): no handoff can be requested of this
-/// daemon while it is down, so an operator sees the count, not only a log line.
-pub static HANDOFF_CTL_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`run_handoff_control_socket`], counting its exit.
 async fn run_handoff_control_socket_counted(
