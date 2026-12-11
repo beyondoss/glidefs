@@ -38,6 +38,9 @@ pub struct ExportMetrics {
     /// Zero-copy writes failed with EIO because a sibling's slot was still held at the wait's deadline (`backfill_kernel::slot_wait`). Expected 0.
     pub zc_slot_wait_timeouts: AtomicU64,
 
+    /// Writes failed with EIO because a sibling's claim still held the block `CLEAN` at the wait's deadline (`backfill_kernel::clean_wait`). Expected 0.
+    pub clean_wait_timeouts: AtomicU64,
+
     /// Total bytes read by guest
     pub guest_bytes_read: AtomicU64,
 
@@ -379,6 +382,7 @@ impl Default for ExportMetrics {
             zc_refused_evicted: AtomicU64::new(0),
             zc_prepare_gave_up: AtomicU64::new(0),
             zc_slot_wait_timeouts: AtomicU64::new(0),
+            clean_wait_timeouts: AtomicU64::new(0),
             guest_bytes_read: AtomicU64::new(0),
             guest_read_ops: AtomicU64::new(0),
             s3_bytes_written: AtomicU64::new(0),
@@ -464,6 +468,11 @@ impl ExportMetrics {
     /// A zero-copy write was failed with EIO at its slot wait's deadline.
     pub fn record_zc_slot_wait_timeout(&self) {
         self.zc_slot_wait_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A write was failed with EIO at its CLEAN wait's deadline.
+    pub fn record_clean_wait_timeout(&self) {
+        self.clean_wait_timeouts.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -638,6 +647,7 @@ impl ExportMetrics {
             zc_refused_evicted: self.zc_refused_evicted.load(Ordering::Relaxed),
             zc_prepare_gave_up: self.zc_prepare_gave_up.load(Ordering::Relaxed),
             zc_slot_wait_timeouts: self.zc_slot_wait_timeouts.load(Ordering::Relaxed),
+            clean_wait_timeouts: self.clean_wait_timeouts.load(Ordering::Relaxed),
             guest_bytes_read: self.guest_bytes_read.load(Ordering::Relaxed),
             guest_read_ops: self.guest_read_ops.load(Ordering::Relaxed),
             s3_bytes_written,
@@ -688,6 +698,7 @@ pub struct MetricsSnapshot {
     pub zc_refused_evicted: u64,
     pub zc_prepare_gave_up: u64,
     pub zc_slot_wait_timeouts: u64,
+    pub clean_wait_timeouts: u64,
     pub guest_bytes_read: u64,
     pub guest_read_ops: u64,
     pub s3_bytes_written: u64,
@@ -810,6 +821,7 @@ impl MetricsSnapshot {
         let _ = writeln!(out, "glidefs_zc_refused_evicted_total{{{label}}} {}", self.zc_refused_evicted);
         let _ = writeln!(out, "glidefs_zc_prepare_gave_up_total{{{label}}} {}", self.zc_prepare_gave_up);
         let _ = writeln!(out, "glidefs_zc_slot_wait_timeouts_total{{{label}}} {}", self.zc_slot_wait_timeouts);
+        let _ = writeln!(out, "glidefs_clean_wait_timeouts_total{{{label}}} {}", self.clean_wait_timeouts);
         let _ = writeln!(out, "glidefs_guest_bytes_read_total{{{label}}} {}", self.guest_bytes_read);
         let _ = writeln!(out, "glidefs_guest_read_ops_total{{{label}}} {}", self.guest_read_ops);
 
@@ -938,6 +950,8 @@ pub fn prometheus_header() -> &'static str {
 # TYPE glidefs_zc_prepare_gave_up_total counter
 # HELP glidefs_zc_slot_wait_timeouts_total Zero-copy writes failed with EIO at the deadline of the wait for a sibling's promote slot (expected 0)
 # TYPE glidefs_zc_slot_wait_timeouts_total counter
+# HELP glidefs_clean_wait_timeouts_total Writes failed with EIO at the deadline of the wait for a block a sibling's claim holds CLEAN (expected 0)
+# TYPE glidefs_clean_wait_timeouts_total counter
 # HELP glidefs_guest_bytes_read_total Total bytes read by guest
 # TYPE glidefs_guest_bytes_read_total counter
 # HELP glidefs_guest_read_ops_total Total NBD read commands from guest

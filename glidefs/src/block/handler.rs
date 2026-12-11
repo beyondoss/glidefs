@@ -540,6 +540,25 @@ impl BlockHandler {
         needs_backfill(&probes)
     }
 
+    /// Wait for block `idx` to stop being `CLEAN` (its claimant commits or releases it), or fail the write with EIO at the deadline
+    /// (`backfill_kernel::clean_wait`, the same deadline as the slot wait). Never returns `Ok` over a block still `CLEAN`.
+    async fn wait_out_clean_block(&self, idx: usize) -> CommandResult<()> {
+        use glidefs_kernels::backfill_kernel::{clean_wait, SlotWait};
+        let start = std::time::Instant::now();
+        loop {
+            let waited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match clean_wait(self.cache.block_state(idx).is_clean(), waited_ms, self.zc_slot_wait_deadline_ms) {
+                SlotWait::Go => return Ok(()),
+                SlotWait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
+                SlotWait::TimedOut => {
+                    self.metrics.record_clean_wait_timeout();
+                    tracing::error!(block = idx, waited_ms, "write: a sibling's claim still held the block CLEAN at the wait's deadline; failing the write");
+                    return Err(CommandError::IoError);
+                }
+            }
+        }
+    }
+
     /// Backfill NOT_PRESENT blocks in a range without writing guest data.
     ///
     /// Used by trim/write_zeroes: fetch complete blocks from foyer/S3 so
@@ -561,9 +580,9 @@ impl BlockHandler {
             // with stale S3 data. Same shape as `backfill_and_write`'s
             // CLEAN-wait branch — only the gate location differs.
             //
-            // No deadline (`backfill_kernel::clean_wait`): the write never goes on past a
-            // CLEAN block and never fails because a store fetch is slow. The wait ends when
-            // the claimant commits or releases (see the PR's open item on proving that).
+            // Deadline (`backfill_kernel::clean_wait`): the write never goes on past a CLEAN
+            // block; it waits for the claimant to commit or release, and fails EIO (counted) at
+            // `ZC_SLOT_WAIT_DEADLINE_MS` rather than for as long as the claimant's store fetch hangs.
             //
             // A LIVE (merely slow) winner is also ordered by the data_file
             // WRITE lock: its commit (`write_materialized`) takes it, and our
@@ -575,13 +594,7 @@ impl BlockHandler {
             // `set_present` invalidates the winner's claim token, so its stale
             // pre-image aborts there too. See `MaterializationClaim::is_valid`.
             loop {
-                loop {
-                    use backfill_kernel::{clean_wait, Wait};
-                    match clean_wait(self.cache.block_state(idx).is_clean()) {
-                        Wait::Proceed => break,
-                        Wait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
-                    }
-                }
+                self.wait_out_clean_block(idx).await?;
                 if self.cache.is_block_present(idx) {
                     continue 'block_loop;
                 }
@@ -820,12 +833,7 @@ impl BlockHandler {
                     _ if state.is_clean() => {
                         // Another writer claimed this block but hasn't written
                         // the merged data yet. Wait for completion.
-                        loop {
-                            if !self.cache.block_state(idx).is_clean() {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_micros(50)).await;
-                        }
+                        self.wait_out_clean_block(idx).await?;
                         // State changed — re-enter the outer match to handle
                         // whatever it became (DIRTY, SYNCING, or NOT_PRESENT
                         // if flush evicted it).
@@ -2216,6 +2224,80 @@ pub(crate) mod tests {
         assert!(!cache.zc_range_slot_held(4096, 4096));
     }
 
+    /// A handler over `FailingObjectStore` whose block 0 lives only in the store, with its GETs hung and a sibling write parked inside its fetch
+    /// holding block 0 `CLEAN`. The handler's wait deadline is `deadline_ms`.
+    async fn hung_clean_claim(deadline_ms: u64) -> (Arc<BlockHandler>, Arc<WriteCache<crate::block::state::Active>>, tokio::task::JoinHandle<()>, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let s3 = Arc::new(FailingObjectStore::new());
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new(Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>, "test"));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        let handler = Arc::new(
+            BlockHandler::new(
+                Arc::clone(&cache),
+                Arc::clone(&content_store),
+                Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)) as Arc<dyn BlockCache>,
+                Arc::clone(&pack_index_cache),
+                Arc::clone(&volume_manifest),
+                1024 * 1024,
+                false,
+                Arc::new(ExportMetrics::new()),
+                Arc::new(AtomicU64::new(0f64.to_bits())),
+                Arc::new(Notify::const_new()),
+                DEFAULT_FLUSH_THRESHOLD,
+                None,
+            )
+            .with_zc_slot_wait_deadline_ms(deadline_ms),
+        );
+        handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert!(!cache.is_block_present(0), "block 0 must live only in the store");
+        s3.hang_gets.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The sibling: a sub-block write whose backfill claims block 0 and then hangs in the store's GET.
+        let sibling = {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let _ = handler.write(0, &[0xBBu8; 512], false).await;
+            })
+        };
+        let start = std::time::Instant::now();
+        while !cache.block_state(0).is_clean() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "the sibling never claimed block 0");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (handler, cache, sibling, temp_dir)
+    }
+
+    /// A zero-copy write on a block whose claimant is hung in a store fetch fails with EIO at the deadline (counted), well before the store's
+    /// 300 s request timeout, and the block is left as the claimant holds it (the write never completed over the half-filled slot).
+    /// Red under `mut_zc5_clean_wait_ignores_deadline` (the write hangs: the outer timeout fails the test).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zc_write_behind_a_hung_clean_claim_fails_eio() {
+        let (handler, cache, sibling, _t) = hung_clean_claim(300).await;
+        let start = std::time::Instant::now();
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(512, 512, false)).await.expect("the CLEAN wait ignored its deadline");
+        assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(250), "failed before the deadline");
+        assert_eq!(handler.metrics.snapshot().clean_wait_timeouts, 1);
+        assert!(cache.block_state(0).is_clean(), "the failed write must not have taken the claimant's block");
+        sibling.abort();
+    }
+
+    /// The same for a plain write (`backfill_and_write`'s CLEAN wait).
+    /// Red under `mut_zc5_clean_wait_ignores_deadline`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_behind_a_hung_clean_claim_fails_eio() {
+        let (handler, cache, sibling, _t) = hung_clean_claim(300).await;
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.write(512, &[0xCCu8; 512], false)).await.expect("the CLEAN wait ignored its deadline");
+        assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
+        assert_eq!(handler.metrics.snapshot().clean_wait_timeouts, 1);
+        assert!(cache.block_state(0).is_clean());
+        sibling.abort();
+    }
+
     /// Red under `mut_x6_shard_out_of_range`: a block past the lock array's length locks a shard of the array (and a range locks each of its shards once).
     #[tokio::test]
     async fn a_range_past_the_lock_array_locks_shards_of_the_array() {
@@ -2693,6 +2775,8 @@ pub(crate) mod tests {
     struct FailingObjectStore {
         inner: InMemory,
         fail_gets: std::sync::atomic::AtomicBool,
+        /// GETs never answer (a hung connection: the request timeout is 300 s).
+        hang_gets: std::sync::atomic::AtomicBool,
     }
 
     impl FailingObjectStore {
@@ -2700,6 +2784,7 @@ pub(crate) mod tests {
             Self {
                 inner: InMemory::new(),
                 fail_gets: std::sync::atomic::AtomicBool::new(false),
+                hang_gets: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -2739,6 +2824,9 @@ pub(crate) mod tests {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if self.hang_gets.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             if self.fail_gets.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(object_store::Error::Generic {
                     store: "FailingObjectStore",

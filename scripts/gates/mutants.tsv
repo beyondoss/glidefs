@@ -74,7 +74,6 @@ mut_drained_ignores_syncing	y	kernels	-
 mut_drop_counts_inflight_registration	y	-	GAPS:C2
 mut_drops_older_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_dv10_today	claimed	kernels	GATES-1
-mut_dv11_today	claimed	kernels	GATES-1
 mut_dv12_today	claimed	kernels	GATES-1
 mut_dv13_today	claimed	kernels	GATES-1
 mut_dv14_today	claimed	kernels	GATES-1
@@ -261,3 +260,4 @@ mut_zc1_evict_ignores_pin	y	glidefs:a_pinned_block_is_not_evicted	-
 mut_zc2_evict_retry_off_by_one	y	kernels	-
 mut_zc3_slot_wait_proceeds	y	kernels	-
 mut_zc4_slot_wait_ignores_deadline	y	kernels	-
+mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-

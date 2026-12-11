@@ -348,8 +348,6 @@ mut_any_id_failure_asks_again = []
 
 # A pack index that names the block counts as lacking it: Verus red on `backfill_kernel::needs_backfill`.
 mut_dv12_today = []
-# A wait on a CLEAN block past its budget proceeds: Verus red on `backfill_kernel::clean_wait`.
-mut_dv11_today = []
 
 # A failed ZC write keeps its CLEAN claims (today's `after_write` early return): Verus red on `claim_kernel::zc_write_fate`.
 mut_dv14_today = []
@@ -522,6 +520,8 @@ mut_zc2_evict_retry_off_by_one = []
 mut_zc3_slot_wait_proceeds = []
 # The slot wait ignores its deadline (a sibling's hung fetch holds the write and its pin for as long as it hangs): `kernels/tests/backfill_slot_wait.rs`, glidefs `block::handler::tests::a_zc_write_held_past_the_slot_deadline_fails_eio` (needs `--features ublk,test-utils`); red in Verus on `slot_wait`.
 mut_zc4_slot_wait_ignores_deadline = []
+# The wait on a CLEAN block never times out: Verus red on `backfill_kernel::clean_wait`.
+mut_zc5_clean_wait_ignores_deadline = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
