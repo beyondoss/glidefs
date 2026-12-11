@@ -3783,7 +3783,7 @@ impl ExportRouter {
                     if let Some(device) = device
                         && let Err(u) = crate::block::ublk::unregister_device(name, device).await
                     {
-                        crate::block::ublk::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
                         error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
                         msg = format!("{msg}; and taking the device down failed: {u}");
                     }
@@ -6222,6 +6222,27 @@ mod tests {
         // Only mapped exports with an export.json: not global-c (in S3 but not
         // owned here), not ghost (mapped but no export.json).
         assert_eq!(names, vec!["local-a".to_string(), "local-b".to_string()]);
+    }
+
+    /// A restart finds what the maps recorded: both device maps written by the atomic writer (`device_map::write_file`, the ublk and the
+    /// nbd manager's), with a temporary file a crashed write left beside them, recover exactly their exports.
+    #[tokio::test]
+    async fn a_restart_recovers_the_exports_the_atomic_device_maps_name() {
+        use crate::block::device_map::write_file;
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        for name in ["u-a", "u-b", "n-a"] {
+            router.save_export(&test_export_config(name)).await.unwrap();
+        }
+        write_file(&temp_dir.path().join("ublk_devices.json"), &[("u-a".to_string(), 1), ("u-b".to_string(), 2)]).unwrap();
+        write_file(&temp_dir.path().join("nbd_devices.json"), &[("n-a".to_string(), 0)]).unwrap();
+        std::fs::write(temp_dir.path().join("ublk_devices.json.1.0.tmp"), b"{\"torn").unwrap();
+
+        let local = router.discover_local_exports().await.unwrap();
+        let mut names: Vec<_> = local.configs.iter().map(|c| c.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["n-a".to_string(), "u-a".to_string(), "u-b".to_string()]);
+        assert_eq!(local.map_unreadable, 0, "an atomically written map is never unreadable");
     }
 
     #[tokio::test]
