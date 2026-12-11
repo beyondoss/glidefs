@@ -525,6 +525,17 @@ mut_zc3_slot_wait_proceeds = []
 # The slot wait ignores its deadline (a sibling's hung fetch holds the write and its pin for as long as it hangs): `kernels/tests/backfill_slot_wait.rs`, glidefs `block::handler::tests::a_zc_write_held_past_the_slot_deadline_fails_eio` (needs `--features ublk,test-utils`); red in Verus on `slot_wait`.
 mut_zc4_slot_wait_ignores_deadline = []
 
+# compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
+mut_compaction_drops_newest = []
+# A swap forgets the packs appended since the compaction read the list: Verus red on `compaction_kernel::swap_packs`; `a_swap_keeps_the_packs_appended_since`; glidefs `volume_manifest::tests::test_v4_replace_packs_cas_preserves_concurrent_appends`.
+mut_compaction_swap_drops_tail = []
+# A swap applies only to the exact list read (the liveness partner: a flush's append aborts it): Verus red on `compaction_kernel::swap_packs`; `a_swap_survives_an_append`.
+mut_compaction_swap_needs_exact_list = []
+# The superseded packs are released at the in-memory swap, before the manifest naming the result is stored: Verus red on `compaction_kernel::thm_release_follows_publish`; `the_superseded_packs_are_released_only_after_publish`.
+mut_compaction_releases_before_publish = []
+# A crash leaves the phase as it was: Verus red on `compaction_kernel::thm_a_crash_lands_idle`; `a_crash_lands_idle_from_every_phase`.
+mut_compaction_crash_keeps_phase = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

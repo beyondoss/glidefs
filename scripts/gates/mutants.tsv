@@ -268,3 +268,8 @@ mut_unlink_dir_sync_forgiven	-	glidefs:test_a_failed_directory_fsync_after_retir
 mut_checkpoint_failure_uncounted	-	glidefs:a_failed_scheduler_checkpoint_is_counted	-
 mut_nbd_shutdown_forgives_map_removal	-	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
 mut_pressure_timeout_uncounted	-	glidefs:a_pressure_flush_that_times_out_is_counted	-
+mut_compaction_crash_keeps_phase	y	kernels	-
+mut_compaction_drops_newest	y	kernels	-
+mut_compaction_releases_before_publish	y	kernels	-
+mut_compaction_swap_drops_tail	y	kernels	-
+mut_compaction_swap_needs_exact_list	y	kernels	-

@@ -336,27 +336,19 @@ impl VolumeManifest {
         old_packs: &[PackId],
         new_packs: Vec<PackId>,
     ) -> bool {
-        let Some(entry) = self.chunks.get_mut(&chunk_idx) else {
-            // Chunk vanished (concurrent remove). Abort.
+        // The kernel decides: `old_packs` must be the head of the current list (else a concurrent operation
+        // modified the chunk, or it vanished); packs appended after the snapshot stay named.
+        let Some(merged) = glidefs_kernels::compaction_kernel::swap_packs(
+            self.chunks.get(&chunk_idx).map(|e| e.packs.as_slice()),
+            old_packs,
+            &new_packs,
+        ) else {
             return false;
         };
 
-        // old_packs must be an exact prefix of the current pack list.
-        // If not, a concurrent operation modified the chunk.
-        if entry.packs.len() < old_packs.len()
-            || entry.packs[..old_packs.len()] != *old_packs
-        {
-            return false;
-        }
-
-        // Preserve any packs appended after the snapshot.
-        let tail: Vec<PackId> = entry.packs[old_packs.len()..].to_vec();
-        let mut merged = new_packs;
-        merged.extend(tail);
-
         if merged.is_empty() {
             self.chunks.remove(&chunk_idx);
-        } else {
+        } else if let Some(entry) = self.chunks.get_mut(&chunk_idx) {
             entry.packs = merged;
         }
         self.pack_epoch = PackEpoch::next();

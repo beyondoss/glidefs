@@ -21,6 +21,7 @@ use crate::block::pack::{PackId, PackIndexEntry};
 use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::block::block_map::Blake3Hash;
+use glidefs_kernels::compaction_kernel::{self as kernel, Act, Event, Phase, Trigger};
 
 use super::CacheError;
 
@@ -47,18 +48,19 @@ pub struct CompactionResult {
     pub new_pack_size: u64,
 }
 
-/// Calculate the ratio of dead (superseded) blocks across all packs for a chunk.
+/// Count the dead (superseded) entries across all packs for a chunk: `(dead, total)`.
 ///
-/// A block is "dead" if a newer pack contains an entry for the same chunk_offset.
-/// Returns the ratio (0.0 = no dead blocks, 1.0 = all dead).
-async fn dead_block_ratio(
+/// An entry is "dead" if a newer entry has the same chunk_offset
+/// (`compaction_kernel::dead_entries`). The caller compares it with the threshold
+/// (`compaction_kernel::dead_exceeds`).
+async fn dead_block_counts(
     pack_ids: &[PackId],
     pack_index_cache: &Arc<PackIndexCache>,
     content_store: &ContentStore,
     chunk_idx: u32,
-) -> Result<f32, CacheError> {
+) -> Result<(usize, usize), CacheError> {
     if pack_ids.len() < 2 {
-        return Ok(0.0);
+        return Ok((0, 0));
     }
 
     // Fetch all pack indices concurrently (cache hits resolve immediately,
@@ -82,29 +84,13 @@ async fn dead_block_ratio(
             .collect()
             .await;
 
-    // Build ownership map — highest pack_idx wins per offset (order-independent).
-    let mut total_entries = 0usize;
-    let mut owner: HashMap<u32, usize> = HashMap::new();
-
+    // Only the count of distinct offsets matters, so the order the indices arrived in does not.
+    let mut offsets: Vec<u32> = Vec::new();
     for result in results {
-        let (pack_idx, entries) = result?;
-        total_entries += entries.len();
-        for entry in entries.iter() {
-            owner
-                .entry(entry.chunk_offset)
-                .and_modify(|existing| *existing = (*existing).max(pack_idx))
-                .or_insert(pack_idx);
-        }
+        let (_, entries) = result?;
+        offsets.extend(entries.iter().map(|e| e.chunk_offset));
     }
-
-    if total_entries == 0 {
-        return Ok(0.0);
-    }
-
-    // Dead entries = total - unique offsets (each unique offset has one live owner)
-    let live = owner.len();
-    let dead = total_entries - live;
-    Ok(dead as f32 / total_entries as f32)
+    Ok((kernel::dead_entries(&offsets), offsets.len()))
 }
 
 /// Compact a single chunk: merge N delta packs into 1 base pack.
@@ -170,32 +156,32 @@ pub async fn compact_chunk(
         entries
     };
 
-    // 2. Build merged block map: newest entry wins per chunk_offset.
-    // pack_ids are ordered oldest-to-newest, so we iterate forward and overwrite.
-    let mut merged: HashMap<u32, (PackId, Blake3Hash, u32, u32)> = HashMap::new();
+    // 2. Merge: newest entry wins per chunk_offset (`compaction_kernel::plan`).
+    // pack_ids are ordered oldest-to-newest, so a later entry is a newer one.
+    let mut flat: Vec<(PackId, &PackIndexEntry)> = Vec::new();
     for (pid, entries) in &all_entries {
-        for entry in entries.iter() {
-            merged.insert(
-                entry.chunk_offset,
-                (*pid, entry.hash, entry.offset, entry.comp_length),
-            );
-        }
+        flat.extend(entries.iter().map(|e| (*pid, e)));
     }
+    let offsets: Vec<u32> = flat.iter().map(|(_, e)| e.chunk_offset).collect();
+    let comp_lengths: Vec<u32> = flat.iter().map(|(_, e)| e.comp_length).collect();
+    let merge_plan = kernel::plan(&offsets, &comp_lengths);
 
-    if merged.is_empty() {
+    if merge_plan.live() == 0 {
         // Edge case: all packs were empty. Remove them from the manifest
         // without uploading an empty pack to S3.
-        {
-            let mut vm = volume_manifest.write();
-            if !vm.replace_packs_cas(chunk_idx, pack_ids, vec![]) {
-                warn!(
-                    chunk_idx,
-                    "compaction aborted: pack list changed during compaction (empty merge)"
-                );
-                return Err(CacheError::Io(std::io::Error::other(
-                    "compaction aborted: concurrent manifest modification",
-                )));
-            }
+        let (phase, _) = kernel::step(Phase::Idle, Event::Upload { ok: true });
+        let applied = volume_manifest
+            .write()
+            .replace_packs_cas(chunk_idx, pack_ids, vec![]);
+        let (_, act) = kernel::step(phase, Event::Swap { applied });
+        if act == Act::Abandon {
+            warn!(
+                chunk_idx,
+                "compaction aborted: pack list changed during compaction (empty merge)"
+            );
+            return Err(CacheError::Io(std::io::Error::other(
+                "compaction aborted: concurrent manifest modification",
+            )));
         }
 
         return Ok(CompactionResult {
@@ -210,17 +196,21 @@ pub async fn compact_chunk(
     // 3. Fetch compressed block data from source packs.
     // Partition: zero tombstones (comp_length == 0) go directly into the output
     // without an S3 fetch. Non-zero blocks use concurrent range-reads.
-    let mut zero_tombstones: Vec<(Blake3Hash, u32, Bytes)> = Vec::new();
-    let mut blocks_to_fetch: Vec<(u32, PackId, Blake3Hash, u32, u32)> = Vec::new();
-    for (chunk_offset, (pid, hash, pack_offset, comp_length)) in merged {
-        if comp_length == 0 {
-            zero_tombstones.push((hash, chunk_offset, Bytes::new()));
-        } else {
-            blocks_to_fetch.push((chunk_offset, pid, hash, pack_offset, comp_length));
-        }
-    }
+    let zero_tombstones: Vec<(Blake3Hash, u32, Bytes)> = merge_plan
+        .tombstones
+        .iter()
+        .map(|&i| (flat[i].1.hash, flat[i].1.chunk_offset, Bytes::new()))
+        .collect();
+    let blocks_to_fetch: Vec<(u32, PackId, Blake3Hash, u32, u32)> = merge_plan
+        .fetches
+        .iter()
+        .map(|&i| {
+            let (pid, e) = flat[i];
+            (e.chunk_offset, pid, e.hash, e.offset, e.comp_length)
+        })
+        .collect();
 
-    let live_block_count = blocks_to_fetch.len() + zero_tombstones.len();
+    let live_block_count = merge_plan.live();
 
     // S3-first fetch: S3 range-reads return already-compressed data (zero-copy).
     // The clean cache stores uncompressed blocks, so hits would require LZ4
@@ -248,7 +238,7 @@ pub async fn compact_chunk(
                             chunk_idx, pid, pack_offset, e
                         )))?;
                     let actual_hash = crate::block::block_map::blake3_128(&decompressed);
-                    if actual_hash != hash {
+                    if !kernel::hash_matches(&actual_hash.0, &hash.0) {
                         return Err(CacheError::HashMismatch {
                             expected: format!("{:?}", hash),
                             actual: format!("{:?}", actual_hash),
@@ -277,11 +267,28 @@ pub async fn compact_chunk(
     // where chunk_offset is assigned (the FS writer, i.e. EROFS) or via an opt-in
     // pack-writer change that decouples data order from index order. For
     // writable/non-EROFS volumes, the runtime precise warm is the cold-read lever.
+    // The result is uploaded only with every live block (`compaction_kernel::may_upload`).
+    if !kernel::may_upload(live_block_count, blocks_for_pack.len()) {
+        return Err(CacheError::Io(std::io::Error::other(format!(
+            "compaction aborted: chunk {chunk_idx} assembled {} of {live_block_count} live blocks",
+            blocks_for_pack.len()
+        ))));
+    }
     blocks_for_pack.sort_by_key(|&(_, co, _)| co);
     let base_pack_id = crate::block::pack::content_pack_id(&blocks_for_pack);
-    let (base_pack_id, index_entries) = content_store
+    let uploaded = content_store
         .stream_chunk_pack(chunk_idx, base_pack_id, blocks_for_pack, blocks_per_chunk, owner)
-        .await?;
+        .await;
+    let (phase, act) = kernel::step(Phase::Idle, Event::Upload { ok: uploaded.is_ok() });
+    let (base_pack_id, index_entries) = match (act, uploaded) {
+        (Act::Swap, Ok(done)) => done,
+        (_, Err(e)) => return Err(e.into()),
+        (act, Ok(_)) => {
+            return Err(CacheError::Io(std::io::Error::other(format!(
+                "compaction: chunk {chunk_idx} uploaded but the kernel said {act:?}"
+            ))));
+        }
+    };
 
     // Derive pack size from index entries (for logging/stats only).
     let pack_size: u64 = index_entries
@@ -293,9 +300,14 @@ pub async fn compact_chunk(
         + (crate::block::pack::TRAILER_SIZE as u64);
 
     // 5. Update manifest: replace N packs with 1, preserving concurrent appends
+    // The result is named in memory only; the stored manifest names it once the caller syncs it (`compaction_kernel::Phase::Published`), and
+    // the old packs stay named there until then.
     {
-        let mut vm = volume_manifest.write();
-        if !vm.replace_packs_cas(chunk_idx, pack_ids, vec![base_pack_id]) {
+        let applied = volume_manifest
+            .write()
+            .replace_packs_cas(chunk_idx, pack_ids, vec![base_pack_id]);
+        let (_, act) = kernel::step(phase, Event::Swap { applied });
+        if act == Act::Abandon {
             warn!(
                 chunk_idx,
                 "compaction aborted: pack list changed during compaction"
@@ -353,39 +365,43 @@ pub async fn compact_if_needed(
         let mut compact = Vec::new();
         let mut candidates = Vec::new();
         for (&idx, entry) in &vm.chunks {
-            if entry.packs.len() > threshold {
-                // Pack-count cap: unconditional greedy fallback, independent of
-                // cooldown — a still-hot chunk that piles up packs is still
-                // bounded.
-                compact.push((idx, entry.packs.clone()));
-            } else if entry.packs.len() >= 2 {
-                // Dead-ratio candidate. Cooldown gate (F2FS-style age deferral):
-                // when enabled, defer evaluating a chunk for dead-ratio
-                // compaction until it has been idle (unwritten) for `cooldown`
-                // flush cycles. Skipping here also avoids the candidate's
-                // pack-index fetches in `dead_block_ratio`. A chunk absent from
-                // the age map is treated as age 0 (just written) → deferred.
-                let age_ok = cooldown == 0
-                    || chunk_idle_age.get(&idx).copied().unwrap_or(0) >= cooldown;
-                if age_ok {
-                    candidates.push((idx, entry.packs.clone()));
-                }
+            // Pack-count cap: unconditional greedy fallback, independent of
+            // cooldown — a still-hot chunk that piles up packs is still
+            // bounded. Otherwise a dead-ratio candidate behind the cooldown gate
+            // (F2FS-style age deferral): when enabled, evaluating a chunk is
+            // deferred until it has been idle (unwritten) for `cooldown` flush
+            // cycles. Skipping here also avoids the candidate's pack-index
+            // fetches in `dead_block_counts`. A chunk absent from the age map is
+            // treated as age 0 (just written) → deferred.
+            match kernel::trigger(
+                entry.packs.len(),
+                threshold,
+                cooldown,
+                chunk_idle_age.get(&idx).copied().unwrap_or(0),
+            ) {
+                Trigger::Compact => compact.push((idx, entry.packs.clone())),
+                Trigger::EvalDeadRatio => candidates.push((idx, entry.packs.clone())),
+                Trigger::Skip => {}
             }
         }
         (compact, candidates)
     };
 
+    // The threshold, in millionths of the entries (the kernel's unit).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let threshold_ppm = (dead_ratio_threshold * 1_000_000.0).round().clamp(0.0, u32::MAX as f32) as u32;
+
     // Evaluate dead-block ratio for candidates concurrently.
     {
         use futures::stream::{self, StreamExt};
 
-        let ratio_results: Vec<(u32, Vec<PackId>, Result<f32, CacheError>)> =
+        let ratio_results: Vec<(u32, Vec<PackId>, Result<(usize, usize), CacheError>)> =
             stream::iter(ratio_candidates)
                 .map(|(chunk_idx, pack_ids)| {
                     let cs = &content_store;
                     let pic = &pack_index_cache;
                     async move {
-                        let result = dead_block_ratio(&pack_ids, pic, cs, chunk_idx).await;
+                        let result = dead_block_counts(&pack_ids, pic, cs, chunk_idx).await;
                         (chunk_idx, pack_ids, result)
                     }
                 })
@@ -395,11 +411,11 @@ pub async fn compact_if_needed(
 
         for (chunk_idx, pack_ids, result) in ratio_results {
             match result {
-                Ok(ratio) if ratio > dead_ratio_threshold => {
+                Ok((dead, total)) if kernel::dead_exceeds(dead, total, threshold_ppm) => {
                     debug!(
                         chunk_idx,
                         packs = pack_ids.len(),
-                        dead_ratio = format!("{:.1}%", ratio * 100.0),
+                        dead_ratio = format!("{:.1}%", dead as f32 / total as f32 * 100.0),
                         "dead-block ratio exceeds threshold"
                     );
                     chunks_to_compact.push((chunk_idx, pack_ids));

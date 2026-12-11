@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use rand::Rng;
 use tokio::sync::{Notify, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
@@ -415,6 +415,19 @@ pub async fn flush_scheduler(
                                             }
                                         }
                                     }
+                                }
+                                // Every compacted chunk is `Swapped` (named in memory only): its superseded packs are released
+                                // to the collector once the stored manifest names the result, and not before
+                                // (`compaction_kernel::Act::ReleaseOld`).
+                                let (_, act) = glidefs_kernels::compaction_kernel::step(
+                                    glidefs_kernels::compaction_kernel::Phase::Swapped,
+                                    glidefs_kernels::compaction_kernel::Event::Publish { ok: last_err.is_none() },
+                                );
+                                if act == glidefs_kernels::compaction_kernel::Act::ReleaseOld {
+                                    debug!(
+                                        chunks = compaction_results.len(),
+                                        "compaction published: superseded packs are unreferenced, left for GC"
+                                    );
                                 }
                                 if let Some(e) = last_err {
                                     warn!(
