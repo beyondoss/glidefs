@@ -748,6 +748,9 @@ async fn serve_with_router_inner(
         }
     };
 
+    // Aborts spawned by dropped multipart uploads: bounded wait; any left are counted and logged.
+    crate::block::pack::drain_drop_aborts(std::time::Duration::from_secs(10)).await;
+
     info!("Shutdown complete");
     if let Some(reason) = not_served {
         return Err(anyhow::anyhow!("handoff failed and the daemon is not serving its devices: {reason}"));
