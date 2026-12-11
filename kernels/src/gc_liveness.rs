@@ -37,7 +37,7 @@
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
 //! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
 #[cfg(verus_only)]
@@ -284,6 +284,47 @@ pub proof fn lemma_a_claiming_pass_takes_the_lease(to_claim: nat)
 pub proof fn thm_a_pass_with_nothing_to_claim_takes_no_lease(dry_run: bool)
     ensures
         !lease_needed_spec(dry_run, 0),
+{
+}
+
+/// Whether a collector deletes the `{prefix}/gc.lease` it found: only a LONE lease (the prefix holds nothing else: no export definition,
+/// manifest, pack, marker or claim), and only its own (taken this pass) or an expired one (older than the grace). The lease is only a
+/// token counter, so deleting a lone one loses nothing; and a create writes the definition (or any object) before the prefix is a volume's,
+/// so a prefix a create has begun is never lone. A lone lease left behind is a prefix no purge or pass would ever remove (a leak).
+pub open spec fn lone_lease_reapable_spec(lone: bool, own: bool, expired: bool) -> bool {
+    (lone || cfg!(feature = "mut_reap_not_lone")) && (own || expired || cfg!(feature = "mut_reap_unexpired"))
+        && !cfg!(feature = "mut_lone_lease_kept")
+}
+
+pub fn lone_lease_reapable(lone: bool, own: bool, expired: bool) -> (r: bool)
+    ensures
+        r == lone_lease_reapable_spec(lone, own, expired),
+{
+    (lone || cfg!(feature = "mut_reap_not_lone")) && (own || expired || cfg!(feature = "mut_reap_unexpired"))
+        && !cfg!(feature = "mut_lone_lease_kept")
+}
+
+/// The refusal: a prefix that holds anything besides its lease keeps it (a create's first object, a live volume's definition).
+pub proof fn thm_a_prefix_with_other_objects_keeps_its_lease(own: bool, expired: bool)
+    ensures
+        !lone_lease_reapable_spec(false, own, expired),
+{
+}
+
+/// The refusal: another collector's unexpired lease is kept.
+pub proof fn thm_an_unexpired_foreign_lease_is_kept(lone: bool)
+    ensures
+        !lone_lease_reapable_spec(lone, false, false),
+{
+}
+
+/// Liveness partner: a lone lease is reaped at once when it is the pass's own (the purge raced the pass) and once it expires otherwise,
+/// so no lone lease outlives the grace.
+pub proof fn lemma_a_lone_own_or_expired_lease_is_reaped(own: bool, expired: bool)
+    requires
+        own || expired,
+    ensures
+        lone_lease_reapable_spec(true, own, expired),
 {
 }
 

@@ -181,6 +181,7 @@ failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found
 failloud	glidefs/src/cli/gc.rs	markers_block	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: Some((data, _)) => VolumeManifest::deserialize(&data).ok().map(|vm| (v
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
 failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
+failloud	glidefs/src/cli/gc.rs	settle_lease	log_only	1	ok	-	visible: error log plus metric GcStats.leases_unreaped (printed in the gc report); the lone lease stays and the next pass retries
 failloud	glidefs/src/cli/gc.rs	reconcile_layers	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = object_store.delete(&claim_path).await;
 failloud	glidefs/src/cli/gc.rs	reconcile_layers	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = store.delete(&claim_path).await;

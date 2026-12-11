@@ -187,6 +187,12 @@ struct GcStats {
     markers_undeleted: usize,
     /// Own claims that could not be written (the pass releases instead of deleting).
     claims_failed: usize,
+    /// Collector leases taken (one per pass that claims a pack).
+    leases_taken: usize,
+    /// Lone `gc.lease` objects deleted (a prefix its purge emptied; a pass's own, or an expired one an older version left).
+    leases_reaped: usize,
+    /// Lone leases that could not be listed or deleted: logged at error, retried next pass.
+    leases_unreaped: usize,
     live_packs: usize,
     known_packs: usize,
     dead_found: usize,
@@ -217,6 +223,9 @@ impl GcStats {
         self.markers_unreadable += other.markers_unreadable;
         self.markers_undeleted += other.markers_undeleted;
         self.claims_failed += other.claims_failed;
+        self.leases_taken += other.leases_taken;
+        self.leases_reaped += other.leases_reaped;
+        self.leases_unreaped += other.leases_unreaped;
         self.live_packs += other.live_packs;
         self.known_packs += other.known_packs;
         self.dead_found += other.dead_found;
@@ -322,6 +331,8 @@ pub async fn run_gc(
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers unreadable:      {}", stats.markers_unreadable);
     println!("Markers undeleted:       {}", stats.markers_undeleted);
+    println!("Leases reaped:           {}", stats.leases_reaped);
+    println!("Leases unreaped:         {}", stats.leases_unreaped);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Live packs:              {}", stats.live_packs);
     println!("Snapshots checked:       {}", stats.snapshots_checked);
@@ -1177,12 +1188,19 @@ async fn reconcile_chunk_packs(
             info!(chunk_idx, pack_id, "would delete orphaned pack (dry-run)");
         }
         stats.packs_deleted += to_claim.len();
+        if packs.is_empty() && marked_packs.is_empty() {
+            settle_lease(content_store, false, grace_period, true, &mut stats).await;
+        }
         stats.prefixes_scanned += 1;
         return Ok((delta, stats));
     }
 
     // The lease is taken only to claim (`gc_liveness::lease_needed`): its CREATE would resurrect a prefix a purge removed since the listing.
-    let token = if gc_liveness::lease_needed(dry_run, to_claim.len()) { acquire_lease(content_store.object_store(), &lease_key).await? } else { 0 };
+    let leased = gc_liveness::lease_needed(dry_run, to_claim.len());
+    let token = if leased { acquire_lease(content_store.object_store(), &lease_key).await? } else { 0 };
+    if leased {
+        stats.leases_taken += 1;
+    }
 
     // Claim every chosen pack, then list its markers (removing those whose holder cannot publish): from here a writer that finds the
     // pack stored sees the claim and retries.
@@ -1250,8 +1268,55 @@ async fn reconcile_chunk_packs(
         }
     }
 
+    // A prefix its purge emptied after the listing leaves only our lease; a prefix with no chunk objects may hold one an older version left.
+    if leased || (packs.is_empty() && marked_packs.is_empty()) {
+        settle_lease(content_store, leased, grace_period, false, &mut stats).await;
+    }
     stats.prefixes_scanned += 1;
     Ok((delta, stats))
+}
+
+/// Delete the prefix's `gc.lease` when it is all the prefix holds (`gc_liveness::lone_lease_reapable`): `own` = taken by this pass,
+/// else it must be older than `grace`. The prefix is listed AFTER the lease was taken and the claims made: a create writes the export
+/// definition (or another object) before anything else, so a prefix a create has begun lists more than the lease and is kept. A failed
+/// list or delete is counted (`leases_unreaped`) and logged at error; the next pass retries. `dry_run` only counts what it would reap.
+async fn settle_lease(content_store: &ContentStore, own: bool, grace: Duration, dry_run: bool, stats: &mut GcStats) {
+    let base = content_store.base_path().to_string();
+    let lease = ObjectPath::from(format!("{base}/gc.lease"));
+    let prefix = ObjectPath::from(base.clone());
+    let mut list = content_store.object_store().list(Some(&prefix));
+    let first = list.next().await;
+    let second = if first.is_some() { list.next().await } else { None };
+    drop(list);
+    let (expected_lone, expired) = match (first, second) {
+        (Some(Ok(m)), None) if m.location == lease => {
+            let age = Utc::now().signed_duration_since(m.last_modified).to_std().unwrap_or(Duration::ZERO);
+            (true, age >= grace)
+        }
+        (Some(Err(e)), _) | (_, Some(Err(e))) => {
+            stats.leases_unreaped += 1;
+            tracing::error!(prefix = %base, error = %e, "could not list a prefix to settle its collector lease");
+            return;
+        }
+        _ => (false, false),
+    };
+    if !gc_liveness::lone_lease_reapable(expected_lone, own, expired) {
+        return;
+    }
+    if dry_run {
+        stats.leases_reaped += 1;
+        return;
+    }
+    match content_store.object_store().delete(&lease).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+            stats.leases_reaped += 1;
+            info!(prefix = %base, own, "deleted a lone collector lease");
+        }
+        Err(e) => {
+            stats.leases_unreaped += 1;
+            tracing::error!(prefix = %base, error = %e, "could not delete a lone collector lease");
+        }
+    }
 }
 
 /// Scan every snapshot, then every manifest, in the order the kernel gives; set the flags of the packs each names. Returns
@@ -1588,6 +1653,15 @@ impl GcTestReport {
     /// Packs kept because their marker listing errored.
     pub fn markers_unreadable(&self) -> usize {
         self.stats.markers_unreadable
+    }
+    pub fn leases_taken(&self) -> usize {
+        self.stats.leases_taken
+    }
+    pub fn leases_reaped(&self) -> usize {
+        self.stats.leases_reaped
+    }
+    pub fn leases_unreaped(&self) -> usize {
+        self.stats.leases_unreaped
     }
     /// Markers kept because their volume's definition could not be read (not a 404).
     pub fn markers_unknown(&self) -> usize {
@@ -2928,25 +3002,71 @@ mod tests {
         assert!(!claim_removable(2, 1, false));
     }
 
-    /// A prefix the pass listed and a purge then removed (an instance deleted during the pass) has nothing to claim: the pass must not take
-    /// its lease, whose CREATE would leave `{prefix}/gc.lease` alone in the bucket for good (919 such prefixes after a 90,000-create churn).
-    /// A prefix with an unnamed pack still takes it. Red under `mut_lease_always`.
+    /// A prefix the pass listed and a purge then removed (an instance deleted during the pass) has nothing to claim: the pass takes no lease
+    /// (its CREATE would leave `{prefix}/gc.lease` alone in the bucket: 919 such prefixes after a 90,000-create churn). Red under
+    /// `mut_lease_always`.
     #[tokio::test]
     async fn test_a_prefix_with_nothing_to_claim_gets_no_lease() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gone = ContentStore::new(Arc::clone(&s3), "test/exports/gone");
         let mut state = GcState::default();
-        reconcile_prefix_for_test(&gone, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        let report = reconcile_prefix_for_test(&gone, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.leases_taken(), 0, "a pass over a purged prefix took a lease");
         let left: Vec<_> = s3.list(None).map(|m| m.unwrap().location.to_string()).collect().await;
         assert!(left.is_empty(), "a pass over a purged prefix resurrected it: {left:?}");
+    }
 
-        // A prefix with an unnamed pack: the pass claims, so it holds the lease, and reclaims the pack.
+    /// The residual: a pass that claims every pack of a volume whose purge is under way leaves only its own lease; it deletes it (counted),
+    /// and keeps it beside a live definition. Red under `mut_lone_lease_kept` and `mut_reap_not_lone`.
+    #[tokio::test]
+    async fn test_a_lone_lease_a_pass_took_is_deleted_and_never_beside_other_objects() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
         let mut state = GcState::default();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!(report.packs_deleted(), 1);
-        assert!(s3.get(&ObjectPath::from("test/exports/vm1/gc.lease")).await.is_ok(), "a claiming pass takes the lease");
+        assert_eq!((report.packs_deleted(), report.leases_taken(), report.leases_reaped(), report.leases_unreaped()), (1, 1, 1, 0));
+        let left: Vec<_> = s3.list(None).map(|m| m.unwrap().location.to_string()).collect().await;
+        assert!(left.is_empty(), "the pass left its lease alone in the prefix: {left:?}");
+
+        // A prefix that holds a definition keeps the lease its pass took.
+        let live = ContentStore::new(Arc::clone(&s3), "test/exports/vm2");
+        s3.put(&ObjectPath::from("test/exports/vm2/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
+        live.stream_chunk_pack(0, 8, one_block_pack(4), 4096, &owner("gone-writer", 1)).await.unwrap();
+        let report = reconcile_prefix_for_test(&live, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.leases_taken(), 1);
+        assert_eq!(report.leases_reaped(), 0, "a lease beside export.json is kept");
+        assert!(s3.get(&ObjectPath::from("test/exports/vm2/gc.lease")).await.is_ok());
+        assert!(s3.get(&ObjectPath::from("test/exports/vm2/export.json")).await.is_ok());
+    }
+
+    /// A lone lease an older version left is reaped once it is older than the grace, not before, and never when a create has written its
+    /// first object. Red under `mut_lone_lease_kept`, `mut_reap_unexpired` and `mut_reap_not_lone`.
+    #[tokio::test]
+    async fn test_a_lone_lease_left_by_an_older_version_is_reaped_after_the_grace() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let lease = ObjectPath::from("test/exports/old/gc.lease");
+        s3.put(&lease, object_store::PutPayload::from_static(b"1")).await.unwrap();
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/old");
+        let mut state = GcState::default();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        assert_eq!(report.leases_reaped(), 0, "not yet expired: a foreign lease is kept");
+        assert!(s3.get(&lease).await.is_ok());
+        let dry = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, true).await.unwrap();
+        assert_eq!(dry.leases_reaped(), 1, "dry run counts it");
+        assert!(s3.get(&lease).await.is_ok(), "dry run deletes nothing");
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!((report.leases_reaped(), report.leases_unreaped()), (1, 0));
+        assert!(s3.get(&lease).await.is_err(), "the expired lone lease is deleted");
+
+        // A create's first object (export.json) is in the prefix: the old lease stays.
+        let busy = ObjectPath::from("test/exports/busy/gc.lease");
+        s3.put(&busy, object_store::PutPayload::from_static(b"1")).await.unwrap();
+        s3.put(&ObjectPath::from("test/exports/busy/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/busy");
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.leases_reaped(), 0);
+        assert!(s3.get(&busy).await.is_ok(), "a prefix a create is writing keeps its lease");
     }
 
     /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; red under `mut_never_claims`.

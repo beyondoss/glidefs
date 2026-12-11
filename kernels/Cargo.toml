@@ -222,6 +222,10 @@ mut_sweep_ignores_age = []
 mut_never_claims = []
 # A pass takes the prefix's collector lease although it has nothing to claim: the lease's CREATE resurrects a purged prefix (glidefs `test_a_prefix_with_nothing_to_claim_gets_no_lease`).
 mut_lease_always = []
+# The lone-lease reaper (`lone_lease_reapable`): deletes a lease beside other objects / another collector's unexpired lease / never deletes a lone lease. glidefs `test_a_lone_lease_*`.
+mut_reap_not_lone = []
+mut_reap_unexpired = []
+mut_lone_lease_kept = []
 # Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
 mut_g2_today = []
 # A fork commits without re-reading its source.
