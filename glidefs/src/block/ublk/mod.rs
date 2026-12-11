@@ -31,7 +31,7 @@ use worker_pool::WorkerPool;
 
 use crate::block::handler::BlockHandler;
 pub use device::KernelFeatures;
-pub use device_map::Flush;
+pub use device_map::{Flush, WriteError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -255,16 +255,16 @@ impl UblkServer {
     ///
     /// Returns `{export_name → dev_id}`. Stale entries are harmless —
     /// the kernel rejects duplicate IDs and we fall back to auto-assign.
-    fn load_persisted_indices(&self) -> HashMap<String, i32> {
+    fn load_persisted_indices(&self) -> anyhow::Result<HashMap<String, i32>> {
         let Some(ref cache_dir) = self.cache_dir else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
         let path = cache_dir.join(DEVICE_MAP_FILE);
-        let map = device_map::load(&path);
+        let map = device_map::load(&path).map_err(|e| anyhow::anyhow!("{}: unusable and not set aside: {e}", path.display()))?;
         for (name, dev_id) in &map {
             tracing::debug!(export = %name, dev_id, "loaded persisted ublk device id");
         }
-        map
+        Ok(map)
     }
 
     /// Record the current device mapping for the writer (`device_map`); no I/O. Await [`Self::flush`] with the mutex dropped to know it
@@ -313,7 +313,7 @@ impl UblkServer {
             );
         }
         if self.startup_ids.is_none() {
-            self.startup_ids = Some(self.load_persisted_indices());
+            self.startup_ids = Some(self.load_persisted_indices()?);
         }
         let preferred_id = self.startup_ids.as_ref().and_then(|m| m.get(export_name).copied());
         let preferred_node = self.preferred_node();

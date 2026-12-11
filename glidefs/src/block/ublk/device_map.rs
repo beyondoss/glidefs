@@ -16,8 +16,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
+use glidefs_kernels::attempts::{Next, Site, next_try};
 use glidefs_kernels::device_map_kernel::{Load, load_verdict, needs_write, written_after};
 
+/// Changes the writer gave up on after its bounded retries (`glidefs_ublk_device_map_give_ups_total`): every flush waiting on them got an error.
+pub static GIVE_UPS: AtomicU64 = AtomicU64::new(0);
 /// Writes of the map that failed (each is retried with backoff; `glidefs_ublk_device_map_write_failures_total`).
 pub static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Startup files that existed and could not be used, set aside (`glidefs_ublk_device_map_quarantined_total`).
@@ -27,24 +30,47 @@ pub static QUARANTINED: AtomicU64 = AtomicU64::new(0);
 /// or parsed is set aside as `<name>.corrupt` (so the next write cannot destroy the evidence), counted and logged at error, and the ids are
 /// re-derived: the map only states a preferred id, and the kernel assigns one when it is absent or taken, so the exports come up with new
 /// `/dev/ublkbN` numbers and nothing else is lost.
-pub(super) fn load(path: &Path) -> HashMap<String, i32> {
+pub(super) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
+    remove_stray_tmps(path);
     let (absent, parsed) = match std::fs::read_to_string(path) {
         Ok(data) => (false, serde_json::from_str::<HashMap<String, i32>>(&data).map_err(|e| e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, Err(e.to_string())),
         Err(e) => (false, Err(e.to_string())),
     };
     match load_verdict(absent, parsed.is_ok()) {
-        Load::Fresh => HashMap::new(),
-        Load::Use => parsed.unwrap_or_default(),
+        Load::Fresh => Ok(HashMap::new()),
+        Load::Use => Ok(parsed.unwrap_or_default()),
         Load::Quarantine => {
             QUARANTINED.fetch_add(1, Ordering::Relaxed);
-            let aside = path.with_file_name(format!("{}.corrupt", path.file_name().and_then(|n| n.to_str()).unwrap_or("ublk_devices.json")));
-            let moved = std::fs::rename(path, &aside);
-            tracing::error!(
-                path = %path.display(), aside = %aside.display(), error = %parsed.err().unwrap_or_default(), set_aside = moved.is_ok(),
-                "ublk device map unusable: set aside; exports take new device ids"
-            );
-            HashMap::new()
+            let aside = path.with_file_name(format!("{}.corrupt", file_name(path)));
+            let why = parsed.err().unwrap_or_default();
+            // The evidence must survive: when it cannot be set aside the startup fails (the next write would destroy it).
+            std::fs::rename(path, &aside).inspect_err(|e| {
+                tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, rename_error = %e, "ublk device map unusable and could not be set aside: refusing to start over it");
+            })?;
+            tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, "ublk device map unusable: set aside; exports take new device ids");
+            Ok(HashMap::new())
+        }
+    }
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("ublk_devices.json")
+}
+
+/// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind; no writer of the previous run is alive.
+fn remove_stray_tmps(path: &Path) {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let prefix = format!("{}.", file_name(path));
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name();
+        let n = n.to_string_lossy();
+        if n.starts_with(&prefix) && n.ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
         }
     }
 }
@@ -61,23 +87,47 @@ pub(super) struct DeviceMap {
     path: Option<PathBuf>,
     write: WriteFn,
     latest: parking_lot::Mutex<Snapshot>,
-    written: watch::Sender<u64>,
+    state: watch::Sender<State>,
     dirty: Arc<Notify>,
     writer: std::sync::Once,
 }
 
+/// What the writer has settled: changes up to `written` are on disk; changes up to `failed` (past `written`) were given up on.
+#[derive(Clone)]
+struct State {
+    written: u64,
+    failed: u64,
+    error: Arc<str>,
+}
+
+/// The map could not be written: the change the caller waited on is not on disk.
+#[derive(Debug, Clone)]
+pub struct WriteError(Arc<str>);
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ublk device map not written: {}", self.0)
+    }
+}
+
+impl std::error::Error for WriteError {}
+
 /// What a caller awaits, with the mutex dropped, to know its change is in the file.
 pub struct Flush {
-    written: Option<watch::Receiver<u64>>,
+    state: Option<watch::Receiver<State>>,
     rev: u64,
 }
 
 impl Flush {
-    pub async fn wait(mut self) {
-        if let Some(rx) = self.written.as_mut() {
-            let rev = self.rev;
-            let _ = rx.wait_for(|w| glidefs_kernels::device_map_kernel::covered(*w, rev)).await;
-        }
+    /// Resolves `Ok` once a write covering the change landed, `Err` once the writer gave up on it (bounded retries).
+    pub async fn wait(mut self) -> Result<(), WriteError> {
+        let Some(rx) = self.state.as_mut() else { return Ok(()) };
+        let rev = self.rev;
+        let st = rx
+            .wait_for(|s| glidefs_kernels::device_map_kernel::covered(s.written, rev) || s.failed >= rev)
+            .await
+            .map_err(|_| WriteError("the writer ended".into()))?;
+        if glidefs_kernels::device_map_kernel::covered(st.written, rev) { Ok(()) } else { Err(WriteError(Arc::clone(&st.error))) }
     }
 }
 
@@ -92,7 +142,7 @@ impl DeviceMap {
             path,
             write,
             latest: parking_lot::Mutex::new(Snapshot { rev: 0, ids: Vec::new() }),
-            written: watch::channel(0).0,
+            state: watch::channel(State { written: 0, failed: 0, error: Arc::from("") }).0,
             dirty: Arc::new(Notify::new()),
             writer: std::sync::Once::new(),
         })
@@ -101,15 +151,15 @@ impl DeviceMap {
     /// A handle on everything recorded so far.
     pub(super) fn flush(self: &Arc<Self>) -> Flush {
         match self.path {
-            Some(_) => Flush { written: Some(self.written.subscribe()), rev: self.latest.lock().rev },
-            None => Flush { written: None, rev: 0 },
+            Some(_) => Flush { state: Some(self.state.subscribe()), rev: self.latest.lock().rev },
+            None => Flush { state: None, rev: 0 },
         }
     }
 
     /// Record the map's new content. Cheap: no I/O. Returns what to await for it to be written.
     pub(super) fn record(self: &Arc<Self>, ids: Vec<(String, i32)>) -> Flush {
         let Some(path) = self.path.clone() else {
-            return Flush { written: None, rev: 0 };
+            return Flush { state: None, rev: 0 };
         };
         let rev = {
             let mut l = self.latest.lock();
@@ -123,15 +173,22 @@ impl DeviceMap {
                     rt.spawn(write_loop(Arc::downgrade(self), Arc::clone(&self.dirty), path, Arc::clone(&self.write)));
                 });
                 self.dirty.notify_one();
-                Flush { written: Some(self.written.subscribe()), rev }
+                Flush { state: Some(self.state.subscribe()), rev }
             }
-            // No runtime (a synchronous caller): write now, as before.
+            // No runtime (a synchronous caller): one try, and the flush says how it went (no writer task to retry it).
             Err(_) => {
                 let ids = self.latest.lock().ids.clone();
-                if let Err(e) = (self.write)(&path, &ids) {
-                    note_failure(&path, &e); // no writer task to retry: the next change rewrites the whole map
+                match (self.write)(&path, &ids) {
+                    Ok(()) => self.state.send_modify(|s| s.written = written_after(s.written, rev, true)),
+                    Err(e) => {
+                        note_failure(&path, &e);
+                        self.state.send_modify(|s| {
+                            s.failed = s.failed.max(rev);
+                            s.error = Arc::from(e.to_string());
+                        });
+                    }
                 }
-                Flush { written: None, rev }
+                Flush { state: Some(self.state.subscribe()), rev }
             }
         }
     }
@@ -153,8 +210,9 @@ fn note_failure(path: &Path, e: &std::io::Error) {
 fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<()> {
     let map: HashMap<&str, i32> = ids.iter().map(|(n, d)| (n.as_str(), *d)).collect();
     let json = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("ublk_devices.json");
-    let tmp = path.with_file_name(format!("{name}.tmp"));
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    // Unique per writer and per write, so two writers on one cache dir never share a temporary file.
+    let tmp = path.with_file_name(format!("{}.{}.{}.tmp", file_name(path), std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
     let put = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&json)?;
@@ -174,6 +232,9 @@ fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<()> {
 
 async fn write_loop(map: std::sync::Weak<DeviceMap>, dirty: Arc<Notify>, path: PathBuf, write: WriteFn) {
     let mut wait_ms = 0;
+    let mut given_up = 0; // changes up to here were given up on; only a newer change is tried again
+    let mut failed = 0; // failed tries of the snapshot in hand
+    let mut tried = 0; // the snapshot `failed` counts
     loop {
         dirty.notified().await;
         loop {
@@ -182,23 +243,37 @@ async fn write_loop(map: std::sync::Weak<DeviceMap>, dirty: Arc<Notify>, path: P
                 let l = m.latest.lock();
                 (l.rev, l.ids.clone())
             };
-            if !needs_write(rev, *m.written.borrow()) {
+            if !needs_write(rev, m.state.borrow().written) || rev <= given_up {
                 break;
+            }
+            if rev != tried {
+                (tried, failed) = (rev, 0);
             }
             let (p, w) = (path.clone(), Arc::clone(&write));
             let res = match tokio::task::spawn_blocking(move || w(&p, &ids)).await {
                 Ok(r) => r,
                 Err(e) => Err(std::io::Error::other(e)),
             };
-            let after = written_after(*m.written.borrow(), rev, res.is_ok());
-            m.written.send_replace(after);
-            drop(m);
+            m.state.send_modify(|s| s.written = written_after(s.written, rev, res.is_ok()));
             match res {
-                Ok(()) => wait_ms = 0,
+                Ok(()) => (wait_ms, failed) = (0, 0),
                 Err(e) => {
                     note_failure(&path, &e);
-                    // The change is still unwritten (`written_after`), so the next pass writes it again after the wait; a flush waiting
-                    // on it stays unresolved until a write lands.
+                    failed += 1;
+                    if next_try(Site::DeviceMapWrite, failed, true) == Next::GiveUp {
+                        // Visible failure: every flush on a change up to `rev` resolves with this error; a newer change starts afresh.
+                        GIVE_UPS.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(path = %path.display(), error = %e, tries = failed, "ublk device map not written: giving up on this change");
+                        given_up = rev;
+                        (wait_ms, failed) = (0, 0);
+                        m.state.send_modify(|s| {
+                            s.failed = rev;
+                            s.error = Arc::from(e.to_string());
+                        });
+                        continue;
+                    }
+                    drop(m);
+                    // The change is still unwritten (`written_after`): the next pass writes it again after the wait.
                     wait_ms = glidefs_kernels::ublk_admit_kernel::backoff_ms(wait_ms);
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 }
@@ -213,6 +288,17 @@ mod tests {
 
     fn ids(n: i32) -> Vec<(String, i32)> {
         (0..n).map(|i| (format!("e{i}"), i)).collect()
+    }
+
+
+    /// A writer that fails its first `n` calls with ENOSPC-like errors, then writes for real.
+    fn failing(n: u32) -> (WriteFn, Arc<AtomicU64>) {
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = Arc::clone(&calls);
+        let w: WriteFn = Arc::new(move |p, ids| {
+            if c.fetch_add(1, Ordering::SeqCst) < u64::from(n) { Err(std::io::Error::other("no space left")) } else { write_file(p, ids) }
+        });
+        (w, calls)
     }
 
     /// A writer that blocks inside the write until the test sends on `go`, then writes for real.
@@ -241,7 +327,7 @@ mod tests {
         let waited = tokio::time::timeout(Duration::from_millis(300), flush.wait()).await;
         assert!(waited.is_err(), "the flush resolved before its change was written");
         go.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), map.flush().wait()).await.expect("the write lands and the flush resolves");
+        tokio::time::timeout(Duration::from_secs(10), map.flush().wait()).await.expect("the flush resolves").expect("the write landed");
         let written: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.len(), 3);
     }
@@ -263,9 +349,9 @@ mod tests {
         go.send(()).unwrap();
         go.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            first.wait().await;
-            second.wait().await;
-            third.wait().await;
+            first.wait().await.unwrap();
+            second.wait().await.unwrap();
+            third.wait().await.unwrap();
         })
         .await
         .expect("every flush resolves");
@@ -279,38 +365,70 @@ mod tests {
     #[tokio::test]
     async fn a_failed_write_is_retried_and_the_map_lands() {
         let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("cache");
-        let path = sub.join("ublk_devices.json");
+        let path = dir.path().join("ublk_devices.json");
         let before = WRITE_FAILURES.load(Ordering::Relaxed);
-        let map = DeviceMap::new(Some(path.clone()));
+        let (w, calls) = failing(3);
+        let map = DeviceMap::with_writer(Some(path.clone()), w);
         let flush = map.record(ids(3));
-        // The directory is missing, so every write fails.
-        let waited = tokio::time::timeout(Duration::from_millis(300), flush.wait()).await;
-        assert!(waited.is_err(), "the flush resolved though the write failed");
-        assert!(WRITE_FAILURES.load(Ordering::Relaxed) > before, "a failed write is counted");
-        std::fs::create_dir(&sub).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), map.flush().wait()).await.expect("the retry lands and the flush resolves");
+        tokio::time::timeout(Duration::from_secs(10), flush.wait()).await.expect("resolves").expect("the retry landed it");
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "three failures, then the write");
+        assert!(WRITE_FAILURES.load(Ordering::Relaxed) >= before + 3, "failed writes are counted");
         let written: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.len(), 3);
-        assert!(!sub.join("ublk_devices.json.tmp").exists(), "no temporary file is left behind");
     }
 
-    /// A failed write never touches the previous file (the write goes to a temporary file and is renamed over it): here the temporary
-    /// name is taken by a directory, so creating it fails, and the old map is still whole and unchanged.
+    /// The retries are bounded (`attempts::Site::DeviceMapWrite`): a write that never lands gives every waiting flush an error, counted,
+    /// and a newer change starts afresh and lands once the failure clears.
     #[tokio::test]
-    async fn a_failed_write_leaves_the_previous_map_whole() {
+    async fn a_write_that_never_lands_fails_every_waiter_and_a_newer_change_starts_afresh() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        std::fs::write(&path, r#"{"old":7}"#).unwrap();
-        std::fs::create_dir(dir.path().join("ublk_devices.json.tmp")).unwrap();
-        let map = DeviceMap::new(Some(path.clone()));
-        let flush = map.record(ids(2));
-        assert!(tokio::time::timeout(Duration::from_millis(300), flush.wait()).await.is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"old":7}"#, "the previous map is untouched");
-        std::fs::remove_dir(dir.path().join("ublk_devices.json.tmp")).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), map.flush().wait()).await.expect("the retry lands");
+        let g0 = GIVE_UPS.load(Ordering::Relaxed);
+        let bound = u32::try_from(glidefs_kernels::attempts::bound(Site::DeviceMapWrite)).unwrap();
+        let (w, calls) = failing(bound);
+        let map = DeviceMap::with_writer(Some(path.clone()), w);
+        let a = map.record(ids(1));
+        let b = map.record(ids(2));
+        let ea = tokio::time::timeout(Duration::from_secs(30), a.wait()).await.expect("the waiter is answered, not hung").unwrap_err();
+        assert!(ea.to_string().contains("no space left"), "{ea}");
+        assert!(tokio::time::timeout(Duration::from_secs(30), b.wait()).await.expect("answered").is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), u64::from(bound), "exactly the bound's tries, no more");
+        assert!(GIVE_UPS.load(Ordering::Relaxed) > g0, "the give-up is counted");
+        assert!(!path.exists());
+        // A later flush on the same change fails too (it is not on disk); a newer change is tried afresh and lands.
+        assert!(map.flush().wait().await.is_err());
+        let c = map.record(ids(4));
+        tokio::time::timeout(Duration::from_secs(10), c.wait()).await.expect("resolves").expect("the new change landed");
         let written: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(written.len(), 2);
+        assert_eq!(written.len(), 4);
+    }
+
+    /// No runtime (a synchronous caller): a failed write is an error from the flush, never `Ok`.
+    #[test]
+    fn a_failed_synchronous_write_is_an_error_not_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, _) = failing(1);
+        let map = DeviceMap::with_writer(Some(dir.path().join("ublk_devices.json")), w);
+        let flush = map.record(ids(2));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(rt.block_on(flush.wait()).is_err(), "the write failed");
+        assert!(rt.block_on(map.flush().wait()).is_err(), "and a later flush does not wait forever or say Ok");
+        rt.block_on(map.record(ids(3)).wait()).expect("the next change writes the whole map");
+    }
+
+    /// A failed write never touches the previous file: here the map's name is a directory, so the rename fails after the temporary file
+    /// was written; the old content is untouched and no temporary file is left.
+    #[tokio::test]
+    async fn a_failed_write_leaves_the_previous_map_whole_and_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("old"), "x").unwrap();
+        let map = DeviceMap::new(Some(path.clone()));
+        assert!(tokio::time::timeout(Duration::from_secs(30), map.record(ids(2)).wait()).await.unwrap().is_err());
+        assert_eq!(std::fs::read_to_string(path.join("old")).unwrap(), "x");
+        let tmps = std::fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(tmps, 0, "no temporary file is left behind");
     }
 
     /// `device_map_kernel::load_verdict`: an absent file is a first start; a map is used; a file that does not parse is set aside and
@@ -319,23 +437,44 @@ mod tests {
     fn a_corrupt_device_map_is_quarantined_not_taken_for_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        let q0 = QUARANTINED.load(Ordering::Relaxed);
-        assert!(load(&path).is_empty());
-        assert_eq!(QUARANTINED.load(Ordering::Relaxed), q0, "an absent file is a first start, not a fault");
+        assert!(load(&path).unwrap().is_empty());
         std::fs::write(&path, r#"{"a":1,"b":2}"#).unwrap();
-        assert_eq!(load(&path).len(), 2);
-        assert_eq!(QUARANTINED.load(Ordering::Relaxed), q0);
+        assert_eq!(load(&path).unwrap().len(), 2);
+        let q0 = QUARANTINED.load(Ordering::Relaxed);
         std::fs::write(&path, r#"{"a":1,"b"#).unwrap(); // torn
-        assert!(load(&path).is_empty());
-        assert_eq!(QUARANTINED.load(Ordering::Relaxed), q0 + 1, "a torn file is counted");
+        assert!(load(&path).unwrap().is_empty());
+        assert!(QUARANTINED.load(Ordering::Relaxed) > q0, "a torn file is counted");
         assert!(!path.exists(), "and set aside");
         assert_eq!(std::fs::read_to_string(dir.path().join("ublk_devices.json.corrupt")).unwrap(), r#"{"a":1,"b"#);
+    }
+
+    /// The evidence is never destroyed: when the unusable file cannot be set aside, startup fails and the file stays.
+    #[test]
+    fn an_unusable_map_that_cannot_be_set_aside_fails_the_load_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        std::fs::write(&path, "torn{").unwrap();
+        std::fs::create_dir(dir.path().join("ublk_devices.json.corrupt")).unwrap();
+        std::fs::write(dir.path().join("ublk_devices.json.corrupt/x"), "y").unwrap();
+        assert!(load(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "torn{");
+    }
+
+    /// A crash between create and rename leaves a temporary file; startup removes it.
+    #[test]
+    fn a_stray_tmp_is_removed_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        let stray = dir.path().join("ublk_devices.json.99.3.tmp");
+        std::fs::write(&stray, "half").unwrap();
+        assert!(load(&path).unwrap().is_empty());
+        assert!(!stray.exists());
     }
 
     /// Without a cache dir nothing is written and nothing waits.
     #[tokio::test]
     async fn no_cache_dir_no_wait() {
         let map = DeviceMap::new(None);
-        tokio::time::timeout(Duration::from_secs(1), map.record(ids(2)).wait()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), map.record(ids(2)).wait()).await.unwrap().unwrap();
     }
 }

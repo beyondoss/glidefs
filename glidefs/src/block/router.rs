@@ -3666,7 +3666,14 @@ impl ExportRouter {
                     (path, ublk.flush(), lock_wait_ms, t_add.elapsed().as_millis() as u64)
                 };
                 // The device map names this device before the caller is told it exists, written with the mutex dropped.
-                flush.wait().await;
+                if let Err(e) = flush.wait().await {
+                    // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
+                    let device = self.ublk_server.lock().await.take_device(name);
+                    if let Some(device) = device {
+                        let _ = crate::block::ublk::unregister_device(name, device).await;
+                    }
+                    return Err(RouterError::Io(std::io::Error::other(e)));
+                }
                 info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
                 info!(export = %name, path = %path.display(), "ublk device registered");
                 Ok(())
@@ -3699,7 +3706,7 @@ impl ExportRouter {
                     (ublk.take_device(name), ublk.flush())
                 };
                 // The device map no longer names the device before it is killed (a restart in between never finds it).
-                flush.wait().await;
+                flush.wait().await.map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
                 // Phase 2: kill_dev outside the lock (seconds). Other
                 // concurrent DELETEs reach this point in parallel and
                 // each waits on its own device's STOP_DEV drain rather

@@ -28,7 +28,7 @@
 //! `device_map::tests::a_change_that_arrives_during_a_write_is_written_too`),
 //! `mut_failed_write_marked_written` (a failed write advances `written`: `tests/device_kernels.rs::dm3_...`,
 //! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
-//! `tests/device_kernels.rs::dm4_...`, `ublk::tests::a_corrupt_device_map_is_quarantined_not_taken_for_empty`).
+//! `tests/device_kernels.rs::dm4_...`, `device_map::tests::a_corrupt_device_map_is_quarantined_not_taken_for_empty`).
 
 use vstd::prelude::*;
 
