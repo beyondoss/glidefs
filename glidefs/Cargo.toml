@@ -292,6 +292,7 @@ mut_zc2_evict_retry_off_by_one = ["glidefs-kernels/mut_zc2_evict_retry_off_by_on
 mut_zc3_slot_wait_proceeds = ["glidefs-kernels/mut_zc3_slot_wait_proceeds"]
 mut_zc4_slot_wait_ignores_deadline = ["glidefs-kernels/mut_zc4_slot_wait_ignores_deadline"]
 mut_zc5_clean_wait_ignores_deadline = ["glidefs-kernels/mut_zc5_clean_wait_ignores_deadline"]
+mut_zc6_clean_wait_proceeds_at_deadline = ["glidefs-kernels/mut_zc6_clean_wait_proceeds_at_deadline"]
 mut_x2_commit_before_data = ["glidefs-kernels/mut_x2_commit_before_data"]
 mut_x9_fetch_before_claim = ["glidefs-kernels/mut_x9_fetch_before_claim"]
 mut_a_taken_id_is_fatal = ["glidefs-kernels/mut_a_taken_id_is_fatal"]

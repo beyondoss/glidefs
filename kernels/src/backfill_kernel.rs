@@ -9,7 +9,7 @@
 //!   resolves or the deadline passes (then the write fails); the write never proceeds past a `CLEAN` block ([`thm_a_write_never_proceeds_past_a_clean_block`]).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv12_today` (a pack that names the block counts as lacking it
-//! when the pack index's lookup raced its insertion), `mut_zc5_clean_wait_ignores_deadline` (the CLEAN wait never times out).
+//! when the pack index's lookup raced its insertion), `mut_zc5_clean_wait_ignores_deadline` (the CLEAN wait never times out), `mut_zc6_clean_wait_proceeds_at_deadline` (it goes on past a CLEAN block at the deadline).
 
 #[cfg(verus_only)]
 use crate::read_locate::{cold_location_spec, Cold};
@@ -255,7 +255,7 @@ pub fn slot_wait(held: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
 /// longer than the deadline, the same `slot_wait` verdict over `is_clean`. Going on without the claim could land the claimant's stale pre-image
 /// over the guest's bytes, so past the deadline the write fails (`TimedOut`: EIO, counted) and never proceeds past a `CLEAN` block. Without the
 /// deadline the wait lasted as long as the claimant's store fetch, up to the store's request timeout (300 s), ten times the guest's own.
-#[cfg(not(feature = "mut_zc5_clean_wait_ignores_deadline"))]
+#[cfg(not(any(feature = "mut_zc5_clean_wait_ignores_deadline", feature = "mut_zc6_clean_wait_proceeds_at_deadline")))]
 pub fn clean_wait(is_clean: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
     ensures
         r == slot_wait_spec(is_clean, waited_ms, deadline_ms),
@@ -272,6 +272,16 @@ pub fn clean_wait(is_clean: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotW
         r is Go ==> !is_clean,
 {
     if !is_clean { SlotWait::Go } else { SlotWait::Again }
+}
+
+/// Mutation (safety): at the deadline the write goes on past the block's `CLEAN` claim (the old `mut_dv11_today`).
+#[cfg(feature = "mut_zc6_clean_wait_proceeds_at_deadline")]
+pub fn clean_wait(is_clean: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
+    ensures
+        r == slot_wait_spec(is_clean, waited_ms, deadline_ms),
+        r is Go ==> !is_clean,
+{
+    if !is_clean || waited_ms >= deadline_ms { SlotWait::Go } else { SlotWait::Again }
 }
 
 /// The wait's ranking: the deadline that remains. `Again` only while it is positive.
