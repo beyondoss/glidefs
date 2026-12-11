@@ -405,6 +405,8 @@ mut_n10_keeps_copy_on_fetch_error = []
 # `export_lifecycle` (area C). Each is red in Verus on the named fn/lemma and in the named test calling the real kernel.
 # `cleanup_failed_create` deletes the WAL and cache files `create_export` just replayed: Verus red on `export_lifecycle::unwind_removes_local_files`.
 mut_unwind_removes_recovered_wal = []
+# A failed removal of a local file is reported done: Verus red on `export_lifecycle::local_files_done`.
+mut_local_remove_forgiven = []
 # The bless drain ends when a pass claimed nothing, whatever stays dirty or syncing: Verus red on `export_lifecycle::bless_drained` and `lemma_every_bless_event_keeps_the_invariant` (the detach's own drain is unchanged).
 mut_bless_drain_claimed_only = []
 # A purge with a stale token is admitted: Verus red on `export_lifecycle::mutation_gate`.

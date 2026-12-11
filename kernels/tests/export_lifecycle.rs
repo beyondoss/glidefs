@@ -4,7 +4,7 @@
 use glidefs_kernels::detach_kernel::{detach_reported, drained};
 use glidefs_kernels::export_lifecycle::{
     DefRead, Fate, Gate, Lineage, Mutation, Recovery, Stored, bless_drained, boot_fate, lineage_record, mutation_gate, owed_after_close,
-    unwind_removes_local_files,
+    local_files_done, unwind_removes_local_files,
 };
 
 /// N1 (`mut_unwind_removes_recovered_wal`): a cache holding acked writes the store lacks keeps its local files; a drained one is cleaned.
@@ -82,4 +82,12 @@ fn an_export_that_failed_recovery_does_not_serve() {
     assert_eq!(boot_fate(Recovery::Recovered, false), Fate::Withhold503);
     assert_eq!(boot_fate(Recovery::Failed, true), Fate::Withhold503);
     assert_eq!(boot_fate(Recovery::LineageLost, true), Fate::Withhold410);
+}
+
+/// `mut_local_remove_forgiven`: a removal of an export's local files with any failed file is not done; with none failed it is.
+#[test]
+fn a_local_removal_is_done_only_with_every_file_gone() {
+    assert!(!local_files_done(1), "one file could not be removed");
+    assert!(!local_files_done(8));
+    assert!(local_files_done(0), "every file gone: done");
 }
