@@ -278,6 +278,9 @@ mut_dv4_today = []
 # device_map_kernel: a change is covered before it is written / the writer stops with a change unwritten: glidefs `ublk::device_map::tests`.
 mut_flush_unwritten = []
 mut_writer_stops_early = []
+# device_map_kernel: a failed write is marked written / a file that does not parse is taken for no file: glidefs `ublk::device_map::tests`, `ublk::tests`.
+mut_failed_write_marked_written = []
+mut_corrupt_is_fresh = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
