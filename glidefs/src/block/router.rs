@@ -696,6 +696,8 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Exports whose local files could not all be removed on a path that returns nothing (`glidefs_local_file_remove_failures_total`).
+    local_file_remove_failures: AtomicU64,
     /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
     /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
     /// find a fork child's pool; documented in ARCHITECTURE.md).
@@ -743,12 +745,11 @@ pub struct ExportRouter {
 
 /// Validate an export name: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// must start with an alphanumeric character. Rejects path traversal attempts.
-/// Remove a file, logging non-NotFound errors instead of silently swallowing them.
-fn remove_file_if_exists(path: &std::path::Path) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        warn!(path = %path.display(), error = %e, "failed to remove file");
+/// Remove a file. A file that is not there is gone already (`Ok`); any other failure is returned, never logged and dropped.
+fn remove_file_if_exists(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -1030,6 +1031,7 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            local_file_remove_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "linux")]
             nbd_devices,
@@ -1769,25 +1771,24 @@ impl ExportRouter {
         }
 
         // Load export definitions in parallel
-        let exports: Vec<ExportConfig> = stream::iter(export_names)
+        // A definition that cannot be read fails the discovery: a list that silently omits it is not the set of exports.
+        let loaded: Vec<Result<Option<ExportConfig>, RouterError>> = stream::iter(export_names)
             .map(|name| async move {
                 match self.load_export(&name).await {
-                    Ok(Some(config)) => Some(config),
                     Ok(None) => {
                         warn!("Export.json disappeared during discovery: {}", name);
-                        None
+                        Ok(None)
                     }
-                    Err(e) => {
-                        warn!("Failed to load export '{}': {}", name, e);
-                        None
-                    }
+                    r => r,
                 }
             })
             .buffer_unordered(32)
-            .filter_map(|x| async { x })
             .collect()
             .await;
-
+        let mut exports = Vec::new();
+        for l in loaded {
+            exports.extend(l?);
+        }
         Ok(exports)
     }
 
@@ -1864,7 +1865,8 @@ impl ExportRouter {
                     }
                 },
             };
-            let _ = self.boot_recover(config, w.save).await;
+            // The fate is not a result to act on here: `boot_recover` records a withheld export (with its error) or clears it.
+            self.boot_recover(config, w.save).await;
         }
     }
 
@@ -4542,7 +4544,7 @@ impl ExportRouter {
         let _ = Self::teardown_export(name, state, true, retain).await;
 
         if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
-            self.remove_local_files(name);
+            self.remove_local_files_counted(name);
             info!(export = %name, "cleanup_failed_create: in-memory state and local files cleared");
         } else {
             warn!(
@@ -4692,7 +4694,7 @@ impl ExportRouter {
         flush_handle.abort();
         let _ = flush_handle.await;
         if purged {
-            self.remove_local_files(name);
+            self.remove_local_files_counted(name);
         }
         info!(export = %name, purged, "export forgotten (handoff successor)");
     }
@@ -4706,10 +4708,43 @@ impl ExportRouter {
     /// WAL and the WAL's sibling lockfile (`wal.rs` creates `{name}.wal.lock`
     /// and never removes it, so a purge that skipped it leaked one file per
     /// export). Call after the export's WAL is dropped.
-    fn remove_local_files(&self, name: &str) {
+    ///
+    /// Tries every file, then reports done only when none failed (`export_lifecycle::local_files_done`): a file left behind is returned as
+    /// an error naming it, so a purge is not reported while a deleted volume's cache or WAL remains for the next create of the name to replay.
+    /// Idempotent: a retry removes what is left.
+    fn remove_local_files(&self, name: &str) -> Result<(), RouterError> {
+        let mut failed = 0u64;
+        let mut first: Option<std::io::Error> = None;
         for ext in ["cache", "flushing", "meta", "wal", "wal.lock", "rotation", "token", "token.tmp"] {
-            remove_file_if_exists(&self.cache_dir.join(format!("{name}.{ext}")));
+            let path = self.cache_dir.join(format!("{name}.{ext}"));
+            if let Err(e) = remove_file_if_exists(&path) {
+                failed += 1;
+                first.get_or_insert(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+            }
         }
+        if glidefs_kernels::export_lifecycle::local_files_done(failed) {
+            return Ok(());
+        }
+        Err(RouterError::Io(first.unwrap_or_else(|| std::io::Error::other("a local file could not be removed"))))
+    }
+
+    /// [`Self::remove_local_files`] for a path that returns nothing (the unwind of a failed create, a handoff forget): a file left behind is
+    /// counted (`glidefs_local_file_remove_failures_total`) and logged at ERROR; the purge of the name removes it.
+    fn remove_local_files_counted(&self, name: &str) {
+        if let Err(e) = self.remove_local_files(name) {
+            self.fail_local_file_removal(name, &e);
+        }
+    }
+
+    /// A local file of `name` stays on disk: counted and logged at ERROR, never only logged.
+    fn fail_local_file_removal(&self, name: &str, e: &RouterError) {
+        self.local_file_remove_failures.fetch_add(1, Ordering::Relaxed);
+        error!(export = %name, error = %e, "a local file of the export could not be removed; the next purge of the name removes it");
+    }
+
+    /// Exports whose local files could not all be removed on a path that cannot return the error (`glidefs_local_file_remove_failures_total`).
+    pub fn local_file_remove_failures(&self) -> u64 {
+        self.local_file_remove_failures.load(Ordering::Relaxed)
     }
 
     /// Detach an export: drain it to the store, then remove it. Flushes only, deletes nothing.
@@ -4822,7 +4857,9 @@ impl ExportRouter {
 
         let mut purge_result = Ok(());
         if purge {
-            self.remove_local_files(name);
+            // A file that cannot be removed fails the purge before the store state goes: the definition stays, the retry finds the name
+            // absent and `purge_absent_export` removes the files again, then the store state.
+            self.remove_local_files(name)?;
             info!("Purged cache files for export '{}'", name);
 
             if let Some((cs, pool)) = &snapshot_cs {
@@ -4846,7 +4883,7 @@ impl ExportRouter {
     /// A purge of a name with no export in this process: clean its local files and sweep its store state.
     async fn purge_absent_export(&self, name: &str) -> Result<(), RouterError> {
         // Clean local cache files
-        self.remove_local_files(name);
+        self.remove_local_files(name)?;
 
         // S3 cleanup: load export config to discover s3_prefix,
         // then delete manifest, snapshots, and export definition.
@@ -6124,6 +6161,48 @@ mod tests {
         // Delete again (idempotent)
         let result = router.delete_export_definition("delete-vol").await;
         assert!(result.is_ok(), "Delete again should succeed");
+    }
+
+    /// A purge reports done only with every local file gone (`export_lifecycle::local_files_done`, `mut_local_remove_forgiven`): a file that
+    /// cannot be removed fails the purge with the store state still in place (the definition is the retry handle), and the retry that
+    /// finds the file removable finishes it. The failure of a path that returns nothing (the unwind) is counted.
+    #[tokio::test]
+    async fn a_purge_with_an_unremovable_local_file_fails_and_the_retry_completes() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let config = test_export_config("stuck-file");
+        router.create_export(config.clone(), false, None, None).await.unwrap();
+        router.save_export(&config).await.unwrap();
+
+        // `remove_file` on a directory fails with a kind that is not NotFound.
+        let stuck = temp_dir.path().join("stuck-file.token.tmp");
+        std::fs::create_dir(&stuck).unwrap();
+        let err = router.purge_export("stuck-file", 0, 0).await.expect_err("a file that stays fails the purge");
+        assert!(err.to_string().contains("stuck-file.token.tmp"), "the error names the file: {err}");
+        assert!(router.load_export("stuck-file").await.unwrap().is_some(), "the definition stays: it is the retry handle");
+
+        // The counted path (a failed-create unwind or a handoff forget) cannot return it: it counts.
+        assert_eq!(router.local_file_remove_failures(), 0);
+        router.remove_local_files_counted("stuck-file");
+        assert_eq!(router.local_file_remove_failures(), 1, "a file left behind on a path that returns nothing is counted");
+
+        std::fs::remove_dir(&stuck).unwrap();
+        router.purge_export("stuck-file", 0, 0).await.expect("the retry finds every file removable");
+        assert!(router.load_export("stuck-file").await.unwrap().is_none(), "the retry deleted the definition last");
+    }
+
+    /// A definition that cannot be read fails the discovery: a list that omits it silently is not the set of exports.
+    #[tokio::test]
+    async fn discover_exports_fails_on_an_unreadable_definition() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.save_export(&test_export_config("readable")).await.unwrap();
+        router
+            .object_store
+            .put(&router.export_json_path("garbled"), bytes::Bytes::from_static(b"{not json").into())
+            .await
+            .unwrap();
+        router.discover_exports().await.expect_err("one unreadable definition fails the discovery");
     }
 
     #[tokio::test]
