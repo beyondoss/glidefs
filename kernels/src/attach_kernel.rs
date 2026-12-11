@@ -15,7 +15,13 @@
 //!   can finish (or fail) after the client went away and after the spawned teardown: once the attach ended and its teardown ran, an export
 //!   that needs its device and remains in the map has it.
 //!
-//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_attach_keeps_deviceless` (an export whose definition is saved
+//! * [`unwind_purge`]: whether the unwind of an attach that failed also deletes the store state the attach wrote (the volume's manifest). Only
+//!   a volume that had no definition before the attach, has none now, and whose token the purge gate admitted: [`thm_an_unwind_deletes_only_what_the_attach_made`].
+//!   [`lemma_an_unwind_of_a_new_unsaved_volume_deletes`] is its liveness partner; a state the unwind cannot read is `Retry` (the manifest
+//!   stays for the purge of the name), never a delete and never a drop.
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_keeps_manifest` (an unwind never deletes the store state),
+//! `mut_attach_keeps_deviceless` (an export whose definition is saved
 //! is kept whether or not its device is registered), `mut_drop_counts_inflight_registration` (a registration still running counts as registered
 //! when the guard decides).
 
@@ -51,6 +57,105 @@ pub fn attach_fate(needs_device: bool, registered: bool, saved: bool) -> (f: Fat
         f == fate_spec(needs_device, registered, saved),
 {
     if saved { Fate::Keep } else { Fate::Unwind }
+}
+
+/// What the unwind knows of a fact it needs: yes, no, or it could not read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Know {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// What the unwind of a failed attach does with the store state the attach wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purge {
+    /// Delete it (`purge_s3_state`).
+    Delete,
+    /// It is not this attach's to delete (a definition names the volume, or a newer token owns it): leave it.
+    Keep,
+    /// A fact could not be read: leave the manifest; the purge of the name (`purge_absent_export`) decides again.
+    Retry,
+}
+
+/// `defined_before`: the volume had a definition when the attach began. `defined_now`: the definition read at the purge. `admitted`: the purge
+/// gate (`lifecycle_gate`, the caller's token against the store's) admitted the purge.
+pub open spec fn unwind_purge_spec(defined_before: bool, defined_now: Know, admitted: Know) -> Purge {
+    if defined_before || defined_now == Know::Yes || admitted == Know::No {
+        Purge::Keep
+    } else if defined_now == Know::No && admitted == Know::Yes {
+        Purge::Delete
+    } else {
+        Purge::Retry
+    }
+}
+
+#[cfg(not(feature = "mut_unwind_keeps_manifest"))]
+pub fn unwind_purge(defined_before: bool, defined_now: Know, admitted: Know) -> (p: Purge)
+    ensures
+        p == unwind_purge_spec(defined_before, defined_now, admitted),
+{
+    let now_yes = match defined_now { Know::Yes => true, _ => false };
+    let now_no = match defined_now { Know::No => true, _ => false };
+    let adm_yes = match admitted { Know::Yes => true, _ => false };
+    let adm_no = match admitted { Know::No => true, _ => false };
+    if defined_before || now_yes || adm_no {
+        Purge::Keep
+    } else if now_no && adm_yes {
+        Purge::Delete
+    } else {
+        Purge::Retry
+    }
+}
+
+/// Mutation: the unwind never deletes what the attach wrote.
+#[cfg(feature = "mut_unwind_keeps_manifest")]
+pub fn unwind_purge(defined_before: bool, defined_now: Know, admitted: Know) -> (p: Purge)
+    ensures
+        p == unwind_purge_spec(defined_before, defined_now, admitted),
+{
+    let now_yes = match defined_now { Know::Yes => true, _ => false };
+    let now_no = match defined_now { Know::No => true, _ => false };
+    let adm_no = match admitted { Know::No => true, _ => false };
+    if defined_before || now_yes || adm_no || now_no {
+        Purge::Keep
+    } else {
+        Purge::Retry
+    }
+}
+
+/// P.volume.a-failed-attach-deletes-only-what-it-made: a delete is decided only for a volume with no definition before the attach and none now,
+/// whose token the gate admitted; a definition, a newer token or an unreadable fact never deletes.
+pub proof fn thm_an_unwind_deletes_only_what_the_attach_made(defined_before: bool, defined_now: Know, admitted: Know)
+    ensures
+        unwind_purge_spec(defined_before, defined_now, admitted) == Purge::Delete ==> (!defined_before && defined_now == Know::No && admitted == Know::Yes),
+        (defined_before || defined_now == Know::Yes) ==> unwind_purge_spec(defined_before, defined_now, admitted) == Purge::Keep,
+        (defined_now == Know::Unknown || admitted == Know::Unknown) ==> unwind_purge_spec(defined_before, defined_now, admitted) != Purge::Delete,
+{
+}
+
+/// What one decision leaves of the number of undecided unwinds (`pending`): a `Delete` or a `Keep` settles it, a `Retry` leaves it.
+pub open spec fn pending_after(pending: nat, p: Purge) -> nat {
+    match p {
+        Purge::Retry => pending,
+        _ => if pending > 0 { (pending - 1) as nat } else { 0 },
+    }
+}
+
+/// Liveness partner, a ranking under FA-unsaved-purge (instd sends the purge of a failed create's name until it is answered, and every store read and
+/// delete eventually answers): once the purge reads a fact it could not read, the verdict for an undefined volume is `Delete` or `Keep`, never `Retry`, and each
+/// such decision lowers the number of undecided unwinds (`pending`), so under the axiom every unwind is decided. A new volume that is still
+/// undefined and admitted is always deleted; an unreadable fact is retried while the volume is new.
+pub proof fn lemma_an_unwind_of_a_new_unsaved_volume_deletes(defined_now: Know, admitted: Know, pending: nat)
+    requires
+        pending > 0,
+    ensures
+        unwind_purge_spec(false, Know::No, Know::Yes) == Purge::Delete,
+        (defined_now == Know::Unknown && admitted != Know::No) ==> unwind_purge_spec(false, defined_now, admitted) == Purge::Retry,
+        (defined_now == Know::No && admitted == Know::Unknown) ==> unwind_purge_spec(false, defined_now, admitted) == Purge::Retry,
+        (defined_now != Know::Unknown && admitted != Know::Unknown) ==> unwind_purge_spec(false, defined_now, admitted) != Purge::Retry,
+        (defined_now != Know::Unknown && admitted != Know::Unknown) ==> pending_after(pending, unwind_purge_spec(false, defined_now, admitted)) < pending,
+{
 }
 
 // ---- The model the kernel is proven against: the handler's real event sequence ----
