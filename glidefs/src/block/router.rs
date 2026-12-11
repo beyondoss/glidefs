@@ -444,6 +444,14 @@ enum Detaching {
     Stranded(Stranded),
 }
 
+/// What `claim_for_create` took.
+enum Creating {
+    /// The name is held `Closing` (until the mark drops); `None` only when no claim is made (a mutant).
+    Held(Option<ClosingMark>),
+    /// An export is already served under the name: the create is the idempotent `Ok`.
+    Serving,
+}
+
 /// A create held after it claimed its name, for tests that interleave it with a purge.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
@@ -2124,7 +2132,13 @@ impl ExportRouter {
         }
 
         // The name is held from here: nothing that removes or purges it can see it absent while this create has files open.
-        let _creating = self.claim_for_create(&name)?;
+        let _creating = match self.claim_for_create(&name)? {
+            Creating::Serving => {
+                info!("Export '{}' already exists, skipping creation", name);
+                return Ok(());
+            }
+            held => held,
+        };
         #[cfg(any(test, feature = "test-utils"))]
         {
             let gate = self.create_gate.lock().clone();
@@ -4396,8 +4410,13 @@ impl ExportRouter {
 
     /// Where the export named `name` lives (`detach_handoff::Loc`).
     fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
+        self.loc_in(&self.detaching.lock(), name)
+    }
+
+    /// [`Self::loc_of`] for a caller that already holds the `detaching` lock (a claim reads and writes it as one step).
+    fn loc_in(&self, held: &std::collections::HashMap<String, Detaching>, name: &str) -> glidefs_kernels::detach_handoff::Loc {
         use glidefs_kernels::detach_handoff::Loc;
-        match self.detaching.lock().get(name) {
+        match held.get(name) {
             Some(Detaching::Closing) => Loc::Closing,
             Some(Detaching::Stranded(_)) => Loc::Stranded,
             None if self.exports.contains_key(name) => Loc::Serving,
@@ -4410,12 +4429,7 @@ impl ExportRouter {
     fn claim_export(&self, op: glidefs_kernels::detach_handoff::Op, name: &str) -> Claim {
         use glidefs_kernels::detach_handoff::{Act, Loc};
         let mut held = self.detaching.lock();
-        let loc = match held.get(name) {
-            Some(Detaching::Closing) => Loc::Closing,
-            Some(Detaching::Stranded(_)) => Loc::Stranded,
-            None if self.exports.contains_key(name) => Loc::Serving,
-            None => Loc::Absent,
-        };
+        let loc = self.loc_in(&held, name);
         match glidefs_kernels::detach_handoff::entry(op, loc) {
             Act::Done => Claim::Done,
             Act::Refuse => Claim::Refused,
@@ -4434,7 +4448,7 @@ impl ExportRouter {
                 }
                 // A purge of a name nothing serves holds it for its whole sweep: a create of the name that starts meanwhile is refused
                 // (`detach_handoff::entry`, `Loc::Closing`), so the purge cannot report done while the create goes live.
-                None if op == glidefs_kernels::detach_handoff::Op::Purge => {
+                None if glidefs_kernels::detach_handoff::claim_loc(op, Loc::Absent) == Loc::Closing => {
                     held.insert(name.to_string(), Detaching::Closing);
                     Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
                 }
@@ -4446,23 +4460,23 @@ impl ExportRouter {
     /// Claim `name` for a create, atomically with the decision (`detach_handoff::entry`, `Op::Create`): the name is `Closing` from here until the
     /// returned mark drops (the export is in the map, or the create failed), so a purge or detach of the name that starts meanwhile is refused
     /// (`Detaching`) instead of seeing it absent while the create has opened its cache files, and a second create of the name is refused too.
-    fn claim_for_create(&self, name: &str) -> Result<Option<ClosingMark>, RouterError> {
-        use glidefs_kernels::detach_handoff::{Act, Loc, Op, entry};
+    fn claim_for_create(&self, name: &str) -> Result<Creating, RouterError> {
+        use glidefs_kernels::detach_handoff::{Act, Loc, Op, claim_loc, entry};
         if cfg!(feature = "mut_create_unclaimed") {
-            return Ok(None);
+            return Ok(Creating::Held(None));
         }
         let mut held = self.detaching.lock();
-        let loc = match held.get(name) {
-            Some(Detaching::Closing) => Loc::Closing,
-            Some(Detaching::Stranded(_)) => Loc::Stranded,
-            None if self.exports.contains_key(name) => Loc::Serving,
-            None => Loc::Absent,
-        };
+        let loc = self.loc_in(&held, name);
         match entry(Op::Create, loc) {
-            Act::Proceed => {
-                held.insert(name.to_string(), Detaching::Closing);
-                Ok(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
-            }
+            Act::Proceed => match claim_loc(Op::Create, loc) {
+                Loc::Closing => {
+                    held.insert(name.to_string(), Detaching::Closing);
+                    Ok(Creating::Held(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() })))
+                }
+                // A served export: the create path answers its idempotent Ok and builds nothing.
+                Loc::Serving => Ok(Creating::Serving),
+                _ => Ok(Creating::Held(None)),
+            },
             _ => Err(RouterError::Detaching(name.to_string())),
         }
     }
@@ -4933,6 +4947,12 @@ impl ExportRouter {
             name,
             if purge { glidefs_kernels::export_lifecycle::LifeOp::Purge } else { glidefs_kernels::export_lifecycle::LifeOp::Detach },
         )?;
+        // A request the name's state refuses (`detach_handoff::entry`: a teardown, a stranded cache, a create or a purge's sweep holds it) is refused
+        // before anything is drained or torn down: a refused request changes nothing. `claim_export` below decides again, atomically, for the
+        // request that passes.
+        if glidefs_kernels::detach_handoff::entry(if purge { Op::Purge } else { Op::Detach }, self.loc_of(name)) == glidefs_kernels::detach_handoff::Act::Refuse {
+            return Err(RouterError::Detaching(name.to_string()));
+        }
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
@@ -6334,6 +6354,9 @@ mod tests {
         gate.reached.notified().await; // the create holds the name, has not inserted into `exports`
         let purge = router.purge_export("racer", 0, 0).await;
         assert!(matches!(purge, Err(RouterError::Detaching(_))), "a purge over a create in flight is refused: {purge:?}");
+        let detach = router.detach_export("racer").await;
+        assert!(matches!(detach, Err(RouterError::Detaching(_))), "a detach over a create in flight is refused and changes nothing: {detach:?}");
+        assert!(router.get_handler("racer").await.is_none(), "the refused requests left the name for the create");
         let second = router.create_export(test_export_config("racer"), false, None, None).await;
         assert!(matches!(second, Err(RouterError::Detaching(_))), "a second create of the name is refused: {second:?}");
 

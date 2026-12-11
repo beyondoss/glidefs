@@ -21,6 +21,7 @@ mut_backoff_uncapped	-	kernels	-
 mut_bless_drain_claimed_only	claimed	kernels	GATES-1
 mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
+mut_c2_claim_skipped	y	kernels	-
 mut_c2_close_owed	-	kernels	-
 mut_c2_closed_stays_stranded	-	kernels	-
 mut_c2_closing_done	-	kernels	-
