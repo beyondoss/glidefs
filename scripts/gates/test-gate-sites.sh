@@ -57,6 +57,11 @@ red "same-named fns: the unguarded one is not hidden by the guarded one" 'NEW-SI
 red_base() { if out=$(python3 "$here/gate-sites.py" "$d" "$1"); then echo "FAIL: base $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: base $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; }
 red_base no-such-ref BAD-BASE
 if out=$(python3 "$here/gate-sites.py" "$d"); then echo "FAIL: no base stayed green"; exit 1; fi; echo "red ok: no base ref"
+echo 'fn olddebt(s: &S) { let _ = s.object_store.put(&p, b).await; }' >> glidefs/src/a.rs; git commit -qam "old unlisted site"   # a site on the base that no row lists: pre-existing debt
+red "an old unlisted site stays NEW until listed" 'NEW-SITE .*olddebt' 2>/dev/null || true
+printf 'failloud\tglidefs/src/a.rs\tolddebt\tlet_discard\t1\tgap\tUNREVIEWED\told debt found by the gate\n' >> $rows; printf 'effect\tglidefs/src/a.rs\tolddebt\tstore_put\t1\tgap\tUNREVIEWED\told debt found by the gate\n' >> $rows
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: listing a site that exists unlisted on the base must be green"; exit 1; }; echo "green ok: pre-existing unlisted site listed as gap"
+git commit -qam "list old debt"
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
 echo "test-gate-sites OK"
