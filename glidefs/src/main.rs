@@ -1,6 +1,7 @@
 use anyhow::Result;
 
 mod circuit_breaker;
+mod failloud;
 mod cli;
 mod config;
 mod block;

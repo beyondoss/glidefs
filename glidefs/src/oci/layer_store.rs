@@ -79,14 +79,19 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
         Some(Err(e)) => {
-            let _ = object_store.delete(&marker).await;
+            if let Err(d) = crate::failloud::gone(object_store.delete(&marker).await) {
+                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
+            }
             return Err(e).context("read layer claims");
         }
     };
     match upload_verdict(claim, 0, 1) {
         UploadVerdict::Proceed => Ok(()),
         _ => {
-            let _ = object_store.delete(&marker).await;
+            crate::failloud::gone(object_store.delete(&marker).await).map_err(|d| {
+                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
+                anyhow::anyhow!("could not remove the marker {marker}: {d}")
+            })?;
             anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
         }
     }
@@ -96,10 +101,8 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
 pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, digests: &[String], image: &str) {
     for digest in digests {
         let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-        if let Err(e) = object_store.delete(&marker).await
-            && !matches!(e, object_store::Error::NotFound { .. })
-        {
-            tracing::warn!(error = %e, layer = %digest, "failed to remove a layer's pending-publish marker");
+        if let Err(e) = crate::failloud::gone(object_store.delete(&marker).await) {
+            crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &e);
         }
     }
 }
@@ -365,5 +368,22 @@ mod tests {
         assert_eq!(got, d);
         assert_eq!(list_image_descriptors(&store, db).await.unwrap(), vec!["img".to_string()]);
         assert!(get_image_descriptor(&store, db, "missing").await.unwrap().is_none());
+    }
+
+    /// A claim stands, so the marker must go; one that cannot be removed fails the hold (counted) and `release_layers` counts one it could not remove.
+    #[tokio::test]
+    async fn a_layer_marker_that_cannot_be_removed_is_counted_and_fails_the_hold() {
+        use crate::failloud::{Leak, count, test_store::DeleteFailing};
+        let fail = Arc::new(DeleteFailing::new("layer-pending"));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
+        let digest = "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        store.put(&ObjectPath::from(layer_claim_key("db", digest, 9)), PutPayload::from_static(b"")).await.unwrap();
+        let before = count(Leak::OciMarker);
+        let r = hold_layer_for_publish(&store, "db", digest, "img").await;
+        assert!(r.is_err());
+        let after_hold = count(Leak::OciMarker);
+        assert!(after_hold > before, "a stranded marker under a claim is counted");
+        release_layers(&store, "db", &[digest.to_string()], "img").await;
+        assert!(count(Leak::OciMarker) > after_hold, "a release that cannot remove a marker is counted");
     }
 }

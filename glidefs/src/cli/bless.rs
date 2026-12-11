@@ -74,12 +74,11 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
     })
 }
 
-/// Delete a bless scratch cache's manifest (idempotent). A failure is logged: the packs it names stay pinned until the next bless of the name
-/// or an operator deletes it, never a wrong answer.
-async fn drop_scratch_manifest(content_store: &ContentStore, db_path: &str, device_name: &str) {
-    if let Err(e) = content_store.delete_manifest(db_path, device_name).await {
-        tracing::warn!(device = %device_name, error = %e, "bless scratch manifest not removed");
-    }
+/// Delete a bless scratch cache's manifest (idempotent). A failure is a root left in the pool that pins the packs the bless uploaded:
+/// counted, and it fails a bless that succeeded (`failloud::settle`); running the bless again removes it.
+async fn drop_scratch_manifest<T>(content_store: &ContentStore, db_path: &str, device_name: &str, outcome: Result<T>) -> Result<T> {
+    let cleanup = content_store.delete_manifest(db_path, device_name).await.map_err(anyhow::Error::from);
+    crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, device_name)
 }
 
 /// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`).
@@ -95,7 +94,8 @@ fn check_base_name(name: &str) -> Result<()> {
 
 /// Record the boot-set provenance (`.boot-set.meta`) + the run command
 /// (`.runspec`) so a later, decoupled `glidefs profile` can skip an unchanged
-/// base and reconstruct the entrypoint. Best-effort: never fails the bless.
+/// base and reconstruct the entrypoint. A sidecar that does not land fails the bless (counted): the base is published, and the same bless
+/// run again leaves it as it is and writes the sidecars, so no base is left that `glidefs profile` cannot re-profile.
 #[allow(clippy::too_many_arguments)]
 async fn record_profile_sidecars(
     content_store: &ContentStore,
@@ -108,7 +108,7 @@ async fn record_profile_sidecars(
     workdir: &str,
     static_seed: &[String],
     config_digest: Option<String>,
-) {
+) -> Result<()> {
     let runspec = RunSpec {
         argv: argv.to_vec(),
         env: env.to_vec(),
@@ -117,9 +117,10 @@ async fn record_profile_sidecars(
         static_seed: static_seed.to_vec(),
         config_digest: config_digest.clone(),
     };
-    if let Err(e) = content_store.put_runspec(name, runspec.to_json()).await {
-        info!(error = %e, "could not write .runspec sidecar (non-fatal)");
-    }
+    content_store.put_runspec(name, runspec.to_json()).await.map_err(|e| {
+        crate::failloud::record(crate::failloud::Leak::Sidecar, name, &e);
+        anyhow::anyhow!("failed to write the .runspec sidecar of base '{name}': {e}")
+    })?;
     let meta = BootSetMeta {
         version: BOOT_SET_META_VERSION,
         fingerprint: fingerprint.unwrap_or_default().to_string(),
@@ -128,9 +129,11 @@ async fn record_profile_sidecars(
         profiled_at: chrono::Utc::now().to_rfc3339(),
         config_digest,
     };
-    if let Err(e) = content_store.put_boot_set_meta(name, meta.to_json()).await {
-        info!(error = %e, "could not write .boot-set.meta sidecar (non-fatal)");
-    }
+    content_store.put_boot_set_meta(name, meta.to_json()).await.map_err(|e| {
+        crate::failloud::record(crate::failloud::Leak::Sidecar, name, &e);
+        anyhow::anyhow!("failed to write the .boot-set.meta sidecar of base '{name}': {e}")
+    })?;
+    Ok(())
 }
 
 /// Publish a blessed base through `ContentStore::publish_base`: a base another writer published under the name is never replaced (a bless
@@ -508,7 +511,7 @@ pub async fn run_bless_oci(
         &[],
         Some(resolved.manifest_digest().to_string()),
     )
-    .await;
+    .await?;
 
     let elapsed = start.elapsed();
 
@@ -522,8 +525,7 @@ pub async fn run_bless_oci(
     Ok(())
     }
     .await;
-    drop_scratch_manifest(&content_store, &db_path, &format!("bless-oci-{}", name)).await;
-    outcome
+    drop_scratch_manifest(&content_store, &db_path, &format!("bless-oci-{}", name), outcome).await
 }
 
 /// Bless an OCI image into a **read-only EROFS** base — the correct format for
@@ -767,7 +769,7 @@ pub async fn run_bless_oci_erofs(
         &boot_paths,
         Some(resolved.manifest_digest().to_string()),
     )
-    .await;
+    .await?;
 
     println!("Blessed '{}' from OCI image as read-only EROFS:", name);
     println!("  Image:           {}", image_ref);
@@ -778,8 +780,7 @@ pub async fn run_bless_oci_erofs(
     Ok(())
     }
     .await;
-    drop_scratch_manifest(&content_store, &db_path, &format!("bless-erofs-{}", name)).await;
-    outcome
+    drop_scratch_manifest(&content_store, &db_path, &format!("bless-erofs-{}", name), outcome).await
 }
 
 /// Bless an OCI image as **content-addressed layers** (layers survive).
@@ -1337,6 +1338,74 @@ mod tests {
             assert_eq!(blake3_128(&decompressed), hash);
             let expected = vec![(offset + 1) as u8; BLOCK_SIZE as usize];
             assert_eq!(decompressed, expected);
+        }
+    }
+
+    /// A bless scratch manifest that cannot be removed fails a bless that succeeded and never replaces the error of one that failed; both are counted.
+    #[tokio::test]
+    async fn a_scratch_manifest_that_cannot_be_removed_fails_a_successful_bless() {
+        use crate::failloud::{Leak, count, test_store::DeleteFailing};
+        let fail = Arc::new(DeleteFailing::new("bless-oci-"));
+        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        cs.put_manifest("bless-oci-x", b"scratch".to_vec(), None).await.unwrap();
+        let before = count(Leak::ScratchManifest);
+        let r = drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(())).await;
+        assert!(r.is_err(), "a root left in the pool behind a success is a failure");
+        let r2 = drop_scratch_manifest(&cs, "db", "bless-oci-x", Err::<(), _>(anyhow::anyhow!("the bless failed"))).await;
+        assert_eq!(r2.unwrap_err().to_string(), "the bless failed", "the bless's own error stands");
+        assert!(count(Leak::ScratchManifest) >= before + 2);
+        fail.heal();
+        drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(())).await.unwrap();
+        assert!(!cs.head_manifest("bless-oci-x").await.unwrap(), "removed once the store heals");
+    }
+
+    /// A sidecar that does not land fails the bless.
+    #[tokio::test]
+    async fn a_sidecar_that_does_not_land_fails_the_bless() {
+        use crate::failloud::{Leak, count};
+        let store = Arc::new(PutFailing { inner: InMemory::new() });
+        let cs = ContentStore::new(store as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let before = count(Leak::Sidecar);
+        let r = record_profile_sidecars(&cs, "base", Some("fp"), "ext4", 0, &[], &[], "/", &[], None).await;
+        assert!(r.is_err(), "the runspec could not be written");
+        assert!(count(Leak::Sidecar) > before);
+    }
+
+    /// An object store whose every PUT fails.
+    #[derive(Debug)]
+    struct PutFailing {
+        inner: InMemory,
+    }
+    impl std::fmt::Display for PutFailing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PutFailing")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for PutFailing {
+        async fn put_opts(&self, _: &ObjectPath, _: object_store::PutPayload, _: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            Err(object_store::Error::Generic { store: "PutFailing", source: Box::new(std::io::Error::other("simulated put failure")) })
+        }
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
         }
     }
 }

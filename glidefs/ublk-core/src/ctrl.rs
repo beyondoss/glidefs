@@ -1532,20 +1532,25 @@ impl UblkCtrlInner {
         //
         // 2) this is new command which has been issued via ioctl encoding
         // already
-        //
-        // 3) the device does not exist (-ENODEV): a legacy opcode cannot find it
-        // either, and on a kernel without legacy opcodes it answers -EOPNOTSUPP,
-        // which hides "the device is gone" from the caller
-        if res >= 0
-            || res == -libc::EBUSY
-            || res == -libc::ENODEV
-            || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2)
-        {
+        // Only the kernel's answer to an opcode it does not know (`-EOPNOTSUPP`: ublk_drv.c's `default:` arm) is asked again with the
+        // legacy one (`ublk_ctrl_kernel::legacy_retry`): a kernel from before the ioctl encoding. Any other failure is the command's own
+        // answer (`-EEXIST`, `-ENOMEM`, `-EINVAL`...) and is returned unchanged. A command that is already legacy-encoded is never asked
+        // again. If the legacy attempt also fails, its error is the result and the encoded attempt's is logged by the caller loop.
+        if !glidefs_kernels::ublk_ctrl_kernel::legacy_retry(res) || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2) {
             false
         } else {
             *new_data = *data;
             new_data.cmd_op = legacy_op;
             true
+        }
+    }
+
+    /// The legacy retry ran and failed too: its error is the result; the encoded attempt's is kept in the log.
+    fn log_encoded_failure(data: &UblkCtrlCmdData, encoded_res: Option<i32>, res: i32) {
+        if let Some(first) = encoded_res {
+            if res < 0 {
+                log::warn!("ublk ctrl cmd {:x}: the encoded opcode answered {first}; the legacy retry also failed with {res}", data.cmd_op);
+            }
         }
     }
 
@@ -1571,6 +1576,7 @@ impl UblkCtrlInner {
 
         let mut new_data = *data;
         let mut res: i32 = 0;
+        let mut encoded_res: Option<i32> = None;
 
         for _ in 0..2 {
             let (old_buf, _new) = new_data.prep_un_privileged_dev_path(self);
@@ -1581,7 +1587,9 @@ impl UblkCtrlInner {
             if !Self::ublk_ctrl_need_retry(&mut new_data, data, res) {
                 break;
             }
+            encoded_res = Some(res);
         }
+        Self::log_encoded_failure(data, encoded_res, res);
 
         self.ublk_err_to_result(res)
     }
@@ -1599,6 +1607,7 @@ impl UblkCtrlInner {
 
         let mut new_data = *data;
         let mut res: i32 = 0;
+        let mut encoded_res: Option<i32> = None;
 
         for _ in 0..2 {
             let (old_buf, _new) = new_data.prep_un_privileged_dev_path(self);
@@ -1610,7 +1619,9 @@ impl UblkCtrlInner {
             if !Self::ublk_ctrl_need_retry(&mut new_data, data, res) {
                 break;
             }
+            encoded_res = Some(res);
         }
+        Self::log_encoded_failure(data, encoded_res, res);
 
         self.ublk_err_to_result(res)
     }
@@ -2876,6 +2887,26 @@ impl UblkCtrl {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod legacy_retry_tests {
+    use super::*;
+
+    /// A fake ctrl answer for the ioctl-encoded ADD_DEV: `-EOPNOTSUPP` (a kernel from before the encoding) is asked again with the legacy
+    /// opcode; every other answer is the command's own and is not.
+    #[test]
+    fn only_an_encoded_opcode_answered_eopnotsupp_is_retried_with_the_legacy_one() {
+        let data = UblkCtrlCmdData::new_simple_cmd(sys::UBLK_U_CMD_ADD_DEV);
+        let mut new = data;
+        assert!(UblkCtrlInner::ublk_ctrl_need_retry(&mut new, &data, -libc::EOPNOTSUPP));
+        assert_eq!(new.cmd_op, sys::UBLK_CMD_ADD_DEV, "the retry carries the legacy opcode");
+        for res in [0, 3, -libc::EINVAL, -libc::EEXIST, -libc::ENOMEM, -libc::EBUSY] {
+            let mut new = data;
+            assert!(!UblkCtrlInner::ublk_ctrl_need_retry(&mut new, &data, res), "{res} is the command's own answer");
+            assert_eq!(new.cmd_op, data.cmd_op);
         }
     }
 }

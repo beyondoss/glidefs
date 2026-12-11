@@ -382,6 +382,20 @@ pub struct SnapshotResponse {
     pub tag: Option<String>,
 }
 
+/// One attempt to create a new volume (`ExportRouter::begin_unsaved`), in memory: the pool its store state is in, the token it carried and a random
+/// nonce it stamps on every manifest it PUTs (`VolumeManifest::writer`), so its unwind deletes only a manifest this attempt wrote.
+pub struct UnsavedAttempt {
+    intent: UnsavedIntent,
+}
+
+struct UnsavedIntent {
+    name: String,
+    pool: String,
+    generation: u64,
+    lease_revision: u64,
+    nonce: u128,
+}
+
 /// State for a single export.
 pub struct ExportState {
     pub handler: Arc<BlockHandler>,
@@ -678,6 +692,8 @@ pub struct ExportRouter {
 
     /// Forks that found their cached source stale at the recheck and retried against the store (`glidefs_fork_stale_cache_retries_total`).
     fork_stale_cache_retries: AtomicU64,
+    /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
+    unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
     /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
@@ -967,6 +983,7 @@ impl ExportRouter {
             ),
         };
 
+
         let manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>> =
             foyer::Cache::builder(config.manifest_cache_bytes)
                 .with_name("glidefs-manifest-cache")
@@ -1011,6 +1028,7 @@ impl ExportRouter {
             flush_semaphore,
             ssd_utilization: Arc::new(AtomicU64::new(0f64.to_bits())),
             fork_stale_cache_retries: AtomicU64::new(0),
+            unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "linux")]
@@ -3322,10 +3340,16 @@ impl ExportRouter {
             // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
             return outcome;
         }
-        if let Err(e) = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await {
-            warn!(name = %name, error = %e, "bless scratch manifest not removed");
-        }
-        outcome
+        // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
+        // (`failloud::settle`). The base is published by then, so a rerun answers `BaseConflict` (a bless draws a fresh uuid); its own
+        // cleanup still runs on that exit and removes the scratch manifest: the error says so.
+        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
+            RouterError::Manifest(format!(
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} (it pins the bless's packs): {e}; \
+                 a second bless of '{name}' answers BaseConflict and removes it"
+            ))
+        });
+        crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, name)
     }
 
     async fn run_bless_oci_task_inner(
@@ -3430,7 +3454,7 @@ impl ExportRouter {
         ));
 
         // --- Pull + ingest OCI image ---
-        let uuid: [u8; 16] = rand::random();
+        let uuid = bless_uuid(&resolved.manifest_digest());
         let ingest_opts = IngestOptions {
             writer_options: vec![
                 WriterOption::MaximumDiskSize(device_size as i64),
@@ -4145,8 +4169,13 @@ impl ExportRouter {
     /// names). The in-memory manifest is not asked: a stale holder's copy still carries the stale token. The ETag and store come back so a purge
     /// can claim the record conditionally on exactly what was read.
     async fn read_holder(&self, name: &str) -> HolderRead {
+        self.read_holder_in(name, None).await
+    }
+
+    /// [`Self::read_holder`] against an explicit store (a volume with no definition and no export: an unsaved create's pool).
+    async fn read_holder_in(&self, name: &str, store: Option<Arc<ContentStore>>) -> HolderRead {
         use glidefs_kernels::export_lifecycle::Stored;
-        let in_map = self.exports.get(name).map(|e| Arc::clone(&e.value().content_store));
+        let in_map = store.or_else(|| self.exports.get(name).map(|e| Arc::clone(&e.value().content_store)));
         let cs = match in_map {
             Some(cs) => cs,
             None => match self.load_export(name).await {
@@ -4207,13 +4236,36 @@ impl ExportRouter {
         generation: u64,
         lease_revision: u64,
     ) -> Result<(), RouterError> {
+        self.admit_mutation_in(op, name, generation, lease_revision, None, None).await
+    }
+
+    /// [`Self::admit_mutation`] against an explicit store, and, with `writer`, only for a manifest that carries that writer nonce (an unsaved
+    /// create's own: the claim is refused as `Fenced { op: "unwind-identity" }` for an absent manifest or another attempt's, so a purge never
+    /// takes a manifest it did not write). The nonce is checked on the manifest the claim's If-Match PUT replaces.
+    async fn admit_mutation_in(
+        &self,
+        op: glidefs_kernels::export_lifecycle::Mutation,
+        name: &str,
+        generation: u64,
+        lease_revision: u64,
+        store: Option<Arc<ContentStore>>,
+        writer: Option<u128>,
+    ) -> Result<(), RouterError> {
         use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Mutation, lifecycle_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
         let life_op = if op == Mutation::Purge { LifeOp::Purge } else { LifeOp::Promote };
         // The bound is the kernel's (`attempts::Site::AdmitClaim`).
         let mut claims_lost = 0u32;
         loop {
-            let held = self.read_holder(name).await;
+            let held = self.read_holder_in(name, store.clone()).await;
+            // An unreadable holder is not "not ours": it falls to the gate, which answers `Unavailable` (a retry).
+            if let Some(w) = writer
+                && !cfg!(feature = "mut_unwind_ignores_identity")
+                && !matches!(held.stored, glidefs_kernels::export_lifecycle::Stored::Unreadable)
+                && !matches!(&held.manifest, Some(m) if m.writer == w)
+            {
+                return Err(RouterError::Fenced { name: name.to_string(), op: "unwind-identity", generation, lease_revision });
+            }
             let (resizing, mine) = self.resize_state(name);
             match lifecycle_gate(life_op, resizing, mine, held.stored, generation, lease_revision) {
                 Gate::Resizing => return Err(RouterError::Resizing(name.to_string())),
@@ -4500,6 +4552,104 @@ impl ExportRouter {
                 "cleanup_failed_create: local files kept, they hold acked writes the store lacks; a retry replays them"
             );
         }
+    }
+
+    /// Begin an attempt to create a NEW volume (no definition before it). In memory only: no store round trip on the create's path. What the
+    /// attempt wrote is deleted by its own unwind ([`Self::unwind_failed_create`]); an unwind that fails, or a process that dies first, leaves
+    /// a manifest with no definition, which the purge instd sends for a failed create deletes (`purge_absent_export`).
+    pub fn begin_unsaved(&self, name: &str, pool: &str, generation: u64, lease_revision: u64) -> UnsavedAttempt {
+        let nonce = rand::random::<u128>().max(1);
+        UnsavedAttempt { intent: UnsavedIntent { name: name.to_string(), pool: pool.to_string(), generation, lease_revision, nonce } }
+    }
+
+    /// Stamp the attempt's nonce on the export's in-memory manifest, so every manifest the attempt PUTs from here (the seize, a flush) carries it.
+    /// The unwind deletes a manifest only when it carries this nonce.
+    pub fn stamp_writer(&self, name: &str, attempt: &UnsavedAttempt) {
+        if let Some(e) = self.exports.get(name) {
+            e.value().volume_manifest.write().writer = attempt.intent.nonce;
+        }
+    }
+
+    /// Unwind a failed attach, and delete what it wrote to the store when the attach made the volume (`attempt` is `Some`).
+    ///
+    /// The decision is `attach_kernel::unwind_purge`: delete only a volume with no definition before the attach and none now (re-read after
+    /// the teardown), whose purge was claimed (`admit_mutation_in`: the token admitted AND the manifest carries this attempt's nonce, claimed
+    /// by an If-Match PUT, so no attach is granted after it). A purge that fails or cannot read a fact is counted and returned; the manifest
+    /// then stays for the purge instd sends (`purge_absent_export`).
+    ///
+    /// **Idempotent**: an export that is gone and a manifest already deleted are `Ok`.
+    pub async fn unwind_failed_create(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) -> Result<(), RouterError> {
+        self.cleanup_failed_create(name, transport).await;
+        match attempt {
+            Some(a) => self.decide_unsaved(&a.intent).await,
+            None => Ok(()),
+        }
+    }
+
+    fn unsaved_store(&self, pool: &str) -> Arc<ContentStore> {
+        let base = format!("{}/exports/{}", self.db_path, pool);
+        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
+    }
+
+    /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
+    /// purge is claimed with the attempt's identity, then [`Self::finish_unsaved`] re-reads the definition and applies the kernel's verdict.
+    async fn decide_unsaved(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
+        use glidefs_kernels::attach_kernel::Know;
+        use glidefs_kernels::export_lifecycle::Mutation;
+        let cs = self.unsaved_store(&i.pool);
+        let admitted = if matches!(self.export_defined(&i.name).await, Ok(false)) {
+            match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce)).await {
+                Ok(()) => Know::Yes,
+                Err(RouterError::Fenced { .. }) => Know::No,
+                Err(_) => Know::Unknown,
+            }
+        } else {
+            Know::Unknown
+        };
+        self.finish_unsaved(i, &cs, admitted).await
+    }
+
+    /// Apply the kernel's verdict for an unsaved create's store state, and settle its intent. `Delete` runs `purge_s3_state` then removes the
+    /// intent; `Keep` removes it; `Retry` (or a failed purge) leaves it and counts the failure.
+    ///
+    /// The one window left is between the definition re-read here and `delete_manifest` (object_store 0.12.5 has no conditional delete). It
+    /// is closed by the claim made just before: the manifest read at the claim carried this attempt's nonce and was replaced by the Purging
+    /// record with an If-Match PUT, and every writer of that key is conditional (`publish_mode`; nothing is a plain overwrite), so after the
+    /// claim no attach is granted (`thm_no_attach_after_a_purge_claim`), no definition is saved by one, and the DELETE removes our own record.
+    /// A writer that read the manifest before the claim fails its If-Match; one that seized first changed the nonce and the claim refused.
+    async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, fence_claim: glidefs_kernels::attach_kernel::Know) -> Result<(), RouterError> {
+        use glidefs_kernels::attach_kernel::{Know, Purge, unwind_purge};
+        let defined_now = match self.export_defined(&i.name).await {
+            Ok(true) => Know::Yes,
+            Ok(false) => Know::No,
+            Err(_) => Know::Unknown,
+        };
+        match unwind_purge(false, defined_now, fence_claim) {
+            Purge::Delete => {
+                if let Err(e) = self.purge_s3_state(&i.name, &i.pool, cs).await {
+                    self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
+                    error!(export = %i.name, error = %e, "unwind of a failed create could not delete its store state; the purge of the name deletes it");
+                    return Err(e);
+                }
+                Ok(())
+            }
+            Purge::Keep => Ok(()),
+            Purge::Retry => {
+                self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
+                warn!(export = %i.name, "unwind of a failed create could not read the definition or the holder; the manifest stays for the purge of the name");
+                Err(RouterError::HolderUnreadable { name: i.name.clone(), op: "unwind" })
+            }
+        }
+    }
+
+    /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
+    pub fn unsaved_unwind_failures(&self) -> u64 {
+        self.unsaved_failures.load(Ordering::Relaxed)
+    }
+
+    /// An attach was interrupted with no runtime to unwind it: counted, never silent; the purge of the name deletes what it wrote.
+    pub fn count_skipped_unwind(&self, _name: &str) {
+        self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Hold the export set steady for the life of the returned guard: every
@@ -5134,6 +5284,16 @@ fn extract_export_name(path: &str, db_path: &str) -> Option<String> {
         return Some(name.to_string());
     }
     None
+}
+
+/// The filesystem uuid of a bless, from the image's manifest digest (as `cli/bless.rs` does): the same image gives the same ext4 bytes and
+/// the same content-addressed packs, so a bless run again after a failed cleanup publishes identical manifest content (`publish_base`
+/// answers `AlreadyThere`) and succeeds. A random uuid makes the rerun a permanent `BaseConflict` (`mut_bless_uuid_random`).
+fn bless_uuid(manifest_digest: &str) -> [u8; 16] {
+    if cfg!(feature = "mut_bless_uuid_random") {
+        return rand::random();
+    }
+    crate::oci::ext4_store::deterministic_uuid(manifest_digest)
 }
 
 #[cfg(test)]
@@ -8327,6 +8487,17 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            // The outage covers manifest reads too: a PUT that errored and cannot be re-read stays an error (`manifest_publish::on_ambiguous`
+            // adopts only what the store shows; identical bytes already in the store are the manifest the writer wanted, so a readable store
+            // would make the failed PUT a success).
+            if location.as_ref().contains("manifests/")
+                && (self.fail_manifest.load(Ordering::SeqCst) || self.manifest_puts.load(Ordering::SeqCst) >= self.fail_from.load(Ordering::SeqCst))
+            {
+                return Err(object_store::Error::Generic {
+                    store: "ManifestFailingStore",
+                    source: Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "simulated manifest outage")),
+                });
+            }
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
@@ -8651,7 +8822,9 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (router, store, before) = fork_fault_setup(&temp).await;
 
+        // The re-read after the 503 also fails (the outage): the PUT is not known to have landed, so the fork fails and rolls the child back.
         store.land_then_fail.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         assert!(failed.is_err(), "the child's PUT answered with an error: {failed:?}");
         assert!(store.child_in_store.load(Ordering::SeqCst), "the PUT landed");
@@ -8659,6 +8832,23 @@ mod tests {
         assert_eq!(router.fork_rollback_failures(), 0);
 
         router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry creates the child afresh");
+    }
+
+    /// The child's PUT lands and answers 503 and the store is readable: the publish re-reads, finds exactly the bytes it sent, and owns the
+    /// child (`manifest_publish::on_ambiguous`), so the fork goes through and leaves exactly what a fork leaves (no leaked manifest: the
+    /// definition names it and a purge deletes it).
+    #[tokio::test]
+    async fn a_fork_whose_put_landed_and_errored_is_owned_and_completes() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+
+        store.land_then_fail.store(1, Ordering::SeqCst);
+        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the landed PUT is the fork's own");
+        assert!(store.child_in_store.load(Ordering::SeqCst));
+        assert_eq!(router.fork_rollback_failures(), 0);
+        router.save_export(&fork_child_config()).await.unwrap();
+        router.purge_export("child", 0, 0).await.unwrap();
+        assert_eq!(store.keys().await, before, "nothing of the fork is left after the purge");
     }
 
     /// The same end when the recheck of the source cannot run (its HEAD errors): the child goes, and the error is the HEAD's.
@@ -8697,6 +8887,7 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.land_then_fail.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
         store.fail_child_deletes.store(1, Ordering::SeqCst);
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         match &failed {
@@ -8726,7 +8917,7 @@ mod tests {
         let (router, store, _) = fork_fault_setup(&temp).await;
 
         store.land_then_fail.store(1, Ordering::SeqCst);
-        store.fail_child_gets.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(2, Ordering::SeqCst); // the publish's re-read after the 503, then the rollback's read
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         match &failed {
             Err(RouterError::ForkRollbackFailed { rollback, .. }) => assert!(rollback.contains("could not be read"), "{rollback}"),
@@ -8817,5 +9008,28 @@ mod tests {
 
         // Idempotent: the purge of a name with nothing at all is a no-op.
         router.purge_export("orphan", 0, 0).await.unwrap();
+    }
+
+    /// A bless whose scratch manifest could not be removed is run again: the uuid (so the manifest content) is the image's, the republish is
+    /// `AlreadyThere`, and the rerun removes the scratch manifest and succeeds (`mut_bless_uuid_random`: the uuid differs per run).
+    #[tokio::test]
+    async fn a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest() {
+        use crate::failloud::{settle, Leak, test_store::DeleteFailing};
+        assert_eq!(bless_uuid("sha256:abc"), bless_uuid("sha256:abc"), "the same image, the same uuid");
+        assert_ne!(bless_uuid("sha256:abc"), bless_uuid("sha256:def"));
+        let fail = Arc::new(DeleteFailing::new("bless-oci-"));
+        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let data = VolumeManifest::new(1 << 20, 4096).serialize().unwrap();
+        async fn run(cs: &ContentStore, data: &[u8]) -> Result<(), String> {
+            cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.ok();
+            let outcome = ExportRouter::publish_blessed_base(cs, "img", "bases/img", data.to_vec()).await.map_err(|e| e.to_string());
+            let cleanup = cs.delete_manifest("db", "bless-oci-img").await.map_err(|e| e.to_string());
+            settle(outcome, cleanup, Leak::ScratchManifest, "img")
+        }
+        assert!(run(&cs, &data).await.is_err(), "the base is published but the scratch manifest stays: the bless fails");
+        assert!(cs.head_manifest("bless-oci-img").await.unwrap(), "the scratch manifest is still there");
+        fail.heal();
+        run(&cs, &data).await.expect("the rerun publishes the same content (AlreadyThere) and removes the scratch manifest");
+        assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "no scratch manifest is left");
     }
 }
