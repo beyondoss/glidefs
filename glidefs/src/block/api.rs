@@ -1805,7 +1805,7 @@ where
                     }
                 }
                 {
-                    use crate::block::ublk::device_map::{GIVE_UPS, QUARANTINED, UNREGISTER_FAILURES, WRITE_FAILURES};
+                    use crate::block::device_map::{GIVE_UPS, QUARANTINED, UNREGISTER_FAILURES, WRITE_FAILURES};
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_write_failures_total writes of ublk_devices.json that failed (each is retried with backoff; a create or delete waits on it). Rising means the cache dir is unwritable");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_write_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_write_failures_total {}", WRITE_FAILURES.load(Ordering::Relaxed));

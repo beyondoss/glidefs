@@ -20,7 +20,6 @@
 
 pub mod buffer_pool;
 pub mod device;
-pub(crate) mod device_map;
 mod ffi_layout;
 pub mod numa;
 pub(crate) mod teardown;
@@ -31,6 +30,7 @@ use worker_pool::WorkerPool;
 
 use crate::block::handler::BlockHandler;
 pub use device::KernelFeatures;
+use crate::block::device_map;
 pub use device_map::{Flush, WriteError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

@@ -117,25 +117,17 @@ impl NbdDeviceManager {
         map
     }
 
-    /// Persist current device mapping to disk.
-    fn persist_devices(&self) {
+    /// Persist current device mapping to disk: the same atomic write as the ublk map (`device_map::write_file`: a temporary file, fsync,
+    /// rename, directory fsync), so a restart reads the old file or the new one, never a torn one. A failed write is counted
+    /// (`glidefs_ublk_device_map_write_failures_total` shares the counter) and returned: the caller owns the failure.
+    fn persist_devices(&self) -> std::io::Result<()> {
+        use crate::block::device_map::{note_failure, write_file};
         let Some(ref cache_dir) = self.cache_dir else {
-            return;
+            return Ok(());
         };
-        let map: HashMap<&str, i32> = self
-            .devices
-            .iter()
-            .map(|(name, dev)| (name.as_str(), dev.dev_index))
-            .collect();
+        let ids: Vec<(String, i32)> = self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_index)).collect();
         let path = cache_dir.join(DEVICE_MAP_FILE);
-        match serde_json::to_string(&map) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
-                    warn!(path = %path.display(), error = %e, "failed to persist nbd device map");
-                }
-            }
-            Err(e) => warn!(error = %e, "failed to serialize nbd device map"),
-        }
+        write_file(&path, &ids).inspect_err(|e| note_failure(&path, e))
     }
 
     /// Register an NBD kernel device for an export. Returns `/dev/nbdN`.
@@ -367,7 +359,15 @@ impl NbdDeviceManager {
                 shutdown,
             },
         );
-        self.persist_devices();
+        // The map names every device a caller has been told exists: when it cannot be written the device is taken down again, so the
+        // caller's error is true (a restart would not find the export).
+        if let Err(e) = self.persist_devices() {
+            tracing::error!(export = %export_name, error = %e, "nbd device map not written: taking the device down again");
+            if let Err(down) = self.remove_device(export_name).await {
+                anyhow::bail!("nbd device map not written ({e}) and the device could not be taken down: {down}");
+            }
+            anyhow::bail!("nbd device map not written: {e}");
+        }
 
         Ok(dev_path)
     }
@@ -442,8 +442,8 @@ impl NbdDeviceManager {
         // Let the session finish the drain the disconnect started, then join it.
         stop_session(device.shutdown, device.session_handle, disconnected).await;
 
-        self.persist_devices();
-        Ok(())
+        // A stale entry is harmless (a restart skips an export with no definition), but the failure is the caller's to see.
+        self.persist_devices().map_err(|e| anyhow::anyhow!("nbd device map not written after removing '{export_name}': {e}"))
     }
 
     /// Shutdown all NBD devices (full shutdown — disconnects kernel devices).
@@ -720,5 +720,33 @@ async fn client_handshake(
         }
 
         // NBD_REP_INFO = informational, keep reading
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::device_map::WRITE_FAILURES;
+    use std::sync::atomic::Ordering;
+
+    /// The nbd map is written by the atomic writer: the file holds the whole map, no temporary file is left, and a restart's loader reads it.
+    #[test]
+    fn the_nbd_map_is_written_whole_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = NbdDeviceManager::new().with_cache_dir(dir.path().to_path_buf());
+        mgr.persist_devices().unwrap();
+        assert_eq!(mgr.load_persisted_indices(), HashMap::new());
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec![DEVICE_MAP_FILE.to_string()], "the rename left only the map");
+    }
+
+    /// A map that cannot be written is an error and a count, never `Ok` (it used to be a `warn!` and the device was reported registered).
+    #[test]
+    fn an_nbd_map_that_cannot_be_written_is_an_error_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = NbdDeviceManager::new().with_cache_dir(dir.path().join("no-such-dir"));
+        let before = WRITE_FAILURES.load(Ordering::Relaxed);
+        assert!(mgr.persist_devices().is_err());
+        assert!(WRITE_FAILURES.load(Ordering::Relaxed) > before);
     }
 }
