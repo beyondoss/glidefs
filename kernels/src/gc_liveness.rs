@@ -8,7 +8,7 @@
 //! * **The pending-publish marker** `{pack}.pack.{volume}@{gen}.{lease}.mk`. A writer creates it BEFORE it uploads the pack (fresh,
 //!   dedup hit or multipart alike) and removes it only after the volume manifest naming the pack is published. A pack with a marker is not
 //!   deleted. A dead writer's marker is reclaimed only when its holder cannot publish any more: the volume's manifest carries a newer fence
-//!   token, or the volume is gone ([`marker_reclaimable`]); no time. Axiom `E-fence`: a publisher superseded by a newer holder, or whose
+//!   token, or the volume is gone ([`marker_reclaimable`]); no time except the stale bound ([`marker_stale`]). Axiom `E-fence`: a publisher superseded by a newer holder, or whose
 //!   volume is purged, cannot publish a manifest.
 //! * **The claim** `{pack}.pack.claim.{token}`: each collector pass creates its OWN claim (its token from the collector lease is unique), so
 //!   collectors never contend and never remove each other's claims ([`claim_removable`]: only the owner, after its delete or on abandon).
@@ -500,6 +500,70 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)
     }
 }
 
+/// Axiom `T-publish`: no publish outlives `MAX_PUBLISH_SECS`. A writer measures the time since it started its marker's PUT (its monotonic
+/// clock) and commits a manifest naming the marker's pack only if [`publish_in_time`] holds; past it the publish aborts (counted) and the
+/// marker stays. The collector reaps a marker once its age (its wall clock minus the marker's `last_modified`) passes `MAX_PUBLISH_SECS +
+/// REAP_MARGIN_SECS`: the margin covers the manifest PUT's own duration and the skew between the two clocks
+/// ([`lemma_a_stale_marker_has_no_publish_in_flight`]).
+pub const MAX_PUBLISH_SECS: u64 = 86_400;
+pub const REAP_MARGIN_SECS: u64 = 3_600;
+
+/// A marker old enough that no publish of its pack can still be in flight.
+pub open spec fn marker_stale_spec(age_secs: int) -> bool {
+    if cfg!(feature = "mut_marker_stale_never") {
+        false
+    } else if cfg!(feature = "mut_stale_ignores_margin") {
+        age_secs > MAX_PUBLISH_SECS as int
+    } else {
+        age_secs > MAX_PUBLISH_SECS as int + REAP_MARGIN_SECS as int
+    }
+}
+
+pub fn marker_stale(age_secs: u64) -> (r: bool)
+    ensures
+        r == marker_stale_spec(age_secs as int),
+{
+    if cfg!(feature = "mut_marker_stale_never") {
+        false
+    } else if cfg!(feature = "mut_stale_ignores_margin") {
+        age_secs > MAX_PUBLISH_SECS
+    } else {
+        age_secs > MAX_PUBLISH_SECS + REAP_MARGIN_SECS
+    }
+}
+
+/// The writer's deadline: a publish naming a pack whose marker was started `elapsed_secs` ago may commit.
+pub open spec fn publish_in_time_spec(elapsed_secs: int) -> bool {
+    if cfg!(feature = "mut_publish_ignores_deadline") {
+        true
+    } else {
+        elapsed_secs <= MAX_PUBLISH_SECS as int
+    }
+}
+
+pub fn publish_in_time(elapsed_secs: u64) -> (r: bool)
+    ensures
+        r == publish_in_time_spec(elapsed_secs as int),
+{
+    if cfg!(feature = "mut_publish_ignores_deadline") {
+        true
+    } else {
+        elapsed_secs <= MAX_PUBLISH_SECS
+    }
+}
+
+/// [`marker_reclaimable`], or the marker is stale ([`marker_stale`]): a live holder's stranded marker no longer pins its pack for ever.
+pub open spec fn marker_reclaimable_aged_spec(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), age_secs: int) -> bool {
+    marker_reclaimable_spec(stamp, def, token) || marker_stale_spec(age_secs)
+}
+
+pub fn marker_reclaimable_aged(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), age_secs: u64) -> (r: bool)
+    ensures
+        r == marker_reclaimable_aged_spec(stamp, def, token, age_secs as int),
+{
+    marker_reclaimable(stamp, def, token) || marker_stale(age_secs)
+}
+
 /// After the child manifest is PUT: the source object was found, at the version the fork read.
 pub open spec fn fork_verdict_spec(found: bool, same_version: bool) -> ForkVerdict {
     if (found && same_version) || cfg!(feature = "mut_g3_no_recheck") {
@@ -594,7 +658,7 @@ pub enum Ev {
     WPublish,
     WRelease,
     WAbandon { from: Ph },
-    WFence { from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64) },
+    WFence { from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), age: int },
     WUnname,
     SrcDrop,
     /// The source object is rewritten (a new version), still naming the pack or not.
@@ -708,7 +772,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         } else {
             s
         },
-        Ev::WFence { from, stamp, def, token } => if marker_reclaimable_spec(stamp, def, token) && count(s, from) > 0 {
+        Ev::WFence { from, stamp, def, token, age } => if marker_reclaimable_aged_spec(stamp, def, token, age) && count(s, from) > 0 {
             PS { rm: s.rm + 1, ..take(s, from) }
         } else {
             s
@@ -925,13 +989,13 @@ proof fn ev_wabandon(s: PS, from: Ph)
     }
 }
 
-proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64))
+proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), age: int)
     requires
         inv(s),
     ensures
-        inv(step(s, Ev::WFence { from, stamp, def, token })),
+        inv(step(s, Ev::WFence { from, stamp, def, token, age })),
 {
-    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token }), col(step(s, Ev::WFence { from, stamp, def, token }), w)) by {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token, age }), col(step(s, Ev::WFence { from, stamp, def, token, age }), w)) by {
         assert(col_inv(s, col(s, w)));
     }
 }
@@ -1173,7 +1237,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
-        Ev::WFence { from, stamp, def, token } => ev_wfence(s, from, stamp, def, token),
+        Ev::WFence { from, stamp, def, token, age } => ev_wfence(s, from, stamp, def, token, age),
         Ev::WUnname => ev_wunname(s),
         Ev::SrcDrop => ev_srcdrop(s),
         Ev::SrcRewrite { keep } => ev_srcrewrite(s, keep),
@@ -1400,8 +1464,8 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
         s.rl > 0 ==> markers(step(s, Ev::WRelease)) == markers(s) - 1,
         s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
         s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
-        (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
-            && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
+        (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token, age: 0 }).dm == s.dm - 1
+            && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token, age: 0 }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,
 {
 }
@@ -1419,6 +1483,46 @@ pub proof fn lemma_a_kept_pack_loses_its_mark(in_manifest: bool, in_snapshot: bo
         in_manifest || in_snapshot,
     ensures
         revive_spec(in_manifest, in_snapshot, true),
+{
+}
+
+/// Safety of the age rule, no bound on any quantity. A writer started its marker at `put` and committed its publish by `commit_end`: it
+/// checked the deadline at `check` (`publish_in_time_spec(check - put)`), and the commit PUT takes at most `p` more; the store stamps the
+/// marker `last_modified >= put - skew` (skew between the two clocks); the collector listed at `reap` and read a stale age. The margin
+/// covers `p + skew`. Then the commit is over before the reap: a reaped marker's pack is named by the manifest the collector's second scan
+/// reads, or by none.
+pub proof fn lemma_a_stale_marker_has_no_publish_in_flight(put: int, check: int, commit_end: int, last_modified: int, reap: int, p: int, skew: int)
+    requires
+        check >= put,
+        publish_in_time_spec(check - put),
+        p >= 0,
+        skew >= 0,
+        commit_end <= check + p,
+        p + skew <= REAP_MARGIN_SECS as int,
+        last_modified >= put - skew,
+        marker_stale_spec(reap - last_modified),
+    ensures
+        reap > commit_end,
+{
+}
+
+/// Liveness partner of the age rule: a live holder's marker (its token is the volume's current one, the definition found) older than the
+/// bound is reclaimable, and a younger one is kept (the fence rule alone decides it).
+pub proof fn lemma_an_aged_marker_of_a_live_holder_is_reclaimed(token: (u64, u64), age: int)
+    requires
+        marker_stale_spec(age),
+    ensures
+        marker_reclaimable_aged_spec(Some(token), Def::Found, token, age),
+{
+}
+
+/// Safety partner: a young marker of a live holder is kept, and so is any marker whose definition went unanswered.
+pub proof fn lemma_a_young_marker_of_a_live_holder_is_kept(token: (u64, u64), age: int)
+    requires
+        !marker_stale_spec(age),
+    ensures
+        !marker_reclaimable_aged_spec(Some(token), Def::Found, token, age),
+        !marker_reclaimable_aged_spec(None, Def::Unknown, token, age),
 {
 }
 
