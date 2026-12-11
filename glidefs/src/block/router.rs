@@ -6,6 +6,7 @@
 
 use crate::block::cache::BlockCache;
 use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, cached_source_serves, get_json_object};
+use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::gc_liveness::ForkVerdict;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
@@ -504,9 +505,11 @@ pub struct LocalExports {
     pub load_failed: Vec<(String, String)>,
 }
 
-/// Maximum drain iterations before giving up. Prevents infinite loops when
+/// Maximum drain iterations before giving up (`attempts::Site::DrainPass`). Prevents infinite loops when
 /// concurrent writes keep producing new dirty blocks faster than we flush.
-const MAX_DRAIN_ITERATIONS: usize = 100;
+fn max_drain_iterations() -> usize {
+    bound(Site::DrainPass) as usize
+}
 
 /// How long a teardown waits for the last other reference to an export's cache to drop (polls of `CACHE_REF_WAIT_POLL`).
 const CACHE_REF_WAIT_POLLS: u32 = 100;
@@ -1383,7 +1386,9 @@ impl ExportRouter {
 
         // Bounded retries: a concurrent attach can move the manifest out from
         // under our seize CAS; re-read and re-evaluate the fence each time.
-        for _ in 0..3u32 {
+        // The bound is the kernel's (`attempts::Site::AttachSeize`).
+        let mut seizes_lost = 0u32;
+        loop {
             let (stored_gen, stored_lease) = {
                 let m = volume_manifest.read();
                 (m.generation, m.lease_revision)
@@ -1473,6 +1478,10 @@ impl ExportRouter {
                         }
                         Err(e) => return Err(e.into()),
                     }
+                    seizes_lost += 1;
+                    if next_try(Site::AttachSeize, seizes_lost, true) == Next::GiveUp {
+                        break;
+                    }
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -1480,7 +1489,7 @@ impl ExportRouter {
         }
 
         Err(RouterError::Manifest(format!(
-            "attach fence for '{name}': manifest contended, could not seize after retries"
+            "attach fence for '{name}'': manifest contended, could not seize after retries"
         )))
     }
 
@@ -3958,7 +3967,9 @@ impl ExportRouter {
         volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
         ends: fn(u64, u64, u64) -> bool,
     ) -> Result<(), RouterError> {
-        for i in 0..MAX_DRAIN_ITERATIONS {
+        let mut passes = 0u32;
+        loop {
+            let i = passes;
             let stats = cache
                 .flush_to_s3(content_store, pack_index_cache, volume_manifest)
                 .await
@@ -3975,6 +3986,10 @@ impl ExportRouter {
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
+            passes += 1;
+            if next_try(Site::DrainPass, passes, true) == Next::GiveUp {
+                break;
+            }
         }
         let remaining = crate::block::detach::remaining_after_drain(
             crate::block::detach::DrainEnd::Exhausted,
@@ -3984,12 +3999,12 @@ impl ExportRouter {
         );
         warn!(
             "drain hit iteration limit ({}), {} dirty blocks remain",
-            MAX_DRAIN_ITERATIONS, remaining,
+            max_drain_iterations(), remaining,
         );
         Err(RouterError::DrainIncomplete {
             name: name.to_string(),
             remaining,
-            iterations: MAX_DRAIN_ITERATIONS,
+            iterations: max_drain_iterations(),
         })
     }
 
@@ -4078,7 +4093,9 @@ impl ExportRouter {
         use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Mutation, lifecycle_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
         let life_op = if op == Mutation::Purge { LifeOp::Purge } else { LifeOp::Promote };
-        for _ in 0..5u32 {
+        // The bound is the kernel's (`attempts::Site::AdmitClaim`).
+        let mut claims_lost = 0u32;
+        loop {
             let held = self.read_holder(name).await;
             let (resizing, mine) = self.resize_state(name);
             match lifecycle_gate(life_op, resizing, mine, held.stored, generation, lease_revision) {
@@ -4107,13 +4124,18 @@ impl ExportRouter {
                     match claimed {
                         Ok(_) => return Ok(()),
                         // The record moved under the claim: re-read and decide again.
-                        Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => continue,
+                        Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
+                            claims_lost += 1;
+                            if next_try(Site::AdmitClaim, claims_lost, true) == Next::GiveUp {
+                                return Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name });
+                            }
+                            continue;
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
             }
         }
-        Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name })
     }
 
     /// Promote a readonly export to read-write, for a caller whose token `(generation, lease_revision)` is at or above the store's.
@@ -4468,7 +4490,7 @@ impl ExportRouter {
                 let (dirty, syncing) = (cache.dirty_block_count(), cache.syncing_block_count());
                 if !crate::block::detach::leaves_the_map(end, dirty, syncing, final_sync_ok) {
                     let remaining = crate::block::detach::remaining_after_drain(end, dirty, syncing, final_sync_ok);
-                    return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: MAX_DRAIN_ITERATIONS });
+                    return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() });
                 }
             }
         }
@@ -4545,7 +4567,7 @@ impl ExportRouter {
             return Err(RouterError::DrainIncomplete {
                 name: name.to_string(),
                 remaining,
-                iterations: MAX_DRAIN_ITERATIONS,
+                iterations: max_drain_iterations(),
             });
         }
 
@@ -4683,14 +4705,15 @@ impl ExportRouter {
         metrics: &Arc<ExportMetrics>,
     ) -> crate::block::detach::DrainEnd {
         use crate::block::detach::DrainEnd;
-        let mut backoff = Duration::from_millis(100);
-        for _ in 0..MAX_DRAIN_ITERATIONS {
+        let mut backoff = Duration::from_millis(BACKOFF_START_MS);
+        let mut passes = 0u32;
+        loop {
             match cache.flush_to_s3(content_store, pack_index_cache, volume_manifest).await {
                 Ok(stats) if crate::block::detach::drained(stats.blocks_claimed as u64, cache.dirty_block_count(), cache.syncing_block_count()) => {
                     return DrainEnd::Done;
                 }
                 Ok(_) => {
-                    backoff = Duration::from_millis(100);
+                    backoff = Duration::from_millis(BACKOFF_START_MS);
                 }
                 // A refused publish ends the drain by `manifest_publish::ending_of`, the rule the flush scheduler shares. `Abandon`: a newer
                 // fence token owns the volume or the manifest was purged; retrying cannot succeed and the dirty blocks were never committed
@@ -4712,7 +4735,7 @@ impl ExportRouter {
                 }
                 // The manifest was purged under this export (a purge claimed it over this holder's token): nothing it holds can ever
                 // commit (`manifest_publish::on_conflict` is `Gone` on every retry), so it ends as a superseded holder's drain does, and
-                // writes nothing. Retrying held a zombie's release for MAX_DRAIN_ITERATIONS backoffs (about eight minutes).
+                // writes nothing. Retrying held a zombie's release for `attempts::Site::DrainPass` backoffs (about eight minutes).
                 Err(e @ CacheError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone(_))) => {
                     metrics.record_flush_error();
                     warn!("Teardown drain for '{}' abandoned, its manifest was purged: {}", name, e);
@@ -4734,8 +4757,12 @@ impl ExportRouter {
                     }
                     warn!("Drain error for '{}' (retrying in {:?}): {}", name, backoff, e);
                     tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    backoff = Duration::from_millis(backoff_after((backoff.as_millis() as u64).min(BACKOFF_CAP_MS)));
                 }
+            }
+            passes += 1;
+            if next_try(Site::DrainPass, passes, true) == Next::GiveUp {
+                break;
             }
         }
         DrainEnd::Exhausted
