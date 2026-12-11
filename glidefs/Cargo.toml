@@ -151,6 +151,7 @@ mut_teardown_closes_before_delete = ["glidefs-kernels/mut_teardown_closes_before
 mut_del_mode_ignores_support = ["glidefs-kernels/mut_del_mode_ignores_support"]
 mut_any_error_is_unsupported = ["glidefs-kernels/mut_any_error_is_unsupported"]
 mut_async_delete_counts_as_deleted = ["glidefs-kernels/mut_async_delete_counts_as_deleted"]
+mut_reissue_delete_on_retry = ["glidefs-kernels/mut_reissue_delete_on_retry"]
 mut_sweep_ignores_version = []
 mut_backoff_unbounded = ["glidefs-kernels/mut_backoff_unbounded"]
 mut_any_error_is_gone = ["glidefs-kernels/mut_any_error_is_gone"]

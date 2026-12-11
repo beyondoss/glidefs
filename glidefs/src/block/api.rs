@@ -1796,6 +1796,7 @@ where
                     for (name, help, v) in [
                         ("glidefs_ublk_del_async_unsupported_total", "Times the kernel answered DEL_DEV_ASYNC as an opcode it does not know; every delete after is the slower synchronous DEL_DEV. Non-zero means a host kernel without DEL_DEV_ASYNC (delete throughput under churn is capped by one SRCU wait per device)", crate::block::ublk::teardown::DEL_ASYNC_UNSUPPORTED.load(Ordering::Relaxed)),
                         ("glidefs_ublk_del_sync_total", "ublk devices deleted with the synchronous DEL_DEV (a kernel without DEL_DEV_ASYNC)", crate::block::ublk::teardown::DEL_SYNC.load(Ordering::Relaxed)),
+                        ("glidefs_ublk_del_release_probe_failed_total", "Release polls (GET_DEV_INFO after DEL_DEV_ASYNC) that failed with an error other than the device being gone or still present; the step fails and is retried", crate::block::ublk::teardown::DEL_RELEASE_PROBE_FAILED.load(Ordering::Relaxed)),
                         ("glidefs_ublk_del_unreleased_total", "DEL_DEV_ASYNC commands the kernel took whose device was not released within the wait (the step failed, the device keeps its slots and is retried)", crate::block::ublk::teardown::DEL_NOT_RELEASED.load(Ordering::Relaxed)),
                     ] {
                         let _ = writeln!(output, "# HELP {name} {help}");

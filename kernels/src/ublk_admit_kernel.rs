@@ -13,19 +13,13 @@
 //!   after the stop and every queue's removal; the device's slots stay held until the delete has happened; the wait between attempts is bounded;
 //!   `-ENOENT` / `-ENODEV` mean the kernel device is already gone (idempotent).
 //!
-//! * [`del_mode`], [`close_before_delete`], [`del_verdict`], [`deleted`]: how the delete runs. A kernel that has `UBLK_U_CMD_DEL_DEV_ASYNC` is asked to delete
-//!   with the daemon's char-device handle still open (the kernel's put inside the delete is then not the last, so the device's release, an SRCU grace
-//!   period of 2-8 ms, runs in the daemon's own `close(2)` and not under the global `ublk_ctl_mutex`). A kernel that answers that opcode
-//!   `-EOPNOTSUPP` is asked with the synchronous `DEL_DEV` instead, with the handle closed first (the kernel's `DEL_DEV` waits for the last handle).
-//!   `-ENODEV`/`-ENOENT` on a delete or on `GET_DEV_INFO` mean the device does not exist ([`gone_errno`]): the delete is done. An asynchronous
-//!   delete has only been *issued* when the kernel answers; the device is deleted (its slots and number reusable) once the kernel reports it released.
-//!
 //! * [`del_mode`], [`close_before_delete`], [`del_verdict`], [`deleted`]: how the delete runs. A kernel with `UBLK_U_CMD_DEL_DEV_ASYNC` is asked to delete
 //!   with the daemon's char-device handle still open: the kernel's put inside the delete is then not the last, so the device's release (an SRCU grace
 //!   period of 2-8 ms) runs in the daemon's own `close(2)` and not under the global `ublk_ctl_mutex`. A kernel that answers that opcode `-EOPNOTSUPP` is
 //!   asked with the synchronous `DEL_DEV` instead, handle closed first (the kernel's `DEL_DEV` waits for the last handle). `-ENODEV`/`-ENOENT` mean the
 //!   device does not exist ([`gone_errno`]). An asynchronous delete has only been *issued* when the kernel answers: the device is deleted, and its slots and
-//!   number reusable, once the kernel reports it released.
+//!   number reusable, once the kernel reports it released. A delete the kernel took (or that was interrupted, `-EINTR`) is never issued again ([`issue_delete`]):
+//!   the kernel frees the device number only at its release, so a retry after the number was reused would delete a *new* device; a retry only polls for the release.
 //!
 //! * [`queues_request_ok`]: an export's `ublk_queues` request is valid only in `1..=MAX_DEVICE_QUEUES` (4, the most one device may spread over; what
 //!   the orchestrator's placement assumes). The API answers a typed 400 `ublk_queues_invalid` for anything else, before any export exists.
@@ -45,6 +39,8 @@
 //!   `close_before_delete` holds exactly for `Sync`. Liveness: both modes are reachable.
 //! * [`thm_only_an_unknown_opcode_falls_back_to_the_synchronous_delete`]: `del_verdict` is `Unsupported` only for an `Async` delete answered `-EOPNOTSUPP`;
 //!   a non-negative or gone answer is `Issued`, every other failure is `Failed` (counted, retried), never a fallback. Liveness: that answer falls back.
+//! * [`thm_a_delete_the_kernel_took_is_never_issued_again`]: `issue_delete` holds exactly while no delete was taken; `del_verdict` is `Interrupted` only for `-EINTR`
+//!   (never a fallback, never a failure to re-issue). Liveness: a first delete is issued.
 //! * [`thm_an_async_delete_is_done_only_once_the_kernel_released_the_device`]: `deleted(Async, released)` iff `released`; `deleted(Sync, _)` holds (the
 //!   synchronous delete returns after the release). Liveness: a released device is deleted.
 //!
@@ -60,7 +56,7 @@
 //! `mut_any_error_is_gone` (every error counts as deleted: `ua6_...`).
 //! `mut_del_mode_ignores_support` (always `Async`, so a kernel without the opcode never deletes: `ua8_...`), `mut_teardown_closes_before_delete` (the handle closes
 //! before an asynchronous delete: `ua8_...`, `ublk::teardown::tests::the_char_device_handle_closes_after_the_delete_not_before`), `mut_any_error_is_unsupported`
-//! (every failed async delete falls back: `ua9_...`), `mut_async_delete_counts_as_deleted` (the device is deleted when the delete was only issued, so its
+//! (every failed async delete falls back: `ua9_...`), `mut_reissue_delete_on_retry` (a retry sends the delete again, so after the number was reused it deletes a new device: `ua11_...`, `ublk::teardown::tests::a_retry_after_an_unreleased_delete_only_polls_and_never_deletes_a_reused_id`), `mut_async_delete_counts_as_deleted` (the device is deleted when the delete was only issued, so its
 //! slots are reused before the release: `ua10_...`, `ublk::teardown::tests::a_device_the_kernel_has_not_released_keeps_its_slots_until_it_is`).
 
 use vstd::prelude::*;
@@ -329,16 +325,21 @@ pub enum DelVerdict {
     Issued,
     /// The kernel does not know the asynchronous opcode: ask with the synchronous one, counted.
     Unsupported,
+    /// The wait for the release was interrupted (`-EINTR`): the kernel may have removed the device, so it is not deleted again; the release is polled.
+    Interrupted,
     /// Any other failure: counted, retried by the teardown.
     Failed,
 }
 
 /// `-EOPNOTSUPP`: `ublk_drv.c`'s `default:` arm for an opcode it does not know.
 pub const NEG_EOPNOTSUPP: i32 = -95;
+pub const NEG_EINTR: i32 = -4;
 
 pub open spec fn del_verdict_spec(mode: DelMode, res: i32) -> DelVerdict {
     if res >= 0 || res == NEG_ENOENT || res == NEG_ENODEV {
         DelVerdict::Issued
+    } else if res == NEG_EINTR {
+        DelVerdict::Interrupted
     } else if mode == DelMode::Async && res == NEG_EOPNOTSUPP {
         DelVerdict::Unsupported
     } else {
@@ -353,6 +354,8 @@ pub fn del_verdict(mode: DelMode, res: i32) -> (r: DelVerdict)
 {
     if res >= 0 || res == NEG_ENOENT || res == NEG_ENODEV {
         DelVerdict::Issued
+    } else if res == NEG_EINTR {
+        DelVerdict::Interrupted
     } else {
         match mode {
             DelMode::Async => {
@@ -375,6 +378,8 @@ pub fn del_verdict(mode: DelMode, res: i32) -> (r: DelVerdict)
 {
     if res >= 0 || res == NEG_ENOENT || res == NEG_ENODEV {
         DelVerdict::Issued
+    } else if res == NEG_EINTR {
+        DelVerdict::Interrupted
     } else {
         match mode {
             DelMode::Async => DelVerdict::Unsupported,
@@ -412,6 +417,38 @@ pub fn deleted(mode: DelMode, released: bool) -> (r: bool)
     true
 }
 
+pub open spec fn issue_delete_spec(taken: bool) -> bool {
+    !taken
+}
+
+/// Whether the teardown sends the delete command: only while the kernel has not taken one. The kernel frees a device's number at its release, so a
+/// retry that sent the command again after the number was reused would delete the new device on it.
+#[cfg(not(feature = "mut_reissue_delete_on_retry"))]
+pub fn issue_delete(taken: bool) -> (r: bool)
+    ensures
+        r == issue_delete_spec(taken),
+{
+    !taken
+}
+
+/// Mutation: every retry sends the delete again.
+#[cfg(feature = "mut_reissue_delete_on_retry")]
+pub fn issue_delete(taken: bool) -> (r: bool)
+    ensures
+        r == issue_delete_spec(taken),
+{
+    true
+}
+
+pub proof fn thm_a_delete_the_kernel_took_is_never_issued_again(taken: bool, mode: DelMode, res: i32)
+    ensures
+        issue_delete_spec(taken) ==> !taken,
+        // Liveness partner: the first delete is issued. An interrupted wait is its own verdict, in either mode.
+        issue_delete_spec(false),
+        res == NEG_EINTR ==> del_verdict_spec(mode, res) == DelVerdict::Interrupted,
+{
+}
+
 pub proof fn thm_the_delete_mode_follows_the_kernel_and_the_handle_outlives_only_an_async_delete(supported: bool, mode: DelMode)
     ensures
         (del_mode_spec(supported) == DelMode::Async) <==> supported,
@@ -429,7 +466,7 @@ pub proof fn thm_only_an_unknown_opcode_falls_back_to_the_synchronous_delete(mod
         // Liveness partners: an asynchronous delete the kernel does not know falls back; any other failure is a failure.
         del_verdict_spec(DelMode::Async, NEG_EOPNOTSUPP) == DelVerdict::Unsupported,
         del_verdict_spec(DelMode::Sync, NEG_EOPNOTSUPP) == DelVerdict::Failed,
-        (res < 0 && res != NEG_ENOENT && res != NEG_ENODEV && res != NEG_EOPNOTSUPP) ==> del_verdict_spec(mode, res) == DelVerdict::Failed,
+        (res < 0 && res != NEG_ENOENT && res != NEG_ENODEV && res != NEG_EOPNOTSUPP && res != NEG_EINTR) ==> del_verdict_spec(mode, res) == DelVerdict::Failed,
 {
 }
 

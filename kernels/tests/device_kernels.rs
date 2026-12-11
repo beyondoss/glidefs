@@ -246,6 +246,16 @@ fn ua10_an_async_delete_is_done_only_once_the_kernel_released_the_device() {
 }
 
 #[test]
+fn ua11_a_delete_the_kernel_took_is_never_issued_again() {
+    use glidefs_kernels::ublk_admit_kernel::{del_verdict, issue_delete, DelMode, DelVerdict};
+    assert!(issue_delete(false), "no delete taken yet: send it");
+    assert!(!issue_delete(true), "taken: a retry only polls for the release (the number may already be another device's)");
+    for mode in [DelMode::Async, DelMode::Sync] {
+        assert_eq!(del_verdict(mode, -4), DelVerdict::Interrupted, "-EINTR: the kernel may have removed the device");
+    }
+}
+
+#[test]
 fn ua7_a_ublk_queues_request_is_valid_from_one_to_the_cap() {
     use glidefs_kernels::ublk_admit_kernel::{queues_request_ok, MAX_DEVICE_QUEUES};
     assert_eq!(MAX_DEVICE_QUEUES, 4);

@@ -171,6 +171,7 @@ mut_purge_prefix_refuses_all	claimed	-	GAPS:C2
 mut_purge_prefix_unchecked	claimed	-	GAPS:C2
 mut_purge_refuses_clean	claimed	-	GAPS:C2
 mut_queues_unbounded	-	kernels	-
+mut_reissue_delete_on_retry	y	kernels	-
 mut_release_ignores_token	claimed	kernels	GATES-1
 mut_report_refuses_an_indexed_cut	claimed	-	GAPS:C2
 mut_report_without_index	claimed	glidefs:test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source	GATES-1

@@ -316,6 +316,7 @@ mut_del_mode_ignores_support = []
 mut_teardown_closes_before_delete = []
 mut_any_error_is_unsupported = []
 mut_async_delete_counts_as_deleted = []
+mut_reissue_delete_on_retry = []
 # ublk_admit_kernel: an export may ask for any positive number of queues: `device_kernels.rs` ua7 and the API's 400 test.
 mut_queues_unbounded = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
