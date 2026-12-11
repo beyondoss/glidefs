@@ -17,8 +17,15 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_rollback_deletes_other` (deletes a name another writer
 //! holds), `mut_rollback_keeps_sent` (the leak), `mut_rollback_forgives_unread` (a failed read is a quiet `Keep`),
-//! `mut_marker_forgets_failed` (a failed delete drops the marker), `mut_orphan_purge_skips_pool` (a purge of a name with no definition does not
+//! `mut_marker_forgets_failed` (a failed delete drops the marker), `mut_owed_forgets_failed` (a failed cleanup leaves the books),
+//! `mut_owed_sweeps_live` (the pass attempts a live name), `mut_orphan_purge_skips_pool` (a purge of a name with no definition does not
 //! look for the manifest a failed create left).
+//! * [`owed_attempts`] and [`owed_fate`]: a cleanup of a failed create or delete that could not finish after the store's retries (a 503 SlowDown
+//!   that outlasts them) is an obligation, kept until a later pass finishes it. The pass attempts an entry only when the name is not live in
+//!   this process (a live export is its owner's: [`thm_a_live_name_is_never_swept`], a sweep of a re-attached volume would purge it), and an
+//!   entry leaves the books only when its cleanup finished or the name is live ([`thm_an_owed_entry_is_retired_only_when_settled`]); liveness
+//!   [`thm_a_failed_cleanup_is_tried_again`] and [`thm_a_settled_cleanup_is_retired`] (a name that is not live is attempted each pass, and a
+//!   failure keeps the entry for the next).
 //! * [`orphan_purge`]: a purge of a name with no definition reads the pool a blank create uses (the name): [`thm_a_purge_never_forgives_an_unread_pool`],
 //!   liveness [`thm_a_manifest_with_no_definition_is_swept`].
 
@@ -174,6 +181,106 @@ pub proof fn thm_a_marker_is_released_only_when_gone(d: MarkerDelete)
 pub proof fn thm_a_marker_that_is_gone_is_released(d: MarkerDelete)
     ensures
         d == MarkerDelete::Gone ==> marker_spec(d) == MarkerFate::Released,
+{
+}
+
+/// What one pass of the owed-cleanup sweep found for an entry.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Owed {
+    /// The name is live in this process: not attempted, its owner decides.
+    Live,
+    /// The cleanup finished (or there was nothing left to delete).
+    Settled,
+    /// The cleanup failed again: the store still owes the delete.
+    Failed,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum OwedFate {
+    /// The entry leaves the books (and its durable record).
+    Retire,
+    /// The entry stays, and the next pass attempts it again.
+    Keep,
+}
+
+#[cfg(not(feature = "mut_owed_forgets_failed"))]
+pub open spec fn owed_spec(o: Owed) -> OwedFate {
+    match o {
+        Owed::Live => OwedFate::Retire,
+        Owed::Settled => OwedFate::Retire,
+        Owed::Failed => OwedFate::Keep,
+    }
+}
+
+/// Mutation (today's "the purge of the name deletes it": nobody does): a cleanup that failed is dropped from the books.
+#[cfg(feature = "mut_owed_forgets_failed")]
+pub open spec fn owed_spec(o: Owed) -> OwedFate {
+    OwedFate::Retire
+}
+
+/// What a pass does with an entry after it attempted it (or skipped it as live).
+pub fn owed_fate(o: Owed) -> (out: OwedFate)
+    ensures
+        out == owed_spec(o),
+{
+    if cfg!(feature = "mut_owed_forgets_failed") {
+        return OwedFate::Retire;
+    }
+    match o {
+        Owed::Live => OwedFate::Retire,
+        Owed::Settled => OwedFate::Retire,
+        Owed::Failed => OwedFate::Keep,
+    }
+}
+
+#[cfg(not(feature = "mut_owed_sweeps_live"))]
+pub open spec fn attempts_spec(live: bool) -> bool {
+    !live
+}
+
+/// Mutation: the pass attempts a name that is live too (a purge of a re-attached volume).
+#[cfg(feature = "mut_owed_sweeps_live")]
+pub open spec fn attempts_spec(live: bool) -> bool {
+    true
+}
+
+/// Does the pass attempt the cleanup of this name? Only when no export of the name is live in this process.
+pub fn owed_attempts(live: bool) -> (out: bool)
+    ensures
+        out == attempts_spec(live),
+{
+    if cfg!(feature = "mut_owed_sweeps_live") {
+        return true;
+    }
+    !live
+}
+
+/// A live name is never attempted: its owner (the attach that holds it) decides its store state.
+pub proof fn thm_a_live_name_is_never_swept(live: bool)
+    ensures
+        live ==> !attempts_spec(live),
+{
+}
+
+/// An entry leaves the books only when its cleanup finished or the name is live.
+pub proof fn thm_an_owed_entry_is_retired_only_when_settled(o: Owed)
+    ensures
+        owed_spec(o) == OwedFate::Retire ==> o != Owed::Failed,
+{
+}
+
+/// Liveness partner: a name that is not live is attempted every pass, so an entry is retried until the store accepts the delete.
+pub proof fn thm_a_failed_cleanup_is_tried_again(live: bool, o: Owed)
+    ensures
+        !live ==> attempts_spec(live),
+        o == Owed::Failed ==> owed_spec(o) == OwedFate::Keep,
+{
+}
+
+/// Liveness partner: a settled cleanup is retired, so the books drain once the store accepts the deletes.
+pub proof fn thm_a_settled_cleanup_is_retired(o: Owed)
+    ensures
+        o == Owed::Settled ==> owed_spec(o) == OwedFate::Retire,
 {
 }
 

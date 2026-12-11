@@ -1,4 +1,4 @@
-use glidefs_kernels::object_owner::{child_rollback, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
+use glidefs_kernels::object_owner::{owed_attempts, owed_fate, Owed, OwedFate, child_rollback, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
 
 #[test]
 fn oo1_a_rollback_deletes_only_the_bytes_the_fork_sent() {
@@ -23,4 +23,13 @@ fn oo4_a_purge_of_a_name_with_no_definition_sweeps_the_manifest_a_failed_create_
     assert_eq!(orphan_purge(OrphanRead::Manifest), OrphanPurge::SweepPool, "a manifest with no definition is a GC root: it goes");
     assert_eq!(orphan_purge(OrphanRead::Nothing), OrphanPurge::IndexOnly);
     assert_eq!(orphan_purge(OrphanRead::Unreadable), OrphanPurge::Refuse, "an unreadable pool is never 'nothing there'");
+}
+
+#[test]
+fn oo5_a_failed_cleanup_stays_owed_and_a_live_name_is_never_attempted() {
+    assert_eq!(owed_fate(Owed::Failed), OwedFate::Keep, "a cleanup that failed is tried again by the next pass, never forgotten");
+    assert_eq!(owed_fate(Owed::Settled), OwedFate::Retire);
+    assert_eq!(owed_fate(Owed::Live), OwedFate::Retire, "a live name is its owner's: the entry leaves the books");
+    assert!(!owed_attempts(true), "a live export is never purged by the pass");
+    assert!(owed_attempts(false), "a name that is not live is attempted every pass");
 }

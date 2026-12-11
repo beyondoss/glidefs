@@ -213,6 +213,10 @@ mut_rollback_keeps_sent = []
 mut_rollback_forgives_unread = []
 # object_owner: a marker whose delete failed is forgotten: glidefs `a_marker_whose_delete_failed_is_deleted_by_the_next_publish`.
 mut_marker_forgets_failed = []
+# object_owner: a failed cleanup is dropped from the owed books: glidefs `a_failed_unwind_is_owed_and_a_later_pass_finishes_it`.
+mut_owed_forgets_failed = []
+# object_owner: the owed pass attempts a name that is live: glidefs `the_owed_pass_leaves_a_live_name_alone`.
+mut_owed_sweeps_live = []
 # object_owner: a purge of a name with no definition does not look for the manifest a failed create left: glidefs `a_purge_of_a_name_with_no_definition_removes_the_manifest_a_failed_create_left`.
 mut_orphan_purge_skips_pool = []
 # The collector's sweep of orphaned snapshot index entries (`purge_index::sweep_orphan`): deletes a live entry / deletes on an unreadable manifest / deletes a fresh entry: Verus red; kernels `purge_index.rs` si1 and glidefs `cli::gc` tests.
