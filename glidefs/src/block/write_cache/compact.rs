@@ -21,7 +21,7 @@ use crate::block::pack::{PackId, PackIndexEntry};
 use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::block::block_map::Blake3Hash;
-use glidefs_kernels::compaction_kernel::{self as kernel, Act, Event, Phase, Trigger};
+use glidefs_kernels::compaction_kernel::{self as kernel, Trigger};
 
 use super::CacheError;
 
@@ -40,7 +40,8 @@ pub struct CompactionResult {
     pub chunk_idx: u32,
     /// New base pack ID.
     pub new_pack_id: PackId,
-    /// Old pack IDs that were replaced (caller may delete if not referenced by snapshots).
+    /// The packs of the old list that the swapped manifest list no longer names (`compaction_kernel::released`). The result can carry the
+    /// content id of an old pack: that one stays named and is not listed. Compaction deletes nothing; the collector decides from every root.
     pub old_pack_ids: Vec<PackId>,
     /// Number of live blocks in the new base pack.
     pub live_blocks: usize,
@@ -169,12 +170,10 @@ pub async fn compact_chunk(
     if merge_plan.live() == 0 {
         // Edge case: all packs were empty. Remove them from the manifest
         // without uploading an empty pack to S3.
-        let (phase, _) = kernel::step(Phase::Idle, Event::Upload { ok: true });
-        let applied = volume_manifest
+        let Some(swapped) = volume_manifest
             .write()
-            .replace_packs_cas(chunk_idx, pack_ids, vec![]);
-        let (_, act) = kernel::step(phase, Event::Swap { applied });
-        if act == Act::Abandon {
+            .replace_packs_cas_listing(chunk_idx, pack_ids, vec![])
+        else {
             warn!(
                 chunk_idx,
                 "compaction aborted: pack list changed during compaction (empty merge)"
@@ -182,12 +181,12 @@ pub async fn compact_chunk(
             return Err(CacheError::Io(std::io::Error::other(
                 "compaction aborted: concurrent manifest modification",
             )));
-        }
+        };
 
         return Ok(CompactionResult {
             chunk_idx,
             new_pack_id: 0,
-            old_pack_ids: pack_ids.to_vec(),
+            old_pack_ids: kernel::released(pack_ids, &swapped),
             live_blocks: 0,
             new_pack_size: 0,
         });
@@ -238,7 +237,7 @@ pub async fn compact_chunk(
                             chunk_idx, pid, pack_offset, e
                         )))?;
                     let actual_hash = crate::block::block_map::blake3_128(&decompressed);
-                    if !kernel::hash_matches(&actual_hash.0, &hash.0) {
+                    if !kernel::hash_matches(&hash.0, &actual_hash.0) {
                         return Err(CacheError::HashMismatch {
                             expected: format!("{:?}", hash),
                             actual: format!("{:?}", actual_hash),
@@ -267,28 +266,11 @@ pub async fn compact_chunk(
     // where chunk_offset is assigned (the FS writer, i.e. EROFS) or via an opt-in
     // pack-writer change that decouples data order from index order. For
     // writable/non-EROFS volumes, the runtime precise warm is the cold-read lever.
-    // The result is uploaded only with every live block (`compaction_kernel::may_upload`).
-    if !kernel::may_upload(live_block_count, blocks_for_pack.len()) {
-        return Err(CacheError::Io(std::io::Error::other(format!(
-            "compaction aborted: chunk {chunk_idx} assembled {} of {live_block_count} live blocks",
-            blocks_for_pack.len()
-        ))));
-    }
     blocks_for_pack.sort_by_key(|&(_, co, _)| co);
     let base_pack_id = crate::block::pack::content_pack_id(&blocks_for_pack);
-    let uploaded = content_store
+    let (base_pack_id, index_entries) = content_store
         .stream_chunk_pack(chunk_idx, base_pack_id, blocks_for_pack, blocks_per_chunk, owner)
-        .await;
-    let (phase, act) = kernel::step(Phase::Idle, Event::Upload { ok: uploaded.is_ok() });
-    let (base_pack_id, index_entries) = match (act, uploaded) {
-        (Act::Swap, Ok(done)) => done,
-        (_, Err(e)) => return Err(e.into()),
-        (act, Ok(_)) => {
-            return Err(CacheError::Io(std::io::Error::other(format!(
-                "compaction: chunk {chunk_idx} uploaded but the kernel said {act:?}"
-            ))));
-        }
-    };
+        .await?;
 
     // Derive pack size from index entries (for logging/stats only).
     let pack_size: u64 = index_entries
@@ -300,23 +282,19 @@ pub async fn compact_chunk(
         + (crate::block::pack::TRAILER_SIZE as u64);
 
     // 5. Update manifest: replace N packs with 1, preserving concurrent appends
-    // The result is named in memory only; the stored manifest names it once the caller syncs it (`compaction_kernel::Phase::Published`), and
-    // the old packs stay named there until then.
-    {
-        let applied = volume_manifest
-            .write()
-            .replace_packs_cas(chunk_idx, pack_ids, vec![base_pack_id]);
-        let (_, act) = kernel::step(phase, Event::Swap { applied });
-        if act == Act::Abandon {
-            warn!(
-                chunk_idx,
-                "compaction aborted: pack list changed during compaction"
-            );
-            return Err(CacheError::Io(std::io::Error::other(
-                "compaction aborted: concurrent manifest modification",
-            )));
-        }
-    }
+    // The result is named in memory only; the stored manifest names it once the caller syncs it, and names the old packs until then.
+    let Some(swapped) = volume_manifest
+        .write()
+        .replace_packs_cas_listing(chunk_idx, pack_ids, vec![base_pack_id])
+    else {
+        warn!(
+            chunk_idx,
+            "compaction aborted: pack list changed during compaction"
+        );
+        return Err(CacheError::Io(std::io::Error::other(
+            "compaction aborted: concurrent manifest modification",
+        )));
+    };
 
     // 6. Update PackIndexCache
     pack_index_cache.insert_entries(base_pack_id, &index_entries);
@@ -332,7 +310,7 @@ pub async fn compact_chunk(
     Ok(CompactionResult {
         chunk_idx,
         new_pack_id: base_pack_id,
-        old_pack_ids: pack_ids.to_vec(),
+        old_pack_ids: kernel::released(pack_ids, &swapped),
         live_blocks: live_block_count,
         new_pack_size: pack_size,
     })

@@ -1,8 +1,8 @@
-//! `compaction_kernel`: what a compaction keeps, when its manifest swap applies, and when the superseded packs are released. Red under
+//! `compaction_kernel`: what a compaction keeps, when its manifest swap applies, and which packs the swapped list stops naming. Red under
 //! `mut_compaction_drops_newest`, `mut_compaction_swap_drops_tail`, `mut_compaction_swap_needs_exact_list`,
-//! `mut_compaction_releases_before_publish` and `mut_compaction_crash_keeps_phase`.
+//! `mut_compaction_dead_entries_zero` and `mut_compaction_released_keeps_result`.
 use glidefs_kernels::compaction_kernel::{
-    dead_entries, dead_exceeds, hash_matches, may_upload, merge_newest, plan, step, swap_packs, trigger, Act, Event, Phase, Trigger,
+    dead_entries, dead_exceeds, hash_matches, merge_newest, plan, released, swap_packs, trigger, Trigger,
 };
 
 #[test]
@@ -23,13 +23,6 @@ fn a_zero_block_is_a_kept_tombstone_and_the_rest_are_fetched() {
     assert_eq!(p.live(), 2);
     let empty = plan(&[], &[]);
     assert_eq!(empty.live(), 0, "an empty merge builds no pack");
-}
-
-#[test]
-fn the_result_is_uploaded_only_with_every_live_block() {
-    assert!(may_upload(3, 3));
-    assert!(!may_upload(3, 2));
-    assert!(!may_upload(3, 4));
 }
 
 #[test]
@@ -73,39 +66,23 @@ fn a_swap_of_a_diverged_or_missing_list_aborts() {
     assert_eq!(swap_packs(None, &[100], &[400]), None, "the chunk vanished");
 }
 
-fn run(events: &[Event]) -> (Phase, Vec<Act>) {
-    let mut p = Phase::Idle;
-    let mut acts = Vec::new();
-    for e in events {
-        let (np, a) = step(p, *e);
-        p = np;
-        acts.push(a);
-    }
-    (p, acts)
+#[test]
+fn the_dead_entries_are_counted() {
+    assert_eq!(dead_entries(&[5, 7, 5, 5]), 2);
+    assert_eq!(dead_entries(&[1, 2, 3]), 0);
+    assert_eq!(dead_entries(&[4, 4, 4, 4]), 3);
+    assert!(dead_exceeds(dead_entries(&[4, 4, 4, 4]), 4, 500_000), "a chunk rewritten four times over is compacted");
 }
 
 #[test]
-fn the_superseded_packs_are_released_only_after_publish() {
-    let (p, acts) = run(&[Event::Upload { ok: true }, Event::Swap { applied: true }]);
-    assert_eq!(p, Phase::Swapped);
-    assert!(!acts.contains(&Act::ReleaseOld), "the swap alone releases nothing: the stored manifest still names the superseded packs");
-    let (p, acts) = run(&[Event::Upload { ok: true }, Event::Swap { applied: true }, Event::Publish { ok: false }]);
-    assert_eq!((p, acts[2]), (Phase::Swapped, Act::RetrySync), "a failed sync keeps the swap and retries");
-    let (p, acts) = run(&[Event::Upload { ok: true }, Event::Swap { applied: true }, Event::Publish { ok: true }]);
-    assert_eq!((p, acts[2]), (Phase::Published, Act::ReleaseOld));
-}
-
-#[test]
-fn a_refused_step_names_nothing_and_ends() {
-    assert_eq!(run(&[Event::Upload { ok: false }]), (Phase::Idle, vec![Act::Abandon]));
-    assert_eq!(run(&[Event::Upload { ok: true }, Event::Swap { applied: false }]).0, Phase::Idle);
-    assert_eq!(step(Phase::Idle, Event::Publish { ok: true }), (Phase::Idle, Act::Abandon), "an event out of order is not taken");
-}
-
-#[test]
-fn a_crash_lands_idle_from_every_phase() {
-    for p in [Phase::Idle, Phase::Uploaded, Phase::Swapped, Phase::Published] {
-        assert_eq!(step(p, Event::Crash), (Phase::Idle, Act::Restart), "from {p:?}");
-    }
-    assert_eq!(step(Phase::Swapped, Event::OtherPublish), (Phase::Swapped, Act::Nothing));
+fn a_result_that_reuses_an_old_pack_id_releases_nothing_of_it() {
+    // Old [1, 2] where pack 2 rewrote every offset of pack 1: the merge is pack 2's content, so the result carries id 2.
+    let swapped = swap_packs(Some(&[1, 2]), &[1, 2], &[2]).unwrap();
+    assert_eq!(swapped, vec![2], "the swapped list names the result");
+    assert_eq!(released(&[1, 2], &swapped), vec![1], "pack 2 is the result: it is not released");
+    // A pack a flush appended with an old pack's id stays named too.
+    let swapped = swap_packs(Some(&[1, 2, 1]), &[1, 2], &[3]).unwrap();
+    assert_eq!(swapped, vec![3, 1]);
+    assert_eq!(released(&[1, 2], &swapped), vec![2]);
+    assert_eq!(released(&[1, 2], &[3]), vec![1, 2], "the usual case releases the whole old list");
 }

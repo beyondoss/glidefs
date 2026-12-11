@@ -1,41 +1,48 @@
-//! The decisions of GlideFS's inline compaction (`write_cache/compact.rs`, `VolumeManifest::replace_packs_cas`, the flush scheduler's
-//! post-compaction sync), proven with Verus and called verbatim by them. No I/O, no clock.
+//! The decisions of GlideFS's inline compaction (`write_cache/compact.rs`, `VolumeManifest::replace_packs_cas`), proven with Verus and called
+//! verbatim by them. No I/O, no clock.
 //!
-//! Compaction merges a chunk's delta packs into one base pack. Every decision it takes is one of these:
+//! Compaction merges a chunk's delta packs into one base pack. The decisions in this module:
 //!
 //! * [`trigger`] / [`dead_exceeds`]: which chunks to compact (pack count over the threshold; or two packs or more, aged past the cooldown,
-//!   and a dead-entry ratio over the threshold).
+//!   and a dead-entry ratio over the threshold). [`dead_entries`] counts the superseded entries.
 //! * [`merge_newest`], [`plan`]: which entries the result holds. The newest entry of every `chunk_offset` is in the result; a zero block
 //!   (`comp_length == 0`) is a tombstone that is kept, not fetched; an empty merge builds no pack.
-//! * [`may_upload`], [`hash_matches`]: the result is uploaded only when every live block was fetched, and a fetched block is copied only when
-//!   its bytes hash to what the index says.
-//! * [`swap_packs`]: the manifest's compare-and-swap. The packs compaction read are replaced only when they are still the head of the
-//!   chunk's list; packs appended since stay named.
-//! * [`step`]: the phase of one compaction (`Idle`, `Uploaded`, `Swapped`, `Published`) and the action each event takes. The superseded packs
-//!   are released to the collector (`ReleaseOld`) only once the stored manifest names the result.
+//! * [`hash_matches`]: a fetched block is copied into the result only when its bytes hash to what the index says.
+//! * [`swap_packs`]: the manifest's compare-and-swap. The packs compaction read are replaced only when they are still the head of the chunk's
+//!   list; packs appended since stay named. [`released`]: the packs of the old list that the swapped list no longer names.
 //!
-//! Theorems (each `thm_` is a proof fn; the exec fns carry theirs in `ensures`):
+//! What is proven (each `thm_` is a proof fn; the exec fns carry theirs in `ensures`), for every input and with no bound:
 //!
 //! * No live block is dropped. [`merge_newest`]: the winners are exactly the last occurrence of each offset, so every offset's newest entry
-//!   is in the result ([`plan`] puts each winner in exactly one of the tombstones and the fetches). [`swap_packs`]: the result is `new` then
-//!   the packs appended since, so every other pack the chunk names stays named.
-//! * A superseded pack is released only after the stored manifest names the result: [`thm_release_follows_publish`], over the world of
-//!   [`World`] (the stored manifest, the in-memory one, the result object), with another publisher (`OtherPublish`) interleaved anywhere.
-//! * A crash at any step is recoverable: [`thm_a_crash_lands_idle`] (the next pass starts from the stored manifest), [`thm_inv_is_preserved`]
-//!   (the stored manifest names the old packs or the result at every step and every crash), [`thm_a_fresh_snapshot_swaps`] (the pass that
-//!   follows reads the stored list, so its swap applies).
+//!   is in the result; [`plan`] puts each winner in exactly one of the tombstones and the fetches. [`swap_packs`] is `swap_spec`: the swapped
+//!   list is `new` then the packs appended since, so every pack the chunk names beyond the ones read stays named
+//!   ([`thm_a_swap_keeps_every_pack_appended_since`]).
+//! * [`released`] is exactly the packs of the old list that the swapped list does not name (`released_spec`). A result may carry the content
+//!   id of an old pack (the merge of `[A, B]` where `B` rewrote every offset of `A` is `B`): that pack is in the swapped list and not in
+//!   `released`.
+//! * [`dead_entries`] is the number of entries a newer entry of the same offset supersedes (`dead_count`).
 //!
-//! Liveness partners (every refusal has one): a pack count over the threshold is always compacted ([`trigger`]); an aged chunk is always
-//! evaluated; a dead ratio over the threshold is always compacted ([`dead_exceeds`]); a hash that matches is always copied
-//! ([`hash_matches`]); a result with every live block is always uploaded ([`may_upload`]); a swap whose packs are still the head of the list
-//! always applies, so a flush that only appended never aborts it ([`thm_an_append_never_aborts_a_swap`], ranking: a swap aborts only when
-//! another compaction replaced the list, and each replacement removes a pack from the chunk); a clean pass publishes
-//! ([`thm_a_clean_pass_publishes`], ranking: the phase order).
+//! What is NOT proven here: when a pack may be deleted. The kernel names which packs this volume's manifest stops naming; whether a pack is
+//! still named by a snapshot, a fork child or a tag is decided by the collector from every root (`gc_liveness`), never by this module.
+//! Compaction itself deletes nothing.
+//!
+//! Liveness partners (each refusal has one). The fairness axioms are named; a ranking is the quantity that falls:
+//! * a chunk over the pack threshold is compacted, whatever the cooldown ([`thm_a_skip_ends`]); a chunk behind the cooldown is evaluated
+//!   once `cooldown - idle_age` cycles have passed. Axiom `A-cycles`: each flush cycle that does not write the chunk raises its `idle_age`
+//!   by one. Ranking: `cooldown - idle_age`.
+//! * a dead ratio over the threshold is compacted and one at or below it is not ([`dead_exceeds`] is an iff); a hash that is equal is
+//!   copied and one that differs is refused ([`hash_matches`] is an iff). These two verdicts are total functions of their inputs: no state to
+//!   rank.
+//! * a swap is refused only when the chunk's list no longer starts with the packs read (`swap_spec` is `None` exactly then). Appends never
+//!   refuse it ([`thm_an_append_never_aborts_a_swap`]) and a fresh snapshot of the list always applies ([`thm_a_fresh_snapshot_swaps`]).
+//!   Axiom `A-single-compactor`: one compaction of a chunk is in flight at a time (the flush scheduler awaits `compact_if_needed`, one
+//!   `compact_chunk` per chunk). Under it every refusal comes from the chunk having vanished and the retry reads a fresh snapshot; ranking:
+//!   the number of other swaps in flight, 0.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `cargo test -p glidefs-kernels --features mut_x`):
 //! `mut_compaction_drops_newest` (the oldest entry of an offset wins the merge), `mut_compaction_swap_drops_tail` (a swap forgets the packs
-//! appended since), `mut_compaction_releases_before_publish` (the superseded packs are released at the swap), `mut_compaction_crash_keeps_phase`
-//! (a crash leaves the phase as it was), `mut_compaction_swap_needs_exact_list` (the liveness partner: a swap applies only to the exact list).
+//! appended since), `mut_compaction_swap_needs_exact_list` (the liveness partner: a swap applies only to the exact list),
+//! `mut_compaction_dead_entries_zero` (no entry is ever dead), `mut_compaction_released_keeps_result` (a pack the result carries is released).
 
 use std::collections::HashMap;
 use vstd::prelude::*;
@@ -80,12 +87,17 @@ pub fn trigger(pack_count: usize, threshold: usize, cooldown: u64, idle_age: u64
     }
 }
 
-/// Liveness partners of a skip: a chunk over the threshold is compacted, and an aged chunk is evaluated.
-pub proof fn thm_a_skip_is_never_forever(pack_count: int, threshold: int, cooldown: int, idle_age: int)
+/// Liveness partner of a skip. A chunk over the threshold is always compacted. A chunk of two packs or more behind the cooldown is
+/// evaluated after `cooldown - idle_age` more cycles (axiom `A-cycles`: each cycle that does not write it raises `idle_age` by one; ranking:
+/// `cooldown - idle_age`, which falls by one per cycle and the skip ends when it reaches zero).
+pub proof fn thm_a_skip_ends(pack_count: int, threshold: int, cooldown: int, idle_age: int)
+    requires
+        cooldown > 0,
+        0 <= idle_age,
     ensures
         pack_count > threshold ==> trigger_spec(pack_count, threshold, cooldown, idle_age) == Trigger::Compact,
-        (pack_count <= threshold && pack_count >= 2 && idle_age >= cooldown)
-            ==> trigger_spec(pack_count, threshold, cooldown, idle_age) == Trigger::EvalDeadRatio,
+        (pack_count <= threshold && pack_count >= 2 && trigger_spec(pack_count, threshold, cooldown, idle_age) == Trigger::Skip)
+            ==> idle_age < cooldown && trigger_spec(pack_count, threshold, cooldown, cooldown) == Trigger::EvalDeadRatio,
 {
 }
 
@@ -132,15 +144,14 @@ proof fn lemma_last_exists(offs: Seq<u32>, i: int)
     }
 }
 
-/// The winners of a merge. `offs` is the `chunk_offset` of every entry of the chunk's packs, oldest pack first and in index order inside a
-/// pack, so a later position is a newer entry. The result lists, ascending, exactly the positions whose entry is the newest of its offset.
-#[cfg(not(feature = "mut_compaction_drops_newest"))]
-pub fn merge_newest(offs: &[u32]) -> (w: Vec<usize>)
+/// The newest position of every offset of `offs`.
+fn last_map(offs: &[u32]) -> (last: HashMap<u32, usize>)
     ensures
-        forall|k: int| 0 <= k < w.len() ==> is_last(offs@, w@[k] as int),
-        forall|k: int| 0 <= k < w.len() - 1 ==> #[trigger] w@[k] < w@[k + 1],
-        forall|i: int| is_last(offs@, i) ==> w@.contains(i as usize),
-        forall|i: int| 0 <= i < offs.len() ==> #[trigger] newest_in(offs@, w@, i),
+        forall|k: u32| last@.contains_key(k) <==> exists|j: int| 0 <= j < offs.len() && offs@[j] == k,
+        forall|k: u32| last@.contains_key(k) ==> {
+            let j = last@[k] as int;
+            0 <= j < offs.len() && offs@[j] == k && forall|j2: int| j < j2 < offs.len() ==> offs@[j2] != k
+        },
 {
     let mut last: HashMap<u32, usize> = HashMap::new();
     let mut i: usize = 0;
@@ -158,6 +169,44 @@ pub fn merge_newest(offs: &[u32]) -> (w: Vec<usize>)
         last.insert(k, i);
         i += 1;
     }
+    last
+}
+
+/// A position is the newest of its offset exactly when the map of newest positions holds it.
+proof fn lemma_last_iff(offs: Seq<u32>, last: Map<u32, usize>, i: int)
+    requires
+        0 <= i < offs.len(),
+        forall|k: u32| last.contains_key(k) <==> exists|j: int| 0 <= j < offs.len() && offs[j] == k,
+        forall|k: u32| last.contains_key(k) ==> {
+            let j = last[k] as int;
+            0 <= j < offs.len() && offs[j] == k && forall|j2: int| j < j2 < offs.len() ==> offs[j2] != k
+        },
+    ensures
+        is_last(offs, i) <==> last[offs[i]] as int == i,
+{
+    assert(last.contains_key(offs[i]));
+    let j = last[offs[i]] as int;
+    if is_last(offs, i) {
+        if j > i {
+            assert(offs[j] != offs[i]);
+        }
+        if j < i {
+            assert(offs[i] != offs[j]);
+        }
+    }
+}
+
+/// The winners of a merge. `offs` is the `chunk_offset` of every entry of the chunk's packs, oldest pack first and in index order inside a
+/// pack, so a later position is a newer entry. The result lists, ascending, exactly the positions whose entry is the newest of its offset.
+#[cfg(not(feature = "mut_compaction_drops_newest"))]
+pub fn merge_newest(offs: &[u32]) -> (w: Vec<usize>)
+    ensures
+        forall|k: int| 0 <= k < w.len() ==> is_last(offs@, w@[k] as int),
+        forall|k: int| 0 <= k < w.len() - 1 ==> #[trigger] w@[k] < w@[k + 1],
+        forall|i: int| is_last(offs@, i) ==> w@.contains(i as usize),
+        forall|i: int| 0 <= i < offs.len() ==> #[trigger] newest_in(offs@, w@, i),
+{
+    let last = last_map(offs);
     let mut w: Vec<usize> = Vec::new();
     let mut i: usize = 0;
     while i < offs.len()
@@ -175,16 +224,14 @@ pub fn merge_newest(offs: &[u32]) -> (w: Vec<usize>)
     {
         let k = offs[i];
         let j = *last.get(&k).unwrap();
+        let ghost w0 = w@;
         proof {
             assert(last@.contains_key(k)) by {
                 assert(offs@[i as int] == k);
             }
+            lemma_last_iff(offs@, last@, i as int);
         }
-        let ghost w0 = w@;
         if j == i {
-            proof {
-                assert(is_last(offs@, i as int));
-            }
             w.push(i);
             proof {
                 lemma_push_contains(w0, i);
@@ -192,25 +239,6 @@ pub fn merge_newest(offs: &[u32]) -> (w: Vec<usize>)
                 assert forall|j2: int| 0 <= j2 < i + 1 && is_last(offs@, j2) implies w@.contains(j2 as usize) by {
                     if j2 < i {
                         assert(w0.contains(j2 as usize));
-                    }
-                }
-            }
-        } else {
-            proof {
-                assert(j < offs.len());
-                if is_last(offs@, i as int) {
-                    // `j` is the newest entry of `k`: it is not before `i`; and `i` is the newest of `k`: it is not before `j`.
-                    assert(offs@[j as int] == k);
-                    if j > i {
-                        assert(offs@[j as int] != offs@[i as int]);
-                    } else {
-                        assert(j < i);
-                        assert(offs@[i as int] != k);
-                    }
-                    assert(false);
-                }
-                assert forall|j2: int| 0 <= j2 < i + 1 && is_last(offs@, j2) implies w@.contains(j2 as usize) by {
-                    if j2 == i {
                     }
                 }
             }
@@ -448,28 +476,65 @@ proof fn lemma_ascending_len(s: Seq<usize>, n: int)
     }
 }
 
-/// Entries of the chunk's packs that a newer entry of the same offset supersedes: every entry but each offset's newest.
+/// The entries among the first `k` that a newer entry of the same offset supersedes (every entry that is not the newest of its offset).
+pub open spec fn dead_count(offs: Seq<u32>, k: int) -> int
+    decreases k,
+{
+    if k <= 0 {
+        0
+    } else {
+        dead_count(offs, k - 1) + if is_last(offs, k - 1) { 0int } else { 1int }
+    }
+}
+
+/// Entries of the chunk's packs that a newer entry of the same offset supersedes.
+#[cfg(not(feature = "mut_compaction_dead_entries_zero"))]
 pub fn dead_entries(offs: &[u32]) -> (n: usize)
     ensures
+        n as int == dead_count(offs@, offs.len() as int),
         n <= offs.len(),
 {
-    let w = merge_newest(offs);
-    proof {
-        lemma_ascending_len(w@, offs.len() as int);
+    let last = last_map(offs);
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < offs.len()
+        invariant
+            i <= offs.len(),
+            n <= i,
+            n as int == dead_count(offs@, i as int),
+            forall|k: u32| last@.contains_key(k) <==> exists|j: int| 0 <= j < offs.len() && offs@[j] == k,
+            forall|k: u32| last@.contains_key(k) ==> {
+                let j = last@[k] as int;
+                0 <= j < offs.len() && offs@[j] == k && forall|j2: int| j < j2 < offs.len() ==> offs@[j2] != k
+            },
+        decreases offs.len() - i,
+    {
+        let k = offs[i];
+        proof {
+            assert(last@.contains_key(k)) by {
+                assert(offs@[i as int] == k);
+            }
+            lemma_last_iff(offs@, last@, i as int);
+        }
+        if *last.get(&k).unwrap() != i {
+            n += 1;
+        }
+        i += 1;
     }
-    offs.len() - w.len()
+    n
 }
 
-// ---- when the result is uploaded ----
-
-/// Whether the result may be uploaded: only when every live block of the plan was fetched. (`assembled` is the blocks collected; a fetch that
-/// failed ended the compaction before this.)
-pub fn may_upload(live: usize, assembled: usize) -> (r: bool)
+/// Mutation: no entry is ever dead, so the dead-ratio trigger never fires.
+#[cfg(feature = "mut_compaction_dead_entries_zero")]
+pub fn dead_entries(offs: &[u32]) -> (n: usize)
     ensures
-        r == (assembled == live),
+        n as int == dead_count(offs@, offs.len() as int),
+        n <= offs.len(),
 {
-    assembled == live
+    0
 }
+
+// ---- a fetched block ----
 
 /// Whether a block fetched from a source pack is the block the index named: its bytes hash to the index's hash. Only such a block is copied
 /// into the result, which may become the only copy once the collector deletes the sources.
@@ -500,6 +565,26 @@ pub fn hash_matches(expected: &[u8; 16], actual: &[u8; 16]) -> (r: bool)
 
 // ---- the manifest swap ----
 
+/// The list a swap leaves: `new`, then the packs `cur` holds past the `old` it read; none (the swap aborts, nothing changes) unless `cur`
+/// exists and `old` is its head.
+pub open spec fn swap_spec(cur: Option<Seq<u64>>, old: Seq<u64>, new: Seq<u64>) -> Option<Seq<u64>> {
+    match cur {
+        Some(c) => if old.len() <= c.len() && forall|i: int| 0 <= i < old.len() ==> c[i] == old[i] {
+            Some(new + c.skip(old.len() as int))
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+pub open spec fn opt_view(c: Option<&[u64]>) -> Option<Seq<u64>> {
+    match c {
+        Some(s) => Some(s@),
+        None => None,
+    }
+}
+
 /// Whether `old` is the head of `cur`.
 fn is_head(cur: &[u64], old: &[u64]) -> (r: bool)
     ensures
@@ -527,14 +612,12 @@ fn is_head(cur: &[u64], old: &[u64]) -> (r: bool)
     true
 }
 
-/// The pack list a swap leaves: `new`, then the packs `current` holds past the `old` it read. `None` (the swap aborts, nothing is changed)
-/// unless `current` exists and `old` is its head.
+/// The pack list a swap leaves (`swap_spec`).
 #[cfg(not(any(feature = "mut_compaction_swap_drops_tail", feature = "mut_compaction_swap_needs_exact_list")))]
 pub fn swap_packs(current: Option<&[u64]>, old: &[u64], new: &[u64]) -> (r: Option<Vec<u64>>)
     ensures
-        r is Some <==> (current is Some && old.len() <= current.unwrap().len()
-            && forall|i: int| 0 <= i < old.len() ==> current.unwrap()@[i] == old@[i]),
-        r is Some ==> r.unwrap()@ == new@ + current.unwrap()@.skip(old.len() as int),
+        (r is Some) == (swap_spec(opt_view(current), old@, new@) is Some),
+        r is Some ==> Some(r.unwrap()@) == swap_spec(opt_view(current), old@, new@),
 {
     match current {
         None => None,
@@ -585,9 +668,8 @@ pub fn swap_packs(current: Option<&[u64]>, old: &[u64], new: &[u64]) -> (r: Opti
 #[cfg(feature = "mut_compaction_swap_drops_tail")]
 pub fn swap_packs(current: Option<&[u64]>, old: &[u64], new: &[u64]) -> (r: Option<Vec<u64>>)
     ensures
-        r is Some <==> (current is Some && old.len() <= current.unwrap().len()
-            && forall|i: int| 0 <= i < old.len() ==> current.unwrap()@[i] == old@[i]),
-        r is Some ==> r.unwrap()@ == new@ + current.unwrap()@.skip(old.len() as int),
+        (r is Some) == (swap_spec(opt_view(current), old@, new@) is Some),
+        r is Some ==> Some(r.unwrap()@) == swap_spec(opt_view(current), old@, new@),
 {
     match current {
         None => None,
@@ -614,9 +696,8 @@ pub fn swap_packs(current: Option<&[u64]>, old: &[u64], new: &[u64]) -> (r: Opti
 #[cfg(feature = "mut_compaction_swap_needs_exact_list")]
 pub fn swap_packs(current: Option<&[u64]>, old: &[u64], new: &[u64]) -> (r: Option<Vec<u64>>)
     ensures
-        r is Some <==> (current is Some && old.len() <= current.unwrap().len()
-            && forall|i: int| 0 <= i < old.len() ==> current.unwrap()@[i] == old@[i]),
-        r is Some ==> r.unwrap()@ == new@ + current.unwrap()@.skip(old.len() as int),
+        (r is Some) == (swap_spec(opt_view(current), old@, new@) is Some),
+        r is Some ==> Some(r.unwrap()@) == swap_spec(opt_view(current), old@, new@),
 {
     match current {
         None => None,
@@ -639,238 +720,154 @@ pub fn swap_packs(current: Option<&[u64]>, old: &[u64], new: &[u64]) -> (r: Opti
     }
 }
 
-/// Liveness partner of an aborted swap: a flush only appends, and a swap whose `old` is the head of the list is not aborted by an append.
-pub proof fn thm_an_append_never_aborts_a_swap(cur: Seq<u64>, old: Seq<u64>, appended: Seq<u64>)
+/// Liveness partner of an aborted swap. A flush only appends: a swap that applied to `cur` applies to `cur` with packs appended, and the
+/// appended packs stay named. A swap refuses only a list that no longer starts with `old` (or a chunk that vanished), so under axiom
+/// `A-single-compactor` (one compaction of a chunk in flight; nothing but flushes changes a chunk's list meanwhile) it is refused only for a
+/// vanished chunk, and the next pass reads a fresh snapshot ([`thm_a_fresh_snapshot_swaps`]). Ranking: the number of other swaps in flight, 0.
+pub proof fn thm_an_append_never_aborts_a_swap(cur: Seq<u64>, old: Seq<u64>, new: Seq<u64>, appended: Seq<u64>)
     requires
-        old.len() <= cur.len(),
-        forall|i: int| 0 <= i < old.len() ==> cur[i] == old[i],
+        swap_spec(Some(cur), old, new) is Some,
     ensures
-        old.len() <= (cur + appended).len(),
-        forall|i: int| 0 <= i < old.len() ==> (cur + appended)[i] == old[i],
+        swap_spec(Some(cur + appended), old, new) == Some(swap_spec(Some(cur), old, new).unwrap() + appended),
 {
+    assert((cur + appended).skip(old.len() as int) =~= cur.skip(old.len() as int) + appended);
+    assert(forall|i: int| 0 <= i < old.len() ==> (cur + appended)[i] == cur[i]);
+    assert(new + (cur + appended).skip(old.len() as int) =~= (new + cur.skip(old.len() as int)) + appended);
 }
 
-/// After a crash the next pass reads the stored list as its snapshot: the swap of a fresh snapshot (`old == current`) always applies.
-pub proof fn thm_a_fresh_snapshot_swaps(cur: Seq<u64>)
+/// The pass after a failed one reads the list as it is: a swap of a fresh snapshot (`old == cur`) always applies, and leaves `new`.
+pub proof fn thm_a_fresh_snapshot_swaps(cur: Seq<u64>, new: Seq<u64>)
     ensures
-        cur.len() <= cur.len(),
-        forall|i: int| 0 <= i < cur.len() ==> cur[i] == cur[i],
+        swap_spec(Some(cur), cur, new) == Some(new),
 {
+    assert(cur.skip(cur.len() as int) =~= Seq::<u64>::empty());
+    assert(new + Seq::<u64>::empty() =~= new);
 }
 
-// ---- the phases of one compaction ----
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    /// Nothing of the compaction is named anywhere.
-    Idle,
-    /// The result pack is uploaded (or the merge was empty and builds none); no manifest names it.
-    Uploaded,
-    /// The in-memory manifest names the result in place of the superseded packs; the stored manifest does not yet.
-    Swapped,
-    /// The stored manifest names the result.
-    Published,
+/// No live block is dropped by the swap: every pack the chunk names beyond the `old` the compaction read is named after it.
+pub proof fn thm_a_swap_keeps_every_pack_appended_since(cur: Seq<u64>, old: Seq<u64>, new: Seq<u64>, i: int)
+    requires
+        swap_spec(Some(cur), old, new) is Some,
+        old.len() <= i < cur.len(),
+    ensures
+        swap_spec(Some(cur), old, new).unwrap().contains(cur[i]),
+{
+    let r = swap_spec(Some(cur), old, new).unwrap();
+    let idx = new.len() + i - old.len();
+    assert(r[idx] == cur[i]);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// The result is ready: the upload finished (`ok`), or the merge was empty.
-    Upload { ok: bool },
-    /// The in-memory swap: `applied` when the packs read were still the head of the list.
-    Swap { applied: bool },
-    /// The manifest sync that follows compaction: `ok` when the store took the PUT.
-    Publish { ok: bool },
-    /// A flush's manifest PUT landed: the stored manifest is the in-memory one.
-    OtherPublish,
-    /// The process died: everything in memory is gone.
-    Crash,
-}
+// ---- what the swapped list stops naming ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Act {
-    /// Swap the in-memory manifest.
-    Swap,
-    /// Sync the manifest to the store.
-    Publish,
-    /// The compaction is over and the stored manifest names the result: the superseded packs are unreferenced, the collector may delete them
-    /// when it has its grace. The only place that is said.
-    ReleaseOld,
-    /// Retry the sync (the in-memory manifest keeps the swap).
-    RetrySync,
-    /// Nothing was named: stop, the next cycle starts again. A result uploaded and not named is an orphan for the collector.
-    Abandon,
-    /// Start again from the stored manifest.
-    Restart,
-    /// Nothing to do.
-    Nothing,
-}
-
-pub open spec fn step_spec(p: Phase, e: Event) -> (Phase, Act) {
-    match (p, e) {
-        (Phase::Idle, Event::Upload { ok }) => if ok { (Phase::Uploaded, Act::Swap) } else { (Phase::Idle, Act::Abandon) },
-        (Phase::Uploaded, Event::Swap { applied }) => if applied { (Phase::Swapped, release_at_swap()) } else { (Phase::Idle, Act::Abandon) },
-        (Phase::Swapped, Event::Publish { ok }) => if ok { (Phase::Published, Act::ReleaseOld) } else { (Phase::Swapped, Act::RetrySync) },
-        (_, Event::OtherPublish) => (p, Act::Nothing),
-        (_, Event::Crash) => (crash_phase(p), Act::Restart),
-        _ => (Phase::Idle, Act::Abandon),
+/// `list` names `x`.
+fn names(list: &[u64], x: u64) -> (b: bool)
+    ensures
+        b == list@.contains(x),
+{
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            i <= list.len(),
+            forall|j: int| 0 <= j < i ==> list@[j] != x,
+        decreases list.len() - i,
+    {
+        if list[i] == x {
+            return true;
+        }
+        i += 1;
     }
+    false
 }
 
-#[cfg(not(feature = "mut_compaction_releases_before_publish"))]
-pub open spec fn release_at_swap() -> Act {
-    Act::Publish
-}
-
-#[cfg(feature = "mut_compaction_releases_before_publish")]
-pub open spec fn release_at_swap() -> Act {
-    Act::ReleaseOld
-}
-
-#[cfg(not(feature = "mut_compaction_crash_keeps_phase"))]
-pub open spec fn crash_phase(p: Phase) -> Phase {
-    Phase::Idle
-}
-
-#[cfg(feature = "mut_compaction_crash_keeps_phase")]
-pub open spec fn crash_phase(p: Phase) -> Phase {
-    p
-}
-
-/// The one transition. Production folds its events through this and does what the action says.
-pub fn step(p: Phase, e: Event) -> (r: (Phase, Act))
+/// The packs of the `old` list that the `kept` list (the swapped list: the result, then every pack appended since) does not name. The result
+/// can carry the content id of an old pack (`[A, B]` where `B` rewrote every offset of `A` merges to `B`): that pack is in `kept` and is not
+/// released. This module names no deletion: the collector decides from every root whether a released pack is still named elsewhere.
+#[cfg(not(feature = "mut_compaction_released_keeps_result"))]
+pub fn released(old: &[u64], kept: &[u64]) -> (r: Vec<u64>)
     ensures
-        r == step_spec(p, e),
+        forall|x: u64| r@.contains(x) <==> (old@.contains(x) && !kept@.contains(x)),
 {
-    match (p, e) {
-        (Phase::Idle, Event::Upload { ok }) => if ok { (Phase::Uploaded, Act::Swap) } else { (Phase::Idle, Act::Abandon) },
-        (Phase::Uploaded, Event::Swap { applied }) => {
-            if applied {
-                #[cfg(not(feature = "mut_compaction_releases_before_publish"))]
-                { (Phase::Swapped, Act::Publish) }
-                #[cfg(feature = "mut_compaction_releases_before_publish")]
-                { (Phase::Swapped, Act::ReleaseOld) }
-            } else {
-                (Phase::Idle, Act::Abandon)
+    let mut r: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < old.len()
+        invariant
+            i <= old.len(),
+            forall|x: u64| r@.contains(x) <==> (old@.take(i as int).contains(x) && !kept@.contains(x)),
+        decreases old.len() - i,
+    {
+        let x = old[i];
+        let ghost r0 = r@;
+        if !names(kept, x) {
+            r.push(x);
+            proof {
+                assert(r@ == r0.push(x));
+                assert forall|y: u64| r@.contains(y) <==> (old@.take((i + 1) as int).contains(y) && !kept@.contains(y)) by {
+                    lemma_take_push_contains(old@, i as int, y);
+                    lemma_push_contains_u64(r0, x, y);
+                }
             }
-        },
-        (Phase::Swapped, Event::Publish { ok }) => if ok { (Phase::Published, Act::ReleaseOld) } else { (Phase::Swapped, Act::RetrySync) },
-        (_, Event::OtherPublish) => (p, Act::Nothing),
-        (_, Event::Crash) => {
-            #[cfg(not(feature = "mut_compaction_crash_keeps_phase"))]
-            { (Phase::Idle, Act::Restart) }
-            #[cfg(feature = "mut_compaction_crash_keeps_phase")]
-            { (p, Act::Restart) }
-        },
-        _ => (Phase::Idle, Act::Abandon),
+        } else {
+            proof {
+                assert forall|y: u64| r@.contains(y) <==> (old@.take((i + 1) as int).contains(y) && !kept@.contains(y)) by {
+                    lemma_take_push_contains(old@, i as int, y);
+                }
+            }
+        }
+        i += 1;
     }
-}
-
-/// What the stored and in-memory manifests and the object store hold of one compaction (ghost: production tracks only the phase).
-pub struct World {
-    /// The stored manifest names the superseded packs.
-    pub stored_old: bool,
-    /// The stored manifest names the result.
-    pub stored_res: bool,
-    /// The result object exists in the store (an empty merge has no result: its blocks are none).
-    pub res_exists: bool,
-    /// The in-memory manifest names the result.
-    pub mem_res: bool,
-}
-
-pub open spec fn valid(p: Phase, e: Event) -> bool {
-    match (p, e) {
-        (Phase::Idle, Event::Upload { .. }) => true,
-        (Phase::Uploaded, Event::Swap { .. }) => true,
-        (Phase::Swapped, Event::Publish { .. }) => true,
-        (_, Event::OtherPublish) => true,
-        (_, Event::Crash) => true,
-        _ => false,
+    proof {
+        assert(old@.take(old.len() as int) =~= old@);
     }
+    r
 }
 
-/// What an event does to the world; an event the phase does not take (the machine abandons) does nothing.
-pub open spec fn effect(w: World, p: Phase, e: Event) -> World {
-    if !valid(p, e) {
-        w
-    } else {
-        match e {
-            Event::Upload { ok } => World { res_exists: w.res_exists || ok, ..w },
-            Event::Swap { applied } => if applied { World { mem_res: true, ..w } } else { w },
-            Event::Publish { ok } => if ok { World { stored_res: w.mem_res, stored_old: !w.mem_res, ..w } } else { w },
-            Event::OtherPublish => World { stored_res: w.mem_res, stored_old: !w.mem_res, ..w },
-            Event::Crash => World { mem_res: w.stored_res, ..w },
+/// Mutation: every pack of the old list is released, the result's included.
+#[cfg(feature = "mut_compaction_released_keeps_result")]
+pub fn released(old: &[u64], kept: &[u64]) -> (r: Vec<u64>)
+    ensures
+        forall|x: u64| r@.contains(x) <==> (old@.contains(x) && !kept@.contains(x)),
+{
+    let mut r: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < old.len()
+        invariant
+            i <= old.len(),
+        decreases old.len() - i,
+    {
+        r.push(old[i]);
+        i += 1;
+    }
+    r
+}
+
+proof fn lemma_push_contains_u64(s: Seq<u64>, a: u64, x: u64)
+    ensures
+        s.push(a).contains(x) <==> (s.contains(x) || x == a),
+{
+    if s.contains(x) {
+        let i = choose|i: int| 0 <= i < s.len() && s[i] == x;
+        assert(s.push(a)[i] == x);
+    }
+    if x == a {
+        assert(s.push(a)[s.len() as int] == a);
+    }
+    if s.push(a).contains(x) {
+        let i = choose|i: int| 0 <= i < s.push(a).len() && s.push(a)[i] == x;
+        if i < s.len() {
+            assert(s[i] == x);
         }
     }
 }
 
-/// The invariant: the stored manifest always names the superseded packs or the result (every live block is reachable from it), a name the
-/// manifests hold exists, and the phase says what is named.
-pub open spec fn inv(w: World, p: Phase) -> bool {
-    &&& w.stored_old || w.stored_res
-    &&& w.stored_res ==> w.res_exists
-    &&& w.mem_res ==> w.res_exists
-    &&& (p is Uploaded ==> w.res_exists)
-    &&& (p is Swapped ==> w.mem_res)
-    &&& (p is Published ==> w.stored_res && w.mem_res)
-}
-
-/// The start: the stored manifest names the packs to be superseded, and nothing else.
-pub open spec fn fresh(w: World) -> bool {
-    w.stored_old && !w.stored_res && !w.res_exists && !w.mem_res
-}
-
-/// Every step, whatever event arrives (a publish by someone else and a crash included), keeps the invariant: the stored manifest never loses
-/// a live block.
-pub proof fn thm_inv_is_preserved(w: World, p: Phase, e: Event)
+/// The first `i + 1` members of `s` are the first `i` and the next one.
+proof fn lemma_take_push_contains(s: Seq<u64>, i: int, x: u64)
     requires
-        inv(w, p),
+        0 <= i < s.len(),
     ensures
-        inv(effect(w, p, e), step_spec(p, e).0),
+        s.take(i + 1).contains(x) <==> (s.take(i).contains(x) || x == s[i]),
 {
-}
-
-/// The superseded packs are released only when the stored manifest names the result and no longer the superseded packs.
-pub proof fn thm_release_follows_publish(w: World, p: Phase, e: Event)
-    requires
-        inv(w, p),
-        step_spec(p, e).1 is ReleaseOld,
-    ensures
-        effect(w, p, e).stored_res,
-        !effect(w, p, e).stored_old,
-{
-}
-
-/// A crash at any step lands `Idle`, with the stored manifest intact (naming the superseded packs or the result): the next pass starts from it.
-pub proof fn thm_a_crash_lands_idle(w: World, p: Phase)
-    requires
-        inv(w, p),
-    ensures
-        step_spec(p, Event::Crash).0 is Idle,
-        inv(effect(w, p, Event::Crash), Phase::Idle),
-        effect(w, p, Event::Crash).stored_old == w.stored_old,
-        effect(w, p, Event::Crash).stored_res == w.stored_res,
-{
-}
-
-/// A fresh world satisfies the invariant.
-pub proof fn thm_fresh_is_inv(w: World)
-    requires
-        fresh(w),
-    ensures
-        inv(w, Phase::Idle),
-{
-}
-
-/// Liveness partner of every `Abandon`: a pass whose upload, swap and publish succeed ends `Published` and releases, whatever the world.
-/// Ranking: the phase order `Idle < Uploaded < Swapped < Published`; only a failed upload, an aborted swap or a crash goes back, and each
-/// starts the next pass from the stored manifest, whose swap applies (`thm_a_fresh_snapshot_swaps`).
-pub proof fn thm_a_clean_pass_publishes()
-    ensures
-        step_spec(Phase::Idle, Event::Upload { ok: true }) == (Phase::Uploaded, Act::Swap),
-        step_spec(Phase::Uploaded, Event::Swap { applied: true }) == (Phase::Swapped, Act::Publish),
-        step_spec(Phase::Swapped, Event::Publish { ok: true }) == (Phase::Published, Act::ReleaseOld),
-        step_spec(Phase::Swapped, Event::Publish { ok: false }) == (Phase::Swapped, Act::RetrySync),
-{
+    assert(s.take(i + 1) =~= s.take(i).push(s[i]));
+    lemma_push_contains_u64(s.take(i), s[i], x);
 }
 
 } // verus!

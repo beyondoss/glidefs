@@ -336,24 +336,32 @@ impl VolumeManifest {
         old_packs: &[PackId],
         new_packs: Vec<PackId>,
     ) -> bool {
+        self.replace_packs_cas_listing(chunk_idx, old_packs, new_packs).is_some()
+    }
+
+    /// `replace_packs_cas`, answering the chunk's pack list after the swap (`None`: aborted, nothing changed).
+    pub fn replace_packs_cas_listing(
+        &mut self,
+        chunk_idx: u32,
+        old_packs: &[PackId],
+        new_packs: Vec<PackId>,
+    ) -> Option<Vec<PackId>> {
         // The kernel decides: `old_packs` must be the head of the current list (else a concurrent operation
         // modified the chunk, or it vanished); packs appended after the snapshot stay named.
-        let Some(merged) = glidefs_kernels::compaction_kernel::swap_packs(
+        let merged = glidefs_kernels::compaction_kernel::swap_packs(
             self.chunks.get(&chunk_idx).map(|e| e.packs.as_slice()),
             old_packs,
             &new_packs,
-        ) else {
-            return false;
-        };
+        )?;
 
         if merged.is_empty() {
             self.chunks.remove(&chunk_idx);
         } else if let Some(entry) = self.chunks.get_mut(&chunk_idx) {
-            entry.packs = merged;
+            entry.packs = merged.clone();
         }
         self.pack_epoch = PackEpoch::next();
 
-        true
+        Some(merged)
     }
 
     /// Serialize to binary GLVM format.
