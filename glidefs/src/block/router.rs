@@ -3794,9 +3794,12 @@ impl ExportRouter {
 
         // Second pass: populate device paths and fs_used_bytes (async,
         // outside any shard guard).
-        for (info, (handler, stored)) in result.iter_mut().zip(handlers.iter()) {
+        // The device paths come from one look at each device server: a lock per export made the list wait N times behind every create
+        // holding the ublk server.
+        let paths = self.get_device_paths(result.iter().map(|i| i.name.as_str())).await;
+        for ((info, (handler, stored)), path) in result.iter_mut().zip(handlers.iter()).zip(paths) {
             info.stored_bytes = stored.exact(info.stored_bytes).await;
-            info.device = self.get_device_path(&info.name).await;
+            info.device = path;
             info.fs_used_bytes = read_fs_used_bytes(handler).await;
         }
 
@@ -3967,26 +3970,33 @@ impl ExportRouter {
 
     /// Get the device path for an export, if a kernel device is registered.
     pub async fn get_device_path(&self, name: &str) -> Option<PathBuf> {
+        self.get_device_paths([name]).await.pop().flatten()
+    }
+
+    /// The device path of each named export (NBD first, then ublk), in order, each device server locked once for all of them.
+    pub async fn get_device_paths<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<Option<PathBuf>> {
+        let names: Vec<&str> = names.into_iter().collect();
+        #[allow(unused_mut)]
+        let mut paths: Vec<Option<PathBuf>> = vec![None; names.len()];
         #[cfg(target_os = "linux")]
         {
-            // Check NBD first
             {
                 let nbd = self.nbd_devices.lock().await;
-                if let Some(path) = nbd.get_device_path(name) {
-                    return Some(path.to_path_buf());
+                for (path, name) in paths.iter_mut().zip(&names) {
+                    *path = nbd.get_device_path(name).map(|p| p.to_path_buf());
                 }
             }
-            // Check ublk
             #[cfg(feature = "ublk")]
-            {
+            if paths.iter().any(Option::is_none) {
                 let ublk = self.ublk_server.lock().await;
-                if let Some(path) = ublk.get_device_path(name) {
-                    return Some(path.to_path_buf());
+                for (path, name) in paths.iter_mut().zip(&names) {
+                    if path.is_none() {
+                        *path = ublk.get_device_path(name).map(|p| p.to_path_buf());
+                    }
                 }
             }
         }
-        let _ = name;
-        None
+        paths
     }
 
     /// Shutdown all device managers (full shutdown — disconnects kernel devices).
@@ -8525,6 +8535,10 @@ mod tests {
         // Without explicit device registration, get_device_path returns None.
         assert!(router.get_device_path("vol1").await.is_none());
         assert!(router.get_device_path("nonexistent").await.is_none());
+        // The batch answers one slot per name, in order, and agrees with the single lookup.
+        let paths = router.get_device_paths(["vol1", "nonexistent", "vol1"]).await;
+        assert_eq!(paths, vec![None, None, None]);
+        assert!(router.get_device_paths([]).await.is_empty());
     }
 
     #[tokio::test]

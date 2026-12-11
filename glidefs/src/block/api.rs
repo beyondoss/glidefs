@@ -982,8 +982,7 @@ where
 
         // GET /api/exports/{name} - Get export info
         (Method::GET, ["api", "exports", name]) => {
-            let exports = router.list_exports().await;
-            match exports.into_iter().find(|e| e.name == *name) {
+            match router.get_export_info(name).await {
                 Some(export) => json_response(
                     StatusCode::OK,
                     &ExportInfoResponse::from(export),
