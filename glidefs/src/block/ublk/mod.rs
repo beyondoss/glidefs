@@ -482,6 +482,15 @@ async fn probe_quiesced_glidefs(dev_id: i32, export_name: &str) -> Option<u16> {
     .flatten()
 }
 
+/// Whether the kernel no longer has the ublk device `dev_id` (its number is free): a teardown that failed and was handed to the background is
+/// done only when this is true. It only polls, and never sends a delete: the background teardown that took the device owns the delete and retries it
+/// with the device's slots held (so its number is not reused), and a delete sent again after the number was reused would delete a new device
+/// (`ublk_admit_kernel::issue_delete`). Blocks up to `teardown::GONE_BUDGET`, so it runs off the runtime.
+pub async fn device_released(dev_id: i32) -> bool {
+    use teardown::CtrlOps;
+    tokio::task::spawn_blocking(move || teardown::KernelOps.gone(dev_id).is_ok()).await.unwrap_or(false)
+}
+
 /// Phase 2 of two-phase removal. Drives the kernel-side teardown
 /// (`STOP_DEV` + `DEL_DEV` + cdev-fd close) on an already-owned
 /// `UblkDevice`. Does **not** require any `UblkServer` mutex. Idempotent.
