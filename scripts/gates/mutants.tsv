@@ -1,10 +1,12 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
 # rust `-` and verus `claimed` are tracked gaps (ref = GAPS:C2 audit row, GATES-1 = promote claimed Verus mutants to the sweep); the tracked set only shrinks. Row order = mutant name.
+mut_a_taken_id_is_fatal	y	kernels	-
 mut_absent_block_reads_local	-	-	GAPS:C2
 mut_admit_ignores_need	-	kernels	-
 mut_adopt_foreign	-	kernels	-
 mut_ambiguous_not_landed	y	kernels	-
 mut_any_error_is_gone	-	kernels	-
+mut_any_id_failure_asks_again	y	kernels	-
 mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	-	GAPS:C2
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
@@ -112,6 +114,7 @@ mut_h_succeeded_reopens	-	kernels	-
 mut_index_off_by_one	claimed	-	GAPS:C2
 mut_index_skips_listed	claimed	-	GAPS:C2
 mut_keep_omits_clock_skew	y	-	GAPS:C2
+mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
 mut_list_ignores_owner	y	kernels	-
 mut_m1_today	-	kernels	-

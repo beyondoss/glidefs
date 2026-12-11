@@ -1639,6 +1639,13 @@ where
                 let _ = writeln!(output, "# TYPE glidefs_owed_markers gauge");
                 let _ = writeln!(output, "glidefs_owed_markers {}", crate::block::content_store::owed_markers());
             }
+            #[cfg(all(feature = "ublk", target_os = "linux"))]
+            {
+                use std::fmt::Write;
+                let _ = writeln!(output, "# HELP glidefs_ublk_id_hint_taken_total Devices added at any id because the export's previous device id was taken by another device");
+                let _ = writeln!(output, "# TYPE glidefs_ublk_id_hint_taken_total counter");
+                let _ = writeln!(output, "glidefs_ublk_id_hint_taken_total {}", crate::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed));
+            }
             {
                 use std::fmt::Write;
                 let _ = writeln!(output, "# HELP glidefs_take_back_failed_total Deletes of an object whose PUT errored (so it may have landed) that failed too; the key stays owed and is retried");

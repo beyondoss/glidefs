@@ -314,6 +314,9 @@ mut_any_error_is_gone = []
 mut_queues_unbounded = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
+mut_legacy_retries_any_error = []
+mut_a_taken_id_is_fatal = []
+mut_any_id_failure_asks_again = []
 
 # A pack index that names the block counts as lacking it: Verus red on `backfill_kernel::needs_backfill`.
 mut_dv12_today = []
