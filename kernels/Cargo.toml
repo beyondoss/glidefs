@@ -213,6 +213,14 @@ mut_snapshot_refuses_identical = []
 mut_s11_probe_create_only = []
 # A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
 mut_probe_unreachable_is_unsupported = []
+# Today's multipart upload ends: only a failed part aborts; a failed stream, a dropped future (cancel, panic) leaves the upload and its billed parts: Verus red on `multipart_abort::thm_an_ended_upload_is_completed_or_aborted`; glidefs `pack::tests::a_failed_stream_aborts_the_upload`, `a_cancelled_upload_is_aborted`.
+mut_mp_open_not_aborted = []
+# A failed `complete` leaves the upload (it may not have landed): same theorem; glidefs `pack::tests::a_failed_complete_aborts_the_upload`.
+mut_mp_completing_not_aborted = []
+# Today's `let _ = abort()`: a failed abort is done: Verus red on `multipart_abort::thm_a_failed_abort_is_never_forgotten`; glidefs `pack::tests::a_failed_abort_is_retried_then_counted`.
+mut_mp_failed_abort_is_done = []
+# An abort that retries for ever (the liveness partner): Verus red on `multipart_abort::thm_a_failed_abort_ends_within_the_bound`; glidefs `pack::tests::a_failed_abort_is_retried_then_counted`.
+mut_mp_abort_never_gives_up = []
 # Today's purge: a failed listing, a failed delete and a refusal are lost and the purge reports done: Verus red on `purge_tally::thm_done_means_every_item_was_removed`.
 mut_s4_purge_swallows = []
 # A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.

@@ -19,6 +19,7 @@ pub mod flush_kernel;
 pub mod manifest_cover;
 pub mod manifest_decode;
 pub mod manifest_publish;
+pub mod multipart_abort;
 pub mod pack_index;
 pub mod gc_liveness;
 pub mod live_after;

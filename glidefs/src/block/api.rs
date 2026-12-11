@@ -1630,6 +1630,16 @@ where
                 let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
                 let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
             }
+            {
+                use crate::block::pack::{ABORT_ABANDONED, ABORT_ABORTED, ABORT_RETRIED, ABORT_UNSCHEDULED};
+                use std::fmt::Write;
+                use std::sync::atomic::Ordering;
+                let _ = writeln!(output, "# HELP glidefs_multipart_abort_total How multipart uploads that did not complete ended: aborted, retried (a failed abort attempt), abandoned (retries spent: parts stay billed until the bucket lifecycle rule runs), unscheduled (dropped with no runtime to abort on)");
+                let _ = writeln!(output, "# TYPE glidefs_multipart_abort_total counter");
+                for (result, c) in [("aborted", &ABORT_ABORTED), ("retried", &ABORT_RETRIED), ("abandoned", &ABORT_ABANDONED), ("unscheduled", &ABORT_UNSCHEDULED)] {
+                    let _ = writeln!(output, "glidefs_multipart_abort_total{{result=\"{result}\"}} {}", c.load(Ordering::Relaxed));
+                }
+            }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
                 use crate::circuit_breaker::CircuitState;

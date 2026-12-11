@@ -35,11 +35,15 @@
 use std::io;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
+use glidefs_kernels::multipart_abort::{Next as AbortNext, Phase as UploadPhase, Reply as AbortReply, abort_next, needs_abort};
 use object_store::{MultipartUpload, PutPayload};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tracing::{error, warn};
 
 use super::block_map::Blake3Hash;
 
@@ -200,6 +204,59 @@ pub fn assemble_pack(
 /// not affect the concurrency bound (that's [`BoundedMultipart`]'s semaphore).
 const PART_SIZE: usize = 8 * 1024 * 1024;
 
+/// Process-wide counts of how multipart uploads ended without completing, rendered by `GET /metrics` as
+/// `glidefs_multipart_abort_total{result=...}`. `abandoned` and `unscheduled` mean an upload may still hold billed parts: each also logs
+/// at ERROR, and the bucket's `AbortIncompleteMultipartUpload` rule is the only thing left to reclaim them.
+pub static ABORT_ABORTED: AtomicU64 = AtomicU64::new(0);
+pub static ABORT_RETRIED: AtomicU64 = AtomicU64::new(0);
+pub static ABORT_ABANDONED: AtomicU64 = AtomicU64::new(0);
+pub static ABORT_UNSCHEDULED: AtomicU64 = AtomicU64::new(0);
+
+/// The pause before abort attempt `attempt + 1`: 100 ms doubling (100, 200, 400, 800 ms; under 1.5 s for the whole bound).
+fn abort_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(100 << attempt.min(6))
+}
+
+/// Abort `upload` until the store acknowledges it, says it no longer exists, or `MAX_ABORT_ATTEMPTS` have failed
+/// (`glidefs_kernels::multipart_abort::abort_next` decides each step). True when the upload holds nothing afterwards.
+async fn abort_upload(upload: &mut Box<dyn MultipartUpload>) -> bool {
+    let mut attempt = 0u32;
+    loop {
+        let reply = match upload.abort().await {
+            Ok(()) => AbortReply::Aborted,
+            Err(object_store::Error::NotFound { .. }) => AbortReply::Gone,
+            Err(e) => {
+                warn!(attempt, error = %e, "multipart abort failed");
+                AbortReply::Failed
+            }
+        };
+        match abort_next(attempt, reply) {
+            AbortNext::Done => {
+                ABORT_ABORTED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            AbortNext::Retry => {
+                ABORT_RETRIED.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(abort_backoff(attempt)).await;
+                attempt += 1;
+            }
+            AbortNext::GiveUp => {
+                ABORT_ABANDONED.fetch_add(1, Ordering::Relaxed);
+                error!(
+                    attempts = attempt + 1,
+                    "multipart upload could not be aborted; its parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs"
+                );
+                return false;
+            }
+        }
+    }
+}
+
+/// A part task's result, a panic included (a panicked part is a failed upload, not a panicked flush).
+fn part_result(joined: Result<object_store::Result<()>, tokio::task::JoinError>) -> object_store::Result<()> {
+    joined.unwrap_or_else(|e| Err(object_store::Error::Generic { store: "multipart", source: Box::new(e) }))
+}
+
 /// A multipart uploader that bounds concurrent part PUTs with a **shared**
 /// semaphore.
 ///
@@ -217,8 +274,15 @@ const PART_SIZE: usize = 8 * 1024 * 1024;
 /// bufferbloat + packet loss + congestion collapse.
 ///
 /// When `sem` is `None` (tests without a configured limit) parts are unbounded.
+///
+/// An upload that was created is completed or aborted, on every end: [`Self::finish`] aborts after any failure, [`Self::abort`] is the
+/// awaited abort for a caller that failed first, and `Drop` aborts a writer that is dropped in any other phase (a cancelled future, a
+/// panic, an early return) on the runtime. `glidefs_kernels::multipart_abort::needs_abort` decides, from the phase, whether the upload
+/// still holds parts. An abort that fails is retried and then counted (`ABORT_*`).
 pub struct BoundedMultipart {
-    upload: Box<dyn MultipartUpload>,
+    /// `None` once an abort has taken it.
+    upload: Option<Box<dyn MultipartUpload>>,
+    phase: UploadPhase,
     buffer: Vec<u8>,
     part_size: usize,
     sem: Option<Arc<Semaphore>>,
@@ -238,7 +302,8 @@ impl BoundedMultipart {
         part_size: usize,
     ) -> Self {
         Self {
-            upload,
+            upload: Some(upload),
+            phase: UploadPhase::Open,
             buffer: Vec::with_capacity(part_size),
             part_size,
             sem,
@@ -270,7 +335,7 @@ impl BoundedMultipart {
     async fn spawn_part(&mut self, bytes: Vec<u8>) -> object_store::Result<()> {
         // Surface errors from already-finished parts promptly.
         while let Some(joined) = self.tasks.try_join_next() {
-            joined.expect("part upload task panicked")?;
+            part_result(joined)?;
         }
         // Global gate: this awaits here once `limit` parts are already in flight,
         // applying backpressure to part production (bounds memory too).
@@ -283,7 +348,8 @@ impl BoundedMultipart {
             ),
             None => None,
         };
-        let fut = self.upload.put_part(PutPayload::from(bytes));
+        let upload = self.upload.as_mut().expect("an aborted upload takes no parts");
+        let fut = upload.put_part(PutPayload::from(bytes));
         self.tasks.spawn(async move {
             let _permit = permit; // released when this part PUT completes
             fut.await
@@ -292,24 +358,77 @@ impl BoundedMultipart {
     }
 
     /// Flush the final partial part, await all parts, and complete the upload.
-    /// On any part error, aborts the multipart upload and returns the error.
+    /// On any failure (a part, the final flush, `complete`) the upload is aborted and the error returned.
     pub async fn finish(mut self) -> object_store::Result<()> {
+        let result = self.finish_inner().await;
+        if result.is_err() {
+            self.abort_now().await;
+        }
+        result
+    }
+
+    async fn finish_inner(&mut self) -> object_store::Result<()> {
         if !self.buffer.is_empty() {
             let part = std::mem::take(&mut self.buffer);
             self.spawn_part(part).await?;
         }
         let mut first_err = None;
         while let Some(joined) = self.tasks.join_next().await {
-            if let Err(e) = joined.expect("part upload task panicked") {
+            if let Err(e) = part_result(joined) {
                 first_err.get_or_insert(e);
             }
         }
         if let Some(e) = first_err {
-            let _ = self.upload.abort().await;
             return Err(e);
         }
-        self.upload.complete().await?;
+        self.phase = UploadPhase::Completing;
+        self.upload.as_mut().expect("an aborted upload completes nothing").complete().await?;
+        self.phase = UploadPhase::Completed;
         Ok(())
+    }
+
+    /// Abort the upload and wait for the store's answer: for a caller whose stream failed before `finish`. Returns once the upload holds
+    /// nothing, or the abort was given up on (counted and logged at ERROR).
+    pub async fn abort(mut self) {
+        self.abort_now().await;
+    }
+
+    async fn abort_now(&mut self) {
+        if !needs_abort(self.phase) {
+            return;
+        }
+        // No part may land after the abort: stop them first. The upload stays in `self` until the abort has answered, so a future
+        // cancelled in here is still aborted by `Drop`.
+        self.tasks.shutdown().await;
+        if let Some(upload) = self.upload.as_mut() {
+            abort_upload(upload).await;
+        }
+        self.upload = None;
+        self.phase = UploadPhase::Aborted;
+    }
+}
+
+impl Drop for BoundedMultipart {
+    /// The backstop for every end that did not run [`Self::finish`] or [`Self::abort`] to the end: a dropped (cancelled) future, a panic, an
+    /// early return. `Drop` cannot await, so the abort runs on the runtime; with no runtime it is counted and logged, never skipped silently.
+    fn drop(&mut self) {
+        if !needs_abort(self.phase) {
+            return;
+        }
+        let Some(mut upload) = self.upload.take() else { return };
+        let mut tasks = std::mem::take(&mut self.tasks);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    tasks.shutdown().await;
+                    abort_upload(&mut upload).await;
+                });
+            }
+            Err(_) => {
+                ABORT_UNSCHEDULED.fetch_add(1, Ordering::Relaxed);
+                error!("multipart upload dropped outside a runtime and not aborted; its parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs");
+            }
+        }
     }
 }
 
@@ -502,6 +621,233 @@ pub fn extract_block(pack_data: &[u8], offset: u32, comp_length: u32) -> Option<
     Some(&pack_data[start..end])
 }
 
+
+
+/// A multipart store that keeps the books `ListMultipartUploads` would: which uploads are open, with a failure injected at any call.
+#[cfg(test)]
+pub(crate) mod fake_multipart {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use object_store::{MultipartUpload, PutPayload, PutResult, UploadPart};
+
+    #[derive(Default)]
+    pub struct Ledger {
+        /// Uploads created and neither completed nor aborted: what `ListMultipartUploads` would show.
+        pub open: AtomicI64,
+        pub parts_started: AtomicUsize,
+        pub abort_calls: AtomicU32,
+        /// The part (by call index) that fails, and whether `complete` fails.
+        pub fail_part: parking_lot::Mutex<Option<usize>>,
+        pub fail_complete: std::sync::atomic::AtomicBool,
+        /// This many aborts fail before one succeeds.
+        pub abort_failures: AtomicU32,
+        /// A part PUT that never answers.
+        pub hang_parts: std::sync::atomic::AtomicBool,
+    }
+
+    #[derive(Debug)]
+    pub struct FakeUpload {
+        ledger: Arc<Ledger>,
+        done: bool,
+    }
+
+    impl Ledger {
+        pub fn create(self: &Arc<Self>) -> Box<dyn MultipartUpload> {
+            self.open.fetch_add(1, Ordering::SeqCst);
+            Box::new(FakeUpload { ledger: Arc::clone(self), done: false })
+        }
+        pub fn open(&self) -> i64 {
+            self.open.load(Ordering::SeqCst)
+        }
+    }
+
+    impl std::fmt::Debug for Ledger {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Ledger(open={})", self.open())
+        }
+    }
+
+    fn injected(what: &'static str) -> object_store::Error {
+        object_store::Error::Generic { store: "fake-multipart", source: what.into() }
+    }
+
+    #[async_trait]
+    impl MultipartUpload for FakeUpload {
+        fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+            let n = self.ledger.parts_started.fetch_add(1, Ordering::SeqCst);
+            let fails = *self.ledger.fail_part.lock() == Some(n);
+            let hang = self.ledger.hang_parts.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                if fails { Err(injected("part failed")) } else { Ok(()) }
+            })
+        }
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            if self.ledger.fail_complete.load(Ordering::SeqCst) {
+                return Err(injected("complete failed"));
+            }
+            self.done = true;
+            self.ledger.open.fetch_sub(1, Ordering::SeqCst);
+            Ok(PutResult { e_tag: None, version: None })
+        }
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.ledger.abort_calls.fetch_add(1, Ordering::SeqCst);
+            let left = self.ledger.abort_failures.load(Ordering::SeqCst);
+            if left > 0 {
+                self.ledger.abort_failures.store(left - 1, Ordering::SeqCst);
+                return Err(injected("abort failed"));
+            }
+            if !self.done {
+                self.done = true;
+                self.ledger.open.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// An upload that was created is completed or aborted on every end (`glidefs_kernels::multipart_abort`): a failure injected at each part and at
+/// `complete`, a stream that stops, a cancelled future, and an abort that fails, each leave `ListMultipartUploads` empty (or the failure counted).
+#[cfg(test)]
+mod abort_tests {
+    use super::fake_multipart::Ledger;
+    use super::*;
+    use crate::block::block_map::{blake3_128, lz4_compress};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    /// The ABORT_* counters are process-wide: the tests that read their deltas run one at a time.
+    static SERIAL: Mutex<()> = Mutex::const_new(());
+    const PART: usize = 256;
+
+    fn blocks() -> Vec<(Blake3Hash, u32, Bytes)> {
+        (0..8u32)
+            .map(|i| {
+                let data: Vec<u8> = (0..4096usize).map(|j| ((i as usize * 31 + j * 7) % 251) as u8).collect();
+                (blake3_128(&data), i, Bytes::from(lz4_compress(&data)))
+            })
+            .collect()
+    }
+
+    /// Wait for a drop's abort (it runs on the runtime): the books are empty, or the wait ran out.
+    async fn settle(l: &Ledger) {
+        for _ in 0..200 {
+            if l.open() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `content_store::upload_pack`'s multipart flow, with the end the caller chooses: the writer is dropped on a failed stream, as a cancelled caller would.
+    async fn upload(l: &Arc<Ledger>, explicit_abort: bool) -> Result<(), String> {
+        let mut w = BoundedMultipart::new_with_part_size(l.create(), None, PART);
+        if let Err(e) = stream_pack_to_writer(blocks(), 131072, &mut w).await {
+            if explicit_abort {
+                w.abort().await;
+            }
+            return Err(e.to_string());
+        }
+        w.finish().await.map_err(|e| e.to_string())
+    }
+
+    async fn parts_of_a_pack() -> usize {
+        let l = Arc::new(Ledger::default());
+        upload(&l, true).await.unwrap();
+        assert_eq!(l.open(), 0, "a finished upload is complete");
+        l.parts_started.load(SeqCst)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_part_aborts_the_upload() {
+        let _g = SERIAL.lock().await;
+        let parts = parts_of_a_pack().await;
+        assert!(parts >= 4, "the pack must span several parts: {parts}");
+        for k in 0..parts {
+            for explicit in [true, false] {
+                let l = Arc::new(Ledger::default());
+                *l.fail_part.lock() = Some(k);
+                assert!(upload(&l, explicit).await.is_err(), "part {k} fails the upload");
+                settle(&l).await;
+                assert_eq!(l.open(), 0, "part {k} failed (explicit abort: {explicit}): the upload must not stay open");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_complete_aborts_the_upload() {
+        let _g = SERIAL.lock().await;
+        let l = Arc::new(Ledger::default());
+        l.fail_complete.store(true, SeqCst);
+        assert!(upload(&l, true).await.is_err());
+        settle(&l).await;
+        assert_eq!(l.open(), 0, "a failed complete must not leave its parts billed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stream_aborts_the_upload() {
+        let _g = SERIAL.lock().await;
+        let l = Arc::new(Ledger::default());
+        let mut w = BoundedMultipart::new_with_part_size(l.create(), None, PART);
+        w.write(&[7u8; 3 * PART]).await.unwrap(); // three parts uploaded, then the stream stops
+        drop(w);
+        settle(&l).await;
+        assert_eq!(l.open(), 0, "a writer dropped after a failed stream must abort its upload");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_upload_is_aborted() {
+        let _g = SERIAL.lock().await;
+        let l = Arc::new(Ledger::default());
+        l.hang_parts.store(true, SeqCst);
+        // `finish` waits on parts that never answer; the timeout drops its future.
+        let r = tokio::time::timeout(Duration::from_secs(5), upload(&l, true)).await;
+        assert!(r.is_err(), "the upload must be pending when cancelled");
+        settle(&l).await;
+        assert_eq!(l.open(), 0, "a cancelled upload must be aborted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_abort_is_retried_then_counted() {
+        let _g = SERIAL.lock().await;
+        // Two failed aborts, then the store answers: three requests, two retries counted, nothing left open.
+        let (aborted, retried, abandoned) = (ABORT_ABORTED.load(SeqCst), ABORT_RETRIED.load(SeqCst), ABORT_ABANDONED.load(SeqCst));
+        let l = Arc::new(Ledger::default());
+        l.abort_failures.store(2, SeqCst);
+        *l.fail_part.lock() = Some(1);
+        assert!(upload(&l, true).await.is_err());
+        assert_eq!(l.open(), 0);
+        assert_eq!(l.abort_calls.load(SeqCst), 3);
+        assert_eq!(ABORT_RETRIED.load(SeqCst) - retried, 2);
+        assert_eq!(ABORT_ABORTED.load(SeqCst) - aborted, 1);
+        // A store that never answers an abort: the bound is spent, the upload is counted abandoned, and the call returns.
+        let l = Arc::new(Ledger::default());
+        l.abort_failures.store(1_000, SeqCst);
+        *l.fail_part.lock() = Some(1);
+        let r = tokio::time::timeout(Duration::from_secs(60), upload(&l, true)).await.expect("an abort that always fails must give up");
+        assert!(r.is_err());
+        assert_eq!(l.abort_calls.load(SeqCst), glidefs_kernels::multipart_abort::MAX_ABORT_ATTEMPTS);
+        assert_eq!(ABORT_ABANDONED.load(SeqCst) - abandoned, 1, "an abandoned upload is counted");
+        assert_eq!(l.open(), 1, "the books still show the upload: the count is the alarm");
+    }
+
+    /// The same bytes whether or not the upload is aborted along the way: a good upload completes and is never aborted.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_upload_is_never_aborted() {
+        let _g = SERIAL.lock().await;
+        let l = Arc::new(Ledger::default());
+        upload(&l, false).await.unwrap();
+        settle(&l).await;
+        assert_eq!(l.open(), 0);
+        assert_eq!(l.abort_calls.load(SeqCst), 0, "a completed upload is left alone");
+    }
+}
 
 #[cfg(test)]
 mod tests {
