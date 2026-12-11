@@ -41,6 +41,9 @@ pub enum Site {
     NbdConnect,
     /// `ublk::device_map` writer: a write of `ublk_devices.json` that failed (full or unwritable cache dir); then every waiting flush gets the error.
     DeviceMapWrite,
+    /// `cli::gc::remove_own_claim`: the collector's delete of its own layer or blob claim failed; then the claim is counted and left (only the
+    /// owner's token may remove it, so a later pass cannot).
+    ClaimRelease,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -53,6 +56,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::HoldBlob => 5,
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
+        Site::ClaimRelease => 3,
     }
 }
 
@@ -71,6 +75,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::HoldBlob => 5,
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
+        Site::ClaimRelease => 3,
     }
 }
 

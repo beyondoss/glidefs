@@ -108,8 +108,13 @@ mut_g2_today	-	glidefs:test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark	-
 mut_g3_manifests_first	-	kernels	-
 mut_g3_no_recheck	-	glidefs:test_g3_a_fork_commits_only_if_its_source_is_unchanged	-
 mut_g4_skip_unreadable	-	kernels	-
+mut_gc_claim_delete_no_retry	-	glidefs:test_gc_retries_the_removal_of_its_own_claim	-
+mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
+mut_gc_claim_plain_put	-	glidefs:test_gc_refuses_a_claim_that_already_stands_under_its_token	-
 mut_gc_ignores_manifests	y	kernels	-
+mut_gc_index_failure_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
 mut_gc_reclaims_named	y	kernels	-
+mut_gc_unparsed_manifest_reclaims	-	glidefs:test_a_marker_whose_manifest_does_not_parse_keeps_the_pack_and_is_counted	-
 mut_h2_today	-	kernels	-
 mut_h4_today	-	kernels	-
 mut_h_cutover_send_revives	-	kernels	-
