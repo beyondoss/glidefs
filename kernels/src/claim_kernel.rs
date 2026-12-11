@@ -1,7 +1,7 @@
 //! What becomes of the CLEAN blocks a zero-copy write took when its I/O ends, as pure functions proven with Verus. A zero-copy write marks the
 //! blocks it covers present (`NOT_PRESENT -> CLEAN`) before the kernel moves the data, and its commit (`CLEAN -> DIRTY`) runs only after a
 //! successful data write. A write that fails must hand those blocks back: a block left `CLEAN` makes every later writer of it wait for a commit
-//! that never comes (`backfill_kernel::clean_wait` has no deadline).
+//! that never comes (`backfill_kernel::clean_wait` ends at its deadline).
 //!
 //! * [`zc_write_fate`]: the claims of a ZC write are kept (the commit made the blocks `DIRTY`) only when the write succeeded; on any failure they
 //!   are released. Called by `ClaimSet::settle` from `GlidefsZcTarget::after_write`, which the worker runs at `finalize` for every outcome.
@@ -85,7 +85,7 @@ pub proof fn thm_a_zc_write_never_leaves_its_block_clean(result: i32)
 pub proof fn thm_a_clean_block_is_resolved_when_its_io_ends(result: i32)
     ensures
         phase_after(result) != Phase::Clean,
-        crate::backfill_kernel::clean_wait_spec(phase_after(result) == Phase::Clean) == crate::backfill_kernel::Wait::Proceed,
+        crate::backfill_kernel::slot_wait_spec(phase_after(result) == Phase::Clean, 0, 0) == crate::backfill_kernel::SlotWait::Go,
 {
 }
 

@@ -108,10 +108,12 @@ async fn test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_fl
     cache.rotate_data_file().unwrap();
     cache.flush().unwrap();
     assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "everything synced so far");
+    let counted = super::UNLINK_DIR_SYNC_FAILURES.load(Ordering::Relaxed);
     cache.inner.dir_sync_fails.store(true, Ordering::Release);
     let verdict = cache.retire_flushing_file().await.expect("the unlink itself worked");
     assert!(matches!(verdict, Unlink::Unlink), "{verdict:?}");
     assert!(!dir.path().join("test.flushing").exists());
+    assert!(super::UNLINK_DIR_SYNC_FAILURES.load(Ordering::Relaxed) > counted, "the failed directory fsync is counted");
     assert!(cache.flush().is_err(), "the unlink's directory change is not durable: FLUSH fails, it does not pass silently");
     cache.inner.dir_sync_fails.store(false, Ordering::Release);
     cache.flush().expect("the directory fsync succeeds and covers it");

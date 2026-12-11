@@ -21,7 +21,7 @@ new effect site is refused: guard it.
 
 `mutants.tsv`: `mutant verus rust ref`. `verus y` = CI runs `verify-kernels.sh --features <mutant>` and demands red; `claimed` = the
 Cargo.toml comment claims a Verus red the sweep does not run yet (tracked). `rust kernels` = `cargo test -p glidefs-kernels` goes red;
-`glidefs:<filter>` = `cargo test -p glidefs --features test-utils -- <filter>` goes red; `-` = no Rust test with teeth (tracked, never a
+`glidefs:<filter>` = `cargo test -p glidefs --features test-utils -- <filter>` goes red; `verus-only` = a spec-fn mutant no Rust test can see (verus must be `y`, ref says why; not Rust-red); `-` = no Rust test with teeth (tracked, never a
 new row).
 
 ## Run

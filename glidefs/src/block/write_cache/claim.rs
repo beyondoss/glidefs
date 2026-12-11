@@ -1,7 +1,7 @@
 //! The only way a block becomes CLEAN, and the only way it stops being CLEAN without a commit.
 //!
 //! CLEAN means "claimed, data not committed": every later writer of the block waits for the commit
-//! (`backfill_kernel::clean_wait`, no deadline). So a CLEAN block must never outlive the I/O or fetch that
+//! (`backfill_kernel::clean_wait`, to its deadline). So a CLEAN block must never outlive the I/O or fetch that
 //! made it. This module makes that a property of the types:
 //!
 //! * [`ClaimCap`] can be constructed only here, and `SparseStateMap::try_set_present_with` (the NOT_PRESENT to

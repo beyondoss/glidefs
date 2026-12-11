@@ -30,9 +30,9 @@ pub fn set_no_new_privs() -> Result<()> {
 /// effective/permitted/inheritable sets. After this the process is uid 0 in the
 /// user ns with an empty capability set — it can read root-owned image files but
 /// cannot mount, load modules, etc.
-pub fn drop_all_caps() -> Result<()> {
-    // Bounding set: drop caps 0..=last. EINVAL past the last valid cap is fine.
-    let last = cap_last_cap();
+pub fn drop_all_caps(last: u32) -> Result<()> {
+    // Bounding set: drop caps 0..=last (`cap_last_cap()`, read by the parent before the fork so this allocates nothing).
+    // EINVAL past the last valid cap is fine.
     for cap in 0..=last {
         // PR_CAPBSET_DROP fails with EPERM only if we lack CAP_SETPCAP, which we
         // hold in the fresh user ns; ignore per-cap errors defensively.
@@ -77,17 +77,24 @@ pub fn drop_all_caps() -> Result<()> {
 
 /// Highest valid capability number on this kernel (`/proc/sys/kernel/cap_last_cap`),
 /// falling back to a conservative 40 if unreadable.
-fn cap_last_cap() -> u32 {
+pub fn cap_last_cap() -> u32 {
     std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(40)
 }
 
-/// Build and install the seccomp allowlist on the current thread. No-op on
-/// architectures seccompiler doesn't target here (the run still has ns + cap-drop).
+/// The compiled seccomp allowlist, built by the parent (`build_seccomp`: it allocates) so the forked child only installs it
+/// (`apply_seccomp`: one syscall).
+pub struct SeccompProgram {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    prog: seccompiler::BpfProgram,
+}
+
+/// Build the seccomp allowlist. Empty (no filter) on architectures seccompiler doesn't target here (the run still has ns +
+/// cap-drop).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn apply_seccomp() -> Result<()> {
+pub fn build_seccomp() -> Result<SeccompProgram> {
     use std::collections::BTreeMap;
 
     use seccompiler::{SeccompAction, SeccompFilter, TargetArch};
@@ -115,12 +122,22 @@ pub fn apply_seccomp() -> Result<()> {
     )
     .context("build seccomp filter")?;
     let prog: seccompiler::BpfProgram = filter.try_into().context("compile seccomp BPF")?;
-    seccompiler::apply_filter(&prog).context("apply seccomp filter")?;
-    Ok(())
+    Ok(SeccompProgram { prog })
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub fn apply_seccomp() -> Result<()> {
+pub fn build_seccomp() -> Result<SeccompProgram> {
+    Ok(SeccompProgram {})
+}
+
+/// Install a program from `build_seccomp` on the current thread.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn apply_seccomp(p: &SeccompProgram) -> Result<()> {
+    seccompiler::apply_filter(&p.prog).context("apply seccomp filter")
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn apply_seccomp(_p: &SeccompProgram) -> Result<()> {
     Ok(())
 }
 

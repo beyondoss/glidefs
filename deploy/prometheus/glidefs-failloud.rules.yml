@@ -11,4 +11,4 @@ groups:
           severity: page
         annotations:
           summary: "glidefs {{ $labels.instance }}: {{ $labels.kind }} left behind by a failed effect"
-          runbook: "kind=scratch_manifest: delete manifests/bless-*-<name> (the log line names it) or run the bless again. pending_marker/oci_marker: the key is in the log; a marker pins its pack or blob until it is deleted or its holder is gone. sidecar: run the bless again. pack_index_cache: check the cache disk. probe_object: nothing pins it; remove .glidefs_compatibility_test_* objects."
+          runbook: "kind=scratch_manifest: delete manifests/bless-*-<name> (the log line names it) or run the bless again. pending_marker/oci_marker: the key is in the log; a marker pins its pack or blob until it is deleted or its holder is gone. sidecar: run the bless again. pack_index_cache: check the cache disk. probe_object: nothing pins it; remove .glidefs_compatibility_test_* objects. host_mount: a sandbox host mount did not detach (the log line names the dir): umount -l it, then remove the directory."

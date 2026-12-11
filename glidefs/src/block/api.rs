@@ -1664,6 +1664,12 @@ where
                 let _ = writeln!(output, "# HELP glidefs_cleanup_failures_total Failed-create unwinds that left a kernel device or an owed teardown behind (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_cleanup_failures_total counter");
                 let _ = writeln!(output, "glidefs_cleanup_failures_total {}", router.cleanup_failures());
+                let _ = writeln!(output, "# HELP glidefs_pressure_flush_timeouts_total Pressure flushes abandoned after their budget while the SSD was under pressure (alert: increase over 15m > 0)");
+                let _ = writeln!(output, "# TYPE glidefs_pressure_flush_timeouts_total counter");
+                let _ = writeln!(output, "glidefs_pressure_flush_timeouts_total {}", router.pressure_flush_timeouts());
+                let _ = writeln!(output, "# HELP glidefs_unlink_dir_sync_failures_total Directory fsyncs that failed after the flushing file was unlinked (every FLUSH retries it and fails until it succeeds)");
+                let _ = writeln!(output, "# TYPE glidefs_unlink_dir_sync_failures_total counter");
+                let _ = writeln!(output, "glidefs_unlink_dir_sync_failures_total {}", crate::block::write_cache::UNLINK_DIR_SYNC_FAILURES.load(std::sync::atomic::Ordering::Relaxed));
                 let _ = writeln!(output, "# HELP glidefs_bless_failures_total Background OCI blesses that failed (the next poll starts one again)");
                 let _ = writeln!(output, "# TYPE glidefs_bless_failures_total counter");
                 let _ = writeln!(output, "glidefs_bless_failures_total {}", router.bless_failures());
