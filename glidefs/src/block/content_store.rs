@@ -2437,6 +2437,7 @@ mod tests {
     /// A pending-publish marker that cannot be removed is counted and kept for the next publish, which removes it.
     #[tokio::test]
     async fn a_marker_that_cannot_be_removed_is_counted_and_retried() {
+        use crate::block::block_map::{blake3_128, lz4_compress};
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new(".mk"));
         let store = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
