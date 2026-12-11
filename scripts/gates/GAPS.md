@@ -105,4 +105,19 @@ Read 12-11 (PR #211). Each is a `gap GFSB-1` row in `sites.tsv` because the gate
 | `delete_layer_subtree` | called only after `gc_liveness::delete_decision == Delete` in `reconcile_layers`; NotFound is a delete done, any other error aborts the pass and the rerun lists what is left |
 | `head_then_delete` | `cfg(test)` only (an in-memory store has no concurrent writer); compiled out of the binary |
 | `GcState::save` | temp file in the state's own directory, `sync_all`, atomic persist, directory fsync; every error returned |
-| `reconcile_chunk_packs` (marker and pack deletes) | `marker_reclaimable` and `gc_liveness::delete_decision` after `claim_pack`, the marker listing and a second scan; the claim is a plain put in `ContentStore::claim_pack` (content_store.rs), not yet create-if-absent like the layer and blob claims |
+| `reconcile_chunk_packs` (marker and pack deletes) | `marker_reclaimable` and `gc_liveness::delete_decision` after `claim_pack`, the marker listing and a second scan; the claim is create-if-absent (`ContentStore::claim_pack`, `object_owner::claim_fate`): a standing claim under the token is refused and counted (`token_collisions`) |
+
+## GFSB-2: content_store.rs effect sites read, guard outside the gate's text check
+
+Read 12-11. Each is a `gap GFSB-2` row in `sites.tsv` because the gate's guard test (a kernel call plus a lock/CAS/fence name in the same fn) cannot see the guard; none is an open bug. The one that was (`claim_pack`, a plain put that overwrote another pass's claim) is fixed and now guarded. Dropping a row needs the guard moved into the fn that acts.
+
+| fn | guard (where it actually is) |
+|---|---|
+| `clear_own_claim` | reads the claim first and deletes it only when its body names the pass's token (`claim_removable(owner, token)`); no other pass writes or deletes that key; errors returned, and `reconcile_chunk_packs` counts them (`claims_undeleted`) and logs at error |
+| `delete_all_snapshots` (5 deletes) | `purge_gate` on every key, `purge_tally`/`purge_verdict` fold every failure into a `PurgeIncomplete` the retry reruns |
+| `delete_chunk_pack` | only caller is `reconcile_chunk_packs` after `gc_liveness::delete_decision == Delete`; errors returned |
+| `delete_marker` | only caller deletes what `marker_reclaimable` released; a failure is counted (`markers_undeleted`) and the pack kept |
+| `delete_snapshot` (2 deletes) | manifest first, then `snapshot_owner::markers_to_delete`; errors returned |
+| `gc_closed_owners` | `closed_marker_removable`, and the caller (`close_owner`) holds the flush lock across the closing PUT and this sweep |
+| `put_chunk_pack`, `seed_manifest` | compiled only for tests, benches and `test-utils` |
+| `upload_pack` | `PutMode::Create`; the caller's `upload_verdict` reads the claims after the upload |

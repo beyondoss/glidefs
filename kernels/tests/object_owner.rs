@@ -1,4 +1,4 @@
-use glidefs_kernels::object_owner::{child_rollback, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
+use glidefs_kernels::object_owner::{child_rollback, claim_fate, ClaimFate, ClaimPut, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
 
 #[test]
 fn oo1_a_rollback_deletes_only_the_bytes_the_fork_sent() {
@@ -23,4 +23,13 @@ fn oo4_a_purge_of_a_name_with_no_definition_sweeps_the_manifest_a_failed_create_
     assert_eq!(orphan_purge(OrphanRead::Manifest), OrphanPurge::SweepPool, "a manifest with no definition is a GC root: it goes");
     assert_eq!(orphan_purge(OrphanRead::Nothing), OrphanPurge::IndexOnly);
     assert_eq!(orphan_purge(OrphanRead::Unreadable), OrphanPurge::Refuse, "an unreadable pool is never 'nothing there'");
+}
+
+#[test]
+fn oo5_a_claim_is_held_only_when_it_is_ours_and_taken_back_only_when_the_put_failed() {
+    assert_eq!(claim_fate(ClaimPut::Created), ClaimFate::Hold);
+    assert_eq!(claim_fate(ClaimPut::StandingOurs), ClaimFate::Hold, "our PUT landed and its retry was refused: the claim is ours");
+    assert_eq!(claim_fate(ClaimPut::StandingOther), ClaimFate::Refuse, "a claim that stood under this token is not ours to delete");
+    assert_eq!(claim_fate(ClaimPut::StandingUnread), ClaimFate::Refuse, "whose it is is unknown: refused and left, never deleted");
+    assert_eq!(claim_fate(ClaimPut::Failed), ClaimFate::TakeBack, "a PUT that errored may have landed: it is retracted");
 }

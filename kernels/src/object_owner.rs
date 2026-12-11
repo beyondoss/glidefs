@@ -19,6 +19,10 @@
 //! holds), `mut_rollback_keeps_sent` (the leak), `mut_rollback_forgives_unread` (a failed read is a quiet `Keep`),
 //! `mut_marker_forgets_failed` (a failed delete drops the marker), `mut_orphan_purge_skips_pool` (a purge of a name with no definition does not
 //! look for the manifest a failed create left).
+//! * [`claim_fate`]: a collector's create-if-absent claim PUT: created, or "already exists" with its own token as the body (its PUT landed and
+//!   the client's retry was refused), is held; another pass's claim, or a body that cannot be read, is refused and never deleted
+//!   ([`thm_a_claim_is_held_only_when_it_is_ours`]); a failed PUT is taken back ([`thm_a_claim_is_taken_back_only_when_the_put_failed`]); liveness
+//!   [`thm_a_failed_claim_is_retracted_and_a_landed_one_held`]; mutations `mut_claim_collision_taken_back`, `mut_claim_own_landed_refused`.
 //! * [`orphan_purge`]: a purge of a name with no definition reads the pool a blank create uses (the name): [`thm_a_purge_never_forgives_an_unread_pool`],
 //!   liveness [`thm_a_manifest_with_no_definition_is_swept`].
 
@@ -174,6 +178,114 @@ pub proof fn thm_a_marker_is_released_only_when_gone(d: MarkerDelete)
 pub proof fn thm_a_marker_that_is_gone_is_released(d: MarkerDelete)
     ensures
         d == MarkerDelete::Gone ==> marker_spec(d) == MarkerFate::Released,
+{
+}
+
+/// What the store answered to a collector's create-if-absent PUT of its claim `{pack}.pack.claim.{token}`. The body of a claim is its token.
+/// The store's client re-sends a PUT whose response was a 5xx, so a claim that LANDED can come back as "already exists": the body tells
+/// that claim from another pass's.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum ClaimPut {
+    /// Created: the claim is the collector's.
+    Created,
+    /// "Already exists", and the claim's body is this collector's token: its own PUT landed (the response was lost and the retry was refused).
+    StandingOurs,
+    /// "Already exists", and the body is another token: two passes hold one key. It is not this pass's to touch.
+    StandingOther,
+    /// "Already exists", and the body could not be read: nothing is known about whose it is.
+    StandingUnread,
+    /// The PUT failed: the claim may or may not have landed.
+    Failed,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum ClaimFate {
+    /// The claim is the collector's and it goes on to the delete decision.
+    Hold,
+    /// No claim: nothing is written or deleted at the key, the refusal is counted and logged at error, the pack is kept.
+    Refuse,
+    /// No claim is held, and one may have landed: the collector deletes it (an unretracted claim retires the key for every writer).
+    TakeBack,
+}
+
+#[cfg(not(any(feature = "mut_claim_collision_taken_back", feature = "mut_claim_own_landed_refused")))]
+pub open spec fn claim_spec(p: ClaimPut) -> ClaimFate {
+    match p {
+        ClaimPut::Created => ClaimFate::Hold,
+        ClaimPut::StandingOurs => ClaimFate::Hold,
+        ClaimPut::StandingOther => ClaimFate::Refuse,
+        ClaimPut::StandingUnread => ClaimFate::Refuse,
+        ClaimPut::Failed => ClaimFate::TakeBack,
+    }
+}
+
+/// Mutation (a claim that cannot tell whose it is): a standing claim is taken back, so one pass deletes the claim another pass holds under
+/// the same token and the other's delete decision rests on a claim that is gone.
+#[cfg(feature = "mut_claim_collision_taken_back")]
+pub open spec fn claim_spec(p: ClaimPut) -> ClaimFate {
+    match p {
+        ClaimPut::Created => ClaimFate::Hold,
+        ClaimPut::StandingOurs => ClaimFate::TakeBack,
+        ClaimPut::StandingOther => ClaimFate::TakeBack,
+        ClaimPut::StandingUnread => ClaimFate::TakeBack,
+        ClaimPut::Failed => ClaimFate::TakeBack,
+    }
+}
+
+/// Mutation (today's code after #211): "already exists" is always a collision, so a claim that landed under a retried PUT is refused by its
+/// own pass and, only the owner removing a claim, stays for good.
+#[cfg(feature = "mut_claim_own_landed_refused")]
+pub open spec fn claim_spec(p: ClaimPut) -> ClaimFate {
+    match p {
+        ClaimPut::Created => ClaimFate::Hold,
+        ClaimPut::StandingOurs => ClaimFate::Refuse,
+        ClaimPut::StandingOther => ClaimFate::Refuse,
+        ClaimPut::StandingUnread => ClaimFate::Refuse,
+        ClaimPut::Failed => ClaimFate::TakeBack,
+    }
+}
+
+/// What a collector does about its claim after the PUT answered.
+pub fn claim_fate(p: ClaimPut) -> (out: ClaimFate)
+    ensures
+        out == claim_spec(p),
+{
+    if cfg!(feature = "mut_claim_collision_taken_back") {
+        return ClaimFate::TakeBack;
+    }
+    match p {
+        ClaimPut::Created => ClaimFate::Hold,
+        ClaimPut::StandingOurs => if cfg!(feature = "mut_claim_own_landed_refused") { ClaimFate::Refuse } else { ClaimFate::Hold },
+        ClaimPut::StandingOther => ClaimFate::Refuse,
+        ClaimPut::StandingUnread => ClaimFate::Refuse,
+        ClaimPut::Failed => ClaimFate::TakeBack,
+    }
+}
+
+/// A claim is taken back only when this collector's own PUT may have written it: never one that stood before.
+pub proof fn thm_a_claim_is_taken_back_only_when_the_put_failed(p: ClaimPut)
+    ensures
+        claim_spec(p) == ClaimFate::TakeBack ==> p == ClaimPut::Failed,
+{
+}
+
+/// A claim is held only when it is this collector's: created by its PUT, or standing with its own token as the body. Another pass's, or one
+/// whose owner is not known, is never held (the delete decision would rest on a claim that is not ours).
+pub proof fn thm_a_claim_is_held_only_when_it_is_ours(p: ClaimPut)
+    ensures
+        claim_spec(p) == ClaimFate::Hold ==> (p == ClaimPut::Created || p == ClaimPut::StandingOurs),
+{
+}
+
+/// Liveness partner: a claim that landed is held, whether the PUT answered or its retry was refused (so only a real collision or an unread
+/// body fails a pass), and a PUT that failed is always retracted.
+pub proof fn thm_a_failed_claim_is_retracted_and_a_landed_one_held(p: ClaimPut)
+    ensures
+        p == ClaimPut::Failed ==> claim_spec(p) == ClaimFate::TakeBack,
+        p == ClaimPut::Created ==> claim_spec(p) == ClaimFate::Hold,
+        p == ClaimPut::StandingOurs ==> claim_spec(p) == ClaimFate::Hold,
+        p == ClaimPut::StandingOther ==> claim_spec(p) == ClaimFate::Refuse,
+        p == ClaimPut::StandingUnread ==> claim_spec(p) == ClaimFate::Refuse,
 {
 }
 
