@@ -29,6 +29,8 @@ impl Cleanup {
 
 pub struct Journal {
     dir: PathBuf,
+    /// One writer at a time: a `retire` and a `record` of one name never interleave (a retired entry is not resurrected by a stale write).
+    io: parking_lot::Mutex<()>,
 }
 
 impl Journal {
@@ -50,11 +52,16 @@ impl Journal {
                 }
             }
         }
-        (Journal { dir }, owed, unreadable)
+        (Journal { dir, io: parking_lot::Mutex::new(()) }, owed, unreadable)
     }
 
     /// Persist `c` for `name`: a temporary file fsynced, renamed over the entry, the directory fsynced. `Ok` only when all of it happened.
     pub fn record(&self, name: &str, c: &Cleanup) -> std::io::Result<()> {
+        // Only a failed cleanup is written (`object_owner::owed_fate`).
+        if glidefs_kernels::object_owner::owed_fate(glidefs_kernels::object_owner::Owed::Failed) != glidefs_kernels::object_owner::OwedFate::Keep {
+            return Ok(());
+        }
+        let _one = self.io.lock();
         std::fs::create_dir_all(&self.dir)?;
         let json = serde_json::to_vec(c).map_err(std::io::Error::other)?;
         let path = self.dir.join(format!("{name}.json"));
@@ -75,6 +82,11 @@ impl Journal {
 
     /// Remove the entry (idempotent: absent is done).
     pub fn retire(&self, name: &str) -> std::io::Result<()> {
+        // Only a settled (or live-owned) entry leaves (`object_owner::owed_fate`).
+        if glidefs_kernels::object_owner::owed_fate(glidefs_kernels::object_owner::Owed::Settled) != glidefs_kernels::object_owner::OwedFate::Retire {
+            return Ok(());
+        }
+        let _one = self.io.lock();
         match std::fs::remove_file(self.dir.join(format!("{name}.json"))) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

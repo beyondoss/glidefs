@@ -31,6 +31,8 @@ mut_c2_purge_keeps_strand	-	kernels	-
 mut_c2_resume_done	-	kernels	-
 mut_c2_today	claimed	kernels	GATES-1
 mut_cache_serves_unchecked	-	kernels	-
+mut_claim_collision_taken_back	y	kernels	-
+mut_claim_own_landed_refused	y	kernels	-
 mut_clears_stale_claim	-	-	GAPS:C2
 mut_closed_marker_removed_early	y	glidefs:test_a_closed_marker_is_removed_only_when_older_than_the_request_bound	-
 mut_closed_tag_still_cuts	y	glidefs:test_a_closed_owner_refuses_a_late_cut	-
@@ -174,6 +176,7 @@ mut_owed_sweeps_live	y	glidefs:the_owed_pass_leaves_a_live_name_alone	-
 mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	-	GAPS:C2
 mut_p1_today	-	kernels	-
+mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
 mut_probe_unreachable_is_unsupported	claimed	-	GAPS:C2
 mut_promote_admits_stale	-	kernels	-
 mut_purge_admits_stale	claimed	kernels	GATES-1

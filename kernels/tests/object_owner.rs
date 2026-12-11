@@ -1,4 +1,4 @@
-use glidefs_kernels::object_owner::{owed_attempts, owed_fate, Owed, OwedFate, child_rollback, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
+use glidefs_kernels::object_owner::{owed_attempts, owed_fate, Owed, OwedFate, child_rollback, claim_fate, ClaimFate, ClaimPut, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
 
 #[test]
 fn oo1_a_rollback_deletes_only_the_bytes_the_fork_sent() {
@@ -26,7 +26,16 @@ fn oo4_a_purge_of_a_name_with_no_definition_sweeps_the_manifest_a_failed_create_
 }
 
 #[test]
-fn oo5_a_failed_cleanup_stays_owed_and_a_live_name_is_never_attempted() {
+fn oo5_a_claim_is_held_only_when_it_is_ours_and_taken_back_only_when_the_put_failed() {
+    assert_eq!(claim_fate(ClaimPut::Created), ClaimFate::Hold);
+    assert_eq!(claim_fate(ClaimPut::StandingOurs), ClaimFate::Hold, "our PUT landed and its retry was refused: the claim is ours");
+    assert_eq!(claim_fate(ClaimPut::StandingOther), ClaimFate::Refuse, "a claim that stood under this token is not ours to delete");
+    assert_eq!(claim_fate(ClaimPut::StandingUnread), ClaimFate::Refuse, "whose it is is unknown: refused and left, never deleted");
+    assert_eq!(claim_fate(ClaimPut::Failed), ClaimFate::TakeBack, "a PUT that errored may have landed: it is retracted");
+}
+
+#[test]
+fn oo6_a_failed_cleanup_stays_owed_and_a_live_name_is_never_attempted() {
     assert_eq!(owed_fate(Owed::Failed), OwedFate::Keep, "a cleanup that failed is tried again by the next pass, never forgotten");
     assert_eq!(owed_fate(Owed::Settled), OwedFate::Retire);
     assert_eq!(owed_fate(Owed::Live), OwedFate::Retire, "a live name is its owner's: the entry leaves the books");
