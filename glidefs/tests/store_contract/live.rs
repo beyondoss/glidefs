@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// S3 Standard under `glidefs-store-contract/{run}/{ns}/`.
 pub fn s3(bucket: &str, run: &str, ns: &str) -> Arc<dyn MetaStore> {
     let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}/{ns}").parse().unwrap();
-    Arc::new(ObjectMetaStore::s3(&url, vec![], None, None).expect("the production store builder"))
+    Arc::new(ObjectMetaStore::s3(&url, vec![("aws_region".into(), std::env::var("AWS_REGION").unwrap_or_else(|_| "us-west-2".into()))], None, None).expect("the production store builder"))
 }
 
 pub fn dynamo(table: &str) -> DynamoMetaStore {
