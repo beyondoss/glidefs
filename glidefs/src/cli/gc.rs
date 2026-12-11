@@ -3207,8 +3207,10 @@ mod tests {
         let mut state = GcState::default();
         let (delta, _) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         state.apply_delta(delta);
-        // The next pass's lease token is 2: a claim stands there already.
-        let standing = ObjectPath::from(layer_claim_key(db, &orphan, 2));
+        // The next pass's lease token is 2^60 + 1 (the lease stands at 2^60, above any clock seed): a claim stands there already.
+        const HIGH: u64 = 1 << 60;
+        s3.put(&ObjectPath::from(format!("{db}/gc.layers.lease")), format!("{HIGH} 0").into()).await.unwrap();
+        let standing = ObjectPath::from(layer_claim_key(db, &orphan, HIGH + 1));
         s3.put(&standing, vec![9u8].into()).await.unwrap();
         let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         assert_eq!((stats.layers_deleted, stats.token_collisions, stats.claims_failed), (0, 1, 1), "the layer is kept and the collision counted");
@@ -3220,7 +3222,8 @@ mod tests {
         s3.put(&ObjectPath::from(format!("{oci}/manifests/latest")), br#"{"schemaVersion":2,"config":{"digest":"sha256:cfg","size":1},"layers":[]}"#.to_vec().into())
             .await
             .unwrap();
-        let standing = ObjectPath::from(blob_claim_key(oci, "orphan", 1));
+        s3.put(&ObjectPath::from("test/exports/pfx/gc.oci.lease"), format!("{HIGH} 0").into()).await.unwrap();
+        let standing = ObjectPath::from(blob_claim_key(oci, "orphan", HIGH + 1));
         s3.put(&standing, vec![9u8].into()).await.unwrap();
         let (_, stats) = reconcile_oci_blobs(&s3, "test/exports/pfx", &GcState::default(), Duration::ZERO, &AtomicUsize::new(100), false).await.unwrap();
         assert_eq!((stats.oci_blobs_deleted, stats.token_collisions), (0, 1));
