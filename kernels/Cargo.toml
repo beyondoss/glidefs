@@ -11,6 +11,19 @@ name = "glidefs_kernels"
 [features]
 default = []
 
+# mut_attempts_off_by_one: see kernels/src/attempts.rs
+mut_attempts_off_by_one = []
+# mut_attempts_unbounded: see kernels/src/attempts.rs
+mut_attempts_unbounded = []
+# mut_attempts_retries_permanent: see kernels/src/attempts.rs
+mut_attempts_retries_permanent = []
+# mut_backoff_uncapped: see kernels/src/attempts.rs
+mut_backoff_uncapped = []
+# mut_marker_released_unnamed: see kernels/src/marker_release.rs
+mut_marker_released_unnamed = []
+# mut_marker_retired_unconfirmed: see kernels/src/marker_release.rs
+mut_marker_retired_unconfirmed = []
+
 # manifest_publish: today's put_manifest(None) overwrites an absent object (glidefs `ContentStore::publish_manifest` tests `a_first_put_never_replaces_an_object`).
 mut_m1_today = []
 # A backend that returns no ETag is overwritten, not refused: `a_publish_over_an_object_with_no_etag_is_refused`.
@@ -175,6 +188,8 @@ mut_delete_ignores_marker = []
 mut_delete_without_claim = []
 # No marker is ever reclaimable: a dead holder's marker stays for ever (the leak).
 mut_marker_never_reclaimed = []
+# A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
+mut_unknown_reads_absent = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
@@ -454,5 +469,3 @@ verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
-
-

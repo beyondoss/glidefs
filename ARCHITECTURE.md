@@ -471,6 +471,8 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 * **A chunk's live-block count is the merged view's** (`live_after`, called by `pack_index_cache::live_blocks_after` from the flush and the backfill): the offsets whose newest entry (existing, then new) is live, exact for every input including a block the new entries zero twice; `None` only past `u32::MAX` (the flush records it unknown for the backfill).
 * **A purge lists only keys the gate admits** (`purge_tally::purge_prefix`, called by `ContentStore::purge_prefix`): the listing prefix is built only when the store's base is `{db}/exports/{pool}` with a one-segment pool (`create_export` rejects an empty or `/`-containing `s3_prefix`), so every key listed is a snapshot or owner-marker key, never a pack's (`thm_a_listed_key_is_never_refused`).
 * **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied. A store that ignores `If-Match` fails startup at once; one that does not answer is waited out.
+* **Every bounded retry takes its bound and its verdict from one kernel** (`attempts`, Verus; called by `publish_manifest`'s rebase, the attach seize and the purge claim in `router.rs`, both drain loops, `zc_prepare_write`'s backfill, `hold_blob`'s bound and the NBD connect): a site names its `Site`, counts its failed tries, and `next_try(site, failed, retryable)` says `Again` only while `failed < bound(site)` and the failure is one a retry cures, else `GiveUp` and the caller returns its error (`ManifestRaced`, `HolderUnreadable`, `DrainIncomplete`, `EIO`). `lemma_a_failing_loop_gives_up_after_exactly_its_bound` is the liveness partner (ranking `bound - failed`), and the drain's wait (`backoff_after`: 100 ms doubling to 5 s) keeps its 100 passes under 510 s. The sites at `gc.rs` (collector lease, claim sweep) are `gc_liveness`'s.
+* **A published manifest releases only the markers of packs it names** (`marker_release`, called by `ContentStore::end_publish`): a pending-publish marker leaves the list only when the manifest names its pack and the store confirmed the delete; an unnamed or unconfirmed one stays for the next publish (`lemma_a_marker_is_retired_only_if_named_and_deleted`).
 
 ### Snapshot Lifecycle
 
@@ -674,7 +676,9 @@ conditional PUT, so tokens are unique):
            Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Claim
   Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector
   Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
-           volume has neither manifest nor definition; gc_liveness::marker_reclaimable) is removed, any other blocks
+           volume has no manifest and its definition HEAD answered 404; gc_liveness::marker_reclaimable) is removed, any other
+           blocks. The definition is tri-state (gc_liveness::Def: Found | Absent | Unknown): only a 404 is Absent, any other HEAD
+           error (503, timeout, reset) is Unknown, never reclaims, and is counted (`Markers blocked unknown` in the GC report)
   Scan 2   snapshots, then manifests again, after the claim and the marker listing
   Delete   gc_liveness::delete_decision: only if the own claim stands, no marker blocks, no root names the pack and every root was
            read; then the collector drops its own claim (gc_liveness::claim_removable: only the owner removes a claim)
