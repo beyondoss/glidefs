@@ -473,7 +473,7 @@ impl Drop for BoundedMultipart {
         let mut tasks = std::mem::take(&mut self.tasks);
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
-                let mut guard = DropAbortGuard::new();
+                let guard = DropAbortGuard::new();
                 rt.spawn(async move {
                     let mut guard = guard; // the whole guard moves in (a field-only capture would drop it here at once)
                     tasks.shutdown().await;
