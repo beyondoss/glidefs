@@ -132,6 +132,7 @@ mut_keep_omits_clock_skew	y	-	GAPS:C2
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
 mut_list_ignores_owner	y	kernels	-
+mut_local_remove_forgiven	y	glidefs:a_purge_with_an_unremovable_local_file_fails_and_the_retry_completes	-
 mut_m1_today	-	kernels	-
 mut_m2_today	-	kernels	-
 mut_m5_today	-	kernels	-

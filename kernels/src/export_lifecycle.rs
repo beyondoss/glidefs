@@ -5,6 +5,8 @@
 //!   the local files only when the cache owes the store nothing (no dirty, no syncing block). [`thm_d_recovery_data_is_never_deleted_before_it_is_durable`]
 //!   proves it over `Acked` / `Flushed` / `Unwind`; [`lemma_flushed_then_unwind_removes_the_files`] is the liveness partner (a drained cache is
 //!   cleaned, so a retry does not leak files).
+//! * [`local_files_done`] (`Router::remove_local_files`): a purge, unwind or handoff forget of an export's local files is done only with every file
+//!   gone ([`thm_a_removal_is_done_only_with_every_local_file_gone`]; a retry without failures is done: [`lemma_a_removal_retried_without_failures_is_done`]).
 //! * Bless drain, [`detach_kernel::drained`] (`Router::drain_cache`, shared by `drain_export`, the detach and the bless): a base manifest is
 //!   published only after a pass that claimed no block and left none dirty or syncing ([`thm_a_published_base_has_every_block`]).
 //! * W, [`mutation_gate`] (`Router::purge_export`, `Router::promote_export`): a purge or a promote is admitted only for a token at or above the
@@ -23,7 +25,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_removes_recovered_wal`, `mut_bless_drain_claimed_only`
 //! (a `detach_kernel::drained` mutation), `mut_purge_admits_stale`, `mut_promote_admits_stale`, `mut_detach_forgives_failed_close`,
-//! `mut_lineage_failed_is_none`, `mut_boot_serves_unrecovered`, `mut_detach_forgives_held_cache`.
+//! `mut_lineage_failed_is_none`, `mut_boot_serves_unrecovered`, `mut_detach_forgives_held_cache`, `mut_local_remove_forgiven`.
 
 use vstd::prelude::*;
 
@@ -132,6 +134,46 @@ pub proof fn lemma_flushed_then_unwind_removes_the_files(s: Local)
         linv(s),
     ensures
         !lstep(lstep(s, LEvent::Flushed), LEvent::Unwind).files,
+{
+}
+
+/// A removal of an export's local files (`Router::remove_local_files`: purge, failed-create unwind, handoff forget) is done exactly when no
+/// file's removal failed. A file that is already gone is not a failure. A failed one stays on disk: a purge that reported done would leave a
+/// deleted volume's cache and WAL for the next create of the name to replay.
+#[cfg(not(feature = "mut_local_remove_forgiven"))]
+pub open spec fn local_files_done_spec(failed: int) -> bool {
+    failed == 0
+}
+
+/// Mutation (today's behaviour): a failed removal is logged and the removal is reported done.
+#[cfg(feature = "mut_local_remove_forgiven")]
+pub open spec fn local_files_done_spec(failed: int) -> bool {
+    true
+}
+
+pub fn local_files_done(failed: u64) -> (done: bool)
+    ensures
+        done == local_files_done_spec(failed as int),
+        done ==> failed == 0,
+        failed == 0 ==> done,
+{
+    if cfg!(feature = "mut_local_remove_forgiven") {
+        return true;
+    }
+    failed == 0
+}
+
+/// A removal is reported done only with every file gone.
+pub proof fn thm_a_removal_is_done_only_with_every_local_file_gone(failed: int)
+    ensures
+        local_files_done_spec(failed) ==> failed == 0,
+{
+}
+
+/// Liveness: a removal retried once nothing fails is done (the refusal ends when the cause is cleared).
+pub proof fn lemma_a_removal_retried_without_failures_is_done()
+    ensures
+        local_files_done_spec(0),
 {
 }
 
