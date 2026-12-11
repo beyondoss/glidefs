@@ -700,6 +700,9 @@ pub struct ExportRouter {
     cleanup_failures: AtomicU64,
     /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
     bless_failures: AtomicU64,
+    /// ublk devices whose unregister failed (handed to the background teardown), by export name: the device number to ask the kernel about. A
+    /// retry of the removal finds the name here and answers only once the kernel says the device is gone.
+    ublk_owed: parking_lot::Mutex<HashMap<String, i32>>,
     /// Test seam (`test-utils` and unit tests only): every kernel device removal and shutdown fails while set.
     #[cfg(any(test, feature = "test-utils"))]
     device_fault: std::sync::atomic::AtomicBool,
@@ -1054,6 +1057,7 @@ impl ExportRouter {
             fork_rollback_failures: AtomicU64::new(0),
             cleanup_failures: AtomicU64::new(0),
             bless_failures: AtomicU64::new(0),
+            ublk_owed: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -3863,7 +3867,15 @@ impl ExportRouter {
                 };
                 // Nothing taken (an earlier call removed it): nothing to wait for. A device map that cannot be written must not hold a retry
                 // of a device that is already gone.
-                let Some(device) = device else { return Ok(()) };
+                let Some(device) = device else {
+                    let owed = self.ublk_owed.lock().get(name).copied();
+                    let released = match owed {
+                        Some(id) => crate::block::ublk::device_released(id).await,
+                        None => true,
+                    };
+                    return self.ublk_teardown_settled(name, |_| released);
+                };
+                let dev_id = device.dev_id();
                 // The device map no longer names the device before it is killed (a restart in between never finds it). A map that could not be
                 // written does not abandon the taken device (dropping it leaves the kernel device QUIESCED, served by no one): it is
                 // unregistered anyway and the write error is returned after, so the caller keeps the export and retries.
@@ -3872,9 +3884,11 @@ impl ExportRouter {
                 // concurrent DELETEs reach this point in parallel and
                 // each waits on its own device's STOP_DEV drain rather
                 // than serializing on the UblkServer mutex.
-                crate::block::ublk::unregister_device(name, device)
-                    .await
-                    .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+                if let Err(e) = crate::block::ublk::unregister_device(name, device).await {
+                    // The teardown continues in the background; the retry must not find "nothing taken" and report the device gone.
+                    self.owe_ublk_teardown(name, dev_id);
+                    return Err(RouterError::Io(std::io::Error::other(e)));
+                }
                 flushed
             }
             _ => Ok(()),
@@ -4811,6 +4825,29 @@ impl ExportRouter {
     /// Failed-create unwinds that left a device or an owed teardown (`glidefs_cleanup_failures_total`).
     pub fn cleanup_failures(&self) -> u64 {
         self.cleanup_failures.load(Ordering::Relaxed)
+    }
+
+    /// A ublk device of `name` could not be unregistered in time and went to the background teardown: remember its number so the retry of the
+    /// removal does not find "nothing taken" and report it gone (`mut_ublk_forgets_failed_unregister`).
+    #[cfg_attr(not(feature = "ublk"), allow(dead_code))]
+    fn owe_ublk_teardown(&self, name: &str, dev_id: i32) {
+        if cfg!(feature = "mut_ublk_forgets_failed_unregister") {
+            return;
+        }
+        self.ublk_owed.lock().insert(name.to_string(), dev_id);
+    }
+
+    /// Whether a ublk device removal owed for `name` has settled: `Ok` with nothing owed, or once `released` says the kernel no longer has the
+    /// device (the record is then dropped); `Err` while it is still there (the export stays, the caller retries).
+    #[cfg_attr(not(feature = "ublk"), allow(dead_code))]
+    fn ublk_teardown_settled(&self, name: &str, released: impl Fn(i32) -> bool) -> Result<(), RouterError> {
+        let owed = self.ublk_owed.lock().get(name).copied();
+        let Some(dev_id) = owed else { return Ok(()) };
+        if released(dev_id) {
+            self.ublk_owed.lock().remove(name);
+            return Ok(());
+        }
+        Err(RouterError::Io(std::io::Error::other(format!("ublk device {dev_id} of '{name}' is still being torn down"))))
     }
 
     /// A background bless failed: counted, and the client sees the bless start again on its next poll.
@@ -6352,6 +6389,20 @@ mod tests {
         router.cleanup_failed_create("dev-unwind", "nbd").await;
         assert_eq!(router.cleanup_failures(), 1, "a device the unwind could not remove is counted");
         router.device_fault.store(false, Ordering::Relaxed);
+    }
+
+    /// `mut_ublk_forgets_failed_unregister`: a ublk device whose unregister failed is owed: the retry's removal is settled only once the kernel
+    /// says the device is gone, never on "nothing taken".
+    #[tokio::test]
+    async fn a_ublk_device_whose_unregister_failed_is_not_reported_gone_until_the_kernel_says_so() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.ublk_teardown_settled("u", |_| false).expect("nothing owed: settled");
+        router.owe_ublk_teardown("u", 12);
+        router.ublk_teardown_settled("u", |id| id != 12).expect_err("the kernel still has the device: not settled");
+        router.ublk_teardown_settled("u", |_| false).expect_err("and again: the record is kept");
+        router.ublk_teardown_settled("u", |id| id == 12).expect("the kernel says it is gone");
+        router.ublk_teardown_settled("u", |_| false).expect("the record was dropped");
     }
 
     /// `device_teardown::shutdown_done` (`mut_shutdown_devices_swallows`): a device manager that failed to shut down is returned, never `Ok`.
