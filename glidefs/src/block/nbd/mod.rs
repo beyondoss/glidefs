@@ -61,6 +61,8 @@ const DEVICE_MAP_FILE: &str = "nbd_devices.json";
 /// device. The kernel queues I/O during the restart window.
 pub struct NbdDeviceManager {
     devices: HashMap<String, NbdDevice>,
+    /// The kernel disconnect (`netlink::disconnect`; replaced by tests).
+    disconnect: fn(i32) -> std::io::Result<()>,
     dead_conn_timeout: u32,
     /// Directory for persisting device index mapping (enables hot reload).
     cache_dir: Option<PathBuf>,
@@ -84,6 +86,7 @@ impl NbdDeviceManager {
     pub fn new() -> Self {
         Self {
             devices: HashMap::new(),
+            disconnect: netlink::disconnect,
             dead_conn_timeout: DEFAULT_DEAD_CONN_TIMEOUT,
             cache_dir: None,
         }
@@ -491,13 +494,11 @@ impl NbdDeviceManager {
     ///
     /// Removes the persisted device mapping. For hot reload, do NOT call this —
     /// just drop the manager so devices stay alive for reconfigure.
+    ///
+    /// Every device is tried; a disconnect that fails for a reason other than "already gone" ([`disconnect_means_gone`]) is counted
+    /// ([`DISCONNECT_FAILURES`]) and named in the error, after its session is stopped.
     pub async fn shutdown(self) -> anyhow::Result<()> {
-        self.shutdown_with(netlink::disconnect).await
-    }
-
-    /// [`Self::shutdown`] with the kernel disconnect replaced (tests). Every device is tried; a disconnect that fails for a reason other than
-    /// "already gone" ([`disconnect_means_gone`]) is counted ([`DISCONNECT_FAILURES`]) and named in the error, after its session is stopped.
-    async fn shutdown_with(self, disconnect: fn(i32) -> std::io::Result<()>) -> anyhow::Result<()> {
+        let disconnect = self.disconnect;
         let mut failed: Vec<String> = Vec::new();
 
         // Remove persisted mapping first — devices are being disconnected.
@@ -877,14 +878,14 @@ mod tests {
         let mut mgr = NbdDeviceManager::new();
         mgr.devices.insert("a".into(), fake(3));
         let before = DISCONNECT_FAILURES.load(Ordering::Relaxed);
-        let err = mgr.shutdown_with(eio).await.expect_err("a failed disconnect fails the shutdown");
+        let err = { mgr.disconnect = eio; mgr.shutdown().await }.expect_err("a failed disconnect fails the shutdown");
         assert!(err.to_string().contains("disconnect of index 3"), "{err}");
         assert_eq!(DISCONNECT_FAILURES.load(Ordering::Relaxed), before + 1);
         let mut mgr = NbdDeviceManager::new();
         mgr.devices.insert("b".into(), fake(4));
-        mgr.shutdown_with(gone).await.expect("an already-gone device is done");
+        { mgr.disconnect = gone; mgr.shutdown().await }.expect("an already-gone device is done");
         let mut mgr = NbdDeviceManager::new();
         mgr.devices.insert("c".into(), fake(5));
-        mgr.shutdown_with(ok).await.expect("a clean shutdown is Ok");
+        { mgr.disconnect = ok; mgr.shutdown().await }.expect("a clean shutdown is Ok");
     }
 }
