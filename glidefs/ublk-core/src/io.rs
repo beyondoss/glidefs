@@ -1906,35 +1906,6 @@ impl UblkQueue {
         }
     }
 
-    pub fn ublk_submit_sqe(&self, sqe: io_uring::squeue::Entry) -> UblkUringOpFuture {
-        crate::uring_async::__ublk_submit_sqe_async(&self.ring, sqe, UblkUringData::Target as u64)
-            .unwrap()
-    }
-
-    #[inline]
-    pub fn ublk_submit_sqe_sync(&self, sqe: io_uring::squeue::Entry) -> Result<(), UblkError> {
-        loop {
-            let res = self.ring.with_mut(|ring: &mut IoUring<squeue::Entry>| {
-                // SAFETY: the caller of `ublk_submit_sqe_sync` built `sqe`; any buffer it names must outlive the
-                // operation, which is the caller's contract (this fn is `pub`; targets submit `opcode::*` SQEs that borrow
-                // their own buffers until the matching CQE, see the target code's await on the returned future).
-                unsafe { ring.submission().push(&sqe) }
-            });
-
-            match res {
-                Ok(_) => break,
-                Err(_) => {
-                    log::debug!("ublk_submit_sqe: flush and retry");
-                    self.ring.with(
-                        |ring: &IoUring<squeue::Entry>| ring.submit_and_wait(0)
-                    )?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     fn submit_reg_unreg_io_buf(&self, op: u32, tag: u16, buf_index: u16) -> UblkUringOpFuture {
         let f = UblkUringOpFuture::new(0);
         let user_data = f.user_data | u64::from(tag);

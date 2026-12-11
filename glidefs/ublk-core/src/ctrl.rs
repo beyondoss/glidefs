@@ -270,6 +270,27 @@ impl UblkQueueAffinity {
         1024 / 8
     }
 
+    /// Replace this mask with the CPUs thread `tid` may run on (`sched_getaffinity`). The whole mask is replaced, so a
+    /// reused bitmap keeps no stale CPUs; on `Err(errno)` it is left unchanged.
+    pub(crate) fn read_thread(&mut self, tid: libc::pid_t) -> Result<(), i32> {
+        // SAFETY: an all-zero `cpu_set_t` is a valid empty set (plain bit array).
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is a live, exclusively borrowed `cpu_set_t` and `size_of` is its exact size; the kernel writes only it.
+        let rc = unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        let mut fresh = Bitmap::<1024>::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: CPU_ISSET reads bit `cpu` < CPU_SETSIZE of the live `set`.
+            if unsafe { libc::CPU_ISSET(cpu, &set) } {
+                fresh.set(cpu, true);
+            }
+        }
+        self.affinity = fresh;
+        Ok(())
+    }
+
     pub fn addr(&self) -> *const u8 {
         self.affinity.as_bytes().as_ptr()
     }
@@ -2546,22 +2567,10 @@ impl UblkCtrl {
         // Check if the thread has been configured (tid != 0)
         UblkCtrlInner::validate_thread_id(tid)?;
 
-        // Use sched_getaffinity to get the actual thread affinity
-        // SAFETY: an all-zero `cpu_set_t` is a valid empty set (plain bit array).
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `set` is a live, exclusively borrowed `cpu_set_t` and `size_of` is its exact size.
-        let result = unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
-
-        if result == 0 {
-            for cpu in 0..1024 {
-                // SAFETY: CPU_ISSET reads bit `cpu` (< 1024 = CPU_SETSIZE) of the live `set`.
-                if unsafe { libc::CPU_ISSET(cpu, &set) } {
-                    affinity.affinity.set(cpu, true);
-                }
-            }
-            Ok(0)
-        } else {
-            UblkCtrlInner::sys_result_to_error(-std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
+        // Use sched_getaffinity to get the actual thread affinity; `affinity` is replaced whole, never merged
+        match affinity.read_thread(tid) {
+            Ok(()) => Ok(0),
+            Err(errno) => UblkCtrlInner::sys_result_to_error(-errno),
         }
     }
 
@@ -2959,23 +2968,28 @@ mod unsafe_audit_tests {
         }
     }
 
-    /// The thread-affinity round trip through a real `cpu_set_t`: what `sched_setaffinity` was given is what
-    /// `get_queue_affinity` reads back, with no write through a shared reference.
+    /// `read_thread` (what `get_queue_effective_affinity` calls) replaces a reused, dirty bitmap whole: the CPUs the thread
+    /// may not use are cleared, and a failed read leaves the bitmap as it was.
     #[test]
-    fn affinity_round_trips_through_a_cpu_set() {
-        // SAFETY: gettid takes no arguments; zeroed is a valid empty cpu_set_t; sched_getaffinity writes only the live `set`.
+    fn read_thread_replaces_a_dirty_bitmap_whole() {
+        // SAFETY: gettid(2) takes no arguments and cannot fail.
         let tid = unsafe { libc::gettid() };
-        // SAFETY: an all-zero `cpu_set_t` is a valid empty set.
-        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        // SAFETY: writes only the live `set`, `size_of` is its size.
-        assert_eq!(unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) }, 0);
-        // SAFETY: CPU_ISSET reads bit c < 1024 of the live `set`.
-        let want: Vec<usize> = (0..1024).filter(|&c| unsafe { libc::CPU_ISSET(c, &set) }).collect();
         let mut a = UblkQueueAffinity::new();
-        for &c in &want {
-            a.affinity.set(c, true);
+        a.affinity.set(1023, true); // a CPU no test host has: must not survive
+        a.read_thread(tid).expect("sched_getaffinity on self");
+        assert!(!a.to_bits_vec().contains(&1023), "stale CPU kept");
+        assert!(!a.to_bits_vec().is_empty());
+        // SAFETY: an all-zero cpu_set_t is a valid empty set.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: fills the live `set` for the calling thread.
+        assert_eq!(unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) }, 0);
+        for c in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: CPU_ISSET reads bit c < CPU_SETSIZE of the live `set`.
+            assert_eq!(a.to_bits_vec().contains(&c), unsafe { libc::CPU_ISSET(c, &set) }, "cpu {c}");
         }
-        assert_eq!(a.to_bits_vec(), want);
-        assert_eq!(a.buf_len(), std::mem::size_of::<libc::cpu_set_t>());
+        // a thread that does not exist: Err(ESRCH), mask untouched
+        let before = a.to_bits_vec();
+        assert_eq!(a.read_thread(i32::MAX), Err(libc::ESRCH));
+        assert_eq!(a.to_bits_vec(), before);
     }
 }

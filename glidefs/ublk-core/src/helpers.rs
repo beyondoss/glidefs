@@ -14,8 +14,8 @@ pub struct IoBuf<T> {
     mlocked: AtomicBool,
 }
 
-// SAFETY: `IoBuf<T>` owns a single heap allocation it allocated itself and
-// frees on drop; the raw `ptr` is never aliased. It is therefore safe to move
+// SAFETY: `IoBuf<T>` owns a single anonymous mapping it created itself and
+// unmaps on drop; the raw `ptr` is never aliased. It is therefore safe to move
 // across threads (`Send`) and share by `&` (`Sync`) exactly when the contained
 // `T` is itself `Send`/`Sync` — we bound on `T` rather than blanket-impl so an
 // `IoBuf<Rc<_>>` does not silently become thread-safe. `mlocked` is an
@@ -36,19 +36,27 @@ impl<T> UnwindSafe for IoBuf<T> {}
 
 impl<T> IoBuf<T> {
     pub fn new(size: usize) -> Self {
-        // `alloc` with a zero-sized layout is undefined behavior, so reject
-        // it before allocating rather than after.
+        // `mmap` of length 0 fails, so reject it before mapping rather than after.
         assert!(size != 0, "IoBuf size must be non-zero");
 
-        let layout = std::alloc::Layout::from_size_align(size, 4096).unwrap();
-        // SAFETY: `layout` has a non-zero size (asserted above).
-        let ptr = unsafe { std::alloc::alloc(layout) } as *mut T;
-
-        // `alloc` returns null on allocation failure; dereferencing that null
-        // later (Deref, zero_buf, as_slice, …) would be UB, so abort cleanly.
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
+        // SAFETY: a fresh anonymous private mapping (no fd, no address hint): it aliases no existing memory and `size` is non-zero.
+        // The kernel returns page-aligned (4096) zero-filled pages, faulted in lazily, so the buffer is initialised without
+        // touching every page (what a zeroing `alloc_zeroed` would do) and `MADV_DONTNEED` in `discard_io_pages` returns it to zero.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        // a failed mapping (address space or overcommit exhausted) aborts like a failed allocation, never a null deref later
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(size, 4096).unwrap());
         }
+        let ptr = p as *mut T;
 
         IoBuf {
             ptr,
@@ -69,7 +77,7 @@ impl<T> IoBuf<T> {
             return true; // Already locked
         }
 
-        // SAFETY: `ptr..ptr+size` is the live allocation made in `new` (freed only in `drop`, which needs `&mut self`,
+        // SAFETY: `ptr..ptr+size` is the live mapping made in `new` (unmapped only in `drop`, which needs `&mut self`,
         // so no `&self` method runs after it). mlock only reads the address range.
         let mlock_result = unsafe { libc::mlock(self.ptr as *const libc::c_void, self.size) };
 
@@ -88,7 +96,7 @@ impl<T> IoBuf<T> {
             return true; // Already unlocked
         }
 
-        // SAFETY: same live `ptr..ptr+size` allocation as `mlock`; munlock only reads the address range.
+        // SAFETY: same live `ptr..ptr+size` mapping as `mlock`; munlock only reads the address range.
         let munlock_result = unsafe { libc::munlock(self.ptr as *const libc::c_void, self.size) };
 
         if munlock_result == 0 {
@@ -209,7 +217,7 @@ impl<T> std::fmt::Debug for IoBuf<T> {
             "ptr {:?} size {} element type {}",
             self.ptr,
             self.size,
-            // SAFETY: `ptr` is non-null (`new` aborts on null) and 4096-aligned; the reference is only used to name the type.
+            // SAFETY: `ptr` is a live non-null 4096-aligned mapping (`new`); the reference is only used to name the type.
             type_of_this(unsafe { &*self.ptr })
         )
     }
@@ -221,10 +229,9 @@ impl<T> Deref for IoBuf<T> {
     fn deref(&self) -> &[T] {
         let elem_size = core::mem::size_of::<T>();
         // SAFETY: `ptr` is valid for `size` bytes, aligned to 4096 (>= align_of::<T>() for any T the callers use), and
-        // `size / elem_size` elements fit; `&self` forbids a concurrent `&mut` via `DerefMut`. The memory comes from `alloc`
-        // (not zeroed: zeroing would fault in every page of every queue buffer and defeat `discard_io_pages`). `T` is `u8`
-        // at every use (only `IoBuf<u8>` exists in this repo): any bit pattern is valid, and each byte is written (by the
-        // kernel for a WRITE, by the target for a READ) before the target reads it.
+        // `size / elem_size` elements fit; `&self` forbids a concurrent `&mut` via `DerefMut`. The mapping is zero-filled by
+        // the kernel (`new`) and only ever holds bytes written through this buffer, so every byte is initialised; `T` is
+        // `u8` at every use (only `IoBuf<u8>` exists in this repo), for which any bit pattern is valid.
         unsafe { std::slice::from_raw_parts(self.ptr, self.size / elem_size) }
     }
 }
@@ -244,14 +251,34 @@ impl<T> Drop for IoBuf<T> {
         // munlock the buffer if it was mlocked. `&mut self` in Drop means no
         // other thread can observe `mlocked`, so a plain relaxed load suffices.
         if *self.mlocked.get_mut() {
-            // SAFETY: `ptr..ptr+size` is still the live allocation (freed two statements below); munlock only reads the range.
+            // SAFETY: `ptr..ptr+size` is still the live mapping (unmapped below); munlock only reads the range.
             unsafe {
                 libc::munlock(self.ptr as *const libc::c_void, self.size);
             }
         }
 
-        let layout = std::alloc::Layout::from_size_align(self.size, 4096).unwrap();
-        // SAFETY: `ptr` came from `alloc` in `new` with the same size and 4096 alignment, and is freed exactly once (`Drop`).
-        unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
+        // SAFETY: `ptr`/`size` are exactly the mapping `new` created and nothing else unmapped it; it is unmapped once (`Drop`).
+        // Any `munlock` above has already run, and no reference into the buffer outlives `&mut self`.
+        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.size) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IoBuf;
+
+    /// A new buffer is page aligned and all zero (it used to be uninitialised `alloc` memory, read through `Deref`).
+    #[test]
+    fn a_new_io_buf_is_zeroed_and_page_aligned_even_after_dirty_frees() {
+        for _ in 0..16 {
+            let mut b = IoBuf::<u8>::new(1 << 20);
+            b.iter_mut().for_each(|x| *x = 0xAB);
+        }
+        let b = IoBuf::<u8>::new(1 << 20);
+        assert_eq!(b.as_ptr() as usize % 4096, 0);
+        assert!(b.iter().all(|&x| x == 0));
+        let odd = IoBuf::<u8>::new(5000);
+        assert_eq!(odd.len(), 5000);
+        assert!(odd.iter().all(|&x| x == 0));
     }
 }
