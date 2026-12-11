@@ -15,6 +15,10 @@ behind an old listing. The row's status:
         now guarded or gone is STALE).
   ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
         is ALLOW-GREW unless it was a gap there: guard the site); a new failloud/bound `ok` row (or a gap flipped to ok) must carry why = `visible: metric|error ...`, the outcome a reviewer sees.
+Limits (documented, not hidden; the reviewer reads the fn): the key is a COUNT of calls per fn, so it cannot see an argument: swapping what a
+`delete(..)` deletes, in a fn that keeps the same kind and count, keeps its row and its verdict (test-gate-sites.sh "key limit"). GUARDED is a
+text check: release_marker (content_store.rs) counts as guarded because it names a kernel and a `.lock(`, though that lock guards the owed list,
+not the delete. Neither is a gate finding; a proof or a review owns them.
 Beyond's dev/.scripts/gate-effect-sites.py is the model (scan, key, ratchet); EFFECTS and the families here are GlideFS's own."""
 import sys, os, re, subprocess, collections
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -47,11 +51,9 @@ BOUNDS = {
     "for_bound": r"\bfor\s+_\w*\s+in\s+0\.\.(?:=)?\s*(?:\d\w*|[A-Z][A-Z0-9_]+)\b",
     "limit_const": r"\b(?:MAX|HOLD)_[A-Z_]*(?:ATTEMPT|RETR|ITER|TRIES)S?[A-Z_]*\b(?=\s*[<>=!]|\s*\))",
 }
-def kernel_modules():
-    d = os.path.join(tree, "kernels/src")
-    return sorted(f[:-3] for f in os.listdir(d) if f.endswith(".rs") and f != "lib.rs") if os.path.isdir(d) else []
-MODS = kernel_modules()
-KERNEL = re.compile(r"\bglidefs_kernels\b|\b(?:" + "|".join(MODS or ["_no_kernels_"]) + r")::\w+")
+def kernel_modules(names):  # kernels/src/*.rs file names -> module names
+    return sorted(f[len("kernels/src/"):-3] for f in names if re.match(r"^kernels/src/[^/]+\.rs$", f) and f != "kernels/src/lib.rs")
+def kernel_re(mods): return re.compile(r"\bglidefs_kernels\b|\b(?:" + "|".join(mods or ["_no_kernels_"]) + r")::\w+")
 LOCK = re.compile(r"\.lock\(|\block_(?:owned|for|shared|write|read)\w*|\b(?:read|write)_lock\b|_lock\b|\.(?:read|write)\(\)\.await|\bcas\w*\(|compare_and|\bPutMode::(?:Update|Create)|"
                   r"\bif_match|\bIfMatch|\betag\b|\be_tag\b|\bfence\w*|\bexpected_\w+|\bSemaphore|\.acquire\(")
 TOK = re.compile(r"""//[^\n]*|/\*.*?\*/|(?<![\w])b?r(#*)".*?"\1|b?"(?:[^"\\]|\\.)*"|b?'(?:[^'\\\n]|\\u\{[0-9a-fA-F_]+\}|\\x[0-9a-fA-F]{2}|\\.)'""", re.S)
@@ -79,7 +81,8 @@ def drop_tests(t):  # blank `#[cfg(test)] mod x { .. }`, #[test] and #[tokio::te
             e = span(t, m.end()); t = t[:m.start()] + "\n" * t[m.start():e].count("\n") + t[e:]
     return t
 FNRE = re.compile(r"\bfn\s+([A-Za-z_0-9]+)[^{;]*\{")
-def scan(read, files):
+def scan(read, files, MODS):
+    KERNEL = kernel_re(MODS)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
     out = {}
     for f in files:
@@ -129,11 +132,11 @@ def tab(text):
     return [l.split("\t") for l in text.split("\n") if l.strip() and not l.startswith("#")]
 def keyof(r): return (r[0], r[1], r[2], r[3], int(r[4]))
 def lsfiles():
-    return [f for f in subprocess.check_output(["git", "-C", tree, "ls-files"]).decode().split("\n") if f.endswith(".rs")]
+    return [f for f in subprocess.check_output(["git", "-C", tree, "ls-files", "-z"]).decode().split("\0") if f.endswith(".rs")]
 rd = lambda f: open(os.path.join(tree, f), errors="replace").read()
 def rdbase(f): return subprocess.check_output(["git", "-C", tree, "show", f"{base}:{f}"], stderr=subprocess.DEVNULL).decode(errors="replace")
 nfiles = sum(1 for f in lsfiles() if SRC.match(f) and not SKIP.search(f))
-sites = scan(rd, lsfiles())
+sites = scan(rd, lsfiles(), kernel_modules(lsfiles()))
 rows = tab(rd(ROWS)) if os.path.exists(os.path.join(tree, ROWS)) else []
 bad = []
 listed = {}
@@ -165,10 +168,15 @@ if base:
         try: brows = tab(rdbase(ROWS))
         except subprocess.CalledProcessError: brows = None; bad.append(f"NO-BASE-ROWS: {base} has the gate but not {ROWS}; the ratchet cannot run")
     if has_gate and brows is not None:
+        bfiles = [f for f in subprocess.check_output(["git", "-C", tree, "ls-tree", "-r", "-z", "--name-only", base]).decode().split("\0") if f.endswith(".rs")]
+        try: bsites = scan(rdbase, bfiles, kernel_modules(bfiles))
+        except Exception as e: bsites = {}; bad.append(f"BAD-BASE {base}: its sites could not be scanned ({type(e).__name__}); the ratchet cannot run (fail closed)")
+        # the base's own sites, same scanner: an unlisted OPEN site there is old debt, not new work
         bgap = {keyof(r) for r in brows if len(r) > 5 and r[5] == "gap"}; bok = {keyof(r) for r in brows if len(r) > 5 and r[5] == "ok"}
         for k, r in sorted(listed.items()):
             ks = " ".join(map(str, k))
-            if r[5] == "gap" and k not in bgap: bad.append(f"GAP-GREW {ks}: not a tracked gap on {base}; fix the site (the gap set only shrinks)")
+            if r[5] == "gap" and k not in bgap and not (k in bsites and bsites[k][0] == "OPEN" and k not in bok):
+                bad.append(f"GAP-GREW {ks}: not a tracked gap, nor an open site, on {base}; fix the site (the gap set only shrinks)")
             if r[5] == "ok" and k not in bok:
                 if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
                 elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")
