@@ -1,0 +1,45 @@
+# The object-store contract
+
+What GlideFS may assume of its store, written as a pure model (`glidefs/tests/store_contract/spec.rs`), checked by a linearizability
+suite (`checker.rs`, `suite.rs`) against any backend that implements `ContractStore` (`backend.rs`). It changes no runtime behaviour.
+
+* **Spec**: `spec.rs`, a state machine of the store (key -> version with its ETag), each op's allowed outcomes, ambiguous ones included.
+* **Fault store**: `fault_store.rs`, `InMemory` on the `object_store` trait with seeded delays, 503s, timeouts before and after the apply,
+  and the mutants (one store per clause, each must make the suite red).
+* **Suite**: concurrent clients run random ops, the history is recorded, `checker.rs` (Wing-Gong-Luchangco with memoization, nondeterministic
+  for ambiguous calls: Stateright's tester needs a deterministic spec) decides linearizability. `conformance(cfg, fresh)` is the one entry
+  point; a new backend implements `ContractStore::call`.
+* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard, S3 Express One Zone, DynamoDB (nightly,
+  `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`, `BEYOND_S3_EXPRESS_TEST_BUCKET`, `BEYOND_DDB_TEST_TABLE`). A live leg fails, never skips, without its resource.
+  Each leg is 25 histories of 4 clients x 9 calls (about 900 requests), no ramp.
+
+## Clauses and who relies on them
+
+Axiom names are the ones in `kernels/`. `file:line` is glidefs `origin/main` at the time of writing.
+
+| Clause | Statement | Call sites that rely on it | Kernel / axiom |
+|---|---|---|---|
+| C1 create-only | `If-None-Match:*` applies iff the key is absent; else `AlreadyExists`, nothing changes | `put_json_guarded`/`put_json_create` content_store.rs:321,345; `publish_manifest` CreateOnly :524; pack PUT :1685; snapshot PUT :771; collector lease first take gc.rs:1071; claims `put_claim` gc.rs:682,1190 | `E-s3-cond`: `store_probe`, `manifest_publish` (M-1), `snapshot_put`, `gc_liveness` |
+| C2 If-Match PUT | applies iff the key holds the version named; else `Precondition` (an absent key too: object_store folds S3's 404) | `publish_manifest` :525,562; `put_json_guarded` :335; `acquire_lease` gc.rs:1047,1061; fence seize and purge claim through `publish_manifest` | `E-s3-cond`: `store_probe`, `manifest_publish` (M), `fence_kernel` ("manifest's If-Match makes each step read-compare-write one step") |
+| C3 atomic | C1/C2 are one step | all of the above | `E-s3-cond` ("applied atomically") |
+| C4 current reads | GET/HEAD/ranged GET answer the object at their linearization point | `publish_manifest` conflict re-read; `head_manifest_seen` :661; fork source recheck; `cache_verdict` | `E-s3-head-current` (`manifest_publish`), `gc_liveness` fork_verdict |
+| C5 ETag names content | one ETag, one version | `on_conflict` Adopt/Rebase, `cache_verdict` ETag equality | `E-s3-etag-content` (`manifest_publish`) |
+| C6 delete idempotent | `Ok` whether or not present | `delete_manifest` :712, `delete_marker` :2052, `clear_own_claim` :2011 (all accept `Ok` and `NotFound`) | `purge_tally` ("an absent object counts as gone") |
+| C7 If-Match DELETE | removes iff at the version; 404 is gone (`true`); 412 is `false` | `S3Delete::delete_if_match` parse_object_store.rs, used by `delete_index_entry` gc.rs:530 | NONE: no kernel names it (finding F2) |
+| C8a list current | one LIST is a complete, strongly consistent snapshot of the prefix | marker/claim handshake content_store.rs:1919,2033, gc.rs:697,1205; owners :1191; scans gc.rs | `E-s3-list-current` (stated in `spec.rs`, was unnamed: finding F1); `gc_liveness` "one sees the other" |
+| C8b list order | ascending byte order | `list_claims`/`list_markers` stop at the first key past the prefix (:1919,2033) | none (finding F3) |
+| C9 ranged GET | `[start,end)` of the version answered | `get_range_from_key` :1305, `get_suffix_from_key` :1346 | pack index math (`read_locate`) |
+| C10 ambiguous | an error may or may not have applied; a retried conditional write may be rejected by its own landing | `on_conflict` (adopt own bytes), `put_json_*` | `E-s3-lost` |
+| C11 durability | an acknowledged write is not lost. A documented premise for real stores, tested only on the fault store | everything | none: `DESIGN-v3` "C11 only proposed" |
+| C12 availability | 503/timeout before apply is the ambiguous outcome, not applied | all retry loops | `E-s3-available` (liveness) |
+| C13 size | an item over the backend's limit is refused visibly, never truncated (DynamoDB 400 KB) | manifests/heads on a non-S3 metastore | none |
+| C14 spurious conflict | S3 may answer 409 (read as `AlreadyExists`) to a conditional write that raced another; not applied | `publish_manifest`'s re-read handles it | n/a |
+
+C11 per backend: S3 Standard 11 nines across >= 3 AZs; S3 Express the same inside ONE AZ (losing the AZ loses the data); DynamoDB
+majority-of-three-replicas ack. Citations in `spec.rs`.
+
+## The kernels against the spec
+
+* `store_probe` (E-s3-cond): the three probe replies are exactly what the spec allows (test `the_startup_probe_reads_the_replies_the_spec_allows`).
+* `manifest_publish` (`publish_mode`, M-1, M, E-s3-lost): test `the_publish_modes_replace_only_what_the_spec_lets_them`.
+* Not covered by any kernel axiom, so no kernel contradicts the spec on them, but the spec has clauses nothing in `kernels/` states: C7, C8a (until now), C8b, C11, C13.
