@@ -474,6 +474,10 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 * **Every bounded retry takes its bound and its verdict from one kernel** (`attempts`, Verus; called by `publish_manifest`'s rebase, the attach seize and the purge claim in `router.rs`, both drain loops, `zc_prepare_write`'s handoff cut, `hold_blob`'s bound and the NBD connect): a site names its `Site`, counts its failed tries, and `next_try(site, failed, retryable)` says `Again` only while `failed < bound(site)` and the failure is one a retry cures, else `GiveUp` and the caller returns its error (`ManifestRaced`, `HolderUnreadable`, `DrainIncomplete`, `EIO`). `lemma_a_failing_loop_gives_up_after_exactly_its_bound` is the liveness partner (ranking `bound - failed`), and the drain's wait (`backoff_after`: 100 ms doubling to 5 s) keeps its 100 passes under 510 s. The sites at `gc.rs` (collector lease, claim sweep) are `gc_liveness`'s.
 * **A published manifest releases only the markers of packs it names** (`marker_release`, called by `ContentStore::end_publish`): a pending-publish marker leaves the list only when the manifest names its pack and the store confirmed the delete; an unnamed or unconfirmed one stays for the next publish (`lemma_a_marker_is_retired_only_if_named_and_deleted`).
 
+### The store contract
+
+What GlideFS assumes of its object store is written once, as a pure model, and tested against every backend: `glidefs/tests/store_contract/` (`spec.rs` the clauses, `fault_store.rs` an in-memory store with seeded 503s, delays and timeouts before or after the apply plus one mutant store per clause, `checker.rs` a linearizability checker, `suite.rs` the entry point `conformance`), with the clause-to-call-site-to-kernel table in `docs/STORE_CONTRACT.md`. CI runs the in-memory leg with the glidefs tests; `store-contract-nightly.yml` runs S3 Standard and DynamoDB (`-- --ignored`). A new backend implements `ContractStore` and passes the same suite. It changes no runtime behaviour.
+
 ### Snapshot Lifecycle
 
 ```
