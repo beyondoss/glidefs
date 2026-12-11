@@ -917,7 +917,7 @@ Per-export Prometheus metrics exposed at `/metrics`. Latency histograms are samp
 | `glidefs_handoff_ctl_socket_failures_total` | Counter | Handoff control socket listeners that exited with an error: no handoff can be requested of this daemon while it is down (`mut_handoff_ctl_failure_uncounted`) |
 | `glidefs_checkpoint_errors_total` | Counter | Local checkpoints that failed in the flush scheduler: the WAL is kept and the next cycle retries (`mut_checkpoint_failure_uncounted`) |
 | `glidefs_flush_blocks_cas_failed_total` | Counter | Blocks left dirty per flush due to concurrent writes (flush starvation indicator) |
-| `glidefs_failloud_total{kind}` | Counter | An effect failed and left something behind (`failloud.rs`): `scratch_manifest`, `pending_marker`, `oci_marker`, `sidecar`, `pack_index_cache`, `probe_object`. Alert on any increase: `deploy/prometheus/glidefs-failloud.rules.yml` |
+| `glidefs_failloud_total{kind}` | Counter | An effect failed and left something behind (`failloud.rs`): `scratch_manifest`, `pending_marker`, `oci_marker`, `sidecar`, `pack_index_cache`, `probe_object`, `host_mount`. Alert on any increase: `deploy/prometheus/glidefs-failloud.rules.yml` |
 
 Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 
