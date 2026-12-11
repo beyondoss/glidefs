@@ -99,7 +99,7 @@ failloud	glidefs/src/block/handler.rs	release	let_discard	1	ok	-	channel/session
 failloud	glidefs/src/block/handler.rs	trigger_readahead	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = cache
 failloud	glidefs/src/block/nbd/mod.rs	add_device	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::write(&path, value) {
 failloud	glidefs/src/block/nbd/mod.rs	crash_disconnect	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = tokio::task::spawn_blocking(move || netlink::disconnec
-failloud	glidefs/src/block/nbd/mod.rs	remove_device	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
+failloud	glidefs/src/block/nbd/mod.rs	take_down	log_only	1	ok	-	visible: an already-gone device is logged at info (nothing left to disconnect); any other failure is counted (glidefs_nbd_disconnect_failures_total), logged at error and returned
 failloud	glidefs/src/block/nbd/mod.rs	shutdown	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
 failloud	glidefs/src/block/nbd/mod.rs	stop_session	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/router.rs	bless_oci_image	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = router
