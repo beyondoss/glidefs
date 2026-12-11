@@ -1343,18 +1343,13 @@ async fn markers_block(
     for (key, token) in content_store.list_markers(chunk_idx, pack_id).await? {
         let reclaimable = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
-                // A manifest that exists but does not parse is unreadable: it blocks (counted, so a corrupt manifest is not a silent hold). One
+                // A manifest that exists but does not parse is unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One
                 // read decides both, so the verdict cannot straddle a delete. A base or layer name has no definition: absent manifest there
                 // means "not published yet", never "gone".
                 let (stamp, unparsed) = match content_store.get_manifest(&volume).await? {
                     Some((data, _)) => match VolumeManifest::deserialize(&data) {
                         Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
                         Err(e) => {
-                            stats.manifest_errors += 1;
-                            if cfg!(feature = "mut_gc_unparsed_manifest_reclaims") {
-                                // Mutant: an unparsable holder manifest does not block.
-                                return Ok((false, Vec::new()));
-                            }
                             warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's manifest does not parse");
                             (None, true)
                         }
@@ -2902,10 +2897,11 @@ mod tests {
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays");
     }
 
-    /// A marker whose holder's manifest exists but does not parse blocks its pack (the volume is not "gone"), and the pass counts the manifest
-    /// as a parse error rather than holding the pack silently.
+    /// A marker whose holder's manifest exists but does not parse keeps its pack (the volume is not "gone"), and the pass counts the manifest
+    /// as a parse error rather than holding the pack silently. (The incomplete root scan holds the pack as well, so no mutant isolates the
+    /// marker's own branch.)
     #[tokio::test]
-    async fn test_a_marker_whose_manifest_does_not_parse_blocks_and_is_counted() {
+    async fn test_a_marker_whose_manifest_does_not_parse_keeps_the_pack_and_is_counted() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let mut state = new_gc_state_for_test();

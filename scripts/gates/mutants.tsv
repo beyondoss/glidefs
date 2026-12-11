@@ -102,7 +102,6 @@ mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_
 mut_gc_ignores_manifests	y	kernels	-
 mut_gc_index_failure_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
 mut_gc_reclaims_named	y	kernels	-
-mut_gc_unparsed_manifest_reclaims	-	glidefs:test_a_marker_whose_manifest_does_not_parse_blocks_and_is_counted	-
 mut_h2_today	-	kernels	-
 mut_h4_today	-	kernels	-
 mut_h_cutover_send_revives	-	kernels	-
