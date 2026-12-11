@@ -444,14 +444,30 @@ enum Detaching {
     Stranded(Stranded),
 }
 
+/// What `claim_for_create` took.
+enum Creating {
+    /// The name is held `Closing` (until the mark drops); `None` only when no claim is made (a mutant).
+    Held(Option<ClosingMark>),
+    /// An export is already served under the name: the create is the idempotent `Ok`.
+    Serving,
+}
+
+/// A create held after it claimed its name, for tests that interleave it with a purge.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Default)]
+struct CreateGate {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 /// What `claim_export` took.
 enum Claim {
     /// Nothing to remove: a detach reports.
     Done,
     /// Another teardown runs on the name.
     Refused,
-    /// No export (a purge sweeps the store state).
-    Absent,
+    /// No export (a purge sweeps the store state, holding the name `Closing` until it ends so a create cannot start under it).
+    Absent(Option<ClosingMark>),
     /// The live export, now `Closing`.
     Live(Box<ExportState>),
     /// A stranded detach's retained state, now `Closing`.
@@ -696,6 +712,19 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
+    #[cfg(any(test, feature = "test-utils"))]
+    create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
+    /// Failed-create unwinds that left a kernel device or an owed teardown behind (`glidefs_cleanup_failures_total`).
+    cleanup_failures: AtomicU64,
+    /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
+    bless_failures: AtomicU64,
+    /// ublk devices whose unregister failed (handed to the background teardown), by export name: the device number to ask the kernel about. A
+    /// retry of the removal finds the name here and answers only once the kernel says the device is gone.
+    ublk_owed: parking_lot::Mutex<HashMap<String, i32>>,
+    /// Test seam (`test-utils` and unit tests only): every kernel device removal and shutdown fails while set.
+    #[cfg(any(test, feature = "test-utils"))]
+    device_fault: std::sync::atomic::AtomicBool,
     /// Exports whose local files could not all be removed on a path that returns nothing (`glidefs_local_file_remove_failures_total`).
     local_file_remove_failures: AtomicU64,
     /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
@@ -1052,6 +1081,13 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-utils"))]
+            create_gate: parking_lot::Mutex::new(None),
+            cleanup_failures: AtomicU64::new(0),
+            bless_failures: AtomicU64::new(0),
+            ublk_owed: parking_lot::Mutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "test-utils"))]
+            device_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             owed: parking_lot::Mutex::new(owed.into_iter().map(|c| (c.key(), Self::new_entry(c))).collect()),
@@ -1282,11 +1318,12 @@ impl ExportRouter {
                     Arc::clone(&s.content_store),
                     Arc::clone(&s.pack_index_cache),
                     Arc::clone(&s.volume_manifest),
+                    Arc::clone(&s.metrics),
                 )
             })
             .collect();
         targets.sort_by(|a, b| b.1.cmp(&a.1));
-        for (name, _, cache, cs, cmc, vm) in targets.iter().take(8) {
+        for (name, _, cache, cs, cmc, vm, metrics) in targets.iter().take(8) {
             // Skip exports already being flushed (drain, snapshot, scheduler).
             let Ok(_flush_guard) = cache.flush_lock().try_lock() else {
                 continue;
@@ -1294,11 +1331,16 @@ impl ExportRouter {
             match cache.flush_packs(cs, cmc, vm, Some(&self.clean_cache)).await {
                 Ok((stats, _)) if stats.packs_uploaded > 0 => {
                     if let Err(e) = cache.sync_manifest_locked(cs, vm).await {
+                        // Counted as the export's flush error (`record_flush_error`): the packs are uploaded but unreferenced until the next publish.
+                        metrics.record_flush_error();
                         warn!(export = %name, error = %e, "pressure flush manifest sync failed");
                     }
                     info!(export = %name, packs = stats.packs_uploaded, "pressure flush");
                 }
-                Err(e) => warn!(export = %name, error = %e, "pressure flush failed"),
+                Err(e) => {
+                    metrics.record_flush_error();
+                    warn!(export = %name, error = %e, "pressure flush failed");
+                }
                 _ => {}
             }
         }
@@ -2133,6 +2175,23 @@ impl ExportRouter {
                 current: self.exports.len(),
                 max: self.max_exports,
             });
+        }
+
+        // The name is held from here: nothing that removes or purges it can see it absent while this create has files open.
+        let _creating = match self.claim_for_create(&name)? {
+            Creating::Serving => {
+                info!("Export '{}' already exists, skipping creation", name);
+                return Ok(());
+            }
+            held => held,
+        };
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let gate = self.create_gate.lock().clone();
+            if let Some(g) = gate {
+                g.reached.notify_one();
+                g.release.notified().await;
+            }
         }
 
         info!(
@@ -3358,6 +3417,7 @@ impl ExportRouter {
                     error = %e,
                     "bless OCI task failed"
                 );
+                router.fail_bless();
             }
         });
 
@@ -3857,6 +3917,10 @@ impl ExportRouter {
     /// queuing one-by-one behind the mutex.
     #[cfg(target_os = "linux")]
     async fn remove_device(&self, name: &str, transport: &str) -> Result<(), RouterError> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.device_fault.load(Ordering::Relaxed) {
+            return Err(RouterError::Io(std::io::Error::other("injected device fault")));
+        }
         match transport {
             "nbd" => {
                 let mut nbd = self.nbd_devices.lock().await;
@@ -3871,19 +3935,31 @@ impl ExportRouter {
                     let mut ublk = self.ublk_server.lock().await;
                     (ublk.take_device(name), ublk.flush())
                 };
-                // The device map no longer names the device before it is killed (a restart in between never finds it).
-                flush.wait().await.map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+                // Nothing taken (an earlier call removed it): nothing to wait for. A device map that cannot be written must not hold a retry
+                // of a device that is already gone.
+                let Some(device) = device else {
+                    let owed = self.ublk_owed.lock().get(name).copied();
+                    let released = match owed {
+                        Some(id) => crate::block::ublk::device_released(id).await,
+                        None => true,
+                    };
+                    return self.ublk_teardown_settled(name, |_| released);
+                };
+                let dev_id = device.dev_id();
+                // The device map no longer names the device before it is killed (a restart in between never finds it). A map that could not be
+                // written does not abandon the taken device (dropping it leaves the kernel device QUIESCED, served by no one): it is
+                // unregistered anyway and the write error is returned after, so the caller keeps the export and retries.
+                let flushed = flush.wait().await.map_err(|e| RouterError::Io(std::io::Error::other(e)));
                 // Phase 2: kill_dev outside the lock (seconds). Other
                 // concurrent DELETEs reach this point in parallel and
                 // each waits on its own device's STOP_DEV drain rather
                 // than serializing on the UblkServer mutex.
-                if let Some(device) = device {
-                    crate::block::ublk::unregister_device(name, device)
-                        .await
-                        .map_err(|e| RouterError::Io(std::io::Error::other(e)))
-                } else {
-                    Ok(())
+                if let Err(e) = crate::block::ublk::unregister_device(name, device).await {
+                    // The teardown continues in the background; the retry must not find "nothing taken" and report the device gone.
+                    self.owe_ublk_teardown(name, dev_id);
+                    return Err(RouterError::Io(std::io::Error::other(e)));
                 }
+                flushed
             }
             _ => Ok(()),
         }
@@ -3927,8 +4003,14 @@ impl ExportRouter {
                     .with_cache_dir(self.cache_dir.clone());
                 std::mem::replace(&mut *guard, replacement)
             };
-            if let Err(e) = nbd.shutdown().await {
-                warn!("NBD device shutdown failed: {}", e);
+            let mut failed: Vec<String> = Vec::new();
+            #[cfg(any(test, feature = "test-utils"))]
+            let nbd_result = if self.device_fault.load(Ordering::Relaxed) { Err(anyhow::anyhow!("injected device fault")) } else { nbd.shutdown().await };
+            #[cfg(not(any(test, feature = "test-utils")))]
+            let nbd_result = nbd.shutdown().await;
+            if let Err(e) = nbd_result {
+                error!("NBD device shutdown failed: {}", e);
+                failed.push(format!("nbd: {e}"));
             }
 
             #[cfg(feature = "ublk")]
@@ -3938,9 +4020,15 @@ impl ExportRouter {
                     let mut guard = self.ublk_server.lock().await;
                     std::mem::take(&mut *guard)
                 };
-                if let Err(e) = ublk.shutdown().await {
-                    warn!("ublk device shutdown failed: {}", e);
+                let ublk_result = ublk.shutdown().await;
+                if let Err(e) = ublk_result {
+                    error!("ublk device shutdown failed: {}", e);
+                    failed.push(format!("ublk: {e}"));
                 }
+            }
+            // Reported done only when no manager failed (`device_teardown::shutdown_done`): a device that is still up is the caller's to know.
+            if !glidefs_kernels::device_teardown::shutdown_done(failed.len() as u64) {
+                return Err(RouterError::Io(std::io::Error::other(format!("device shutdown incomplete: {}", failed.join("; ")))));
             }
         }
         Ok(())
@@ -4404,8 +4492,13 @@ impl ExportRouter {
 
     /// Where the export named `name` lives (`detach_handoff::Loc`).
     fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
+        self.loc_in(&self.detaching.lock(), name)
+    }
+
+    /// [`Self::loc_of`] for a caller that already holds the `detaching` lock (a claim reads and writes it as one step).
+    fn loc_in(&self, held: &std::collections::HashMap<String, Detaching>, name: &str) -> glidefs_kernels::detach_handoff::Loc {
         use glidefs_kernels::detach_handoff::Loc;
-        match self.detaching.lock().get(name) {
+        match held.get(name) {
             Some(Detaching::Closing) => Loc::Closing,
             Some(Detaching::Stranded(_)) => Loc::Stranded,
             None if self.exports.contains_key(name) => Loc::Serving,
@@ -4418,12 +4511,7 @@ impl ExportRouter {
     fn claim_export(&self, op: glidefs_kernels::detach_handoff::Op, name: &str) -> Claim {
         use glidefs_kernels::detach_handoff::{Act, Loc};
         let mut held = self.detaching.lock();
-        let loc = match held.get(name) {
-            Some(Detaching::Closing) => Loc::Closing,
-            Some(Detaching::Stranded(_)) => Loc::Stranded,
-            None if self.exports.contains_key(name) => Loc::Serving,
-            None => Loc::Absent,
-        };
+        let loc = self.loc_in(&held, name);
         match glidefs_kernels::detach_handoff::entry(op, loc) {
             Act::Done => Claim::Done,
             Act::Refuse => Claim::Refused,
@@ -4432,16 +4520,46 @@ impl ExportRouter {
                 _ => Claim::Done,
             },
             Act::DropStrand => {
-                held.remove(name);
-                Claim::Absent
+                held.insert(name.to_string(), Detaching::Closing);
+                Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
             }
             Act::Drain | Act::Proceed => match self.exports.remove(name) {
                 Some((_k, state)) => {
                     held.insert(name.to_string(), Detaching::Closing);
                     Claim::Live(Box::new(state))
                 }
-                None => Claim::Absent,
+                // A purge of a name nothing serves holds it for its whole sweep: a create of the name that starts meanwhile is refused
+                // (`detach_handoff::entry`, `Loc::Closing`), so the purge cannot report done while the create goes live.
+                None if glidefs_kernels::detach_handoff::claim_loc(op, Loc::Absent) == Loc::Closing => {
+                    held.insert(name.to_string(), Detaching::Closing);
+                    Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
+                }
+                None => Claim::Absent(None),
             },
+        }
+    }
+
+    /// Claim `name` for a create, atomically with the decision (`detach_handoff::entry`, `Op::Create`): the name is `Closing` from here until the
+    /// returned mark drops (the export is in the map, or the create failed), so a purge or detach of the name that starts meanwhile is refused
+    /// (`Detaching`) instead of seeing it absent while the create has opened its cache files, and a second create of the name is refused too.
+    fn claim_for_create(&self, name: &str) -> Result<Creating, RouterError> {
+        use glidefs_kernels::detach_handoff::{Act, Loc, Op, claim_loc, entry};
+        if cfg!(feature = "mut_create_unclaimed") {
+            return Ok(Creating::Held(None));
+        }
+        let mut held = self.detaching.lock();
+        let loc = self.loc_in(&held, name);
+        match entry(Op::Create, loc) {
+            Act::Proceed => match claim_loc(Op::Create, loc) {
+                Loc::Closing => {
+                    held.insert(name.to_string(), Detaching::Closing);
+                    Ok(Creating::Held(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() })))
+                }
+                // A served export: the create path answers its idempotent Ok and builds nothing.
+                Loc::Serving => Ok(Creating::Serving),
+                _ => Ok(Creating::Held(None)),
+            },
+            _ => Err(RouterError::Detaching(name.to_string())),
         }
     }
 
@@ -4575,11 +4693,9 @@ impl ExportRouter {
         #[cfg(target_os = "linux")]
         {
             if let Err(e) = self.remove_device(name, transport).await {
-                warn!(
-                    export = %name,
-                    error = %e,
-                    "cleanup_failed_create: remove_device failed (continuing)"
-                );
+                // The export is already out of the map and cannot be put back: a device that stays is counted and logged at ERROR (a ublk
+                // device that failed to unregister is retried by its background teardown until DEL_DEV).
+                self.fail_cleanup(name, &format!("remove_device: {e}"));
             }
         }
         let _ = transport;
@@ -4590,7 +4706,10 @@ impl ExportRouter {
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
 
         let retain = false;
-        let _ = Self::teardown_export(name, state, true, retain).await;
+        let torn = Self::teardown_export(name, state, true, retain).await;
+        if torn.owed > 0 {
+            self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
+        }
 
         if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
             self.remove_local_files_counted(name);
@@ -4797,6 +4916,50 @@ impl ExportRouter {
         }
     }
 
+    /// A step of a failed create's unwind did not finish and cannot be retried: counted and logged at ERROR, never only logged.
+    fn fail_cleanup(&self, name: &str, what: &str) {
+        self.cleanup_failures.fetch_add(1, Ordering::Relaxed);
+        error!(export = %name, what = %what, "cleanup_failed_create left something behind");
+    }
+
+    /// Failed-create unwinds that left a device or an owed teardown (`glidefs_cleanup_failures_total`).
+    pub fn cleanup_failures(&self) -> u64 {
+        self.cleanup_failures.load(Ordering::Relaxed)
+    }
+
+    /// A ublk device of `name` could not be unregistered in time and went to the background teardown: remember its number so the retry of the
+    /// removal does not find "nothing taken" and report it gone (`mut_ublk_forgets_failed_unregister`).
+    #[cfg_attr(not(feature = "ublk"), allow(dead_code))]
+    fn owe_ublk_teardown(&self, name: &str, dev_id: i32) {
+        if cfg!(feature = "mut_ublk_forgets_failed_unregister") {
+            return;
+        }
+        self.ublk_owed.lock().insert(name.to_string(), dev_id);
+    }
+
+    /// Whether a ublk device removal owed for `name` has settled: `Ok` with nothing owed, or once `released` says the kernel no longer has the
+    /// device (the record is then dropped); `Err` while it is still there (the export stays, the caller retries).
+    #[cfg_attr(not(feature = "ublk"), allow(dead_code))]
+    fn ublk_teardown_settled(&self, name: &str, released: impl Fn(i32) -> bool) -> Result<(), RouterError> {
+        let owed = self.ublk_owed.lock().get(name).copied();
+        let Some(dev_id) = owed else { return Ok(()) };
+        if released(dev_id) {
+            self.ublk_owed.lock().remove(name);
+            return Ok(());
+        }
+        Err(RouterError::Io(std::io::Error::other(format!("ublk device {dev_id} of '{name}' is still being torn down"))))
+    }
+
+    /// A background bless failed: counted, and the client sees the bless start again on its next poll.
+    fn fail_bless(&self) {
+        self.bless_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
+    pub fn bless_failures(&self) -> u64 {
+        self.bless_failures.load(Ordering::Relaxed)
+    }
+
     /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
     pub fn unsaved_unwind_failures(&self) -> u64 {
         self.unsaved_failures.load(Ordering::Relaxed)
@@ -4971,6 +5134,12 @@ impl ExportRouter {
             name,
             if purge { glidefs_kernels::export_lifecycle::LifeOp::Purge } else { glidefs_kernels::export_lifecycle::LifeOp::Detach },
         )?;
+        // A request the name's state refuses (`detach_handoff::entry`: a teardown, a stranded cache, a create or a purge's sweep holds it) is refused
+        // before anything is drained or torn down: a refused request changes nothing. `claim_export` below decides again, atomically, for the
+        // request that passes.
+        if glidefs_kernels::detach_handoff::entry(if purge { Op::Purge } else { Op::Detach }, self.loc_of(name)) == glidefs_kernels::detach_handoff::Act::Refuse {
+            return Err(RouterError::Detaching(name.to_string()));
+        }
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
@@ -4995,8 +5164,15 @@ impl ExportRouter {
         {
             let transport = self.exports.get(name).map(|e| e.value().transport.clone());
             if let Some(transport) = transport {
-                if let Err(e) = self.remove_device(name, &transport).await {
-                    warn!(export = %name, error = %e, "device removal failed (continuing teardown)");
+                // The export leaves the map only once its device is gone (`device_teardown::leaves_after_device`): a closed handler under a
+                // device that is still there fails the guest's I/O and leaks the device. A failure is returned; the retry removes it again.
+                let removed = self.remove_device(name, &transport).await;
+                let device_gone = removed.is_ok();
+                if !glidefs_kernels::device_teardown::leaves_after_device(device_gone) {
+                    if let Err(e) = removed {
+                        error!(export = %name, error = %e, "device removal failed: the export stays, the call is retried");
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -5011,7 +5187,7 @@ impl ExportRouter {
                 return Ok(());
             }
             Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
-            Claim::Absent => {
+            Claim::Absent(_held) => {
                 if purge {
                     self.purge_absent_export(name).await?;
                 }
@@ -6355,6 +6531,98 @@ mod tests {
         // Delete again (idempotent)
         let result = router.delete_export_definition("delete-vol").await;
         assert!(result.is_ok(), "Delete again should succeed");
+    }
+
+    /// A create and a purge of one name exclude each other (`mut_create_unclaimed`, glidefs-create-purge-same-name-race): a purge that starts while
+    /// a create holds the name (its files open, not yet in `exports`) is refused, not reported done over the create; a create that starts while a
+    /// purge sweeps the name is refused; once each ends the other runs.
+    #[tokio::test]
+    async fn a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router(&temp_dir).await);
+        let gate = Arc::new(CreateGate::default());
+        *router.create_gate.lock() = Some(Arc::clone(&gate));
+
+        let creating = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.create_export(test_export_config("racer"), false, None, None).await })
+        };
+        gate.reached.notified().await; // the create holds the name, has not inserted into `exports`
+        let purge = router.purge_export("racer", 0, 0).await;
+        assert!(matches!(purge, Err(RouterError::Detaching(_))), "a purge over a create in flight is refused: {purge:?}");
+        let detach = router.detach_export("racer").await;
+        assert!(matches!(detach, Err(RouterError::Detaching(_))), "a detach over a create in flight is refused and changes nothing: {detach:?}");
+        assert!(router.get_handler("racer").await.is_none(), "the refused requests left the name for the create");
+        let second = router.create_export(test_export_config("racer"), false, None, None).await;
+        assert!(matches!(second, Err(RouterError::Detaching(_))), "a second create of the name is refused: {second:?}");
+
+        gate.release.notify_one();
+        creating.await.unwrap().expect("the create finishes");
+        *router.create_gate.lock() = None;
+        assert!(router.get_handler("racer").await.is_some(), "the create went live");
+        router.purge_export("racer", 0, 0).await.expect("the purge runs once the create is done");
+        assert!(router.get_handler("racer").await.is_none());
+
+        // The other way: a create meeting a purge of an absent name that is mid-sweep is refused too.
+        let claim = router.claim_export(glidefs_kernels::detach_handoff::Op::Purge, "swept");
+        assert!(matches!(claim, Claim::Absent(Some(_))), "a purge of an absent name holds it");
+        let c = router.create_export(test_export_config("swept"), false, None, None).await;
+        assert!(matches!(c, Err(RouterError::Detaching(_))), "no create under a purge's sweep: {c:?}");
+        drop(claim);
+        router.create_export(test_export_config("swept"), false, None, None).await.expect("the sweep ended");
+    }
+
+    /// `device_teardown::leaves_after_device` (`mut_device_removal_forgiven`): an export whose kernel device cannot be removed stays in the map with
+    /// its handler open (a closed handler under a live device fails the guest's I/O and leaks the device), the detach returns the error, and the
+    /// retry that removes the device detaches it. The unwind of a failed create cannot keep the export: it counts the device it left.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_export_whose_device_cannot_be_removed_stays_and_the_retry_removes_it() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("dev-stuck"), false, None, None).await.unwrap();
+
+        router.device_fault.store(true, Ordering::Relaxed);
+        router.detach_export("dev-stuck").await.expect_err("the device removal failed: the detach fails");
+        assert!(router.get_handler("dev-stuck").await.is_some(), "the export stays in the map");
+
+        router.device_fault.store(false, Ordering::Relaxed);
+        router.detach_export("dev-stuck").await.expect("the retry removes the device and detaches");
+        assert!(router.get_handler("dev-stuck").await.is_none(), "the export left once its device was gone");
+
+        router.create_export(test_export_config("dev-unwind"), false, None, None).await.unwrap();
+        router.device_fault.store(true, Ordering::Relaxed);
+        assert_eq!(router.cleanup_failures(), 0);
+        router.cleanup_failed_create("dev-unwind", "nbd").await;
+        assert_eq!(router.cleanup_failures(), 1, "a device the unwind could not remove is counted");
+        router.device_fault.store(false, Ordering::Relaxed);
+    }
+
+    /// `mut_ublk_forgets_failed_unregister`: a ublk device whose unregister failed is owed: the retry's removal is settled only once the kernel
+    /// says the device is gone, never on "nothing taken".
+    #[tokio::test]
+    async fn a_ublk_device_whose_unregister_failed_is_not_reported_gone_until_the_kernel_says_so() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.ublk_teardown_settled("u", |_| false).expect("nothing owed: settled");
+        router.owe_ublk_teardown("u", 12);
+        router.ublk_teardown_settled("u", |id| id != 12).expect_err("the kernel still has the device: not settled");
+        router.ublk_teardown_settled("u", |_| false).expect_err("and again: the record is kept");
+        router.ublk_teardown_settled("u", |id| id == 12).expect("the kernel says it is gone");
+        router.ublk_teardown_settled("u", |_| false).expect("the record was dropped");
+    }
+
+    /// `device_teardown::shutdown_done` (`mut_shutdown_devices_swallows`): a device manager that failed to shut down is returned, never `Ok`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_device_shutdown_is_returned() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.device_fault.store(true, Ordering::Relaxed);
+        let err = router.shutdown_devices().await.expect_err("a failed manager is not reported done");
+        assert!(err.to_string().contains("nbd"), "the error names the manager: {err}");
+        router.device_fault.store(false, Ordering::Relaxed);
+        router.shutdown_devices().await.expect("a shutdown with nothing failing is done");
     }
 
     /// A purge reports done only with every local file gone (`export_lifecycle::local_files_done`, `mut_local_remove_forgiven`): a file that
