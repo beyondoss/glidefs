@@ -680,26 +680,40 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
      holder still holds the volume but stranded it (an idle volume whose owed delete is never retried, a lost list) pins its pack for ever without
      a clock, so the marker is a refreshed lease. The writer keeps the monotonic time of every pending marker's last acknowledged PUT
      (`pending_markers`); a background task per store (`ensure_refresher`) ticks every 6 h and re-PUTs each marker older than 12 h
-     (`refresh_due`; a failed PUT leaves the age, is counted `glidefs_marker_refresh_failures_total` and retried at the next tick:
-     `refresh_age_after`). The collector reclaims a volume's marker (never a base's or layer's) older than 24 h + 1 h by the store's
-     `last_modified` (`marker_stale`; counted as `Markers reclaimed past the publish deadline`). A refreshing writer's marker is at most 12 h + 6 h
-     + skew old, never stale (`lemma_a_refreshing_writers_marker_is_never_stale`, no bound on anything else the writer does). Only a writer whose
-     refreshes failed for 24 h can have lost its marker: before the manifest PUT, `ContentStore::settle_publish_deadline` finds every named pack's
-     marker past `MAX_PUBLISH_SECS` (`publish_in_time`) and recovers it by itself, in the protocol's order: re-PUT the marker, list the claims on the
-     key, HEAD the pack. Stored and unclaimed: the lease restarts and the publish goes on (`glidefs_markers_recovered_total`;
-     `lemma_a_stale_marker_has_no_publish_in_flight`: the margin covers the commit PUT and the clock skew). A claimed key or a pack that is gone
-     refuses the publish (`PublishTooLate`, `glidefs_publishes_too_late_total`, error log) and the next publish tries again: no operator step. Not
-     done: re-uploading a pack that is gone from the local cache (a pack is gone only if a collector in a partition from the writer reaped it
-     after 25 h without a refresh; the publish stays refused, loudly, and its blocks are still in the WAL/cache the flush retains).
+     (`refresh_due`). The task reads the pending list, so a marker that came back by any path (an upload, a ticket given back, an `end_publish`
+     keep or failed delete put back) is covered; it holds only a `Weak` to the store and ends when the store is dropped (export detached, process
+     shutting down). Axioms: `T-lease` (the refresher ticks at least every 6 h while the store lives), `FA-store` (a retried store request is
+     eventually answered).
+     **Renewal order** (`renew_marker`, used by the refresher and by the publish): marker down (re-PUT), THEN the claims on the key listed; a lease
+     that had already run out (> 24 h since its last acknowledged PUT, so a collector may have reaped marker and pack) also HEADs the pack. The age
+     restarts only when the PUT was acknowledged and no claim stood (`refresh_age_after`); with a claim standing it is kept (the next publish past 24 h
+     recovers). A failed PUT is counted (`glidefs_marker_refresh_failures_total`) and retried at the next tick. A marker whose pack was found gone is
+     not renewed again (`lost_packs`) and its publish stays refused, loudly.
+     **Collector side:** it reclaims a volume's marker (never a base's or layer's) older than 24 h + 1 h by the store's `last_modified`
+     (`marker_stale`; counted as `Markers reclaimed past the publish deadline`) and any dead marker only while it holds its own claim
+     (`reclaim_allowed`), and it reads the pack's markers AGAIN just before the delete: one that appeared since the listing holds the delete
+     (`final_blocking`; counted as `Deletes held by a marker that appeared after the listing`). The model (`PS.ow` for orphaned writers, events `WStale`,
+     `WRecover`) has a stale writer, a collector's reclaim that orphans the writer, and the writer's recovery guarded by "no claim stands and the pack
+     exists": `thm_g_no_named_pack_is_deleted` covers it (`mut_refresh_resets_despite_claim` makes the invariant fail).
+     **Commit bound:** the manifest commit (`publish_manifest`'s rebase loop) is abandoned after `COMMIT_BOUND_SECS` = 30 min
+     (`glidefs_commit_timeouts_total`); with a clock skew of at most 30 min that fits the 1 h margin the lemma `lemma_a_stale_marker_has_no_publish_in_flight`
+     counts (no bound on the other quantities).
+     Before the manifest PUT, `ContentStore::settle_publish_deadline` renews every named pack's marker that is past 24 h; a claimed key or a pack that is
+     gone refuses the publish (`PublishTooLate`, `glidefs_publishes_too_late_total`, error log) and the next publish tries again: no operator step. Not
+     done: re-uploading a pack that is gone from the local cache (a pack is gone only if a collector reaped it after 25 h without a renewal).
      Failure modes:
      | failure | outcome |
      |---|---|
      | refresh PUT fails once | counted; retried 6 h later; the marker is 12-18 h old, far from 25 h |
-     | S3 unreachable > 24 h | markers unrefreshed; at the next publish recovered if the pack is there (the collector cannot have run either), else refused and counted |
-     | collector clock ahead by more than the 1 h margin | could reap a marker up to (skew - 1 h) early; refresh keeps it 12-18 h old so 24 h + 1 h is far away |
+     | refresh PUT lands, a claim stands | age kept, lease not renewed; the marker is fresh in the store and blocks the collector's delete; past 24 h the publish recovers |
+     | S3 unreachable > 24 h | markers unrenewed; at the next publish recovered if the pack is there and unclaimed, else refused and counted |
+     | collector's claim PUT fails | it reclaims no marker and deletes no pack this pass |
+     | marker appears after the collector's listing | the delete is held and counted |
+     | commit stalls | abandoned after 30 min, counted, retried |
+     | collector clock ahead by more than the margin | could reap a marker early; renewal keeps it 12-18 h old so 25 h is far away |
      | marker of a base or layer | no age rule |
-     | idle live volume, marker delete failed | reclaimed after 25 h, counted |
-     Mutants: `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`, `mut_refresh_skipped`, `mut_refresh_failure_ignored`.
+     Mutants: `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`, `mut_refresh_skipped`, `mut_refresh_failure_ignored`,
+     `mut_refresh_resets_despite_claim`, `mut_reclaim_without_claim`, `mut_delete_without_reread`.
 
 Collector, per export prefix, one pass (it takes a token from the collector lease `{prefix}/gc.lease`, advanced by a
 conditional PUT and seeded from the clock, so tokens never repeat):

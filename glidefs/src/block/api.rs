@@ -1833,6 +1833,9 @@ where
                     let _ = writeln!(output, "# HELP glidefs_publishes_too_late_total manifest publishes refused because a pack they name has a marker whose lease ran out and could not be recovered (gc_liveness)");
                     let _ = writeln!(output, "# TYPE glidefs_publishes_too_late_total counter");
                     let _ = writeln!(output, "glidefs_publishes_too_late_total {}", crate::block::content_store::PUBLISHES_TOO_LATE.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_commit_timeouts_total manifest commits abandoned after gc_liveness::COMMIT_BOUND_SECS");
+                    let _ = writeln!(output, "# TYPE glidefs_commit_timeouts_total counter");
+                    let _ = writeln!(output, "glidefs_commit_timeouts_total {}", crate::block::content_store::COMMIT_TIMEOUTS.load(Ordering::Relaxed));
                     let _ = writeln!(output, "# HELP glidefs_marker_refresh_failures_total pending-marker lease refreshes the store did not acknowledge (each is tried again at the next tick)");
                     let _ = writeln!(output, "# TYPE glidefs_marker_refresh_failures_total counter");
                     let _ = writeln!(output, "glidefs_marker_refresh_failures_total {}", crate::block::content_store::MARKER_REFRESH_FAILURES.load(Ordering::Relaxed));

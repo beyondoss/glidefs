@@ -54,6 +54,11 @@ pub enum ContentStoreError {
     #[error("manifest '{0}' kept changing under this writer's own token; retry")]
     ManifestRaced(String),
 
+    /// The manifest commit did not finish within `gc_liveness::COMMIT_BOUND_SECS`: it is abandoned (counted), the markers stay, the next publish
+    /// starts over. The bound is what keeps a commit inside the margin a collector waits past a marker's lease.
+    #[error("manifest commit abandoned after {0}s")]
+    CommitTimedOut(u64),
+
     /// A publish naming a pack whose marker lease ran out (`gc_liveness::publish_in_time`) is refused because the writer could not recover it
     /// (re-stamp the marker, find no claim, find the pack): `why` says which. Counted and retried by the next publish; never waits on an operator.
     #[error("publish refused: the marker of pack {pack:016x} is {age_secs}s past its last refresh and could not be recovered: {why}")]
@@ -427,6 +432,10 @@ pub struct ContentStore {
     refresher: Arc<std::sync::atomic::AtomicBool>,
     /// Serializes marker recoveries at a publish (`recover_marker`).
     recovery: Arc<tokio::sync::Mutex<()>>,
+    /// Packs a renewal found gone: their markers are not renewed (the publish naming them stays refused, loudly).
+    lost_packs: Arc<parking_lot::Mutex<std::collections::HashSet<(u32, u64)>>>,
+    /// Dropped with the store; the refresher task holds a `Weak` to it.
+    alive: Arc<()>,
 }
 
 /// Marker refreshes whose PUT failed (`glidefs_marker_refresh_failures_total`): each is tried again at the next tick.
@@ -434,30 +443,8 @@ pub static MARKER_REFRESH_FAILURES: std::sync::atomic::AtomicU64 = std::sync::at
 /// Markers re-stamped at a publish because their lease had run out (`glidefs_markers_recovered_total`).
 pub static MARKERS_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Re-PUT every pending marker due a refresh; see [`ContentStore::refresh_markers`].
-async fn refresh_markers_of(store: &Arc<dyn ObjectStore>, pending: &Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64, std::time::Instant)>>>) -> usize {
-    use glidefs_kernels::gc_liveness::{refresh_age_after, refresh_due};
-    let due: Vec<ObjectPath> = pending.lock().iter().filter(|(_, _, _, born)| refresh_due(born.elapsed().as_secs())).map(|(k, ..)| k.clone()).collect();
-    let mut refreshed = 0;
-    for key in due {
-        let start = std::time::Instant::now();
-        let put = store.put(&key, PutPayload::from_static(b"")).await;
-        let acknowledged = put.is_ok();
-        if let Err(e) = &put {
-            MARKER_REFRESH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::error!(marker = %key, error = %e, "marker refresh failed: its lease runs out if this goes on; retried at the next tick");
-        }
-        // Whatever the store answered, the age is the kernel's: an unacknowledged PUT leaves it.
-        if let Some(entry) = pending.lock().iter_mut().find(|(k, ..)| *k == key) {
-            let age = entry.3.elapsed().as_secs();
-            if refresh_age_after(age, acknowledged) == 0 {
-                entry.3 = start;
-                refreshed += 1;
-            }
-        }
-    }
-    refreshed
-}
+/// Manifest commits abandoned at `COMMIT_BOUND_SECS` (`glidefs_commit_timeouts_total`).
+pub static COMMIT_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Publishes refused past the deadline (`glidefs_publishes_too_late_total`).
 pub static PUBLISHES_TOO_LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -489,6 +476,8 @@ impl ContentStore {
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             refresher: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recovery: Arc::new(tokio::sync::Mutex::new(())),
+            lost_packs: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            alive: Arc::new(()),
         }
     }
 
@@ -2104,11 +2093,10 @@ impl ContentStore {
     }
 
     /// The writer's deadline (`gc_liveness::publish_in_time`), before the manifest PUT: every marker of the ticket whose pack the manifest names
-    /// must have been refreshed within `MAX_PUBLISH_SECS` on this process's monotonic clock. A marker past it may have been reaped by a collector
-    /// (`marker_stale`) along with its pack, so the writer RECOVERS it first, in the order the protocol needs: re-stamp the marker (marker down), list
-    /// the claims on the key (a claim means a collector already took the key: it is retired), HEAD the pack (a pack that is gone is lost). Only a
-    /// key with no claim and a stored pack, under a fresh marker, is committed over: any collector claiming it from here on lists the marker.
-    /// Otherwise the publish is refused with `PublishTooLate` (counted, error log) and the markers stay: the next publish tries again.
+    /// must have been renewed within `MAX_PUBLISH_SECS` on this process's monotonic clock. One past it may have been reaped by a collector
+    /// (`marker_stale`) along with its pack, so the writer RENEWS it first ([`Self::renew_marker`]: re-PUT, list the claims, look for the pack).
+    /// Only a key with no claim and a stored pack is committed over: any collector claiming it from here on lists the fresh marker. Otherwise the
+    /// publish is refused with `PublishTooLate` (counted, error log), the markers stay, and the next publish tries again.
     pub async fn settle_publish_deadline(&self, ticket: &mut PublishTicket, named: &[(u32, u64)]) -> Result<(), ContentStoreError> {
         let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
         for (key, c, p, born) in ticket.keys.iter_mut() {
@@ -2120,11 +2108,15 @@ impl ContentStore {
                 continue;
             }
             let start = std::time::Instant::now();
-            match self.recover_marker(key, *c, *p, age_secs).await {
-                Ok(()) => {
+            match self.renew_marker(key, *c, *p, age_secs).await {
+                Ok(true) => {
                     *born = start;
                     MARKERS_RECOVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(base = %self.base_path, chunk = *c, pack = *p, age_secs, "marker lease had run out: re-stamped, its pack is stored and unclaimed");
+                }
+                Ok(false) => {
+                    PUBLISHES_TOO_LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(ContentStoreError::PublishTooLate { pack: *p, age_secs, why: "a collector has claimed the key (the pack is retired)".to_string() });
                 }
                 Err(why) => {
                     PUBLISHES_TOO_LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2136,39 +2128,96 @@ impl ContentStore {
         Ok(())
     }
 
-    /// Marker down, claims listed, pack found: the order that makes committing over a possibly reaped marker safe (`gc_liveness`: a collector
-    /// claims, then lists markers; a writer puts its marker, then lists claims).
-    async fn recover_marker(&self, key: &ObjectPath, chunk_idx: u32, pack_id: u64, age_secs: u64) -> Result<(), String> {
-        // One recovery at a time per store (they are rare), and the decision is the kernel's, read again under it: a lease that is in time needs none.
+    /// Renew a marker's lease: marker down (re-PUT), THEN the claims listed, and for a lease that had already run out (`age_secs` past
+    /// `MAX_PUBLISH_SECS`, so a collector may have reaped marker and pack) the pack looked for, in the order the protocol needs (a collector claims,
+    /// then lists markers; a writer puts its marker, then lists claims: one sees the other). `Ok(true)`: the PUT was acknowledged, no claim stands
+    /// (and the pack is stored if the lease had run out): the caller restarts the marker's age. `Ok(false)`: a claim stands: the age is kept
+    /// (`gc_liveness::refresh_age_after`) and a lapsed lease is refused. `Err`: not acknowledged, the claims unreadable, or the pack gone/unreadable.
+    async fn renew_marker(&self, key: &ObjectPath, chunk_idx: u32, pack_id: u64, age_secs: u64) -> Result<bool, String> {
+        // One renewal at a time per store (a refresh tick and a publish may meet), the decision read again under it.
         let _one = self.recovery.lock().await;
-        if glidefs_kernels::gc_liveness::publish_in_time(age_secs) {
-            return Ok(());
-        }
+        let lapsed = !glidefs_kernels::gc_liveness::publish_in_time(age_secs);
         let put = self.object_store.put(key, PutPayload::from_static(b"")).await;
         self.record_s3_result(&put);
         put.map_err(|e| format!("the marker could not be re-stamped: {e}"))?;
-        match self.claims_standing(chunk_idx, pack_id).await {
-            Ok(Slot::Free) => {}
-            Ok(Slot::Claimed) => return Err("a collector has claimed the key (the pack is retired)".to_string()),
+        let claimed = match self.claims_standing(chunk_idx, pack_id).await {
+            Ok(Slot::Free) => false,
+            Ok(Slot::Claimed) => true,
             Err(e) => return Err(format!("the claims could not be listed: {e}")),
+        };
+        if claimed {
+            return Ok(false);
         }
-        let pack = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, pack_id));
-        match self.object_store.head(&pack).await {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::NotFound { .. }) => Err("the pack is gone".to_string()),
-            Err(e) => Err(format!("the pack could not be read: {e}")),
+        if lapsed {
+            let pack = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, pack_id));
+            match self.object_store.head(&pack).await {
+                Ok(_) => {}
+                Err(object_store::Error::NotFound { .. }) => {
+                    self.lost_packs.lock().insert((chunk_idx, pack_id));
+                    return Err("the pack is gone".to_string());
+                }
+                Err(e) => return Err(format!("the pack could not be read: {e}")),
+            }
         }
+        self.lost_packs.lock().remove(&(chunk_idx, pack_id));
+        Ok(true)
     }
 
-    /// Refresh the lease of every pending marker due one (`gc_liveness::refresh_due`): re-PUT it and, once the store acknowledged, restart its age
-    /// (`refresh_age_after`). A failed PUT leaves the age, is counted (`glidefs_marker_refresh_failures_total`) and logged, and is tried again at the
-    /// next tick. Returns how many markers were refreshed.
+    /// Renew the lease of every pending marker due one (`gc_liveness::refresh_due`). The age restarts only as `refresh_age_after` says (the PUT
+    /// acknowledged and no claim standing); a failure is counted (`glidefs_marker_refresh_failures_total`) and logged and retried at the next
+    /// tick. A marker whose pack is known gone is not renewed (its publish stays refused, loudly). Returns how many were renewed.
     pub async fn refresh_markers(&self) -> usize {
-        refresh_markers_of(&self.object_store, &self.pending_markers).await
+        use glidefs_kernels::gc_liveness::{refresh_age_after, refresh_due};
+        let due: Vec<(ObjectPath, u32, u64)> = {
+            let lost = self.lost_packs.lock();
+            self.pending_markers.lock().iter().filter(|(_, c, p, born)| refresh_due(born.elapsed().as_secs()) && !lost.contains(&(*c, *p))).map(|(k, c, p, _)| (k.clone(), *c, *p)).collect()
+        };
+        let mut renewed = 0;
+        for (key, c, p) in due {
+            let start = std::time::Instant::now();
+            let age = self.pending_markers.lock().iter().find(|e| e.0 == key).map(|e| e.3.elapsed().as_secs());
+            let Some(age) = age else { continue };
+            let outcome = self.renew_marker(&key, c, p, age).await;
+            let (acknowledged, claimed) = match &outcome {
+                Ok(claimed_not) => (true, !*claimed_not),
+                Err(e) => {
+                    MARKER_REFRESH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!(marker = %key, error = %e, "marker refresh failed: its lease runs out if this goes on; retried at the next tick");
+                    (false, false)
+                }
+            };
+            // Whatever the store answered, the age is the kernel's.
+            if let Some(entry) = self.pending_markers.lock().iter_mut().find(|e| e.0 == key) {
+                if refresh_age_after(entry.3.elapsed().as_secs(), acknowledged, claimed) == 0 {
+                    entry.3 = start;
+                    renewed += 1;
+                }
+            }
+        }
+        renewed
     }
 
-    /// Start the background refresher once per store while it has pending markers: a task that ticks every `REFRESH_TICK_SECS` and ends (clearing
-    /// the flag) when nothing is pending.
+    /// The store's own handles, as a second `ContentStore` over the same pending list: what the refresher task runs.
+    fn share(&self) -> ContentStore {
+        ContentStore {
+            object_store: Arc::clone(&self.object_store),
+            base_path: self.base_path.clone(),
+            circuit_breaker: self.circuit_breaker.clone(),
+            upload_semaphore: self.upload_semaphore.clone(),
+            download_semaphore: self.download_semaphore.clone(),
+            pending_markers: Arc::clone(&self.pending_markers),
+            owed_takebacks: Arc::clone(&self.owed_takebacks),
+            stranded_markers: Arc::clone(&self.stranded_markers),
+            refresher: Arc::clone(&self.refresher),
+            recovery: Arc::clone(&self.recovery),
+            lost_packs: Arc::clone(&self.lost_packs),
+            alive: Arc::new(()),
+        }
+    }
+
+    /// Start the background refresher once per store: a task that ticks every `REFRESH_TICK_SECS` and renews whatever is pending then, however a
+    /// marker came to be there (an upload, a ticket given back, a keep, a failed delete put back). It ends when the store is dropped (the export
+    /// detached, the process shutting down): it holds only a `Weak` to the store's `alive` token.
     fn ensure_refresher(&self) {
         if self.refresher.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
@@ -2177,18 +2226,14 @@ impl ContentStore {
             self.refresher.store(false, std::sync::atomic::Ordering::Release);
             return;
         };
-        let (store, pending, flag) = (Arc::clone(&self.object_store), Arc::clone(&self.pending_markers), Arc::clone(&self.refresher));
+        let (view, alive) = (self.share(), Arc::downgrade(&self.alive));
         rt.spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(glidefs_kernels::gc_liveness::REFRESH_TICK_SECS)).await;
-                refresh_markers_of(&store, &pending).await;
-                if pending.lock().is_empty() {
-                    flag.store(false, std::sync::atomic::Ordering::Release);
-                    // A marker pushed between the check and the store would find the flag set and start no task.
-                    if pending.lock().is_empty() || flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        return;
-                    }
+                if alive.upgrade().is_none() {
+                    return;
                 }
+                view.refresh_markers().await;
             }
         });
     }
@@ -2437,6 +2482,48 @@ mod tests {
         assert!(MARKER_REFRESH_FAILURES.load(std::sync::atomic::Ordering::Relaxed) > before, "the failure is counted");
         store.fail_puts.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(cs.refresh_markers().await, 1, "and the next tick refreshes it");
+    }
+
+    /// A renewal is followed by the claim listing: with a collector's claim standing on the key the marker is re-PUT but its age is kept, so the next
+    /// publish past its lease takes the recovery path. Red under `mut_refresh_resets_despite_claim`.
+    #[tokio::test]
+    async fn a_refresh_under_a_collectors_claim_keeps_the_age() {
+        use glidefs_kernels::gc_liveness::REFRESH_SECS;
+        let store = faulty(false, false);
+        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        cs.stream_chunk_pack(0, 0xa1, vec![(crate::block::block_map::Blake3Hash([1u8; 16]), 0, bytes::Bytes::from(vec![1u8; 64]))], 64, &PublishOwner::new("v", 1, 1)).await.unwrap();
+        age_marker(&cs, 0xa1, REFRESH_SECS + 1);
+        let old = born_of(&cs, 0xa1);
+        cs.claim_pack(0, 0xa1, 9).await.unwrap();
+        assert_eq!(cs.refresh_markers().await, 0, "a claim stands: the lease is not renewed");
+        assert_eq!(born_of(&cs, 0xa1), old, "the age is kept");
+    }
+
+    /// Whatever puts markers back in the pending list (a ticket given back, a keep, a failed delete) is covered by the refresher: it reads the list.
+    #[tokio::test]
+    async fn a_marker_given_back_by_a_dropped_ticket_is_refreshed() {
+        use glidefs_kernels::gc_liveness::REFRESH_SECS;
+        let store = faulty(false, false);
+        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        cs.stream_chunk_pack(0, 0xa1, vec![(crate::block::block_map::Blake3Hash([1u8; 16]), 0, bytes::Bytes::from(vec![1u8; 64]))], 64, &PublishOwner::new("v", 1, 1)).await.unwrap();
+        drop(cs.begin_publish());
+        age_marker(&cs, 0xa1, REFRESH_SECS + 1);
+        assert_eq!(cs.refresh_markers().await, 1);
+    }
+
+    /// A marker whose pack a renewal found gone is not renewed again by the refresher (it would keep a dead marker alive); the publish naming it stays refused.
+    #[tokio::test]
+    async fn a_marker_whose_pack_is_gone_is_not_refreshed() {
+        use glidefs_kernels::gc_liveness::MAX_PUBLISH_SECS;
+        let store = faulty(false, false);
+        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        cs.stream_chunk_pack(0, 0xa1, vec![(crate::block::block_map::Blake3Hash([1u8; 16]), 0, bytes::Bytes::from(vec![1u8; 64]))], 64, &PublishOwner::new("v", 1, 1)).await.unwrap();
+        store.inner.delete(&ObjectPath::from(format!("test/exports/p/chunks/0000/{:016x}.pack", 0xa1u64))).await.unwrap();
+        age_marker(&cs, 0xa1, MAX_PUBLISH_SECS + 1);
+        assert_eq!(cs.refresh_markers().await, 0, "the lapsed renewal finds the pack gone");
+        let failures = MARKER_REFRESH_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(cs.refresh_markers().await, 0);
+        assert_eq!(MARKER_REFRESH_FAILURES.load(std::sync::atomic::Ordering::Relaxed), failures, "known lost: not tried again");
     }
 
     /// The writer's deadline (`gc_liveness::publish_in_time`) and its recovery: a publish naming a pack whose lease ran out re-stamps the marker

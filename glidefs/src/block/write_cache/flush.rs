@@ -565,7 +565,18 @@ impl WriteCache<Active> {
         );
         // `gc_liveness`: a marker whose lease ran out is recovered before the manifest naming its pack is committed, or the publish is refused (the ticket drops, the markers stay).
         content_store.settle_publish_deadline(&mut ticket, &named).await.map_err(CacheError::ContentStore)?;
-        match content_store.publish_manifest(&self.inner.export_name, bytes, &seen, held).await {
+        // The commit is bounded (`gc_liveness::COMMIT_BOUND_SECS`): the lemma that a collector's stale marker has no publish in flight counts the
+        // commit's own duration, so a commit that outlives it is abandoned and counted, never left running past the collector's margin.
+        let bound = glidefs_kernels::gc_liveness::COMMIT_BOUND_SECS;
+        let committed = match tokio::time::timeout(std::time::Duration::from_secs(bound), content_store.publish_manifest(&self.inner.export_name, bytes, &seen, held)).await {
+            Ok(r) => r,
+            Err(_) => {
+                crate::block::content_store::COMMIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(export = %self.inner.export_name, bound, "manifest commit abandoned: it outlived the commit bound");
+                Err(crate::block::content_store::ContentStoreError::CommitTimedOut(bound))
+            }
+        };
+        match committed {
             Ok(now) => {
                 *self.inner.manifest_seen.lock() = now;
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);

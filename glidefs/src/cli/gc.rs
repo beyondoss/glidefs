@@ -183,6 +183,8 @@ struct GcStats {
     markers_unknown: usize,
     /// Markers of a live holder reclaimed because they outlived the publish deadline (`gc_liveness::marker_stale`).
     markers_aged: usize,
+    /// Deletes called off because the marker re-read just before them found one the listing had not (`gc_liveness::final_blocking`).
+    deletes_held_by_new_marker: usize,
     /// Packs blocked because their marker listing errored (kept, retried next pass).
     markers_unreadable: usize,
     /// Dead markers whose delete failed (they stay, retried next pass).
@@ -238,6 +240,7 @@ impl GcStats {
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
         self.markers_aged += other.markers_aged;
+        self.deletes_held_by_new_marker += other.deletes_held_by_new_marker;
         self.markers_unreadable += other.markers_unreadable;
         self.markers_undeleted += other.markers_undeleted;
         self.claims_failed += other.claims_failed;
@@ -355,6 +358,7 @@ pub async fn run_gc(
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers reclaimed past the publish deadline: {}", stats.markers_aged);
+    println!("Deletes held by a marker that appeared after the listing: {}", stats.deletes_held_by_new_marker);
     println!("Markers unreadable:      {}", stats.markers_unreadable);
     println!("Markers undeleted:       {}", stats.markers_undeleted);
     println!("Leases reaped:           {}", stats.leases_reaped);
@@ -1388,6 +1392,9 @@ async fn reconcile_chunk_packs(
         };
         let blocking = match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats, Utc::now()).await {
             Ok((blocking, reclaim)) => {
+                // Only with the collector's own claim down: a writer renewing its marker lists the claims after its PUT, so a reclaim without one would
+                // vanish from its sight (`gc_liveness::reclaim_allowed`).
+                let reclaim = if gc_liveness::reclaim_allowed(own_claim) { reclaim } else { Vec::new() };
                 for key in reclaim {
                     if let Err(e) = content_store.delete_marker(&key).await {
                         stats.markers_undeleted += 1;
@@ -1418,6 +1425,19 @@ async fn reconcile_chunk_packs(
     for ((chunk_idx, pack_id), own_claim, blocking) in claimed {
         let listed = &second[&(chunk_idx, pack_id)];
         let mut decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+        // The markers are read again just before the delete: one that appeared since the listing (a writer recovered or renewed its marker, after
+        // the claim) blocks it (`gc_liveness::final_blocking`). A listing that fails keeps the pack.
+        if decision == FinalAction::Delete {
+            let reread = match markers_block(content_store, &db, chunk_idx, pack_id, &mut GcStats::default(), Utc::now()).await {
+                Ok((blocking_now, _)) => blocking_now,
+                Err(_) => true,
+            };
+            decision = gc_liveness::delete_decision(own_claim, gc_liveness::final_blocking(blocking, reread), listed.in_manifest, listed.in_snapshot, complete2);
+            if decision != FinalAction::Delete {
+                stats.deletes_held_by_new_marker += 1;
+                warn!(chunk_idx, pack_id, "pack kept: a marker appeared after the collector's listing");
+            }
+        }
         if decision == FinalAction::Delete && !gc_liveness::may_act(now_ms(), expires_ms) {
             stats.claims_expired += 1;
             warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
@@ -1905,6 +1925,10 @@ impl GcTestReport {
         self.stats.leases_unreaped
     }
     /// Markers kept because their volume's definition could not be read (not a 404).
+    pub fn deletes_held_by_new_marker(&self) -> usize {
+        self.stats.deletes_held_by_new_marker
+    }
+
     pub fn markers_aged(&self) -> usize {
         self.stats.markers_aged
     }
@@ -2834,6 +2858,10 @@ mod tests {
         flaky_delete: Mutex<Vec<(String, usize)>>,
         /// The next put() of a key containing the string lands and is then re-sent (the client retried a 5xx): the answer is the re-send's.
         land_resent: Mutex<Vec<String>>,
+        /// put() of a key containing any of these fails (the request never lands).
+        fail_put: Mutex<Vec<String>>,
+        /// The nth (counting down) list() whose prefix contains the string first puts the key (a writer's marker appearing mid-pass).
+        on_list: Mutex<Vec<(String, usize, ObjectPath)>>,
     }
 
     impl FaultyGetStore {
@@ -2845,6 +2873,8 @@ mod tests {
                 fail_delete: Mutex::new(Vec::new()),
                 flaky_delete: Mutex::new(Vec::new()),
                 land_resent: Mutex::new(Vec::new()),
+                fail_put: Mutex::new(Vec::new()),
+                on_list: Mutex::new(Vec::new()),
             }
         }
 
@@ -2867,6 +2897,9 @@ mod tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> ObjectStoreResult<PutResult> {
+            if self.fail_put.lock().unwrap().iter().any(|f| location.as_ref().contains(f.as_str())) {
+                return Err(object_store::Error::Generic { store: "FaultyGetStore", source: Box::new(std::io::Error::other("simulated put failure")) });
+            }
             let resent = {
                 let mut v = self.land_resent.lock().unwrap();
                 v.iter().position(|f| location.as_ref().contains(f.as_str())).map(|i| v.remove(i)).is_some()
@@ -2929,6 +2962,23 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            let fire: Vec<ObjectPath> = {
+                let mut hooks = self.on_list.lock().unwrap();
+                let listed = prefix.map(|p| p.to_string()).unwrap_or_default();
+                let mut out = Vec::new();
+                for (f, n, key) in hooks.iter_mut() {
+                    if *n > 0 && listed.contains(f.as_str()) {
+                        *n -= 1;
+                        if *n == 0 {
+                            out.push(key.clone());
+                        }
+                    }
+                }
+                out
+            };
+            for key in fire {
+                futures::executor::block_on(self.inner.put(&key, PutPayload::from_static(b""))).unwrap();
+            }
             self.inner.list(prefix)
         }
 
@@ -3172,6 +3222,53 @@ mod tests {
         let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats, at(bound + 60)).await.unwrap();
         assert!(!blocking && reclaim.len() == 1, "stranded past the deadline and the margin: reclaimed");
         assert_eq!(stats.markers_aged, 1, "and counted");
+    }
+
+    /// F2: a collector that could not make its claim reclaims no marker (`gc_liveness::reclaim_allowed`) and deletes no pack. Red under
+    /// `mut_reclaim_without_claim` (the dead marker is deleted though the claim failed).
+    #[tokio::test]
+    async fn test_a_collector_without_its_claim_reclaims_no_marker() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = faulty.clone();
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let mut state = new_gc_state_for_test();
+        let pack: PackId = 0x5151515151515151;
+        // A marker whose volume is gone (no manifest, no definition): reclaimable by a collector that holds its claim.
+        cs.stream_chunk_pack(0, pack, one_block_pack(5), 4096, &owner("gone", 1)).await.unwrap();
+        faulty.fail_put.lock().unwrap().push(".claim.".into());
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert!(report.claims_failed() >= 1, "the claim failed");
+        assert_eq!(report.packs_deleted(), 0);
+        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "no claim, no reclaim: the marker stays");
+        // With the claim the same marker is reclaimed and the pack goes.
+        faulty.fail_put.lock().unwrap().clear();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 1);
+    }
+
+    /// F1: a marker that appears between the collector's listing and its delete (a writer renewing or recovering it) holds the delete: the
+    /// markers are read again just before it (`gc_liveness::final_blocking`). Red under `mut_delete_without_reread`.
+    #[tokio::test]
+    async fn test_a_marker_that_appears_after_the_listing_holds_the_delete() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = faulty.clone();
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let mut state = new_gc_state_for_test();
+        let pack: PackId = 0x5252525252525252;
+        let o = owner("live", 1);
+        cs.stream_chunk_pack(0, pack, one_block_pack(5), 4096, &o).await.unwrap();
+        let marker = cs.list_markers(0, pack).await.unwrap().remove(0).0;
+        cs.delete_marker(&marker).await.unwrap();
+        // The holder is alive (its manifest carries the marker's token) and re-puts the marker during the second scan's snapshot listing.
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.generation = 1;
+        cs.put_manifest("live", vm.serialize().unwrap(), None).await.unwrap();
+        // The first scan lists snapshots once, the second scan is the next listing of them.
+        faulty.on_list.lock().unwrap().push(("snapshots".into(), 2, marker.clone()));
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "the marker that appeared holds the pack");
+        assert_eq!(report.deletes_held_by_new_marker(), 1);
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
     }
 
     /// A marker whose holder is superseded (a newer fence token on the volume's manifest) or whose volume is gone is reclaimed with the

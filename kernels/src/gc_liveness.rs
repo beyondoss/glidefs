@@ -510,6 +510,10 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)
 /// ([`lemma_a_stale_marker_has_no_publish_in_flight`]: the margin covers the commit's own PUT and the clock skew).
 pub const MAX_PUBLISH_SECS: u64 = 86_400;
 pub const REAP_MARGIN_SECS: u64 = 3_600;
+/// The writer's manifest commit (the rebase loop of GETs and conditional PUTs) is abandoned after this long (`publish_live_as`), and the two
+/// clocks are assumed to differ by at most `SKEW_BOUND_SECS`: together they fit the margin.
+pub const COMMIT_BOUND_SECS: u64 = 1_800;
+pub const SKEW_BOUND_SECS: u64 = 1_800;
 /// A marker is due a refresh once this old (half the lease), checked at most every `REFRESH_TICK_SECS`.
 pub const REFRESH_SECS: u64 = 43_200;
 pub const REFRESH_TICK_SECS: u64 = 21_600;
@@ -578,24 +582,55 @@ pub fn refresh_due(since_secs: u64) -> (r: bool)
     }
 }
 
-/// The time since the last successful refresh after a refresh attempt: 0 when the PUT was acknowledged, unchanged when it failed.
-pub open spec fn refresh_age_after_spec(since_secs: int, acknowledged: bool) -> int {
-    if acknowledged || cfg!(feature = "mut_refresh_failure_ignored") {
+/// The time since the last successful refresh after a re-PUT of the marker: 0 only when the PUT was acknowledged AND no collector claim stood on
+/// the pack key when the claims were listed after it (a claim means a collector may already have reclaimed the marker and be about to delete the
+/// pack, so the lease is not renewed and the next publish takes the recovery path); unchanged otherwise.
+pub open spec fn refresh_age_after_spec(since_secs: int, acknowledged: bool, claimed: bool) -> int {
+    if (acknowledged && !claimed) || (acknowledged && cfg!(feature = "mut_refresh_resets_despite_claim")) || cfg!(feature = "mut_refresh_failure_ignored") {
         0
     } else {
         since_secs
     }
 }
 
-pub fn refresh_age_after(since_secs: u64, acknowledged: bool) -> (r: u64)
+pub fn refresh_age_after(since_secs: u64, acknowledged: bool, claimed: bool) -> (r: u64)
     ensures
-        r as int == refresh_age_after_spec(since_secs as int, acknowledged),
+        r as int == refresh_age_after_spec(since_secs as int, acknowledged, claimed),
 {
-    if acknowledged || cfg!(feature = "mut_refresh_failure_ignored") {
+    if (acknowledged && !claimed) || (acknowledged && cfg!(feature = "mut_refresh_resets_despite_claim")) || cfg!(feature = "mut_refresh_failure_ignored") {
         0
     } else {
         since_secs
     }
+}
+
+/// Fairness axiom `FA-store`: a request to the store that is retried is eventually answered (the refresh PUT, the claim listing, the pack HEAD).
+/// Fairness axiom `T-lease`: the writer's refresher ticks at least every `REFRESH_TICK_SECS` while its store lives.
+
+/// A collector reclaims (deletes) a stale or dead marker only while it holds its own claim on the pack key: without one a writer's recovery
+/// cannot see the collector, so the marker's disappearance would be unseen.
+pub open spec fn reclaim_allowed_spec(own_claim: bool) -> bool {
+    own_claim || cfg!(feature = "mut_reclaim_without_claim")
+}
+
+pub fn reclaim_allowed(own_claim: bool) -> (r: bool)
+    ensures
+        r == reclaim_allowed_spec(own_claim),
+{
+    own_claim || cfg!(feature = "mut_reclaim_without_claim")
+}
+
+/// The delete decision's marker input once the second scan is done: the listing taken after the claim, and the markers read again just before
+/// the delete. A marker that appeared in between (a recovered or refreshed writer) blocks.
+pub open spec fn final_blocking_spec(listed_blocking: bool, reread_blocking: bool) -> bool {
+    listed_blocking || (reread_blocking && !cfg!(feature = "mut_delete_without_reread"))
+}
+
+pub fn final_blocking(listed_blocking: bool, reread_blocking: bool) -> (r: bool)
+    ensures
+        r == final_blocking_spec(listed_blocking, reread_blocking),
+{
+    listed_blocking || (reread_blocking && !cfg!(feature = "mut_delete_without_reread"))
 }
 
 /// [`marker_reclaimable`], or the marker is stale ([`marker_stale`]): a live holder's stranded marker no longer pins its pack for ever.
@@ -694,6 +729,10 @@ pub struct PS {
     pub rl: int,
     pub dm: int,
     pub rm: int,
+    /// Markers of writers that still hold the volume but outlived the stale bound (reclaimable), and writers whose marker a collector reclaimed that
+    /// have not recovered it.
+    pub rs: int,
+    pub ow: int,
     /// Every collector's pass, by token (any number; a token with no entry is a collector not yet started).
     pub cols: Map<int, Col>,
 }
@@ -704,7 +743,11 @@ pub enum Ev {
     WPublish,
     WRelease,
     WAbandon { from: Ph },
-    WFence { from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), age: int },
+    WFence { from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64) },
+    /// A marker of a writer that still holds the volume ages past the stale bound: the collector may reclaim it (`rs`), and its writer must recover.
+    WStale { from: Ph, age: int },
+    /// A writer whose marker was reclaimed re-PUTs it, lists the claims on the key and looks for the pack (`recover_marker`).
+    WRecover,
     WUnname,
     SrcDrop,
     /// The source object is rewritten (a new version), still naming the pack or not.
@@ -748,6 +791,8 @@ pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
         rl: 0,
         dm: 0,
         rm: 0,
+        rs: 0,
+        ow: 0,
         cols: Map::empty(),
     }
 }
@@ -818,8 +863,20 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         } else {
             s
         },
-        Ev::WFence { from, stamp, def, token, age } => if marker_reclaimable_aged_spec(stamp, def, token, age) && count(s, from) > 0 {
+        Ev::WFence { from, stamp, def, token } => if marker_reclaimable_spec(stamp, def, token) && count(s, from) > 0 {
             PS { rm: s.rm + 1, ..take(s, from) }
+        } else {
+            s
+        },
+        Ev::WStale { from, age } => if marker_stale_spec(age) && count(s, from) > 0 {
+            PS { rs: s.rs + 1, ..take(s, from) }
+        } else {
+            s
+        },
+        // Marker down, then the claims listed (a claim means a collector took the key), then the pack looked for: only then is the writer back in
+        // flight with its marker standing, exactly as after `WCheck`.
+        Ev::WRecover => if s.ow > 0 && s.exists && (!any_claim(s) || cfg!(feature = "mut_refresh_resets_despite_claim")) {
+            PS { ow: s.ow - 1, pb: s.pb + 1, ..s }
         } else {
             s
         },
@@ -856,7 +913,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         // The markers, listed after the claim; the reclaimable ones removed.
         Ev::GList { w } => if col(s, w).gp == Gp::Claimed {
             let c = Col { gp: Gp::Scan(None), blk: s.pm + s.pb + s.rl + s.dm > 0, os: false, om: false, complete: true, ..col(s, w) };
-            PS { rm: 0, ..with_col(s, w, c) }
+            PS { rm: 0, rs: 0, ow: s.ow + s.rs, ..with_col(s, w, c) }
         } else {
             s
         },
@@ -880,7 +937,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         Ev::GFinal { w } => match col(s, w).gp {
             Gp::Scan(prev) => if scan_after_spec(s.kind, prev) == None::<Root> {
                 let c = col(s, w);
-                match delete_decision_spec(c.claim, c.blk, c.om, c.os, c.complete) {
+                match delete_decision_spec(c.claim, final_blocking_spec(c.blk, s.pm + s.pb + s.rl + s.dm > 0), c.om, c.os, c.complete) {
                     FinalAction::Delete => with_col(s, w, Col { gp: Gp::Pending, ..c }),
                     FinalAction::Release => with_col(s, w, Col { gp: Gp::Idle, claim: !claim_removable_spec(w, w, false) && c.claim, ..c }),
                 }
@@ -966,7 +1023,7 @@ pub open spec fn inv(s: PS) -> bool {
     && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
-    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
+    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0 && s.rs >= 0 && s.ow >= 0
     && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
 }
 
@@ -1035,14 +1092,41 @@ proof fn ev_wabandon(s: PS, from: Ph)
     }
 }
 
-proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), age: int)
+proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64))
     requires
         inv(s),
     ensures
-        inv(step(s, Ev::WFence { from, stamp, def, token, age })),
+        inv(step(s, Ev::WFence { from, stamp, def, token })),
 {
-    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token, age }), col(step(s, Ev::WFence { from, stamp, def, token, age }), w)) by {
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token }), col(step(s, Ev::WFence { from, stamp, def, token }), w)) by {
         assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wstale(s: PS, from: Ph, age: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WStale { from, age })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WStale { from, age }), col(step(s, Ev::WStale { from, age }), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+/// A recovering writer re-enters flight only when no claim stands: a collector that is scanning holds its claim (`col_inv`: a pass has its claim),
+/// so it never sees a writer appear in `pb` after its marker listing. Red under `mut_refresh_resets_despite_claim`.
+proof fn ev_wrecover(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WRecover)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WRecover), col(step(s, Ev::WRecover), w)) by {
+        assert(col_inv(s, col(s, w)));
+        if s.ow > 0 && s.exists && !any_claim(s) {
+            assert(!col(s, w).claim);
+        }
     }
 }
 
@@ -1283,7 +1367,9 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
-        Ev::WFence { from, stamp, def, token, age } => ev_wfence(s, from, stamp, def, token, age),
+        Ev::WFence { from, stamp, def, token } => ev_wfence(s, from, stamp, def, token),
+        Ev::WStale { from, age } => ev_wstale(s, from, age),
+        Ev::WRecover => ev_wrecover(s),
         Ev::WUnname => ev_wunname(s),
         Ev::SrcDrop => ev_srcdrop(s),
         Ev::SrcRewrite { keep } => ev_srcrewrite(s, keep),
@@ -1497,7 +1583,7 @@ pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: Def, token: (
 }
 
 pub open spec fn markers(s: PS) -> int {
-    s.pm + s.pb + s.rl + s.dm + s.rm
+    s.pm + s.pb + s.rl + s.dm + s.rm + s.rs
 }
 
 /// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
@@ -1510,8 +1596,8 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
         s.rl > 0 ==> markers(step(s, Ev::WRelease)) == markers(s) - 1,
         s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
         s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
-        (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token, age: 0 }).dm == s.dm - 1
-            && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token, age: 0 }).rm == s.rm + 1,
+        (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
+            && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,
 {
 }
@@ -1544,7 +1630,9 @@ pub proof fn lemma_a_stale_marker_has_no_publish_in_flight(put: int, check: int,
         p >= 0,
         skew >= 0,
         commit_end <= check + p,
-        p + skew <= REAP_MARGIN_SECS as int,
+        p <= COMMIT_BOUND_SECS as int,
+        skew <= SKEW_BOUND_SECS as int,
+        COMMIT_BOUND_SECS as int + SKEW_BOUND_SECS as int <= REAP_MARGIN_SECS as int,
         last_modified >= put - skew,
         marker_stale_spec(reap - last_modified),
     ensures
@@ -1585,7 +1673,7 @@ pub proof fn lemma_the_bounds_are_exact()
 
 /// The time since the last acknowledged refresh just after a tick that held `since`: refreshed if due, else left.
 pub open spec fn kept_age_spec(since: int, acknowledged: bool) -> int {
-    if refresh_due_spec(since) { refresh_age_after_spec(since, acknowledged) } else { since }
+    if refresh_due_spec(since) { refresh_age_after_spec(since, acknowledged, false) } else { since }
 }
 
 /// Safety of the refresh, no bound on anything else the writer does. At its tick the writer held its marker `since` seconds since the last
@@ -1605,12 +1693,18 @@ pub proof fn lemma_a_refreshing_writers_marker_is_never_stale(since: int, acknow
 {
 }
 
-/// Liveness partner: a refresh that failed leaves the age (so the next tick tries again and the failure is not hidden), an acknowledged one resets it.
-pub proof fn lemma_a_failed_refresh_leaves_the_age(since: int)
+/// Liveness partners (validators' completeness): a failed or claimed refresh leaves the age (the next tick tries again, the next publish recovers), a
+/// clean one restarts it; a collector with its claim may reclaim, one without may not; a marker that appeared since the listing blocks the delete.
+pub proof fn lemma_a_refresh_restarts_the_age_only_when_acknowledged_and_unclaimed(since: int)
     ensures
-        refresh_age_after_spec(since, false) == since,
-        refresh_age_after_spec(since, true) == 0,
+        refresh_age_after_spec(since, false, false) == since,
+        refresh_age_after_spec(since, true, true) == since,
+        refresh_age_after_spec(since, true, false) == 0,
         since > REFRESH_SECS as int ==> refresh_due_spec(since),
+        reclaim_allowed_spec(true),
+        !reclaim_allowed_spec(false),
+        final_blocking_spec(false, true),
+        !final_blocking_spec(false, false),
 {
 }
 

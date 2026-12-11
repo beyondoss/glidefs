@@ -195,6 +195,9 @@ mut_stale_ignores_margin = []
 mut_publish_ignores_deadline = []
 mut_refresh_skipped = []
 mut_refresh_failure_ignored = []
+mut_refresh_resets_despite_claim = []
+mut_reclaim_without_claim = []
+mut_delete_without_reread = []
 # A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
 mut_unknown_reads_absent = []
 # A newer collector drops an older collector's claim.

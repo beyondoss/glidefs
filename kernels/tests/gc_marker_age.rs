@@ -1,7 +1,7 @@
 //! `gc_liveness::{marker_stale, publish_in_time, marker_reclaimable_aged}`: the age rule that frees a live holder's stranded marker, and the
-//! writer's deadline that makes it safe. Red under `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`, `mut_refresh_skipped`, `mut_refresh_failure_ignored`.
+//! writer's deadline that makes it safe. Red under `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`, `mut_refresh_skipped`, `mut_refresh_failure_ignored`, `mut_refresh_resets_despite_claim`, `mut_reclaim_without_claim`, `mut_delete_without_reread`.
 
-use glidefs_kernels::gc_liveness::{Def, MAX_PUBLISH_SECS, REAP_MARGIN_SECS, REFRESH_SECS, marker_reclaimable_aged, marker_stale, publish_in_time, refresh_age_after, refresh_due};
+use glidefs_kernels::gc_liveness::{Def, MAX_PUBLISH_SECS, REAP_MARGIN_SECS, REFRESH_SECS, marker_reclaimable_aged, marker_stale, publish_in_time, refresh_age_after, refresh_due, final_blocking, reclaim_allowed};
 
 const BOUND: u64 = MAX_PUBLISH_SECS + REAP_MARGIN_SECS;
 
@@ -41,7 +41,17 @@ fn a_marker_is_due_a_refresh_past_half_its_lease() {
 }
 
 #[test]
-fn a_failed_refresh_leaves_the_age_and_an_acknowledged_one_restarts_it() {
-    assert_eq!(refresh_age_after(REFRESH_SECS + 5, false), REFRESH_SECS + 5);
-    assert_eq!(refresh_age_after(REFRESH_SECS + 5, true), 0);
+fn a_refresh_restarts_the_age_only_when_acknowledged_and_unclaimed() {
+    assert_eq!(refresh_age_after(REFRESH_SECS + 5, false, false), REFRESH_SECS + 5, "not acknowledged: the age stays");
+    assert_eq!(refresh_age_after(REFRESH_SECS + 5, true, true), REFRESH_SECS + 5, "a claim stands: the age stays");
+    assert_eq!(refresh_age_after(REFRESH_SECS + 5, true, false), 0);
+}
+
+#[test]
+fn a_collector_reclaims_only_with_its_claim_and_a_new_marker_blocks_the_delete() {
+    assert!(reclaim_allowed(true));
+    assert!(!reclaim_allowed(false));
+    assert!(final_blocking(false, true), "a marker that appeared since the listing blocks");
+    assert!(final_blocking(true, false));
+    assert!(!final_blocking(false, false));
 }
