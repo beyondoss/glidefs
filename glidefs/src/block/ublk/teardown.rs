@@ -234,6 +234,7 @@ impl Teardown {
     /// One pass: whatever `teardown_step` allows next, repeated while it makes progress.
     pub(super) fn step(&mut self) -> Step {
         self.advance_queues();
+        let mut fell_back = false;
         loop {
             match kernel::teardown_step(self.stopped, self.dispatched, self.removed) {
                 TeardownStep::Stop => {
@@ -262,14 +263,16 @@ impl Teardown {
                     };
                     match kernel::del_verdict(mode, res) {
                         DelVerdict::Issued => {}
-                        DelVerdict::Unsupported => {
+                        // A second `Unsupported` in one pass (the mode did not change) is a failure, never a loop.
+                        DelVerdict::Unsupported if !fell_back => {
+                            fell_back = true;
                             // This kernel has no `DEL_DEV_ASYNC`: every delete from now is synchronous. Visible: counted and logged, never silent.
                             self.ops.async_unsupported();
                             DEL_ASYNC_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
                             tracing::error!(dev_id = self.dev_id, "ublk teardown: the kernel does not know DEL_DEV_ASYNC; deleting synchronously (slower under churn)");
                             continue;
                         }
-                        DelVerdict::Failed => return self.failed(if matches!(mode, DelMode::Async) { "DEL_DEV_ASYNC" } else { "DEL_DEV" }, res),
+                        DelVerdict::Unsupported | DelVerdict::Failed => return self.failed(if matches!(mode, DelMode::Async) { "DEL_DEV_ASYNC" } else { "DEL_DEV" }, res),
                     }
                     if matches!(mode, DelMode::Sync) {
                         DEL_SYNC.fetch_add(1, Ordering::Relaxed);
@@ -667,9 +670,9 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let ops = Fake::new(0, 0);
         ops.gone_fails.store(3, Ordering::SeqCst);
+        let unreleased0 = DEL_NOT_RELEASED.load(Ordering::Relaxed);
         let (td, _w) = job(Arc::clone(&ops), &counter, 4);
         let td = td.run_inline(Duration::from_secs(5)).err().expect("the device is still there: unfinished");
-        let unreleased0 = DEL_NOT_RELEASED.load(Ordering::Relaxed);
         td.detach("test");
         loop {
             let held = counter.load(Ordering::SeqCst);
