@@ -21,7 +21,7 @@ use object_store::path::Path as ObjectPath;
 use tracing::{info, warn};
 
 use crate::block::content_store::ContentStore;
-use glidefs_kernels::gc_liveness::{self, FinalAction, GcAction};
+use glidefs_kernels::gc_liveness::{self, Def, FinalAction, GcAction};
 use crate::block::pack::PackId;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::config::Settings;
@@ -179,6 +179,8 @@ struct GcStats {
     prefixes_scanned: usize,
     manifests_scanned: usize,
     manifest_errors: usize,
+    /// Markers whose volume's definition the store did not answer for (a HEAD error that is not a 404): they block, the pass is blocked on them.
+    markers_unknown: usize,
     live_packs: usize,
     known_packs: usize,
     dead_found: usize,
@@ -205,6 +207,7 @@ impl GcStats {
         self.prefixes_scanned += other.prefixes_scanned;
         self.manifests_scanned += other.manifests_scanned;
         self.manifest_errors += other.manifest_errors;
+        self.markers_unknown += other.markers_unknown;
         self.live_packs += other.live_packs;
         self.known_packs += other.known_packs;
         self.dead_found += other.dead_found;
@@ -307,6 +310,7 @@ pub async fn run_gc(
     println!("Prefixes scanned:        {}", stats.prefixes_scanned);
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
+    println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Live packs:              {}", stats.live_packs);
     println!("Snapshots checked:       {}", stats.snapshots_checked);
     println!("Known packs:             {}", stats.known_packs);
@@ -1102,7 +1106,7 @@ async fn reconcile_chunk_packs(
         };
         // A marker blocks unless its holder was superseded or its volume is gone; only unnamed packs with markers are looked into.
         let blocked = if marked_packs.contains(&(chunk_idx, pack_id)) && !listed.in_manifest && !listed.in_snapshot {
-            match markers_block(content_store, &db, chunk_idx, pack_id).await {
+            match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
                 Ok((blocking, _)) => blocking,
                 Err(_) => true,
             }
@@ -1159,7 +1163,7 @@ async fn reconcile_chunk_packs(
                 false
             }
         };
-        let blocking = match markers_block(content_store, &db, chunk_idx, pack_id).await {
+        let blocking = match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
             Ok((blocking, reclaim)) => {
                 for key in reclaim {
                     let _ = content_store.delete_marker(&key).await;
@@ -1259,6 +1263,7 @@ async fn markers_block(
     db: &str,
     chunk_idx: u32,
     pack_id: PackId,
+    stats: &mut GcStats,
 ) -> Result<(bool, Vec<ObjectPath>)> {
     let mut blocking = false;
     let mut reclaim = Vec::new();
@@ -1272,11 +1277,18 @@ async fn markers_block(
                 // A manifest that exists but does not parse is unreadable: it blocks. A base or layer name has no definition: absent
                 // manifest there means "not published yet", never "gone".
                 let unparsed = stamp.is_none() && content_store.get_manifest(&volume).await?.is_some();
-                let definition_found = unparsed || volume.contains('/') || {
+                let definition = if unparsed || volume.contains('/') {
+                    Def::Found
+                } else {
                     let def = ObjectPath::from(format!("{}/exports/{}/export.json", db, volume));
-                    content_store.object_store().head(&def).await.is_ok()
+                    definition_of(content_store.object_store().head(&def).await)
                 };
-                !unparsed && gc_liveness::marker_reclaimable(stamp, definition_found, (generation, lease))
+                // Only a manifest-less volume's marker reads the definition; count the ones it could not.
+                if stamp.is_none() && definition == Def::Unknown {
+                    stats.markers_unknown += 1;
+                    warn!(volume, chunk_idx, pack_id, "marker kept: the volume's definition could not be read (not a 404)");
+                }
+                !unparsed && gc_liveness::marker_reclaimable(stamp, definition, (generation, lease))
             }
             None => false,
         };
@@ -1287,6 +1299,15 @@ async fn markers_block(
         }
     }
     Ok((blocking, reclaim))
+}
+
+/// What a HEAD of a volume's definition says: only a 404 is "absent"; any other error is "unknown" and never reclaims a marker.
+fn definition_of(head: std::result::Result<object_store::ObjectMeta, object_store::Error>) -> Def {
+    match head {
+        Ok(_) => Def::Found,
+        Err(object_store::Error::NotFound { .. }) => Def::Absent,
+        Err(_) => Def::Unknown,
+    }
 }
 
 /// `{hex of the volume name}@{generation:x}.{lease:x}`.
@@ -1524,6 +1545,11 @@ impl GcTestReport {
     pub fn known_packs(&self) -> usize {
         self.stats.known_packs
     }
+    /// Markers kept because their volume's definition could not be read (not a 404).
+    pub fn markers_unknown(&self) -> usize {
+        self.stats.markers_unknown
+    }
+
     pub fn dead_found(&self) -> usize {
         self.stats.dead_found
     }
@@ -2685,6 +2711,41 @@ mod tests {
         let left = list_all_packs(&cs).await.unwrap();
         assert!(!left.contains(&(0, p1)) && !left.contains(&(0, p2)) && left.contains(&(0, p3)));
         assert!(cs.list_markers(0, p1).await.unwrap().is_empty() && cs.list_markers(0, p2).await.unwrap().is_empty());
+    }
+
+    /// The tri-state on the real kernel and the production mapping: only a 404 is "absent"; a definition HEAD that errored is unknown and
+    /// never reclaims a marker; red under `mut_unknown_reads_absent`.
+    #[test]
+    fn test_an_unanswered_definition_head_is_not_absent() {
+        let generic = || object_store::Error::Generic { store: "t", source: Box::new(std::io::Error::other("503")) };
+        let notfound = || object_store::Error::NotFound { path: "p".into(), source: Box::new(std::io::Error::other("404")) };
+        assert_eq!(definition_of(Err(generic())), Def::Unknown);
+        assert_eq!(definition_of(Err(notfound())), Def::Absent);
+        for token in [(0, 0), (1, 1), (u64::MAX, u64::MAX)] {
+            assert!(!gc_liveness::marker_reclaimable(None, Def::Unknown, token), "unknown is never gone");
+            assert!(!gc_liveness::marker_reclaimable(None, Def::Found, token));
+            assert!(gc_liveness::marker_reclaimable(None, Def::Absent, token));
+        }
+    }
+
+    /// A volume whose manifest is not published yet but whose definition exists: a 503 on the definition HEAD keeps its pack and marker,
+    /// and the pass counts the marker as blocked; with the store answering, the pack stays too (the definition is found); red under
+    /// `mut_unknown_reads_absent`.
+    #[tokio::test]
+    async fn test_a_failing_definition_head_keeps_the_pack_of_a_volume_with_no_manifest() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = faulty.clone();
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let mut state = new_gc_state_for_test();
+        let pack: PackId = 0x3636363636363636;
+        cs.stream_chunk_pack(0, pack, one_block_pack(6), 4096, &owner("vmnew", 1)).await.unwrap();
+        s3.put(&ObjectPath::from("test/exports/vmnew/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
+        faulty.fail_on_get("test/exports/vmnew/export.json");
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "a 503 on the definition HEAD is not 'the volume is gone'");
+        assert_eq!(report.markers_unknown(), 1, "the pass reports the marker it could not judge");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
+        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays");
     }
 
     /// A claim another collector left (crashed, slow) blocks no collector and is never removed by one; it retires the key for writers.
