@@ -1,0 +1,272 @@
+//! The object-store CONTRACT, as a pure state machine: what GlideFS may assume of the store, and nothing more.
+//!
+//! No I/O, no clock, no object_store types. A history of calls is acceptable exactly when some order of the calls (consistent with
+//! real time) is a run of [`State::step`] / [`State::applied_unobserved`], see `checker.rs`. The Verus kernels take these clauses
+//! as their axioms (`kernels/src/{manifest_publish,store_probe,snapshot_put,purge_tally,gc_liveness}.rs`); `docs/STORE_CONTRACT.md`
+//! is the table from clause to call site to kernel.
+//!
+//! The store is a map from key to object. An object is the payload of one write. Every write in a test carries a payload no other
+//! write carries (`Val`), so an ETag names one version, and E-s3-etag-content is checkable ([`EtagBook`]).
+//!
+//! # Clauses
+//!
+//! * **C1 create-only** (E-s3-cond): `Put{Create}` is applied iff the key is absent at its linearization point; on a present key it
+//!   answers `AlreadyExists` and changes nothing.
+//! * **C2 if-match** (E-s3-cond): `Put{IfMatch(e)}` is applied iff the key holds the version `e` names; otherwise (stale ETag, or an
+//!   absent key: object_store folds S3's 404 into `Precondition`) it answers `Precondition` and changes nothing.
+//! * **C3 atomic**: C1 and C2 are one step: no write lands between the condition's test and the write.
+//! * **C4 current reads** (E-s3-head-current): `Get`, `Head` and `GetRange` answer the object at their linearization point (read your
+//!   writes, monotonic reads), or `NotFound` if there is none.
+//! * **C5 etag names content** (E-s3-etag-content): one ETag names one version and one version has one ETag ([`EtagBook`]).
+//! * **C6 delete is idempotent**: `Delete` answers `Ok` whether or not the key was there (a backend that answers `NotFound` for an
+//!   absent key is also accepted: every call site accepts both).
+//! * **C7 delete-if-match**: `DeleteIfMatch(e)` removes the key iff it holds the version `e` names (`true`); an absent key is
+//!   `true` (404: gone); a present key at another version is `false` (412) and is left.
+//! * **C8 list**: one LIST page is an atomic snapshot of the keys under the prefix, in ascending byte order (strong consistency since
+//!   2020). A LIST that overlaps a write may see either side of it. Weaker, and all gc_liveness needs (the marker/claim handshake: "one
+//!   sees the other"): a key present throughout the call is in the answer.
+//! * **C9 ranged GET**: `GetRange` returns exactly the bytes `[start, end)` of the version it answers for.
+//! * **C10 ambiguous** (E-s3-lost): a call that ends in a transport error, a timeout, a 5xx or a reset ("ambiguous") may have been
+//!   applied or not, at any time after its call, even after the caller saw the error; a read that is ambiguous says nothing.
+//!   Further, with a retrying client between (object_store retries 5xx and 409; [`SpecCfg::lost_retry_rejects`]) a conditional write
+//!   answered `Precondition`/`AlreadyExists` may be the rejection of its OWN earlier landed attempt: it is then applied.
+//! * **C11 spurious conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write racing another
+//!   conditional write on the key; object_store reads it as `AlreadyExists`. The write is then not applied, whatever the key holds.
+//! * **C12 availability**: 503 SlowDown and timeouts BEFORE the store applied the call are the `Ambiguous` outcome with the call not
+//!   applied (indistinguishable to the caller); the store eventually answers (E-s3-available: liveness, not a safety clause).
+use std::collections::BTreeMap;
+
+/// A key, by index; its name is `base/{group}/{n}` (see `suite.rs`).
+pub type Key = u8;
+/// The payload of one write; unique in a run.
+pub type Val = u64;
+/// Bytes per object.
+pub const BODY_LEN: usize = 64;
+
+/// The bytes of version `v`.
+pub fn body(v: Val) -> Vec<u8> {
+    let mut b = Vec::with_capacity(BODY_LEN);
+    b.extend_from_slice(&v.to_le_bytes());
+    for i in 8..BODY_LEN {
+        b.push((v as u8).wrapping_add((i as u8).wrapping_mul(37)) ^ 0x5a);
+    }
+    b
+}
+
+/// The version a body is, or `None` for bytes no write produced.
+pub fn val_of_body(b: &[u8]) -> Option<Val> {
+    let v = Val::from_le_bytes(b.get(..8)?.try_into().ok()?);
+    (body(v) == b).then_some(v)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cond {
+    /// Unconditional PUT.
+    Overwrite,
+    /// `If-None-Match: *`.
+    Create,
+    /// `If-Match: etag`.
+    IfMatch(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    Put { key: Key, val: Val, cond: Cond },
+    Get { key: Key },
+    GetRange { key: Key, start: usize, end: usize },
+    Head { key: Key },
+    Delete { key: Key },
+    DeleteIfMatch { key: Key, etag: String },
+    /// Keys whose group is `group` (the prefix `base/{group}/`), or every key (`None`: the prefix `base/`).
+    List { group: Option<u8> },
+}
+
+/// What a call answered. `Ambiguous` (an error that does not say whether the call applied) is [`Outcome::Ambiguous`], not a reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    PutOk { etag: String },
+    AlreadyExists,
+    Precondition,
+    NotFound,
+    Got { val: Val, etag: String },
+    Range(Vec<u8>),
+    Head { etag: String },
+    Deleted,
+    CondDeleted(bool),
+    Listed(Vec<Key>),
+    /// The body the store returned is not any write's bytes.
+    Corrupt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Reply(Reply),
+    Ambiguous,
+}
+
+/// The ETags the history shows, and the versions they name (C5). Built from the whole history before the search: an ETag is a fact
+/// of the store, not of a point in the order.
+#[derive(Default, Clone, Debug)]
+pub struct EtagBook {
+    etag_of: BTreeMap<Val, String>,
+    val_of: BTreeMap<String, Val>,
+}
+
+impl EtagBook {
+    /// Record `etag` names `val`; `Err` names the C5 violation.
+    pub fn bind(&mut self, val: Val, etag: &str) -> Result<(), String> {
+        if let Some(e) = self.etag_of.get(&val)
+            && e != etag
+        {
+            return Err(format!("C5: version {val} has two ETags, {e} and {etag}"));
+        }
+        if let Some(v) = self.val_of.get(etag)
+            && *v != val
+        {
+            return Err(format!("C5: ETag {etag} names two versions, {v} and {val}"));
+        }
+        self.etag_of.insert(val, etag.to_string());
+        self.val_of.insert(etag.to_string(), val);
+        Ok(())
+    }
+    pub fn val_of(&self, e: &str) -> Option<Val> {
+        self.val_of.get(e).copied()
+    }
+    pub fn etag_of(&self, v: Val) -> Option<&String> {
+        self.etag_of.get(&v)
+    }
+}
+
+/// Does the object `o` carry ETag `e`? Yes/No when the history fixes it; `Maybe` when `o`'s ETag was never shown on its own (a HEAD of
+/// a write whose answer was lost) and `e` names no other version: then `e` may be it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tri {
+    Yes,
+    No,
+    Maybe,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Obj {
+    pub val: Val,
+    /// The ETag the history showed for this version, once it has.
+    pub etag: Option<String>,
+}
+
+impl Obj {
+    fn names(&self, book: &EtagBook, e: &str) -> Tri {
+        if let Some(x) = &self.etag {
+            return if x == e { Tri::Yes } else { Tri::No };
+        }
+        match (book.etag_of(self.val), book.val_of(e)) {
+            (Some(x), _) => if x == e { Tri::Yes } else { Tri::No },
+            (None, Some(_)) => Tri::No,
+            (None, None) => Tri::Maybe,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpecCfg {
+    /// C10, second half: a retrying client may see its own landed write rejected.
+    pub lost_retry_rejects: bool,
+    /// C11.
+    pub conflict_409: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct State {
+    pub objs: BTreeMap<Key, Obj>,
+}
+
+impl State {
+    pub fn with_vals(vals: &[(Key, Val)]) -> State {
+        State { objs: vals.iter().map(|(k, v)| (*k, Obj { val: *v, etag: None })).collect() }
+    }
+
+    /// Does the condition of a write hold now?
+    fn cond(&self, book: &EtagBook, key: Key, cond: &Cond) -> Tri {
+        match cond {
+            Cond::Overwrite => Tri::Yes,
+            Cond::Create => if self.objs.contains_key(&key) { Tri::No } else { Tri::Yes },
+            Cond::IfMatch(e) => self.objs.get(&key).map_or(Tri::No, |o| o.names(book, e)),
+        }
+    }
+
+    fn with(&self, key: Key, o: Option<Obj>) -> State {
+        let mut s = self.clone();
+        match o {
+            Some(o) => s.objs.insert(key, o),
+            None => s.objs.remove(&key),
+        };
+        s
+    }
+
+    /// The effect of a call whose answer was lost, if it landed (C10). Reads have none.
+    pub fn applied_unobserved(&self, book: &EtagBook, op: &Op) -> State {
+        match op {
+            Op::Put { key, val, cond } if self.cond(book, *key, cond) != Tri::No => self.with(*key, Some(Obj { val: *val, etag: None })),
+            Op::Delete { key } => self.with(*key, None),
+            Op::DeleteIfMatch { key, etag } if self.objs.get(key).is_none_or(|o| o.names(book, etag) != Tri::No) => self.with(*key, None),
+            _ => self.clone(),
+        }
+    }
+
+    /// An answer that shows `etag` for object `key`: the state that has bound it, or none if the object has another.
+    fn shows(&self, book: &EtagBook, key: Key, val: Option<Val>, etag: &str) -> Option<State> {
+        let o = self.objs.get(&key)?;
+        if val.is_some_and(|v| v != o.val) {
+            return None;
+        }
+        match o.names(book, etag) {
+            Tri::No => None,
+            Tri::Yes => Some(self.clone()),
+            Tri::Maybe => Some(self.with(key, Some(Obj { val: o.val, etag: Some(etag.to_string()) }))),
+        }
+    }
+
+    /// The states the contract allows after `op` answered `reply` from this state. Empty: the reply is not allowed here.
+    pub fn step(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, reply: &Reply) -> Vec<State> {
+        let cur = |k: &Key| self.objs.get(k);
+        match (op, reply) {
+            (Op::Put { key, val, cond }, Reply::PutOk { etag }) if self.cond(book, *key, cond) != Tri::No => {
+                vec![self.with(*key, Some(Obj { val: *val, etag: Some(etag.clone()) }))]
+            }
+            (Op::Put { key, cond, .. }, Reply::AlreadyExists) if *cond == Cond::Create => self.rejected(book, cfg, op, *key, cond),
+            (Op::Put { key, cond, .. }, Reply::Precondition) if matches!(cond, Cond::IfMatch(_)) => self.rejected(book, cfg, op, *key, cond),
+            (Op::Get { key }, Reply::Got { val, etag }) => self.shows(book, *key, Some(*val), etag).into_iter().collect(),
+            (Op::Head { key }, Reply::Head { etag }) => self.shows(book, *key, None, etag).into_iter().collect(),
+            (Op::GetRange { key, start, end }, Reply::Range(bytes)) if cur(key).is_some_and(|o| bytes[..] == body(o.val)[*start..*end]) => vec![self.clone()],
+            (Op::Get { key } | Op::Head { key } | Op::GetRange { key, .. }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
+            (Op::Delete { key }, Reply::Deleted) => vec![self.with(*key, None)],
+            (Op::Delete { key }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
+            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true)) if cur(key).is_none_or(|o| o.names(book, etag) != Tri::No) => vec![self.with(*key, None)],
+            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(false)) if cur(key).is_some_and(|o| o.names(book, etag) != Tri::Yes) => vec![self.clone()],
+            (Op::List { group }, Reply::Listed(keys)) if *keys == self.list(*group) => vec![self.clone()],
+            _ => vec![],
+        }
+    }
+
+    /// A conditional write answered with a rejection: not applied (its condition is false, or C11), or applied by the caller's own earlier attempt (C10).
+    fn rejected(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, key: Key, cond: &Cond) -> Vec<State> {
+        let c = self.cond(book, key, cond);
+        let mut out = vec![];
+        if c != Tri::Yes || cfg.conflict_409 {
+            out.push(self.clone());
+        }
+        if cfg.lost_retry_rejects && c != Tri::No {
+            out.push(self.applied_unobserved(book, op));
+        }
+        out
+    }
+
+    /// C8: the keys under the prefix, ascending.
+    pub fn list(&self, group: Option<u8>) -> Vec<Key> {
+        self.objs.keys().copied().filter(|k| group.is_none_or(|g| group_of(*k) == g)).collect()
+    }
+}
+
+/// Keys are numbered so a group is a contiguous run and key order is name order: group `k / 10`, name `k % 10`.
+pub fn group_of(k: Key) -> u8 {
+    k / 10
+}
