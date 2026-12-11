@@ -321,6 +321,24 @@ loom = ["dep:loom"]
 # infallible test toggles to verify the recovery paths.
 test-fault-injection = []
 
+# `head_kernel` mutants (kernels/Cargo.toml).
+mut_head_publish_admits_older_gen = ["glidefs-kernels/mut_head_publish_admits_older_gen"]
+mut_head_fence_ignores_lease = ["glidefs-kernels/mut_head_fence_ignores_lease"]
+mut_head_seize_admits_lower = ["glidefs-kernels/mut_head_seize_admits_lower"]
+mut_head_seize_admits_equal = ["glidefs-kernels/mut_head_seize_admits_equal"]
+mut_head_publish_past_window = ["glidefs-kernels/mut_head_publish_past_window"]
+mut_head_reserve_shrinks = ["glidefs-kernels/mut_head_reserve_shrinks"]
+mut_head_seize_keeps_window = ["glidefs-kernels/mut_head_seize_keeps_window"]
+mut_head_sleep_keeps_window = ["glidefs-kernels/mut_head_sleep_keeps_window"]
+mut_head_delete_unconditional = ["glidefs-kernels/mut_head_delete_unconditional"]
+mut_head_ignores_nonce = ["glidefs-kernels/mut_head_ignores_nonce"]
+mut_head_create_overwrites = ["glidefs-kernels/mut_head_create_overwrites"]
+mut_head_publish_while_asleep = ["glidefs-kernels/mut_head_publish_while_asleep"]
+mut_head_resolve_adopts_foreign = ["glidefs-kernels/mut_head_resolve_adopts_foreign"]
+mut_head_corrupt_head_serves = ["glidefs-kernels/mut_head_corrupt_head_serves"]
+mut_head_asleep_never_seized = ["glidefs-kernels/mut_head_asleep_never_seized"]
+mut_head_delete_refuses_corrupt = ["glidefs-kernels/mut_head_delete_refuses_corrupt"]
+
 [dependencies]
 glidefs-kernels = { path = "../kernels" }
 console-subscriber = { version = "0.5", optional = true }

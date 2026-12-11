@@ -525,6 +525,40 @@ mut_zc3_slot_wait_proceeds = []
 # The slot wait ignores its deadline (a sibling's hung fetch holds the write and its pin for as long as it hangs): `kernels/tests/backfill_slot_wait.rs`, glidefs `block::handler::tests::a_zc_write_held_past_the_slot_deadline_fails_eio` (needs `--features ublk,test-utils`); red in Verus on `slot_wait`.
 mut_zc4_slot_wait_ignores_deadline = []
 
+# `head_kernel` (the per-volume head register). Each is red in Verus on the named theorem and in `kernels/tests/head_kernel.rs`, calling the real kernel.
+# A write with an older gen and the head lease is the holder: Verus red on `head_kernel::thm_a_superseded_holder_is_refused` and `thm_a_superseded_holder_is_refused_forever`.
+mut_head_publish_admits_older_gen = []
+# The fence compares the gen only: the same theorems.
+mut_head_fence_ignores_lease = []
+# A seize at any gen replaces the head (the gen falls): Verus red on `head_kernel::thm_gen_published_and_reserved_never_decrease` and `thm_seize_closes_the_window`.
+mut_head_seize_admits_lower = []
+# A seize at the head's own gen is admitted: Verus red on `head_kernel::thm_seize_closes_the_window` (the gen rises strictly).
+mut_head_seize_admits_equal = []
+# A publish may name one pack past the window: Verus red on `head_kernel::thm_publish_names_only_the_holders_window` and `thm_the_window_is_ordered`.
+mut_head_publish_past_window = []
+# A reserve sets the window top from the published mark (it can fall): Verus red on `head_kernel::thm_gen_published_and_reserved_never_decrease`.
+mut_head_reserve_shrinks = []
+# A seize leaves the old holder's window open: Verus red on `head_kernel::thm_seize_closes_the_window`.
+mut_head_seize_keeps_window = []
+# A sleep leaves its window open past the packs it named: Verus red on `head_kernel::thm_sleep_closes_the_window`.
+mut_head_sleep_keeps_window = []
+# A delete removes whatever head the register holds: Verus red on `head_kernel::thm_delete_is_conditional_on_the_head_read`.
+mut_head_delete_unconditional = []
+# An event naming another incarnation acts on the head: Verus red on `head_kernel::thm_another_incarnation_refuses_the_old_nonce` and `thm_a_dead_nonce_stays_dead`.
+mut_head_ignores_nonce = []
+# A create over a head replaces it: Verus red on `head_kernel::thm_create_is_create_only`.
+mut_head_create_overwrites = []
+# A holder write is admitted on an asleep head: Verus red on `head_kernel::thm_an_asleep_head_is_frozen`.
+mut_head_publish_while_asleep = []
+# A re-read of the same incarnation is adopted as landed whatever it holds: Verus red on `head_kernel::thm_resolve_adopts_only_what_landed`.
+mut_head_resolve_adopts_foreign = []
+# A head with an inverted window serves writes: Verus red on `head_kernel::thm_a_corrupt_head_serves_nothing`.
+mut_head_corrupt_head_serves = []
+# Liveness: an asleep head refuses every seize: Verus red on `head_kernel::lemma_a_seize_cures_not_attached`.
+mut_head_asleep_never_seized = []
+# Liveness: a corrupt head refuses its delete: Verus red on `head_kernel::lemma_a_corrupt_head_is_deleted` and `lemma_the_whole_head_read_is_deleted`.
+mut_head_delete_refuses_corrupt = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"
