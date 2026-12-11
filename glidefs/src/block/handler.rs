@@ -1631,8 +1631,11 @@ impl BlockHandler {
         // this write. A handful absorbs even pathological flush churn; the cap
         // prevents an unbounded spin if something is wedged — we'd rather fail
         // the IO loudly (-EIO) than hang the queue.
-        const MAX_BACKFILL_RETRIES: usize = 16;
-        for attempt in 0..MAX_BACKFILL_RETRIES {
+        use glidefs_kernels::attempts::{bound, next_try, Next, Site};
+        // The bound is the kernel's (`attempts::Site::ZcBackfill`), and is a loud EIO at the end.
+        let mut raced = 0u32;
+        loop {
+            let attempt = raced;
             // Held (not failed) while the handoff gate is frozen or cut; see `cut_for_handoff` for the re-check under the rotation gate below.
             // Order: handoff gate first, then claims, so a frozen volume never takes a claim.
             self.gate.wait_admits().await;
@@ -1641,6 +1644,10 @@ impl BlockHandler {
             // Under the rotation gate just taken (see `cut_for_handoff`): a write the handoff gate refuses never reaches the kernel.
             if !self.gate.admits() {
                 drop(gate);
+                raced += 1;
+                if next_try(Site::ZcBackfill, raced, true) == Next::GiveUp {
+                    break;
+                }
                 continue;
             }
             match self.zc_promote_for_write_with(&gate, offset, length) {
@@ -1655,6 +1662,10 @@ impl BlockHandler {
                         attempt,
                         "ZC write: block evicted in backfill→gate gap; re-backfilling"
                     );
+                    raced += 1;
+                    if next_try(Site::ZcBackfill, raced, true) == Next::GiveUp {
+                        break;
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1663,7 +1674,7 @@ impl BlockHandler {
         tracing::error!(
             offset,
             length,
-            retries = MAX_BACKFILL_RETRIES,
+            retries = bound(Site::ZcBackfill),
             "ZC write: gave up after repeated flush-eviction races during backfill"
         );
         Err(CommandError::IoError)
