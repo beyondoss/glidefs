@@ -514,6 +514,21 @@ impl WriteCache<Active> {
         }
     }
 
+    /// [`Self::publish_live`] that also hands back the exact bytes it PUT, set before the PUT is made (one serialization): a caller that must
+    /// later tell whether the object in the store is its own (a failed fork's rollback, `object_owner::child_rollback`) compares with these.
+    /// `sent` stays empty when the manifest could not be serialized (nothing was PUT).
+    pub(crate) async fn publish_live_capturing(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        sent: &mut Vec<u8>,
+    ) -> Result<(), CacheError> {
+        match self.publish_live_as(content_store, volume_manifest, self.manifest_seen(), Some(sent)).await {
+            Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
+            other => other,
+        }
+    }
+
     /// [`Self::publish_live`] without the fence latch: a refusal comes back as the store's error and nothing is latched. The attach fence's
     /// seize uses it: a conflict there is answered by a reload and another try, not by fencing the writer.
     pub(crate) async fn publish_live_unlatched(
@@ -521,7 +536,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        self.publish_live_as(content_store, volume_manifest, self.manifest_seen()).await
+        self.publish_live_as(content_store, volume_manifest, self.manifest_seen(), None).await
     }
 
     /// [`Self::publish_live_unlatched`] replacing the version `seen` names rather than the one the cache holds: the attach fence's seize stamps
@@ -531,6 +546,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         seen: crate::block::content_store::ManifestSeen,
+        capture: Option<&mut Vec<u8>>,
     ) -> Result<(), CacheError> {
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
@@ -540,6 +556,9 @@ impl WriteCache<Active> {
             let vm = volume_manifest.read();
             (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids())
         };
+        if let Some(out) = capture {
+            out.clone_from(&bytes);
+        }
         let held = crate::block::fence::compose_token(
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),

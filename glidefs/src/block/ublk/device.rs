@@ -423,12 +423,19 @@ impl UblkDevice {
                                 == glidefs_kernels::ublk_ctrl_kernel::AddId::AnyId =>
                     {
                         tracing::warn!(export = %export_for_log, dev_id = preferred_dev_id, "ublk: the export's previous device id is taken; adding at any id");
-                        UBLK_ID_HINT_TAKEN.fetch_add(1, Ordering::Relaxed);
-                        build(glidefs_kernels::ublk_ctrl_kernel::ANY_ID)
+                        // The hint's `-EEXIST` stays in the error if the second add fails too; the counter counts only a hint that was
+                        // replaced by a device.
+                        let second = build(glidefs_kernels::ublk_ctrl_kernel::ANY_ID);
+                        match &second {
+                            Ok(_) => {
+                                UBLK_ID_HINT_TAKEN.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => tracing::warn!(export = %export_for_log, first = res, error = ?e, "ublk: the add at any id failed after the hint was taken"),
+                        }
+                        second.map_err(|e| anyhow::anyhow!("ublk ctrl build failed at any id: {e:?} (the add at id {preferred_dev_id} failed first: {res})"))
                     }
-                    other => other,
-                }
-                .map_err(|e| anyhow::anyhow!("ublk ctrl build failed: {e:?}"))?;
+                    other => other.map_err(|e| anyhow::anyhow!("ublk ctrl build failed: {e:?}")),
+                }?;
                 timings.ctrl_build_us = t.elapsed().as_micros();
 
                 let tgt_init = move |d: &mut UblkDev| {

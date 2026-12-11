@@ -21,6 +21,7 @@
 pub(crate) mod netlink;
 
 use crate::block::protocol::TRANSMISSION_FLAGS;
+use glidefs_kernels::attempts::{next_try, Next, Site};
 use crate::block::router::ExportRouter;
 use crate::block::server::handle_client_stream;
 use crate::task;
@@ -219,11 +220,12 @@ impl NbdDeviceManager {
         // Retry loop: kernel NBD device teardown is asynchronous — if we're
         // reclaiming a device that was just disconnected, the kernel may still
         // be releasing it (EBUSY). Retry a few times with a short delay.
-        const MAX_RETRIES: u32 = 10;
+        // The bound, and whether a failure is worth another try, are the kernel's (`attempts::Site::NbdConnect`).
         const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
         let mut dev_index = None;
-        for attempt in 0..MAX_RETRIES {
+        let mut failed = 0u32;
+        loop {
             let result = if let Some(index) = preferred_index {
                 if is_nbd_device_alive(index) {
                     // Try hot reload first: reconfigure existing device with
@@ -295,10 +297,11 @@ impl NbdDeviceManager {
                         || e.to_string().contains("Device or resource busy")
                         || e.to_string().contains("os error 22")
                         || e.to_string().contains("Invalid argument");
-                    if is_transient && attempt + 1 < MAX_RETRIES {
+                    failed += 1;
+                    if next_try(Site::NbdConnect, failed, is_transient) == Next::Again {
                         debug!(
                             export = %export_name,
-                            attempt,
+                            attempt = failed,
                             error = %e,
                             "nbd device not ready, retrying after {:?}",
                             RETRY_DELAY

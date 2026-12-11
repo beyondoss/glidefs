@@ -1,0 +1,206 @@
+//! How many times a loop tries before it gives up, and how long it waits between tries: pure over the count of failed tries, proven with
+//! Verus, called verbatim by every bounded retry in `glidefs` (the publish's rebase, the attach seize, the purge claim, the drain pass,
+//! the zero-copy backfill, the blob hold, the NBD connect, the ublk device-map write). Each loop used to carry its own literal (`for _ in 0..3`), so "gives up after
+//! N" was a comment; now the bound is one named [`Site`] and the verdict one function.
+//!
+//! `failed` is the number of tries that have failed so far, counting the one that just did. [`next_try`] says [`Next::Again`] only while
+//! `failed < bound(site)` and the failure is one a retry can cure (`retryable`); otherwise [`Next::GiveUp`], and the caller owes a visible
+//! error (every site returns `Err` or a metric-carrying `DrainIncomplete`, never `Ok`).
+//!
+//! * Safety [`lemma_a_site_never_tries_more_than_its_bound`]: a loop that retries only on `Again` makes at most `bound(site)` tries.
+//! * Liveness (ranking `bound - failed`) [`lemma_a_failing_loop_gives_up_after_exactly_its_bound`]: a loop whose every try fails and is
+//!   retryable gives up after exactly `bound(site)` tries, so none spins: the loop ends under no fairness axiom, only its own count.
+//!   [`lemma_a_permanent_failure_gives_up_at_once`] is the other end: a failure no retry cures never costs a second try.
+//! * [`backoff_after`]: the wait after a failed drain pass doubles from [`BACKOFF_START_MS`] and never exceeds [`BACKOFF_CAP_MS`];
+//!   [`lemma_a_drain_waits_under_eight_and_a_half_minutes`] bounds the whole drain (the router's "about eight minutes").
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red; the glidefs tests in `attempts_sites` and the kernel's
+//! `tests/attempts.rs` must fail too): `mut_attempts_off_by_one` (one try too many), `mut_attempts_unbounded` (never gives up),
+//! `mut_attempts_retries_permanent` (a failure no retry cures is retried), `mut_backoff_uncapped` (the wait keeps doubling).
+
+use vstd::prelude::*;
+
+verus! {
+
+/// A bounded retry loop in `glidefs`. The bound of each is [`bound`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Site {
+    /// `ContentStore::publish_manifest`: rebases onto the writer's own newer version, then `ManifestRaced`.
+    ManifestRebase,
+    /// `ExportRouter::attach_export`'s seize: a concurrent attach moved the manifest under the CAS; then `HolderUnreadable`.
+    AttachSeize,
+    /// `ExportRouter::admit_mutation`'s purge claim: the record moved under the claim; then `HolderUnreadable`.
+    AdmitClaim,
+    /// A drain pass loop (`drain_cache`, `drain_until_clean`): passes that left blocks dirty; then `DrainIncomplete`.
+    DrainPass,
+    /// `Handler::zc_prepare_write`: a flush eviction raced the backfill; then `EIO`.
+    ZcBackfill,
+    /// `blob_pool::hold_blob`: a collector's claim stood on the blob; then an error.
+    HoldBlob,
+    /// `NbdServer::serve_client`'s netlink connect: the kernel still releases the device (EBUSY); then the error.
+    NbdConnect,
+    /// `ublk::device_map` writer: a write of `ublk_devices.json` that failed (full or unwritable cache dir); then every waiting flush gets the error.
+    DeviceMapWrite,
+}
+
+pub open spec fn bound_spec(s: Site) -> u32 {
+    match s {
+        Site::ManifestRebase => 3,
+        Site::AttachSeize => 3,
+        Site::AdmitClaim => 5,
+        Site::DrainPass => 100,
+        Site::ZcBackfill => 16,
+        Site::HoldBlob => 5,
+        Site::NbdConnect => 10,
+        Site::DeviceMapWrite => 8,
+    }
+}
+
+/// The number of tries a site makes at most (every site makes at least one).
+pub fn bound(s: Site) -> (n: u32)
+    ensures
+        n == bound_spec(s),
+        n >= 1,
+{
+    match s {
+        Site::ManifestRebase => 3,
+        Site::AttachSeize => 3,
+        Site::AdmitClaim => 5,
+        Site::DrainPass => 100,
+        Site::ZcBackfill => 16,
+        Site::HoldBlob => 5,
+        Site::NbdConnect => 10,
+        Site::DeviceMapWrite => 8,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Try again.
+    Again,
+    /// Stop and report: the caller returns its error.
+    GiveUp,
+}
+
+#[cfg(not(any(feature = "mut_attempts_off_by_one", feature = "mut_attempts_unbounded", feature = "mut_attempts_retries_permanent")))]
+pub open spec fn next_spec(s: Site, failed: u32, retryable: bool) -> Next {
+    if retryable && failed < bound_spec(s) { Next::Again } else { Next::GiveUp }
+}
+
+/// Mutations: one try too many; never gives up; retries a failure no retry cures.
+#[cfg(any(feature = "mut_attempts_off_by_one", feature = "mut_attempts_unbounded", feature = "mut_attempts_retries_permanent"))]
+pub open spec fn next_spec(s: Site, failed: u32, retryable: bool) -> Next {
+    if cfg!(feature = "mut_attempts_unbounded") {
+        Next::Again
+    } else if cfg!(feature = "mut_attempts_off_by_one") {
+        if retryable && failed <= bound_spec(s) { Next::Again } else { Next::GiveUp }
+    } else {
+        if failed < bound_spec(s) { Next::Again } else { Next::GiveUp }
+    }
+}
+
+/// The verdict after a failed try (`failed` counts it).
+pub fn next_try(s: Site, failed: u32, retryable: bool) -> (r: Next)
+    ensures
+        r == next_spec(s, failed, retryable),
+{
+    #[cfg(not(any(feature = "mut_attempts_off_by_one", feature = "mut_attempts_unbounded", feature = "mut_attempts_retries_permanent")))]
+    {
+        if retryable && failed < bound(s) { Next::Again } else { Next::GiveUp }
+    }
+    #[cfg(feature = "mut_attempts_unbounded")]
+    {
+        Next::Again
+    }
+    #[cfg(feature = "mut_attempts_off_by_one")]
+    {
+        if retryable && failed <= bound(s) { Next::Again } else { Next::GiveUp }
+    }
+    #[cfg(feature = "mut_attempts_retries_permanent")]
+    {
+        if failed < bound(s) { Next::Again } else { Next::GiveUp }
+    }
+}
+
+/// The tries a loop makes from `failed` failures on, when every try fails with a retryable failure: it makes one, which fails, and goes on
+/// only on `Again`. Ranking: `bound - failed`.
+pub open spec fn tries_from(s: Site, failed: u32) -> nat
+    decreases bound_spec(s) - failed,
+    when failed < bound_spec(s)
+{
+    if next_spec(s, (failed + 1) as u32, true) is Again { 1 + tries_from(s, (failed + 1) as u32) } else { 1 }
+}
+
+/// Liveness: a loop whose every try fails and is retryable gives up after exactly `bound(site)` tries.
+pub proof fn lemma_a_failing_loop_gives_up_after_exactly_its_bound(s: Site, failed: u32)
+    requires
+        failed < bound_spec(s),
+    ensures
+        tries_from(s, failed) == bound_spec(s) - failed,
+    decreases bound_spec(s) - failed,
+{
+    if next_spec(s, (failed + 1) as u32, true) is Again {
+        lemma_a_failing_loop_gives_up_after_exactly_its_bound(s, (failed + 1) as u32);
+    }
+}
+
+/// Safety: no loop retries past its bound: from `failed >= bound` the verdict is `GiveUp` whatever the failure.
+pub proof fn lemma_a_site_never_tries_more_than_its_bound(s: Site, failed: u32, retryable: bool)
+    requires
+        failed >= bound_spec(s),
+    ensures
+        next_spec(s, failed, retryable) is GiveUp,
+{
+}
+
+/// A failure no retry cures costs no second try.
+pub proof fn lemma_a_permanent_failure_gives_up_at_once(s: Site, failed: u32)
+    ensures
+        next_spec(s, failed, false) is GiveUp,
+{
+}
+
+/// The first wait after a failed drain pass, and what a passing pass resets to.
+pub const BACKOFF_START_MS: u64 = 100;
+/// The longest wait between two drain passes.
+pub const BACKOFF_CAP_MS: u64 = 5000;
+
+#[cfg(not(feature = "mut_backoff_uncapped"))]
+pub open spec fn backoff_spec(prev: u64) -> u64 {
+    if prev >= BACKOFF_CAP_MS / 2 { BACKOFF_CAP_MS } else { (prev * 2) as u64 }
+}
+
+/// Mutation: the wait doubles without a cap.
+#[cfg(feature = "mut_backoff_uncapped")]
+pub open spec fn backoff_spec(prev: u64) -> u64 {
+    if prev >= 0x4000_0000_0000_0000u64 { prev } else { (prev * 2) as u64 }
+}
+
+/// The wait after a failed drain pass that waited `prev_ms`: doubled, at most [`BACKOFF_CAP_MS`], never shorter than `prev_ms` below the cap.
+pub fn backoff_after(prev_ms: u64) -> (r: u64)
+    requires
+        prev_ms <= BACKOFF_CAP_MS,
+    ensures
+        r == backoff_spec(prev_ms),
+        r <= BACKOFF_CAP_MS,
+        r >= prev_ms,
+        prev_ms >= 1 ==> r >= 1,
+{
+    #[cfg(not(feature = "mut_backoff_uncapped"))]
+    {
+        if prev_ms >= BACKOFF_CAP_MS / 2 { BACKOFF_CAP_MS } else { prev_ms * 2 }
+    }
+    #[cfg(feature = "mut_backoff_uncapped")]
+    {
+        if prev_ms >= 0x4000_0000_0000_0000u64 { prev_ms } else { prev_ms * 2 }
+    }
+}
+
+/// The drain's whole wait is under the cap times its passes: 100 passes at 5 s is 500 s, under the 510 s the router's comment promises.
+pub proof fn lemma_a_drain_waits_under_eight_and_a_half_minutes()
+    ensures
+        bound_spec(Site::DrainPass) as int * BACKOFF_CAP_MS as int <= 510_000,
+{
+}
+
+} // verus!

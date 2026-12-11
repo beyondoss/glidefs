@@ -11,6 +11,19 @@ name = "glidefs_kernels"
 [features]
 default = []
 
+# mut_attempts_off_by_one: see kernels/src/attempts.rs
+mut_attempts_off_by_one = []
+# mut_attempts_unbounded: see kernels/src/attempts.rs
+mut_attempts_unbounded = []
+# mut_attempts_retries_permanent: see kernels/src/attempts.rs
+mut_attempts_retries_permanent = []
+# mut_backoff_uncapped: see kernels/src/attempts.rs
+mut_backoff_uncapped = []
+# mut_marker_released_unnamed: see kernels/src/marker_release.rs
+mut_marker_released_unnamed = []
+# mut_marker_retired_unconfirmed: see kernels/src/marker_release.rs
+mut_marker_retired_unconfirmed = []
+
 # manifest_publish: today's put_manifest(None) overwrites an absent object (glidefs `ContentStore::publish_manifest` tests `a_first_put_never_replaces_an_object`).
 mut_m1_today = []
 # A backend that returns no ETag is overwritten, not refused: `a_publish_over_an_object_with_no_etag_is_refused`.
@@ -175,6 +188,8 @@ mut_delete_ignores_marker = []
 mut_delete_without_claim = []
 # No marker is ever reclaimable: a dead holder's marker stays for ever (the leak).
 mut_marker_never_reclaimed = []
+# A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
+mut_unknown_reads_absent = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
@@ -188,6 +203,16 @@ mut_index_skips_listed = []
 mut_index_off_by_one = []
 # A purge deletes the manifest before the entry (the old order): Verus red on `purge_index::thm_a_purge_cut_short_is_found_again`; glidefs `a_purge_deletes_a_snapshots_index_entry_before_its_manifest`.
 mut_purge_manifest_first = []
+# object_owner: a failed fork deletes the manifest another writer holds at the child's name: glidefs `a_fork_whose_publish_errored_never_deletes_another_writers_manifest`.
+mut_rollback_deletes_other = []
+# object_owner: a failed fork keeps the child manifest it wrote (the GC root that pins its packs): glidefs `a_fork_that_fails_after_its_put_leaves_no_manifest`.
+mut_rollback_keeps_sent = []
+# object_owner: a rollback whose re-read failed is a quiet success: glidefs `a_fork_rollback_that_cannot_read_the_child_reports_it`.
+mut_rollback_forgives_unread = []
+# object_owner: a marker whose delete failed is forgotten: glidefs `a_marker_whose_delete_failed_is_deleted_by_the_next_publish`.
+mut_marker_forgets_failed = []
+# object_owner: a purge of a name with no definition does not look for the manifest a failed create left: glidefs `a_purge_of_a_name_with_no_definition_removes_the_manifest_a_failed_create_left`.
+mut_orphan_purge_skips_pool = []
 # The collector's sweep of orphaned snapshot index entries (`purge_index::sweep_orphan`): deletes a live entry / deletes on an unreadable manifest / deletes a fresh entry: Verus red; kernels `purge_index.rs` si1 and glidefs `cli::gc` tests.
 mut_sweep_ignores_manifest = []
 mut_sweep_deletes_unknown = []
@@ -263,6 +288,9 @@ mut_dv4_today = []
 # device_map_kernel: a change is covered before it is written / the writer stops with a change unwritten: glidefs `ublk::device_map::tests`.
 mut_flush_unwritten = []
 mut_writer_stops_early = []
+# device_map_kernel: a failed write is marked written / a file that does not parse is taken for no file: glidefs `ublk::device_map::tests`, `ublk::tests`.
+mut_failed_write_marked_written = []
+mut_corrupt_is_fresh = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
@@ -457,5 +485,3 @@ verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
-
-
