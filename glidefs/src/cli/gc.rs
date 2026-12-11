@@ -181,6 +181,12 @@ struct GcStats {
     manifest_errors: usize,
     /// Markers whose volume's definition the store did not answer for (a HEAD error that is not a 404): they block, the pass is blocked on them.
     markers_unknown: usize,
+    /// Packs blocked because their marker listing errored (kept, retried next pass).
+    markers_unreadable: usize,
+    /// Dead markers whose delete failed (they stay, retried next pass).
+    markers_undeleted: usize,
+    /// Own claims that could not be written (the pass releases instead of deleting).
+    claims_failed: usize,
     live_packs: usize,
     known_packs: usize,
     dead_found: usize,
@@ -208,6 +214,9 @@ impl GcStats {
         self.manifests_scanned += other.manifests_scanned;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
+        self.markers_unreadable += other.markers_unreadable;
+        self.markers_undeleted += other.markers_undeleted;
+        self.claims_failed += other.claims_failed;
         self.live_packs += other.live_packs;
         self.known_packs += other.known_packs;
         self.dead_found += other.dead_found;
@@ -311,6 +320,9 @@ pub async fn run_gc(
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
+    println!("Markers unreadable:      {}", stats.markers_unreadable);
+    println!("Markers undeleted:       {}", stats.markers_undeleted);
+    println!("Claims failed:           {}", stats.claims_failed);
     println!("Live packs:              {}", stats.live_packs);
     println!("Snapshots checked:       {}", stats.snapshots_checked);
     println!("Known packs:             {}", stats.known_packs);
@@ -612,7 +624,14 @@ async fn reconcile_layers(
             // the layer after our first read has its marker down (and lists the claims after it); one that wrote its descriptor and
             // removed its marker before our listing is seen by the second read (`gc_liveness::delete_decision`, the pack path's own).
             let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest, token));
-            let own_claim = object_store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await.is_ok();
+            let own_claim = match object_store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await {
+                Ok(_) => true,
+                Err(e) => {
+                    stats.claims_failed += 1;
+                    warn!(layer = %digest, error = %e, "failed to claim a layer");
+                    false
+                }
+            };
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
@@ -1012,7 +1031,14 @@ async fn reconcile_oci_blobs(
     let mut claimed: Vec<(String, bool, bool)> = Vec::new();
     for hex in to_claim {
         let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
-        let own_claim = store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await.is_ok();
+        let own_claim = match store.put(&claim_path, object_store::PutPayload::from(token.to_string())).await {
+            Ok(_) => true,
+            Err(e) => {
+                stats.claims_failed += 1;
+                warn!(blob = %hex, error = %e, "failed to claim an oci blob");
+                false
+            }
+        };
         let prefix = ObjectPath::from(format!("{oci_base}/pending/{hex}"));
         let blocking = store.list(Some(&prefix)).next().await.is_some();
         claimed.push((hex, own_claim, blocking));
@@ -1108,7 +1134,11 @@ async fn reconcile_chunk_packs(
         let blocked = if marked_packs.contains(&(chunk_idx, pack_id)) && !listed.in_manifest && !listed.in_snapshot {
             match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
                 Ok((blocking, _)) => blocking,
-                Err(_) => true,
+                Err(e) => {
+                    stats.markers_unreadable += 1;
+                    warn!(chunk_idx, pack_id, error = %e, "pack kept: its markers could not be listed or judged");
+                    true
+                }
             }
         } else {
             marked_packs.contains(&(chunk_idx, pack_id))
@@ -1166,11 +1196,18 @@ async fn reconcile_chunk_packs(
         let blocking = match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
             Ok((blocking, reclaim)) => {
                 for key in reclaim {
-                    let _ = content_store.delete_marker(&key).await;
+                    if let Err(e) = content_store.delete_marker(&key).await {
+                        stats.markers_undeleted += 1;
+                        warn!(chunk_idx, pack_id, marker = %key, error = %e, "failed to delete a dead marker");
+                    }
                 }
                 blocking
             }
-            Err(_) => true,
+            Err(e) => {
+                stats.markers_unreadable += 1;
+                warn!(chunk_idx, pack_id, error = %e, "pack kept: its markers could not be listed or judged");
+                true
+            }
         };
         claimed.push(((chunk_idx, pack_id), own_claim, blocking));
     }
@@ -1544,6 +1581,10 @@ impl GcTestReport {
     }
     pub fn known_packs(&self) -> usize {
         self.stats.known_packs
+    }
+    /// Packs kept because their marker listing errored.
+    pub fn markers_unreadable(&self) -> usize {
+        self.stats.markers_unreadable
     }
     /// Markers kept because their volume's definition could not be read (not a 404).
     pub fn markers_unknown(&self) -> usize {
@@ -2746,6 +2787,22 @@ mod tests {
         assert_eq!(report.markers_unknown(), 1, "the pass reports the marker it could not judge");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays");
+    }
+
+    /// A pack whose marker cannot be judged (the holder's manifest GET fails) is kept, and the pass counts it; red if the error reads as "no marker".
+    #[tokio::test]
+    async fn test_a_marker_that_cannot_be_judged_keeps_the_pack_and_shows_in_the_count() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = faulty.clone();
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let mut state = new_gc_state_for_test();
+        let pack: PackId = 0x3737373737373737;
+        cs.stream_chunk_pack(0, pack, one_block_pack(7), 4096, &owner("vmnew", 1)).await.unwrap();
+        faulty.fail_on_get(&format!("test/exports/vm1/{}", crate::block::manifest::manifest_s3_key("vmnew")));
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0, "an unjudgeable marker blocks the delete");
+        assert!(report.markers_unreadable() >= 1, "the pass counts the pack it kept for that");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
     }
 
     /// A claim another collector left (crashed, slow) blocks no collector and is never removed by one; it retires the key for writers.
