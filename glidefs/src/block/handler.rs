@@ -1680,6 +1680,11 @@ impl BlockHandler {
                     // A flush evicted a block before the pin was seen (or a stranded block has no flushing file). Drop the gate (so
                     // rotation can proceed) and re-backfill; the block is now present and pinned.
                     drop(gate);
+                    {
+                        let bs = self.cache.block_size() as u64;
+                        let states: Vec<String> = (offset / bs..=(offset + length.max(1) - 1) / bs).map(|b| format!("{b}:{:?}", self.cache.block_state(b as usize))).collect();
+                        tracing::error!(offset, length, attempt, ?states, "DIAG ZC write: promote refused (BlockEvicted)");
+                    }
                     tracing::debug!(offset, length, attempt, "ZC write: block evicted in backfill→gate gap; re-backfilling");
                     evicted += 1;
                     if zc_evicted_next(evicted, blocks) == Next::GiveUp {
