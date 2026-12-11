@@ -28,7 +28,7 @@ The harness owns every ublk device on the host while it runs (`ublk_cleanup --fi
 or the journal (a faulted request leaves no mark, so the crash states stay exact); replay always uses a clean store. The oracle is unchanged:
 glidefs may be slow under 503s, never wrong.
 
-**Nightly.** `.github/workflows/crash-replay.yml` runs it every night on a GitHub runner (clean, and `--s3-fault-rate 0.02`), fails the job on
+**Nightly.** `.github/workflows/crash-replay.yml` runs it every night on a GitHub runner (clean, and `--s3-fault-rate 0.1`), fails the job on
 any FAIL or RECOVERY_FAIL, and fails (never skips) when `dm_log_writes` or `ublk_drv` is missing or fewer than ten scenario rows printed.
 
 ## How it works

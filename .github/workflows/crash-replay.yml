@@ -30,7 +30,7 @@ jobs:
           - s3: clean
             fault_rate: "0"
           - s3: s3-503
-            fault_rate: "0.02"
+            fault_rate: "0.1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -80,7 +80,10 @@ jobs:
           name: crash-replay-${{ matrix.s3 }}
           path: |
             ${{ runner.temp }}/cr-out/**/summary.json
+            ${{ runner.temp }}/cr-out/**/results.jsonl
             ${{ runner.temp }}/cr-out/**/fail-*.json
+            ${{ runner.temp }}/cr-out/**/glidefs-replay-*.log
+            ${{ runner.temp }}/cr-out/**/glidefs-record.log
             ${{ runner.temp }}/run.log
       - name: Kernel logs (on failure)
         if: failure()
