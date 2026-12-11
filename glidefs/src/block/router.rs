@@ -1935,15 +1935,11 @@ impl ExportRouter {
     /// is reported. A rollback that cannot finish is `ForkRollbackFailed` (logged, counted), never the bare `cause`: the manifest may remain.
     /// **Idempotent**: a child already gone is `cause` itself.
     ///
-    /// **The read and the delete are not one atomic step.** `object_store` 0.12's `delete(&Path)` takes no `If-Match` (S3's `DeleteObject`
-    /// accepts one, the crate does not expose it; checked in `object_store-0.12.5/src/lib.rs`, whose only conditions are on GET and PUT), so
-    /// the delete cannot be made conditional on the etag the read returned. The window is exact: between the read (bytes == sent) and the
-    /// delete, a second create of the SAME name from the SAME source version PUTs create-only (refused: ours stands), re-reads bytes equal to its
-    /// own (`manifest_publish::on_conflict` -> `Adopt`: a fork of one source version serializes byte-identically), and goes on to save its
-    /// definition; our delete then removes the manifest it adopted. Nothing else can write the name in that window: the name has no
-    /// definition (it is saved after `create_export`), so no attach, flush or purge holds it, and a different source or size gives different
-    /// bytes, which the first PUT refuses. Not closed here: two concurrent byte-identical creates of one name where one fails after its PUT
-    /// landed. The orchestrator places a name on one node and creates it once; a per-name creation guard would close the in-process case.
+    /// **The read and the delete are two requests**, and `object_store` 0.12's `delete(&Path)` takes no `If-Match` (S3's `DeleteObject` does,
+    /// the crate does not expose it), so the delete is not tied to the etag read. Nothing can sit in that window: every create stamps its
+    /// manifest with a random 128-bit `writer` nonce (`VolumeManifest::writer`), so another creator's PUT is never byte-identical to
+    /// `sent`, a refused create-only PUT reads as `Other` (kept), and a name with no definition is held by no attach, flush or purge.
+    /// (`two_creators_of_one_name_never_delete_each_others_manifest`.)
     async fn rollback_fork_child(&self, content_store: &ContentStore, name: &str, sent: &[u8], cause: RouterError) -> RouterError {
         use glidefs_kernels::object_owner::{ChildRead, Rollback, child_rollback};
         let read = match content_store.get_manifest(name).await {
@@ -2189,6 +2185,10 @@ impl ExportRouter {
             if manifest_name != name {
                 vm.generation = 0;
                 vm.lease_revision = 0;
+                // A nonce no other creator of this name shares: two forks of one source version otherwise PUT byte-identical manifests,
+                // and the create-only PUT one of them loses would read as its own bytes (`manifest_publish::on_conflict` `Adopt`), which
+                // the winner's failed rollback could then delete (`rollback_fork_child`).
+                vm.writer = if cfg!(feature = "mut_fork_no_writer_nonce") { 0 } else { rand::random::<u128>().max(1) };
             }
 
             // Store the volume manifest for this export
@@ -8681,6 +8681,27 @@ mod tests {
         let mut expected = before.clone();
         expected.insert("test/exports/src/manifests/child".to_string());
         assert_eq!(store.keys().await, expected);
+    }
+
+    /// Two creators of one name from one source version PUT manifests that differ in their `writer` nonce, never byte-identical ones: the loser's
+    /// create-only PUT is refused and its rollback reads the winner's manifest as another writer's and keeps it. (Without the nonce the loser
+    /// reads the winner's bytes as its own, `Adopt`s them, and a later failure of either deletes the volume the other holds.)
+    #[tokio::test]
+    async fn two_creators_of_one_name_never_delete_each_others_manifest() {
+        let temp = TempDir::new().unwrap();
+        let (winner, store, _before) = fork_fault_setup(&temp).await;
+        let temp2 = TempDir::new().unwrap();
+        let loser = create_test_router_on(&temp2, store.clone()).await;
+        let child = Path::from("test/exports/src/manifests/child");
+
+        winner.create_export(fork_child_config(), false, Some("src"), None).await.expect("the winner creates the child");
+        let held = store.inner.get(&child).await.unwrap().bytes().await.unwrap();
+
+        let refused = loser.create_export(fork_child_config(), false, Some("src"), None).await;
+        assert!(refused.is_err(), "the second creator of the name is refused, never adopted onto the winner's manifest: {refused:?}");
+        let after = store.inner.get(&child).await.expect("the loser's rollback deleted the winner's manifest").bytes().await.unwrap();
+        assert_eq!(after, held, "the winner's manifest changed");
+        assert_eq!(loser.fork_rollback_failures(), 0);
     }
 
     /// A create that failed before it saved a definition leaves a manifest in its own pool (a blank volume's pool is its name). A purge of
