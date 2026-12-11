@@ -17,7 +17,10 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_rollback_deletes_other` (deletes a name another writer
 //! holds), `mut_rollback_keeps_sent` (the leak), `mut_rollback_forgives_unread` (a failed read is a quiet `Keep`),
-//! `mut_marker_forgets_failed` (a failed delete drops the marker).
+//! `mut_marker_forgets_failed` (a failed delete drops the marker), `mut_orphan_purge_skips_pool` (a purge of a name with no definition does not
+//! look for the manifest a failed create left).
+//! * [`orphan_purge`]: a purge of a name with no definition reads the pool a blank create uses (the name): [`thm_a_purge_never_forgives_an_unread_pool`],
+//!   liveness [`thm_a_manifest_with_no_definition_is_swept`].
 
 use vstd::prelude::*;
 
@@ -171,6 +174,75 @@ pub proof fn thm_a_marker_is_released_only_when_gone(d: MarkerDelete)
 pub proof fn thm_a_marker_that_is_gone_is_released(d: MarkerDelete)
     ensures
         d == MarkerDelete::Gone ==> marker_spec(d) == MarkerFate::Released,
+{
+}
+
+/// What the pool a blank create uses (the name) holds, for a purge of a name with no definition.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum OrphanRead {
+    /// A manifest stands there: a create that failed before it saved a definition left it.
+    Manifest,
+    /// The store answered: no manifest.
+    Nothing,
+    /// The read failed: nothing is known.
+    Unreadable,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum OrphanPurge {
+    /// Admit the purge against that manifest's token and sweep the pool (the manifest and its snapshots go).
+    SweepPool,
+    /// Nothing to sweep: only the index entries keyed by name.
+    IndexOnly,
+    /// Nothing is known: the purge fails (503), never "nothing there".
+    Refuse,
+}
+
+#[cfg(not(feature = "mut_orphan_purge_skips_pool"))]
+pub open spec fn orphan_spec(r: OrphanRead) -> OrphanPurge {
+    match r {
+        OrphanRead::Manifest => OrphanPurge::SweepPool,
+        OrphanRead::Nothing => OrphanPurge::IndexOnly,
+        OrphanRead::Unreadable => OrphanPurge::Refuse,
+    }
+}
+
+/// Mutation (today's purge): a manifest with no definition is not looked for, so it stays and pins its packs.
+#[cfg(feature = "mut_orphan_purge_skips_pool")]
+pub open spec fn orphan_spec(r: OrphanRead) -> OrphanPurge {
+    match r {
+        OrphanRead::Manifest => OrphanPurge::IndexOnly,
+        OrphanRead::Nothing => OrphanPurge::IndexOnly,
+        OrphanRead::Unreadable => OrphanPurge::Refuse,
+    }
+}
+
+/// What a purge of a name with no definition does with the pool a blank create uses.
+pub fn orphan_purge(r: OrphanRead) -> (out: OrphanPurge)
+    ensures
+        out == orphan_spec(r),
+{
+    match r {
+        OrphanRead::Manifest => {
+            if cfg!(feature = "mut_orphan_purge_skips_pool") { OrphanPurge::IndexOnly } else { OrphanPurge::SweepPool }
+        },
+        OrphanRead::Nothing => OrphanPurge::IndexOnly,
+        OrphanRead::Unreadable => OrphanPurge::Refuse,
+    }
+}
+
+/// An unreadable pool is refused, never read as "nothing there".
+pub proof fn thm_a_purge_never_forgives_an_unread_pool(r: OrphanRead)
+    ensures
+        r == OrphanRead::Unreadable ==> orphan_spec(r) == OrphanPurge::Refuse,
+{
+}
+
+/// Liveness partner: a manifest that stands is swept, so a failed create's manifest ends with a purge of its name.
+pub proof fn thm_a_manifest_with_no_definition_is_swept(r: OrphanRead)
+    ensures
+        r == OrphanRead::Manifest ==> orphan_spec(r) == OrphanPurge::SweepPool,
+        orphan_spec(r) == OrphanPurge::SweepPool ==> r == OrphanRead::Manifest,
 {
 }
 

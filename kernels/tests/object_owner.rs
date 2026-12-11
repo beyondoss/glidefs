@@ -1,4 +1,4 @@
-use glidefs_kernels::object_owner::{child_rollback, marker_fate, ChildRead, MarkerDelete, MarkerFate, Rollback};
+use glidefs_kernels::object_owner::{child_rollback, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
 
 #[test]
 fn oo1_a_rollback_deletes_only_the_bytes_the_fork_sent() {
@@ -16,4 +16,11 @@ fn oo2_a_child_that_cannot_be_read_is_reported_not_forgiven() {
 fn oo3_a_marker_leaves_the_list_only_when_the_store_confirmed_it_gone() {
     assert_eq!(marker_fate(MarkerDelete::Gone), MarkerFate::Released);
     assert_eq!(marker_fate(MarkerDelete::Failed), MarkerFate::Owed, "a failed delete is owed again, not forgotten");
+}
+
+#[test]
+fn oo4_a_purge_of_a_name_with_no_definition_sweeps_the_manifest_a_failed_create_left() {
+    assert_eq!(orphan_purge(OrphanRead::Manifest), OrphanPurge::SweepPool, "a manifest with no definition is a GC root: it goes");
+    assert_eq!(orphan_purge(OrphanRead::Nothing), OrphanPurge::IndexOnly);
+    assert_eq!(orphan_purge(OrphanRead::Unreadable), OrphanPurge::Refuse, "an unreadable pool is never 'nothing there'");
 }

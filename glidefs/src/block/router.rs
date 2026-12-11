@@ -1934,6 +1934,16 @@ impl ExportRouter {
     /// the fork's and goes, a create-only PUT that was refused leaves another writer's volume at the name and it stays, a read that failed
     /// is reported. A rollback that cannot finish is `ForkRollbackFailed` (logged, counted), never the bare `cause`: the manifest may remain.
     /// **Idempotent**: a child already gone is `cause` itself.
+    ///
+    /// **The read and the delete are not one atomic step.** `object_store` 0.12's `delete(&Path)` takes no `If-Match` (S3's `DeleteObject`
+    /// accepts one, the crate does not expose it; checked in `object_store-0.12.5/src/lib.rs`, whose only conditions are on GET and PUT), so
+    /// the delete cannot be made conditional on the etag the read returned. The window is exact: between the read (bytes == sent) and the
+    /// delete, a second create of the SAME name from the SAME source version PUTs create-only (refused: ours stands), re-reads bytes equal to its
+    /// own (`manifest_publish::on_conflict` -> `Adopt`: a fork of one source version serializes byte-identically), and goes on to save its
+    /// definition; our delete then removes the manifest it adopted. Nothing else can write the name in that window: the name has no
+    /// definition (it is saved after `create_export`), so no attach, flush or purge holds it, and a different source or size gives different
+    /// bytes, which the first PUT refuses. Not closed here: two concurrent byte-identical creates of one name where one fails after its PUT
+    /// landed. The orchestrator places a name on one node and creates it once; a per-name creation guard would close the in-process case.
     async fn rollback_fork_child(&self, content_store: &ContentStore, name: &str, sent: &[u8], cause: RouterError) -> RouterError {
         use glidefs_kernels::object_owner::{ChildRead, Rollback, child_rollback};
         let read = match content_store.get_manifest(name).await {
@@ -2217,14 +2227,13 @@ impl ExportRouter {
             };
             cache.set_manifest_seen(seen);
             // A fork into a new name owns the child's manifest from the PUT: any failure from here to the end of the recheck removes it
-            // (`rollback_fork_child`). The bytes sent are what the rollback compares the name with.
-            let sent = if manifest_name != name { Some(volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize the fork manifest: {e}")))?) } else { None };
-            if let Err(e) = cache.publish_live(&content_store, &volume_manifest).await {
-                return Err(match &sent {
-                    Some(sent) => self.rollback_fork_child(&content_store, &name, sent, e.into()).await,
-                    None => e.into(),
-                });
+            // (`rollback_fork_child`). The rollback compares the name with the exact bytes the publish PUT (one serialization, captured
+            // by `publish_live_capturing`), so a manifest that changed between two serializations cannot read as another writer's.
+            let mut sent = Vec::new();
+            if let Err(e) = cache.publish_live_capturing(&content_store, &volume_manifest, &mut sent).await {
+                return Err(if manifest_name != name { self.rollback_fork_child(&content_store, &name, &sent, e.into()).await } else { e.into() });
             }
+            let sent = (manifest_name != name).then_some(sent);
             // The collector scans the snapshots, then the manifests: a child manifest in the store before its source goes is seen by the
             // manifest scan. The fork commits only if its source is still found at the version it read; else the child is deleted and
             // the fork fails (`gc_liveness::fork_verdict`).
@@ -4092,17 +4101,20 @@ impl ExportRouter {
                 // whose create failed before its definition was saved leaves its manifest there, and nothing else can find it
                 // (`object_owner`: a leaked manifest pins its packs). A fork's child sits in its source's pool and is removed by the failed fork.
                 Ok(None) => {
+                    use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let cs = Arc::new(
                         ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name))
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     );
-                    if cfg!(feature = "mut_orphan_purge_skips_pool") {
-                        return HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: None };
-                    }
-                    match cs.get_manifest(name).await {
-                        Ok(None) => return HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: None },
-                        Ok(Some(_)) => cs,
-                        Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
+                    let read = match cs.get_manifest(name).await {
+                        Ok(None) => OrphanRead::Nothing,
+                        Ok(Some(_)) => OrphanRead::Manifest,
+                        Err(_) => OrphanRead::Unreadable,
+                    };
+                    match orphan_purge(read) {
+                        OrphanPurge::SweepPool => cs,
+                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: None },
+                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
                     }
                 }
                 Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
@@ -4631,11 +4643,20 @@ impl ExportRouter {
                 // No definition (an earlier purge finished it, or the create that wrote this manifest failed before it saved one): the pool
                 // is unknown, so the one a blank create uses (the name) is swept when a manifest stands in it, and index entries are keyed by
                 // name alone, so sweep them. `purge_export` admitted the purge against that manifest's token (`read_holder`).
-                if !cfg!(feature = "mut_orphan_purge_skips_pool") {
+                {
+                    use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let s3_prefix = format!("{}/exports/{}", self.db_path, name);
                     let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-                    if cs.head_manifest(name).await? {
-                        self.purge_s3_state(name, name, &cs).await?;
+                    let (read, err) = match cs.head_manifest(name).await {
+                        Ok(true) => (OrphanRead::Manifest, None),
+                        Ok(false) => (OrphanRead::Nothing, None),
+                        Err(e) => (OrphanRead::Unreadable, Some(e)),
+                    };
+                    match (orphan_purge(read), err) {
+                        (OrphanPurge::SweepPool, _) => self.purge_s3_state(name, name, &cs).await?,
+                        (OrphanPurge::IndexOnly, _) => {}
+                        (OrphanPurge::Refuse, Some(e)) => return Err(e.into()),
+                        (OrphanPurge::Refuse, None) => unreachable!("Refuse is only for an unreadable pool"),
                     }
                 }
                 self.delete_snapshot_index_entries(name).await?;

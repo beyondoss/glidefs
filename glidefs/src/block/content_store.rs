@@ -331,6 +331,16 @@ fn is_connectivity_error(e: &object_store::Error) -> bool {
     )
 }
 
+/// Markers of failed uploads whose delete the store has not confirmed, over every `ContentStore` of the process: each pins its pack until a
+/// publish deletes it (`object_owner::marker_fate`). Exported as the gauge `glidefs_owed_markers`; a value that stays above zero is a store
+/// that will not delete.
+static OWED_MARKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The process's owed markers (`glidefs_owed_markers`).
+pub fn owed_markers() -> u64 {
+    OWED_MARKERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct ContentStore {
     object_store: Arc<dyn ObjectStore>,
     base_path: String,
@@ -1765,18 +1775,21 @@ impl ContentStore {
         };
         if marker_fate(deleted) == MarkerFate::Owed {
             self.stranded_markers.lock().push(marker);
+            OWED_MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// Delete again every marker an earlier failed delete left owed. Called by each publish; a marker the store still will not delete stays owed.
     async fn retry_stranded_markers(&self) {
         let owed = std::mem::take(&mut *self.stranded_markers.lock());
+        // Each one is counted again by `release_marker` if the store still will not delete it.
+        OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
         for marker in owed {
             self.release_marker(marker).await;
         }
     }
 
-    /// Markers of failed uploads whose delete is still owed (`glidefs` has no metric per store: tests and the logs read this).
+    /// Markers of failed uploads whose delete is still owed by THIS store (the process total is [`owed_markers`], `glidefs_owed_markers`).
     pub fn stranded_marker_count(&self) -> usize {
         self.stranded_markers.lock().len()
     }
@@ -2534,11 +2547,13 @@ mod tests {
         assert!(failed.is_err(), "the pack PUT was refused");
         assert_eq!(markers(&fault).await, 1, "the marker's delete failed: it stands");
         assert_eq!(store.stranded_marker_count(), 1, "and it is owed, not forgotten");
+        assert_eq!(owed_markers(), 1, "and the process gauge shows it");
 
         // The next publish (any manifest PUT) deletes it.
         let ticket = store.begin_publish();
         store.end_publish(ticket, &[]).await;
         assert_eq!(markers(&fault).await, 0, "the owed marker is gone after the next publish: nothing is left to pin the pack");
         assert_eq!(store.stranded_marker_count(), 0);
+        assert_eq!(owed_markers(), 0, "and the gauge drains with it");
     }
 }
