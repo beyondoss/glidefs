@@ -116,8 +116,6 @@ failloud	glidefs/src/block/nbd/mod.rs	remove_device	log_only	1	gap	UNREVIEWED	fo
 failloud	glidefs/src/block/nbd/mod.rs	shutdown	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
 failloud	glidefs/src/block/nbd/mod.rs	stop_session	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/pack.rs	finish	let_discard	1	gap	GAPS:D4	known: 12-11 audit D4 (GAPS.md)
-failloud	glidefs/src/block/pack_index_cache.rs	get_entries	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/pack_index_cache.rs	lookup_block	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let entry = self.inner.get(&pack_id).await.ok()??;
 failloud	glidefs/src/block/router.rs	bless_oci_image	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = router
 failloud	glidefs/src/block/router.rs	cleanup_failed_create	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = Self::teardown_export(name, state, true, retain).await;
 failloud	glidefs/src/block/router.rs	cleanup_failed_create	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.remove_device(name, transport).await {
@@ -137,7 +135,6 @@ failloud	glidefs/src/block/router.rs	remove_export	is_ok_bool	1	gap	UNREVIEWED	f
 failloud	glidefs/src/block/router.rs	remove_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.remove_device(name, &transport).await {
 failloud	glidefs/src/block/router.rs	remove_file_if_exists	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::remove_file(path)
 failloud	glidefs/src/block/router.rs	retry_withheld	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = self.boot_recover(config, w.save).await;
-failloud	glidefs/src/block/router.rs	run_bless_oci_task	log_only	1	gap	GAPS:D5	known: 12-11 audit D5 (GAPS.md)
 failloud	glidefs/src/block/router.rs	shutdown_devices	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = nbd.shutdown().await {
 failloud	glidefs/src/block/router.rs	snapshot_export_owned_inner	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/router.rs	stop_flush_schedulers	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = handle.await;
@@ -181,8 +178,6 @@ failloud	glidefs/src/block/write_cache/flush.rs	retire_flushing_file	let_discard
 failloud	glidefs/src/block/write_cache/flush.rs	snapshot_owned	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/write_cache/flush.rs	sync_manifest_locked	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.retire_flushing_file().await {
 failloud	glidefs/src/block/write_cache/init.rs	open	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = dir.sync_all() {
-failloud	glidefs/src/block/write_cache/init.rs	open_rotation_file	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = d.sync_all();
-failloud	glidefs/src/block/write_cache/init.rs	read_rotation_boundary	ok_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let bytes = std::fs::read(config.rotation_path()).ok()?;
 failloud	glidefs/src/block/write_cache/inner.rs	gate#1	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/write_cache/inner.rs	gate#2	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/write_cache/inner.rs	gate_sync	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
@@ -192,12 +187,13 @@ failloud	glidefs/src/block/write_cache/read.rs	prefetch_chunks	let_discard	1	gap
 failloud	glidefs/src/block/write_cache/read.rs	prefetch_data_blocks	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self
 failloud	glidefs/src/block/write_trace.rs	finish	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.flush()
 failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.write_all(&buf)
-failloud	glidefs/src/cli/bless.rs	drop_scratch_manifest	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = content_store.delete_manifest(db_path, device_name).aw
-failloud	glidefs/src/cli/bless.rs	record_profile_sidecars	log_only	2	gap	GAPS:D6	known: 12-11 audit D6 (GAPS.md)
 failloud	glidefs/src/cli/gc.rs	markers_block	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: Some((data, _)) => VolumeManifest::deserialize(&data).ok().map(|vm| (v
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
+failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_layers	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = object_store.delete(&claim_path).await;
+failloud	glidefs/src/cli/gc.rs	reconcile_layers	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = store.delete(&claim_path).await;
+failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	2	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_snapshot_index	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => warn!(key = %path, error = %e, "failed to delete an orphaned
 failloud	glidefs/src/cli/gc.rs	snapshot_manifest_state	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/cli/gc.rs	try_claim_delete_slot	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: .is_ok()
@@ -207,19 +203,17 @@ failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	is_ok_bool	2	gap	U
 failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	let_discard	3	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(&socket_path);
 failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: std::fs::create_dir_all(parent).ok();
 failloud	glidefs/src/cli/server.rs	serve_with_router_inner	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = run_handoff_control_socket(p, ctrl_tx).await {
-failloud	glidefs/src/handoff/coordinator.rs	adopt_snapshot	ok_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let config = router.resolve_export(&snap.name).await.ok()??;
+failloud	glidefs/src/handoff/coordinator.rs	adopt_snapshot	log_only	1	ok	-	visible: error adopt_snapshot returns the failed export names and the caller refuses on them; each is logged with its error
 failloud	glidefs/src/handoff/fault.rs	pause#1	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::write(dir.join(format!("{point}.reached")), b"");
 failloud	glidefs/src/handoff/predecessor.rs	run_predecessor	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(socket_path); // tolerate stale
 failloud	glidefs/src/handoff/predecessor.rs	run_protocol	ok_discard	5	gap	UNREVIEWED	found by the gate, not yet read: send_one(sock, &HandoffMessage::Abort(reason.clone())).await.ok();
 failloud	glidefs/src/handoff/successor.rs	run_successor	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: .ok();
-failloud	glidefs/src/oci/blob_pool.rs	hold_blob_for_publish	let_discard	2	gap	GAPS:D3	known: 12-11 audit D3 (GAPS.md)
 failloud	glidefs/src/oci/boot_capture.rs	fd_to_image_path	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
 failloud	glidefs/src/oci/boot_capture.rs	remove_tree_with	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if std::fs::symlink_metadata(t).is_err() {
 failloud	glidefs/src/oci/boot_capture.rs	run_and_trace	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if std::fs::create_dir_all(&dst).is_ok() && bind_mount(Path::new(&form
 failloud	glidefs/src/oci/boot_capture_served.rs	capture_once	ok_discard	6	gap	UNREVIEWED	found by the gate, not yet read: std::fs::create_dir_all(dir).ok()?;
 failloud	glidefs/src/oci/boot_set.rs	rd_usize	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
 failloud	glidefs/src/oci/boot_set.rs	read_if_elf	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if entry.take(size - 4).read_to_end(&mut buf).is_err() {
-failloud	glidefs/src/oci/layer_store.rs	hold_layer_for_publish	let_discard	2	gap	GAPS:D3	known: 12-11 audit D3 (GAPS.md)
 failloud	glidefs/src/oci/profile_runner.rs	profile_base	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: Some(b) => RunSpec::from_json(&b).ok(),
 failloud	glidefs/src/oci/sandbox/caps_seccomp.rs	cap_last_cap	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
 failloud	glidefs/src/oci/sandbox/cgroup.rs	create	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::create_dir_all(&parent);
@@ -231,10 +225,6 @@ failloud	glidefs/src/oci/sandbox/firecracker.rs	run	let_discard	1	gap	UNREVIEWED
 failloud	glidefs/src/oci/sandbox/namespaces.rs	drop	let_discard	1	ok	-	Drop of a process-local scratch dir or cgroup; a destructor cannot return the error and the next start re-creates it
 failloud	glidefs/src/oci/sandbox/namespaces.rs	setup_dev	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::File::create(&dst);
 failloud	glidefs/src/oci/sandbox/namespaces.rs	setup_rootfs	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: std::fs::create_dir_all(&base).ok();
-failloud	glidefs/src/storage_compatibility.rs	check_once	let_discard	2	ok	-	startup probe on the store's own probe key; the probe object holds nothing a volume owns
 failloud	glidefs/ublk-core/src/ctrl.rs	dump	is_ok_bool	2	gap	UNREVIEWED	found by the gate, not yet read: if ctrl.read_dev_info().is_err() {
 failloud	glidefs/ublk-core/src/ctrl.rs	dump_json	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if file.read_to_string(&mut json_str).is_err() {
 failloud	glidefs/ublk-core/src/zc.rs	send	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
-failloud	glidefs/src/cli/gc.rs	reconcile_layers	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
-failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	2	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report

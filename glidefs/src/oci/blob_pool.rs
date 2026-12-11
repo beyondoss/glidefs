@@ -70,7 +70,7 @@ pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str,
         None => Slot::Free,
         Some(Err(e)) => {
             // The claims could not be read: the marker goes, and one that cannot is counted (it pins the blob while the publisher lives).
-            if let Err(d) = crate::failloud::delete_idempotent(store.as_ref(), &marker).await {
+            if let Err(d) = crate::failloud::gone(store.delete(&marker).await) {
                 crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
             }
             return Err(e).context("read blob claims");
@@ -80,7 +80,7 @@ pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str,
         UploadVerdict::Proceed => Ok(Hold::Held),
         verdict => {
             // A claim stands: the marker must go before the retry or the failure is reported, or the blob stays pinned while this holder lives.
-            crate::failloud::delete_idempotent(store.as_ref(), &marker).await.map_err(|d| {
+            crate::failloud::gone(store.delete(&marker).await).map_err(|d| {
                 crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
                 anyhow::anyhow!("could not remove the marker {marker}: {d}")
             })?;

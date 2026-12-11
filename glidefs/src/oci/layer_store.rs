@@ -79,7 +79,7 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
         Some(Err(e)) => {
-            if let Err(d) = crate::failloud::delete_idempotent(object_store.as_ref(), &marker).await {
+            if let Err(d) = crate::failloud::gone(object_store.delete(&marker).await) {
                 crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
             }
             return Err(e).context("read layer claims");
@@ -88,7 +88,7 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
     match upload_verdict(claim, 0, 1) {
         UploadVerdict::Proceed => Ok(()),
         _ => {
-            crate::failloud::delete_idempotent(object_store.as_ref(), &marker).await.map_err(|d| {
+            crate::failloud::gone(object_store.delete(&marker).await).map_err(|d| {
                 crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
                 anyhow::anyhow!("could not remove the marker {marker}: {d}")
             })?;
@@ -101,7 +101,7 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
 pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, digests: &[String], image: &str) {
     for digest in digests {
         let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-        if let Err(e) = crate::failloud::delete_idempotent(object_store.as_ref(), &marker).await {
+        if let Err(e) = crate::failloud::gone(object_store.delete(&marker).await) {
             crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &e);
         }
     }

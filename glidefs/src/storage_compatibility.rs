@@ -72,7 +72,7 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
     while let Some(listed) = list.next().await {
         match listed {
             Ok(meta) => {
-                if let Err(e) = crate::failloud::delete_idempotent(object_store.as_ref(), &meta.location).await {
+                if let Err(e) = crate::failloud::gone(object_store.delete(&meta.location).await) {
                     leak(meta.location.as_ref(), &e);
                 }
             }
@@ -94,7 +94,7 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
         .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
 
     let outcome = run_probes(object_store, &test_path, initial.e_tag).await;
-    if let Err(e) = crate::failloud::delete_idempotent(object_store.as_ref(), &test_path).await {
+    if let Err(e) = crate::failloud::gone(object_store.delete(&test_path).await) {
         leak(test_path.as_ref(), &e);
     }
     match outcome {

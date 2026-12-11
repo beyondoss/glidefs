@@ -94,9 +94,9 @@ pub fn settle<T, E: Display>(outcome: Result<T, E>, cleanup: Result<(), E>, kind
     }
 }
 
-/// Delete an object; one that is already gone is fine (idempotent).
-pub async fn delete_idempotent(store: &dyn object_store::ObjectStore, key: &object_store::path::Path) -> object_store::Result<()> {
-    match store.delete(key).await {
+/// A delete's reply: an object already gone is fine (idempotent). The delete itself stays at the caller.
+pub fn gone(reply: object_store::Result<()>) -> object_store::Result<()> {
+    match reply {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
         Err(e) => Err(e),
     }

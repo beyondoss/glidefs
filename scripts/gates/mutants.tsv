@@ -88,6 +88,9 @@ mut_f19_today	-	glidefs:test_a_crash_after_a_rotation_and_before_a_checkpoint_re
 mut_f2_today	claimed	glidefs:test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands	GATES-1
 mut_f3_today	-	glidefs:test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded	-
 mut_f6_today	-	glidefs:a_wal_that_fails_to_open_is_refused	-
+mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
+mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
+mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
 mut_flush_unwritten	-	kernels	-
 mut_g14_today	-	-	GAPS:C2
 mut_g1_today	claimed	glidefs:test_g1_a_claimed_key_is_not_reused_by_a_writer	GATES-1
