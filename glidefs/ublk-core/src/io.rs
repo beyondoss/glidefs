@@ -745,7 +745,9 @@ pub struct UblkDev {
 //   * `buf_reg_sync` — an `Arc<(Mutex<_>, Condvar)>`, already `Send + Sync`.
 // No field hands out interior mutability without its own synchronization, so
 // sharing `&UblkDev` across threads and moving it between them is safe.
+// SAFETY: see the comment above; it covers both impls.
 unsafe impl Send for UblkDev {}
+// SAFETY: see the comment above.
 unsafe impl Sync for UblkDev {}
 
 impl UblkDev {
@@ -1099,6 +1101,9 @@ impl Drop for UblkQueue {
         let cmd_buf_sz = UblkQueue::cmd_buf_sz(depth) as usize;
 
         //unmap, otherwise our cdev won't be released
+        // SAFETY: `io_cmd_buf` is the address `mmap` returned in `UblkQueue::new` for exactly `cmd_buf_sz(depth)` bytes (same
+        // `depth`: `dev.dev_info` is immutable after construction), and `Drop` runs once. Every `&sys::ublksrv_io_desc`
+        // from `get_iod` borrows `&self`, so none outlives this unmap.
         unsafe {
             libc::munmap(self.io_cmd_buf as *mut libc::c_void, cmd_buf_sz);
         }
@@ -1118,6 +1123,7 @@ impl UblkQueue {
     #[inline(always)]
     fn cmd_buf_sz(depth: u32) -> u32 {
         let size = depth * core::mem::size_of::<sys::ublksrv_io_desc>() as u32;
+        // SAFETY: sysconf(_SC_PAGESIZE) takes a constant, reads no memory, and always succeeds on Linux.
         let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32;
 
         round_up(size, page_sz)
@@ -1208,6 +1214,9 @@ impl UblkQueue {
 
         let off =
             libc::off_t::from(sys::UBLKSRV_CMD_BUF_OFFSET) + libc::off_t::from(q_id) * max_cmd_buf_sz;
+        // SAFETY: a fresh, kernel-chosen read-only shared mapping of the ublk char device (`cdev_fd`, owned by
+        // `UblkDev::cdev_file`, open for this call) at the driver's per-queue offset; no existing Rust memory is
+        // touched. The result is checked against MAP_FAILED below and unmapped in `Drop`.
         let io_cmd_buf = unsafe {
             libc::mmap(
                 std::ptr::null_mut::<libc::c_void>(),
@@ -1223,14 +1232,8 @@ impl UblkQueue {
         }
 
         let nr_ios = depth + u32::from(tgt.extra_ios);
-        let mut bufs = Vec::<*mut u8>::with_capacity(nr_ios as usize);
-        unsafe {
-            bufs.set_len(nr_ios as usize);
-        }
-
-        for i in 0..nr_ios {
-            bufs[i as usize] = std::ptr::null_mut();
-        }
+        // null = no buffer registered for this tag yet
+        let bufs = vec![std::ptr::null_mut::<u8>(); nr_ios as usize];
 
         assert!(!dev.flags.intersects(Self::UBLK_QUEUE_IOCTL_ENCODE));
 
@@ -1324,6 +1327,11 @@ impl UblkQueue {
     pub fn get_iod(&self, tag: u16) -> &sys::ublksrv_io_desc {
         assert!(u32::from(tag) < self.q_depth);
         let iod = (self.io_cmd_buf + u64::from(tag) * 24) as *const sys::ublksrv_io_desc;
+        // SAFETY: `io_cmd_buf` is the page-aligned read-only mapping of the queue's descriptor array (`cmd_buf_sz(depth)`
+        // bytes, depth >= q_depth entries of 24 bytes = `size_of::<ublksrv_io_desc>()`), and `tag < q_depth` was asserted, so
+        // `iod` is aligned and in bounds. It lives until `Drop` unmaps it, which cannot happen while `&self` is held. The
+        // kernel fills `iod` before it completes the FETCH/COMMIT SQE for `tag` and does not touch it again until the
+        // queue re-arms `tag`; callers only ask for a `tag` whose CQE they are handling (the `tag` argument of the IO handler).
         unsafe { &*iod }
     }
 
@@ -1523,6 +1531,9 @@ impl UblkQueue {
         }
 
         loop {
+            // SAFETY: the SQE is a UringCmd16 with its 16-byte payload inline and `cdev_fd` open (owned by `UblkDev`), and
+            // carries no user pointer except `sqe_addr` (an auto-buffer-reg descriptor, not a pointer), so nothing it names
+            // can be freed before the kernel consumes it.
             let res = unsafe { r.submission().push(&sqe) };
 
             match res {
@@ -1903,8 +1914,11 @@ impl UblkQueue {
     #[inline]
     pub fn ublk_submit_sqe_sync(&self, sqe: io_uring::squeue::Entry) -> Result<(), UblkError> {
         loop {
-            let res = self.ring.with_mut(|ring: &mut IoUring<squeue::Entry>| unsafe {
-                ring.submission().push(&sqe)
+            let res = self.ring.with_mut(|ring: &mut IoUring<squeue::Entry>| {
+                // SAFETY: the caller of `ublk_submit_sqe_sync` built `sqe`; any buffer it names must outlive the
+                // operation, which is the caller's contract (this fn is `pub`; targets submit `opcode::*` SQEs that borrow
+                // their own buffers until the matching CQE, see the target code's await on the returned future).
+                unsafe { ring.submission().push(&sqe) }
             });
 
             match res {
@@ -1948,6 +1962,7 @@ impl UblkQueue {
 
         self.ring.with_mut(|r: &mut IoUring<squeue::Entry>| {
             loop {
+                // SAFETY: as in `__queue_io_cmd`: a UringCmd16 with an inline payload on the open `cdev_fd`, naming no memory.
                 let res = unsafe { r.submission().push(&sqe) };
                 match res {
                     Ok(_) => break,
@@ -2420,6 +2435,14 @@ impl UblkQueue {
         let buf_size = self.dev.dev_info.max_io_buf_bytes as usize;
         for i in 0..depth {
             let buf_addr = self.get_io_buf_addr(i as u16);
+            // unregistered tag (null) or zero-copy queue: nothing to discard
+            if buf_addr.is_null() {
+                continue;
+            }
+            // SAFETY: `buf_addr` is the `IoBuf<u8>` (private anonymous 4096-aligned allocation of `max_io_buf_bytes`)
+            // registered for this tag by `register_io_buf`, which the caller keeps alive for the queue's lifetime. The queue
+            // is idle (`enter_queue_idle`: all `q_depth` commands are parked in the kernel), so no IO is using the buffer;
+            // MADV_DONTNEED on private anonymous pages only drops them (they read back as zero), it cannot corrupt memory.
             unsafe { libc::madvise(buf_addr as *mut libc::c_void, buf_size, libc::MADV_DONTNEED) };
         }
     }

@@ -314,6 +314,8 @@ pub(crate) fn __ublk_submit_sqe_async(
     let sqe = sqe.user_data(f.user_data);
 
     loop {
+        // SAFETY: `sqe` is the caller's `opcode` entry, built by the target from buffers it keeps alive until the
+        // returned future resolves (the future is awaited by the same task, `ublk_submit_sqe`); `push` copies the entry.
         let res = ring.with_mut(|r| unsafe { r.submission().push(&sqe) });
 
         let _ = match res {

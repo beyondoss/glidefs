@@ -22,7 +22,9 @@ pub struct IoBuf<T> {
 // `AtomicBool`, so `mlock`/`munlock` taking `&self` mutate it race-free even
 // when the same `IoBuf` is shared across threads — it does not widen these
 // guarantees.
+// SAFETY: see the comment above; the bounds on `T` carry the whole argument.
 unsafe impl<T: Send> Send for IoBuf<T> {}
+// SAFETY: as for `Send` above; `&IoBuf` hands out `&[T]` / `*mut T` only, and `mlocked` is atomic.
 unsafe impl<T: Sync> Sync for IoBuf<T> {}
 
 // `AtomicBool` is already `RefUnwindSafe`/`UnwindSafe`, but the raw `ptr` is
@@ -67,6 +69,8 @@ impl<T> IoBuf<T> {
             return true; // Already locked
         }
 
+        // SAFETY: `ptr..ptr+size` is the live allocation made in `new` (freed only in `drop`, which needs `&mut self`,
+        // so no `&self` method runs after it). mlock only reads the address range.
         let mlock_result = unsafe { libc::mlock(self.ptr as *const libc::c_void, self.size) };
 
         if mlock_result == 0 {
@@ -84,6 +88,7 @@ impl<T> IoBuf<T> {
             return true; // Already unlocked
         }
 
+        // SAFETY: same live `ptr..ptr+size` allocation as `mlock`; munlock only reads the address range.
         let munlock_result = unsafe { libc::munlock(self.ptr as *const libc::c_void, self.size) };
 
         if munlock_result == 0 {
@@ -113,6 +118,8 @@ impl<T> IoBuf<T> {
 
     /// fill zero for every bits of this buffer
     pub fn zero_buf(&mut self) {
+        // SAFETY: `ptr` is valid for `size` bytes (`new`), `self.len()` elements of `T` fit in `size`, `&mut self` makes the write
+        // exclusive; the all-zero pattern is the contract for the byte-like `T` this buffer holds (`u8`, `ublksrv_io_desc`).
         unsafe {
             std::ptr::write_bytes(self.as_mut_ptr(), 0, self.len());
         }
@@ -202,6 +209,7 @@ impl<T> std::fmt::Debug for IoBuf<T> {
             "ptr {:?} size {} element type {}",
             self.ptr,
             self.size,
+            // SAFETY: `ptr` is non-null (`new` aborts on null) and 4096-aligned; the reference is only used to name the type.
             type_of_this(unsafe { &*self.ptr })
         )
     }
@@ -212,6 +220,11 @@ impl<T> Deref for IoBuf<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         let elem_size = core::mem::size_of::<T>();
+        // SAFETY: `ptr` is valid for `size` bytes, aligned to 4096 (>= align_of::<T>() for any T the callers use), and
+        // `size / elem_size` elements fit; `&self` forbids a concurrent `&mut` via `DerefMut`. The memory comes from `alloc`
+        // (not zeroed: zeroing would fault in every page of every queue buffer and defeat `discard_io_pages`). `T` is `u8`
+        // at every use (only `IoBuf<u8>` exists in this repo): any bit pattern is valid, and each byte is written (by the
+        // kernel for a WRITE, by the target for a READ) before the target reads it.
         unsafe { std::slice::from_raw_parts(self.ptr, self.size / elem_size) }
     }
 }
@@ -220,6 +233,7 @@ impl<T> Deref for IoBuf<T> {
 impl<T> DerefMut for IoBuf<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         let elem_size = core::mem::size_of::<T>();
+        // SAFETY: as `deref`; `&mut self` makes the slice the only access for its lifetime.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size / elem_size) }
     }
 }
@@ -230,21 +244,14 @@ impl<T> Drop for IoBuf<T> {
         // munlock the buffer if it was mlocked. `&mut self` in Drop means no
         // other thread can observe `mlocked`, so a plain relaxed load suffices.
         if *self.mlocked.get_mut() {
+            // SAFETY: `ptr..ptr+size` is still the live allocation (freed two statements below); munlock only reads the range.
             unsafe {
                 libc::munlock(self.ptr as *const libc::c_void, self.size);
             }
         }
 
         let layout = std::alloc::Layout::from_size_align(self.size, 4096).unwrap();
+        // SAFETY: `ptr` came from `alloc` in `new` with the same size and 4096 alignment, and is freed exactly once (`Drop`).
         unsafe { std::alloc::dealloc(self.ptr as *mut u8, layout) };
     }
-}
-
-#[macro_export]
-macro_rules! zero_io_buf {
-    ($buffer:expr) => {{
-        unsafe {
-            std::ptr::write_bytes($buffer.as_mut_ptr(), 0, $buffer.len());
-        }
-    }};
 }
