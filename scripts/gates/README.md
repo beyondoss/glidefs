@@ -9,6 +9,7 @@ Decisions live in pure kernels (`kernels/`, proven in Verus). These gates keep t
 | `gate-sites.py` failloud | a Result on a store/S3/fs/channel effect is dropped (`let _ =`, `.ok()`, `.is_ok()` as a bool) or only logged | `sites.tsv` |
 | `gate-sites.py` bound | an inline give-up bound (`for _ in 0..N`, `MAX_*` loop limit) is not a kernel item | `sites.tsv` |
 | `gate-mutants.py` | a `mut_*` feature has no registry row, is not forwarded to `glidefs`, has no cfg site (vacuous), is cfg'd but undeclared, or names a test that does not exist; CI names a mutant by hand; a kernel module has no production caller | `mutants.tsv` |
+| `gate-unsafe.py` | an `unsafe` block/fn/impl has no `// SAFETY:` comment (above it, on its line, or first inside) beyond the per-file backlog in `unsafe-baseline.tsv`; a baseline row is stale or grew | `unsafe-baseline.tsv` |
 | `sweep-mutants.sh` (AWS) | a registered mutant leaves its test green | `mutants.tsv` |
 
 ## Rows
