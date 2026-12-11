@@ -5,6 +5,8 @@
 name: Crash replay
 
 on:
+  push:
+    branches: [g-crash-ci]  # TEMP: first run, removed before ready
   schedule:
     - cron: "17 7 * * *"
   workflow_dispatch:
