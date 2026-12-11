@@ -405,10 +405,20 @@ fn load_unsaved_owner(cache_dir: &std::path::Path) -> Result<u128, RouterError> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = rand::random::<u128>().max(1);
             std::fs::create_dir_all(cache_dir)?;
+            // Written whole and synced to a temp file, then linked at the name: create-only and atomic, so two starts racing each keep the
+            // one id the link made (the loser reads it), and a crash leaves no half-written `unsaved.owner`.
             let tmp = cache_dir.join("unsaved.owner.tmp");
-            std::fs::write(&tmp, format!("{id:032x}"))?;
-            std::fs::rename(&tmp, &path)?;
-            Ok(id)
+            {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(format!("{id:032x}").as_bytes())?;
+                f.sync_all()?;
+            }
+            match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => Ok(id),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_unsaved_owner(cache_dir),
+                Err(e) => Err(e.into()),
+            }
         }
         Err(e) => Err(e.into()),
     }
@@ -4754,14 +4764,14 @@ impl ExportRouter {
     /// record with an If-Match PUT, and every writer of that key is conditional (`publish_mode`; nothing is a plain overwrite), so after the
     /// claim no attach is granted (`thm_no_attach_after_a_purge_claim`), no definition is saved by one, and the DELETE removes our own record.
     /// A writer that read the manifest before the claim fails its If-Match; one that seized first changed the nonce and the claim refused.
-    async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, admitted: glidefs_kernels::attach_kernel::Know) -> Result<(), RouterError> {
+    async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, fence_claim: glidefs_kernels::attach_kernel::Know) -> Result<(), RouterError> {
         use glidefs_kernels::attach_kernel::{Know, Purge, unwind_purge};
         let defined_now = match self.export_defined(&i.name).await {
             Ok(true) => Know::Yes,
             Ok(false) => Know::No,
             Err(_) => Know::Unknown,
         };
-        match unwind_purge(false, defined_now, admitted) {
+        match unwind_purge(false, defined_now, fence_claim) {
             Purge::Delete => {
                 if let Err(e) = self.purge_s3_state(&i.name, &i.pool, cs).await {
                     self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
@@ -4785,14 +4795,21 @@ impl ExportRouter {
 
     async fn record_unsaved_intent(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
         let json = serde_json::to_vec(i).map_err(|e| RouterError::Manifest(format!("serialize unsaved intent: {e}")))?;
-        self.object_store.put(&self.unsaved_intent_path(i), object_store::PutPayload::from(json)).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        let path = self.unsaved_intent_path(i);
+        // The key carries the attempt's random nonce and is written create-only: no attempt overwrites another's intent. The purge gate
+        // admits only a key inside this database's own prefix.
+        if glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()).is_none() {
+            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
+        }
+        let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
+        self.object_store.put_opts(&path, object_store::PutPayload::from(json), opts).await.map_err(|e| RouterError::ContentStore(e.into()))?;
         Ok(())
     }
 
     async fn drop_unsaved_intent(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
-        let path = self.unsaved_intent_path(i);
-        let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
-            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
+        let expected_key = self.unsaved_intent_path(i);
+        let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, expected_key.as_ref()) else {
+            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(expected_key.to_string())));
         };
         match self.object_store.delete(&Path::from(target.key())).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
