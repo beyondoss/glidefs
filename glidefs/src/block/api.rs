@@ -1830,9 +1830,15 @@ where
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_quarantined_total startup files ublk_devices.json that existed and could not be read or parsed, set aside as .corrupt");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_quarantined_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_quarantined_total {}", QUARANTINED.load(Ordering::Relaxed));
-                    let _ = writeln!(output, "# HELP glidefs_publishes_too_late_total manifest publishes refused because a pack they name has a marker older than the publish deadline (gc_liveness axiom T-publish)");
+                    let _ = writeln!(output, "# HELP glidefs_publishes_too_late_total manifest publishes refused because a pack they name has a marker whose lease ran out and could not be recovered (gc_liveness)");
                     let _ = writeln!(output, "# TYPE glidefs_publishes_too_late_total counter");
                     let _ = writeln!(output, "glidefs_publishes_too_late_total {}", crate::block::content_store::PUBLISHES_TOO_LATE.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_marker_refresh_failures_total pending-marker lease refreshes the store did not acknowledge (each is tried again at the next tick)");
+                    let _ = writeln!(output, "# TYPE glidefs_marker_refresh_failures_total counter");
+                    let _ = writeln!(output, "glidefs_marker_refresh_failures_total {}", crate::block::content_store::MARKER_REFRESH_FAILURES.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_markers_recovered_total markers whose lease had run out, re-stamped at a publish because their pack was stored and unclaimed");
+                    let _ = writeln!(output, "# TYPE glidefs_markers_recovered_total counter");
+                    let _ = writeln!(output, "glidefs_markers_recovered_total {}", crate::block::content_store::MARKERS_RECOVERED.load(Ordering::Relaxed));
                     let _ = writeln!(output, "# HELP glidefs_nbd_disconnect_failures_total kernel NBD disconnects that failed for a reason other than the device being gone already: the device may still be connected");
                     let _ = writeln!(output, "# TYPE glidefs_nbd_disconnect_failures_total counter");
                     let _ = writeln!(output, "glidefs_nbd_disconnect_failures_total {}", crate::block::nbd::DISCONNECT_FAILURES.load(Ordering::Relaxed));

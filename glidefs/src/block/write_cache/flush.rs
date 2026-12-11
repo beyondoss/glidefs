@@ -551,7 +551,7 @@ impl WriteCache<Active> {
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
         // stay (`ContentStore::begin_publish`, theorem G).
-        let ticket = content_store.begin_publish();
+        let mut ticket = content_store.begin_publish();
         let (bytes, epoch, named) = {
             let vm = volume_manifest.read();
             (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids())
@@ -563,8 +563,8 @@ impl WriteCache<Active> {
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),
         );
-        // `gc_liveness` axiom `T-publish`: no manifest naming a pack whose marker is past the deadline is committed (the ticket drops, the markers stay).
-        content_store.check_publish_deadline(&ticket, &named).map_err(CacheError::ContentStore)?;
+        // `gc_liveness`: a marker whose lease ran out is recovered before the manifest naming its pack is committed, or the publish is refused (the ticket drops, the markers stay).
+        content_store.settle_publish_deadline(&mut ticket, &named).await.map_err(CacheError::ContentStore)?;
         match content_store.publish_manifest(&self.inner.export_name, bytes, &seen, held).await {
             Ok(now) => {
                 *self.inner.manifest_seen.lock() = now;

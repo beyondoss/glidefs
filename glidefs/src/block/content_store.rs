@@ -54,10 +54,10 @@ pub enum ContentStoreError {
     #[error("manifest '{0}' kept changing under this writer's own token; retry")]
     ManifestRaced(String),
 
-    /// A publish naming a pack whose marker is older than `gc_liveness::MAX_PUBLISH_SECS` is refused: a collector may have reaped the marker
-    /// and the pack (`gc_liveness::marker_stale`).
-    #[error("publish refused: the marker of pack {pack:016x} is {age_secs}s old, past the publish deadline")]
-    PublishTooLate { pack: u64, age_secs: u64 },
+    /// A publish naming a pack whose marker lease ran out (`gc_liveness::publish_in_time`) is refused because the writer could not recover it
+    /// (re-stamp the marker, find no claim, find the pack): `why` says which. Counted and retried by the next publish; never waits on an operator.
+    #[error("publish refused: the marker of pack {pack:016x} is {age_secs}s past its last refresh and could not be recovered: {why}")]
+    PublishTooLate { pack: u64, age_secs: u64, why: String },
 
     /// A strictly newer fence token owns the manifest (`manifest_publish::on_conflict`: `Fenced`).
     #[error("manifest fenced by generation {generation} lease {lease_revision}")]
@@ -423,6 +423,38 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// The background marker refresher is running (`ensure_refresher`).
+    refresher: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Marker refreshes whose PUT failed (`glidefs_marker_refresh_failures_total`): each is tried again at the next tick.
+pub static MARKER_REFRESH_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Markers re-stamped at a publish because their lease had run out (`glidefs_markers_recovered_total`).
+pub static MARKERS_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Re-PUT every pending marker due a refresh; see [`ContentStore::refresh_markers`].
+async fn refresh_markers_of(store: &Arc<dyn ObjectStore>, pending: &Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64, std::time::Instant)>>>) -> usize {
+    use glidefs_kernels::gc_liveness::{refresh_age_after, refresh_due};
+    let due: Vec<ObjectPath> = pending.lock().iter().filter(|(_, _, _, born)| refresh_due(born.elapsed().as_secs())).map(|(k, ..)| k.clone()).collect();
+    let mut refreshed = 0;
+    for key in due {
+        let start = std::time::Instant::now();
+        let put = store.put(&key, PutPayload::from_static(b"")).await;
+        let acknowledged = put.is_ok();
+        if let Err(e) = &put {
+            MARKER_REFRESH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!(marker = %key, error = %e, "marker refresh failed: its lease runs out if this goes on; retried at the next tick");
+        }
+        // Whatever the store answered, the age is the kernel's: an unacknowledged PUT leaves it.
+        if let Some(entry) = pending.lock().iter_mut().find(|(k, ..)| *k == key) {
+            let age = entry.3.elapsed().as_secs();
+            if refresh_age_after(age, acknowledged) == 0 {
+                entry.3 = start;
+                refreshed += 1;
+            }
+        }
+    }
+    refreshed
 }
 
 /// Publishes refused past the deadline (`glidefs_publishes_too_late_total`).
@@ -453,6 +485,7 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            refresher: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1650,6 +1683,7 @@ impl ContentStore {
             match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {
                 UploadVerdict::Proceed => {
                     self.pending_markers.lock().push((marker, chunk_idx, id, born));
+                    self.ensure_refresher();
                     return Ok((id, entries));
                 }
                 UploadVerdict::FreshId => {
@@ -2066,24 +2100,89 @@ impl ContentStore {
         }
     }
 
-    /// The writer's half of `gc_liveness`'s axiom `T-publish`: before the manifest PUT, every marker of the ticket whose pack the manifest names
-    /// must be younger than `MAX_PUBLISH_SECS` on this process's monotonic clock (`publish_in_time`). Past it a collector may have reaped the
-    /// marker and the pack (`marker_stale`), so the publish is refused (counted, logged at error); the markers stay for a later publish, which
-    /// is refused too until the operator re-attaches the volume. Never a silent commit over a possibly deleted pack.
-    pub fn check_publish_deadline(&self, ticket: &PublishTicket, named: &[(u32, u64)]) -> Result<(), ContentStoreError> {
+    /// The writer's deadline (`gc_liveness::publish_in_time`), before the manifest PUT: every marker of the ticket whose pack the manifest names
+    /// must have been refreshed within `MAX_PUBLISH_SECS` on this process's monotonic clock. A marker past it may have been reaped by a collector
+    /// (`marker_stale`) along with its pack, so the writer RECOVERS it first, in the order the protocol needs: re-stamp the marker (marker down), list
+    /// the claims on the key (a claim means a collector already took the key: it is retired), HEAD the pack (a pack that is gone is lost). Only a
+    /// key with no claim and a stored pack, under a fresh marker, is committed over: any collector claiming it from here on lists the marker.
+    /// Otherwise the publish is refused with `PublishTooLate` (counted, error log) and the markers stay: the next publish tries again.
+    pub async fn settle_publish_deadline(&self, ticket: &mut PublishTicket, named: &[(u32, u64)]) -> Result<(), ContentStoreError> {
         let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
-        for (_, c, p, born) in &ticket.keys {
+        for (key, c, p, born) in ticket.keys.iter_mut() {
             if !named.contains(&(*c, *p)) {
                 continue;
             }
             let age_secs = born.elapsed().as_secs();
-            if !glidefs_kernels::gc_liveness::publish_in_time(age_secs) {
-                PUBLISHES_TOO_LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::error!(base = %self.base_path, chunk = *c, pack = *p, age_secs, "publish refused: its pack's marker is past the publish deadline; a collector may have reclaimed the pack");
-                return Err(ContentStoreError::PublishTooLate { pack: *p, age_secs });
+            if glidefs_kernels::gc_liveness::publish_in_time(age_secs) {
+                continue;
+            }
+            let start = std::time::Instant::now();
+            match self.recover_marker(key, *c, *p).await {
+                Ok(()) => {
+                    *born = start;
+                    MARKERS_RECOVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(base = %self.base_path, chunk = *c, pack = *p, age_secs, "marker lease had run out: re-stamped, its pack is stored and unclaimed");
+                }
+                Err(why) => {
+                    PUBLISHES_TOO_LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::error!(base = %self.base_path, chunk = *c, pack = *p, age_secs, why = %why, "publish refused: the marker lease ran out and the pack could not be recovered; retried by the next publish");
+                    return Err(ContentStoreError::PublishTooLate { pack: *p, age_secs, why });
+                }
             }
         }
         Ok(())
+    }
+
+    /// Marker down, claims listed, pack found: the order that makes committing over a possibly reaped marker safe (`gc_liveness`: a collector
+    /// claims, then lists markers; a writer puts its marker, then lists claims).
+    async fn recover_marker(&self, key: &ObjectPath, chunk_idx: u32, pack_id: u64) -> Result<(), String> {
+        let put = self.object_store.put(key, PutPayload::from_static(b"")).await;
+        self.record_s3_result(&put);
+        put.map_err(|e| format!("the marker could not be re-stamped: {e}"))?;
+        match self.claims_standing(chunk_idx, pack_id).await {
+            Ok(Slot::Free) => {}
+            Ok(Slot::Claimed) => return Err("a collector has claimed the key (the pack is retired)".to_string()),
+            Err(e) => return Err(format!("the claims could not be listed: {e}")),
+        }
+        let pack = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, pack_id));
+        match self.object_store.head(&pack).await {
+            Ok(_) => Ok(()),
+            Err(object_store::Error::NotFound { .. }) => Err("the pack is gone".to_string()),
+            Err(e) => Err(format!("the pack could not be read: {e}")),
+        }
+    }
+
+    /// Refresh the lease of every pending marker due one (`gc_liveness::refresh_due`): re-PUT it and, once the store acknowledged, restart its age
+    /// (`refresh_age_after`). A failed PUT leaves the age, is counted (`glidefs_marker_refresh_failures_total`) and logged, and is tried again at the
+    /// next tick. Returns how many markers were refreshed.
+    pub async fn refresh_markers(&self) -> usize {
+        refresh_markers_of(&self.object_store, &self.pending_markers).await
+    }
+
+    /// Start the background refresher once per store while it has pending markers: a task that ticks every `REFRESH_TICK_SECS` and ends (clearing
+    /// the flag) when nothing is pending.
+    fn ensure_refresher(&self) {
+        if self.refresher.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.refresher.store(false, std::sync::atomic::Ordering::Release);
+            return;
+        };
+        let (store, pending, flag) = (Arc::clone(&self.object_store), Arc::clone(&self.pending_markers), Arc::clone(&self.refresher));
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(glidefs_kernels::gc_liveness::REFRESH_TICK_SECS)).await;
+                refresh_markers_of(&store, &pending).await;
+                if pending.lock().is_empty() {
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                    // A marker pushed between the check and the store would find the flag set and start no task.
+                    if pending.lock().is_empty() || flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Take the markers of every upload so far, BEFORE the manifest that will name those packs is serialized.
@@ -2173,6 +2272,8 @@ mod tests {
         refuse_updates: bool,
         refuse_deletes: bool,
         updates: std::sync::atomic::AtomicU32,
+        /// Every PUT answers an error (and does not land).
+        fail_puts: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Display for Faulty {
@@ -2184,6 +2285,9 @@ mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for Faulty {
         async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            if self.fail_puts.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic { store: "faulty", source: "503".into() });
+            }
             if self.refuse_updates && matches!(opts.mode, PutMode::Update(_)) {
                 let n = self.updates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 assert!(n < 50, "the publish does not give up: {n} refused PUTs");
@@ -2218,7 +2322,7 @@ mod tests {
     }
 
     fn faulty(refuse_updates: bool, refuse_deletes: bool) -> Arc<Faulty> {
-        Arc::new(Faulty { inner: InMemory::new(), refuse_updates, refuse_deletes, updates: Default::default() })
+        Arc::new(Faulty { inner: InMemory::new(), refuse_updates, refuse_deletes, updates: Default::default(), fail_puts: Default::default() })
     }
 
     /// `attempts::Site::ManifestRebase`: a publish whose conditional PUT is refused every time, against the writer's own token, rebases and
@@ -2278,26 +2382,96 @@ mod tests {
         assert_eq!(cs.pending_markers.lock().len(), 1, "an unconfirmed delete leaves the marker pending");
     }
 
-    /// The writer's deadline (`gc_liveness::publish_in_time`): a publish naming a pack whose marker is older than `MAX_PUBLISH_SECS` is refused
-    /// and counted, the markers stay for a later publish; a younger marker, or one whose pack the manifest does not name, does not hold it up.
-    /// Red under `mut_publish_ignores_deadline`.
+    /// Age a pending marker: its lease started `secs` ago.
+    fn age_marker(cs: &ContentStore, pack: u64, secs: u64) {
+        let born = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(secs)).expect("the clock has run that long");
+        for e in cs.pending_markers.lock().iter_mut().filter(|e| e.2 == pack) {
+            e.3 = born;
+        }
+    }
+
+    fn born_of(cs: &ContentStore, pack: u64) -> std::time::Instant {
+        cs.pending_markers.lock().iter().find(|e| e.2 == pack).map(|e| e.3).unwrap()
+    }
+
+    /// The marker is a lease (`gc_liveness::refresh_due`): a pending marker older than half the lease is re-PUT and its age restarts; a younger one
+    /// is left. Red under `mut_refresh_skipped` (nothing is refreshed).
     #[tokio::test]
-    async fn a_publish_naming_a_pack_past_its_deadline_is_refused() {
+    async fn a_pending_marker_older_than_half_its_lease_is_refreshed() {
+        use glidefs_kernels::gc_liveness::REFRESH_SECS;
+        let store = faulty(false, false);
+        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        for id in [0xa1, 0xb1] {
+            cs.stream_chunk_pack(0, id, vec![(crate::block::block_map::Blake3Hash([id as u8; 16]), 0, bytes::Bytes::from(vec![1u8; 64]))], 4096, &PublishOwner::new("v", 1, 1)).await.unwrap();
+        }
+        age_marker(&cs, 0xa1, REFRESH_SECS + 1);
+        age_marker(&cs, 0xb1, REFRESH_SECS - 60);
+        let (old_a, old_b) = (born_of(&cs, 0xa1), born_of(&cs, 0xb1));
+        assert_eq!(cs.refresh_markers().await, 1, "only the due marker is refreshed");
+        assert!(born_of(&cs, 0xa1) > old_a && born_of(&cs, 0xa1).elapsed().as_secs() < 5, "its age restarted");
+        assert_eq!(born_of(&cs, 0xb1), old_b, "a younger marker is left");
+    }
+
+    /// A refresh the store did not acknowledge leaves the age, is counted, and is tried again; red under `mut_refresh_failure_ignored` (a failed
+    /// refresh restarts the age, so the lease runs out unseen).
+    #[tokio::test]
+    async fn a_failed_refresh_leaves_the_age_and_is_counted() {
+        use glidefs_kernels::gc_liveness::REFRESH_SECS;
+        let store = faulty(false, false);
+        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        cs.stream_chunk_pack(0, 0xa1, vec![(crate::block::block_map::Blake3Hash([1u8; 16]), 0, bytes::Bytes::from(vec![1u8; 64]))], 4096, &PublishOwner::new("v", 1, 1)).await.unwrap();
+        age_marker(&cs, 0xa1, REFRESH_SECS + 1);
+        let old = born_of(&cs, 0xa1);
+        let before = MARKER_REFRESH_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+        store.fail_puts.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(cs.refresh_markers().await, 0);
+        assert_eq!(born_of(&cs, 0xa1), old, "the age is unchanged");
+        assert!(MARKER_REFRESH_FAILURES.load(std::sync::atomic::Ordering::Relaxed) > before, "the failure is counted");
+        store.fail_puts.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(cs.refresh_markers().await, 1, "and the next tick refreshes it");
+    }
+
+    /// The writer's deadline (`gc_liveness::publish_in_time`) and its recovery: a publish naming a pack whose lease ran out re-stamps the marker
+    /// and goes on when the pack is stored and no collector has claimed the key; it is refused (counted) when the pack is gone or claimed; a
+    /// younger marker, or one the manifest does not name, is not touched. Red under `mut_publish_ignores_deadline`.
+    #[tokio::test]
+    async fn a_publish_past_its_lease_recovers_the_marker_or_is_refused() {
         use glidefs_kernels::gc_liveness::MAX_PUBLISH_SECS;
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(store, "test/exports/p");
-        let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(MAX_PUBLISH_SECS + 1)).expect("the clock has run that long");
-        let young = std::time::Instant::now();
-        cs.pending_markers.lock().push((ObjectPath::from("a.mk"), 0, 0xa1, old));
-        cs.pending_markers.lock().push((ObjectPath::from("b.mk"), 0, 0xb1, young));
-        let before = PUBLISHES_TOO_LATE.load(std::sync::atomic::Ordering::Relaxed);
-        let ticket = cs.begin_publish();
-        let err = cs.check_publish_deadline(&ticket, &[(0, 0xa1), (0, 0xb1)]).unwrap_err();
-        assert!(matches!(err, ContentStoreError::PublishTooLate { pack: 0xa1, .. }), "{err:?}");
-        assert!(PUBLISHES_TOO_LATE.load(std::sync::atomic::Ordering::Relaxed) > before, "the refusal is counted");
-        assert!(cs.check_publish_deadline(&ticket, &[(0, 0xb1)]).is_ok(), "a manifest that names only the young pack is not held up");
+        let store = faulty(false, false);
+        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        for id in [0xa1, 0xb1, 0xc1] {
+            cs.stream_chunk_pack(0, id, vec![(crate::block::block_map::Blake3Hash([id as u8; 16]), 0, bytes::Bytes::from(vec![1u8; 64]))], 4096, &PublishOwner::new("v", 1, 1)).await.unwrap();
+        }
+        for id in [0xa1, 0xb1] {
+            age_marker(&cs, id, MAX_PUBLISH_SECS + 1);
+        }
+        // a1: its pack is stored, no claim: recovered. b1 is not named: untouched.
+        let mut ticket = cs.begin_publish();
+        let recovered = MARKERS_RECOVERED.load(std::sync::atomic::Ordering::Relaxed);
+        cs.settle_publish_deadline(&mut ticket, &[(0, 0xa1), (0, 0xc1)]).await.unwrap();
+        assert!(MARKERS_RECOVERED.load(std::sync::atomic::Ordering::Relaxed) > recovered);
+        let born = |id: u64| ticket.keys.iter().find(|k| k.2 == id).unwrap().3;
+        assert!(born(0xa1).elapsed().as_secs() < 5, "re-stamped");
+        assert!(born(0xb1).elapsed().as_secs() > MAX_PUBLISH_SECS, "a pack the manifest does not name is left");
         drop(ticket);
-        assert_eq!(cs.pending_markers.lock().len(), 2, "the markers stay");
+        // The pack is gone: refused, counted, the marker stays.
+        let pack_path = ObjectPath::from(format!("test/exports/p/chunks/0000/{:016x}.pack", 0xa1u64));
+        store.inner.delete(&pack_path).await.unwrap();
+        age_marker(&cs, 0xa1, MAX_PUBLISH_SECS + 1);
+        let before = PUBLISHES_TOO_LATE.load(std::sync::atomic::Ordering::Relaxed);
+        let mut ticket = cs.begin_publish();
+        let err = cs.settle_publish_deadline(&mut ticket, &[(0, 0xa1)]).await.unwrap_err();
+        assert!(matches!(&err, ContentStoreError::PublishTooLate { pack: 0xa1, why, .. } if why.contains("gone")), "{err:?}");
+        assert!(PUBLISHES_TOO_LATE.load(std::sync::atomic::Ordering::Relaxed) > before);
+        drop(ticket);
+        // A collector claimed the key: refused.
+        age_marker(&cs, 0xb1, MAX_PUBLISH_SECS + 1);
+        cs.claim_pack(0, 0xb1, 7).await.unwrap();
+        let mut ticket = cs.begin_publish();
+        let err = cs.settle_publish_deadline(&mut ticket, &[(0, 0xb1)]).await.unwrap_err();
+        assert!(matches!(&err, ContentStoreError::PublishTooLate { why, .. } if why.contains("claimed")), "{err:?}");
+        drop(ticket);
+        assert_eq!(cs.pending_markers.lock().len(), 3, "every marker stays pending");
     }
 
     /// A store whose multipart uploads are the ledger's: the `ListMultipartUploads` a pack's failure ends are judged by.

@@ -500,13 +500,19 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)
     }
 }
 
-/// Axiom `T-publish`: no publish outlives `MAX_PUBLISH_SECS`. A writer measures the time since it started its marker's PUT (its monotonic
-/// clock) and commits a manifest naming the marker's pack only if [`publish_in_time`] holds; past it the publish aborts (counted) and the
-/// marker stays. The collector reaps a marker once its age (its wall clock minus the marker's `last_modified`) passes `MAX_PUBLISH_SECS +
-/// REAP_MARGIN_SECS`: the margin covers the manifest PUT's own duration and the skew between the two clocks
-/// ([`lemma_a_stale_marker_has_no_publish_in_flight`]).
+/// Axiom `T-lease`: a writer refreshes its pending markers. A marker is a lease: the writer re-PUTs (re-stamps) every pending marker whose last
+/// refresh is older than `REFRESH_SECS` ([`refresh_due`]), checking every `REFRESH_TICK_SECS` at most ([`lemma_a_refreshing_writers_marker_is_never_stale`]:
+/// no bound on the writer's other behaviour). A refresh that failed leaves the age as it was ([`refresh_age_after`]): it is counted and tried again at
+/// the next tick. The collector reaps a marker once its age (its wall clock minus the marker's `last_modified`) passes `MAX_PUBLISH_SECS +
+/// REAP_MARGIN_SECS` ([`marker_stale`]), which a refreshing writer's marker never reaches, and which a writer whose refreshes failed for a whole
+/// `MAX_PUBLISH_SECS` can: before it commits a publish naming a pack it checks [`publish_in_time`] (the time since its last successful refresh),
+/// and past it re-stamps the marker, re-checks the claims and the pack, and only then commits
+/// ([`lemma_a_stale_marker_has_no_publish_in_flight`]: the margin covers the commit's own PUT and the clock skew).
 pub const MAX_PUBLISH_SECS: u64 = 86_400;
 pub const REAP_MARGIN_SECS: u64 = 3_600;
+/// A marker is due a refresh once this old (half the lease), checked at most every `REFRESH_TICK_SECS`.
+pub const REFRESH_SECS: u64 = 43_200;
+pub const REFRESH_TICK_SECS: u64 = 21_600;
 
 /// A marker old enough that no publish of its pack can still be in flight.
 pub open spec fn marker_stale_spec(age_secs: int) -> bool {
@@ -549,6 +555,46 @@ pub fn publish_in_time(elapsed_secs: u64) -> (r: bool)
         true
     } else {
         elapsed_secs <= MAX_PUBLISH_SECS
+    }
+}
+
+/// Whether a marker last refreshed `since_secs` ago is due another refresh.
+pub open spec fn refresh_due_spec(since_secs: int) -> bool {
+    if cfg!(feature = "mut_refresh_skipped") {
+        false
+    } else {
+        since_secs > REFRESH_SECS as int
+    }
+}
+
+pub fn refresh_due(since_secs: u64) -> (r: bool)
+    ensures
+        r == refresh_due_spec(since_secs as int),
+{
+    if cfg!(feature = "mut_refresh_skipped") {
+        false
+    } else {
+        since_secs > REFRESH_SECS
+    }
+}
+
+/// The time since the last successful refresh after a refresh attempt: 0 when the PUT was acknowledged, unchanged when it failed.
+pub open spec fn refresh_age_after_spec(since_secs: int, acknowledged: bool) -> int {
+    if acknowledged || cfg!(feature = "mut_refresh_failure_ignored") {
+        0
+    } else {
+        since_secs
+    }
+}
+
+pub fn refresh_age_after(since_secs: u64, acknowledged: bool) -> (r: u64)
+    ensures
+        r as int == refresh_age_after_spec(since_secs as int, acknowledged),
+{
+    if acknowledged || cfg!(feature = "mut_refresh_failure_ignored") {
+        0
+    } else {
+        since_secs
     }
 }
 
@@ -1534,6 +1580,37 @@ pub proof fn lemma_the_bounds_are_exact()
         !marker_stale_spec(MAX_PUBLISH_SECS as int + REAP_MARGIN_SECS as int),
         !publish_in_time_spec(MAX_PUBLISH_SECS as int + 1),
         publish_in_time_spec(MAX_PUBLISH_SECS as int),
+{
+}
+
+/// The time since the last acknowledged refresh just after a tick that held `since`: refreshed if due, else left.
+pub open spec fn kept_age_spec(since: int, acknowledged: bool) -> int {
+    if refresh_due_spec(since) { refresh_age_after_spec(since, acknowledged) } else { since }
+}
+
+/// Safety of the refresh, no bound on anything else the writer does. At its tick the writer held its marker `since` seconds since the last
+/// acknowledged refresh; if [`refresh_due_spec`] it re-PUT it (acknowledged, or the failure case outside this lemma). The collector lists `gap <=
+/// REFRESH_TICK_SECS` later, by a clock `skew <= REAP_MARGIN_SECS` off; the store stamped the refresh `last_modified >= start - skew`, `start`
+/// being the writer's clock when that refresh began. The marker is not stale.
+pub proof fn lemma_a_refreshing_writers_marker_is_never_stale(since: int, acknowledged: bool, gap: int, skew: int, start: int, last_modified: int, reap: int)
+    requires
+        since >= 0,
+        acknowledged || !refresh_due_spec(since),
+        0 <= gap <= REFRESH_TICK_SECS as int,
+        0 <= skew <= REAP_MARGIN_SECS as int,
+        reap - start == kept_age_spec(since, acknowledged) + gap,
+        last_modified >= start - skew,
+    ensures
+        !marker_stale_spec(reap - last_modified),
+{
+}
+
+/// Liveness partner: a refresh that failed leaves the age (so the next tick tries again and the failure is not hidden), an acknowledged one resets it.
+pub proof fn lemma_a_failed_refresh_leaves_the_age(since: int)
+    ensures
+        refresh_age_after_spec(since, false) == since,
+        refresh_age_after_spec(since, true) == 0,
+        since > REFRESH_SECS as int ==> refresh_due_spec(since),
 {
 }
 

@@ -1,7 +1,7 @@
 //! `gc_liveness::{marker_stale, publish_in_time, marker_reclaimable_aged}`: the age rule that frees a live holder's stranded marker, and the
-//! writer's deadline that makes it safe. Red under `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`.
+//! writer's deadline that makes it safe. Red under `mut_marker_stale_never`, `mut_stale_ignores_margin`, `mut_publish_ignores_deadline`, `mut_refresh_skipped`, `mut_refresh_failure_ignored`.
 
-use glidefs_kernels::gc_liveness::{Def, MAX_PUBLISH_SECS, REAP_MARGIN_SECS, marker_reclaimable_aged, marker_stale, publish_in_time};
+use glidefs_kernels::gc_liveness::{Def, MAX_PUBLISH_SECS, REAP_MARGIN_SECS, REFRESH_SECS, marker_reclaimable_aged, marker_stale, publish_in_time, refresh_age_after, refresh_due};
 
 const BOUND: u64 = MAX_PUBLISH_SECS + REAP_MARGIN_SECS;
 
@@ -30,4 +30,18 @@ fn a_live_holders_marker_is_reclaimed_only_when_stale() {
     // The fence rule still decides on its own at any age, and an unanswered definition keeps a young marker.
     assert!(marker_reclaimable_aged(Some((4, 0)), Def::Found, token, 0));
     assert!(!marker_reclaimable_aged(None, Def::Unknown, token, 0));
+}
+
+#[test]
+fn a_marker_is_due_a_refresh_past_half_its_lease() {
+    assert!(!refresh_due(0));
+    assert!(!refresh_due(REFRESH_SECS));
+    assert!(refresh_due(REFRESH_SECS + 1));
+    assert!(REFRESH_SECS * 2 <= MAX_PUBLISH_SECS, "a refresh has half a lease to land in");
+}
+
+#[test]
+fn a_failed_refresh_leaves_the_age_and_an_acknowledged_one_restarts_it() {
+    assert_eq!(refresh_age_after(REFRESH_SECS + 5, false), REFRESH_SECS + 5);
+    assert_eq!(refresh_age_after(REFRESH_SECS + 5, true), 0);
 }
