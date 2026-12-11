@@ -847,21 +847,62 @@ async fn zc_glidefs_concurrent_rw_race_on_evicted_block() {
     eprintln!("[zc-rw-race] OK");
 }
 
-/// Bytes of this process's `glidefs-zc-scratch-*` memfds that are resident.
+/// Bytes of the `glidefs-zc-scratch-{dev_id}-*` memfds of device `dev_id` (the N of `/dev/ublkbN`) that are resident. Only that device's:
+/// every device of the process names its memfds with its own id (`ublk/device.rs`), so a test running beside this one, with its own
+/// devices and cold reads in flight, is never counted.
 /// A memfd is shmem: charged to the service cgroup and, with swap off, never
 /// reclaimable, so what a cold read leaves in one is held until the device goes.
-fn resident_scratch_bytes() -> u64 {
+fn resident_scratch_bytes(dev_id: u32) -> u64 {
     use std::os::unix::fs::MetadataExt;
+    let prefix = format!("/memfd:glidefs-zc-scratch-{dev_id}-");
     let mut total = 0;
     for ent in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd").flatten() {
         let Ok(target) = std::fs::read_link(ent.path()) else { continue };
-        if target.to_string_lossy().starts_with("/memfd:glidefs-zc-scratch") {
+        if target.to_string_lossy().starts_with(&prefix) {
             if let Ok(md) = std::fs::metadata(ent.path()) {
                 total += md.blocks() * 512;
             }
         }
     }
     total
+}
+
+/// The id of a `/dev/ublkb{N}` path.
+fn ublk_dev_id(dev: &std::path::Path) -> u32 {
+    dev.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("ublkb"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{} is not a /dev/ublkbN path", dev.display()))
+}
+
+/// The accounting the scratch test asserts with: a device that keeps one scratch page makes its own count 4096 (so the assertion in
+/// `zc_glidefs_cold_reads_release_scratch` goes red on a real leak), and never changes the count of another device (so a concurrent test
+/// cannot turn it red). Needs no ublk device: it makes memfds named as the device names them.
+#[test]
+fn scratch_accounting_sees_a_kept_page_and_only_its_own_devices() {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    // Ids no real device of this run has (ublk ids are small).
+    let (mine, other) = (4_000_001u32, 4_000_002u32);
+    let memfd = |id: u32| {
+        let name = std::ffi::CString::new(format!("glidefs-zc-scratch-{id}-0")).unwrap();
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), 0u32) } as i32;
+        assert!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+    assert_eq!(resident_scratch_bytes(mine), 0);
+    let mut kept = memfd(mine);
+    kept.set_len(1 << 20).unwrap();
+    assert_eq!(resident_scratch_bytes(mine), 0, "a hole is not resident");
+    kept.write_all(&[1u8; 4096]).unwrap();
+    assert_eq!(resident_scratch_bytes(mine), 4096, "one kept page is the leak the scratch test must see");
+    let mut theirs = memfd(other);
+    theirs.write_all(&[1u8; 8192]).unwrap();
+    assert_eq!(resident_scratch_bytes(mine), 4096, "another device's pages are not this device's");
+    assert_eq!(resident_scratch_bytes(other), 8192);
+    drop(kept);
+    assert_eq!(resident_scratch_bytes(mine), 0);
 }
 
 /// A cold read borrows its tag's scratch slot and must give it back: after
@@ -918,7 +959,7 @@ async fn zc_glidefs_cold_reads_release_scratch() {
     .await
     .expect("spawn_blocking join");
 
-    let resident = resident_scratch_bytes();
+    let resident = resident_scratch_bytes(ublk_dev_id(&dev_path));
     if let Err(e) = ublk_server.shutdown().await {
         eprintln!("ublk shutdown error: {e}");
     }
