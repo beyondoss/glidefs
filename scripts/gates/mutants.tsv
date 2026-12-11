@@ -269,7 +269,7 @@ mut_checkpoint_failure_uncounted	-	glidefs:a_failed_scheduler_checkpoint_is_coun
 mut_nbd_shutdown_forgives_map_removal	-	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
 mut_pressure_timeout_uncounted	-	glidefs:a_pressure_flush_that_times_out_is_counted	-
 mut_head_publish_admits_older_gen	y	kernels	head_kernel
-mut_head_fence_ignores_lease	y	kernels	head_kernel
+mut_head_token_gen_only	y	kernels	head_kernel
 mut_head_seize_admits_lower	y	kernels	head_kernel
 mut_head_seize_admits_equal	y	kernels	head_kernel
 mut_head_publish_past_window	y	kernels	head_kernel
@@ -284,3 +284,7 @@ mut_head_resolve_adopts_foreign	y	kernels	head_kernel
 mut_head_corrupt_head_serves	y	kernels	head_kernel
 mut_head_asleep_never_seized	y	kernels	head_kernel
 mut_head_delete_refuses_corrupt	y	kernels	head_kernel
+mut_head_pending_ignores_nonce	y	kernels	head_kernel
+mut_create_takes_caller_inc	y	kernels	head_kernel
+mut_rebase_overwrites_window	y	kernels	head_kernel
+mut_higher_tok_reads_dead	y	kernels	head_kernel

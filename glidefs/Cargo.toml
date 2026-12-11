@@ -323,7 +323,7 @@ test-fault-injection = []
 
 # `head_kernel` mutants (kernels/Cargo.toml).
 mut_head_publish_admits_older_gen = ["glidefs-kernels/mut_head_publish_admits_older_gen"]
-mut_head_fence_ignores_lease = ["glidefs-kernels/mut_head_fence_ignores_lease"]
+mut_head_token_gen_only = ["glidefs-kernels/mut_head_token_gen_only"]
 mut_head_seize_admits_lower = ["glidefs-kernels/mut_head_seize_admits_lower"]
 mut_head_seize_admits_equal = ["glidefs-kernels/mut_head_seize_admits_equal"]
 mut_head_publish_past_window = ["glidefs-kernels/mut_head_publish_past_window"]
@@ -338,6 +338,13 @@ mut_head_resolve_adopts_foreign = ["glidefs-kernels/mut_head_resolve_adopts_fore
 mut_head_corrupt_head_serves = ["glidefs-kernels/mut_head_corrupt_head_serves"]
 mut_head_asleep_never_seized = ["glidefs-kernels/mut_head_asleep_never_seized"]
 mut_head_delete_refuses_corrupt = ["glidefs-kernels/mut_head_delete_refuses_corrupt"]
+
+mut_head_pending_ignores_nonce = ["glidefs-kernels/mut_head_pending_ignores_nonce"]
+
+
+mut_create_takes_caller_inc = ["glidefs-kernels/mut_create_takes_caller_inc"]
+mut_rebase_overwrites_window = ["glidefs-kernels/mut_rebase_overwrites_window"]
+mut_higher_tok_reads_dead = ["glidefs-kernels/mut_higher_tok_reads_dead"]
 
 [dependencies]
 glidefs-kernels = { path = "../kernels" }

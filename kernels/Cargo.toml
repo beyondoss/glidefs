@@ -528,8 +528,8 @@ mut_zc4_slot_wait_ignores_deadline = []
 # `head_kernel` (the per-volume head register). Each is red in Verus on the named theorem and in `kernels/tests/head_kernel.rs`, calling the real kernel.
 # A write with an older gen and the head lease is the holder: Verus red on `head_kernel::thm_a_superseded_holder_is_refused` and `thm_a_superseded_holder_is_refused_forever`.
 mut_head_publish_admits_older_gen = []
-# The fence compares the gen only: the same theorems.
-mut_head_fence_ignores_lease = []
+# The fence token drops the lease revision (gen only, as the design text read): Verus red on `head_kernel::thm_the_token_names_one_holder` and `lemma_a_same_generation_refork_is_fenced`.
+mut_head_token_gen_only = []
 # A seize at any gen replaces the head (the gen falls): Verus red on `head_kernel::thm_gen_published_and_reserved_never_decrease` and `thm_seize_closes_the_window`.
 mut_head_seize_admits_lower = []
 # A seize at the head's own gen is admitted: Verus red on `head_kernel::thm_seize_closes_the_window` (the gen rises strictly).
@@ -538,7 +538,7 @@ mut_head_seize_admits_equal = []
 mut_head_publish_past_window = []
 # A reserve sets the window top from the published mark (it can fall): Verus red on `head_kernel::thm_gen_published_and_reserved_never_decrease`.
 mut_head_reserve_shrinks = []
-# A seize leaves the old holder's window open: Verus red on `head_kernel::thm_seize_closes_the_window`.
+# A seize leaves the old holder's window open (matrix mut_late_put_names): Verus red on `head_kernel::thm_seize_closes_the_window` and `thm_late_put_unnamed`.
 mut_head_seize_keeps_window = []
 # A sleep leaves its window open past the packs it named: Verus red on `head_kernel::thm_sleep_closes_the_window`.
 mut_head_sleep_keeps_window = []
@@ -558,6 +558,17 @@ mut_head_corrupt_head_serves = []
 mut_head_asleep_never_seized = []
 # Liveness: a corrupt head refuses its delete: Verus red on `head_kernel::lemma_a_corrupt_head_is_deleted` and `lemma_the_whole_head_read_is_deleted`.
 mut_head_delete_refuses_corrupt = []
+
+# A pack key of another incarnation counts as pending (matrix N2, N3): Verus red on `head_kernel::thm_a_foreign_key_is_never_pending`.
+mut_head_pending_ignores_nonce = []
+
+
+# The create takes the incarnation from the caller's command instead of minting it (D19): Verus red on `head_kernel::thm_create_mints_the_nonce` and `thm_a_dead_nonce_stays_dead`.
+mut_create_takes_caller_inc = []
+# A holder's rebase overwrites the window counters with its (stale) view instead of merging by max (D15): Verus red on `head_kernel::thm_window_counters_monotone`.
+mut_rebase_overwrites_window = []
+# A key under a higher token than the head's is read as dead, not pending (D15): Verus red on `head_kernel::thm_a_higher_token_key_is_pending`.
+mut_higher_tok_reads_dead = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
