@@ -2297,7 +2297,10 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_behind_a_hung_clean_claim_fails_eio() {
         let (handler, cache, sibling, _t) = hung_clean_claim(300, true).await;
-        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.write(512, &[0xCCu8; 512], false)).await.expect("the CLEAN wait ignored its deadline");
+        eprintln!("DBG before write: raw state {}", cache.block_state(0).raw());
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), handler.write(512, &[0xCCu8; 512], false)).await;
+        eprintln!("DBG after: raw state {} r={:?} metrics={}", cache.block_state(0).raw(), r.is_ok(), handler.metrics.snapshot().clean_wait_timeouts);
+        let r = r.expect("the CLEAN wait ignored its deadline");
         assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
         assert_eq!(handler.metrics.snapshot().clean_wait_timeouts, 1);
         assert!(cache.block_state(0).is_clean());
