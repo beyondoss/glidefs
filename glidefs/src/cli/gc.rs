@@ -20,7 +20,7 @@ use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
 use tracing::{error, info, warn};
 
-use crate::block::content_store::ContentStore;
+use crate::block::content_store::{put_claim, ClaimEnd, ContentStore};
 use glidefs_kernels::gc_liveness::{self, Def, FinalAction, GcAction};
 use crate::block::pack::PackId;
 use crate::block::volume_manifest::VolumeManifest;
@@ -679,15 +679,15 @@ async fn reconcile_layers(
             let claim_path = ObjectPath::from(crate::oci::layer_store::layer_claim_key(db_path, &digest, token));
             // Create-if-absent: the key carries this pass's token, so one that already stands means two passes hold the same token. The
             // claim is refused and nothing is touched (the delete decision then keeps the layer).
-            let own_claim = match object_store.put_opts(&claim_path, object_store::PutPayload::from(token.to_string()), if cfg!(feature = "mut_gc_claim_plain_put") { object_store::PutOptions::default() } else { object_store::PutMode::Create.into() }).await {
-                Ok(_) => true,
-                Err(object_store::Error::AlreadyExists { .. }) => {
+            let own_claim = match put_claim(object_store, &claim_path, token, if cfg!(feature = "mut_gc_claim_plain_put") { object_store::PutMode::Overwrite } else { object_store::PutMode::Create }).await {
+                ClaimEnd::Held => true,
+                ClaimEnd::Standing => {
                     stats.claims_failed += 1;
                     stats.token_collisions += 1;
-                    error!(layer = %digest, token, "a layer claim already stands under this pass's token: the claim is refused and nothing is touched");
+                    error!(layer = %digest, token, "a layer claim already stands under this pass's token and is not its own: the claim is refused and nothing is touched");
                     false
                 }
-                Err(e) => {
+                ClaimEnd::Failed(e) => {
                     stats.claims_failed += 1;
                     error!(layer = %digest, error = %e, "failed to claim a layer");
                     false
@@ -704,7 +704,7 @@ async fn reconcile_layers(
                 delta.deleted_layers.push(digest.clone());
             }
             // Only the owner removes a claim.
-            if own_claim && gc_liveness::claim_removable(token, token, false) {
+            if own_claim {
                 if !remove_own_claim(object_store, &claim_path, token).await {
                     if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
                         stats.claims_undeleted += 1;
@@ -797,7 +797,8 @@ async fn remove_own_claim(store: &Arc<dyn object_store::ObjectStore>, path: &Obj
     use glidefs_kernels::attempts::{next_try, Next, Site};
     // Only the owner's token removes a claim (`claim_removable`), and a claim key ends in its owner's token.
     let expected_suffix = format!("/{token}");
-    if !path.as_ref().ends_with(&expected_suffix) || !gc_liveness::claim_removable(token, token, false) {
+    let owner = path.filename().and_then(|f| f.parse::<u64>().ok());
+    if !path.as_ref().ends_with(&expected_suffix) || !owner.is_some_and(|o| gc_liveness::claim_removable(o, token, false)) {
         warn!(key = %path, token, "refused to remove a claim that is not this collector's own");
         return false;
     }
@@ -1186,15 +1187,15 @@ async fn reconcile_oci_blobs(
     let mut claimed: Vec<(String, bool, bool)> = Vec::new();
     for hex in to_claim {
         let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
-        let own_claim = match store.put_opts(&claim_path, object_store::PutPayload::from(token.to_string()), if cfg!(feature = "mut_gc_claim_plain_put") { object_store::PutOptions::default() } else { object_store::PutMode::Create.into() }).await {
-            Ok(_) => true,
-            Err(object_store::Error::AlreadyExists { .. }) => {
+        let own_claim = match put_claim(store, &claim_path, token, if cfg!(feature = "mut_gc_claim_plain_put") { object_store::PutMode::Overwrite } else { object_store::PutMode::Create }).await {
+            ClaimEnd::Held => true,
+            ClaimEnd::Standing => {
                 stats.claims_failed += 1;
                 stats.token_collisions += 1;
-                error!(blob = %hex, token, "a blob claim already stands under this pass's token: the claim is refused and nothing is touched");
+                error!(blob = %hex, token, "a blob claim already stands under this pass's token and is not its own: the claim is refused and nothing is touched");
                 false
             }
-            Err(e) => {
+            ClaimEnd::Failed(e) => {
                 stats.claims_failed += 1;
                 error!(blob = %hex, error = %e, "failed to claim an oci blob");
                 false
@@ -1225,7 +1226,7 @@ async fn reconcile_oci_blobs(
             delta.deleted_layers.push(state_key(&hex));
         }
         // Only the owner removes a claim.
-        if own_claim && gc_liveness::claim_removable(token, token, false) {
+        if own_claim {
             if !remove_own_claim(store, &claim_path, token).await {
                 if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
                     stats.claims_undeleted += 1;
@@ -1374,6 +1375,9 @@ async fn reconcile_chunk_packs(
             Ok(()) => true,
             Err(e) => {
                 stats.claims_failed += 1;
+                if matches!(e, crate::block::content_store::ContentStoreError::PackClaimStanding { .. }) {
+                    stats.token_collisions += 1;
+                }
                 error!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
                 false
             }
@@ -1409,24 +1413,30 @@ async fn reconcile_chunk_packs(
     };
     for ((chunk_idx, pack_id), own_claim, blocking) in claimed {
         let listed = &second[&(chunk_idx, pack_id)];
+        let mut decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+        if decision == FinalAction::Delete && !gc_liveness::may_act(now_ms(), expires_ms) {
+            stats.claims_expired += 1;
+            warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
+            decision = FinalAction::Release;
+        }
         let result: Result<bool> = async {
-            let mut decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
-            if decision == FinalAction::Delete && !gc_liveness::may_act(now_ms(), expires_ms) {
-                stats.claims_expired += 1;
-                warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
-                decision = FinalAction::Release;
-            }
             if decision == FinalAction::Delete {
                 content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
-            }
-            // After the delete (or on release): the collector drops its own claim, and only that one. A claim another collector left
-            // (crashed, slow) stays: it retires the key for writers and blocks no collector.
-            if own_claim {
-                content_store.clear_own_claim(chunk_idx, pack_id, token).await?;
             }
             Ok(decision == FinalAction::Delete)
         }
         .await;
+        // After the delete (or on release, or when the delete failed): the collector drops its own claim, and only that one. A claim another
+        // collector left (crashed, slow) stays: it retires the key for writers and blocks no collector. One that cannot be removed stays for
+        // good (the next pass has a new token): it is counted and logged at error, never dropped quietly.
+        if own_claim {
+            if let Err(e) = content_store.clear_own_claim(chunk_idx, pack_id, token).await {
+                if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
+                    stats.claims_undeleted += 1;
+                }
+                error!(chunk_idx, pack_id, error = %e, "failed to remove the collector's own pack claim");
+            }
+        }
         match result {
             Ok(true) => {
                 delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
@@ -1888,6 +1898,18 @@ impl GcTestReport {
 
     pub fn dead_found(&self) -> usize {
         self.stats.dead_found
+    }
+    /// Own claims that could not be written (the pack is kept).
+    pub fn claims_failed(&self) -> usize {
+        self.stats.claims_failed
+    }
+    /// Own claims that could not be removed (they stay for good).
+    pub fn claims_undeleted(&self) -> usize {
+        self.stats.claims_undeleted
+    }
+    /// Claims refused because one already stood under the pass's token.
+    pub fn token_collisions(&self) -> usize {
+        self.stats.token_collisions
     }
     pub fn eligible_for_deletion(&self) -> usize {
         self.stats.eligible_for_deletion
@@ -2793,6 +2815,8 @@ mod tests {
         fail_delete: Mutex<Vec<String>>,
         /// delete() of a key containing the string fails this many more times, then works.
         flaky_delete: Mutex<Vec<(String, usize)>>,
+        /// The next put() of a key containing the string lands and is then re-sent (the client retried a 5xx): the answer is the re-send's.
+        land_resent: Mutex<Vec<String>>,
     }
 
     impl FaultyGetStore {
@@ -2803,6 +2827,7 @@ mod tests {
                 gets: Mutex::new(Vec::new()),
                 fail_delete: Mutex::new(Vec::new()),
                 flaky_delete: Mutex::new(Vec::new()),
+                land_resent: Mutex::new(Vec::new()),
             }
         }
 
@@ -2825,6 +2850,13 @@ mod tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> ObjectStoreResult<PutResult> {
+            let resent = {
+                let mut v = self.land_resent.lock().unwrap();
+                v.iter().position(|f| location.as_ref().contains(f.as_str())).map(|i| v.remove(i)).is_some()
+            };
+            if resent {
+                self.inner.put_opts(location, payload.clone(), opts.clone()).await?;
+            }
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -3280,6 +3312,84 @@ mod tests {
         assert_eq!(claims[0].1, 99, "another collector's claim is never removed");
         let (id, _) = cs.stream_chunk_pack(0, pack, one_block_pack(9), 4096, &owner("vm1", 1)).await.unwrap();
         assert_ne!(id, pack, "the claimed key stays retired for writers");
+    }
+
+    /// A pack claim that already stands under the pass's token (two passes holding one token) is refused: the pack is kept, the collision is
+    /// counted, and the standing claim is neither overwritten nor deleted. (`mut_pack_claim_plain_put` overwrites it and deletes the pack.)
+    #[tokio::test]
+    async fn a_pack_claim_under_a_standing_token_keeps_the_pack_and_the_claim() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x4545454545454545;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        // The next pass's lease token is 2^60 + 1 (the lease stands at 2^60, above any clock seed): a claim stands there already.
+        const HIGH: u64 = 1 << 60;
+        s3.put(&ObjectPath::from("test/exports/vm1/gc.lease"), format!("{HIGH} 0").into()).await.unwrap();
+        let standing = cs.claim_path_for_test(0, pack, HIGH + 1);
+        s3.put(&standing, vec![9u8].into()).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!((report.packs_deleted(), report.token_collisions(), report.claims_failed()), (0, 1, 1), "the pack is kept and the collision counted");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), "the pack stands");
+        assert_eq!(s3.get(&standing).await.unwrap().bytes().await.unwrap().as_ref(), &[9u8], "the standing claim is untouched");
+    }
+
+    /// A pack claim that cannot be removed after the pass is counted and logged at error, whether the pack went or not (`mut_gc_claim_delete_uncounted`).
+    #[tokio::test]
+    async fn test_gc_counts_a_pack_claim_it_could_not_remove() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x5656565656565656;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        faulty.fail_delete.lock().unwrap().push(".claim.".into());
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 1, "the pack itself goes");
+        assert_eq!(report.claims_undeleted(), 1, "its own claim could not be removed and the pass says so");
+    }
+
+    /// A claim whose PUT landed and was re-sent by the client (so the store answered "already exists") is the pass's own: the layer and the
+    /// blob are collected, nothing is counted as a collision, and the claim is removed (`mut_claim_own_landed_refused`).
+    #[tokio::test]
+    async fn test_gc_holds_a_claim_that_landed_under_a_retried_put() {
+        use crate::oci::blob_pool::blob_key;
+        use crate::oci::layer_store::{ensure_layer_stored, put_image_descriptor, ImageDescriptor};
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
+        let db = "test";
+        let orphan = format!("sha256:{}", "dd".repeat(32));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("f").unwrap();
+        h.set_size(4);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_cksum();
+        b.append(&h, &b"abcd"[..]).unwrap();
+        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(b.into_inner().unwrap())).await.unwrap();
+        put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "sha256:c".into(), layers: vec![], layer_sizes: vec![] })
+            .await
+            .unwrap();
+        let budget = AtomicUsize::new(100);
+        let mut state = GcState::default();
+        let (delta, _) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
+        state.apply_delta(delta);
+        faulty.land_resent.lock().unwrap().push("layer-claims".into());
+        let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
+        assert_eq!((stats.layers_deleted, stats.token_collisions, stats.claims_failed, stats.claims_undeleted), (1, 0, 0, 0), "the layer goes, no collision");
+        assert!(s3.list(Some(&ObjectPath::from(format!("{db}/layer-claims/")))).next().await.is_none(), "the claim that landed was removed, not left to leak");
+
+        let oci = "test/exports/pfx/oci";
+        s3.put(&ObjectPath::from(blob_key(oci, "orphan")), vec![1u8].into()).await.unwrap();
+        s3.put(&ObjectPath::from(blob_key(oci, "cfg")), vec![1u8].into()).await.unwrap();
+        s3.put(&ObjectPath::from(format!("{oci}/manifests/latest")), br#"{"schemaVersion":2,"config":{"digest":"sha256:cfg","size":1},"layers":[]}"#.to_vec().into())
+            .await
+            .unwrap();
+        faulty.land_resent.lock().unwrap().push("/claims/".into());
+        let (_, stats) = reconcile_oci_blobs(&s3, "test/exports/pfx", &GcState::default(), Duration::ZERO, &AtomicUsize::new(100), false).await.unwrap();
+        assert_eq!((stats.oci_blobs_deleted, stats.token_collisions, stats.claims_failed, stats.claims_undeleted), (1, 0, 0, 0));
+        assert!(s3.list(Some(&ObjectPath::from(format!("{oci}/claims/")))).next().await.is_none(), "no blob claim is left");
     }
 
     /// Collector tokens are unique and rising, so claim keys of different collectors never collide.
