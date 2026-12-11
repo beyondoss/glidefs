@@ -13,6 +13,8 @@
 //!   newer token owns it -> `Fenced`; a different version under the writer's own token -> `Rebase` (its own earlier PUT landed with its reply lost
 //!   and the next pass carries newer bytes: take the store's ETag and publish again); any other writer's version -> `Conflict` (it never
 //!   replaces a version it did not read).
+//! * [`on_ambiguous`]: a PUT that errored with neither success nor a refusal (503, timeout, reset) may have landed: the store holding exactly the
+//!   bytes sent is `Landed` (the writer owns the version), anything else `NotLanded` (the error stands).
 //! * [`ending_of`]: what a failed publish does to the writer's work. Only a foreign newer token (`Fenced`) or a purged manifest (`Gone`)
 //!   `Abandon`s it (a drain ends and drops its dirty blocks, the flush scheduler stops): the volume belongs to another holder or is gone. A
 //!   `Conflict` (a version under a lower or no token) and a refusal to publish over an unversioned object `Halt` it: nothing proves the
@@ -42,7 +44,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_m1_today` (an absent object is overwritten, as `put_manifest(None)`
 //! was), `mut_m5_today` (an unversioned object is overwritten), `mut_m2_today` (the writer never adopts its own landed PUT: the retry wedges),
-//! `mut_adopt_foreign` (a conflict adopts another writer's version), `mut_cache_serves_unchecked` (a cached manifest is served without
+//! `mut_adopt_foreign` (a conflict adopts another writer's version), `mut_ambiguous_not_landed` (an errored PUT that landed is reported failed), `mut_cache_serves_unchecked` (a cached manifest is served without
 //! asking the store).
 
 use vstd::prelude::*;
@@ -206,6 +208,67 @@ pub fn on_conflict(store: Option<&[u8]>, ours: &[u8], store_token: u128, held_to
             }
         },
     }
+}
+
+// ---- A PUT that errored without a refusal ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Landing {
+    /// The store holds the bytes this writer sent: the PUT took effect and the error (a 5xx, a timeout, a reset) is the lost response.
+    /// The publish is done: take the store's ETag.
+    Landed,
+    /// The store holds other bytes or none: the PUT did not take effect. The error is the writer's to surface.
+    NotLanded,
+}
+
+/// A PUT that failed with neither success nor a refusal (503, timeout, reset) may have landed (E-s3-lost). The re-read decides, and only by the
+/// bytes: the store holds exactly what this writer sent -> `Landed`; anything else (other bytes, absent) -> `NotLanded`. The same test
+/// `conflict_spec` applies to a refusal, so a landed PUT is owned by its writer whichever way the response was lost.
+pub open spec fn landing_spec(store: Option<Seq<u8>>, ours: Seq<u8>) -> Landing {
+    match store {
+        Some(c) => if c == ours && !cfg!(feature = "mut_ambiguous_not_landed") { Landing::Landed } else { Landing::NotLanded },
+        None => Landing::NotLanded,
+    }
+}
+
+pub fn on_ambiguous(store: Option<&[u8]>, ours: &[u8]) -> (r: Landing)
+    ensures
+        r == landing_spec(opt_view(store), ours@),
+{
+    match store {
+        Some(c) => {
+            if bytes_eq(c, ours) && !cfg!(feature = "mut_ambiguous_not_landed") {
+                Landing::Landed
+            } else {
+                Landing::NotLanded
+            }
+        },
+        None => Landing::NotLanded,
+    }
+}
+
+/// An errored PUT is never reported landed unless the store holds the bytes it sent: no foreign version is adopted through the error path.
+pub proof fn thm_an_errored_put_lands_only_as_the_bytes_it_sent(store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        landing_spec(store, ours) == Landing::Landed ==> store == Some(ours),
+{
+}
+
+/// Liveness partner: a PUT that landed (the model's lost response) and then errored is owned by the writer, not left to a retry: the re-read
+/// names it `Landed`, so the writer holds its version and the caller has an owner and a deleter for the object.
+pub proof fn lemma_an_errored_put_that_landed_is_owned(w: World, id: int, content: Seq<u8>, e1: Seq<u8>)
+    requires
+        inv(w),
+        w.etags,
+        !w.ws[id].fenced && !w.ws[id].gone,
+        (w.ws[id].view is Versioned && w.head is Some && w.head->0.etag == w.ws[id].view_etag) || (w.ws[id].view is Absent && w.head is None),
+        fresh(w, e1, content),
+    ensures
+        ({
+            let lost = publish(w, id, content, e1, true);
+            lost.head is Some && lost.head->0.content == content && landing_spec(Some(lost.head->0.content), content) == Landing::Landed
+        }),
+{
 }
 
 // ---- A failed publish ----
@@ -796,6 +859,14 @@ mod tests {
         assert_eq!(on_conflict(Some(b"manifest-7"), b"manifest-7", 5, 5), Resolution::Adopt);
         // An unfenced writer's own landed PUT is adopted too.
         assert_eq!(on_conflict(Some(b"manifest-7"), b"manifest-7", 0, 0), Resolution::Adopt);
+    }
+
+    /// `mut_ambiguous_not_landed`: an errored PUT whose bytes the store holds took effect; any other bytes, or none, did not.
+    #[test]
+    fn an_errored_put_that_landed_is_owned() {
+        assert_eq!(on_ambiguous(Some(b"manifest-7"), b"manifest-7"), Landing::Landed);
+        assert_eq!(on_ambiguous(Some(b"theirs"), b"manifest-7"), Landing::NotLanded, "a foreign version is never adopted through an error");
+        assert_eq!(on_ambiguous(None, b"manifest-7"), Landing::NotLanded);
     }
 
     #[test]

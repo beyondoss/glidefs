@@ -1640,6 +1640,12 @@ where
                 let _ = writeln!(output, "glidefs_owed_markers {}", crate::block::content_store::owed_markers());
             }
             {
+                use std::fmt::Write;
+                let _ = writeln!(output, "# HELP glidefs_take_back_failed_total Deletes of an object whose PUT errored (so it may have landed) that failed too; the key stays owed and is retried");
+                let _ = writeln!(output, "# TYPE glidefs_take_back_failed_total counter");
+                let _ = writeln!(output, "glidefs_take_back_failed_total {}", crate::block::content_store::take_backs_failed());
+            }
+            {
                 use crate::block::pack::{ABORT_ABANDONED, ABORT_ABORTED, ABORT_RETRIED, ABORT_SHUTDOWN_PENDING, ABORT_UNSCHEDULED};
                 use std::fmt::Write;
                 use std::sync::atomic::Ordering;
