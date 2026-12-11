@@ -1929,6 +1929,10 @@ impl GcTestReport {
 }
 
 #[cfg(test)]
+#[path = "gc_cost.rs"]
+mod gc_cost;
+
+#[cfg(test)]
 mod tests {
     /// The sweep's delete spares an entry written again since it was read (a recreated volume's cut reaching the same sequence), and
     /// removes one that is unchanged (the in-memory stand-in for the conditional DELETE).
