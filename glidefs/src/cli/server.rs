@@ -1078,7 +1078,7 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
     serve_with_router(built, config_path).await
 }
 
-/// A server task that panicked: counted with every other panic (`glidefs_task_panics_total`, `task::record_panic`) and logged at ERROR.
+/// A server task that panicked: counted with every other panic (`task::record_panic`) and logged at ERROR.
 fn fail_server_task(join_err: &tokio::task::JoinError) {
     crate::task::record_panic();
     error!(error = %join_err, "server task panicked");
