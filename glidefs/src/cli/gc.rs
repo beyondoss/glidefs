@@ -187,9 +187,11 @@ struct GcStats {
     markers_undeleted: usize,
     /// Own claims that could not be written (the pass releases instead of deleting).
     claims_failed: usize,
-    /// Own layer or blob claims whose delete failed: the claim stays and stops a bless or publish of that digest until the next pass or an
-    /// operator's abandon.
+    /// Own layer or blob claims whose delete failed on every try (`attempts::Site::ClaimRelease`): only the owner's token may remove a claim
+    /// and the next pass has a new token, so the claim stays and stops a bless or publish of that digest until an operator's abandon.
     claims_undeleted: usize,
+    /// Deletes the shared budget refused (the item is left for the next pass).
+    budget_denied: usize,
     live_packs: usize,
     known_packs: usize,
     dead_found: usize,
@@ -225,6 +227,7 @@ impl GcStats {
         self.markers_undeleted += other.markers_undeleted;
         self.claims_failed += other.claims_failed;
         self.claims_undeleted += other.claims_undeleted;
+        self.budget_denied += other.budget_denied;
         self.live_packs += other.live_packs;
         self.known_packs += other.known_packs;
         self.dead_found += other.dead_found;
@@ -334,6 +337,7 @@ pub async fn run_gc(
     println!("Markers undeleted:       {}", stats.markers_undeleted);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Claims undeleted:        {}", stats.claims_undeleted);
+    println!("Budget denied:           {}", stats.budget_denied);
     println!("Live packs:              {}", stats.live_packs);
     println!("Snapshots checked:       {}", stats.snapshots_checked);
     println!("Known packs:             {}", stats.known_packs);
@@ -469,11 +473,13 @@ async fn reconcile_snapshot_index(
             continue;
         }
         if !try_claim_delete_slot(budget) {
+            stats.budget_denied += 1;
             break;
         }
         // A volume name that is purged and created again restarts its snapshot sequences, so a cut can write this very key again after the
         // read above: the entry is deleted only while the store still holds the version the sweep decided on.
         let Some(read_etag) = read_etag else {
+            stats.index_deletes_failed += 1;
             warn!(key = %path, "the snapshot index entry's version is unknown; it is left");
             continue;
         };
@@ -631,6 +637,7 @@ async fn reconcile_layers(
             }
             // One budget slot per layer keeps a single run's churn bounded.
             if !try_claim_delete_slot(budget) {
+                stats.budget_denied += 1;
                 continue;
             }
             if cfg!(feature = "mut_g14_today") {
@@ -664,14 +671,11 @@ async fn reconcile_layers(
             }
             // Only the owner removes a claim.
             if own_claim && gc_liveness::claim_removable(token, token, false) {
-                match object_store.delete(&claim_path).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => {
-                        if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
-                            stats.claims_undeleted += 1;
-                        }
-                        warn!(layer = %digest, error = %e, "failed to remove the collector's own layer claim");
+                if !remove_own_claim(object_store, &claim_path).await {
+                    if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
+                        stats.claims_undeleted += 1;
                     }
+                    warn!(layer = %digest, "failed to remove the collector's own layer claim");
                 }
             }
         } else if !state.dead_layers.contains_key(&digest) {
@@ -750,6 +754,28 @@ async fn delete_layer_subtree(
         }
     }
     Ok(deleted)
+}
+
+/// Remove the collector's own claim at `path`: a failed delete is tried again up to `attempts::Site::ClaimRelease` times (only this pass's
+/// token may remove it, so no later pass can). `false` after the last failure: the caller counts it (`claims_undeleted`) and the claim stays
+/// until an operator's abandon. NotFound is a delete already done.
+async fn remove_own_claim(store: &Arc<dyn object_store::ObjectStore>, path: &ObjectPath) -> bool {
+    use glidefs_kernels::attempts::{next_try, Next, Site};
+    let mut failed = 0u32;
+    loop {
+        match store.delete(path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => return true,
+            Err(e) => {
+                failed += 1;
+                let again = !cfg!(feature = "mut_gc_claim_delete_no_retry") && next_try(Site::ClaimRelease, failed, true) == Next::Again;
+                if !again {
+                    warn!(key = %path, error = %e, tries = failed, "the collector's own claim could not be removed");
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(50 * u64::from(failed))).await;
+            }
+        }
+    }
 }
 
 /// Atomically claim one delete slot from the shared budget.
@@ -1046,6 +1072,8 @@ async fn reconcile_oci_blobs(
                     stats.oci_blobs_deleted += 1;
                 } else if try_claim_delete_slot(budget) {
                     to_claim.push(hex);
+                } else {
+                    stats.budget_denied += 1;
                 }
             }
         }
@@ -1093,14 +1121,11 @@ async fn reconcile_oci_blobs(
         }
         // Only the owner removes a claim.
         if own_claim && gc_liveness::claim_removable(token, token, false) {
-            match store.delete(&claim_path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => {
-                    if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
-                        stats.claims_undeleted += 1;
-                    }
-                    warn!(blob = %hex, error = %e, "failed to remove the collector's own blob claim");
+            if !remove_own_claim(store, &claim_path).await {
+                if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
+                    stats.claims_undeleted += 1;
                 }
+                warn!(blob = %hex, "failed to remove the collector's own blob claim");
             }
         }
     }
@@ -1203,6 +1228,8 @@ async fn reconcile_chunk_packs(
                 stats.eligible_for_deletion += 1;
                 if try_claim_delete_slot(budget) {
                     to_claim.push((chunk_idx, pack_id));
+                } else {
+                    stats.budget_denied += 1;
                 }
             }
         }
@@ -1225,6 +1252,7 @@ async fn reconcile_chunk_packs(
         let own_claim = match content_store.claim_pack(chunk_idx, pack_id, token).await {
             Ok(()) => true,
             Err(e) => {
+                stats.claims_failed += 1;
                 warn!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
                 false
             }
@@ -1344,14 +1372,15 @@ async fn markers_block(
         let reclaimable = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
                 // A manifest that exists but does not parse is unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One
-                // read decides both, so the verdict cannot straddle a delete. A base or layer name has no definition: absent manifest there
+                // read decides both. A base or layer name has no definition: absent manifest there
                 // means "not published yet", never "gone".
                 let (stamp, unparsed) = match content_store.get_manifest(&volume).await? {
                     Some((data, _)) => match VolumeManifest::deserialize(&data) {
                         Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
                         Err(e) => {
                             warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's manifest does not parse");
-                            (None, true)
+                            // Mutant: an unparsable holder manifest reads as "no manifest", so the definition decides.
+                            (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
                         }
                     },
                     None => (None, false),
@@ -2538,6 +2567,8 @@ mod tests {
         gets: Mutex<Vec<String>>,
         /// delete() of a key containing any of these fails (a connection reset).
         fail_delete: Mutex<Vec<String>>,
+        /// delete() of a key containing the string fails this many more times, then works.
+        flaky_delete: Mutex<Vec<(String, usize)>>,
     }
 
     impl FaultyGetStore {
@@ -2547,6 +2578,7 @@ mod tests {
                 fault_keys: Mutex::new(HashSet::new()),
                 gets: Mutex::new(Vec::new()),
                 fail_delete: Mutex::new(Vec::new()),
+                flaky_delete: Mutex::new(Vec::new()),
             }
         }
 
@@ -2604,7 +2636,14 @@ mod tests {
         }
 
         async fn delete(&self, location: &ObjectPath) -> ObjectStoreResult<()> {
-            if self.fail_delete.lock().unwrap().iter().any(|f| location.as_ref().contains(f.as_str())) {
+            let flaky = self.flaky_delete.lock().unwrap().iter_mut().any(|(f, n)| {
+                let hit = *n > 0 && location.as_ref().contains(f.as_str());
+                if hit {
+                    *n -= 1;
+                }
+                hit
+            });
+            if flaky || self.fail_delete.lock().unwrap().iter().any(|f| location.as_ref().contains(f.as_str())) {
                 return Err(object_store::Error::Generic {
                     store: "FaultyGetStore",
                     source: Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "simulated delete failure")),
@@ -2912,6 +2951,24 @@ mod tests {
         assert_eq!(report.packs_deleted(), 0, "an unparsable holder manifest is not 'the volume is gone'");
         assert!(report.manifest_errors() >= 1, "and the pass counts it");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
+        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays: an unparsable manifest is not 'no manifest'");
+    }
+
+    /// A claim removal that fails transiently is retried inside the pass (`attempts::Site::ClaimRelease`) and leaves no claim behind; one that
+    /// keeps failing is given up on. Red under `mut_gc_claim_delete_no_retry`.
+    #[tokio::test]
+    async fn test_gc_retries_the_removal_of_its_own_claim() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
+        let path = ObjectPath::from("test/layer-claims/aa/7");
+        s3.put(&path, vec![1u8].into()).await.unwrap();
+        faulty.flaky_delete.lock().unwrap().push(("layer-claims".into(), 2));
+        assert!(remove_own_claim(&s3, &path).await, "two failures are retried");
+        assert!(s3.head(&path).await.is_err(), "and the claim is gone");
+        s3.put(&path, vec![1u8].into()).await.unwrap();
+        faulty.fail_delete.lock().unwrap().push("layer-claims".into());
+        assert!(!remove_own_claim(&s3, &path).await, "a delete that never works gives up after the bound");
+        assert!(s3.head(&path).await.is_ok());
     }
 
     /// A pack whose marker cannot be judged (the holder's manifest GET fails) is kept, and the pass counts it; red if the error reads as "no marker".
