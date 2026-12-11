@@ -823,7 +823,7 @@ impl Drop for AttachGuard {
         } else {
             // No runtime to run the unwind on: the export stays in the map until restart. Never silent. The attempt's intent is already durable;
             // it leaves the live set as `attempt` drops here, and the sweep (or the next start's) decides it.
-            router.count_skipped_unwind(&name);
+            router.count_skipped_unwind(&name, attempt.as_ref());
             error!(export = %name, "attach interrupted with no runtime to unwind it on: its intent is left to the sweep");
         }
     }
@@ -1664,6 +1664,18 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
+                let _ = writeln!(output, "# HELP glidefs_owed_cleanups Cleanups of failed creates and purges the store would not take after its retries: each is replayed until it lands (alert: > 0 for 15m)");
+                let _ = writeln!(output, "# TYPE glidefs_owed_cleanups gauge");
+                let _ = writeln!(output, "glidefs_owed_cleanups {}", router.owed_cleanups());
+                let _ = writeln!(output, "# HELP glidefs_owed_attempts_total Replays of owed cleanups attempted (a rate that stays up is a store that will not take the delete)");
+                let _ = writeln!(output, "# TYPE glidefs_owed_attempts_total counter");
+                let _ = writeln!(output, "glidefs_owed_attempts_total {}", router.owed_attempts_total());
+                let _ = writeln!(output, "# HELP glidefs_owed_oldest_age_seconds Age of the oldest owed cleanup, 0 when none (alert: > 3600)");
+                let _ = writeln!(output, "# TYPE glidefs_owed_oldest_age_seconds gauge");
+                let _ = writeln!(output, "glidefs_owed_oldest_age_seconds {}", router.owed_oldest_age_secs());
+                let _ = writeln!(output, "# HELP glidefs_owed_journal_failures_total Owed-cleanup journal writes or removals that failed: a restart would lose or replay the entry");
+                let _ = writeln!(output, "# TYPE glidefs_owed_journal_failures_total counter");
+                let _ = writeln!(output, "glidefs_owed_journal_failures_total {}", router.owed_journal_failures());
                 let _ = writeln!(output, "# HELP glidefs_owed_fork_children Child manifests of failed forks whose delete is owed: each pins its packs until the name is created again");
                 let _ = writeln!(output, "# TYPE glidefs_owed_fork_children gauge");
                 let _ = writeln!(output, "glidefs_owed_fork_children {}", router.owed_fork_children());
@@ -1821,6 +1833,9 @@ where
                     let _ = writeln!(output, "# HELP glidefs_publishes_too_late_total manifest publishes refused because a pack they name has a marker older than the publish deadline (gc_liveness axiom T-publish)");
                     let _ = writeln!(output, "# TYPE glidefs_publishes_too_late_total counter");
                     let _ = writeln!(output, "glidefs_publishes_too_late_total {}", crate::block::content_store::PUBLISHES_TOO_LATE.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_nbd_disconnect_failures_total kernel NBD disconnects that failed for a reason other than the device being gone already: the device may still be connected");
+                    let _ = writeln!(output, "# TYPE glidefs_nbd_disconnect_failures_total counter");
+                    let _ = writeln!(output, "glidefs_nbd_disconnect_failures_total {}", crate::block::nbd::DISCONNECT_FAILURES.load(Ordering::Relaxed));
                 }
                 let _ = writeln!(
                     output,
@@ -2939,6 +2954,64 @@ mod tests {
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert!(resp.status().is_success(), "{}", resp.status());
         assert!(keys(&store).await.is_empty(), "the purge left objects: {:?}", keys(&store).await);
+    }
+
+    /// The unwind of a failed create cannot delete its manifest (the store 503s past its retries): the cleanup is owed, counted, and journaled,
+    /// and a later pass finishes it, also in a process that started after the failure (a restart over the same cache dir). Red under
+    /// `mut_owed_forgets_failed` (the failed cleanup leaves the books and the manifest stays for ever).
+    #[tokio::test]
+    async fn a_failed_unwind_is_owed_and_a_later_pass_finishes_it() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+
+        store.fail_definition_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(keys(&store).await.iter().any(|k| k.ends_with("/manifests/vol1")), "the failed purge left the manifest");
+        assert_eq!(router.owed_cleanups(), 1, "the failed cleanup is owed, not left to a purge nobody may send");
+
+        // A restart over the same cache dir resumes it, and its pass deletes the manifest.
+        drop(router);
+        let restarted = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(restarted.owed_cleanups(), 1, "the journal survives the restart");
+        restarted.settle_owed().await;
+        assert!(keys(&store).await.is_empty(), "the pass left objects: {:?}", keys(&store).await);
+        assert_eq!(restarted.owed_cleanups(), 0, "a finished cleanup leaves the books");
+        assert_eq!(restarted.owed_journal_failures(), 0);
+        let again = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(again.owed_cleanups(), 0, "and its journal entry");
+    }
+
+    /// A purge whose manifest DELETE fails answers an error and leaves the export's definition (the retry handle); if the caller never retries,
+    /// the owed purge is finished by a later pass with the token it was admitted with.
+    #[tokio::test]
+    async fn a_failed_purge_is_owed_and_a_later_pass_finishes_it() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
+        assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
+        assert_eq!(router.owed_cleanups(), 1);
+        assert!(!keys(&store).await.is_empty());
+
+        // The first replay fails too (the store still 503s): the entry stays, is counted, and waits before the next attempt.
+        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        router.settle_owed().await;
+        assert_eq!((router.owed_cleanups(), router.owed_attempts_total()), (1, 1));
+        router.settle_owed().await;
+        assert_eq!(router.owed_attempts_total(), 1, "an entry still inside its wait was attempted again");
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+
+        router.settle_owed().await;
+        assert!(keys(&store).await.is_empty(), "the pass left objects: {:?}", keys(&store).await);
+        assert_eq!(router.owed_cleanups(), 0);
+        assert_eq!(router.owed_attempts_total(), 2);
     }
 
     fn blank_config() -> crate::config::ExportConfig {
@@ -4295,6 +4368,35 @@ mod tests {
         // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// The fleet's create and delete: a fork of a source (the index GET is the one `index/images/` is for an image) carrying an attach token, then its purge under that token, against a counting store.
+    /// The table is the S3 request count of one sandbox's create and one delete, by verb and key (`GET index/images/` is the shared hot prefix).
+    #[tokio::test]
+    async fn s3_requests_of_a_tokened_image_fork_and_of_its_purge() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+
+        store.reset();
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
+        let from = from.as_str();
+        let resp = request(&router, Method::PUT, "/api/exports/box1", Some(from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        eprintln!("== TOKENED FORK requests ==\n{}", store.table());
+        eprintln!("TOKENED FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/box1?purge=true&generation=2&lease_revision=1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        eprintln!("== TOKENED PURGE requests ==\n{}", store.table());
+        eprintln!("TOKENED PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
     }
 
     /// A fork copies a cached source with no HEAD of its own. When the store's object moved since it was cached, the recheck after the child

@@ -121,6 +121,12 @@ mut_rollback_deletes_other = ["glidefs-kernels/mut_rollback_deletes_other"]
 mut_rollback_keeps_sent = ["glidefs-kernels/mut_rollback_keeps_sent"]
 mut_rollback_forgives_unread = ["glidefs-kernels/mut_rollback_forgives_unread"]
 mut_marker_forgets_failed = ["glidefs-kernels/mut_marker_forgets_failed"]
+mut_owed_forgets_failed = ["glidefs-kernels/mut_owed_forgets_failed"]
+mut_owed_sweeps_live = ["glidefs-kernels/mut_owed_sweeps_live"]
+# owed journal: one entry per name (a later obligation replaces an earlier one): `a_purge_and_an_unwind_owed_for_one_name_both_settle`.
+mut_owed_keyed_by_name = []
+# owed journal: a nonce that is not a number reads as 0: `an_unparsable_entry_or_a_bad_nonce_is_reported`.
+mut_owed_bad_nonce_is_zero = []
 mut_claim_collision_taken_back = ["glidefs-kernels/mut_claim_collision_taken_back"]
 mut_claim_own_landed_refused = ["glidefs-kernels/mut_claim_own_landed_refused"]
 # `ContentStore::claim_pack` is a plain PUT again: a claim standing under the token is overwritten, not refused.
