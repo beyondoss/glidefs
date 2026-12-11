@@ -444,14 +444,22 @@ enum Detaching {
     Stranded(Stranded),
 }
 
+/// A create held after it claimed its name, for tests that interleave it with a purge.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Default)]
+struct CreateGate {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 /// What `claim_export` took.
 enum Claim {
     /// Nothing to remove: a detach reports.
     Done,
     /// Another teardown runs on the name.
     Refused,
-    /// No export (a purge sweeps the store state).
-    Absent,
+    /// No export (a purge sweeps the store state, holding the name `Closing` until it ends so a create cannot start under it).
+    Absent(Option<ClosingMark>),
     /// The live export, now `Closing`.
     Live(Box<ExportState>),
     /// A stranded detach's retained state, now `Closing`.
@@ -696,6 +704,9 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
+    #[cfg(any(test, feature = "test-utils"))]
+    create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
     /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
     /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
     /// find a fork child's pool; documented in ARCHITECTURE.md).
@@ -1045,6 +1056,8 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-utils"))]
+            create_gate: parking_lot::Mutex::new(None),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             owed: parking_lot::Mutex::new(owed.into_iter().map(|c| (c.key(), Self::new_entry(c))).collect()),
             owed_journal,
@@ -2108,6 +2121,17 @@ impl ExportRouter {
                 current: self.exports.len(),
                 max: self.max_exports,
             });
+        }
+
+        // The name is held from here: nothing that removes or purges it can see it absent while this create has files open.
+        let _creating = self.claim_for_create(&name)?;
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let gate = self.create_gate.lock().clone();
+            if let Some(g) = gate {
+                g.reached.notify_one();
+                g.release.notified().await;
+            }
         }
 
         info!(
@@ -4400,16 +4424,46 @@ impl ExportRouter {
                 _ => Claim::Done,
             },
             Act::DropStrand => {
-                held.remove(name);
-                Claim::Absent
+                held.insert(name.to_string(), Detaching::Closing);
+                Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
             }
             Act::Drain | Act::Proceed => match self.exports.remove(name) {
                 Some((_k, state)) => {
                     held.insert(name.to_string(), Detaching::Closing);
                     Claim::Live(Box::new(state))
                 }
-                None => Claim::Absent,
+                // A purge of a name nothing serves holds it for its whole sweep: a create of the name that starts meanwhile is refused
+                // (`detach_handoff::entry`, `Loc::Closing`), so the purge cannot report done while the create goes live.
+                None if op == glidefs_kernels::detach_handoff::Op::Purge => {
+                    held.insert(name.to_string(), Detaching::Closing);
+                    Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
+                }
+                None => Claim::Absent(None),
             },
+        }
+    }
+
+    /// Claim `name` for a create, atomically with the decision (`detach_handoff::entry`, `Op::Create`): the name is `Closing` from here until the
+    /// returned mark drops (the export is in the map, or the create failed), so a purge or detach of the name that starts meanwhile is refused
+    /// (`Detaching`) instead of seeing it absent while the create has opened its cache files, and a second create of the name is refused too.
+    fn claim_for_create(&self, name: &str) -> Result<Option<ClosingMark>, RouterError> {
+        use glidefs_kernels::detach_handoff::{Act, Loc, Op, entry};
+        if cfg!(feature = "mut_create_unclaimed") {
+            return Ok(None);
+        }
+        let mut held = self.detaching.lock();
+        let loc = match held.get(name) {
+            Some(Detaching::Closing) => Loc::Closing,
+            Some(Detaching::Stranded(_)) => Loc::Stranded,
+            None if self.exports.contains_key(name) => Loc::Serving,
+            None => Loc::Absent,
+        };
+        match entry(Op::Create, loc) {
+            Act::Proceed => {
+                held.insert(name.to_string(), Detaching::Closing);
+                Ok(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
+            }
+            _ => Err(RouterError::Detaching(name.to_string())),
         }
     }
 
@@ -4919,7 +4973,7 @@ impl ExportRouter {
                 return Ok(());
             }
             Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
-            Claim::Absent => {
+            Claim::Absent(_held) => {
                 if purge {
                     self.purge_absent_export(name).await?;
                 }
@@ -6261,6 +6315,42 @@ mod tests {
         // Delete again (idempotent)
         let result = router.delete_export_definition("delete-vol").await;
         assert!(result.is_ok(), "Delete again should succeed");
+    }
+
+    /// A create and a purge of one name exclude each other (`mut_create_unclaimed`, glidefs-create-purge-same-name-race): a purge that starts while
+    /// a create holds the name (its files open, not yet in `exports`) is refused, not reported done over the create; a create that starts while a
+    /// purge sweeps the name is refused; once each ends the other runs.
+    #[tokio::test]
+    async fn a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router(&temp_dir).await);
+        let gate = Arc::new(CreateGate::default());
+        *router.create_gate.lock() = Some(Arc::clone(&gate));
+
+        let creating = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.create_export(test_export_config("racer"), false, None, None).await })
+        };
+        gate.reached.notified().await; // the create holds the name, has not inserted into `exports`
+        let purge = router.purge_export("racer", 0, 0).await;
+        assert!(matches!(purge, Err(RouterError::Detaching(_))), "a purge over a create in flight is refused: {purge:?}");
+        let second = router.create_export(test_export_config("racer"), false, None, None).await;
+        assert!(matches!(second, Err(RouterError::Detaching(_))), "a second create of the name is refused: {second:?}");
+
+        gate.release.notify_one();
+        creating.await.unwrap().expect("the create finishes");
+        *router.create_gate.lock() = None;
+        assert!(router.get_handler("racer").await.is_some(), "the create went live");
+        router.purge_export("racer", 0, 0).await.expect("the purge runs once the create is done");
+        assert!(router.get_handler("racer").await.is_none());
+
+        // The other way: a create meeting a purge of an absent name that is mid-sweep is refused too.
+        let claim = router.claim_export(glidefs_kernels::detach_handoff::Op::Purge, "swept");
+        assert!(matches!(claim, Claim::Absent(Some(_))), "a purge of an absent name holds it");
+        let c = router.create_export(test_export_config("swept"), false, None, None).await;
+        assert!(matches!(c, Err(RouterError::Detaching(_))), "no create under a purge's sweep: {c:?}");
+        drop(claim);
+        router.create_export(test_export_config("swept"), false, None, None).await.expect("the sweep ended");
     }
 
     #[tokio::test]

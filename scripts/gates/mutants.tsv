@@ -39,6 +39,7 @@ mut_closed_tag_still_cuts	y	glidefs:test_a_closed_owner_refuses_a_late_cut	-
 mut_corrupt_is_fresh	-	kernels	-
 mut_count_by_deltas	claimed	-	GAPS:C2
 mut_counter_wraps	y	kernels	-
+mut_create_unclaimed	-	glidefs:a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
 mut_cut_publishes_with_skips	claimed	-	GAPS:C2
 mut_cut_refuses_a_clean_pass	claimed	-	GAPS:C2
