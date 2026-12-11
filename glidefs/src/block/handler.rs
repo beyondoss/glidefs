@@ -2225,8 +2225,9 @@ pub(crate) mod tests {
     }
 
     /// A handler over `FailingObjectStore` whose block 0 lives only in the store, with its GETs hung and a sibling write parked inside its fetch
-    /// holding block 0 `CLEAN`. The handler's wait deadline is `deadline_ms`.
-    async fn hung_clean_claim(deadline_ms: u64) -> (Arc<BlockHandler>, Arc<WriteCache<crate::block::state::Active>>, tokio::task::JoinHandle<()>, TempDir) {
+    /// holding block 0 `CLEAN`. The handler's wait deadline is `deadline_ms`. With `leaked` the claimant is instead a claim that is never settled,
+    /// taken without the sibling's per-block write lock (a plain write queues on that lock before it reaches the CLEAN wait).
+    async fn hung_clean_claim(deadline_ms: u64, leaked: bool) -> (Arc<BlockHandler>, Arc<WriteCache<crate::block::state::Active>>, tokio::task::JoinHandle<()>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let s3 = Arc::new(FailingObjectStore::new());
         let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
@@ -2259,9 +2260,14 @@ pub(crate) mod tests {
         let sibling = {
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
-                let _ = handler.write(0, &[0xBBu8; 512], false).await;
+                if !leaked {
+                    let _ = handler.write(0, &[0xBBu8; 512], false).await;
+                }
             })
         };
+        if leaked {
+            std::mem::forget(cache.claim_block_for_materialization_leaked(0).expect("block 0 is claimable"));
+        }
         let start = std::time::Instant::now();
         while !cache.block_state(0).is_clean() {
             assert!(start.elapsed() < std::time::Duration::from_secs(20), "the sibling never claimed block 0");
@@ -2276,7 +2282,7 @@ pub(crate) mod tests {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_behind_a_hung_clean_claim_fails_eio() {
-        let (handler, cache, sibling, _t) = hung_clean_claim(300).await;
+        let (handler, cache, sibling, _t) = hung_clean_claim(300, false).await;
         let start = std::time::Instant::now();
         let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(512, 512, false)).await.expect("the CLEAN wait ignored its deadline");
         assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
@@ -2286,11 +2292,11 @@ pub(crate) mod tests {
         sibling.abort();
     }
 
-    /// The same for a plain write (`backfill_and_write`'s CLEAN wait).
+    /// The same for a plain write (`backfill_and_write`'s CLEAN wait) behind a claim that is never settled.
     /// Red under `mut_zc5_clean_wait_ignores_deadline`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_behind_a_hung_clean_claim_fails_eio() {
-        let (handler, cache, sibling, _t) = hung_clean_claim(300).await;
+        let (handler, cache, sibling, _t) = hung_clean_claim(300, true).await;
         let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.write(512, &[0xCCu8; 512], false)).await.expect("the CLEAN wait ignored its deadline");
         assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
         assert_eq!(handler.metrics.snapshot().clean_wait_timeouts, 1);
