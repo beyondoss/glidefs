@@ -199,7 +199,7 @@ mut_teardown_releases_before_delete	-	kernels	-
 mut_token_revision_dominates	y	kernels	-
 mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_head_is_not_absent	-
 mut_unwind_ignores_identity	-	glidefs:an_unwind_never_purges_a_live_same_token_attach	-
-mut_unwind_keeps_manifest	-	glidefs:a_create_whose_attach_fence_put_landed_then_failed_leaves_no_object	-
+mut_unwind_keeps_manifest	-	glidefs:a_create_whose_definition_save_fails_leaves_no_object	-
 mut_unwind_removes_recovered_wal	claimed	kernels	GATES-1
 mut_w1_today	-	kernels	-
 mut_w2_cut_ignores_inflight	claimed	kernels	GATES-1

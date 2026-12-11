@@ -2663,8 +2663,8 @@ mod tests {
     struct PutFailingStore {
         inner: object_store::memory::InMemory,
         fail_puts: std::sync::atomic::AtomicBool,
-        /// The next this-many PUTs of a `manifests/vol1` object land in the store and then report an error (a 503 whose PUT was applied).
-        land_then_fail: std::sync::atomic::AtomicU32,
+        /// The next this-many PUTs of the definition `vol1/export.json` fail without landing: the create has written its manifest, then cannot save.
+        fail_definition_puts: std::sync::atomic::AtomicU32,
         /// The next this-many DELETEs of a `manifests/vol1` object fail.
         fail_manifest_deletes: std::sync::atomic::AtomicU32,
     }
@@ -2674,7 +2674,7 @@ mod tests {
             Self {
                 inner: object_store::memory::InMemory::new(),
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
-                land_then_fail: std::sync::atomic::AtomicU32::new(0),
+                fail_definition_puts: std::sync::atomic::AtomicU32::new(0),
                 fail_manifest_deletes: std::sync::atomic::AtomicU32::new(0),
             }
         }
@@ -2714,19 +2714,18 @@ mod tests {
                     )),
                 });
             }
-            let lands_then_fails = location.as_ref().ends_with("/manifests/vol1")
+            if location.as_ref().ends_with("/vol1/export.json")
                 && self
-                    .land_then_fail
+                    .fail_definition_puts
                     .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok();
-            let put = self.inner.put_opts(location, payload, opts).await;
-            if lands_then_fails && put.is_ok() {
+                    .is_ok()
+            {
                 return Err(object_store::Error::Generic {
                     store: "PutFailingStore",
-                    source: Box::new(std::io::Error::other("503 SlowDown: the PUT was applied")),
+                    source: Box::new(std::io::Error::other("503 SlowDown: the definition was not saved")),
                 });
             }
-            put
+            self.inner.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
@@ -2878,20 +2877,20 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// A create whose attach-fence PUT of the new volume's manifest errors after it landed leaves nothing in the store: the unwind (the volume has
-    /// no definition, so no later purge can find its pool) deletes the manifest the create wrote. `exports/{pool}/manifests/{name}` stayed in S3
-    /// for ever when only the in-memory export was torn down (r150/s on i7i: 10 manifests).
+    /// A create that wrote its manifest and then fails (here: the definition cannot be saved) leaves nothing in the store: the unwind (the volume
+    /// has no definition, so no later purge can find a custom pool) deletes the manifest the create wrote. `exports/{pool}/manifests/{name}`
+    /// stayed in S3 for ever when only the in-memory export was torn down. (A PUT that errored after it landed is owned by the content store.)
     #[tokio::test]
-    async fn a_create_whose_attach_fence_put_landed_then_failed_leaves_no_object() {
+    async fn a_create_whose_definition_save_fails_leaves_no_object() {
         use futures::TryStreamExt;
         let temp = TempDir::new().unwrap();
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
 
-        store.land_then_fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_definition_puts.store(1, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "the fence PUT's error is the create's");
-        assert_eq!(store.land_then_fail.load(std::sync::atomic::Ordering::SeqCst), 0, "the PUT was injected");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "the definition save's error is the create's");
+        assert_eq!(store.fail_definition_puts.load(std::sync::atomic::Ordering::SeqCst), 0, "the PUT was injected");
 
         let left: Vec<object_store::ObjectMeta> = object_store::ObjectStore::list(store.as_ref(), None).try_collect().await.unwrap();
         let left: Vec<_> = left.iter().map(|m| m.location.to_string()).collect();
@@ -2916,10 +2915,10 @@ mod tests {
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
 
-        store.land_then_fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_definition_puts.store(1, std::sync::atomic::Ordering::SeqCst);
         store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let left = keys(&store).await;
         assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "the failed purge left the manifest: {left:?}");
         assert!(router.unsaved_unwind_failures() >= 1, "the failure is counted");
