@@ -19,6 +19,8 @@ use tokio::sync::{Notify, watch};
 use glidefs_kernels::attempts::{Next, Site, next_try};
 use glidefs_kernels::device_map_kernel::{Load, load_verdict, needs_write, written_after};
 
+/// Devices that could not be taken down after their map write failed at registration (`glidefs_ublk_unregister_failures_total`): each is leaked.
+pub static UNREGISTER_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Changes the writer gave up on after its bounded retries (`glidefs_ublk_device_map_give_ups_total`): every flush waiting on them got an error.
 pub static GIVE_UPS: AtomicU64 = AtomicU64::new(0);
 /// Writes of the map that failed (each is retried with backoff; `glidefs_ublk_device_map_write_failures_total`).

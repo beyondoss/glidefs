@@ -3669,10 +3669,15 @@ impl ExportRouter {
                 if let Err(e) = flush.wait().await {
                     // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
                     let device = self.ublk_server.lock().await.take_device(name);
-                    if let Some(device) = device {
-                        let _ = crate::block::ublk::unregister_device(name, device).await;
+                    let mut msg = e.to_string();
+                    if let Some(device) = device
+                        && let Err(u) = crate::block::ublk::unregister_device(name, device).await
+                    {
+                        crate::block::ublk::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
+                        msg = format!("{msg}; and taking the device down failed: {u}");
                     }
-                    return Err(RouterError::Io(std::io::Error::other(e)));
+                    return Err(RouterError::Io(std::io::Error::other(msg)));
                 }
                 info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
                 info!(export = %name, path = %path.display(), "ublk device registered");

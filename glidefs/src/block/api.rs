@@ -1729,13 +1729,16 @@ where
                     let _ = writeln!(output, "glidefs_ublk_teardown_attempts_failed_total {failed}");
                 }
                 {
-                    use crate::block::ublk::device_map::{GIVE_UPS, QUARANTINED, WRITE_FAILURES};
+                    use crate::block::ublk::device_map::{GIVE_UPS, QUARANTINED, UNREGISTER_FAILURES, WRITE_FAILURES};
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_write_failures_total writes of ublk_devices.json that failed (each is retried with backoff; a create or delete waits on it). Rising means the cache dir is unwritable");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_write_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_write_failures_total {}", WRITE_FAILURES.load(Ordering::Relaxed));
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_give_ups_total changes of ublk_devices.json given up on after bounded retries (the waiting create or delete got an error)");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_give_ups_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_give_ups_total {}", GIVE_UPS.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_unregister_failures_total ublk devices that could not be taken down after their device-map write failed at registration (each is leaked)");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_unregister_failures_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_unregister_failures_total {}", UNREGISTER_FAILURES.load(Ordering::Relaxed));
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_quarantined_total startup files ublk_devices.json that existed and could not be read or parsed, set aside as .corrupt");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_quarantined_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_quarantined_total {}", QUARANTINED.load(Ordering::Relaxed));
