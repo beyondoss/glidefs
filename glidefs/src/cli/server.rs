@@ -259,6 +259,17 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         });
     }
 
+    // A cleanup the store would not take after its retries (a create's unwind, a purge) is owed: replayed here until it lands.
+    {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                router.settle_owed().await;
+            }
+        });
+    }
+
     // Prefetch chunk metadata from S3.
     {
         let prefetched = router.prefetch_chunk_metas().await;

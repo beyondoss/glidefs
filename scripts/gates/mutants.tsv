@@ -171,6 +171,10 @@ mut_oci7_today	claimed	kernels	GATES-1
 mut_oci8_today	claimed	kernels	GATES-1
 mut_oci9_today	-	glidefs:test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it	-
 mut_orphan_purge_skips_pool	-	kernels	-
+mut_owed_bad_nonce_is_zero	-	glidefs:an_unparsable_entry_or_a_bad_nonce_is_reported	-
+mut_owed_forgets_failed	y	glidefs:a_failed_unwind_is_owed_and_a_later_pass_finishes_it	-
+mut_owed_keyed_by_name	-	glidefs:a_purge_and_an_unwind_owed_for_one_name_both_settle	-
+mut_owed_sweeps_live	y	glidefs:the_owed_pass_leaves_a_live_name_alone	-
 mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
