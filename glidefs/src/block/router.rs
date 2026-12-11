@@ -3921,7 +3921,6 @@ impl ExportRouter {
                     Ok(()) => RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation and was taken down"))),
                     Err(u) => {
                         crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
-                        error!(export = %name, unregister_error = %u, "ublk device lost its reservation and could not be taken down: the device is leaked");
                         RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation, and taking it down failed: {u}")))
                     }
                 });
