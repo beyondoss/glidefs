@@ -202,6 +202,8 @@ struct GcStats {
     claims_undeleted: usize,
     /// Packs decided `Delete` whose bulk DELETE the store did not confirm: they stay in the store (not counted as deleted) and the next pass reclaims them.
     pack_deletes_failed: usize,
+    /// Own claims kept because their pack's DELETE failed or is unconfirmed (it may still land): they stay as tombstones, logged at warn.
+    claims_kept: usize,
     /// Claims refused because a claim already stood under this pass's token (two passes holding one token): counted in `claims_failed` too.
     token_collisions: usize,
     /// Deletes the shared budget refused (the item is left for the next pass).
@@ -247,6 +249,7 @@ impl GcStats {
         self.leases_unreaped += other.leases_unreaped;
         self.claims_undeleted += other.claims_undeleted;
         self.pack_deletes_failed += other.pack_deletes_failed;
+        self.claims_kept += other.claims_kept;
         self.budget_denied += other.budget_denied;
         self.token_collisions += other.token_collisions;
         self.live_packs += other.live_packs;
@@ -363,6 +366,7 @@ pub async fn run_gc(
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Claims undeleted:        {}", stats.claims_undeleted);
     println!("Pack deletes failed:     {}", stats.pack_deletes_failed);
+    println!("Claims kept (delete open): {}", stats.claims_kept);
     println!("Budget denied:           {}", stats.budget_denied);
     println!("Token collisions:        {}", stats.token_collisions);
     println!("Live packs:              {}", stats.live_packs);
@@ -1431,27 +1435,41 @@ async fn reconcile_chunk_packs(
         let listed = &second[&(chunk_idx, pack_id)];
         decisions.push((chunk_idx, pack_id, gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)));
     }
-    // The lease window is read once, before the batch is sent: a batch that would end after the lease expires is not sent, and every pack in
-    // it is released (the claims are removed below, the packs stay for the next pass).
-    if decisions.iter().any(|d| d.2 == FinalAction::Delete) && !gc_liveness::may_act(now_ms(), expires_ms) {
-        for d in decisions.iter_mut().filter(|d| d.2 == FinalAction::Delete) {
-            stats.claims_expired += 1;
-            warn!(chunk_idx = d.0, pack_id = d.1, "delete skipped: the collector lease would expire first");
-            d.2 = FinalAction::Release;
+    // The Delete decisions go in batches of at most `DELETE_BATCH` keys (one request each), sent one after another. The lease window is read
+    // before each batch is sent (`gc_liveness::may_act`): a batch that would end after the lease expires is not sent, and every pack in it
+    // is released (nothing was sent, so its claim is removed below and the pack stays for the next pass).
+    let mut deleted_keys: HashSet<(u32, PackId)> = HashSet::new();
+    let mut unsettled: HashSet<(u32, PackId)> = HashSet::new();
+    for batch in decisions.chunks_mut(gc_liveness::DELETE_BATCH) {
+        if batch.iter().any(|d| d.2 == FinalAction::Delete) && !gc_liveness::may_act(now_ms(), expires_ms) {
+            for d in batch.iter_mut().filter(|d| d.2 == FinalAction::Delete) {
+                stats.claims_expired += 1;
+                warn!(chunk_idx = d.0, pack_id = d.1, "delete skipped: the collector lease would expire first");
+                d.2 = FinalAction::Release;
+            }
         }
+        // Exactly the packs decided `Delete` (`gc_liveness::batch_keys`), per-key results. A pack the store did not confirm gone may still be
+        // deleted by a request that lands late: it is counted, logged at error, never counted as deleted, and its claim stays (below).
+        let deleted = content_store.delete_decided_packs(batch).await;
+        stats.pack_deletes_failed += deleted.failed.len();
+        for &(chunk_idx, pack_id) in &deleted.failed {
+            warn!(chunk_idx, pack_id, errors = ?deleted.errors, "failed to delete pack: it may still be deleted, so its claim stays");
+        }
+        deleted_keys.extend(deleted.gone.iter().copied());
+        unsettled.extend(deleted.failed.iter().copied());
     }
-    // One bulk DELETE of exactly the packs decided `Delete` (`gc_liveness::batch_keys`), then one of the collector's own claims. A pack the
-    // store did not confirm gone stays (counted, logged at error) and is never reported as deleted; the next pass reclaims it.
-    let deleted = content_store.delete_decided_packs(&decisions).await;
-    stats.pack_deletes_failed += deleted.failed.len();
-    for &(chunk_idx, pack_id) in &deleted.failed {
-        warn!(chunk_idx, pack_id, errors = ?deleted.errors, "failed to delete pack");
-    }
-    let deleted_keys: HashSet<(u32, PackId)> = deleted.gone.iter().copied().collect();
-    // After the deletes (or on release, or when a delete failed): the collector drops its own claims, and only those. A claim another
-    // collector left (crashed, slow) stays: it retires the key for writers and blocks no collector. One that cannot be removed stays for
-    // good (the next pass has a new token): it is counted and logged at error, never dropped quietly.
-    let own: Vec<(u32, PackId)> = claimed.iter().filter(|c| c.1).map(|c| c.0).collect();
+    // The collector drops its own claims, and only those, in one bulk request: after a DELETE the store confirmed, or when nothing was sent
+    // for the pack (released). A pack whose DELETE failed or is unconfirmed KEEPS its claim: the request may yet apply, and the claim stands
+    // until the DELETE has definitely finished (a paused collector still holds the key; clearing it would let a writer reuse the key and
+    // lose the pack). A claim another collector left (crashed, slow) stays: it retires the key for writers and blocks no collector. One that
+    // cannot be removed stays for good (the next pass has a new token): it is counted and logged at error, never dropped quietly.
+    let own: Vec<(u32, PackId)> = claimed
+        .iter()
+        .filter(|c| c.1)
+        .map(|c| c.0)
+        .filter(|k| !unsettled.contains(k) || cfg!(feature = "mut_clear_claim_after_failed_delete"))
+        .collect();
+    stats.claims_kept += claimed.iter().filter(|c| c.1 && !own.contains(&c.0)).count();
     if !own.is_empty() {
         let cleared = content_store.clear_own_claims(&own, token).await;
         for &(chunk_idx, pack_id) in &cleared.failed {
@@ -1461,11 +1479,11 @@ async fn reconcile_chunk_packs(
             error!(chunk_idx, pack_id, errors = ?cleared.errors, "failed to remove the collector's own pack claim");
         }
     }
-    for &((chunk_idx, pack_id), _, _) in &claimed {
-        if deleted_keys.contains(&(chunk_idx, pack_id)) {
+    for &(key @ (chunk_idx, pack_id), _, _) in &claimed {
+        if deleted_keys.contains(&key) {
             delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
             stats.packs_deleted += 1;
-        } else if !deleted.failed.contains(&(chunk_idx, pack_id)) {
+        } else if !unsettled.contains(&key) {
             info!(chunk_idx, pack_id, "pack not deleted: a marker or a root holds it");
         }
     }
@@ -1929,6 +1947,10 @@ impl GcTestReport {
     /// Own claims that could not be removed (they stay for good).
     pub fn claims_undeleted(&self) -> usize {
         self.stats.claims_undeleted
+    }
+    /// Own claims kept because their pack's DELETE was not confirmed.
+    pub fn claims_kept(&self) -> usize {
+        self.stats.claims_kept
     }
     /// Packs decided `Delete` whose bulk DELETE the store did not confirm (they stay for the next pass).
     pub fn pack_deletes_failed(&self) -> usize {
@@ -3380,10 +3402,12 @@ mod tests {
         assert_eq!(report.claims_undeleted(), 1, "its own claim could not be removed and the pass says so");
     }
 
-    /// A pack the bulk DELETE does not confirm gone stays in the store, is counted (`pack_deletes_failed`) and is not reported as deleted; its own
-    /// claim is still removed (so no tombstone is left), and the next pass reclaims it. The pack that did go is deleted in the same batch.
+    /// A pack the bulk DELETE does not confirm gone stays in the store, is counted (`pack_deletes_failed`) and is not reported as deleted, and
+    /// its own claim STAYS (`claims_kept`): a request that may still land must not free the key, so a writer of the same bytes gets a fresh id.
+    /// The pack that did go is deleted in the same batch and its claim is removed. The next pass reclaims the stayed pack. Red under
+    /// `mut_clear_claim_after_failed_delete`.
     #[tokio::test]
-    async fn test_a_pack_the_bulk_delete_did_not_confirm_stays_counted_and_is_reclaimed_next_pass() {
+    async fn test_a_pack_the_bulk_delete_did_not_confirm_keeps_its_claim_and_is_reclaimed_next_pass() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
@@ -3394,15 +3418,19 @@ mod tests {
         faulty.flaky_delete.lock().unwrap().push((".pack".into(), 1));
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!((report.packs_deleted(), report.pack_deletes_failed()), (1, 1), "one pack went, one is counted and kept");
-        assert_eq!(report.claims_undeleted(), 0, "both own claims are removed, the failed pack's too");
-        assert_eq!(list_all_packs(&cs).await.unwrap().len(), 1, "the unconfirmed pack stays in the store");
-        for pack in [a, b] {
-            assert!(cs.list_claims(0, pack).await.unwrap().is_empty(), "no claim left behind");
-        }
+        assert_eq!((report.packs_deleted(), report.pack_deletes_failed(), report.claims_kept()), (1, 1, 1), "one pack went, one is counted and kept");
+        assert_eq!(report.claims_undeleted(), 0);
+        let left = list_all_packs(&cs).await.unwrap();
+        assert_eq!(left.len(), 1, "the unconfirmed pack stays in the store");
+        let &(_, stayed) = left.iter().next().unwrap();
+        let gone = if stayed == a { b } else { a };
+        assert_eq!(cs.list_claims(0, stayed).await.unwrap().len(), 1, "the unconfirmed pack keeps its claim");
+        assert!(cs.list_claims(0, gone).await.unwrap().is_empty(), "the confirmed pack's claim is removed");
+        let (id, _) = cs.stream_chunk_pack(0, stayed, one_block_pack(1), 4096, &owner("vm9", 1)).await.unwrap();
+        assert_ne!(id, stayed, "a writer does not reuse a key whose DELETE may still land");
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!((report.packs_deleted(), report.pack_deletes_failed()), (1, 0), "the next pass reclaims it");
-        assert!(list_all_packs(&cs).await.unwrap().is_empty());
+        assert!(!list_all_packs(&cs).await.unwrap().contains(&(0, stayed)));
     }
 
     /// One pass reclaims every unnamed pack in one bulk DELETE and spares the pack a manifest names: the batch carries only the packs decided

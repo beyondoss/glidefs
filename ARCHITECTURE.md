@@ -697,14 +697,17 @@ conditional PUT and seeded from the clock, so tokens never repeat):
   Delete   gc_liveness::delete_decision per pack: Delete only if the own claim stands, no marker blocks, no root names the pack and
            every root was read. The Delete decisions are then sent together: gc_liveness::batch_keys picks exactly the packs decided
            Delete (Verus: the output is the Delete decisions in order, no Release key, none dropped), one S3 DeleteObjects request per
-           1000 keys (`ContentStore::delete_decided_packs`), with per-key results. gc_liveness::may_act is read once, before the batch
-           is sent: past the lease window every Delete is Released and nothing is sent. A pack the store did not confirm gone (a 404
+           1000 keys (`ContentStore::delete_decided_packs`), with per-key results. the batches (at most 1000 keys, one request each) go one
+           after another and gc_liveness::may_act is read before each is sent: past the lease window every Delete in it is Released
+           and nothing is sent. A pack the store did not confirm gone (a 404
            is gone) stays in the store, is counted (`Pack deletes failed`), logged at error and never counted as deleted; the next
            pass reclaims it under a fresh claim. Then the collector drops its own claims in one more bulk request
            (`clear_own_claims`; gc_liveness::claim_removable: only the owner removes a claim). The claim key ends in the pass's
            token and `claim_pack` returned Ok only after it created that key with the token as its body (or read the same body from
            a retried PUT), so the owner is known without a GET. A claim the store did not confirm gone stays for good (the next pass
-           has a new token) and is counted (`Claims undeleted`), also for a pack whose DELETE failed.
+           has a new token) and is counted (`Claims undeleted`). A pack whose DELETE failed or is unconfirmed (a per-key error, a
+           timeout, a 5xx) KEEPS its claim (`Claims kept`): the request may still land, and the claim stands until the DELETE has
+           definitely finished, so no writer reuses the key meanwhile. Only a confirmed DELETE (or one never sent) clears it.
            Per reclaimed pack: PUT claim + LIST markers + 2/1000 bulk DELETEs (it was PUT, LIST, GET, DELETE, DELETE, one pack at
            a time). The batch is only a grouping of decisions already made: a collector's decision and its DELETE are separate
            events in the model, so Theorem G is unchanged.

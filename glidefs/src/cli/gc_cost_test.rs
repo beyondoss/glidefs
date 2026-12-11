@@ -1,6 +1,7 @@
 //! MEASUREMENT HARNESS (not product code): the S3 requests one `glidefs gc` pass and one purge/snapshot delete issue, counted per verb and per
 //! key shape against an in-memory store, with a modelled round trip per request on tokio's paused clock (so a pass's duration is a function of
 //! its request pattern, not of this machine). Run: `cargo test -p glidefs --lib --features test-utils gc_cost -- --nocapture --test-threads=1`.
+#![allow(clippy::cast_possible_truncation, clippy::unreachable)]
 use super::*;
 use crate::block::content_store::ContentStore;
 use crate::block::volume_manifest::VolumeManifest;

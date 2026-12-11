@@ -36,6 +36,7 @@ mut_c2_today	claimed	kernels	GATES-1
 mut_cache_serves_unchecked	-	kernels	-
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_own_landed_refused	y	kernels	-
+mut_clear_claim_after_failed_delete	-	glidefs:test_a_pack_the_bulk_delete_did_not_confirm_keeps_its_claim_and_is_reclaimed_next_pass	-
 mut_clears_stale_claim	-	kernels	-
 mut_closed_marker_removed_early	y	glidefs:test_a_closed_marker_is_removed_only_when_older_than_the_request_bound	-
 mut_closed_tag_still_cuts	y	glidefs:test_a_closed_owner_refuses_a_late_cut	-

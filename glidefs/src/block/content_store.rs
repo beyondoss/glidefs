@@ -2028,9 +2028,6 @@ impl ContentStore {
     /// (owner == who) is the rule, and no read of the body is needed to know the owner. Per-key outcomes: a key the store did not confirm gone
     /// is in `failed` (and its error is logged at error); the caller counts it and the claim stays for good (the next pass has a new token).
     pub async fn clear_own_claims(&self, keys: &[(u32, super::pack::PackId)], token: u64) -> BulkDelete {
-        if !glidefs_kernels::gc_liveness::claim_removable(token, token, false) {
-            return BulkDelete::all_failed(keys, "a claim of this pass is not removable by it");
-        }
         let paths: Vec<ObjectPath> = keys.iter().map(|&(c, p)| self.claim_path(c, p, token)).collect();
         self.delete_bulk(keys, paths).await
     }
