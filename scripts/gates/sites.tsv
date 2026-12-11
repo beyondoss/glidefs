@@ -1,5 +1,5 @@
 # GlideFS site ratchet (scripts/gates/gate-sites.py): family, file, enclosing fn, kind, calls, status, ref, why.
-# gap = tracked work (ref: GAPS:<id> = 12-11 audit ~/.cache/tmp/perf1208/audit-glidefs/GAPS.md, UNREVIEWED = gate finding not yet read); the gap set only shrinks vs base.
+# gap = tracked work (ref: GAPS:<id> = 12-11 audit scripts/gates/GAPS.md, UNREVIEWED = gate finding not yet read); the gap set only shrinks vs base.
 # ok = reviewed, fine (why >= 20 chars). Fixing a gap site deletes its row.
 bound	glidefs/src/block/content_store.rs	stream_chunk_pack	limit_const	1	gap	GAPS:A14	known: 12-11 audit A14 (GAPS.md)
 bound	glidefs/src/block/live_count.rs	stored_bytes_exact	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..ENSURE_ROUNDS {
@@ -242,3 +242,4 @@ failloud	glidefs/src/block/router.rs	rollback_fork_child	log_only	1	ok	-	visible
 failloud	glidefs/src/block/ublk/device_map.rs	remove_stray_tmps	let_discard	1	gap	UNREVIEWED	a stray tmp that cannot be removed stays on disk silently; nothing counts it; not yet reviewed
 failloud	glidefs/src/block/ublk/device_map.rs	write_file	let_discard	1	gap	UNREVIEWED	cleanup of the tmp after a failed write: the write error is returned, but a failed remove leaves the tmp uncounted until the next start's remove_stray_tmps
 failloud	glidefs/src/block/ublk/device_map.rs	write_loop	is_ok_bool	1	ok	-	visible: metric glidefs_ublk_device_map_write_failures_total counts every failed write (note_failure) and give-up logs ERROR; res.is_ok() only feeds written_after
+effect	glidefs/src/block/pack_index_cache.rs	open_with_sizes	fs_remove	1	gap	UNREVIEWED	retires the legacy foyer_pack_index_v2 dir at open: NotFound is fine, any other error is returned; no kernel, no lock; not yet reviewed

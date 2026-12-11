@@ -62,6 +62,14 @@ red "an old unlisted site stays NEW until listed" 'NEW-SITE .*olddebt' 2>/dev/nu
 printf 'failloud\tglidefs/src/a.rs\tolddebt\tlet_discard\t1\tgap\tUNREVIEWED\told debt found by the gate\n' >> $rows; printf 'effect\tglidefs/src/a.rs\tolddebt\tstore_put\t1\tgap\tUNREVIEWED\told debt found by the gate\n' >> $rows
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: listing a site that exists unlisted on the base must be green"; exit 1; }; echo "green ok: pre-existing unlisted site listed as gap"
 git commit -qam "list old debt"
+# documented limit: the key is a call count, so a different argument in the same fn/kind/count keeps the row and stays green
+sed -i 's|delete(&m)|delete(\&other)|' glidefs/src/a.rs
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' && echo "green (documented key limit): a changed argument in the same fn/kind/count is not seen" || { echo "FAIL: key limit changed; update the docstring"; exit 1; }
+git checkout -q -- .
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
+# a base whose sites cannot be scanned fails closed (BAD-BASE, never a pass): its tree lists a source file whose blob is gone
+echo 'fn zz() {}' > glidefs/src/z.rs; git add -A; git commit -qm "z base"; blob=$(git rev-parse HEAD:glidefs/src/z.rs); git rm -q glidefs/src/z.rs; git commit -qm "z gone"
+rm -f ".git/objects/${blob:0:2}/${blob:2}"
+red_base HEAD~1 BAD-BASE
 echo "test-gate-sites OK"

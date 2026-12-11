@@ -15,6 +15,10 @@ behind an old listing. The row's status:
         now guarded or gone is STALE).
   ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
         is ALLOW-GREW unless it was a gap there: guard the site); a new failloud/bound `ok` row (or a gap flipped to ok) must carry why = `visible: metric|error ...`, the outcome a reviewer sees.
+Limits (documented, not hidden; the reviewer reads the fn): the key is a COUNT of calls per fn, so it cannot see an argument: swapping what a
+`delete(..)` deletes, in a fn that keeps the same kind and count, keeps its row and its verdict (test-gate-sites.sh "key limit"). GUARDED is a
+text check: release_marker (content_store.rs) counts as guarded because it names a kernel and a `.lock(`, though that lock guards the owed list,
+not the delete. Neither is a gate finding; a proof or a review owns them.
 Beyond's dev/.scripts/gate-effect-sites.py is the model (scan, key, ratchet); EFFECTS and the families here are GlideFS's own."""
 import sys, os, re, subprocess, collections
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -128,7 +132,7 @@ def tab(text):
     return [l.split("\t") for l in text.split("\n") if l.strip() and not l.startswith("#")]
 def keyof(r): return (r[0], r[1], r[2], r[3], int(r[4]))
 def lsfiles():
-    return [f for f in subprocess.check_output(["git", "-C", tree, "ls-files"]).decode().split("\n") if f.endswith(".rs")]
+    return [f for f in subprocess.check_output(["git", "-C", tree, "ls-files", "-z"]).decode().split("\0") if f.endswith(".rs")]
 rd = lambda f: open(os.path.join(tree, f), errors="replace").read()
 def rdbase(f): return subprocess.check_output(["git", "-C", tree, "show", f"{base}:{f}"], stderr=subprocess.DEVNULL).decode(errors="replace")
 nfiles = sum(1 for f in lsfiles() if SRC.match(f) and not SKIP.search(f))
@@ -164,8 +168,10 @@ if base:
         try: brows = tab(rdbase(ROWS))
         except subprocess.CalledProcessError: brows = None; bad.append(f"NO-BASE-ROWS: {base} has the gate but not {ROWS}; the ratchet cannot run")
     if has_gate and brows is not None:
-        bfiles = [f for f in subprocess.check_output(["git", "-C", tree, "ls-tree", "-r", "--name-only", base]).decode().split("\n") if f.endswith(".rs")]
-        bsites = scan(rdbase, bfiles, kernel_modules(bfiles))   # the base's own sites, same scanner: an unlisted OPEN site there is old debt, not new work
+        bfiles = [f for f in subprocess.check_output(["git", "-C", tree, "ls-tree", "-r", "-z", "--name-only", base]).decode().split("\0") if f.endswith(".rs")]
+        try: bsites = scan(rdbase, bfiles, kernel_modules(bfiles))
+        except Exception as e: bsites = {}; bad.append(f"BAD-BASE {base}: its sites could not be scanned ({type(e).__name__}); the ratchet cannot run (fail closed)")
+        # the base's own sites, same scanner: an unlisted OPEN site there is old debt, not new work
         bgap = {keyof(r) for r in brows if len(r) > 5 and r[5] == "gap"}; bok = {keyof(r) for r in brows if len(r) > 5 and r[5] == "ok"}
         for k, r in sorted(listed.items()):
             ks = " ".join(map(str, k))
