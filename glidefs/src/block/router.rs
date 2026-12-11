@@ -444,14 +444,30 @@ enum Detaching {
     Stranded(Stranded),
 }
 
+/// What `claim_for_create` took.
+enum Creating {
+    /// The name is held `Closing` (until the mark drops); `None` only when no claim is made (a mutant).
+    Held(Option<ClosingMark>),
+    /// An export is already served under the name: the create is the idempotent `Ok`.
+    Serving,
+}
+
+/// A create held after it claimed its name, for tests that interleave it with a purge.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Default)]
+struct CreateGate {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 /// What `claim_export` took.
 enum Claim {
     /// Nothing to remove: a detach reports.
     Done,
     /// Another teardown runs on the name.
     Refused,
-    /// No export (a purge sweeps the store state).
-    Absent,
+    /// No export (a purge sweeps the store state, holding the name `Closing` until it ends so a create cannot start under it).
+    Absent(Option<ClosingMark>),
     /// The live export, now `Closing`.
     Live(Box<ExportState>),
     /// A stranded detach's retained state, now `Closing`.
@@ -696,10 +712,15 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
+    #[cfg(any(test, feature = "test-utils"))]
+    create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
     /// Failed-create unwinds that left a kernel device or an owed teardown behind (`glidefs_cleanup_failures_total`).
     cleanup_failures: AtomicU64,
     /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
     bless_failures: AtomicU64,
+    /// Pressure flushes that outlived their budget (`glidefs_pressure_flush_timeouts_total`).
+    pressure_flush_timeouts: AtomicU64,
     /// ublk devices whose unregister failed (handed to the background teardown), by export name: the device number to ask the kernel about. A
     /// retry of the removal finds the name here and answers only once the kernel says the device is gone.
     ublk_owed: parking_lot::Mutex<HashMap<String, i32>>,
@@ -1062,8 +1083,11 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-utils"))]
+            create_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
             bless_failures: AtomicU64::new(0),
+            pressure_flush_timeouts: AtomicU64::new(0),
             ublk_owed: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
@@ -2154,6 +2178,23 @@ impl ExportRouter {
                 current: self.exports.len(),
                 max: self.max_exports,
             });
+        }
+
+        // The name is held from here: nothing that removes or purges it can see it absent while this create has files open.
+        let _creating = match self.claim_for_create(&name)? {
+            Creating::Serving => {
+                info!("Export '{}' already exists, skipping creation", name);
+                return Ok(());
+            }
+            held => held,
+        };
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let gate = self.create_gate.lock().clone();
+            if let Some(g) = gate {
+                g.reached.notify_one();
+                g.release.notified().await;
+            }
         }
 
         info!(
@@ -4454,8 +4495,13 @@ impl ExportRouter {
 
     /// Where the export named `name` lives (`detach_handoff::Loc`).
     fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
+        self.loc_in(&self.detaching.lock(), name)
+    }
+
+    /// [`Self::loc_of`] for a caller that already holds the `detaching` lock (a claim reads and writes it as one step).
+    fn loc_in(&self, held: &std::collections::HashMap<String, Detaching>, name: &str) -> glidefs_kernels::detach_handoff::Loc {
         use glidefs_kernels::detach_handoff::Loc;
-        match self.detaching.lock().get(name) {
+        match held.get(name) {
             Some(Detaching::Closing) => Loc::Closing,
             Some(Detaching::Stranded(_)) => Loc::Stranded,
             None if self.exports.contains_key(name) => Loc::Serving,
@@ -4468,12 +4514,7 @@ impl ExportRouter {
     fn claim_export(&self, op: glidefs_kernels::detach_handoff::Op, name: &str) -> Claim {
         use glidefs_kernels::detach_handoff::{Act, Loc};
         let mut held = self.detaching.lock();
-        let loc = match held.get(name) {
-            Some(Detaching::Closing) => Loc::Closing,
-            Some(Detaching::Stranded(_)) => Loc::Stranded,
-            None if self.exports.contains_key(name) => Loc::Serving,
-            None => Loc::Absent,
-        };
+        let loc = self.loc_in(&held, name);
         match glidefs_kernels::detach_handoff::entry(op, loc) {
             Act::Done => Claim::Done,
             Act::Refuse => Claim::Refused,
@@ -4482,16 +4523,46 @@ impl ExportRouter {
                 _ => Claim::Done,
             },
             Act::DropStrand => {
-                held.remove(name);
-                Claim::Absent
+                held.insert(name.to_string(), Detaching::Closing);
+                Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
             }
             Act::Drain | Act::Proceed => match self.exports.remove(name) {
                 Some((_k, state)) => {
                     held.insert(name.to_string(), Detaching::Closing);
                     Claim::Live(Box::new(state))
                 }
-                None => Claim::Absent,
+                // A purge of a name nothing serves holds it for its whole sweep: a create of the name that starts meanwhile is refused
+                // (`detach_handoff::entry`, `Loc::Closing`), so the purge cannot report done while the create goes live.
+                None if glidefs_kernels::detach_handoff::claim_loc(op, Loc::Absent) == Loc::Closing => {
+                    held.insert(name.to_string(), Detaching::Closing);
+                    Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
+                }
+                None => Claim::Absent(None),
             },
+        }
+    }
+
+    /// Claim `name` for a create, atomically with the decision (`detach_handoff::entry`, `Op::Create`): the name is `Closing` from here until the
+    /// returned mark drops (the export is in the map, or the create failed), so a purge or detach of the name that starts meanwhile is refused
+    /// (`Detaching`) instead of seeing it absent while the create has opened its cache files, and a second create of the name is refused too.
+    fn claim_for_create(&self, name: &str) -> Result<Creating, RouterError> {
+        use glidefs_kernels::detach_handoff::{Act, Loc, Op, claim_loc, entry};
+        if cfg!(feature = "mut_create_unclaimed") {
+            return Ok(Creating::Held(None));
+        }
+        let mut held = self.detaching.lock();
+        let loc = self.loc_in(&held, name);
+        match entry(Op::Create, loc) {
+            Act::Proceed => match claim_loc(Op::Create, loc) {
+                Loc::Closing => {
+                    held.insert(name.to_string(), Detaching::Closing);
+                    Ok(Creating::Held(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() })))
+                }
+                // A served export: the create path answers its idempotent Ok and builds nothing.
+                Loc::Serving => Ok(Creating::Serving),
+                _ => Ok(Creating::Held(None)),
+            },
+            _ => Err(RouterError::Detaching(name.to_string())),
         }
     }
 
@@ -4882,6 +4953,28 @@ impl ExportRouter {
         Err(RouterError::Io(std::io::Error::other(format!("ublk device {dev_id} of '{name}' is still being torn down"))))
     }
 
+    /// A pressure flush with a budget: one that outlives it is abandoned (the next poll of the capacity monitor runs it again), counted
+    /// (`glidefs_pressure_flush_timeouts_total`) and logged. A timeout means the SSD stays full while the flush is stuck.
+    pub async fn pressure_flush_within(&self, budget: std::time::Duration) -> bool {
+        self.within_pressure_budget(budget, self.pressure_flush()).await
+    }
+
+    async fn within_pressure_budget(&self, budget: std::time::Duration, flush: impl std::future::Future<Output = ()>) -> bool {
+        let Err(_elapsed) = tokio::time::timeout(budget, flush).await else {
+            return true;
+        };
+        if !cfg!(feature = "mut_pressure_timeout_uncounted") {
+            self.pressure_flush_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        warn!(budget_secs = budget.as_secs(), "pressure flush timed out");
+        false
+    }
+
+    /// Pressure flushes that timed out (`glidefs_pressure_flush_timeouts_total`).
+    pub fn pressure_flush_timeouts(&self) -> u64 {
+        self.pressure_flush_timeouts.load(Ordering::Relaxed)
+    }
+
     /// A background bless failed: counted, and the client sees the bless start again on its next poll.
     fn fail_bless(&self) {
         self.bless_failures.fetch_add(1, Ordering::Relaxed);
@@ -5066,6 +5159,12 @@ impl ExportRouter {
             name,
             if purge { glidefs_kernels::export_lifecycle::LifeOp::Purge } else { glidefs_kernels::export_lifecycle::LifeOp::Detach },
         )?;
+        // A request the name's state refuses (`detach_handoff::entry`: a teardown, a stranded cache, a create or a purge's sweep holds it) is refused
+        // before anything is drained or torn down: a refused request changes nothing. `claim_export` below decides again, atomically, for the
+        // request that passes.
+        if glidefs_kernels::detach_handoff::entry(if purge { Op::Purge } else { Op::Detach }, self.loc_of(name)) == glidefs_kernels::detach_handoff::Act::Refuse {
+            return Err(RouterError::Detaching(name.to_string()));
+        }
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
@@ -5113,7 +5212,7 @@ impl ExportRouter {
                 return Ok(());
             }
             Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
-            Claim::Absent => {
+            Claim::Absent(_held) => {
                 if purge {
                     self.purge_absent_export(name).await?;
                 }
@@ -5631,6 +5730,18 @@ fn bless_uuid(manifest_digest: &str) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+
+    /// `mut_pressure_timeout_uncounted`: a pressure flush that outlives its budget is counted, one that finishes is not.
+    #[tokio::test]
+    async fn a_pressure_flush_that_times_out_is_counted() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let ok = router.within_pressure_budget(std::time::Duration::from_secs(5), async {}).await;
+        assert!(ok && router.pressure_flush_timeouts() == 0);
+        let ok = router.within_pressure_budget(std::time::Duration::from_millis(20), std::future::pending()).await;
+        assert!(!ok);
+        assert_eq!(router.pressure_flush_timeouts(), 1);
+    }
     use super::*;
     use crate::block::cache::SimpleBlockCache;
     use std::sync::Arc;
@@ -6457,6 +6568,45 @@ mod tests {
         // Delete again (idempotent)
         let result = router.delete_export_definition("delete-vol").await;
         assert!(result.is_ok(), "Delete again should succeed");
+    }
+
+    /// A create and a purge of one name exclude each other (`mut_create_unclaimed`, glidefs-create-purge-same-name-race): a purge that starts while
+    /// a create holds the name (its files open, not yet in `exports`) is refused, not reported done over the create; a create that starts while a
+    /// purge sweeps the name is refused; once each ends the other runs.
+    #[tokio::test]
+    async fn a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router(&temp_dir).await);
+        let gate = Arc::new(CreateGate::default());
+        *router.create_gate.lock() = Some(Arc::clone(&gate));
+
+        let creating = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.create_export(test_export_config("racer"), false, None, None).await })
+        };
+        gate.reached.notified().await; // the create holds the name, has not inserted into `exports`
+        let purge = router.purge_export("racer", 0, 0).await;
+        assert!(matches!(purge, Err(RouterError::Detaching(_))), "a purge over a create in flight is refused: {purge:?}");
+        let detach = router.detach_export("racer").await;
+        assert!(matches!(detach, Err(RouterError::Detaching(_))), "a detach over a create in flight is refused and changes nothing: {detach:?}");
+        assert!(router.get_handler("racer").await.is_none(), "the refused requests left the name for the create");
+        let second = router.create_export(test_export_config("racer"), false, None, None).await;
+        assert!(matches!(second, Err(RouterError::Detaching(_))), "a second create of the name is refused: {second:?}");
+
+        gate.release.notify_one();
+        creating.await.unwrap().expect("the create finishes");
+        *router.create_gate.lock() = None;
+        assert!(router.get_handler("racer").await.is_some(), "the create went live");
+        router.purge_export("racer", 0, 0).await.expect("the purge runs once the create is done");
+        assert!(router.get_handler("racer").await.is_none());
+
+        // The other way: a create meeting a purge of an absent name that is mid-sweep is refused too.
+        let claim = router.claim_export(glidefs_kernels::detach_handoff::Op::Purge, "swept");
+        assert!(matches!(claim, Claim::Absent(Some(_))), "a purge of an absent name holds it");
+        let c = router.create_export(test_export_config("swept"), false, None, None).await;
+        assert!(matches!(c, Err(RouterError::Detaching(_))), "no create under a purge's sweep: {c:?}");
+        drop(claim);
+        router.create_export(test_export_config("swept"), false, None, None).await.expect("the sweep ended");
     }
 
     /// `device_teardown::leaves_after_device` (`mut_device_removal_forgiven`): an export whose kernel device cannot be removed stays in the map with

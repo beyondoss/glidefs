@@ -95,6 +95,30 @@ async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable(
     assert_eq!(wal_len(), header, "a durable snapshot truncates the WAL to its header");
 }
 
+/// Red under `mut_unlink_dir_sync_forgiven`: the directory fsync after the flushing file is unlinked failing is not silent: the unlink counts as a
+/// directory change, so every FLUSH fails until a directory fsync covers it.
+#[tokio::test]
+async fn test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds() {
+    use glidefs_kernels::flushing_file::Unlink;
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"x").unwrap();
+    cache.flush().unwrap();
+    cache.rotate_data_file().unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "everything synced so far");
+    let counted = super::UNLINK_DIR_SYNC_FAILURES.load(Ordering::Relaxed);
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    let verdict = cache.retire_flushing_file().await.expect("the unlink itself worked");
+    assert!(matches!(verdict, Unlink::Unlink), "{verdict:?}");
+    assert!(!dir.path().join("test.flushing").exists());
+    assert!(super::UNLINK_DIR_SYNC_FAILURES.load(Ordering::Relaxed) > counted, "the failed directory fsync is counted");
+    assert!(cache.flush().is_err(), "the unlink's directory change is not durable: FLUSH fails, it does not pass silently");
+    cache.inner.dir_sync_fails.store(false, Ordering::Release);
+    cache.flush().expect("the directory fsync succeeds and covers it");
+}
+
 /// Group commit (`flush`): concurrent writers that each flush are all acknowledged, and share flushes; while the
 /// directory fsync fails no caller is acknowledged, whichever flush it shared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

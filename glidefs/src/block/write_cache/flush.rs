@@ -363,6 +363,12 @@ impl WriteCache<Active> {
         Ok(())
     }
 
+    /// Test seam: every directory fsync fails while set (a checkpoint's metadata rename is then not durable).
+    #[cfg(test)]
+    pub(crate) fn fail_directory_fsync(&self, on: bool) {
+        self.inner.dir_sync_fails.store(on, Ordering::Release);
+    }
+
     /// Get the number of dirty blocks pending sync.
     ///
     /// `Acquire` pairs with the `Release` RMWs on `dirty_block_count`: the flush
@@ -1572,7 +1578,7 @@ impl WriteCache<Active> {
     /// (`NotFound` is fine). `KeepUncheckpointed`: the rotation ends (no block is SYNCING, reads need nothing from the file) and the file
     /// stays as the way back for evictions the `.meta` does not show yet. `KeepStranded`: nothing changes; the file, its handle and the
     /// rotation stay with the SYNCING blocks. The only place the flushing file is unlinked while the cache runs.
-    async fn retire_flushing_file(&self) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
+    pub(super) async fn retire_flushing_file(&self) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
         use glidefs_kernels::flushing_file::Unlink;
         let mut verdict = self.flushing_file_verdict();
         if matches!(verdict, Unlink::KeepUnsynced) {
@@ -1598,9 +1604,15 @@ impl WriteCache<Active> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            // The unlink is durable only after a directory fsync; a lost one resurrects a file nothing needs (harmless, retired again).
-            if let Ok(d) = std::fs::File::open(&self.inner.config.cache_dir) {
-                let _ = d.sync_all();
+            // The unlink is a directory change: durable only after a directory fsync. It counts toward `dir_epoch`, so a sync that fails is not
+            // lost: every FLUSH retries it and fails until it succeeds (`durability::flush_plan`), as for a rotation. (The unlink is harmless to
+            // lose, a file nothing needs comes back and is retired again, but a failing directory is no longer silent.)
+            if !cfg!(feature = "mut_unlink_dir_sync_forgiven") {
+                let epoch = self.inner.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Err(e) = self.inner.sync_cache_dir(epoch) {
+                    super::UNLINK_DIR_SYNC_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    warn!(error = %e, "dir fsync after retiring the flushing file failed: every FLUSH retries it until it succeeds");
+                }
             }
         }
         Ok(verdict)

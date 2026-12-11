@@ -11,6 +11,7 @@ HEAD, DELETE, bulk delete, copy, ListObjectsV2. No multipart (packs here are far
 import hashlib
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -23,7 +24,7 @@ LM_ISO = "2026-01-01T00:00:00.000Z"
 
 
 class State:
-    def __init__(self, mark=None, journal_dir=None, delay=0.0):
+    def __init__(self, mark=None, journal_dir=None, delay=0.0, fault_rate=0.0, fault_seed=1):
         self.lock = threading.Lock()
         self.objs = {}      # key -> bytes
         self.mark = mark
@@ -31,6 +32,19 @@ class State:
         self.jdir = journal_dir
         self.jl = open(os.path.join(journal_dir, "ops.jsonl"), "a") if journal_dir else None
         self.delay = delay
+        self.fault_rate = fault_rate  # fraction of requests answered 503 SlowDown before any state change
+        self.rng = random.Random(fault_seed)
+        self.faults = 0
+
+    def fault(self):
+        """True when this request is to be failed with a 503. Decided before the request touches the store or the
+        journal, so a faulted request leaves no mark in the log: the daemon sees an error and no effect."""
+        if not self.fault_rate:
+            return False
+        with self.lock:
+            hit = self.rng.random() < self.fault_rate
+            self.faults += hit
+        return hit
 
     @staticmethod
     def etag(b):
@@ -80,6 +94,12 @@ def make_handler(st, bucket):
             self._send(code, f"<?xml version=\"1.0\"?><Error><Code>{name}</Code><Message>{name}</Message></Error>".encode(),
                        {"Content-Type": "application/xml"})
 
+        def _faulted(self):
+            if not st.fault():
+                return False
+            self._err(503, "SlowDown")
+            return True
+
         def _key(self):
             u = urlparse(self.path)
             p = unquote(u.path).lstrip("/")
@@ -102,6 +122,8 @@ def make_handler(st, bucket):
         def do_PUT(self):
             b, k, q = self._key()
             data = self._body()
+            if self._faulted():
+                return
             if st.delay:
                 time.sleep(st.delay)
             src = self.headers.get("x-amz-copy-source")
@@ -132,6 +154,8 @@ def make_handler(st, bucket):
 
         def do_GET(self):
             b, k, q = self._key()
+            if self._faulted():
+                return
             if not k:
                 return self._list(q)
             with st.lock:
@@ -157,6 +181,8 @@ def make_handler(st, bucket):
 
         def do_HEAD(self):
             b, k, q = self._key()
+            if st.fault():
+                return self._send(503, b"", {"Content-Length": "0"})
             with st.lock:
                 data = st.objs.get(k)
             if data is None:
@@ -166,6 +192,8 @@ def make_handler(st, bucket):
 
         def do_DELETE(self):
             b, k, q = self._key()
+            if self._faulted():
+                return
             with st.lock:
                 if k in st.objs:
                     st.journal("del", k)
@@ -175,6 +203,8 @@ def make_handler(st, bucket):
         def do_POST(self):
             b, k, q = self._key()
             body = self._body()
+            if self._faulted():
+                return
             if "delete" in q:
                 keys = re.findall(rb"<Key>(.*?)</Key>", body)
                 out = []

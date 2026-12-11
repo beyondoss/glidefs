@@ -26,7 +26,7 @@ if base:
         for m in re.finditer(r'feature\s*=\s*"(mut_\w+)"', open(f"{wt}/{f}", errors="replace").read()): sites.setdefault(m.group(1), set()).add(f)
     want = {r[0] for r in rows if (sites.get(r[0], set()) & set(diff)) or r[0] in full}
 for r in rows:
-    if r[2] != "-" and re.search(only, r[0]) and (want is None or r[0] in want): print("\t".join(r[:3]))
+    if r[2] not in ("-", "verus-only") and re.search(only, r[0]) and (want is None or r[0] in want): print("\t".join(r[:3]))
 PY
 nk=$(awk -F'\t' '$3=="kernels"' "$sel" | wc -l); ng=$(awk -F'\t' '$3 ~ /^glidefs:/' "$sel" | wc -l)
 echo "sweep: $nk kernels mutants, $ng glidefs mutants"; rc=0

@@ -48,6 +48,17 @@ struct FlushResult {
     touched_chunks: HashSet<u32>,
 }
 
+/// A scheduler checkpoint: a failure is logged and counted (`glidefs_checkpoint_errors_total`), never silent; the WAL is kept and the next cycle
+/// retries (`checkpoint_timer` is rescheduled while blocks are dirty).
+async fn checkpoint_counted(cache: &WriteCache<Active>, metrics: &ExportMetrics, why: &str) {
+    if let Err(e) = cache.checkpoint().await {
+        if !cfg!(feature = "mut_checkpoint_failure_uncounted") {
+            metrics.record_checkpoint_error();
+        }
+        warn!(error = %e, "{why}");
+    }
+}
+
 /// Execute the atomic flush+manifest+checkpoint cycle on the cache.
 ///
 /// Must be called while holding the per-export flush lock. `flush_packs`
@@ -312,16 +323,12 @@ pub async fn flush_scheduler(
                         if result.packs_uploaded == 0 {
                             // No packs uploaded — still checkpoint to persist
                             // clean block states.
-                            if let Err(e) = cache.checkpoint().await {
-                                warn!(error = %e, "checkpoint after flush");
-                            }
+                            checkpoint_counted(&cache, &metrics, "checkpoint after flush").await;
                         }
                     } else {
                         // Flush failed — still checkpoint to prevent WAL growth
                         // when S3 is down and flush_notify fires continuously.
-                        if let Err(e) = cache.checkpoint().await {
-                            warn!(error = %e, "checkpoint after flush error");
-                        }
+                        checkpoint_counted(&cache, &metrics, "checkpoint after flush error").await;
                     }
                 } // compaction runs without holding the flush lock.
 
@@ -448,9 +455,7 @@ pub async fn flush_scheduler(
                         }
 
                     // Always checkpoint locally when dirty.
-                    if let Err(e) = cache.checkpoint().await {
-                        warn!(error = %e, "local checkpoint failed");
-                    }
+                    checkpoint_counted(&cache, &metrics, "local checkpoint failed").await;
                 }
 
                 // Reschedule if still needed, otherwise park the timer.
@@ -620,6 +625,20 @@ mod tests {
 
     fn device_size() -> u64 {
         128 * 1024 * (DEFAULT_FLUSH_THRESHOLD as u64 + 10)
+    }
+
+    /// `mut_checkpoint_failure_uncounted`: a scheduler checkpoint that fails is counted (`glidefs_checkpoint_errors_total`), the WAL is kept, and the
+    /// next one that works truncates it.
+    #[tokio::test]
+    async fn a_failed_scheduler_checkpoint_is_counted() {
+        let (cache, _cs, _pic, _vm, _fn, _rx, _tx, metrics, _cc, _temp) = test_scheduler_components().await;
+        cache.write(0, &[1u8; 4096]).unwrap();
+        cache.fail_directory_fsync(true);
+        checkpoint_counted(&cache, &metrics, "test checkpoint").await;
+        assert_eq!(metrics.snapshot().checkpoint_errors, 1);
+        cache.fail_directory_fsync(false);
+        checkpoint_counted(&cache, &metrics, "test checkpoint").await;
+        assert_eq!(metrics.snapshot().checkpoint_errors, 1, "a checkpoint that works is not an error");
     }
 
     #[allow(clippy::type_complexity)]
