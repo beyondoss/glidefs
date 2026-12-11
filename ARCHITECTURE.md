@@ -470,7 +470,7 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 * **A purge reports done only when nothing remains** (`purge_tally`, folded by `ContentStore::delete_all_snapshots`): a failed listing, a failed delete or a refused key makes it `ContentStoreError::PurgeIncomplete`; `purge_s3_state` keeps the export definition, so the retry runs again.
 * **A chunk's live-block count is the merged view's** (`live_after`, called by `pack_index_cache::live_blocks_after` from the flush and the backfill): the offsets whose newest entry (existing, then new) is live, exact for every input including a block the new entries zero twice; `None` only past `u32::MAX` (the flush records it unknown for the backfill).
 * **A purge lists only keys the gate admits** (`purge_tally::purge_prefix`, called by `ContentStore::purge_prefix`): the listing prefix is built only when the store's base is `{db}/exports/{pool}` with a one-segment pool (`create_export` rejects an empty or `/`-containing `s3_prefix`), so every key listed is a snapshot or owner-marker key, never a pack's (`thm_a_listed_key_is_never_refused`).
-* **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied. A store that ignores `If-Match` fails startup at once; one that does not answer is waited out.
+* **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied; on S3, where the sweeps rely on `If-Match` DELETE (axiom `E-s3-cond-delete`), a delete at a stale ETag must be rejected and one at the current ETag applied (`ProbeState::NeedDeleteStale`, `NeedDeleteMatch`; mutant `mut_probe_skips_conditional_delete`). A store that ignores `If-Match` (on a write or a delete) fails startup at once; one that does not answer is waited out.
 * **Every bounded retry takes its bound and its verdict from one kernel** (`attempts`, Verus; called by `publish_manifest`'s rebase, the attach seize and the purge claim in `router.rs`, both drain loops, `zc_prepare_write`'s handoff cut, `hold_blob`'s bound and the NBD connect): a site names its `Site`, counts its failed tries, and `next_try(site, failed, retryable)` says `Again` only while `failed < bound(site)` and the failure is one a retry cures, else `GiveUp` and the caller returns its error (`ManifestRaced`, `HolderUnreadable`, `DrainIncomplete`, `EIO`). `lemma_a_failing_loop_gives_up_after_exactly_its_bound` is the liveness partner (ranking `bound - failed`), and the drain's wait (`backoff_after`: 100 ms doubling to 5 s) keeps its 100 passes under 510 s. The sites at `gc.rs` (collector lease, claim sweep) are `gc_liveness`'s.
 * **A published manifest releases only the markers of packs it names** (`marker_release`, called by `ContentStore::end_publish`): a pending-publish marker leaves the list only when the manifest names its pack and the store confirmed the delete; an unnamed or unconfirmed one stays for the next publish (`lemma_a_marker_is_retired_only_if_named_and_deleted`).
 
@@ -1064,6 +1064,35 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 | `circuit_breaker.rs` | Lock-free S3 circuit breaker (`AtomicU64` packed state) |
 | `config.rs` | `Settings`, `ExportConfig`, `CacheConfig`, `StorageConfig` |
 | `parse_object_store.rs` | S3/GCS/Azure/MinIO backend construction from URL |
+
+## Metadata store (`src/metastore/`)
+
+A per-key linearizable register and a complete listing: the one interface the metadata layouts (v1 or v2) are written against. **Nothing in the data path calls it yet**: wiring comes after the layout decision. `[metastore]` in the config is optional; when present the daemon builds the backend and runs the startup probe, and refuses to start when a clause fails.
+
+```
+MetaStore: create(key, v) | put_if(key, etag, v) | delete_if(key, etag) | get(key) | list(prefix)
+every call: Ok(reply) | Err(Ambiguous)  (Err(Refused): not applied and cannot be: value > 256 KiB, invalid key)
+```
+
+Backends, chosen by `MetaStoreConfig` (`backend = "s3"` default, `"s3_express"`, `"dynamo"`):
+
+* `objects::ObjectMetaStore`: S3 Standard and S3 Express directory buckets. One code path: `object_store` writes and reads plus `S3Delete` for the `If-Match` DELETE `object_store` lacks; Express differs only in the endpoint and session `parse_url_opts` builds from `aws_s3_express`.
+* `dynamo::DynamoMetaStore`: DynamoDB JSON API signed with SigV4. Always `ConsistentRead`; the ETag is a fresh random 128-bit `ver` attribute per write (never a counter); create is `attribute_not_exists(pk)`, put_if and delete_if are `ver = :e`; `ConditionalCheckFailedException` is the reply, everything else (throttle, 5xx, transport) is Ambiguous. One attempt per call: no SDK retry that could land twice unseen.
+
+Contract clauses (`tests/store_contract/spec.rs` is the pure spec; the conformance suite checks histories of the production backends against it):
+
+| Clause | Call | What the store guarantees |
+|---|---|---|
+| C1 create-only | `create` | applied iff the key is absent; else `AlreadyExists`, nothing changes |
+| C2 if-match | `put_if` | applied iff the key holds the named version; stale or absent: `Precondition` |
+| C3 atomic | `create`, `put_if`, `delete_if` | the condition and the write are one step |
+| C4 current reads | `get` | the value at the call's linearization point, or `None` (read your writes, monotonic reads) |
+| C5 etag names content | `get`, writes | one etag names one version; one version has one etag |
+| C7 delete-if-match | `delete_if` | removes iff the version matches; absent is `true`; another version is `false` and left |
+| C8 complete list | `list` | a key present throughout the call is in the answer; order NOT assumed; prefix is by whole segment |
+| C10 ambiguous | all | a transport error, timeout, 5xx or throttle may or may not have applied, at any later time; a retrying client may see its own landed write rejected |
+
+The suite sends only these five operations. Mutants (fault store, `tests/store_contract/fault_store.rs`) break one clause each and the suite must go red on every one. The startup probe (`probe.rs`) runs C1, C2, C3, C4, C5, C7 and C8 sequentially on one fresh key; it cannot show races, which the suite does. Counters: `glidefs_metastore_probe_refused_total{clause}`, `glidefs_metastore_ambiguous_total{backend}`. Live legs (`-- --ignored`) run at low volume by rule (at most 50 histories, under 2,000 calls a backend): never load against S3, Express or DynamoDB.
 
 ## Design Decisions
 
