@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Outcome of [`build_router_only`] — the heavy-lifting startup phase
 /// shared by `run_server` and `run_server_as_successor`.
@@ -643,11 +643,7 @@ async fn serve_with_router_inner(
         std::path::PathBuf::from(crate::handoff::DEFAULT_HANDOFF_CTL_SOCKET);
     {
         let p = ctrl_socket_path.clone();
-        tokio::spawn(async move {
-            if let Err(e) = run_handoff_control_socket(p, ctrl_tx).await {
-                warn!(error = %e, "handoff control socket listener exited");
-            }
-        });
+        tokio::spawn(run_handoff_control_socket_counted(p, ctrl_tx));
     }
 
     loop {
@@ -708,7 +704,7 @@ async fn serve_with_router_inner(
                     // A server task panicked. During an unexpected shutdown
                     // this is the root cause — surface it instead of dropping
                     // it on the floor.
-                    warn!(error = %join_err, "server task panicked during shutdown");
+                    fail_server_task(&join_err);
                 }
                 Err(join_err) => {
                     // Cancelled (expected during shutdown) — log at debug.
@@ -1082,6 +1078,26 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
     serve_with_router(built, config_path).await
 }
 
+/// A server task that panicked: counted with every other panic (`glidefs_task_panics_total`, `task::record_panic`) and logged at ERROR.
+fn fail_server_task(join_err: &tokio::task::JoinError) {
+    crate::task::record_panic();
+    error!(error = %join_err, "server task panicked");
+}
+
+/// Handoff control socket listeners that exited with an error (`glidefs_handoff_ctl_socket_failures_total`): no handoff can be requested of this
+/// daemon while it is down, so an operator sees the count, not only a log line.
+pub static HANDOFF_CTL_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`run_handoff_control_socket`], counting its exit.
+async fn run_handoff_control_socket_counted(socket_path: PathBuf, trigger: tokio::sync::mpsc::Sender<CtlRequest>) {
+    if let Err(e) = run_handoff_control_socket(socket_path, trigger).await {
+        if !cfg!(feature = "mut_handoff_ctl_failure_uncounted") {
+            HANDOFF_CTL_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        error!(error = %e, "handoff control socket listener exited: no handoff can be requested of this daemon");
+    }
+}
+
 /// Background task: accept connections on the handoff control socket
 /// and turn each one into a handoff trigger via the mpsc channel.
 /// Carried payload: `bool` — true = dry-run, false = real handoff.
@@ -1168,6 +1184,18 @@ async fn run_handoff_control_socket(
 #[cfg(test)]
 mod ctl_tests {
     use super::*;
+
+    /// `mut_handoff_ctl_failure_uncounted`: a control socket that cannot be bound is counted (the counter is process-wide: the test asserts it rose).
+    #[tokio::test]
+    async fn a_control_socket_that_cannot_bind_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let before = HANDOFF_CTL_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        run_handoff_control_socket_counted(file.join("ctl.sock"), tx).await;
+        assert!(HANDOFF_CTL_FAILURES.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
     use std::io::Read;
     use std::io::Write;
 

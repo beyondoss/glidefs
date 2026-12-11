@@ -19,6 +19,17 @@ use super::ResourceLimits;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const PARENT: &str = "glidefs-profile";
 
+/// Limit writes, kills and removals of the profiling cgroup that failed (`glidefs_profile_cgroup_failures_total`): a run without its limits, or
+/// with processes the kill did not reach, is counted instead of passing silently.
+pub static CGROUP_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn fail_cgroup(what: &str, dir: &Path, detail: &dyn std::fmt::Display) {
+    if !cfg!(feature = "mut_cgroup_failure_uncounted") {
+        CGROUP_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    warn!(what, dir = %dir.display(), error = %detail, "profiling cgroup step failed");
+}
+
 /// An active leaf cgroup. Holds processes for one profiling run; tears the whole
 /// thing down on drop.
 pub struct CgroupGuard {
@@ -76,8 +87,10 @@ impl CgroupGuard {
 
     /// Atomically SIGKILL every process in the cgroup (kernel ≥5.14). Idempotent.
     pub fn kill_all(&self) {
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
+        if let Some(dir) = &self.dir
+            && let Err(e) = std::fs::write(dir.join("cgroup.kill"), b"1")
+        {
+            fail_cgroup("kill", dir, &e);
         }
     }
 }
@@ -87,7 +100,9 @@ impl Drop for CgroupGuard {
         let Some(dir) = self.dir.take() else { return };
         // Kill anything still alive, then remove the (now-empty) cgroup. rmdir
         // fails with EBUSY until the last process exits, so retry briefly.
-        let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
+        if let Err(e) = std::fs::write(dir.join("cgroup.kill"), b"1") {
+            fail_cgroup("kill", &dir, &e);
+        }
         for _ in 0..50 {
             match std::fs::remove_dir(&dir) {
                 Ok(()) => return,
@@ -95,13 +110,13 @@ impl Drop for CgroupGuard {
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
             }
         }
-        warn!(dir = %dir.display(), "profiling cgroup did not become removable — leaked");
+        fail_cgroup("remove", &dir, &"did not become removable: leaked");
     }
 }
 
 fn write_limit(dir: &Path, file: &str, val: &str) {
     if let Err(e) = std::fs::write(dir.join(file), val.as_bytes()) {
-        debug!(error = %e, file, val, "could not apply cgroup limit (controller not delegated?)");
+        fail_cgroup(file, dir, &format!("could not apply {val} (controller not delegated?): {e}"));
     }
 }
 
@@ -109,4 +124,23 @@ fn write_limit(dir: &Path, file: &str, val: &str) {
 fn is_cgroup_v2() -> bool {
     // The unified hierarchy exposes cgroup.controllers at the root; v1 does not.
     Path::new(CGROUP_ROOT).join("cgroup.controllers").exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// `mut_cgroup_failure_uncounted`: a limit that cannot be written and a kill that cannot be sent are counted, never silent. The counter is
+    /// process-wide, so the test asserts it rose, not by how much.
+    #[test]
+    fn a_limit_or_kill_that_fails_is_counted() {
+        let missing = std::env::temp_dir().join(format!("glidefs-no-such-cgroup-{}", std::process::id()));
+        let before = CGROUP_FAILURES.load(Ordering::Relaxed);
+        write_limit(&missing, "memory.max", "1");
+        let after_limit = CGROUP_FAILURES.load(Ordering::Relaxed);
+        assert!(after_limit > before, "the failed limit write is counted");
+        CgroupGuard { dir: Some(missing) }.kill_all();
+        assert!(CGROUP_FAILURES.load(Ordering::Relaxed) > after_limit, "the failed kill is counted");
+    }
 }
