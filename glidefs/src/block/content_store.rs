@@ -1631,14 +1631,17 @@ impl ContentStore {
             let upload = upload?;
 
             let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
-            let entries = stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer)
-                .await
-                .map_err(|e| {
-                    ContentStoreError::ObjectStore(object_store::Error::Generic {
+            let entries = match stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    // The upload exists: abort it (awaited, so no part outlives this call) before the error leaves.
+                    writer.abort().await;
+                    return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
                         store: "pack-stream",
                         source: Box::new(e),
-                    })
-                })?;
+                    }));
+                }
+            };
 
             let finish_result = writer.finish().await;
             self.record_s3_result(&finish_result);
@@ -2069,6 +2072,85 @@ mod tests {
         cs.end_publish(ticket, &[(0, 0xb1)]).await;
         assert_eq!(markers(&store), 1, "the marker was not deleted");
         assert_eq!(cs.pending_markers.lock().len(), 1, "an unconfirmed delete leaves the marker pending");
+    }
+
+    /// A store whose multipart uploads are the ledger's: the `ListMultipartUploads` a pack's failure ends are judged by.
+    #[derive(Debug)]
+    struct LedgerStore {
+        inner: InMemory,
+        ledger: Arc<crate::block::pack::fake_multipart::Ledger>,
+    }
+
+    impl std::fmt::Display for LedgerStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "LedgerStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LedgerStore {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, _l: &ObjectPath, _o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            Ok(self.ledger.create())
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    /// A pack over the multipart cutoff whose part or `complete` fails leaves no upload open: `ListMultipartUploads` is empty afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_large_pack_leaves_no_multipart_upload() {
+        use crate::block::pack::fake_multipart::Ledger;
+        use std::sync::atomic::Ordering::SeqCst;
+        // 6 MiB of blocks no codec shrinks: over `MULTIPART_CUTOFF`, so `upload_pack` streams it.
+        let blocks: Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> = (0..48u32)
+            .map(|i| {
+                let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
+                let data: Vec<u8> = (0..128 * 1024)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        x as u8
+                    })
+                    .collect();
+                (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
+            })
+            .collect();
+        let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
+        for (fail_part, fail_complete) in [(Some(0), false), (None, true), (None, false)] {
+            let ledger = Arc::new(Ledger::default());
+            *ledger.fail_part.lock() = fail_part;
+            ledger.fail_complete.store(fail_complete, SeqCst);
+            let store = ContentStore::new(Arc::new(LedgerStore { inner: InMemory::new(), ledger: Arc::clone(&ledger) }), "db");
+            let r = store.upload_pack(&blocks, 131072, &path).await;
+            assert_eq!(r.is_err(), fail_part.is_some() || fail_complete, "part {fail_part:?}, complete failing {fail_complete}");
+            for _ in 0..200 {
+                if ledger.open() == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert_eq!(ledger.open(), 0, "part {fail_part:?}, complete failing {fail_complete}: no multipart upload may stay open");
+        }
     }
 
     /// A purge deletes no pack (`glidefs_kernels::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`): the keys `ContentStore` writes a pack
