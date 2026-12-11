@@ -486,6 +486,8 @@ mut_zc1_evict_ignores_pin = []
 mut_zc2_evict_retry_off_by_one = []
 # A refused zero-copy promote retries at once while a sibling's materialization holds the block's promote slot (the hot spin that spent the retries in microseconds): `kernels/tests/backfill_slot_wait.rs`; red in Verus on `slot_wait`.
 mut_zc3_slot_wait_proceeds = []
+# The slot wait ignores its deadline (a sibling's hung fetch holds the write and its pin for as long as it hangs): `kernels/tests/backfill_slot_wait.rs`, glidefs `block::handler::tests::a_zc_write_held_past_the_slot_deadline_fails_eio` (needs `--features ublk,test-utils`); red in Verus on `slot_wait`.
+mut_zc4_slot_wait_ignores_deadline = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

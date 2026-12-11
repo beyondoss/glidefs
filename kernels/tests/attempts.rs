@@ -2,7 +2,7 @@
 //! `mut_attempts_unbounded`, `mut_attempts_retries_permanent` and `mut_backoff_uncapped`
 //! (`cargo test -p glidefs-kernels --features mut_x --test attempts`).
 
-use glidefs_kernels::attempts::{backoff_after, bound, next_try, zc_evicted_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
+use glidefs_kernels::attempts::{backoff_after, bound, next_try, zc_refused_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 
 const SITES: [Site; 8] =
     [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite];
@@ -71,14 +71,17 @@ fn the_drain_backoff_doubles_to_its_cap_and_stays() {
     assert_eq!(backoff_after(BACKOFF_CAP_MS), BACKOFF_CAP_MS);
 }
 
-/// A zero-copy write over `blocks` blocks that loses each block to an eviction once (the most a pin allows) is never given up on, and one that
-/// keeps losing is given up on at `blocks + 1` losses. Red under `mut_zc2_evict_retry_off_by_one` (it gives up with a block still winnable).
+/// A zero-copy write over `blocks` blocks refused at most once per block, of either kind (held slot or eviction), is never given up on, and one that
+/// keeps being refused is given up on at `blocks + 1` refusals. Red under `mut_zc2_evict_retry_off_by_one` (it gives up with a block still winnable).
 #[test]
-fn a_zero_copy_write_loses_each_block_at_most_once_and_is_never_given_up_on_for_it() {
-    for blocks in 1..=300u32 {
-        for lost in 1..=blocks {
-            assert_eq!(zc_evicted_next(lost, blocks), Next::Again, "lost {lost} of {blocks}");
+fn a_zero_copy_write_is_refused_at_most_once_per_block_and_never_given_up_on_for_it() {
+    for blocks in 1..=100u32 {
+        for held in 0..=blocks {
+            for evicted in 0..=(blocks - held) {
+                assert_eq!(zc_refused_next(held, evicted, blocks), Next::Again, "held {held} evicted {evicted} of {blocks}");
+            }
+            assert_eq!(zc_refused_next(held, blocks - held + 1, blocks), Next::GiveUp, "{blocks} blocks, {held} held");
         }
-        assert_eq!(zc_evicted_next(blocks + 1, blocks), Next::GiveUp, "{blocks} blocks");
+        assert_eq!(zc_refused_next(blocks + 1, 0, blocks), Next::GiveUp);
     }
 }

@@ -237,30 +237,79 @@ pub fn clean_wait(is_clean: bool) -> (r: Wait)
     if is_clean && !expired() { Wait::Again } else { Wait::Proceed }
 }
 
-pub open spec fn slot_wait_spec(held: bool) -> Wait {
-    if held { Wait::Again } else { Wait::Proceed }
+/// How long a zero-copy write waits for a sibling's promote slot before it fails: a third of the guest block layer's request timeout. The guest's
+/// disks (virtio-blk, and NVMe) keep the Linux blk-mq default `rq_timeout` of 30 s (nothing in this repo overrides it: `nvme_core.io_timeout`,
+/// `io_timeout` and `rq_timeout` are set nowhere), so a write that waits 10 s and then fails EIO fails before the guest's own timer fires and runs
+/// its error handling (reset, abort). The host's ublk device does not time out while the daemon lives (`ublk_drv.c`, `ublk_timeout`: `BLK_EH_RESET_TIMER`).
+pub const ZC_SLOT_WAIT_DEADLINE_MS: u64 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotWait {
+    /// No block of the range has its slot held: retry.
+    Go,
+    /// A slot is held and the deadline has not passed: wait for its release (or for the rest of the deadline).
+    Again,
+    /// A slot is still held at the deadline: fail the write.
+    TimedOut,
+}
+
+pub open spec fn slot_wait_spec(held: bool, waited_ms: u64, deadline_ms: u64) -> SlotWait {
+    if !held { SlotWait::Go } else if waited_ms < deadline_ms { SlotWait::Again } else { SlotWait::TimedOut }
 }
 
 /// A zero-copy write whose promote was refused (`BlockEvicted`) looks again only once no block of its range has its promote slot held: a held slot
 /// is a sibling's materialization in flight (the refusal is its, not an eviction's), and a retry before it ends is refused again, so the retries
-/// would be spent in microseconds against a fetch that takes milliseconds (`fio_verify_random_cold_wake`: two refusals 9 us apart, then EIO).
-#[cfg(not(feature = "mut_zc3_slot_wait_proceeds"))]
-pub fn slot_wait(held: bool) -> (r: Wait)
+/// would be spent in microseconds against a fetch that takes milliseconds (`fio_verify_random_cold_wake`: two refusals 9 us apart, then EIO). The
+/// wait has its own deadline: past it the write fails (`TimedOut`) rather than hold its pin and the guest's request for as long as the fetch hangs.
+#[cfg(not(any(feature = "mut_zc3_slot_wait_proceeds", feature = "mut_zc4_slot_wait_ignores_deadline")))]
+pub fn slot_wait(held: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
     ensures
-        r == slot_wait_spec(held),
-        r is Again <==> held,
+        r == slot_wait_spec(held, waited_ms, deadline_ms),
+        r is Again <==> (held && waited_ms < deadline_ms),
+        r is TimedOut <==> (held && waited_ms >= deadline_ms),
 {
-    if held { Wait::Again } else { Wait::Proceed }
+    if !held { SlotWait::Go } else if waited_ms < deadline_ms { SlotWait::Again } else { SlotWait::TimedOut }
 }
 
 /// Mutation: the retry goes on whatever holds the slot (the hot spin).
 #[cfg(feature = "mut_zc3_slot_wait_proceeds")]
-pub fn slot_wait(held: bool) -> (r: Wait)
+pub fn slot_wait(held: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
     ensures
-        r == slot_wait_spec(held),
-        r is Again <==> held,
+        r == slot_wait_spec(held, waited_ms, deadline_ms),
+        r is Again <==> (held && waited_ms < deadline_ms),
+        r is TimedOut <==> (held && waited_ms >= deadline_ms),
 {
-    Wait::Proceed
+    SlotWait::Go
+}
+
+/// Mutation: the wait never times out (the deadline is ignored).
+#[cfg(feature = "mut_zc4_slot_wait_ignores_deadline")]
+pub fn slot_wait(held: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
+    ensures
+        r == slot_wait_spec(held, waited_ms, deadline_ms),
+        r is Again <==> (held && waited_ms < deadline_ms),
+        r is TimedOut <==> (held && waited_ms >= deadline_ms),
+{
+    if !held { SlotWait::Go } else { SlotWait::Again }
+}
+
+/// The wait's ranking: the deadline that remains. `Again` only while it is positive.
+pub open spec fn slot_wait_rank(waited_ms: u64, deadline_ms: u64) -> int {
+    if waited_ms < deadline_ms { deadline_ms as int - waited_ms as int } else { 0 }
+}
+
+/// Liveness, under the axiom that the clock advances (FA-clock: `waited_ms` grows without bound): a wait over a slot that never releases ends. Every
+/// `Again` has a positive rank, the rank falls as the clock advances, and at rank 0 the verdict is `TimedOut`, never `Again`.
+pub proof fn lemma_a_slot_wait_ends(held: bool, w0: u64, w1: u64, deadline_ms: u64)
+    requires
+        held,
+        slot_wait_spec(held, w0, deadline_ms) is Again,
+        w1 > w0,
+    ensures
+        slot_wait_rank(w1, deadline_ms) < slot_wait_rank(w0, deadline_ms),
+        slot_wait_rank(w0, deadline_ms) > 0,
+        w1 >= deadline_ms ==> slot_wait_spec(held, w1, deadline_ms) is TimedOut,
+{
 }
 
 pub proof fn thm_a_write_never_proceeds_past_a_clean_block(is_clean: bool)

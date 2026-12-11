@@ -68,15 +68,31 @@ pub struct ZcPin {
     blocks: std::ops::RangeInclusive<usize>,
 }
 
+/// Test-only: a promote slot held until dropped.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct ZcSlotHold {
+    inner: Arc<CacheInner>,
+    idx: usize,
+    token: super::inner::ClaimToken,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for ZcSlotHold {
+    fn drop(&mut self) {
+        self.inner.promote_claim.release_token(self.idx, self.token);
+    }
+}
+
 impl Drop for ZcPin {
     fn drop(&mut self) {
         let mut pins = self.inner.zc_pins.lock();
         for idx in self.blocks.clone() {
             if let std::collections::hash_map::Entry::Occupied(mut e) = pins.entry(idx) {
-                if *e.get() <= 1 {
-                    e.remove();
+                let n = glidefs_kernels::promote::pin_down(*e.get());
+                if glidefs_kernels::promote::is_pinned(n) {
+                    *e.get_mut() = n;
                 } else {
-                    *e.get_mut() -= 1;
+                    e.remove();
                 }
             }
         }
@@ -93,7 +109,8 @@ impl WriteCache<Active> {
         let last = last.min(self.inner.num_blocks.saturating_sub(1));
         let mut pins = self.inner.zc_pins.lock();
         for idx in first..=last {
-            *pins.entry(idx).or_insert(0) += 1;
+            let n = pins.entry(idx).or_insert(0);
+            *n = glidefs_kernels::promote::pin_up(*n);
         }
         ZcPin { inner: Arc::clone(&self.inner), blocks: first..=last }
     }
@@ -104,6 +121,18 @@ impl WriteCache<Active> {
         let first = (offset / bs) as usize;
         let last = (((offset + length.max(1) - 1) / bs) as usize).min(self.inner.num_blocks.saturating_sub(1));
         (first..=last).any(|idx| self.inner.promote_claim.with_presence(idx, |held| held))
+    }
+
+    /// Woken whenever a promote slot is released (a sibling's materialization or a promoter finished).
+    pub fn zc_slot_released(&self) -> &tokio::sync::Notify {
+        self.inner.promote_claim.released_async()
+    }
+
+    /// Test-only: hold block `idx`'s promote slot as a sibling's materialization would, until the guard drops.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn hold_promote_slot_for_test(&self, idx: usize) -> Option<ZcSlotHold> {
+        let token = self.inner.promote_claim.claim_promote(idx)?;
+        Some(ZcSlotHold { inner: Arc::clone(&self.inner), idx, token })
     }
 
     /// An empty claim set for one write.

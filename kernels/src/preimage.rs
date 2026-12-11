@@ -56,7 +56,7 @@ use crate::flush_kernel::step_spec;
 #[cfg(verus_only)]
 use crate::write_guard::preimage_lands_spec;
 #[cfg(verus_only)]
-use crate::promote::{attempt_spec, copy_spec, evict_spec, read_spec, recheck_spec, wait_spec, CopyV, ReadV, WaitV};
+use crate::promote::{attempt_spec, copy_spec, evict_spec, pin_down_spec, pin_up_spec, pinned_spec, read_spec, recheck_spec, wait_spec, CopyV, ReadV, WaitV};
 use vstd::prelude::*;
 
 verus! {
@@ -277,9 +277,9 @@ pub struct Sys {
     pub flu_present: bool,
     pub next_ver: nat,
     pub next_tok: u64,
-    /// A zero-copy write is preparing the block (`CacheInner::zc_pins`): the flush may not evict it. Any block may be pinned or unpinned at any
-    /// step (a write can arrive at any time), so the model's pins over-approximate the code's: every pinned run is one the code can take.
-    pub pin: spec_fn(int) -> bool,
+    /// How many zero-copy writes are preparing the block (`CacheInner::zc_pins`, a count): the flush may not evict it while the count is above
+    /// zero. A write may pin any block at any step and drop a pin it holds, so the model's pins over-approximate the code's.
+    pub pin: spec_fn(int) -> u32,
 }
 
 pub enum Ev {
@@ -368,7 +368,7 @@ pub open spec fn newer(old: nat, v: nat) -> nat {
 /// The eviction of a SYNCING block that the flush uploaded: its batch holds the data-file write lock, granted only when no writer is inside
 /// (AX-rwlock); `evict_spec` is the kernel's decision.
 pub open spec fn evict_ok(s: Sys, b: int) -> bool {
-    (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b) && evict_spec(quiet(s), (s.up)(b), (s.pin)(b))
+    (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b) && evict_spec(quiet(s), (s.up)(b), pinned_spec((s.pin)(b)))
 }
 
 /// A write may take the gate on block `b`: a present block, or a full-block write over a CLEAN or NOT_PRESENT one (it covers every byte).
@@ -445,7 +445,7 @@ pub open spec fn enabled(s: Sys, e: Ev) -> bool {
         Ev::Finish { b } => (s.snap)(b) && (s.up)(b) && (s.phase)(b) != Phase::Syncing,
         Ev::Cleanup => s.flu_present && forall|b: int| !(#[trigger] (s.snap)(b)),
         Ev::Pin { b } => true,
-        Ev::Unpin { b } => true,
+        Ev::Unpin { b } => pinned_spec((s.pin)(b)),
     }
 }
 
@@ -649,8 +649,8 @@ pub open spec fn step(s: Sys, e: Ev) -> Sys {
         Ev::Evict { b } => st_evict(s, b),
         Ev::Finish { b } => st_finish(s, b),
         Ev::Cleanup => st_cleanup(s),
-        Ev::Pin { b } => Sys { pin: put(s.pin, b, true), ..s },
-        Ev::Unpin { b } => Sys { pin: put(s.pin, b, false), ..s },
+        Ev::Pin { b } => Sys { pin: put(s.pin, b, pin_up_spec((s.pin)(b))), ..s },
+        Ev::Unpin { b } => Sys { pin: put(s.pin, b, pin_down_spec((s.pin)(b))), ..s },
     }
 }
 
@@ -2560,21 +2560,21 @@ pub proof fn lemma_x_a_step_keeps_the_invariant(s: Sys, e: Ev)
         Ev::Evict { b } => ev_evict(s, b),
         Ev::Finish { b } => ev_finish(s, b),
         Ev::Cleanup => ev_cleanup(s),
-        Ev::Pin { b } => ev_pin(s, b, true),
-        Ev::Unpin { b } => ev_pin(s, b, false),
+        Ev::Pin { b } => ev_pin(s, b, pin_up_spec((s.pin)(b))),
+        Ev::Unpin { b } => ev_pin(s, b, pin_down_spec((s.pin)(b))),
     }
 }
 
 /// A pin or unpin changes only `pin`, which no part of the invariant reads.
 #[verifier::spinoff_prover]
 #[verifier::rlimit(200)]
-pub proof fn ev_pin(s: Sys, b0: int, on: bool)
+pub proof fn ev_pin(s: Sys, b0: int, n: u32)
     requires
         inv(s),
     ensures
-        inv(Sys { pin: put(s.pin, b0, on), ..s }),
+        inv(Sys { pin: put(s.pin, b0, n), ..s }),
 {
-    let t = Sys { pin: put(s.pin, b0, on), ..s };
+    let t = Sys { pin: put(s.pin, b0, n), ..s };
 
 
     assert forall|b: int, q: int| #[trigger] p1(t, b, q) by {
@@ -2647,13 +2647,37 @@ pub proof fn ev_pin(s: Sys, b0: int, on: bool)
     assert(t.next_ver >= 1);
 }
 
+/// TWO OVERLAPPING WRITES: both pin a block, the first drops its pin, and the flush still may not evict it; once the second drops too, it may.
+/// The pin is a count (as `CacheInner::zc_pins` is), so one write's drop does not unpin the other's block.
+pub proof fn thm_x_a_two_overlapping_pins_hold_the_block_until_both_drop(s: Sys, b: int)
+    requires
+        (s.pin)(b) == 0,
+    ensures
+        ({
+            let s1 = step(s, Ev::Pin { b });
+            let s2 = step(s1, Ev::Pin { b });
+            let s3 = step(s2, Ev::Unpin { b });
+            let s4 = step(s3, Ev::Unpin { b });
+            &&& !enabled(s3, Ev::Evict { b })
+            &&& pinned_spec((s3.pin)(b))
+            &&& !pinned_spec((s4.pin)(b))
+        }),
+{
+    let s1 = step(s, Ev::Pin { b });
+    let s2 = step(s1, Ev::Pin { b });
+    let s3 = step(s2, Ev::Unpin { b });
+    assert((s1.pin)(b) == 1);
+    assert((s2.pin)(b) == 2);
+    assert((s3.pin)(b) == 1);
+}
+
 /// A PINNED BLOCK IS NEVER EVICTED. An eviction enabled on a block means no zero-copy write has it pinned: the kernel's `evict_admitted` is the
 /// guard of `Ev::Evict` (red under `mut_zc1_evict_ignores_pin`).
 pub proof fn thm_x_a_a_pinned_block_is_never_evicted(s: Sys, b: int)
     requires
         enabled(s, Ev::Evict { b }),
     ensures
-        !(s.pin)(b),
+        !pinned_spec((s.pin)(b)),
 {
 }
 

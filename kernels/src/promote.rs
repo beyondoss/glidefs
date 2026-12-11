@@ -290,6 +290,52 @@ pub open spec fn evict_spec(write_locked: bool, covered: bool, pinned: bool) -> 
     write_locked && covered
 }
 
+/// A block's pin count: zero-copy writes preparing it. Taking a pin raises it (saturating), dropping one lowers it; the block is pinned while it is
+/// above zero, so two overlapping writes hold the block until BOTH have dropped theirs.
+pub open spec fn pin_up_spec(n: u32) -> u32 {
+    if n == u32::MAX { n } else { (n + 1) as u32 }
+}
+
+pub open spec fn pin_down_spec(n: u32) -> u32 {
+    if n == 0 { 0 } else { (n - 1) as u32 }
+}
+
+pub open spec fn pinned_spec(n: u32) -> bool {
+    n > 0
+}
+
+pub fn pin_up(n: u32) -> (r: u32)
+    ensures
+        r == pin_up_spec(n),
+        r >= 1,
+{
+    if n == u32::MAX { n } else { n + 1 }
+}
+
+pub fn pin_down(n: u32) -> (r: u32)
+    ensures
+        r == pin_down_spec(n),
+{
+    if n == 0 { 0 } else { n - 1 }
+}
+
+pub fn is_pinned(n: u32) -> (r: bool)
+    ensures
+        r == pinned_spec(n),
+{
+    n > 0
+}
+
+/// Two overlapping writes: the block stays pinned after the first drops, and is free after the second.
+pub proof fn lemma_a_two_overlapping_pins_hold_until_both_drop(n: u32)
+    requires
+        n == 0,
+    ensures
+        pinned_spec(pin_down_spec(pin_up_spec(pin_up_spec(n)))),
+        !pinned_spec(pin_down_spec(pin_down_spec(pin_up_spec(pin_up_spec(n))))),
+{
+}
+
 /// `write_locked`: the data-file write lock is held (`Drained`), so no writer is inside the gate; `covered`: the flush's manifest names the
 /// block's upload; `pinned`: a zero-copy write is preparing the block (`zc_prepare_write` pins its range from before its first state read until
 /// its promote has landed under the gate). An eviction is admitted only when the lock is held, the block is covered and it is not pinned: a
