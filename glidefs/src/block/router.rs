@@ -745,6 +745,12 @@ pub struct ExportRouter {
 
 /// Validate an export name: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// must start with an alphanumeric character. Rejects path traversal attempts.
+/// The files an export owns in `cache_dir` as `{name}.{ext}`: the cache, the flushing file, metadata, the WAL and its lockfile, the WAL's two
+/// rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker and the token with its temporary. `{name}.meta.tmp.{id}` carries a counter and
+/// is swept by `remove_local_files`. The write trace (`GLIDEFS_WRITE_TRACE_DIR`) is an operator's diagnostic output in a directory of the operator's,
+/// not volume state, and is not removed.
+const LOCAL_FILE_EXTS: [&str; 10] = ["cache", "flushing", "meta", "wal", "wal.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp"];
+
 /// Remove a file. A file that is not there is gone already (`Ok`); any other failure is returned, never logged and dropped.
 fn remove_file_if_exists(path: &std::path::Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
@@ -4715,8 +4721,35 @@ impl ExportRouter {
     fn remove_local_files(&self, name: &str) -> Result<(), RouterError> {
         let mut failed = 0u64;
         let mut first: Option<std::io::Error> = None;
-        for ext in ["cache", "flushing", "meta", "wal", "wal.lock", "rotation", "token", "token.tmp"] {
-            let path = self.cache_dir.join(format!("{name}.{ext}"));
+        let mut paths: Vec<PathBuf> = LOCAL_FILE_EXTS.iter().map(|ext| self.cache_dir.join(format!("{name}.{ext}"))).collect();
+        // `{name}.meta.tmp.{id}` (`write_metadata`, one per checkpoint, left by a failed or crashed one): the id is a counter, so a name that
+        // merely begins with `{name}.meta.tmp.` (another export's `{x}.cache`) has a dot after it and is not matched.
+        match std::fs::read_dir(&self.cache_dir) {
+            Ok(dir) => {
+                let prefix = format!("{name}.meta.tmp.");
+                for entry in dir {
+                    match entry {
+                        Ok(e) => {
+                            let f = e.file_name();
+                            let f = f.to_string_lossy();
+                            if f.strip_prefix(&prefix).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+                                paths.push(e.path());
+                            }
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            first.get_or_insert(e);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                failed += 1;
+                first.get_or_insert(e);
+            }
+        }
+        for path in paths {
             if let Err(e) = remove_file_if_exists(&path) {
                 failed += 1;
                 first.get_or_insert(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())));
@@ -6189,6 +6222,43 @@ mod tests {
         std::fs::remove_dir(&stuck).unwrap();
         router.purge_export("stuck-file", 0, 0).await.expect("the retry finds every file removable");
         assert!(router.load_export("stuck-file").await.unwrap().is_none(), "the retry deleted the definition last");
+    }
+
+    /// A purge leaves none of the files the code creates for an export (`LOCAL_FILE_EXTS` and the `meta.tmp.{id}` checkpoint temporaries), and
+    /// leaves another export's files alone, one whose name begins with this one's temporary prefix included.
+    #[tokio::test]
+    async fn a_purge_of_local_files_leaves_none_of_the_files_the_code_creates() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let dir = temp_dir.path();
+        let mut mine: Vec<String> = LOCAL_FILE_EXTS.iter().map(|e| format!("vol.{e}")).collect();
+        mine.extend(["vol.meta.tmp.0", "vol.meta.tmp.17"].map(String::from));
+        // The files a real create and checkpoint make, so a file added to the code without a place in the list is red here.
+        let others = ["vol.meta.tmp.1.cache", "vol.meta.tmp.1.meta", "vol2.cache", "vol2.meta.tmp.3", "xvol.wal", "vol"];
+        for f in mine.iter().map(String::as_str).chain(others) {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        router.remove_local_files("vol").unwrap();
+        for f in &mine {
+            assert!(!dir.join(f).exists(), "{f} survived the purge");
+        }
+        for f in others {
+            assert!(dir.join(f).exists(), "{f} belongs to another export and must stay");
+        }
+
+        // The files a real create, write and checkpoint leave: none survives its purge.
+        router.create_export(test_export_config("real-vol"), false, None, None).await.unwrap();
+        let handler = router.get_handler("real-vol").await.unwrap();
+        handler.write(0, &[0xCC; 4096], false).await.unwrap();
+        router.drain_export("real-vol").await.unwrap();
+        drop(handler);
+        router.purge_export("real-vol", 0, 0).await.unwrap();
+        let left: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|f| f.starts_with("real-vol."))
+            .collect();
+        assert!(left.is_empty(), "a purge left {left:?}");
     }
 
     /// A definition that cannot be read fails the discovery: a list that omits it silently is not the set of exports.
