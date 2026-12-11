@@ -2060,14 +2060,30 @@ impl ExportRouter {
         manifest_name: Option<&str>,
         snapshot_sequence: Option<u64>,
     ) -> Result<(), RouterError> {
+        self.create_export_for(config, readonly, manifest_name, snapshot_sequence, None).await
+    }
+
+    /// [`Self::create_export`] for an attach: with `attempt` (a new volume's attempt, `begin_unsaved`), a fork into a new name stamps the
+    /// attempt's token and nonce into the child manifest it PUTs, so the attach fence finds the stored token equal to the caller's and stamps
+    /// nothing (`fence_kernel::attach_seize`: equal tokens grant with `seize` false). The name has no prior owner, so the stamp is what the
+    /// seize PUT would have written, in one PUT instead of two.
+    pub async fn create_export_for(
+        &self,
+        config: ExportConfig,
+        readonly: bool,
+        manifest_name: Option<&str>,
+        snapshot_sequence: Option<u64>,
+        attempt: Option<&UnsavedAttempt>,
+    ) -> Result<(), RouterError> {
+        let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
         // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
         // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
         // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
-        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence).await {
+        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp).await {
             Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
                 self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
                 warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
-                self.create_export_once(config, readonly, manifest_name, snapshot_sequence).await
+                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp).await
             }
             r => r,
         }
@@ -2079,6 +2095,7 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<u64>,
+        stamp: Option<(u64, u64, u128)>,
     ) -> Result<(), RouterError> {
         let name = config.name.clone();
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
@@ -2262,12 +2279,19 @@ impl ExportRouter {
             // (`enforce_attach_fence`). A fork into the SAME name (a parked volume reconstituted from its own manifest) keeps
             // the stamp: that name has an owner, and a lower token must still be refused.
             if manifest_name != name {
-                vm.generation = 0;
-                vm.lease_revision = 0;
                 // A nonce no other creator of this name shares: two forks of one source version otherwise PUT byte-identical manifests,
                 // and the create-only PUT one of them loses would read as its own bytes (`manifest_publish::on_conflict` `Adopt`), which
                 // the winner's failed rollback could then delete (`rollback_fork_child`).
-                vm.writer = if cfg!(feature = "mut_fork_no_writer_nonce") { 0 } else { rand::random::<u128>().max(1) };
+                // The attach's token and attempt nonce when this is an attach (one PUT, no seize PUT after it); else none, and a random nonce.
+                #[cfg(feature = "mut_fork_unstamped_child")]
+                let stamp = None::<(u64, u64, u128)>;
+                let (g, l, w) = match stamp {
+                    Some((g, l, w)) => (g, l, w),
+                    None => (0, 0, if cfg!(feature = "mut_fork_no_writer_nonce") { 0 } else { rand::random::<u128>().max(1) }),
+                };
+                vm.generation = g;
+                vm.lease_revision = l;
+                vm.writer = w;
             }
 
             // Store the volume manifest for this export

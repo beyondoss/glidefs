@@ -611,7 +611,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq)
+        .create_export_for(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref())
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -4394,6 +4394,69 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         eprintln!("== TOKENED PURGE requests ==\n{}", store.table());
         eprintln!("TOKENED PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+    }
+
+    /// A fork that carries an attach token PUTs its child manifest once, stamped with the caller's token and attempt nonce: the attach fence
+    /// finds the stored token equal to the caller's and stamps nothing (`fence_kernel::attach_seize`: equal tokens grant, `seize` false), so
+    /// the create is one PUT of `manifests/{id}` where it was two (a create-only PUT of token 0, then the seize). The fence is unchanged: the
+    /// volume holds the caller's token, and a lower token is refused. Red under `mut_fork_unstamped_child` (the second PUT returns).
+    #[tokio::test]
+    async fn a_tokened_fork_puts_its_manifest_once() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+
+        store.reset();
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/box1", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        eprintln!("== TOKENED FORK requests ==\n{}", store.table());
+        eprintln!("TOKENED FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
+        assert_eq!(store.count("PUT", "/manifests/box1"), 1, "the child manifest is PUT once:\n{}", store.table());
+        assert_eq!(store.total("PUT"), 2, "the child manifest and the definition:\n{}", store.table());
+
+        // The one PUT carries the caller's token and the attempt's nonce, as the seize would have written them.
+        let stored = object_store::ObjectStore::get(&store.inner, &object_store::path::Path::from("test/exports/base/manifests/box1")).await.unwrap().bytes().await.unwrap();
+        let vm = crate::block::volume_manifest::VolumeManifest::deserialize(&stored).unwrap();
+        assert_eq!((vm.generation, vm.lease_revision), (2, 1));
+        assert_ne!(vm.writer, 0, "the attempt's nonce rides on the manifest, so its unwind deletes it");
+
+        // The fence is unchanged: a node attaching the name with a lower token is refused, the same token is granted.
+        let router2 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        let resp = request(&router2, Method::PUT, "/api/exports/box1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 9}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "an older token attaches a volume held by (2,1)");
+        let resp = request(&router2, Method::PUT, "/api/exports/box1", Some(r#"{"size_gb": 0.01, "generation": 2, "lease_revision": 1}"#)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+    }
+
+    /// A tokened fork that fails after its child PUT (its definition cannot be saved) is unwound by its own nonce: the child manifest it PUT
+    /// stamped goes, nothing stays in the store.
+    #[tokio::test]
+    async fn a_tokened_fork_that_fails_its_definition_save_leaves_nothing() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        let before = keys(&store).await;
+
+        store.fail_definition_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let mut after = keys(&store).await;
+        let mut before = before;
+        after.sort();
+        before.sort();
+        assert_eq!(after, before, "a failed tokened fork left objects in the store");
     }
 
     /// A fork copies a cached source with no HEAD of its own. When the store's object moved since it was cached, the recheck after the child
