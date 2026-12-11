@@ -172,6 +172,7 @@ mut_sweep_deletes_unknown	-	kernels	-
 mut_sweep_ignores_age	-	kernels	-
 mut_sweep_ignores_manifest	claimed	kernels	GATES-1
 mut_sweep_ignores_version	-	-	GAPS:C2
+mut_teardown_closes_before_delete	-	glidefs:the_char_device_handle_closes_after_the_delete_not_before	-
 mut_teardown_deletes_unstopped	-	kernels	-
 mut_teardown_detach_in_caller	-	-	GAPS:C2
 mut_teardown_releases_before_delete	-	kernels	-
