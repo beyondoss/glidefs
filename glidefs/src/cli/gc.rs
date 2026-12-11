@@ -2958,6 +2958,10 @@ mod tests {
         assert!(report.manifest_errors() >= 1, "and the pass counts it");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays: an unparsable manifest is not 'no manifest'");
+        // The marker's own verdict (the incomplete scan above holds the pack before it is asked): blocking, nothing to reclaim.
+        let mut stats = GcStats::default();
+        let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats).await.unwrap();
+        assert!(blocking && reclaim.is_empty(), "an unparsable holder manifest blocks and its marker is not reclaimed");
     }
 
     /// A claim removal that fails transiently is retried inside the pass (`attempts::Site::ClaimRelease`) and leaves no claim behind; one that
