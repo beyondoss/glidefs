@@ -747,14 +747,12 @@ async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: 
     if defined { router.save_export(config).await } else { router.save_new_export(config).await }
 }
 
-/// Unwind a failed attach. A volume this create made (no definition before it: `defined` false) also loses the store state the create wrote
-/// (`unwind_unsaved_create`); a re-attach of a defined volume only leaves the map, its data is not this request's to delete. A failed purge
-/// is logged at error level: the manifest may remain, and nothing else can find it (the volume has no definition).
+/// Unwind a failed attach (`unwind_failed_create`): a volume this create made (no definition before it: `defined` false) also loses the store
+/// state the create wrote, decided by `attach_kernel::unwind_purge`; a re-attach of a defined volume only leaves the map. A failed purge is
+/// counted and its durable intent stays for the sweep.
 async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, defined: bool, token: (u64, u64)) {
-    if defined || cfg!(feature = "mut_unwind_keeps_manifest") {
-        router.cleanup_failed_create(name, transport).await;
-    } else if let Err(e) = router.unwind_unsaved_create(name, transport, token.0, token.1).await {
-        error!(export = %name, error = %e, "unwind of a failed create could not delete what the create wrote to the store: its manifest may remain");
+    if let Err(e) = router.unwind_failed_create(name, transport, defined, token.0, token.1).await {
+        error!(export = %name, error = %e, "unwind of a failed create left its store state to the sweep");
     }
 }
 
@@ -815,6 +813,10 @@ impl Drop for AttachGuard {
                     None => router.cleanup_failed_create(&name, &transport).await,
                 }
             });
+        } else {
+            // No runtime to run the unwind on: the export stays in the map until restart. Never silent.
+            router.count_skipped_unwind();
+            error!(export = %self.name, "attach interrupted with no runtime to unwind it on");
         }
     }
 }
@@ -1648,6 +1650,12 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_stale_cache_retries_total Forks that found their cached source manifest stale at the recheck and retried against the store");
                 let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
                 let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
+                let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_failures_total Failed steps of a failed create's unwind or sweep: its manifest may remain in the store (alert: increase over 15m > 0)");
+                let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_failures_total counter");
+                let _ = writeln!(output, "glidefs_unsaved_unwind_failures_total {}", router.unsaved_unwind_failures());
+                let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_pending Intents of failed creates whose store state is not yet deleted (alert: > 0 for 10m)");
+                let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_pending gauge");
+                let _ = writeln!(output, "glidefs_unsaved_unwind_pending {}", router.unsaved_unwind_pending());
             }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
@@ -2603,6 +2611,8 @@ mod tests {
         fail_puts: std::sync::atomic::AtomicBool,
         /// The next this-many PUTs of a `manifests/vol1` object land in the store and then report an error (a 503 whose PUT was applied).
         land_then_fail: std::sync::atomic::AtomicU32,
+        /// The next this-many DELETEs of a `manifests/vol1` object fail.
+        fail_manifest_deletes: std::sync::atomic::AtomicU32,
     }
 
     impl PutFailingStore {
@@ -2611,6 +2621,7 @@ mod tests {
                 inner: object_store::memory::InMemory::new(),
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
                 land_then_fail: std::sync::atomic::AtomicU32::new(0),
+                fail_manifest_deletes: std::sync::atomic::AtomicU32::new(0),
             }
         }
 
@@ -2681,6 +2692,17 @@ mod tests {
         }
 
         async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            if location.as_ref().ends_with("/manifests/vol1")
+                && self
+                    .fail_manifest_deletes
+                    .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return Err(object_store::Error::Generic {
+                    store: "PutFailingStore",
+                    source: Box::new(std::io::Error::other("simulated DELETE failure")),
+                });
+            }
             self.inner.delete(location).await
         }
 
@@ -2824,6 +2846,66 @@ mod tests {
         // The retry creates the volume afresh.
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    async fn keys(store: &PutFailingStore) -> Vec<String> {
+        use futures::TryStreamExt;
+        let all: Vec<object_store::ObjectMeta> = object_store::ObjectStore::list(store, None).try_collect().await.unwrap();
+        all.iter().map(|m| m.location.to_string()).collect()
+    }
+
+    /// The purge of a failed create fails (a DELETE error) and the process could end: the manifest and its durable intent stay in the store, the
+    /// failure is counted, and the sweep (a restart's first act) deletes both. A failed purge is never a quiet leak.
+    #[tokio::test]
+    async fn a_failed_unwind_purge_is_found_and_finished_by_the_sweep() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+
+        store.land_then_fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let left = keys(&store).await;
+        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "the failed purge left the manifest: {left:?}");
+        assert!(left.iter().any(|k| k.ends_with("/index/unsaved/vol1.json")), "and its intent: {left:?}");
+        assert!(router.unsaved_unwind_failures() >= 1, "the failure is counted");
+
+        assert_eq!(router.sweep_unsaved().await, 0);
+        assert!(keys(&store).await.is_empty(), "the sweep left objects: {:?}", keys(&store).await);
+        assert_eq!(router.unsaved_unwind_pending(), 0);
+    }
+
+    /// `defined` is read before the attach: a definition saved for the name by the time of the purge (another node's equal-token save) is not
+    /// purged. The unwind re-reads it (`attach_kernel::unwind_purge`).
+    #[tokio::test]
+    async fn an_unwind_never_purges_a_volume_defined_since_the_attach_began() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let config = crate::config::ExportConfig {
+            name: "vol1".to_string(),
+            size_gb: 0.01,
+            s3_prefix: None,
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        router.create_export(config.clone(), false, None, None).await.unwrap();
+        assert_eq!(router.enforce_attach_fence("vol1", 1, 1).await.unwrap(), crate::block::fence::Fence::Grant);
+        // Another writer saves the definition under the same token, after `defined` was read as false.
+        router.save_export(&config).await.unwrap();
+
+        router.unwind_failed_create("vol1", "nbd", false, 1, 1).await.unwrap();
+        let left = keys(&store).await;
+        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "a defined volume's manifest was purged: {left:?}");
+        assert!(left.iter().any(|k| k.ends_with("/vol1/export.json")), "its definition was purged: {left:?}");
+        assert!(!left.iter().any(|k| k.contains("/index/unsaved/")), "the intent stays: {left:?}");
     }
 
     /// The mapping a full ublk server takes to the wire: 507 `ublk_capacity`, and any other
