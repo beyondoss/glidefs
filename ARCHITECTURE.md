@@ -682,7 +682,9 @@ conditional PUT, so tokens are unique):
            Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Claim
   Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector
   Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
-           volume has neither manifest nor definition; gc_liveness::marker_reclaimable) is removed, any other blocks
+           volume has no manifest and its definition HEAD answered 404; gc_liveness::marker_reclaimable) is removed, any other
+           blocks. The definition is tri-state (gc_liveness::Def: Found | Absent | Unknown): only a 404 is Absent, any other HEAD
+           error (503, timeout, reset) is Unknown, never reclaims, and is counted (`Markers blocked unknown` in the GC report)
   Scan 2   snapshots, then manifests again, after the claim and the marker listing
   Delete   gc_liveness::delete_decision: only if the own claim stands, no marker blocks, no root names the pack and every root was
            read; then the collector drops its own claim (gc_liveness::claim_removable: only the owner removes a claim)

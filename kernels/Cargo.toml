@@ -188,6 +188,8 @@ mut_delete_ignores_marker = []
 mut_delete_without_claim = []
 # No marker is ever reclaimable: a dead holder's marker stays for ever (the leak).
 mut_marker_never_reclaimed = []
+# A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
+mut_unknown_reads_absent = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
