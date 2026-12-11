@@ -717,25 +717,9 @@ impl UblkDevice {
         // `del_dev`, otherwise the daemon's own reference keeps the
         // cdev alive and the kernel waits forever on it.
         //
-        // `UblkDevice` implements `Drop` (purely informational tracing),
-        // so we can't destructure it directly. Wrap in `ManuallyDrop`
-        // and pull fields out via `ptr::read`. We don't drop the
-        // `ManuallyDrop<UblkDevice>` itself — we'd double-free the
-        // fields — and the original Drop impl is just a `trace!`, so
-        // skipping it is benign.
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: each field is read exactly once and ownership is
-        // tracked statically below. `this` is never dropped.
-        let dev_id = this.dev_id;
-        let worker_handles = unsafe { std::ptr::read(&this.worker_handles) };
-        let _dev = unsafe { std::ptr::read(&this._dev) };
-        let teardown_held = unsafe { std::ptr::read(&this.teardown_held) };
-        // Drop the remaining `Copy`/leaf fields. `dev_path` is a
-        // `PathBuf` — it must be dropped to free its allocation. Same
-        // for `export_name`.
-        let _dev_path = unsafe { std::ptr::read(&this.dev_path) };
-        let _export_name = unsafe { std::ptr::read(&this.export_name) };
-        let _ = this; // emphasis: we intentionally don't drop `this`.
+        // `UblkDevice` has no `Drop` impl (it would only trace, and would forbid this move-out), so the fields destructure
+        // safely and each drops at the point we choose.
+        let UblkDevice { dev_id, dev_path: _dev_path, export_name: _export_name, worker_handles, _dev, teardown_held, .. } = self;
 
         // Four things have to happen, in a partial order, for the
         // kernel device to fully go away:
@@ -827,32 +811,9 @@ impl UblkDevice {
     }
 }
 
-impl Drop for UblkDevice {
-    /// **M6.1**: Drop does NOT call `kill_dev`. Letting the kernel
-    /// device persist (transitioning to QUIESCED via
-    /// `UBLK_F_USER_RECOVERY` when worker pool fds close) is the
-    /// safe default — `kill_dev` deadlocks if VMs are still writing
-    /// (see `UblkServer::shutdown` doc).
-    ///
-    /// Three Drop paths:
-    /// - **Daemon shutdown** (intended): worker pool dropped first,
-    ///   then this Drop runs. Kernel device stays QUIESCED for the
-    ///   next daemon to recover.
-    /// - **`remove_device`** (operator): `unregister()` already ran
-    ///   and called `kill_dev` explicitly. Drop here is a no-op.
-    /// - **Panic / error path** (unintended): we leak the kernel
-    ///   device into QUIESCED. The next daemon's
-    ///   `recover_quiesced_devices` will reattach it (or
-    ///   operator can clean up via `kill_dev` from a fresh
-    ///   `UblkCtrl::new_simple`).
-    fn drop(&mut self) {
-        tracing::trace!(
-            dev_id = self.dev_id,
-            path = %self.dev_path.display(),
-            "UblkDevice dropped (kernel device stays QUIESCED until next recover or explicit kill)"
-        );
-    }
-}
+// `UblkDevice` deliberately has no `Drop`: dropping it never calls `kill_dev` (it deadlocks if VMs are still writing, see
+// `UblkServer::shutdown`). The kernel device persists, QUIESCED via `UBLK_F_USER_RECOVERY` once the worker pool's fds close, for the next
+// daemon's `recover_quiesced_devices` (or an operator `kill_dev` from a fresh `UblkCtrl::new_simple`). `unregister` is the explicit removal.
 
 // QueueLatch + run_target's per-queue thread coordination removed in M7.
 // The worker-pool path (M4+) uses `oneshot` channels from
@@ -894,6 +855,9 @@ impl EventFd {
 
 impl Drop for EventFd {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is the eventfd `new` created; this struct is its only owner (no `Clone`, the raw fd is handed out only
+        // by `fd()` for calls made while an `Arc<EventFd>` is held: `TaskWaker`/`WakeupBits` and the worker keep the Arc), and Drop
+        // runs once, so the fd is closed exactly once and no holder can signal a recycled fd number.
         unsafe {
             libc::close(self.0);
         }
@@ -939,6 +903,8 @@ fn rollback(
 /// impossible).
 pub(super) fn signal_eventfd(fd: RawFd) {
     let val: u64 = 1;
+    // SAFETY: writes 8 bytes from the live local `val`. `fd` is an eventfd kept open by the caller's `Arc<EventFd>` (`fd()`
+    // is only called on a held Arc: `signal_eventfd(x.eventfd.fd())` at each call site).
     let ret = unsafe { libc::write(fd, &val as *const u64 as *const libc::c_void, 8) };
     debug_assert!(
         ret == 8 || ret == -1,
@@ -949,6 +915,8 @@ pub(super) fn signal_eventfd(fd: RawFd) {
 /// Drain accumulated eventfd signals (non-blocking read).
 pub(super) fn drain_eventfd(fd: RawFd) {
     let mut val: u64 = 0;
+    // SAFETY: reads 8 bytes into the live local `val`. `fd` is the worker's eventfd, kept open by the `Arc<EventFd>` the worker
+    // holds for its whole run (worker_pool.rs `eventfd`).
     let ret = unsafe { libc::read(fd, &mut val as *mut u64 as *mut libc::c_void, 8) };
     // EAGAIN is expected when no signals are pending (EFD_NONBLOCK).
     debug_assert!(
@@ -1488,6 +1456,8 @@ struct GlidefsZcTarget {
 impl Drop for GlidefsZcTarget {
     fn drop(&mut self) {
         if self.scratch_fd >= 0 {
+            // SAFETY: `scratch_fd` is the memfd created in `place_zero_copy` that this target exclusively owns (never dup'd or
+            // handed out as an owner); Drop runs once, so it is closed exactly once.
             unsafe { libc::close(self.scratch_fd) };
         }
     }
@@ -2207,13 +2177,17 @@ pub(super) fn place_zero_copy(
         .ok_or(UblkError::OtherError(-libc::EINVAL))?;
     let scratch_name = std::ffi::CString::new(format!("glidefs-zc-scratch-{}-{}", dev_id, qid))
         .map_err(|_| UblkError::OtherError(-libc::EINVAL))?;
+    // SAFETY: memfd_create(2) reads the live NUL-terminated `scratch_name` and takes integer flags; a negative result is
+    // checked on the next line before the fd is used.
     let scratch_fd =
         unsafe { libc::syscall(libc::SYS_memfd_create, scratch_name.as_ptr(), 0u32) as RawFd };
     if scratch_fd < 0 {
         return Err(UblkError::IOError(std::io::Error::last_os_error()));
     }
+    // SAFETY: `scratch_fd` is the memfd just created and still owned here; ftruncate takes integers only.
     if unsafe { libc::ftruncate(scratch_fd, scratch_total as i64) } < 0 {
         let err = std::io::Error::last_os_error();
+        // SAFETY: the same fd, owned here and not yet handed to the target, so this is its only close.
         unsafe { libc::close(scratch_fd) };
         return Err(UblkError::IOError(err));
     }
@@ -2405,6 +2379,9 @@ async fn io_task_user_copy(
                     // practice. Measured 28 % throughput drop when we used
                     // io_uring instead.
                     let pos = ublk_core::io::UblkIOCtx::ublk_user_copy_pos(qid, tag, 0);
+                    // SAFETY: `buf` is a live `&mut [u8]` of exactly `length` bytes (`as_mut_slice(length)` above, which fails
+                    // the IO instead when the slot is smaller), so pread writes only inside it. `cdev_fd` is the char device
+                    // owned by the queue's `Arc<UblkDev>`, open while this task runs. `pos` addresses this (qid, tag)'s USER_COPY window.
                     let ret = unsafe {
                         libc::pread(
                             cdev_fd,
@@ -2431,6 +2408,11 @@ async fn io_task_user_copy(
                     let res = handle_io(op, offset, length, fua, buf, handler).await;
                     if op == sys::UBLK_IO_OP_READ && res > 0 {
                         let pos = ublk_core::io::UblkIOCtx::ublk_user_copy_pos(qid, tag, 0);
+                        // SAFETY: `buf` holds at least `res` initialised bytes: `res > 0` here and it is the byte count
+                        // `handle_io` reported for this READ of `length` bytes, so `res <= length`, and `buf` is
+                        // `as_mut_slice(length)` (the match arm above; an oversized `length` never reaches this point, it
+                        // fails the IO with EIO). pwrite only reads them. `cdev_fd` as for the
+                        // WRITE-path pread.
                         let ret = unsafe {
                             libc::pwrite(
                                 cdev_fd,
@@ -2929,6 +2911,19 @@ mod tests {
 
     // ---- WakeupBits / QueueExecutor tests --------------------------------
 
+    fn empty_cpu_set() -> libc::cpu_set_t {
+        // SAFETY: an all-zero `cpu_set_t` is a valid empty set (plain bit array).
+        unsafe { std::mem::zeroed() }
+    }
+    fn cpu_isset(c: usize, set: &libc::cpu_set_t) -> bool {
+        // SAFETY: CPU_ISSET reads bit `c` of the live `set`; every caller passes c < CPU_SETSIZE.
+        unsafe { libc::CPU_ISSET(c, set) }
+    }
+    fn cpu_set(c: usize, set: &mut libc::cpu_set_t) {
+        // SAFETY: CPU_SET writes bit `c` of the live, exclusively borrowed `set`; callers pass c < CPU_SETSIZE.
+        unsafe { libc::CPU_SET(c, set) }
+    }
+
     /// A throwaway eventfd for tests where we don't actually wait on it.
     fn test_efd() -> Arc<EventFd> {
         Arc::new(EventFd::new().expect("eventfd"))
@@ -3109,15 +3104,15 @@ mod tests {
     #[test]
     fn the_dispatch_runtime_built_on_a_pinned_thread_is_not_pinned() {
         let allowed = process_cpu_mask().expect("sched_getaffinity");
-        let n_allowed = (0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &allowed) }).count();
+        let n_allowed = (0..libc::CPU_SETSIZE as usize).filter(|&c| cpu_isset(c, &allowed)).count();
         if n_allowed < 2 {
             panic!("needs a host with at least two CPUs to tell a pinned runtime from an unpinned one");
         }
-        let first = (0..libc::CPU_SETSIZE as usize).find(|&c| unsafe { libc::CPU_ISSET(c, &allowed) }).unwrap();
+        let first = (0..libc::CPU_SETSIZE as usize).find(|&c| cpu_isset(c, &allowed)).unwrap();
         let counts = std::thread::spawn(move || {
             // The pin `worker_thread_main` gives the thread that places the first queue.
-            let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            unsafe { libc::CPU_SET(first, &mut one) };
+            let mut one = empty_cpu_set();
+            cpu_set(first, &mut one);
             set_thread_cpu_mask(&one);
             let rt = build_zc_dispatch_runtime();
             // Every worker reports the CPUs it may run on.
@@ -3129,9 +3124,11 @@ mod tests {
                     rt.spawn(async move {
                         // A blocking wait holds this worker until four tasks run at once: four distinct workers.
                         barrier.wait();
-                        let mut m: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                        let mut m = empty_cpu_set();
+                        // SAFETY: sched_getaffinity(0, ..) fills the live `m` (size_of is its size) for the calling thread.
                         unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut m) };
-                        let n = (0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &m) }).count();
+                        let n = (0..libc::CPU_SETSIZE as usize).filter(|&c| cpu_isset(c, &m)).count();
+                        // SAFETY: gettid(2) takes no arguments and cannot fail.
                         seen.lock().unwrap().insert((unsafe { libc::gettid() }, n));
                     })
                 })
