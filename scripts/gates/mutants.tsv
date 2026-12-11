@@ -105,6 +105,7 @@ mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_
 mut_flush_unwritten	-	kernels	-
 mut_fork_no_writer_nonce	-	glidefs:two_creators_of_one_name_never_delete_each_others_manifest	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-
+mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
 mut_g1_today	claimed	glidefs:test_g1_a_claimed_key_is_not_reused_by_a_writer	GATES-1
 mut_g2_today	-	glidefs:test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark	-
 mut_g3_manifests_first	-	kernels	-
@@ -131,6 +132,7 @@ mut_keep_omits_clock_skew	y	kernels	-
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
 mut_list_ignores_owner	y	kernels	-
+mut_local_remove_forgiven	y	glidefs:a_purge_with_an_unremovable_local_file_fails_and_the_retry_completes	-
 mut_m1_today	-	kernels	-
 mut_m2_today	-	kernels	-
 mut_m5_today	-	kernels	-

@@ -105,25 +105,22 @@ failloud	glidefs/src/block/nbd/mod.rs	stop_session	let_discard	1	ok	-	channel/se
 failloud	glidefs/src/block/router.rs	bless_oci_image	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = router
 failloud	glidefs/src/block/router.rs	cleanup_failed_create	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = Self::teardown_export(name, state, true, retain).await;
 failloud	glidefs/src/block/router.rs	cleanup_failed_create	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.remove_device(name, transport).await {
-failloud	glidefs/src/block/router.rs	close_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: } else if let Err(e) = cache.sync_manifest(&content_store, &volume_man
-failloud	glidefs/src/block/router.rs	create_export_once	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/router.rs	discover_exports	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/router.rs	drain_all	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/router.rs	fence_export_set	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: .ok()
+failloud	glidefs/src/block/router.rs	close_export	log_only	1	ok	-	visible: error a failed final manifest sync returns final_sync_ok=false into remaining_after_drain: the blocks count as owed, the detach is not reported (DrainIncomplete) and a retained cache is retried
+failloud	glidefs/src/block/router.rs	create_export_once	log_only	1	ok	-	visible: error a boot set that could not be fetched logs WARN and the boot warm falls back to the range warm (or none); the guest's cold reads fetch from the store, no data or state changes
+failloud	glidefs/src/block/router.rs	drain_all	log_only	1	ok	-	visible: error the failed export is returned in the Vec (name, error); the SIGUSR1 handler logs ERROR 'Drain incomplete' with every failure (server.rs)
+failloud	glidefs/src/block/router.rs	fence_export_set	ok_discard	1	ok	-	visible: error a fence that timed out is None: the handoff aborts with AbortReason (predecessor.rs) and the predecessor keeps serving; nothing is held
 failloud	glidefs/src/block/router.rs	forget_export	let_discard	3	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/block/router.rs	prefetch_chunk_metas	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
+failloud	glidefs/src/block/router.rs	prefetch_chunk_metas	log_only	1	ok	-	visible: error a pack index that could not be fetched is not counted in the returned total and logged WARN; the first read of that chunk fetches it on demand, no data or state changes
 failloud	glidefs/src/block/router.rs	pressure_flush	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cache.sync_manifest_locked(cs, vm).await {
-failloud	glidefs/src/block/router.rs	prewarm_base_caches	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => warn!(
+failloud	glidefs/src/block/router.rs	prewarm_base_caches	log_only	1	ok	-	visible: error a base manifest or listing that could not be fetched leaves the cache cold, WARN logged; the first fork of that base fetches it from the store (create_export_once reads through), no data or state changes
 failloud	glidefs/src/block/router.rs	purge_s3_state	log_only	3	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cs.delete_manifest(&self.db_path, name).await {
-failloud	glidefs/src/block/router.rs	readiness_check	is_ok_bool	3	gap	UNREVIEWED	found by the gate, not yet read: tokio::fs::write(&probe, b"ok").await.is_ok()
-failloud	glidefs/src/block/router.rs	remove_export	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: let final_sync_ok = end == crate::block::detach::DrainEnd::Fenced || c
+failloud	glidefs/src/block/router.rs	readiness_check	is_ok_bool	3	ok	-	visible: error the probe's failure is the answer: cache_writable or s3_reachable is false in ReadinessStatus and /health/ready answers 503 (api.rs); nothing is retried or hidden
+failloud	glidefs/src/block/router.rs	remove_export	is_ok_bool	1	ok	-	visible: error a failed final manifest sync is final_sync_ok=false, which detach::leaves_the_map refuses: the export stays in the map and the call returns DrainIncomplete (the retry drains it again)
 failloud	glidefs/src/block/router.rs	remove_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.remove_device(name, &transport).await {
-failloud	glidefs/src/block/router.rs	remove_file_if_exists	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::remove_file(path)
-failloud	glidefs/src/block/router.rs	retry_withheld	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = self.boot_recover(config, w.save).await;
 failloud	glidefs/src/block/router.rs	shutdown_devices	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = nbd.shutdown().await {
-failloud	glidefs/src/block/router.rs	snapshot_export_owned_inner	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/router.rs	stop_flush_schedulers	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = handle.await;
-failloud	glidefs/src/block/router.rs	stop_flush_schedulers	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
+failloud	glidefs/src/block/router.rs	snapshot_export_owned_inner	log_only	1	ok	-	visible: error a snapshot index entry that could not be written is snapshot_persisted=false in the response (snapshot_objects::snapshot_reported), so the caller retries; the owned retry rewrites the entry
+failloud	glidefs/src/block/router.rs	stop_flush_schedulers	let_discard	2	ok	-	visible: error compiled only with the test-utils feature (crash simulation, no production caller): a prefetch task is aborted, so its join is Err(Cancelled), and one that panicked was caught by spawn_supervised (counted by record_panic, logged ERROR) and comes back as Ok(Err(Panicked)), which is the report of that already-visible panic; a closed shutdown channel means the scheduler already exited
+failloud	glidefs/src/block/router.rs	stop_flush_schedulers	log_only	1	ok	-	visible: error compiled only with the test-utils feature (crash simulation): a scheduler panic or join error is logged WARN and the test then reopens the cache files, where WAL recovery is what it asserts
 failloud	glidefs/src/block/router.rs	teardown_export	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = handle.await;
 failloud	glidefs/src/block/router.rs	teardown_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/server.rs	handle_transmission	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(join_err) => {
