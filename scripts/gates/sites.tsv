@@ -90,7 +90,6 @@ failloud	glidefs/src/block/cache.rs	close#2	log_only	1	gap	UNREVIEWED	found by t
 failloud	glidefs/src/block/cache.rs	get#1	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/capacity_monitor.rs	capacity_monitor	is_ok_bool	2	gap	UNREVIEWED	found by the gate, not yet read: if tokio::time::timeout(Duration::from_secs(30), router.pressure_flush
 failloud	glidefs/src/block/content_store.rs	delete_all_snapshots	log_only	1	ok	-	visible: error PurgeIncomplete returned to the caller: the logged failure is also a PurgeItem::ListFailed in the purge_tally, and purge_verdict makes the whole purge Err
-failloud	glidefs/src/block/flush_scheduler.rs	flush_scheduler	log_only	3	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cache.checkpoint().await {
 failloud	glidefs/src/block/foyer_engine.rs	build_preferring_uring	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => tracing::warn!(
 failloud	glidefs/src/block/foyer_engine.rs	o_direct_supported	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: .is_ok();
 failloud	glidefs/src/block/foyer_engine.rs	o_direct_supported	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(&probe);
@@ -121,7 +120,7 @@ failloud	glidefs/src/block/server.rs	handle_transmission	log_only	1	gap	UNREVIEW
 failloud	glidefs/src/block/server.rs	request_reader_loop	let_discard	8	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/server.rs	request_reader_loop	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
 failloud	glidefs/src/block/server.rs	response_writer	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = writer.flush().await;
-failloud	glidefs/src/block/server.rs	response_writer	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = router.drain_export(&export_name).await {
+failloud	glidefs/src/block/server.rs	response_writer	log_only	1	ok	-	visible: metric a failed drain on disconnect is counted by router.record_drain_error before the warn
 failloud	glidefs/src/block/server.rs	run_mutating_request	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/server.rs	run_request	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/server.rs	spawn_client_handler	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = handle_client_stream(stream, router, client_shutdown).
@@ -142,22 +141,20 @@ failloud	glidefs/src/block/ublk/worker_pool.rs	shutdown	let_discard	1	ok	-	chann
 failloud	glidefs/src/block/ublk/worker_pool.rs	shutdown	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(_) => tracing::warn!(
 failloud	glidefs/src/block/ublk/worker_pool.rs	worker_thread_main	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/ublk/zc_pool.rs	add_queue	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/block/wal.rs	probe_header	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: let header_is_v2 = len >= WAL_HEADER_BYTES as u64 && file.read_exact_a
-failloud	glidefs/src/block/wal.rs	read_pid_from_lockfile	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: f.read_to_string(&mut buf).ok()?;
-failloud	glidefs/src/block/write_cache/flush.rs	flush_dirty_body	log_only	3	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/write_cache/flush.rs	flush_dirty_inner	log_only	4	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => warn!(error = %e, "checkpoint retry failed; the flushing fil
-failloud	glidefs/src/block/write_cache/flush.rs	requeue_claimed	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/write_cache/flush.rs	retire_flushing_file	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = d.sync_all();
-failloud	glidefs/src/block/write_cache/flush.rs	snapshot_owned	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/write_cache/flush.rs	sync_manifest_locked	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.retire_flushing_file().await {
-failloud	glidefs/src/block/write_cache/init.rs	open	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = dir.sync_all() {
+failloud	glidefs/src/block/wal.rs	read_pid_from_lockfile	ok_discard	1	ok	-	visible: error an unreadable lockfile reads as no owner and falls to the flock(LOCK_EX|LOCK_NB), the real exclusion: a live owner makes it return WouldBlock, and a failed PID write after it is returned (set_len/seek/write_all use ?)
+failloud	glidefs/src/block/write_cache/flush.rs	flush_dirty_body	log_only	3	ok	-	visible: error the pack-index warm only fills a cache (a miss is refetched by the read, which returns its own error); a manifest upload that fails 3 times returns last_err; a failed checkpoint after the flush leaves the flushing file, so the next flush's retire returns rotation_blocked and the pass loop returns FlushBlocked
+failloud	glidefs/src/block/write_cache/flush.rs	flush_dirty_inner	log_only	4	ok	-	visible: error each failure leaves the flushing file in place: the cycle returns FlushStats.rotation_blocked (the pass loop fails it with FlushBlocked) or, for a handle that could not be reopened, requeue_claimed strands the blocks and the flush returns FlushStranded
+failloud	glidefs/src/block/write_cache/flush.rs	requeue_claimed	log_only	2	ok	-	visible: error a block whose copy or sync fails is pushed to `stranded`, which the caller returns as FlushStranded and keeps SYNCING in the flushing file (never dropped)
+failloud	glidefs/src/block/write_cache/flush.rs	snapshot_owned	log_only	1	ok	-	visible: error a snapshot manifest that fails its 3 attempts leaves snapshot_persisted false in the returned SnapshotResult: the router does not index it and reports snapshot_persisted false to the caller (snapshot_reported)
+failloud	glidefs/src/block/write_cache/flush.rs	sync_manifest_locked	log_only	1	ok	-	visible: error the manifest and the checkpoint are already done; a flushing file that cannot be retired stays, so the next flush's retire fails and returns rotation_blocked, which the pass loop fails with FlushBlocked
+failloud	glidefs/src/block/write_cache/init.rs	open	log_only	2	ok	-	visible: error a WAL rewrite whose directory fsync fails still leaves dir_epoch (starts at 1) ahead of dir_synced_epoch (0): every FLUSH runs the directory fsync and fails until it succeeds (flush_once, durability::flush_plan), so no acknowledgement rests on the unsynced rename
 failloud	glidefs/src/block/write_cache/inner.rs	gate#1	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/write_cache/inner.rs	gate#2	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/write_cache/inner.rs	gate_sync	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/block/write_cache/inner.rs	save_block_states	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(&tmp_path);
-failloud	glidefs/src/block/write_cache/read.rs	prefetch_chunk	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => warn!(chunk_idx, pack_id, error = %e, "prefetch pack index f
-failloud	glidefs/src/block/write_cache/read.rs	prefetch_chunks	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = self
-failloud	glidefs/src/block/write_cache/read.rs	prefetch_data_blocks	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self
+failloud	glidefs/src/block/write_cache/inner.rs	save_block_states	let_discard	1	ok	-	visible: error the save returns the sync error that caused the cleanup (CacheError::Io); a temp file that could not be removed is a stray `meta.tmp.<n>` the purge sweeps (local_files_done)
+failloud	glidefs/src/block/write_cache/read.rs	prefetch_chunk	log_only	1	ok	-	visible: error the warm only fills the pack-index cache: a pack index that could not be fetched is fetched again by the demand read, which returns its own error to the guest
+failloud	glidefs/src/block/write_cache/read.rs	prefetch_chunks	let_discard	1	ok	-	visible: error prefetch_chunk returns Ok on every path (its per-pack failures are logged and refetched by the demand read), so the discarded value carries no failure
+failloud	glidefs/src/block/write_cache/read.rs	prefetch_data_blocks	log_only	1	ok	-	visible: error a run that failed to warm leaves its blocks uncached: the guest's read fetches them through the read path, which returns its own error
 failloud	glidefs/src/block/write_trace.rs	finish	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.flush()
 failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.write_all(&buf)
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default

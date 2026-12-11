@@ -347,10 +347,22 @@ impl Wal {
     /// The file's length and whether it starts with the V2 header.
     fn probe_header(file: &File) -> io::Result<(u64, bool)> {
         use std::os::unix::fs::FileExt;
-        let len = file.metadata()?.len();
+        Self::probe_header_with(file.metadata()?.len(), |buf| file.read_exact_at(buf, 0))
+    }
+
+    /// `probe_header` over a length and a reader of the first bytes. A header that cannot be READ is an error, never "not V2": a file read as a
+    /// previous release's WAL is rewritten by the first append (`upgrade_to_v2_locked`) with that release's decoder, which drops every record of a V2 file.
+    fn probe_header_with(len: u64, read_header: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<(u64, bool)> {
         let mut header = [0u8; WAL_HEADER_BYTES];
-        let header_is_v2 = len >= WAL_HEADER_BYTES as u64 && file.read_exact_at(&mut header, 0).is_ok() && header == WAL_HEADER;
-        Ok((len, header_is_v2))
+        if len < WAL_HEADER_BYTES as u64 {
+            return Ok((len, false));
+        }
+        let read = read_header(&mut header);
+        if cfg!(feature = "mut_wal_header_read_error_is_v1") {
+            return Ok((len, read.is_ok() && header == WAL_HEADER));
+        }
+        read?;
+        Ok((len, header == WAL_HEADER))
     }
 
     /// Whether the file is V2 now: false for a previous release's WAL not yet rewritten.
@@ -900,6 +912,18 @@ mod v1 {
 
 #[cfg(test)]
 mod tests {
+    /// `mut_wal_header_read_error_is_v1`: a WAL whose header cannot be read is an error, not a previous release's WAL (whose rewrite would drop
+    /// every record of a V2 file).
+    #[test]
+    fn a_wal_header_that_cannot_be_read_is_an_error_not_v1() {
+        let eio = |_: &mut [u8]| Err(io::Error::from_raw_os_error(libc::EIO));
+        let err = Wal::probe_header_with(4096, eio).expect_err("an unreadable header fails the open");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(Wal::probe_header_with(4096, |b: &mut [u8]| { b.copy_from_slice(&WAL_HEADER); Ok(()) }).unwrap(), (4096, true));
+        assert_eq!(Wal::probe_header_with(4096, |b: &mut [u8]| { b.fill(7); Ok(()) }).unwrap(), (4096, false), "a header that reads and differs is a previous release's WAL");
+        assert_eq!(Wal::probe_header_with(3, |_: &mut [u8]| unreachable!()).unwrap(), (3, false), "shorter than a header: nothing to read");
+    }
+
     use super::*;
     use std::io::Write as IoWrite;
     use tempfile::TempDir;
