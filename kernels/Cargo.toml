@@ -226,6 +226,9 @@ mut_lease_always = []
 mut_reap_not_lone = []
 mut_reap_unexpired = []
 mut_lone_lease_kept = []
+# A token issued after the lease was deleted restarts at 1 (tokens repeat) / a pass claims or deletes after its lease expired.
+mut_token_restarts = []
+mut_claims_past_expiry = []
 # Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
 mut_g2_today = []
 # A fork commits without re-reading its source.

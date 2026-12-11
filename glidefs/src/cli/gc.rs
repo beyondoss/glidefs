@@ -189,8 +189,12 @@ struct GcStats {
     claims_failed: usize,
     /// Collector leases taken (one per pass that claims a pack).
     leases_taken: usize,
-    /// Lone `gc.lease` objects deleted (a prefix its purge emptied; a pass's own, or an expired one an older version left).
+    /// Lone `gc.lease` objects deleted once expired (a prefix its purge emptied).
     leases_reaped: usize,
+    /// Lone leases not yet reapable (their pass may still act, or the margin has not passed): counted while they wait.
+    leases_waiting: usize,
+    /// Claims or deletes a pass did not start because its lease would expire first (left to the next pass).
+    claims_expired: usize,
     /// Lone leases that could not be listed or deleted: logged at error, retried next pass.
     leases_unreaped: usize,
     live_packs: usize,
@@ -225,6 +229,8 @@ impl GcStats {
         self.claims_failed += other.claims_failed;
         self.leases_taken += other.leases_taken;
         self.leases_reaped += other.leases_reaped;
+        self.leases_waiting += other.leases_waiting;
+        self.claims_expired += other.claims_expired;
         self.leases_unreaped += other.leases_unreaped;
         self.live_packs += other.live_packs;
         self.known_packs += other.known_packs;
@@ -332,7 +338,9 @@ pub async fn run_gc(
     println!("Markers unreadable:      {}", stats.markers_unreadable);
     println!("Markers undeleted:       {}", stats.markers_undeleted);
     println!("Leases reaped:           {}", stats.leases_reaped);
+    println!("Leases waiting:          {}", stats.leases_waiting);
     println!("Leases unreaped:         {}", stats.leases_unreaped);
+    println!("Claims past lease expiry:{}", stats.claims_expired);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Live packs:              {}", stats.live_packs);
     println!("Snapshots checked:       {}", stats.snapshots_checked);
@@ -596,7 +604,7 @@ async fn reconcile_layers(
     dry_run: bool,
 ) -> Result<(GcStateDelta, GcStats)> {
     let lease_key = format!("{}/gc.layers.lease", db_path.trim_end_matches('/'));
-    let token = if dry_run { 0 } else { acquire_lease(object_store, &lease_key).await? };
+    let token = if dry_run { 0 } else { acquire_lease(object_store, &lease_key, now_ms()).await?.0 };
     let live = collect_referenced_layers(object_store, db_path).await?;
     let present = list_layer_digests(object_store, db_path).await?;
 
@@ -923,26 +931,85 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
     Ok(removed)
 }
 
-/// Take the collector lease at `key`: a counter, advanced by a conditional PUT, so a newer collector always holds a higher token than an
-/// older one. Returns this collector's token.
-pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, key: &str) -> Result<u64> {
+/// Take the collector lease at `key`: `{token} {expires_ms}`, advanced by a conditional PUT. The token rises over the last one while the
+/// lease stands and is seeded from the clock (`gc_liveness::next_token`), so it also exceeds every token issued before a lease that was
+/// deleted: tokens never repeat. Returns this collector's token.
+#[cfg(not(test))]
+fn lease_ttl_ms() -> u64 {
+    gc_liveness::LEASE_TTL_MS
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's lease lifetime (the test's thread runs its whole pass).
+    static LEASE_TTL_OVERRIDE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn lease_ttl_ms() -> u64 {
+    LEASE_TTL_OVERRIDE_MS
+        .with(|c| c.get())
+        .unwrap_or(gc_liveness::LEASE_TTL_MS)
+}
+
+pub(crate) fn now_ms() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis())
+        .unwrap_or(0)
+        .min(0xFFFF_FFFF_FFFF)
+}
+
+/// A lease's `(token, expires_ms)`; one written by an older version (`{token}` alone) has already expired.
+fn parse_lease(body: &[u8]) -> (u64, u64) {
+    let text = String::from_utf8_lossy(body);
+    let mut words = text.split_whitespace();
+    let token = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    let expires = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    (token, expires)
+}
+
+/// Take the lease at the clock `now_ms`: `(token, expires_ms)`.
+pub(crate) async fn acquire_lease(
+    store: &Arc<dyn object_store::ObjectStore>,
+    key: &str,
+    now_ms: u64,
+) -> Result<(u64, u64)> {
     let path = ObjectPath::from(key.to_string());
+    let expires = now_ms + lease_ttl_ms();
     for _ in 0..16 {
-        let (token, opts) = match store.get(&path).await {
+        let (prev, opts) = match store.get(&path).await {
             Ok(r) => {
                 let etag = r.meta.e_tag.clone();
-                let n: u64 = String::from_utf8_lossy(&r.bytes().await?).trim().parse().unwrap_or(0);
+                let (n, _) = parse_lease(&r.bytes().await?);
                 (
-                    n + 1,
-                    object_store::PutOptions::from(object_store::PutMode::Update(object_store::UpdateVersion { e_tag: etag, version: None })),
+                    n.min(u64::MAX - 1),
+                    object_store::PutOptions::from(object_store::PutMode::Update(
+                        object_store::UpdateVersion {
+                            e_tag: etag,
+                            version: None,
+                        },
+                    )),
                 )
             }
-            Err(object_store::Error::NotFound { .. }) => (1, object_store::PutOptions::from(object_store::PutMode::Create)),
+            Err(object_store::Error::NotFound { .. }) => (
+                0,
+                object_store::PutOptions::from(object_store::PutMode::Create),
+            ),
             Err(e) => return Err(e).context("read collector lease"),
         };
-        match store.put_opts(&path, object_store::PutPayload::from(token.to_string()), opts).await {
-            Ok(_) => return Ok(token),
-            Err(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => continue,
+        let token = gc_liveness::next_token(prev, now_ms.min(0xFFFF_FFFF_FFFF));
+        match store
+            .put_opts(
+                &path,
+                object_store::PutPayload::from(format!("{token} {expires}")),
+                opts,
+            )
+            .await
+        {
+            Ok(_) => return Ok((token, expires)),
+            Err(
+                object_store::Error::Precondition { .. }
+                | object_store::Error::AlreadyExists { .. },
+            ) => continue,
             Err(e) => return Err(e).context("take collector lease"),
         }
     }
@@ -1038,7 +1105,7 @@ async fn reconcile_oci_blobs(
     }
 
     // Claim (own key), list the markers, read the manifests again, and only then delete (`gc_liveness::delete_decision`).
-    let token = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/'))).await?;
+    let token = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/')), now_ms()).await?.0;
     let mut claimed: Vec<(String, bool, bool)> = Vec::new();
     for hex in to_claim {
         let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
@@ -1189,7 +1256,7 @@ async fn reconcile_chunk_packs(
         }
         stats.packs_deleted += to_claim.len();
         if packs.is_empty() && marked_packs.is_empty() {
-            settle_lease(content_store, false, grace_period, true, &mut stats).await;
+            settle_lease(content_store, now_ms(), true, &mut stats).await;
         }
         stats.prefixes_scanned += 1;
         return Ok((delta, stats));
@@ -1197,7 +1264,7 @@ async fn reconcile_chunk_packs(
 
     // The lease is taken only to claim (`gc_liveness::lease_needed`): its CREATE would resurrect a prefix a purge removed since the listing.
     let leased = gc_liveness::lease_needed(dry_run, to_claim.len());
-    let token = if leased { acquire_lease(content_store.object_store(), &lease_key).await? } else { 0 };
+    let (token, expires_ms) = if leased { acquire_lease(content_store.object_store(), &lease_key, now_ms()).await? } else { (0, 0) };
     if leased {
         stats.leases_taken += 1;
     }
@@ -1206,6 +1273,12 @@ async fn reconcile_chunk_packs(
     // pack stored sees the claim and retries.
     let mut claimed: Vec<((u32, PackId), bool, bool)> = Vec::new();
     for &(chunk_idx, pack_id) in &to_claim {
+        // A step starts only if it ends before the lease expires (`gc_liveness::may_act`): the rest is left to the next pass.
+        if !gc_liveness::may_act(now_ms(), expires_ms) {
+            stats.claims_expired += 1;
+            warn!(chunk_idx, pack_id, "claim skipped: the collector lease would expire first");
+            continue;
+        }
         // The collector's own claim key: no other collector's claim stops it, none of its own is ever removed by another.
         let own_claim = match content_store.claim_pack(chunk_idx, pack_id, token).await {
             Ok(()) => true,
@@ -1246,7 +1319,12 @@ async fn reconcile_chunk_packs(
     for ((chunk_idx, pack_id), own_claim, blocking) in claimed {
         let listed = &second[&(chunk_idx, pack_id)];
         let result: Result<bool> = async {
-            let decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+            let mut decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
+            if decision == FinalAction::Delete && !gc_liveness::may_act(now_ms(), expires_ms) {
+                stats.claims_expired += 1;
+                warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
+                decision = FinalAction::Release;
+            }
             if decision == FinalAction::Delete {
                 content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
             }
@@ -1268,39 +1346,75 @@ async fn reconcile_chunk_packs(
         }
     }
 
-    // A prefix its purge emptied after the listing leaves only our lease; a prefix with no chunk objects may hold one an older version left.
-    if leased || (packs.is_empty() && marked_packs.is_empty()) {
-        settle_lease(content_store, leased, grace_period, false, &mut stats).await;
+    // A prefix with no chunk objects may hold only a lease a purge stranded (this pass's own is left to the next pass, once it expires).
+    if packs.is_empty() && marked_packs.is_empty() {
+        settle_lease(content_store, now_ms(), false, &mut stats).await;
     }
     stats.prefixes_scanned += 1;
     Ok((delta, stats))
 }
 
-/// Delete the prefix's `gc.lease` when it is all the prefix holds (`gc_liveness::lone_lease_reapable`): `own` = taken by this pass,
-/// else it must be older than `grace`. The prefix is listed AFTER the lease was taken and the claims made: a create writes the export
-/// definition (or another object) before anything else, so a prefix a create has begun lists more than the lease and is kept. A failed
-/// list or delete is counted (`leases_unreaped`) and logged at error; the next pass retries. `dry_run` only counts what it would reap.
-async fn settle_lease(content_store: &ContentStore, own: bool, grace: Duration, dry_run: bool, stats: &mut GcStats) {
+/// Delete the prefix's `gc.lease` when it is all the prefix holds and it has expired by the margin (`gc_liveness::lone_lease_reapable`).
+/// No pass can still act on it (a pass starts a step only before its expiry), a create writes its definition or first object before
+/// anything else so a prefix a create has begun lists more than the lease, and a delete that races a pass that took the lease since costs
+/// nothing: the next token is seeded from the clock and exceeds every token of the deleted lease (`next_token`). A lone lease that is not
+/// yet reapable is counted (`leases_waiting`). A failed list, read or delete is counted (`leases_unreaped`) and logged at error; the next
+/// pass retries. `dry_run` only counts what it would reap.
+async fn settle_lease(
+    content_store: &ContentStore,
+    now_ms: u64,
+    dry_run: bool,
+    stats: &mut GcStats,
+) {
     let base = content_store.base_path().to_string();
     let lease = ObjectPath::from(format!("{base}/gc.lease"));
     let prefix = ObjectPath::from(base.clone());
     let mut list = content_store.object_store().list(Some(&prefix));
     let first = list.next().await;
-    let second = if first.is_some() { list.next().await } else { None };
+    let second = if first.is_some() {
+        list.next().await
+    } else {
+        None
+    };
     drop(list);
-    let (expected_lone, expired) = match (first, second) {
-        (Some(Ok(m)), None) if m.location == lease => {
-            let age = Utc::now().signed_duration_since(m.last_modified).to_std().unwrap_or(Duration::ZERO);
-            (true, age >= grace)
-        }
+    let expected_lone = match (first, second) {
+        (Some(Ok(m)), None) => m.location == lease,
         (Some(Err(e)), _) | (_, Some(Err(e))) => {
             stats.leases_unreaped += 1;
             tracing::error!(prefix = %base, error = %e, "could not list a prefix to settle its collector lease");
             return;
         }
-        _ => (false, false),
+        _ => false,
     };
-    if !gc_liveness::lone_lease_reapable(expected_lone, own, expired) {
+    // The kernel decides even for a prefix that is not lone (the lease is then not read: its expiry cannot make it reapable).
+    let expires_ms = if !expected_lone {
+        0
+    } else {
+        match content_store.object_store().get(&lease).await {
+            Ok(r) => match r.bytes().await {
+                Ok(b) => parse_lease(&b).1,
+                Err(e) => {
+                    stats.leases_unreaped += 1;
+                    tracing::error!(prefix = %base, error = %e, "could not read a lone collector lease");
+                    return;
+                }
+            },
+            Err(object_store::Error::NotFound { .. }) => return,
+            Err(e) => {
+                stats.leases_unreaped += 1;
+                tracing::error!(prefix = %base, error = %e, "could not read a lone collector lease");
+                return;
+            }
+        }
+    };
+    if !gc_liveness::lone_lease_reapable(
+        expected_lone,
+        now_ms,
+        expires_ms.min(0x3FFF_FFFF_FFFF_FFFF),
+    ) {
+        if expected_lone {
+            stats.leases_waiting += 1;
+        }
         return;
     }
     if dry_run {
@@ -1310,7 +1424,7 @@ async fn settle_lease(content_store: &ContentStore, own: bool, grace: Duration, 
     match content_store.object_store().delete(&lease).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => {
             stats.leases_reaped += 1;
-            info!(prefix = %base, own, "deleted a lone collector lease");
+            info!(prefix = %base, "deleted a lone expired collector lease");
         }
         Err(e) => {
             stats.leases_unreaped += 1;
@@ -1659,6 +1773,12 @@ impl GcTestReport {
     }
     pub fn leases_reaped(&self) -> usize {
         self.stats.leases_reaped
+    }
+    pub fn leases_waiting(&self) -> usize {
+        self.stats.leases_waiting
+    }
+    pub fn claims_expired(&self) -> usize {
+        self.stats.claims_expired
     }
     pub fn leases_unreaped(&self) -> usize {
         self.stats.leases_unreaped
@@ -2904,8 +3024,8 @@ mod tests {
     #[tokio::test]
     async fn test_collector_tokens_are_unique() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let a = acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
-        let b = acquire_lease(&s3, "test/exports/vm1/gc.lease").await.unwrap();
+        let a = acquire_lease(&s3, "test/exports/vm1/gc.lease", now_ms()).await.unwrap().0;
+        let b = acquire_lease(&s3, "test/exports/vm1/gc.lease", now_ms()).await.unwrap().0;
         assert!(b > a);
     }
 
@@ -3010,63 +3130,195 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gone = ContentStore::new(Arc::clone(&s3), "test/exports/gone");
         let mut state = GcState::default();
-        let report = reconcile_prefix_for_test(&gone, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!(report.leases_taken(), 0, "a pass over a purged prefix took a lease");
-        let left: Vec<_> = s3.list(None).map(|m| m.unwrap().location.to_string()).collect().await;
-        assert!(left.is_empty(), "a pass over a purged prefix resurrected it: {left:?}");
+        let report = reconcile_prefix_for_test(&gone, &mut state, Duration::ZERO, 100, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.leases_taken(),
+            0,
+            "a pass over a purged prefix took a lease"
+        );
+        let left: Vec<_> = s3
+            .list(None)
+            .map(|m| m.unwrap().location.to_string())
+            .collect()
+            .await;
+        assert!(
+            left.is_empty(),
+            "a pass over a purged prefix resurrected it: {left:?}"
+        );
     }
 
-    /// The residual: a pass that claims every pack of a volume whose purge is under way leaves only its own lease; it deletes it (counted),
-    /// and keeps it beside a live definition. Red under `mut_lone_lease_kept` and `mut_reap_not_lone`.
+    async fn all_keys(s3: &Arc<dyn object_store::ObjectStore>) -> Vec<String> {
+        s3.list(None)
+            .map(|m| m.unwrap().location.to_string())
+            .collect()
+            .await
+    }
+
+    /// A lone lease is reaped only once it expired AND the margin passed, and only when it is all the prefix holds: one a pass may still
+    /// act on, one inside the margin, and one beside an object a create wrote are kept. Red under `mut_lone_lease_kept` (never reaped),
+    /// `mut_reap_unexpired` (reaped while live) and `mut_reap_not_lone` (reaped beside `export.json`).
     #[tokio::test]
-    async fn test_a_lone_lease_a_pass_took_is_deleted_and_never_beside_other_objects() {
+    async fn test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin() {
+        use gc_liveness::{LEASE_TTL_MS, REAP_MARGIN_MS};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let now = now_ms();
+        let put = |name: &'static str, body: String| {
+            let s3 = Arc::clone(&s3);
+            async move {
+                s3.put(
+                    &ObjectPath::from(format!("test/exports/{name}/gc.lease")),
+                    object_store::PutPayload::from(body),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        put("old", format!("5 {}", now - 2 * REAP_MARGIN_MS)).await;
+        put("live", format!("5 {}", now + LEASE_TTL_MS)).await;
+        put("margin", format!("5 {}", now - 1000)).await;
+        put("busy", format!("5 {}", now - 2 * REAP_MARGIN_MS)).await;
+        put("legacy", "7".to_string()).await; // an older version's `{token}` alone: long expired
+        s3.put(
+            &ObjectPath::from("test/exports/busy/export.json"),
+            object_store::PutPayload::from_static(b"{}"),
+        )
+        .await
+        .unwrap();
+        let mut state = GcState::default();
+        let mut run = async |name: &str, dry: bool| {
+            let cs = ContentStore::new(Arc::clone(&s3), &format!("test/exports/{name}"));
+            reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, dry)
+                .await
+                .unwrap()
+        };
+        let r = run("old", true).await;
+        assert_eq!(
+            (r.leases_reaped(), r.leases_waiting()),
+            (1, 0),
+            "dry run counts"
+        );
+        assert!(
+            all_keys(&s3)
+                .await
+                .contains(&"test/exports/old/gc.lease".to_string()),
+            "dry run deletes nothing"
+        );
+        let r = run("old", false).await;
+        assert_eq!((r.leases_reaped(), r.leases_unreaped()), (1, 0));
+        let r = run("legacy", false).await;
+        assert_eq!(r.leases_reaped(), 1, "a legacy lease has expired");
+        for name in ["live", "margin"] {
+            let r = run(name, false).await;
+            assert_eq!(
+                (r.leases_reaped(), r.leases_waiting()),
+                (0, 1),
+                "{name}: counted while it waits"
+            );
+        }
+        let r = run("busy", false).await;
+        assert_eq!(
+            (r.leases_reaped(), r.leases_waiting()),
+            (0, 0),
+            "beside export.json: not lone"
+        );
+        let mut keys = all_keys(&s3).await;
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "test/exports/busy/export.json",
+                "test/exports/busy/gc.lease",
+                "test/exports/live/gc.lease",
+                "test/exports/margin/gc.lease"
+            ]
+        );
+    }
+
+    /// The pass that deletes a volume's last pack leaves its lease; nothing of that pass deletes it (review B1: another pass may have
+    /// taken it since), and the next pass counts it while it waits. Red under `mut_reap_unexpired`.
+    #[tokio::test]
+    async fn test_a_lease_a_pass_took_is_left_to_expire() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
-        cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
+        cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1))
+            .await
+            .unwrap();
         let mut state = GcState::default();
-        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!((report.packs_deleted(), report.leases_taken(), report.leases_reaped(), report.leases_unreaped()), (1, 1, 1, 0));
-        let left: Vec<_> = s3.list(None).map(|m| m.unwrap().location.to_string()).collect().await;
-        assert!(left.is_empty(), "the pass left its lease alone in the prefix: {left:?}");
-
-        // A prefix that holds a definition keeps the lease its pass took.
-        let live = ContentStore::new(Arc::clone(&s3), "test/exports/vm2");
-        s3.put(&ObjectPath::from("test/exports/vm2/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
-        live.stream_chunk_pack(0, 8, one_block_pack(4), 4096, &owner("gone-writer", 1)).await.unwrap();
-        let report = reconcile_prefix_for_test(&live, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!(report.leases_taken(), 1);
-        assert_eq!(report.leases_reaped(), 0, "a lease beside export.json is kept");
-        assert!(s3.get(&ObjectPath::from("test/exports/vm2/gc.lease")).await.is_ok());
-        assert!(s3.get(&ObjectPath::from("test/exports/vm2/export.json")).await.is_ok());
+        let r = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.packs_deleted(), r.leases_taken(), r.leases_reaped()),
+            (1, 1, 0)
+        );
+        let r = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.leases_reaped(), r.leases_waiting()),
+            (0, 1),
+            "its own live lease is counted, not deleted, at grace 0"
+        );
+        assert_eq!(all_keys(&s3).await, ["test/exports/vm1/gc.lease"]);
     }
 
-    /// A lone lease an older version left is reaped once it is older than the grace, not before, and never when a create has written its
-    /// first object. Red under `mut_lone_lease_kept`, `mut_reap_unexpired` and `mut_reap_not_lone`.
+    /// Review B1 and B2 with two collectors: A takes the lease; B takes it after (moving it) and the lease is then deleted (the reaper's
+    /// delete raced B, or an operator removed it); C and D then take it. No two tokens repeat and they rise, so no collector's
+    /// `clear_own_claim` removes another's claim. Also a lease the reaper deleted after its expiry. Red under `mut_token_restarts`.
     #[tokio::test]
-    async fn test_a_lone_lease_left_by_an_older_version_is_reaped_after_the_grace() {
+    async fn test_a_token_never_repeats_after_the_lease_is_deleted() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let lease = ObjectPath::from("test/exports/old/gc.lease");
-        s3.put(&lease, object_store::PutPayload::from_static(b"1")).await.unwrap();
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/old");
-        let mut state = GcState::default();
-        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
-        assert_eq!(report.leases_reaped(), 0, "not yet expired: a foreign lease is kept");
-        assert!(s3.get(&lease).await.is_ok());
-        let dry = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, true).await.unwrap();
-        assert_eq!(dry.leases_reaped(), 1, "dry run counts it");
-        assert!(s3.get(&lease).await.is_ok(), "dry run deletes nothing");
-        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!((report.leases_reaped(), report.leases_unreaped()), (1, 0));
-        assert!(s3.get(&lease).await.is_err(), "the expired lone lease is deleted");
+        let key = "test/exports/vm1/gc.lease";
+        let t0 = now_ms();
+        let (a, _) = acquire_lease(&s3, key, t0).await.unwrap();
+        let (b, _) = acquire_lease(&s3, key, t0 + 1000).await.unwrap();
+        s3.delete(&ObjectPath::from(key)).await.unwrap();
+        let (c, _) = acquire_lease(&s3, key, t0 + 1001).await.unwrap();
+        let (d, _) = acquire_lease(&s3, key, t0 + 1001).await.unwrap();
+        assert!(
+            a < b && b < c && c < d,
+            "tokens repeat or fall: {a} {b} {c} {d}"
+        );
 
-        // A create's first object (export.json) is in the prefix: the old lease stays.
-        let busy = ObjectPath::from("test/exports/busy/gc.lease");
-        s3.put(&busy, object_store::PutPayload::from_static(b"1")).await.unwrap();
-        s3.put(&ObjectPath::from("test/exports/busy/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/busy");
-        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!(report.leases_reaped(), 0);
-        assert!(s3.get(&busy).await.is_ok(), "a prefix a create is writing keeps its lease");
+        // The reaper path: the lease expires, its prefix is lone, the reaper deletes it, a later pass takes a fresh token above every old one.
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let late = t0 + 1001 + gc_liveness::LEASE_TTL_MS + gc_liveness::REAP_MARGIN_MS + 1;
+        let mut stats = GcStats::default();
+        settle_lease(&cs, late, false, &mut stats).await;
+        assert_eq!(stats.leases_reaped, 1);
+        let (e, _) = acquire_lease(&s3, key, late).await.unwrap();
+        assert!(
+            e > d,
+            "a token after the reaper's delete repeats an earlier one: {d} {e}"
+        );
+    }
+
+    /// A pass starts no claim or delete that would end after its lease expires: with a lease that cannot cover one step it claims nothing,
+    /// counts it, and leaves the pack for the next pass. Red under `mut_claims_past_expiry`.
+    #[tokio::test]
+    async fn test_a_pass_never_claims_past_its_lease_expiry() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1))
+            .await
+            .unwrap();
+        let mut state = GcState::default();
+        LEASE_TTL_OVERRIDE_MS.with(|c| c.set(Some(1000)));
+        let r = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false)
+            .await
+            .unwrap();
+        LEASE_TTL_OVERRIDE_MS.with(|c| c.set(None));
+        assert_eq!((r.packs_deleted(), r.claims_expired()), (0, 1));
+        let r = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r.packs_deleted(), r.claims_expired()),
+            (1, 0),
+            "the next pass, with a lease that covers a step, reclaims it"
+        );
     }
 
     /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; red under `mut_never_claims`.

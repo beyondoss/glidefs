@@ -55,7 +55,6 @@ effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_remove	1	gap	
 effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_rename	1	gap	GAPS:A18	known: 12-11 audit A18 (GAPS.md)
 effect	glidefs/src/cli/bless.rs	drop_scratch_manifest	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = content_store.delete_manifest(db_path, device_name).aw
 effect	glidefs/src/cli/gc.rs	abandon_bless_markers	store_delete	3	gap	UNREVIEWED	found by the gate, not yet read: store.delete(&key).await?;
-effect	glidefs/src/cli/gc.rs	acquire_lease	store_put	1	gap	UNREVIEWED	found by the gate, not yet read: match store.put_opts(&path, object_store::PutPayload::from(token.to_st
 effect	glidefs/src/cli/gc.rs	delete_index_entry	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: return d.delete_if_match(key, read_etag).await;
 effect	glidefs/src/cli/gc.rs	delete_layer_subtree	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match object_store.delete(&path).await {
 effect	glidefs/src/cli/gc.rs	head_then_delete	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match object_store.delete(key).await {

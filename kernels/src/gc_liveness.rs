@@ -37,7 +37,7 @@
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_token_restarts` (a token after a deleted lease restarts), `mut_claims_past_expiry`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
 //! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
 #[cfg(verus_only)]
@@ -287,44 +287,128 @@ pub proof fn thm_a_pass_with_nothing_to_claim_takes_no_lease(dry_run: bool)
 {
 }
 
+/// How long a collector lease lives (ms). The lease is written as `{token} {expires_ms}`.
+pub const LEASE_TTL_MS: u64 = 900_000;
+/// The longest one claim or delete step of a pass may take (ms): a step starts only if it ends before the lease does.
+pub const CLAIM_BUDGET_MS: u64 = 60_000;
+/// How long past its expiry a lone lease waits before it is deleted (ms): the clock-skew allowance between collectors.
+pub const REAP_MARGIN_MS: u64 = 300_000;
+/// A token is `now_ms << 16` at least: the low 16 bits count the tokens one millisecond issues.
+pub const TOKEN_SHIFT: u64 = 65536;
+
+/// The next collector token, given the lease's last token (`0` when the lease is absent) and the clock. It rises over the last token
+/// while the lease stands, and it is seeded from the clock so that it also exceeds every token issued before a deleted lease.
+pub open spec fn next_token_spec(prev: int, now_ms: int) -> int {
+    if cfg!(feature = "mut_token_restarts") || prev + 1 >= now_ms * 65536 {
+        prev + 1
+    } else {
+        now_ms * 65536
+    }
+}
+
+pub fn next_token(prev: u64, now_ms: u64) -> (r: u64)
+    requires
+        prev < u64::MAX,
+        now_ms <= 0xFFFF_FFFF_FFFF,
+    ensures
+        r as int == next_token_spec(prev as int, now_ms as int),
+{
+    let floor = now_ms * 65536;
+    if cfg!(feature = "mut_token_restarts") || prev + 1 >= floor {
+        prev + 1
+    } else {
+        floor
+    }
+}
+
+/// Axiom `T-rate`: a collector issues fewer than 2^16 tokens in a millisecond, and clocks agree within [`REAP_MARGIN_MS`]. A token issued
+/// at millisecond `t` is below `(t + 1) << 16`.
+pub open spec fn issued_by(token: int, t_ms: int) -> bool {
+    token < (t_ms + 1) * 65536
+}
+
+/// The refusal: a token issued after the lease was deleted (`prev = 0`) at a later millisecond is greater than every token issued
+/// before, so no two passes of a prefix share a token (Theorem G's collector identity), whatever deleted the lease.
+pub proof fn thm_a_token_after_a_deletion_exceeds_every_earlier_token(token: int, t_ms: int, now_ms: int)
+    requires
+        issued_by(token, t_ms),
+        t_ms < now_ms,
+    ensures
+        next_token_spec(0, now_ms) > token,
+{
+    assert((t_ms + 1) * 65536 <= now_ms * 65536) by (nonlinear_arith)
+        requires t_ms + 1 <= now_ms;
+}
+
+/// Liveness partner: while the lease stands, tokens rise.
+pub proof fn lemma_a_token_over_a_standing_lease_rises(prev: int, now_ms: int)
+    ensures
+        next_token_spec(prev, now_ms) > prev,
+{
+}
+
+/// A claim or delete step starts only if it ends before the lease expires.
+pub open spec fn may_act_spec(now_ms: int, expires_ms: int) -> bool {
+    cfg!(feature = "mut_claims_past_expiry") || now_ms + 60000 <= expires_ms
+}
+
+pub fn may_act(now_ms: u64, expires_ms: u64) -> (r: bool)
+    requires
+        now_ms < 0x4000_0000_0000_0000,
+    ensures
+        r == may_act_spec(now_ms as int, expires_ms as int),
+{
+    cfg!(feature = "mut_claims_past_expiry") || now_ms + CLAIM_BUDGET_MS <= expires_ms
+}
+
+/// Liveness partner: a freshly taken lease allows a step, so a pass is never starved of its own lease.
+pub proof fn lemma_a_fresh_lease_allows_a_step(now_ms: int)
+    ensures
+        may_act_spec(now_ms, now_ms + 900000),
+{
+}
+
 /// Whether a collector deletes the `{prefix}/gc.lease` it found: only a LONE lease (the prefix holds nothing else: no export definition,
-/// manifest, pack, marker or claim), and only its own (taken this pass) or an expired one (older than the grace). The lease is only a
-/// token counter, so deleting a lone one loses nothing; and a create writes the definition (or any object) before the prefix is a volume's,
-/// so a prefix a create has begun is never lone. A lone lease left behind is a prefix no purge or pass would ever remove (a leak).
-pub open spec fn lone_lease_reapable_spec(lone: bool, own: bool, expired: bool) -> bool {
-    (lone || cfg!(feature = "mut_reap_not_lone")) && (own || expired || cfg!(feature = "mut_reap_unexpired"))
+/// manifest, pack, marker or claim), and only once it has expired and the margin has passed. No pass can still act on it
+/// ([`may_act_spec`] ends before expiry); and if a deletion races a pass that took the lease since, the next token is seeded from the
+/// clock ([`next_token_spec`]), so tokens still never repeat. A lone lease left behind is a prefix no purge or pass would ever remove.
+pub open spec fn lone_lease_reapable_spec(lone: bool, now_ms: int, expires_ms: int) -> bool {
+    (lone || cfg!(feature = "mut_reap_not_lone")) && (now_ms >= expires_ms + 300000 || cfg!(feature = "mut_reap_unexpired"))
         && !cfg!(feature = "mut_lone_lease_kept")
 }
 
-pub fn lone_lease_reapable(lone: bool, own: bool, expired: bool) -> (r: bool)
+pub fn lone_lease_reapable(lone: bool, now_ms: u64, expires_ms: u64) -> (r: bool)
+    requires
+        expires_ms < 0x4000_0000_0000_0000,
     ensures
-        r == lone_lease_reapable_spec(lone, own, expired),
+        r == lone_lease_reapable_spec(lone, now_ms as int, expires_ms as int),
 {
-    (lone || cfg!(feature = "mut_reap_not_lone")) && (own || expired || cfg!(feature = "mut_reap_unexpired"))
+    (lone || cfg!(feature = "mut_reap_not_lone")) && (now_ms >= expires_ms + REAP_MARGIN_MS || cfg!(feature = "mut_reap_unexpired"))
         && !cfg!(feature = "mut_lone_lease_kept")
 }
 
 /// The refusal: a prefix that holds anything besides its lease keeps it (a create's first object, a live volume's definition).
-pub proof fn thm_a_prefix_with_other_objects_keeps_its_lease(own: bool, expired: bool)
+pub proof fn thm_a_prefix_with_other_objects_keeps_its_lease(now_ms: int, expires_ms: int)
     ensures
-        !lone_lease_reapable_spec(false, own, expired),
+        !lone_lease_reapable_spec(false, now_ms, expires_ms),
 {
 }
 
-/// The refusal: another collector's unexpired lease is kept.
-pub proof fn thm_an_unexpired_foreign_lease_is_kept(lone: bool)
-    ensures
-        !lone_lease_reapable_spec(lone, false, false),
-{
-}
-
-/// Liveness partner: a lone lease is reaped at once when it is the pass's own (the purge raced the pass) and once it expires otherwise,
-/// so no lone lease outlives the grace.
-pub proof fn lemma_a_lone_own_or_expired_lease_is_reaped(own: bool, expired: bool)
+/// The refusal: a lease a pass may still act on is never reaped (Theorem G's B3: any `--grace-period`, `0` included).
+pub proof fn thm_a_lease_a_pass_may_act_on_is_never_reaped(lone: bool, now_ms: int, expires_ms: int)
     requires
-        own || expired,
+        may_act_spec(now_ms, expires_ms),
     ensures
-        lone_lease_reapable_spec(true, own, expired),
+        !lone_lease_reapable_spec(lone, now_ms, expires_ms),
+{
+}
+
+/// Liveness partner: a lone lease is reaped once its expiry and margin have passed, so none outlives them.
+pub proof fn lemma_a_lone_expired_lease_is_reaped(now_ms: int, expires_ms: int)
+    requires
+        now_ms >= expires_ms + 300000,
+    ensures
+        lone_lease_reapable_spec(true, now_ms, expires_ms),
 {
 }
 

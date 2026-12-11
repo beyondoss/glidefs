@@ -139,9 +139,11 @@ mut_n3_install_before_cas	claimed	kernels	GATES-1
 mut_n4_today	-	glidefs:test_no_operation_runs_inside_a_resize	-
 mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	-	GAPS:C2
-mut_lone_lease_kept	y	glidefs:test_a_lone_lease_a_pass_took_is_deleted_and_never_beside_other_objects	-
-mut_reap_not_lone	y	glidefs:test_a_lone_lease_a_pass_took_is_deleted_and_never_beside_other_objects	-
-mut_reap_unexpired	y	glidefs:test_a_lone_lease_left_by_an_older_version_is_reaped_after_the_grace	-
+mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
+mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
 mut_never_claims	-	kernels	-
 mut_new4_today	-	kernels	-
