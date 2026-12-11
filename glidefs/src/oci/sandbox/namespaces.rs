@@ -37,7 +37,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -187,8 +187,12 @@ impl Drop for HostMount {
             // successful mount (`HostMount::new`), and Drop runs once, so this detaches our own mount.
             let rc = unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
             if rc != 0 {
-                // a leaked mount: say so (remove_dir below will then fail too, and the dir stays for the operator)
-                tracing::warn!(dir = %self.dir.display(), err = %std::io::Error::last_os_error(), "host mount detach failed");
+                // a leaked mount: count and log it (remove_dir below will then fail too, and the dir stays for the operator)
+                crate::failloud::record(
+                    crate::failloud::Leak::HostMount,
+                    &self.dir.display().to_string(),
+                    &std::io::Error::last_os_error(),
+                );
             }
         }
         let _ = std::fs::remove_dir(&self.dir);
@@ -245,9 +249,10 @@ fn sandbox_init_inner(spec_path: &str) -> Result<WireOutcome> {
 
     // We are now pivot_root'd into the image with a fresh /proc, /dev, /sys.
     // Fork the entrypoint as PID 2; we (PID 1) reap + time it out.
-    // Everything the child needs is built before the fork: the child allocates nothing, and an argv with a NUL fails the
-    // run here (EXIT_SETUP_FAIL) instead of panicking in the child.
-    let exec = ExecArgs::new(&init).context("build the entrypoint argv/env")?;
+    // Everything the child needs is built before the fork: argv/envp, the workdir path, the last capability number and the
+    // compiled seccomp program. The child allocates nothing on its success path (a failing step allocates its error and
+    // `_exit(127)`s), and a NUL in argv/env/workdir fails the run here (EXIT_SETUP_FAIL) instead of panicking in the child.
+    let exec = ExecArgs::new(&init, super::caps_seccomp::build_seccomp()?).context("build the entrypoint argv/env")?;
     // SAFETY: fork(2) is sound here because this process is single-threaded: `main` dispatches `__sandbox_init` before the
     // tokio runtime exists (main.rs `fn main`), and nothing in `setup_rootfs` spawns a thread, so no other thread can hold
     // a lock (malloc, stdio) the child inherits. The child ends in execvpe or `_exit(127)` (`exec_entrypoint`).
@@ -391,17 +396,17 @@ fn exec_entrypoint(init: &SandboxInit, exec: &ExecArgs) -> ! {
         // SAFETY: _exit(2) is async-signal-safe and takes an integer; it is the only legal way out of a forked child.
         unsafe { libc::_exit(127) };
     };
-    if !init.workdir.is_empty() && init.workdir != "/" {
+    if let Some(wd) = &exec.workdir {
         // Best-effort: a missing workdir shouldn't abort the run.
-        let _ = chdir(Path::new(&init.workdir));
+        let _ = chdir_c(wd);
     }
     if let Err(e) = super::caps_seccomp::set_no_new_privs() {
         fail(e);
     }
-    if let Err(e) = super::caps_seccomp::drop_all_caps() {
+    if let Err(e) = super::caps_seccomp::drop_all_caps(exec.last_cap) {
         fail(e);
     }
-    if let Err(e) = super::caps_seccomp::apply_seccomp() {
+    if let Err(e) = super::caps_seccomp::apply_seccomp(&exec.seccomp) {
         fail(e);
     }
 
@@ -416,6 +421,10 @@ fn exec_entrypoint(init: &SandboxInit, exec: &ExecArgs) -> ! {
 /// argv and envp as C arrays, built by PID 1 before it forks the entrypoint.
 struct ExecArgs {
     argv0: CString,
+    /// `None` = stay in the image's `/` (empty or "/" workdir)
+    workdir: Option<CString>,
+    last_cap: u32,
+    seccomp: super::caps_seccomp::SeccompProgram,
     argv_p: Vec<*const libc::c_char>,
     env_p: Vec<*const libc::c_char>,
     // the owners `argv_p` / `env_p` point into; moving a `CString` does not move its heap buffer
@@ -424,7 +433,12 @@ struct ExecArgs {
 }
 
 impl ExecArgs {
-    fn new(init: &SandboxInit) -> Result<Self> {
+    fn new(init: &SandboxInit, seccomp: super::caps_seccomp::SeccompProgram) -> Result<Self> {
+        let workdir = if init.workdir.is_empty() || init.workdir == "/" {
+            None
+        } else {
+            Some(CString::new(init.workdir.as_bytes()).context("workdir contains a NUL")?)
+        };
         let first = init.argv.first().context("empty entrypoint argv")?;
         let argv0 = CString::new(first.as_bytes()).context("argv[0] contains a NUL")?;
         let cargv: Vec<CString> = init
@@ -440,7 +454,7 @@ impl ExecArgs {
             .collect::<Result<_>>()?;
         let mut env_p: Vec<*const libc::c_char> = cenv.iter().map(|c| c.as_ptr()).collect();
         env_p.push(std::ptr::null());
-        Ok(Self { argv0, argv_p, env_p, _cargv: cargv, _cenv: cenv })
+        Ok(Self { argv0, workdir, last_cap: super::caps_seccomp::cap_last_cap(), seccomp, argv_p, env_p, _cargv: cargv, _cenv: cenv })
     }
 }
 
@@ -553,11 +567,15 @@ fn mount_syscall(
 }
 
 fn chdir(p: &Path) -> Result<()> {
-    let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+    let c = CString::new(p.as_os_str().as_bytes()).context("path contains a NUL")?;
+    chdir_c(&c).with_context(|| format!("chdir({})", p.display()))
+}
+
+/// chdir to a path the caller already made a C string (the forked child must not allocate).
+fn chdir_c(c: &CStr) -> std::io::Result<()> {
     // SAFETY: `c` is a live NUL-terminated path for the call; chdir only reads it.
     if unsafe { libc::chdir(c.as_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("chdir({})", p.display()));
+        return Err(std::io::Error::last_os_error()); // an OS error: no allocation
     }
     Ok(())
 }
@@ -614,6 +632,10 @@ fn shell_quote(s: &str) -> String {
 mod exec_args_tests {
     use super::*;
 
+    fn seccomp() -> crate::oci::sandbox::caps_seccomp::SeccompProgram {
+        crate::oci::sandbox::caps_seccomp::build_seccomp().unwrap()
+    }
+
     fn init(argv: &[&str], env: &[&str]) -> SandboxInit {
         SandboxInit {
             host_root: PathBuf::from("/"),
@@ -629,16 +651,43 @@ mod exec_args_tests {
     /// which the parent read as `Exited(101)`).
     #[test]
     fn a_nul_in_argv_or_env_or_an_empty_argv_is_a_setup_error() {
-        assert!(ExecArgs::new(&init(&["/bin/a\0b"], &[])).is_err());
-        assert!(ExecArgs::new(&init(&["/bin/a", "x\0"], &[])).is_err());
-        assert!(ExecArgs::new(&init(&["/bin/a"], &["K=v\0"])).is_err());
-        assert!(ExecArgs::new(&init(&[], &[])).is_err());
+        assert!(ExecArgs::new(&init(&["/bin/a\0b"], &[]), seccomp()).is_err());
+        assert!(ExecArgs::new(&init(&["/bin/a", "x\0"], &[]), seccomp()).is_err());
+        assert!(ExecArgs::new(&init(&["/bin/a"], &["K=v\0"]), seccomp()).is_err());
+        assert!(ExecArgs::new(&init(&[], &[]), seccomp()).is_err());
+    }
+
+    /// A NUL in the workdir is a setup error too (the child's chdir used to `unwrap` it).
+    #[test]
+    fn a_nul_in_the_workdir_is_a_setup_error_and_root_or_empty_means_none() {
+        let mut i = init(&["/bin/a"], &[]);
+        i.workdir = "/a\0b".into();
+        assert!(ExecArgs::new(&i, seccomp()).is_err());
+        i.workdir = "/work".into();
+        let e = ExecArgs::new(&i, seccomp()).unwrap();
+        assert_eq!(e.workdir.as_ref().unwrap().to_str().unwrap(), "/work");
+        for w in ["", "/"] {
+            i.workdir = w.into();
+            assert!(ExecArgs::new(&i, seccomp()).unwrap().workdir.is_none());
+        }
+    }
+
+    /// A host mount that cannot be detached is counted (`glidefs_failloud_total{kind="host_mount"}`), not just dropped.
+    #[test]
+    fn a_host_mount_that_will_not_detach_is_counted() {
+        use crate::failloud::{count, Leak};
+        let dir = std::env::temp_dir().join(format!("glidefs-hm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = count(Leak::HostMount);
+        // `dir` is not a mount point: umount2 fails (EINVAL as root, EPERM otherwise)
+        drop(HostMount { dir, mounted: true });
+        assert_eq!(count(Leak::HostMount), before + 1);
     }
 
     /// Both arrays are NULL-terminated and point at the strings in order.
     #[test]
     fn the_arrays_are_null_terminated_and_in_order() {
-        let e = ExecArgs::new(&init(&["/bin/echo", "hi"], &["A=1"])).unwrap();
+        let e = ExecArgs::new(&init(&["/bin/echo", "hi"], &["A=1"]), seccomp()).unwrap();
         assert_eq!(e.argv_p.len(), 3);
         assert!(e.argv_p[2].is_null());
         // SAFETY: the pointers address the NUL-terminated CStrings `e` owns.

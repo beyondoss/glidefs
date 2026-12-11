@@ -2408,8 +2408,10 @@ async fn io_task_user_copy(
                     let res = handle_io(op, offset, length, fua, buf, handler).await;
                     if op == sys::UBLK_IO_OP_READ && res > 0 {
                         let pos = ublk_core::io::UblkIOCtx::ublk_user_copy_pos(qid, tag, 0);
-                        // SAFETY: `buf` holds at least `res` initialised bytes (`res` is the byte count `handle_io` reported
-                        // for this `length`-byte READ, so `res <= length = buf.len()`); pwrite only reads them. `cdev_fd` as for the
+                        // SAFETY: `buf` holds at least `res` initialised bytes: `res > 0` here and it is the byte count
+                        // `handle_io` reported for this READ of `length` bytes, so `res <= length`, and `buf` is
+                        // `as_mut_slice(length)` (the match arm above; an oversized `length` never reaches this point, it
+                        // fails the IO with EIO). pwrite only reads them. `cdev_fd` as for the
                         // WRITE-path pread.
                         let ret = unsafe {
                             libc::pwrite(
