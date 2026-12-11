@@ -563,6 +563,8 @@ WriteCache<Draining>
 
 (`state.rs`, `write_cache/mod.rs`)
 
+**Removing a device.** An export leaves the router's map only once the kernel device that serves it is gone (`device_teardown::leaves_after_device`, `ExportRouter::remove_export`): a device that could not be removed keeps the export (handler open, cache kept) and the call returns the error, so the retry removes the device again; a closed handler under a live device would fail the guest's I/O and leak the device. A ublk device the server already took is unregistered even when the device-map write failed (the write error is returned after), and a retry that finds nothing taken succeeds. The unwind of a failed create (`cleanup_failed_create`) has already taken the export out of the map: a device or an owed teardown it leaves is counted (`glidefs_cleanup_failures_total`) and logged at ERROR. `shutdown_devices` returns an error when the nbd or ublk manager failed to shut down (`device_teardown::shutdown_done`), after trying both. A failed background bless is counted (`glidefs_bless_failures_total`), and a pressure flush that fails or cannot publish its manifest counts the export's flush error.
+
 ## Wire Formats
 
 ### Pack Format (GLPK)
