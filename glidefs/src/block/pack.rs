@@ -211,6 +211,60 @@ pub static ABORT_ABORTED: AtomicU64 = AtomicU64::new(0);
 pub static ABORT_RETRIED: AtomicU64 = AtomicU64::new(0);
 pub static ABORT_ABANDONED: AtomicU64 = AtomicU64::new(0);
 pub static ABORT_UNSCHEDULED: AtomicU64 = AtomicU64::new(0);
+/// Drop-spawned aborts that had not finished when the runtime or the process ended (counted by [`drain_drop_aborts`] or by the task's guard).
+pub static ABORT_SHUTDOWN_PENDING: AtomicU64 = AtomicU64::new(0);
+/// Drop-spawned aborts in flight, and the wake for [`drain_drop_aborts`].
+static DROP_ABORTS_PENDING: AtomicU64 = AtomicU64::new(0);
+static DROP_ABORTS_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Set once a drain gave up and counted what was left: a guard dropped after that does not count its abort again.
+static SHUTDOWN_PENDING_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Registered for the life of one Drop-spawned abort. Dropped unfinished (the runtime shut down under it) it counts and logs the lost abort.
+struct DropAbortGuard {
+    finished: bool,
+}
+
+impl DropAbortGuard {
+    fn new() -> Self {
+        DROP_ABORTS_PENDING.fetch_add(1, Ordering::SeqCst);
+        Self { finished: false }
+    }
+}
+
+impl Drop for DropAbortGuard {
+    fn drop(&mut self) {
+        if !self.finished && !SHUTDOWN_PENDING_REPORTED.load(Ordering::SeqCst) {
+            ABORT_SHUTDOWN_PENDING.fetch_add(1, Ordering::Relaxed);
+            error!("a multipart abort was cut off by runtime shutdown; its parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs");
+        }
+        DROP_ABORTS_PENDING.fetch_sub(1, Ordering::SeqCst);
+        DROP_ABORTS_NOTIFY.notify_waiters();
+    }
+}
+
+/// Graceful shutdown: wait up to `bound` for the Drop-spawned aborts in flight. Any left are counted (`shutdown_pending`) and logged at
+/// ERROR; a hard kill after that is backstopped only by the bucket's lifecycle rule. Returns how many were left.
+pub async fn drain_drop_aborts(bound: Duration) -> u64 {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let notified = DROP_ABORTS_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let left = DROP_ABORTS_PENDING.load(Ordering::SeqCst);
+        if left == 0 {
+            return 0;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            let left = DROP_ABORTS_PENDING.load(Ordering::SeqCst);
+            if left > 0 {
+                SHUTDOWN_PENDING_REPORTED.store(true, Ordering::SeqCst);
+                ABORT_SHUTDOWN_PENDING.fetch_add(left, Ordering::Relaxed);
+                error!(left, "multipart aborts still pending at shutdown; their parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs");
+            }
+            return left;
+        }
+    }
+}
 
 /// The pause before abort attempt `attempt + 1`: 100 ms doubling (100, 200, 400, 800 ms; under 1.5 s for the whole bound).
 fn abort_backoff(attempt: u32) -> Duration {
@@ -419,9 +473,11 @@ impl Drop for BoundedMultipart {
         let mut tasks = std::mem::take(&mut self.tasks);
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
+                let mut guard = DropAbortGuard::new();
                 rt.spawn(async move {
                     tasks.shutdown().await;
                     abort_upload(&mut upload).await;
+                    guard.finished = true;
                 });
             }
             Err(_) => {
@@ -641,6 +697,10 @@ pub(crate) mod fake_multipart {
         /// The part (by call index) that fails, and whether `complete` fails.
         pub fail_part: parking_lot::Mutex<Option<usize>>,
         pub fail_complete: std::sync::atomic::AtomicBool,
+        /// `complete` lands (the object exists) but its reply is an error: S3's ambiguous complete.
+        pub complete_lands_but_errors: std::sync::atomic::AtomicBool,
+        /// Objects the store holds: uploads that completed.
+        pub objects: AtomicI64,
         /// This many aborts fail before one succeeds.
         pub abort_failures: AtomicU32,
         /// A part PUT that never answers.
@@ -651,12 +711,13 @@ pub(crate) mod fake_multipart {
     pub struct FakeUpload {
         ledger: Arc<Ledger>,
         done: bool,
+        completed: bool,
     }
 
     impl Ledger {
         pub fn create(self: &Arc<Self>) -> Box<dyn MultipartUpload> {
             self.open.fetch_add(1, Ordering::SeqCst);
-            Box::new(FakeUpload { ledger: Arc::clone(self), done: false })
+            Box::new(FakeUpload { ledger: Arc::clone(self), done: false, completed: false })
         }
         pub fn open(&self) -> i64 {
             self.open.load(Ordering::SeqCst)
@@ -691,7 +752,12 @@ pub(crate) mod fake_multipart {
                 return Err(injected("complete failed"));
             }
             self.done = true;
+            self.completed = true;
             self.ledger.open.fetch_sub(1, Ordering::SeqCst);
+            self.ledger.objects.fetch_add(1, Ordering::SeqCst);
+            if self.ledger.complete_lands_but_errors.load(Ordering::SeqCst) {
+                return Err(injected("complete reply lost"));
+            }
             Ok(PutResult { e_tag: None, version: None })
         }
         async fn abort(&mut self) -> object_store::Result<()> {
@@ -700,6 +766,10 @@ pub(crate) mod fake_multipart {
             if left > 0 {
                 self.ledger.abort_failures.store(left - 1, Ordering::SeqCst);
                 return Err(injected("abort failed"));
+            }
+            if self.completed {
+                // S3 answers an abort of a completed upload with 404 NoSuchUpload; the object stays.
+                return Err(object_store::Error::NotFound { path: "pack".into(), source: "NoSuchUpload".into() });
             }
             if !self.done {
                 self.done = true;
@@ -835,6 +905,48 @@ mod abort_tests {
         assert_eq!(l.abort_calls.load(SeqCst), glidefs_kernels::multipart_abort::MAX_ABORT_ATTEMPTS);
         assert_eq!(ABORT_ABANDONED.load(SeqCst) - abandoned, 1, "an abandoned upload is counted");
         assert_eq!(l.open(), 1, "the books still show the upload: the count is the alarm");
+    }
+
+    /// `complete` lands but answers with an error: the abort is told NoSuchUpload (`Gone`), the object stays, nothing counts as failed.
+    #[tokio::test(start_paused = true)]
+    async fn an_errored_but_landed_complete_keeps_the_object() {
+        let _g = SERIAL.lock().await;
+        let (aborted, retried, abandoned) = (ABORT_ABORTED.load(SeqCst), ABORT_RETRIED.load(SeqCst), ABORT_ABANDONED.load(SeqCst));
+        let l = Arc::new(Ledger::default());
+        l.complete_lands_but_errors.store(true, SeqCst);
+        assert!(upload(&l, true).await.is_err(), "the caller sees the complete's error");
+        settle(&l).await;
+        assert_eq!(l.objects.load(SeqCst), 1, "the landed object must be kept");
+        assert_eq!(l.open(), 0);
+        assert_eq!(l.abort_calls.load(SeqCst), 1, "one abort, told the upload is gone");
+        assert_eq!(ABORT_RETRIED.load(SeqCst), retried, "a Gone abort is not retried");
+        assert_eq!(ABORT_ABANDONED.load(SeqCst), abandoned, "nothing is abandoned");
+        assert_eq!(ABORT_ABORTED.load(SeqCst) - aborted, 1);
+    }
+
+    /// A drop-spawned abort still running at shutdown is waited for within the bound, then counted and logged.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_drop_aborts_and_counts_what_is_left() {
+        let _g = SERIAL.lock().await;
+        let pending = ABORT_SHUTDOWN_PENDING.load(SeqCst);
+        // An abort that finishes within the bound: drained, nothing counted.
+        let l = Arc::new(Ledger::default());
+        l.abort_failures.store(1, SeqCst);
+        let mut w = BoundedMultipart::new_with_part_size(l.create(), None, PART);
+        w.write(&[7u8; 2 * PART]).await.unwrap();
+        drop(w);
+        assert_eq!(drain_drop_aborts(Duration::from_secs(30)).await, 0);
+        assert_eq!(l.open(), 0, "the drain waited for the abort");
+        assert_eq!(ABORT_SHUTDOWN_PENDING.load(SeqCst), pending);
+        // An abort that cannot finish within the bound: counted as pending.
+        let l = Arc::new(Ledger::default());
+        l.abort_failures.store(1_000, SeqCst);
+        let mut w = BoundedMultipart::new_with_part_size(l.create(), None, PART);
+        w.write(&[7u8; 2 * PART]).await.unwrap();
+        drop(w);
+        assert_eq!(drain_drop_aborts(Duration::from_millis(50)).await, 1);
+        assert_eq!(ABORT_SHUTDOWN_PENDING.load(SeqCst) - pending, 1);
+        tokio::time::sleep(Duration::from_secs(30)).await; // let the spawned abort run out
     }
 
     /// The same bytes whether or not the upload is aborted along the way: a good upload completes and is never aborted.
