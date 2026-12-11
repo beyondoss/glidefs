@@ -33,7 +33,7 @@ impl<V: Clone> TtlCache<V> {
     }
 
     /// Remember what the store just returned for `key`. Dropped (not cached) when the cache is full of fresh entries.
-    pub fn put(&self, key: String, value: V) {
+    pub fn keep(&self, key: String, value: V) {
         let mut map = self.map.lock();
         if map.len() >= self.max && !map.contains_key(&key) {
             let ttl = self.ttl;
@@ -62,30 +62,30 @@ mod tests {
     fn serves_a_fresh_entry_and_forgets_an_expired_one() {
         let c = TtlCache::new(Duration::from_secs(3600), 4);
         assert_eq!(c.get("a"), None);
-        c.put("a".into(), 1);
+        c.keep("a".into(), 1);
         assert_eq!(c.get("a"), Some(1));
         assert_eq!((c.lookups(), c.hits()), (2, 1));
         let expired = TtlCache::new(Duration::ZERO, 4);
-        expired.put("a".into(), 1);
+        expired.keep("a".into(), 1);
         assert_eq!(expired.get("a"), None, "an entry older than the ttl is read again");
     }
 
     #[test]
     fn a_full_cache_of_fresh_entries_stores_nothing_more() {
         let c = TtlCache::new(Duration::from_secs(3600), 2);
-        c.put("a".into(), 1);
-        c.put("b".into(), 2);
-        c.put("c".into(), 3);
+        c.keep("a".into(), 1);
+        c.keep("b".into(), 2);
+        c.keep("c".into(), 3);
         assert_eq!((c.get("a"), c.get("b"), c.get("c")), (Some(1), Some(2), None), "the bound holds and no fresh entry is evicted");
-        c.put("a".into(), 9);
+        c.keep("a".into(), 9);
         assert_eq!(c.get("a"), Some(9), "a key already held is replaced");
     }
 
     #[test]
     fn a_full_cache_drops_its_expired_entries_to_make_room() {
         let c = TtlCache::new(Duration::ZERO, 1);
-        c.put("a".into(), 1);
-        c.put("b".into(), 2);
+        c.keep("a".into(), 1);
+        c.keep("b".into(), 2);
         assert_eq!(c.map.lock().len(), 1);
     }
 }

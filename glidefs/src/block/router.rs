@@ -1690,7 +1690,7 @@ impl ExportRouter {
                             .await?
                             .ok_or_else(|| RouterError::SourceNotFound(format!("image:{name}")))?;
                         if entry.manifest.starts_with("bases/") {
-                            self.image_entries.put(name.clone(), entry.clone());
+                            self.image_entries.keep(name.clone(), entry.clone());
                         }
                         entry
                     }
@@ -2634,7 +2634,7 @@ impl ExportRouter {
                     None => match cs.get_boot_set(&boot_set_name).await {
                         Ok(d) => {
                             let d = d.map(Arc::new);
-                            boot_sets.put(boot_set_key, d.clone());
+                            boot_sets.keep(boot_set_key, d.clone());
                             d
                         }
                         Err(e) => {
