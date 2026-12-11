@@ -30,7 +30,6 @@ effect	glidefs/src/block/content_store.rs	seed_manifest	store_put	1	gap	GFSB-2	c
 effect	glidefs/src/block/content_store.rs	upload_pack	store_put	1	gap	GFSB-2	one PutMode::Create PUT: an existing key is a dedup hit (pack ids are content ids and a single PUT is whole or absent); the caller stream_chunk_pack lists the claims on the key after the upload and upload_verdict (kernel) retires a claimed key for a fresh id; every other error is returned and the caller releases its marker (owed on failure)
 effect	glidefs/src/block/foyer_engine.rs	o_direct_supported	fs_remove	1	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
 effect	glidefs/src/block/nbd/mod.rs	add_device	fs_write	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::write(&path, value) {
-effect	glidefs/src/block/nbd/mod.rs	persist_devices	fs_write	1	gap	GAPS:A20	known: 12-11 audit A20 (GAPS.md)
 effect	glidefs/src/block/nbd/mod.rs	shutdown	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
 effect	glidefs/src/block/pack.rs	stream_pack_to_writer	store_put	1	gap	GAPS:A12	known: 12-11 audit A12 (GAPS.md)
 effect	glidefs/src/block/router.rs	delete_export_definition	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.object_store.delete(&Path::from(target.key())).await {
@@ -100,8 +99,7 @@ failloud	glidefs/src/block/handler.rs	release	let_discard	1	ok	-	channel/session
 failloud	glidefs/src/block/handler.rs	trigger_readahead	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = cache
 failloud	glidefs/src/block/nbd/mod.rs	add_device	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::write(&path, value) {
 failloud	glidefs/src/block/nbd/mod.rs	crash_disconnect	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = tokio::task::spawn_blocking(move || netlink::disconnec
-failloud	glidefs/src/block/nbd/mod.rs	persist_devices	log_only	2	gap	GAPS:A20	known: 12-11 audit A20 (GAPS.md)
-failloud	glidefs/src/block/nbd/mod.rs	remove_device	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
+failloud	glidefs/src/block/nbd/mod.rs	take_down	log_only	1	ok	-	visible: an already-gone device is logged at info (nothing left to disconnect); any other failure is counted (glidefs_nbd_disconnect_failures_total), logged at error and returned
 failloud	glidefs/src/block/nbd/mod.rs	shutdown	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
 failloud	glidefs/src/block/nbd/mod.rs	stop_session	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/router.rs	close_export	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: } else if let Err(e) = cache.sync_manifest(&content_store, &volume_man

@@ -38,6 +38,15 @@ use tracing::{debug, info, warn};
 /// Enables kernel-side I/O queueing during restarts (zero-downtime upgrades).
 const DEFAULT_DEAD_CONN_TIMEOUT: u32 = 30;
 
+/// Kernel NBD disconnects that failed for a reason other than "the device is already gone" (`glidefs_nbd_disconnect_failures_total`).
+pub static DISCONNECT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A netlink disconnect error that means there is nothing left to disconnect: no such index (`ENOENT`, `ENODEV`) or no device at it
+/// (the kernel answers `EINVAL` for an index it does not hold).
+fn disconnect_means_gone(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV | libc::EINVAL))
+}
+
 /// Persisted device mapping filename.
 const DEVICE_MAP_FILE: &str = "nbd_devices.json";
 
@@ -104,6 +113,8 @@ impl NbdDeviceManager {
             return HashMap::new();
         };
         let path = cache_dir.join(DEVICE_MAP_FILE);
+        // A crash between a write's temporary file and its rename leaves `<map>.<pid>.<n>.tmp` (the ublk map's sweep).
+        crate::block::device_map::remove_stray_tmps(&path);
         let Ok(data) = std::fs::read_to_string(&path) else {
             return HashMap::new();
         };
@@ -117,25 +128,20 @@ impl NbdDeviceManager {
         map
     }
 
-    /// Persist current device mapping to disk.
-    fn persist_devices(&self) {
+    /// Persist current device mapping to disk: the same atomic write as the ublk map (`device_map::write_file`: a temporary file, fsync,
+    /// rename, directory fsync), so a restart reads the old file or the new one, never a torn one. A failed write is counted
+    /// (`glidefs_ublk_device_map_write_failures_total` shares the counter) and returned: the caller owns the failure.
+    async fn persist_devices(&self) -> std::io::Result<()> {
+        use crate::block::device_map::{note_failure, write_file};
         let Some(ref cache_dir) = self.cache_dir else {
-            return;
+            return Ok(());
         };
-        let map: HashMap<&str, i32> = self
-            .devices
-            .iter()
-            .map(|(name, dev)| (name.as_str(), dev.dev_index))
-            .collect();
+        let ids: Vec<(String, i32)> = self.devices.iter().map(|(name, dev)| (name.clone(), dev.dev_index)).collect();
         let path = cache_dir.join(DEVICE_MAP_FILE);
-        match serde_json::to_string(&map) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
-                    warn!(path = %path.display(), error = %e, "failed to persist nbd device map");
-                }
-            }
-            Err(e) => warn!(error = %e, "failed to serialize nbd device map"),
-        }
+        // Off the async worker: a write and two fsyncs.
+        let p = path.clone();
+        let wrote = tokio::task::spawn_blocking(move || write_file(&p, &ids)).await.map_err(std::io::Error::other).and_then(|r| r);
+        wrote.inspect_err(|e| note_failure(&path, e))
     }
 
     /// Register an NBD kernel device for an export. Returns `/dev/nbdN`.
@@ -367,7 +373,12 @@ impl NbdDeviceManager {
                 shutdown,
             },
         );
-        self.persist_devices();
+        // The map names every device a caller has been told exists: when it cannot be written the device is taken down again, so the
+        // caller's error is true (a restart would not find the export).
+        if let Err(e) = self.persist_devices().await {
+            tracing::error!(export = %export_name, error = %e, "nbd device map not written: taking the device down again");
+            return Err(self.roll_back_registration(export_name, e, netlink::disconnect).await);
+        }
 
         Ok(dev_path)
     }
@@ -413,11 +424,20 @@ impl NbdDeviceManager {
         Ok(())
     }
 
-    /// Remove an NBD device for an export.
-    ///
-    /// Disconnects via netlink, then cancels the session handler.
-    /// Idempotent: returns `Ok(())` if no device is registered.
-    pub async fn remove_device(&mut self, export_name: &str) -> anyhow::Result<()> {
+    /// The map could not be written for a device just registered: take the device down again (no second map write: the file on disk never
+    /// named it) and say what happened. A disconnect that failed for a reason other than "already gone" is counted and named in the error:
+    /// the kernel device may still be connected.
+    async fn roll_back_registration(&mut self, export_name: &str, write: std::io::Error, disconnect: fn(i32) -> std::io::Result<()>) -> anyhow::Error {
+        match self.take_down(export_name, disconnect).await {
+            Ok(()) => anyhow::anyhow!("nbd device map not written: {write}"),
+            Err(down) => anyhow::anyhow!("nbd device map not written ({write}) and the rollback failed: {down}"),
+        }
+    }
+
+    /// Disconnect the kernel device and join its session; the map is not touched. `Ok` when the device is gone (a disconnect that finds it
+    /// already gone, [`disconnect_means_gone`], counts as done); any other failure is counted ([`DISCONNECT_FAILURES`]) and returned, after the
+    /// session has been stopped.
+    async fn take_down(&mut self, export_name: &str, disconnect: fn(i32) -> std::io::Result<()>) -> anyhow::Result<()> {
         let Some(device) = self.devices.remove(export_name) else {
             return Ok(());
         };
@@ -426,24 +446,37 @@ impl NbdDeviceManager {
 
         // Disconnect via netlink (blocking).
         let index = device.dev_index;
-        let disconnected = match tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
-            Ok(()) => true,
+        let (disconnected, failure) = match tokio::task::spawn_blocking(move || disconnect(index)).await? {
+            Ok(()) => (true, None),
+            Err(e) if disconnect_means_gone(&e) => {
+                info!(export = %export_name, index, error = %e, "nbd device already gone");
+                (false, None)
+            }
             Err(e) => {
-                warn!(
-                    export = %export_name,
-                    index,
-                    error = %e,
-                    "nbd netlink disconnect failed (device may already be gone)"
-                );
-                false
+                DISCONNECT_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::error!(export = %export_name, index, error = %e, "nbd netlink disconnect failed: the kernel device may still be connected");
+                (false, Some(e))
             }
         };
 
         // Let the session finish the drain the disconnect started, then join it.
         stop_session(device.shutdown, device.session_handle, disconnected).await;
+        match failure {
+            None => Ok(()),
+            Some(e) => Err(anyhow::anyhow!("nbd disconnect of index {index} failed: {e}")),
+        }
+    }
 
-        self.persist_devices();
-        Ok(())
+    /// Remove an NBD device for an export.
+    ///
+    /// Disconnects via netlink, then cancels the session handler, then rewrites the map.
+    /// Idempotent: returns `Ok(())` if no device is registered. A failed disconnect and a failed map write are both returned (counted).
+    pub async fn remove_device(&mut self, export_name: &str) -> anyhow::Result<()> {
+        let down = self.take_down(export_name, netlink::disconnect).await;
+        // A stale map entry is skipped at the next start only for an export with no definition; a still-defined export is re-attached
+        // there, so the write is attempted whatever the disconnect said, and its failure is the caller's to see too.
+        let wrote = self.persist_devices().await.map_err(|e| anyhow::anyhow!("nbd device map not written after removing '{export_name}': {e}"));
+        down.and(wrote)
     }
 
     /// Shutdown all NBD devices (full shutdown — disconnects kernel devices).
@@ -720,5 +753,86 @@ async fn client_handshake(
         }
 
         // NBD_REP_INFO = informational, keep reading
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::device_map::WRITE_FAILURES;
+    use std::sync::atomic::Ordering;
+
+    /// A registered device with no kernel behind it: a session that has ended.
+    fn fake(index: i32) -> NbdDevice {
+        NbdDevice { dev_index: index, dev_path: PathBuf::from(format!("/dev/nbd{index}")), session_handle: tokio::spawn(async { Ok(()) }), shutdown: CancellationToken::new() }
+    }
+
+    fn eio(_: i32) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    }
+    fn gone(_: i32) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(libc::ENODEV))
+    }
+    fn ok(_: i32) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// The nbd map is written by the atomic writer: the file holds every device, no temporary file is left, a stray one a crash left is swept
+    /// at load, and a restart's loader reads the entries back.
+    #[tokio::test]
+    async fn the_nbd_map_round_trips_its_entries_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = NbdDeviceManager::new().with_cache_dir(dir.path().to_path_buf());
+        mgr.devices.insert("a".into(), fake(3));
+        mgr.devices.insert("b".into(), fake(7));
+        mgr.persist_devices().await.unwrap();
+        std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.1.0.tmp")), b"{\"torn").unwrap();
+        let loaded = mgr.load_persisted_indices();
+        assert_eq!(loaded, HashMap::from([("a".to_string(), 3), ("b".to_string(), 7)]));
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec![DEVICE_MAP_FILE.to_string()], "the rename left only the map and the stray temporary file was swept");
+    }
+
+    /// A map that cannot be written is an error and a count, never `Ok` (it used to be a `warn!` and the device was reported registered).
+    #[tokio::test]
+    async fn an_nbd_map_that_cannot_be_written_is_an_error_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = NbdDeviceManager::new().with_cache_dir(dir.path().join("no-such-dir"));
+        let before = WRITE_FAILURES.load(Ordering::Relaxed);
+        assert!(mgr.persist_devices().await.is_err());
+        assert!(WRITE_FAILURES.load(Ordering::Relaxed) > before);
+    }
+
+    /// The registration rollback: the map write failed, the device is removed, the error says so, and the failure is counted.
+    #[tokio::test]
+    async fn a_failed_map_write_rolls_the_registration_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = NbdDeviceManager::new().with_cache_dir(dir.path().join("no-such-dir"));
+        mgr.devices.insert("a".into(), fake(3));
+        let before = WRITE_FAILURES.load(Ordering::Relaxed);
+        let e = mgr.persist_devices().await.unwrap_err();
+        assert!(WRITE_FAILURES.load(Ordering::Relaxed) > before, "the failed write is counted");
+        let err = mgr.roll_back_registration("a", e, ok).await;
+        assert!(mgr.devices.is_empty(), "the device is gone");
+        let msg = err.to_string();
+        assert!(msg.contains("map not written") && !msg.contains("rollback failed"), "{msg}");
+    }
+
+    /// A disconnect that fails for a reason other than "already gone" is counted and named in the rollback's error; "already gone" is done.
+    #[tokio::test]
+    async fn a_rollback_whose_disconnect_fails_says_so_and_a_gone_device_is_done() {
+        let mut mgr = NbdDeviceManager::new();
+        mgr.devices.insert("a".into(), fake(3));
+        let before = DISCONNECT_FAILURES.load(Ordering::Relaxed);
+        let err = mgr.roll_back_registration("a", std::io::Error::other("disk full"), eio).await;
+        assert!(mgr.devices.is_empty(), "the session is stopped and the entry dropped either way");
+        let msg = err.to_string();
+        assert!(msg.contains("rollback failed") && msg.contains("disconnect of index 3"), "{msg}");
+        assert_eq!(DISCONNECT_FAILURES.load(Ordering::Relaxed), before + 1);
+
+        mgr.devices.insert("b".into(), fake(4));
+        let err = mgr.roll_back_registration("b", std::io::Error::other("disk full"), gone).await;
+        assert!(!err.to_string().contains("rollback failed"), "{err}");
+        assert_eq!(DISCONNECT_FAILURES.load(Ordering::Relaxed), before + 1, "an already-gone device is not a failure");
     }
 }

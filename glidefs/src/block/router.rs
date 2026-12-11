@@ -707,6 +707,14 @@ pub struct ExportRouter {
     /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
     /// find a fork child's pool; documented in ARCHITECTURE.md).
     owed_fork_children: parking_lot::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    /// Cleanups of failed creates and purges that could not finish after the store's retries, by name: owed, replayed by [`Self::settle_owed`]
+    /// until the store accepts them, shown as `glidefs_owed_cleanups`, and kept in `owed_journal` so a restart resumes them.
+    owed: parking_lot::Mutex<HashMap<String, crate::block::owed::Entry>>,
+    owed_journal: crate::block::owed::Journal,
+    /// Journal writes and removals that failed (`glidefs_owed_journal_failures_total`): the entry is still in memory, but a restart would lose it.
+    owed_journal_failures: AtomicU64,
+    /// Replays of owed cleanups attempted (`glidefs_owed_attempts_total`).
+    owed_attempts: AtomicU64,
 
     /// NBD kernel device manager (Linux only).
     #[cfg(target_os = "linux")]
@@ -1013,6 +1021,13 @@ impl ExportRouter {
                 .with_cache_dir(config.cache_dir.clone()),
         );
 
+        let (owed_journal, owed, unreadable) = crate::block::owed::Journal::open(&config.cache_dir);
+        for (file, why) in &unreadable {
+            error!(%file, %why, "an owed-cleanup entry could not be read: left in {}/owed for an operator", config.cache_dir.display());
+        }
+        if !owed.is_empty() {
+            warn!(owed = owed.len(), "resuming cleanups the last process still owed");
+        }
         Ok(Self {
             listener_registry: crate::handoff::listener_registry::ListenerRegistry::new(),
             exports: DashMap::new(),
@@ -1042,6 +1057,10 @@ impl ExportRouter {
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            owed: parking_lot::Mutex::new(owed.into_iter().map(|c| (c.key(), Self::new_entry(c))).collect()),
+            owed_journal,
+            owed_journal_failures: AtomicU64::new(unreadable.len() as u64),
+            owed_attempts: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -3801,7 +3820,7 @@ impl ExportRouter {
                     if let Some(device) = device
                         && let Err(u) = crate::block::ublk::unregister_device(name, device).await
                     {
-                        crate::block::ublk::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
                         error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
                         msg = format!("{msg}; and taking the device down failed: {u}");
                     }
@@ -4616,11 +4635,115 @@ impl ExportRouter {
     ///
     /// **Idempotent**: an export that is gone and a manifest already deleted are `Ok`.
     pub async fn unwind_failed_create(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) -> Result<(), RouterError> {
+        use glidefs_kernels::object_owner::Owed;
         self.cleanup_failed_create(name, transport).await;
         match attempt {
-            Some(a) => self.decide_unsaved(&a.intent).await,
+            Some(a) => {
+                let settled = self.decide_unsaved(&a.intent).await;
+                self.book(Self::unwind_cleanup(&a.intent), if settled.is_err() { Owed::Failed } else { Owed::Settled });
+                settled
+            }
             None => Ok(()),
         }
+    }
+
+    fn unwind_cleanup(i: &UnsavedIntent) -> crate::block::owed::Cleanup {
+        crate::block::owed::Cleanup { name: i.name.clone(), purge: false, pool: i.pool.clone(), generation: i.generation, lease_revision: i.lease_revision, nonce: i.nonce }
+    }
+
+    fn new_entry(cleanup: crate::block::owed::Cleanup) -> crate::block::owed::Entry {
+        let now = Instant::now();
+        crate::block::owed::Entry { cleanup, wait_ms: glidefs_kernels::object_owner::OWED_BACKOFF_START_MS, next_at: now, since: now, attempts: 0 }
+    }
+
+    /// Book a cleanup by what its attempt found (`step`: `Failed` when it errored): `object_owner::owed_fate` decides whether it is owed. An owed
+    /// cleanup is kept in memory and in the journal under its own identity (`Cleanup::key`), so a purge of one generation and an unwind of a
+    /// later attempt of the same name are both owed. A journal write that fails is counted and logged: the entry is still owed in this process.
+    fn book(&self, c: crate::block::owed::Cleanup, step: glidefs_kernels::object_owner::Owed) {
+        use glidefs_kernels::object_owner::{OwedFate, owed_fate};
+        let fate = owed_fate(step);
+        if fate != OwedFate::Keep || self.owed.lock().contains_key(&c.key()) {
+            return;
+        }
+        if let Err(e) = self.owed_journal.record(&c, fate) {
+            self.owed_journal_failures.fetch_add(1, Ordering::Relaxed);
+            error!(export = %c.name, error = %e, "could not journal an owed cleanup: it is owed in memory only, a restart would lose it");
+        }
+        warn!(export = %c.name, purge = c.purge, "a cleanup the store would not take is owed: the sweep retries it until it lands");
+        self.owed.lock().insert(c.key(), Self::new_entry(c));
+    }
+
+    /// Take an obligation off the books by the kernel's verdict (`Retire`: it finished, or its name is live). Idempotent.
+    fn retire_owed(&self, c: &crate::block::owed::Cleanup, fate: glidefs_kernels::object_owner::OwedFate) {
+        if fate != glidefs_kernels::object_owner::OwedFate::Retire {
+            return;
+        }
+        self.owed.lock().remove(&c.key());
+        if let Err(e) = self.owed_journal.retire(c, fate) {
+            self.owed_journal_failures.fetch_add(1, Ordering::Relaxed);
+            error!(export = %c.name, error = %e, "could not remove a settled owed-cleanup entry: a restart replays it (idempotent)");
+        }
+    }
+
+    /// One pass over the owed cleanups: each entry whose wait has elapsed and whose name is not live in this process is replayed
+    /// (`owed_attempts`), and leaves the books when it finished or its name is live (`owed_fate`); a failure keeps it, and doubles its wait
+    /// (`owed_backoff`, at most 5 minutes, with jitter) so a persistent 503 is not fed. A replay is the operation that failed, so it is as
+    /// idempotent as it: the unwind re-reads the definition and claims the manifest by its nonce, the purge is admitted by its token.
+    pub async fn settle_owed(&self) {
+        use glidefs_kernels::object_owner::{Owed, OwedFate, owed_attempts, owed_backoff, owed_fate};
+        let now = Instant::now();
+        let due: Vec<crate::block::owed::Cleanup> = self.owed.lock().values().filter(|e| e.next_at <= now).map(|e| e.cleanup.clone()).collect();
+        for c in due {
+            let live = self.exports.contains_key(&c.name);
+            let step = if !owed_attempts(live) {
+                Owed::Live
+            } else {
+                self.owed_attempts.fetch_add(1, Ordering::Relaxed);
+                let done = if c.purge {
+                    self.purge_export(&c.name, c.generation, c.lease_revision).await
+                } else {
+                    self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }).await
+                };
+                match done {
+                    Ok(()) => Owed::Settled,
+                    // A newer holder owns the name: its purge is not ours to finish.
+                    Err(RouterError::Fenced { .. }) => Owed::Settled,
+                    Err(e) => {
+                        warn!(export = %c.name, error = %e, "an owed cleanup is still not done");
+                        Owed::Failed
+                    }
+                }
+            };
+            let fate = owed_fate(step);
+            if fate == OwedFate::Retire {
+                self.retire_owed(&c, fate);
+            } else if let Some(e) = self.owed.lock().get_mut(&c.key()) {
+                e.attempts += 1;
+                e.wait_ms = owed_backoff(e.wait_ms);
+                let jitter = rand::random::<u64>() % (e.wait_ms / 4 + 1);
+                e.next_at = Instant::now() + Duration::from_millis(e.wait_ms - jitter);
+            }
+        }
+    }
+
+    /// Cleanups still owed (`glidefs_owed_cleanups`).
+    pub fn owed_cleanups(&self) -> usize {
+        self.owed.lock().len()
+    }
+
+    /// Replays attempted (`glidefs_owed_attempts_total`).
+    pub fn owed_attempts_total(&self) -> u64 {
+        self.owed_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Age in seconds of the oldest owed entry (`glidefs_owed_oldest_age_seconds`; 0 when nothing is owed): the alert's signal.
+    pub fn owed_oldest_age_secs(&self) -> u64 {
+        self.owed.lock().values().map(|e| e.since.elapsed().as_secs()).max().unwrap_or(0)
+    }
+
+    /// Journal writes and removals that failed (`glidefs_owed_journal_failures_total`).
+    pub fn owed_journal_failures(&self) -> u64 {
+        self.owed_journal_failures.load(Ordering::Relaxed)
     }
 
     fn unsaved_store(&self, pool: &str) -> Arc<ContentStore> {
@@ -4706,8 +4829,12 @@ impl ExportRouter {
     }
 
     /// An attach was interrupted with no runtime to unwind it: counted, never silent; the purge of the name deletes what it wrote.
-    pub fn count_skipped_unwind(&self, _name: &str) {
+    pub fn count_skipped_unwind(&self, name: &str, attempt: Option<&UnsavedAttempt>) {
         self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
+        if let Some(a) = attempt {
+            // Its unwind never ran: the cleanup is owed whole.
+            self.book(Self::unwind_cleanup(&a.intent), glidefs_kernels::object_owner::Owed::Failed);
+        }
     }
 
     /// Hold the export set steady for the life of the returned guard: every
@@ -4784,7 +4911,17 @@ impl ExportRouter {
     pub async fn purge_export(&self, name: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
         validate_export_name(name)?;
         self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision).await?;
-        self.remove_export(name, true).await
+        use glidefs_kernels::object_owner::Owed;
+        let purged = self.remove_export(name, true).await;
+        let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: name.to_string(), generation, lease_revision, nonce: 0 };
+        match &purged {
+            Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
+            // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
+            Err(RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_)) => self.book(c, Owed::Failed),
+            // Refused before it touched the store (fenced, draining, invalid): nothing is owed.
+            Err(_) => {}
+        }
+        purged
     }
 
     /// Remove an export.
@@ -6326,6 +6463,27 @@ mod tests {
         // Only mapped exports with an export.json: not global-c (in S3 but not
         // owned here), not ghost (mapped but no export.json).
         assert_eq!(names, vec!["local-a".to_string(), "local-b".to_string()]);
+    }
+
+    /// A restart finds what the maps recorded: both device maps written by the atomic writer (`device_map::write_file`, the ublk and the
+    /// nbd manager's), with a temporary file a crashed write left beside them, recover exactly their exports.
+    #[tokio::test]
+    async fn a_restart_recovers_the_exports_the_atomic_device_maps_name() {
+        use crate::block::device_map::write_file;
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        for name in ["u-a", "u-b", "n-a"] {
+            router.save_export(&test_export_config(name)).await.unwrap();
+        }
+        write_file(&temp_dir.path().join("ublk_devices.json"), &[("u-a".to_string(), 1), ("u-b".to_string(), 2)]).unwrap();
+        write_file(&temp_dir.path().join("nbd_devices.json"), &[("n-a".to_string(), 0)]).unwrap();
+        std::fs::write(temp_dir.path().join("ublk_devices.json.1.0.tmp"), b"{\"torn").unwrap();
+
+        let local = router.discover_local_exports().await.unwrap();
+        let mut names: Vec<_> = local.configs.iter().map(|c| c.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["n-a".to_string(), "u-a".to_string(), "u-b".to_string()]);
+        assert_eq!(local.map_unreadable, 0, "an atomically written map is never unreadable");
     }
 
     #[tokio::test]
@@ -8979,6 +9137,45 @@ mod tests {
         let mut expected = before.clone();
         expected.remove("test/exports/src/manifests/src");
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
+    }
+
+    /// The pass never replays a cleanup against a name that is live in this process (a re-attached volume is its owner's): the entry leaves the
+    /// books and the export is untouched. Red under `mut_owed_sweeps_live` (the pass purges the live volume).
+    #[tokio::test]
+    async fn the_owed_pass_leaves_a_live_name_alone() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_on(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        router.save_export(&test_export_config("vol1")).await.unwrap();
+        router.book(crate::block::owed::Cleanup { name: "vol1".to_string(), purge: true, pool: "vol1".to_string(), generation: 0, lease_revision: 0, nonce: 0 }, glidefs_kernels::object_owner::Owed::Failed);
+        assert_eq!(router.owed_cleanups(), 1);
+
+        router.settle_owed().await;
+        assert!(router.get_handler("vol1").await.is_some(), "the pass purged a live export");
+        assert_eq!(router.owed_cleanups(), 0, "a live name's entry leaves the books: its owner decides");
+    }
+
+    /// A name can owe a purge of one generation and an unwind of a later attempt at once: neither replaces the other (`Cleanup::key`), and a
+    /// pass settles both. Red under `mut_owed_keyed_by_name` (the second overwrites the first, and its store state leaks).
+    #[tokio::test]
+    async fn a_purge_and_an_unwind_owed_for_one_name_both_settle() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        router.save_export(&test_export_config("vol1")).await.unwrap();
+        router.detach_export("vol1").await.unwrap();
+        let purge = crate::block::owed::Cleanup { name: "vol1".into(), purge: true, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 0 };
+        let unwind = crate::block::owed::Cleanup { name: "vol1".into(), purge: false, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 42 };
+        router.book(purge, glidefs_kernels::object_owner::Owed::Failed);
+        router.book(unwind, glidefs_kernels::object_owner::Owed::Failed);
+        assert_eq!(router.owed_cleanups(), 2, "the later obligation replaced the earlier one");
+
+        router.settle_owed().await;
+        assert_eq!(router.owed_cleanups(), 0);
+        let left: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(None)).await.unwrap();
+        assert!(left.is_empty(), "the purge's store state leaked: {left:?}");
+        assert_eq!(router.owed_journal_failures(), 0);
     }
 
     /// A rollback whose delete fails is loud, not the bare cause: `ForkRollbackFailed` names both, the failure is counted, and the child
