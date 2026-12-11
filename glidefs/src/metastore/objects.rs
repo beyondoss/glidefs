@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use object_store::path::Path;
+use glidefs_kernels::metastore_reply::{self, Answer, Call, Verdict};
 use object_store::{Error, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,9 +59,19 @@ impl ObjectMetaStore {
     }
 }
 
-/// An `object_store` error as the reply it is, or the ambiguity it is not.
-fn put_failure(op: &str, e: Error) -> Failure {
-    ambiguous("object", op, e)
+/// What the store said, as `metastore_reply` reads it: a 412 or 409 is a refused condition, a 404 an absent key, everything else (a
+/// transport error, a timeout, a 5xx, a 503 SlowDown) no answer.
+fn answer_of<T>(r: &std::result::Result<T, Error>) -> Answer {
+    match r {
+        Ok(_) => Answer::Applied,
+        Err(Error::AlreadyExists { .. } | Error::Precondition { .. }) => Answer::ConditionFailed,
+        Err(Error::NotFound { .. }) => Answer::Absent,
+        Err(_) => Answer::Other,
+    }
+}
+
+fn why<T>(r: &std::result::Result<T, Error>) -> String {
+    r.as_ref().err().map_or_else(|| "applied, but the store returned no ETag".into(), |e| e.to_string())
 }
 
 #[async_trait]
@@ -68,10 +79,11 @@ impl MetaStore for ObjectMetaStore {
     async fn create(&self, key: &str, value: Bytes) -> Result<Created> {
         check_value(&value)?;
         let path = self.path(key)?;
-        match self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(PutMode::Create)).await {
-            Ok(r) => r.e_tag.map(Created::Created).ok_or_else(|| ambiguous("object", "create", "applied, but the store returned no ETag")),
-            Err(Error::AlreadyExists { .. }) => Ok(Created::AlreadyExists),
-            Err(e) => Err(put_failure("create", e)),
+        let r = self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(PutMode::Create)).await;
+        match metastore_reply::verdict(Call::Create, answer_of(&r)) {
+            Verdict::Applied => r.ok().and_then(|p| p.e_tag).map(Created::Created).ok_or_else(|| ambiguous("object", "create", "applied, but the store returned no ETag")),
+            Verdict::Rejected => Ok(Created::AlreadyExists),
+            Verdict::Ambiguous => Err(ambiguous("object", "create", why(&r))),
         }
     }
 
@@ -79,17 +91,28 @@ impl MetaStore for ObjectMetaStore {
         check_value(&value)?;
         let path = self.path(key)?;
         let mode = PutMode::Update(UpdateVersion { e_tag: Some(etag.to_string()), version: None });
-        match self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(mode)).await {
-            Ok(r) => r.e_tag.map(Cas::Put).ok_or_else(|| ambiguous("object", "put_if", "applied, but the store returned no ETag")),
+        let r = self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(mode)).await;
+        match metastore_reply::verdict(Call::PutIf, answer_of(&r)) {
+            Verdict::Applied => r.ok().and_then(|p| p.e_tag).map(Cas::Put).ok_or_else(|| ambiguous("object", "put_if", "applied, but the store returned no ETag")),
             // 412 stale, 404 absent (folded in by object_store), 409 a racing conditional write (C11): not applied
-            Err(Error::Precondition { .. } | Error::NotFound { .. } | Error::AlreadyExists { .. }) => Ok(Cas::Precondition),
-            Err(e) => Err(put_failure("put_if", e)),
+            Verdict::Rejected => Ok(Cas::Precondition),
+            Verdict::Ambiguous => Err(ambiguous("object", "put_if", why(&r))),
         }
     }
 
     async fn delete_if(&self, key: &str, etag: &str) -> Result<bool> {
         let path = self.path(key)?;
-        self.cd.delete_if_match(&path, etag).await.map_err(|e| ambiguous("object", "delete_if", e))
+        let r = self.cd.delete_if_match(&path, etag).await;
+        let answer = match &r {
+            Ok(true) => Answer::Applied,
+            Ok(false) => Answer::ConditionFailed,
+            Err(_) => Answer::Other,
+        };
+        match metastore_reply::verdict(Call::DeleteIf, answer) {
+            Verdict::Applied => Ok(true),
+            Verdict::Rejected => Ok(false),
+            Verdict::Ambiguous => Err(ambiguous("object", "delete_if", r.err().unwrap_or_default())),
+        }
     }
 
     async fn get(&self, key: &str) -> Result<Option<Versioned>> {

@@ -128,7 +128,8 @@ impl DynamoMetaStore {
         if st != 200 && !exists {
             anyhow::bail!("CreateTable: {st} {v}");
         }
-        for _ in 0..120 {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(120) {
             let (st, v) = self.api("DescribeTable", json!({ "TableName": self.table })).await.map_err(anyhow::Error::msg)?;
             if st == 200 && v["Table"]["TableStatus"] == "ACTIVE" {
                 return Ok(());

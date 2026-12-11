@@ -1078,7 +1078,7 @@ every call: Ok(reply) | Err(Ambiguous)  (Err(Refused): not applied and cannot be
 
 Backends, chosen by `MetaStoreConfig` (`backend = "s3"` default, `"dynamo"`; S3 Express is dropped, lead decision D17):
 
-* `objects::ObjectMetaStore`: S3 Standard. `object_store` writes and reads plus `S3Delete` for the `If-Match` DELETE `object_store` lacks.
+* `objects::ObjectMetaStore`: S3 Standard. `object_store` writes and reads plus `S3Delete` for the `If-Match` DELETE `object_store` lacks. What each store answer means (applied, condition failed, absent, or no usable answer = Ambiguous) is the Verus kernel `kernels/src/metastore_reply.rs`, called by every create, put_if and delete_if; mutant `mut_metastore_other_is_rejected`.
 * `dynamo::DynamoMetaStore`: DynamoDB JSON API signed with SigV4. Always `ConsistentRead`; the incarnation `inc` is a random 128-bit nonce minted by the create itself, `ver` counts the incarnation's writes, the ETag is `{inc}.{ver}`; create is `attribute_not_exists(pk)`, put_if and delete_if are `ver = :v AND inc = :inc` (D18: a stale incarnation's CAS is refused even when the counters collide after a purge and re-create); `ConditionalCheckFailedException` is the reply, everything else (throttle, 5xx, transport) is Ambiguous. One attempt per call: no SDK retry that could land twice unseen.
 
 Contract clauses (`tests/store_contract/spec.rs` is the pure spec; the conformance suite checks histories of the production backends against it):

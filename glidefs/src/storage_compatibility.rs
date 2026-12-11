@@ -157,7 +157,7 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dy
                 _ => Reply::NotImplemented,
             },
         };
-        match probe_step(state, reply, cond_delete.is_some()) {
+        match glidefs_kernels::store_probe::probe_step(state, reply, cond_delete.is_some()) {
             Step::Continue(next) => state = next,
             terminal => return terminal,
         }
