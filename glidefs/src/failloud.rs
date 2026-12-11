@@ -54,7 +54,36 @@ pub fn record(kind: Leak, what: &str, err: &dyn Display) {
     COUNTS[slot(kind)].fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     LOCAL.with(|l| l[slot(kind)].set(l[slot(kind)].get() + 1));
-    tracing::warn!(kind = KINDS[slot(kind)].1, what, error = %err, "an effect failed and left something behind (glidefs_failloud_total)");
+    let suppressed = if kind == Leak::PackIndexCache {
+        // A failing disk fails every read: the first failure is logged, then one line per interval with the count (the counter carries the rate).
+        match throttle(now_ms(), &NEXT_READ_LOG_MS, &READ_LOG_SUPPRESSED, READ_LOG_INTERVAL_MS) {
+            Some(n) => n,
+            None => return,
+        }
+    } else {
+        0
+    };
+    tracing::warn!(kind = KINDS[slot(kind)].1, what, error = %err, suppressed, "an effect failed and left something behind (glidefs_failloud_total)");
+}
+
+const READ_LOG_INTERVAL_MS: u64 = 10_000;
+static NEXT_READ_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static READ_LOG_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // Offset by one interval so the first call is already past the initial `next` of 0: the first failure always logs.
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + READ_LOG_INTERVAL_MS
+}
+
+/// `Some(suppressed)` when a line may be logged now (and the next is `interval` away), `None` when this one is folded into the count.
+fn throttle(now: u64, next: &AtomicU64, suppressed: &AtomicU64, interval: u64) -> Option<u64> {
+    let due = next.load(Ordering::Relaxed);
+    if now >= due && next.compare_exchange(due, now + interval, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        return Some(suppressed.swap(0, Ordering::Relaxed));
+    }
+    suppressed.fetch_add(1, Ordering::Relaxed);
+    None
 }
 
 /// How many effects of this kind failed since the process started.
@@ -198,6 +227,16 @@ mod tests {
         let r: Result<u8, String> = settle(Err("op".into()), Err("cleanup".into()), Leak::ScratchManifest, "t");
         assert_eq!(r, Err("op".to_string()), "the operation's own error stands");
         assert_eq!(count(Leak::ScratchManifest), before + 2, "both leaks are counted");
+    }
+
+    #[test]
+    fn a_failing_disk_logs_the_first_failure_then_one_line_per_interval() {
+        let (next, folded) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert_eq!(throttle(100, &next, &folded, 1000), Some(0), "the first failure is logged");
+        assert_eq!(throttle(200, &next, &folded, 1000), None);
+        assert_eq!(throttle(900, &next, &folded, 1000), None);
+        assert_eq!(throttle(1100, &next, &folded, 1000), Some(2), "one line per interval, with the count it folded");
+        assert_eq!(throttle(1200, &next, &folded, 1000), None);
     }
 
     #[test]

@@ -17,6 +17,7 @@ mut_attempts_unbounded	-	kernels	-
 mut_backoff_unbounded	-	kernels	-
 mut_backoff_uncapped	-	kernels	-
 mut_bless_drain_claimed_only	claimed	kernels	GATES-1
+mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
 mut_c2_close_owed	-	kernels	-
 mut_c2_closed_stays_stranded	-	kernels	-
@@ -92,10 +93,10 @@ mut_f19_today	-	glidefs:test_a_crash_after_a_rotation_and_before_a_checkpoint_re
 mut_f2_today	claimed	glidefs:test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands	GATES-1
 mut_f3_today	-	glidefs:test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded	-
 mut_f6_today	-	glidefs:a_wal_that_fails_to_open_is_refused	-
+mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
-mut_failed_write_marked_written	-	kernels	-
 mut_flush_unwritten	-	kernels	-
 mut_fork_no_writer_nonce	-	glidefs:two_creators_of_one_name_never_delete_each_others_manifest	-
 mut_g14_today	-	-	GAPS:C2
