@@ -430,6 +430,8 @@ mut_c2_closing_done = []
 mut_c2_create_over_strand = []
 # A purge of a stranded export leaves the record: the same theorem.
 mut_c2_purge_keeps_strand = []
+# A create or a purge of an absent name does not hold it: the name stays absent while the request runs, so a purge can start under a create: `detach_handoff::claim_loc` and the invariant (a create or a sweep holds its name Closing).
+mut_c2_claim_skipped = []
 # Liveness: a stranded detach is refused forever: `lemma_an_owed_detach_completes`.
 mut_c2_never_resumes = []
 # Liveness: a cache that closed stays recorded as owed: `lemma_an_owed_detach_completes`.

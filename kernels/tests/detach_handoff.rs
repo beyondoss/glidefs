@@ -1,7 +1,7 @@
 //! The detach-vs-handoff kernels (`glidefs_kernels::detach_handoff`) as the router calls them. Each test is red under the `mut_c2_*` feature named
 //! in its doc (`cargo test -p glidefs-kernels --features mut_c2_x --test detach_handoff`). Every test is a pure call: nothing waits, nothing hangs.
 
-use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, drain_err, entry, may_close, teardown_end};
+use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, claim_loc, drain_err, entry, may_close, teardown_end};
 use glidefs_kernels::detach_kernel::DrainEnd;
 
 /// `mut_c2_today`: a teardown that owes (a clone of the cache still held after the wait, or the drain refused) leaves the export recorded
@@ -69,4 +69,18 @@ fn a_drain_pass_refused_by_a_handoff_ends_the_drain() {
     assert_eq!(drain_err(DrainErr::Held), Some(DrainEnd::Held));
     assert_eq!(drain_err(DrainErr::Fenced), Some(DrainEnd::Fenced));
     assert_eq!(drain_err(DrainErr::Other), None);
+}
+
+/// `mut_c2_claim_skipped`: a create or a purge of an absent name holds it `Closing`; every other admitted request leaves the location alone.
+#[test]
+fn a_create_or_a_purge_of_an_absent_name_holds_it() {
+    assert_eq!(claim_loc(Op::Create, Loc::Absent), Loc::Closing);
+    assert_eq!(claim_loc(Op::Purge, Loc::Absent), Loc::Closing);
+    assert_eq!(claim_loc(Op::Create, Loc::Serving), Loc::Serving, "a create of a served export is the idempotent Ok: nothing is held");
+    assert_eq!(claim_loc(Op::Purge, Loc::Serving), Loc::Serving);
+    assert_eq!(claim_loc(Op::Detach, Loc::Absent), Loc::Absent);
+    // And the held name refuses the others.
+    for op in [Op::Create, Op::Purge, Op::Detach] {
+        assert_eq!(entry(op, Loc::Closing), Act::Refuse);
+    }
 }
