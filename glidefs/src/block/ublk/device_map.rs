@@ -61,7 +61,7 @@ fn file_name(path: &Path) -> &str {
 }
 
 /// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind; no writer of the previous run is alive.
-fn remove_stray_tmps(path: &Path) {
+pub(crate) fn remove_stray_tmps(path: &Path) {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -202,14 +202,14 @@ impl Drop for DeviceMap {
     }
 }
 
-fn note_failure(path: &Path, e: &std::io::Error) {
+pub(crate) fn note_failure(path: &Path, e: &std::io::Error) {
     WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
     tracing::error!(path = %path.display(), error = %e, "failed to persist ublk device map");
 }
 
 /// Write the map so a reader (a restart) sees the old file or the new one, never a torn one: a temporary file in the same directory, its
 /// data fsynced, renamed over the map, and the directory fsynced so the rename itself survives a crash. `Ok` only when all of it happened.
-fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<()> {
+pub(crate) fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<()> {
     let map: HashMap<&str, i32> = ids.iter().map(|(n, d)| (n.as_str(), *d)).collect();
     let json = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
     static NONCE: AtomicU64 = AtomicU64::new(0);

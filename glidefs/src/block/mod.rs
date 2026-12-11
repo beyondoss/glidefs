@@ -19,6 +19,7 @@ pub mod registry;
 pub mod scrubber;
 
 pub mod metrics;
+pub mod owed;
 pub mod protocol;
 pub mod router;
 pub mod server;
@@ -40,6 +41,12 @@ pub mod nbd;
 // Opcode policy for ublk zero-copy no-payload ops. Lives outside the
 // Linux/ublk cfg so the WRITE_ZEROES-must-run contract is testable here.
 pub mod ublk_zc_policy;
+
+// The device-id map file writer and loader: shared by the ublk and nbd managers, so not behind the ublk feature. The file stays in
+// ublk/ beside its architecture notes and the gates' site registry.
+#[cfg(target_os = "linux")]
+#[path = "ublk/device_map.rs"]
+pub(crate) mod device_map;
 
 // ublk transport (Linux 6.0+, io_uring-based userspace block device)
 #[cfg(all(target_os = "linux", feature = "ublk"))]
