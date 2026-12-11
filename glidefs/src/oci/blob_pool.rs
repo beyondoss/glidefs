@@ -208,4 +208,6 @@ pub async fn scan_manifests(store: &Arc<dyn ObjectStore>, oci_base: &str) -> (Ve
 }
 
 /// How many times a publish asks to hold a blob a collector has claimed (the collector deletes it, its claim goes, the next try finds none).
-pub const HOLD_ATTEMPTS: u32 = 5;
+pub fn hold_attempts() -> u32 {
+    glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::HoldBlob)
+}
