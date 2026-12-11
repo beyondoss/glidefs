@@ -603,17 +603,12 @@ async fn create_or_attach_volume(
 
     let t_handler = Instant::now();
     let t_create = Instant::now();
-    // A new volume's intent is durable BEFORE the create writes anything to the store (`begin_unsaved`); a refused intent refuses the create.
+    // A new volume's attempt is in memory (`begin_unsaved`): its nonce rides on the manifests it writes, and its unwind deletes only those.
     let mut attempt = if defined {
         None
     } else {
         let pool = config.s3_prefix.clone().unwrap_or_else(|| name.to_string());
-        match router.begin_unsaved(name, &pool, my_gen, my_lease).await {
-            Ok(a) => Some(a),
-            Err(e) => {
-                return error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("could not record the create of '{name}' before writing it: {e}"));
-            }
-        }
+        Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
         .create_export(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq)
@@ -722,10 +717,6 @@ async fn create_or_attach_volume(
             #[cfg(target_os = "linux")]
             if let Err(e) = register_result {
                 warn!(export = %name, error = %e, "device registration failed");
-            }
-            // The definition is saved: the intent is done (a failure to drop it is left to the sweep, which finds the definition).
-            if let Some(a) = &attach.attempt {
-                router.settle_unsaved(a).await;
             }
             attach.finish();
             let _ = transport;
@@ -1667,12 +1658,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_stale_cache_retries_total Forks that found their cached source manifest stale at the recheck and retried against the store");
                 let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
                 let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
-                let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_failures_total Failed steps of a failed create's unwind or sweep: its manifest may remain in the store (alert: increase over 15m > 0)");
+                let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_failures_total Failed steps of a failed create's unwind: its manifest may remain in the store until the purge of the name (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_failures_total counter");
                 let _ = writeln!(output, "glidefs_unsaved_unwind_failures_total {}", router.unsaved_unwind_failures());
-                let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_pending Intents of failed creates whose store state is not yet deleted (alert: > 0 for 10m)");
-                let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_pending gauge");
-                let _ = writeln!(output, "glidefs_unsaved_unwind_pending {}", router.unsaved_unwind_pending());
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
@@ -2905,10 +2893,10 @@ mod tests {
         all.iter().map(|m| m.location.to_string()).collect()
     }
 
-    /// The purge of a failed create fails (a DELETE error) and the process could end: the manifest and its durable intent stay in the store, the
-    /// failure is counted, and the sweep (a restart's first act) deletes both. A failed purge is never a quiet leak.
+    /// The purge of a failed create fails (a DELETE error): the failure is counted and returned, and the manifest stays for the purge of the
+    /// name (`purge_absent_export`: a name with no definition), which deletes it. A failed unwind is never a quiet leak.
     #[tokio::test]
-    async fn a_failed_unwind_purge_is_found_and_finished_by_the_sweep() {
+    async fn a_failed_unwind_purge_is_counted_and_left_to_the_purge_of_the_name() {
         let temp = TempDir::new().unwrap();
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
@@ -2919,12 +2907,11 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let left = keys(&store).await;
         assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "the failed purge left the manifest: {left:?}");
-        assert!(left.iter().any(|k| k.contains("/index/unsaved/vol1.")), "and its intent: {left:?}");
         assert!(router.unsaved_unwind_failures() >= 1, "the failure is counted");
 
-        assert_eq!(router.sweep_unsaved().await, 0);
-        assert!(keys(&store).await.is_empty(), "the sweep left objects: {:?}", keys(&store).await);
-        assert_eq!(router.unsaved_unwind_pending(), 0);
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert!(keys(&store).await.is_empty(), "the purge left objects: {:?}", keys(&store).await);
     }
 
     fn blank_config() -> crate::config::ExportConfig {
@@ -2943,9 +2930,9 @@ mod tests {
         }
     }
 
-    /// An attempt as the handler runs it: intent, create, stamp, seize. Its manifest carries its nonce.
+    /// An attempt as the handler runs it: begin, create, stamp, seize. Its manifest carries its nonce.
     async fn attempt_through_seize(router: &Arc<ExportRouter>) -> crate::block::router::UnsavedAttempt {
-        let a = router.begin_unsaved("vol1", "vol1", 1, 1).await.unwrap();
+        let a = router.begin_unsaved("vol1", "vol1", 1, 1);
         router.create_export(blank_config(), false, None, None).await.unwrap();
         router.stamp_writer("vol1", &a);
         assert_eq!(router.enforce_attach_fence("vol1", 1, 1).await.unwrap(), crate::block::fence::Fence::Grant);
@@ -2967,62 +2954,23 @@ mod tests {
         let left = keys(&store).await;
         assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "a defined volume's manifest was purged: {left:?}");
         assert!(left.iter().any(|k| k.ends_with("/vol1/export.json")), "its definition was purged: {left:?}");
-        assert!(!left.iter().any(|k| k.contains("/index/unsaved/")), "a decided intent stays: {left:?}");
     }
 
-    /// The reviewer's race: attempt A's intent is left (a lost unwind), and a same-token attempt B has since written the manifest. The sweep
-    /// decides A's intent against the manifest it reads: it carries B's nonce, so nothing of B's is deleted and A's intent goes. Red under
-    /// `mut_unwind_ignores_identity` (an equal token is admitted, and the sweep purges B's live volume).
+    /// The reviewer's race: attempt A's unwind runs after a same-token attempt B has written the manifest. A's claim reads a manifest that
+    /// carries B's nonce, so nothing of B's is deleted. Red under `mut_unwind_ignores_identity` (an equal token is admitted, and A purges B's
+    /// live volume).
     #[tokio::test]
-    async fn a_sweep_never_purges_a_live_same_token_attach() {
+    async fn an_unwind_never_purges_a_live_same_token_attach() {
         let temp = TempDir::new().unwrap();
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
-        // A: only its intent exists (its unwind never ran; no owed mark, as a crash leaves none).
-        let a = router.begin_unsaved("vol1", "vol1", 1, 1).await.unwrap();
-        drop(a);
+        let a = router.begin_unsaved("vol1", "vol1", 1, 1);
         // B: a live attempt, its manifest PUT by the seize.
         let _b = attempt_through_seize(&router).await;
-        assert_eq!(keys(&store).await.iter().filter(|k| k.contains("/index/unsaved/")).count(), 2);
 
-        router.sweep_unsaved().await;
+        let _ = router.unwind_failed_create("vol1", "nbd", Some(&a)).await;
         let left = keys(&store).await;
         assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "B's live manifest was purged: {left:?}");
-        assert_eq!(left.iter().filter(|k| k.contains("/index/unsaved/")).count(), 1, "A's intent is decided, B's is live: {left:?}");
-    }
-
-    /// A same-name create settles what an earlier attempt left undecided before it writes: the leftover manifest is deleted under the claim,
-    /// and when it cannot be decided the create is refused (nothing is written over it).
-    #[tokio::test]
-    async fn a_create_settles_the_leftover_of_an_earlier_attempt_first() {
-        let temp = TempDir::new().unwrap();
-        let store = Arc::new(PutFailingStore::new());
-        let router = create_test_router_with_store(&temp, store.clone()).await;
-        let a = attempt_through_seize(&router).await;
-        store.fail_manifest_deletes.store(2, std::sync::atomic::Ordering::SeqCst);
-        assert!(router.unwind_failed_create("vol1", "nbd", Some(&a)).await.is_err(), "the purge failed");
-        drop(a);
-        // B is refused while A's leftover cannot be deleted (its second delete fails).
-        assert!(router.begin_unsaved("vol1", "vol1", 1, 1).await.is_err());
-        assert!(keys(&store).await.iter().any(|k| k.ends_with("/manifests/vol1")));
-        // The store answers: B settles A's, then writes its own.
-        let _b = attempt_through_seize(&router).await;
-        let left = keys(&store).await;
-        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "B's manifest: {left:?}");
-        assert_eq!(left.iter().filter(|k| k.contains("/index/unsaved/")).count(), 1, "only B's intent: {left:?}");
-    }
-
-    /// A refused intent PUT refuses the create: nothing is written to the store without a record that can undo it.
-    #[tokio::test]
-    async fn a_create_whose_intent_cannot_be_written_writes_nothing() {
-        let temp = TempDir::new().unwrap();
-        let store = Arc::new(PutFailingStore::new());
-        let router = create_test_router_with_store(&temp, store.clone()).await;
-        store.fail_puts.store(true, std::sync::atomic::Ordering::SeqCst);
-        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(keys(&store).await.is_empty(), "objects written: {:?}", keys(&store).await);
-        assert!(router.unsaved_unwind_failures() >= 1);
     }
 
     /// The mapping a full ublk server takes to the wire: 507 `ublk_capacity`, and any other
@@ -4293,8 +4241,8 @@ mod tests {
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
         // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
         // snapshot's manifest after the child is PUT: the source is served from the cache with no HEAD of its own), 2 PUTs (the child
-        // manifest, the definition) plus the create's durable intent (1 PUT, deleted once the attach is whole), 0 LISTs.
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 3, 0), "{}", store.table());
+        // manifest, the definition), 0 LISTs.
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source

@@ -382,59 +382,18 @@ pub struct SnapshotResponse {
     pub tag: Option<String>,
 }
 
-/// The durable record of an unsaved create (`{db}/index/unsaved/{name}.json`): where its store state is and the token it carried.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// One attempt to create a new volume (`ExportRouter::begin_unsaved`), in memory: the pool its store state is in, the token it carried and a random
+/// nonce it stamps on every manifest it PUTs (`VolumeManifest::writer`), so its unwind deletes only a manifest this attempt wrote.
+pub struct UnsavedAttempt {
+    intent: UnsavedIntent,
+}
+
 struct UnsavedIntent {
     name: String,
     pool: String,
     generation: u64,
     lease_revision: u64,
-    /// The attempt's identity: the `writer` nonce stamped on every manifest this attempt PUTs. The sweep deletes only a manifest that carries it.
     nonce: u128,
-    /// The node that wrote it (`ExportRouter::unsaved_owner`, kept in the cache dir): only that node decides it, so a node never takes another
-    /// node's running attempt for a dead one.
-    owner: u128,
-}
-
-/// This node's id for unsaved-create intents: read from `{cache_dir}/unsaved.owner`, or made (random, written to a temp file and renamed) the
-/// first time. An unreadable file is an error: a fresh id would leave the old node's intents undecided.
-fn load_unsaved_owner(cache_dir: &std::path::Path) -> Result<u128, RouterError> {
-    let path = cache_dir.join("unsaved.owner");
-    match std::fs::read_to_string(&path) {
-        Ok(t) => u128::from_str_radix(t.trim(), 16).map_err(|e| RouterError::Manifest(format!("{}: {e}", path.display()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let id = rand::random::<u128>().max(1);
-            std::fs::create_dir_all(cache_dir)?;
-            // Written whole and synced to a temp file, then linked at the name: create-only and atomic, so two starts racing each keep the
-            // one id the link made (the loser reads it), and a crash leaves no half-written `unsaved.owner`.
-            let tmp = cache_dir.join("unsaved.owner.tmp");
-            {
-                use std::io::Write;
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(format!("{id:032x}").as_bytes())?;
-                f.sync_all()?;
-            }
-            match std::fs::hard_link(&tmp, &path) {
-                Ok(()) => Ok(id),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_unsaved_owner(cache_dir),
-                Err(e) => Err(e.into()),
-            }
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// One attempt to create a new volume (`ExportRouter::begin_unsaved`): its durable intent exists and its nonce is registered as live until
-/// [`ExportRouter::end_unsaved`], so the sweep never decides an intent whose attempt is still running.
-pub struct UnsavedAttempt {
-    router: Arc<ExportRouter>,
-    intent: UnsavedIntent,
-}
-
-impl Drop for UnsavedAttempt {
-    fn drop(&mut self) {
-        self.router.unsaved_live.lock().remove(&self.intent.nonce);
-    }
 }
 
 /// State for a single export.
@@ -733,18 +692,8 @@ pub struct ExportRouter {
 
     /// Forks that found their cached source stale at the recheck and retried against the store (`glidefs_fork_stale_cache_retries_total`).
     fork_stale_cache_retries: AtomicU64,
-    /// Failed steps of an unsaved create's unwind or sweep (`glidefs_unsaved_unwind_failures_total`).
+    /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
     unsaved_failures: AtomicU64,
-    /// Intents the last sweep left (`glidefs_unsaved_unwind_pending`).
-    unsaved_pending: std::sync::atomic::AtomicUsize,
-    /// Nonces of the unsaved creates still running in this process (`begin_unsaved` .. `end_unsaved`): the sweep skips their intents.
-    unsaved_live: parking_lot::Mutex<std::collections::HashSet<u128>>,
-    /// This node's identity for unsaved-create intents: random, kept in `{cache_dir}/unsaved.owner`, so a restart is the same node.
-    unsaved_owner: u128,
-    /// Names with a decided-later intent of this node (an unwind that failed or never ran): a create of such a name settles it first.
-    unsaved_owed: parking_lot::Mutex<std::collections::HashSet<String>>,
-    /// Held across every decision on an unsaved create's intent (the sweep's, and a create's settling of what is owed), so two never overlap.
-    unsaved_gate: tokio::sync::Mutex<()>,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
     /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
@@ -1034,7 +983,6 @@ impl ExportRouter {
             ),
         };
 
-        let unsaved_owner = load_unsaved_owner(&config.cache_dir)?;
 
         let manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>> =
             foyer::Cache::builder(config.manifest_cache_bytes)
@@ -1081,11 +1029,6 @@ impl ExportRouter {
             ssd_utilization: Arc::new(AtomicU64::new(0f64.to_bits())),
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
-            unsaved_pending: std::sync::atomic::AtomicUsize::new(0),
-            unsaved_live: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            unsaved_owner,
-            unsaved_owed: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            unsaved_gate: tokio::sync::Mutex::new(()),
             fork_rollback_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "linux")]
@@ -4605,108 +4548,19 @@ impl ExportRouter {
         }
     }
 
-    /// Begin an attempt to create a NEW volume (no definition before it): write its durable intent BEFORE anything the attempt may need to undo
-    /// (the fork's manifest PUT, the attach's seize PUT), so a crash, a cancelled request or a lost spawn leaves an intent, never an orphan
-    /// manifest. The intent is `{db}/index/unsaved/{name}.{nonce}.json`: the pool, the token and a random nonce the attempt stamps on its manifest
-    /// ([`Self::stamp_writer`]); it is keyed by the nonce so no attempt overwrites or deletes another's. A failed intent PUT fails the attempt
-    /// (counted, returned): nothing is written to the store without a record that can undo it. The attempt is live (the sweep skips its intent)
-    /// until it drops.
-    pub async fn begin_unsaved(self: &Arc<Self>, name: &str, pool: &str, generation: u64, lease_revision: u64) -> Result<UnsavedAttempt, RouterError> {
-        // What an earlier attempt of this name left undecided is decided first: a manifest it left must not stand under this attempt's name.
-        // Refused (counted) if it cannot be: nothing is written over an undecided leftover.
-        if self.unsaved_owed.lock().contains(name) {
-            let _gate = self.unsaved_gate.lock().await;
-            self.settle_owed(name).await?;
-        }
+    /// Begin an attempt to create a NEW volume (no definition before it). In memory only: no store round trip on the create's path. What the
+    /// attempt wrote is deleted by its own unwind ([`Self::unwind_failed_create`]); an unwind that fails, or a process that dies first, leaves
+    /// a manifest with no definition, which the purge instd sends for a failed create deletes (`purge_absent_export`).
+    pub fn begin_unsaved(&self, name: &str, pool: &str, generation: u64, lease_revision: u64) -> UnsavedAttempt {
         let nonce = rand::random::<u128>().max(1);
-        let intent = UnsavedIntent { name: name.to_string(), pool: pool.to_string(), generation, lease_revision, nonce, owner: self.unsaved_owner };
-        self.unsaved_live.lock().insert(nonce);
-        let attempt = UnsavedAttempt { router: Arc::clone(self), intent };
-        // On failure `attempt` drops here and the nonce leaves the live set.
-        if let Err(e) = self.record_unsaved_intent(&attempt.intent).await {
-            self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-            error!(export = %name, error = %e, "could not record the intent of a new volume: the create is refused");
-            return Err(e);
-        }
-        Ok(attempt)
-    }
-
-    /// Decide every intent of this node for `name` whose attempt is not running (under `unsaved_gate`). `Ok` when none is left undecided.
-    async fn settle_owed(&self, name: &str) -> Result<(), RouterError> {
-        let mut first_err = None;
-        for (_loc, intent) in self.read_unsaved_intents(Some(name)).await? {
-            if intent.owner != self.unsaved_owner || self.unsaved_live.lock().contains(&intent.nonce) {
-                continue;
-            }
-            if let Err(e) = self.decide_unsaved(&intent).await {
-                first_err.get_or_insert(e);
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => {
-                self.unsaved_owed.lock().remove(name);
-                Ok(())
-            }
-        }
-    }
-
-    /// Every readable intent under `{db}/index/unsaved/` (those of `only` when given). A listing or a read that fails is counted and returned:
-    /// an intent not seen is not decided. An intent that is gone by the time it is read is skipped.
-    async fn read_unsaved_intents(&self, only: Option<&str>) -> Result<Vec<(Path, UnsavedIntent)>, RouterError> {
-        use futures::StreamExt;
-        let root = Path::from(format!("{}/index/unsaved", self.db_path));
-        let mut locs = Vec::new();
-        let mut list = self.object_store.list(Some(&root));
-        while let Some(meta) = list.next().await {
-            match meta {
-                Ok(m) => {
-                    let keep = only.is_none_or(|n| m.location.filename().is_some_and(|f| f.strip_prefix(n).is_some_and(|r| r.starts_with('.'))));
-                    if keep {
-                        locs.push(m.location);
-                    }
-                }
-                Err(e) => {
-                    self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(e.into());
-                }
-            }
-        }
-        drop(list);
-        let mut out = Vec::new();
-        for loc in locs {
-            match self.object_store.get(&loc).await {
-                Ok(got) => match got.bytes().await.ok().and_then(|b| serde_json::from_slice::<UnsavedIntent>(&b).ok()) {
-                    Some(i) if only.is_none_or(|n| i.name == n) => out.push((loc, i)),
-                    Some(_) => {}
-                    None => {
-                        self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-                        return Err(RouterError::Manifest(format!("unsaved intent {loc} unreadable")));
-                    }
-                },
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => {
-                    self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(e.into());
-                }
-            }
-        }
-        Ok(out)
+        UnsavedAttempt { intent: UnsavedIntent { name: name.to_string(), pool: pool.to_string(), generation, lease_revision, nonce } }
     }
 
     /// Stamp the attempt's nonce on the export's in-memory manifest, so every manifest the attempt PUTs from here (the seize, a flush) carries it.
-    /// The sweep deletes a manifest only when it carries the nonce of the intent it decides.
+    /// The unwind deletes a manifest only when it carries this nonce.
     pub fn stamp_writer(&self, name: &str, attempt: &UnsavedAttempt) {
         if let Some(e) = self.exports.get(name) {
             e.value().volume_manifest.write().writer = attempt.intent.nonce;
-        }
-    }
-
-    /// The attempt succeeded and its definition is saved: its intent is done. A failure to drop it is counted and left to the sweep, which
-    /// reads the definition and drops it.
-    pub async fn settle_unsaved(&self, attempt: &UnsavedAttempt) {
-        if let Err(e) = self.drop_unsaved_intent(&attempt.intent).await {
-            warn!(export = %attempt.intent.name, error = %e, "an unsaved-create intent could not be dropped: the sweep drops it");
         }
     }
 
@@ -4714,21 +4568,14 @@ impl ExportRouter {
     ///
     /// The decision is `attach_kernel::unwind_purge`: delete only a volume with no definition before the attach and none now (re-read after
     /// the teardown), whose purge was claimed (`admit_mutation_in`: the token admitted AND the manifest carries this attempt's nonce, claimed
-    /// by an If-Match PUT, so no attach is granted after it). A purge that fails or cannot read a fact leaves the intent, counted and returned,
-    /// and [`Self::sweep_unsaved`] decides again the same way.
+    /// by an If-Match PUT, so no attach is granted after it). A purge that fails or cannot read a fact is counted and returned; the manifest
+    /// then stays for the purge instd sends (`purge_absent_export`).
     ///
     /// **Idempotent**: an export that is gone and a manifest already deleted are `Ok`.
     pub async fn unwind_failed_create(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) -> Result<(), RouterError> {
         self.cleanup_failed_create(name, transport).await;
         match attempt {
-            Some(a) => {
-                let _gate = self.unsaved_gate.lock().await;
-                let r = self.decide_unsaved(&a.intent).await;
-                if r.is_err() {
-                    self.unsaved_owed.lock().insert(name.to_string());
-                }
-                r
-            }
+            Some(a) => self.decide_unsaved(&a.intent).await,
             None => Ok(()),
         }
     }
@@ -4738,7 +4585,7 @@ impl ExportRouter {
         Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
     }
 
-    /// One decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
+    /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
     /// purge is claimed with the attempt's identity, then [`Self::finish_unsaved`] re-reads the definition and applies the kernel's verdict.
     async fn decide_unsaved(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
         use glidefs_kernels::attach_kernel::Know;
@@ -4775,95 +4622,28 @@ impl ExportRouter {
             Purge::Delete => {
                 if let Err(e) = self.purge_s3_state(&i.name, &i.pool, cs).await {
                     self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-                    error!(export = %i.name, error = %e, "unwind of a failed create could not delete its store state; the intent stays and the sweep retries");
+                    error!(export = %i.name, error = %e, "unwind of a failed create could not delete its store state; the purge of the name deletes it");
                     return Err(e);
                 }
-                self.drop_unsaved_intent(i).await
+                Ok(())
             }
-            Purge::Keep => self.drop_unsaved_intent(i).await,
+            Purge::Keep => Ok(()),
             Purge::Retry => {
                 self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-                warn!(export = %i.name, "unwind of a failed create could not read the definition or the holder; the intent stays and the sweep retries");
+                warn!(export = %i.name, "unwind of a failed create could not read the definition or the holder; the manifest stays for the purge of the name");
                 Err(RouterError::HolderUnreadable { name: i.name.clone(), op: "unwind" })
             }
         }
     }
 
-    fn unsaved_intent_path(&self, i: &UnsavedIntent) -> Path {
-        Path::from(format!("{}/index/unsaved/{}.{:032x}.json", self.db_path, i.name, i.nonce))
-    }
-
-    async fn record_unsaved_intent(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
-        let json = serde_json::to_vec(i).map_err(|e| RouterError::Manifest(format!("serialize unsaved intent: {e}")))?;
-        let path = self.unsaved_intent_path(i);
-        // The key carries the attempt's random nonce and is written create-only: no attempt overwrites another's intent. The purge gate
-        // admits only a key inside this database's own prefix.
-        if glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()).is_none() {
-            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
-        }
-        let opts = object_store::PutOptions { mode: object_store::PutMode::Create, ..Default::default() };
-        self.object_store.put_opts(&path, object_store::PutPayload::from(json), opts).await.map_err(|e| RouterError::ContentStore(e.into()))?;
-        Ok(())
-    }
-
-    async fn drop_unsaved_intent(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
-        let expected_key = self.unsaved_intent_path(i);
-        let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, expected_key.as_ref()) else {
-            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(expected_key.to_string())));
-        };
-        match self.object_store.delete(&Path::from(target.key())).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => {
-                self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-                Err(e.into())
-            }
-        }
-    }
-
-    /// One pass over the unsaved creates' intents (`{db}/index/unsaved/`): each whose attempt is no longer running in this process is decided
-    /// exactly as its own unwind decides it (`decide_unsaved`: the claim carries the intent's token and nonce), so a manifest whose unwind
-    /// failed, was skipped or never ran is deleted once the store answers, a volume since defined is left, and a manifest another attempt (a
-    /// live re-attach under the same name) has since written is never touched: it carries that attempt's nonce. Returns how many intents
-    /// remain (`glidefs_unsaved_unwind_pending`). The server runs it once at start and every 60 s.
-    pub async fn sweep_unsaved(&self) -> usize {
-        let _gate = self.unsaved_gate.lock().await;
-        let intents = match self.read_unsaved_intents(None).await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "sweep of unsaved creates: could not read the intents");
-                return self.unsaved_pending.load(Ordering::Relaxed).max(1);
-            }
-        };
-        let mut remaining = 0usize;
-        for (_loc, intent) in intents {
-            // Another node's intent is that node's to decide (its attempt may be running); an attempt running here owns its intent.
-            if intent.owner != self.unsaved_owner || self.unsaved_live.lock().contains(&intent.nonce) {
-                remaining += 1;
-                continue;
-            }
-            if self.decide_unsaved(&intent).await.is_err() {
-                self.unsaved_owed.lock().insert(intent.name.clone());
-                remaining += 1;
-            }
-        }
-        self.unsaved_pending.store(remaining, Ordering::Relaxed);
-        remaining
-    }
-
-    /// Failed steps of an unsaved create's unwind or sweep (`glidefs_unsaved_unwind_failures_total`).
+    /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
     pub fn unsaved_unwind_failures(&self) -> u64 {
         self.unsaved_failures.load(Ordering::Relaxed)
     }
 
-    /// An attach was interrupted with no runtime to unwind it: counted, never silent.
-    pub fn count_skipped_unwind(&self, name: &str) {
+    /// An attach was interrupted with no runtime to unwind it: counted, never silent; the purge of the name deletes what it wrote.
+    pub fn count_skipped_unwind(&self, _name: &str) {
         self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
-        self.unsaved_owed.lock().insert(name.to_string());
-    }
-
-    /// Intents the last sweep left standing (`glidefs_unsaved_unwind_pending`): an unsaved create's store state not yet deleted.
-    pub fn unsaved_unwind_pending(&self) -> usize {
-        self.unsaved_pending.load(Ordering::Relaxed)
     }
 
     /// Hold the export set steady for the life of the returned guard: every

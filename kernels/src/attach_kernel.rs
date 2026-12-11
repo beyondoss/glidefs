@@ -17,8 +17,8 @@
 //!
 //! * [`unwind_purge`]: whether the unwind of an attach that failed also deletes the store state the attach wrote (the volume's manifest). Only
 //!   a volume that had no definition before the attach, has none now, and whose token the purge gate admitted: [`thm_an_unwind_deletes_only_what_the_attach_made`].
-//!   [`lemma_an_unwind_of_a_new_unsaved_volume_deletes`] is its liveness partner; a state the unwind cannot read is `Retry` (the durable intent
-//!   stays), never a delete and never a drop.
+//!   [`lemma_an_unwind_of_a_new_unsaved_volume_deletes`] is its liveness partner; a state the unwind cannot read is `Retry` (the manifest
+//!   stays for the purge of the name), never a delete and never a drop.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_keeps_manifest` (an unwind never deletes the store state),
 //! `mut_attach_keeps_deviceless` (an export whose definition is saved
@@ -70,11 +70,11 @@ pub enum Know {
 /// What the unwind of a failed attach does with the store state the attach wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purge {
-    /// Delete it (`purge_s3_state`), then drop the intent.
+    /// Delete it (`purge_s3_state`).
     Delete,
-    /// It is not this attach's to delete (a definition names the volume, or a newer token owns it): drop the intent.
+    /// It is not this attach's to delete (a definition names the volume, or a newer token owns it): leave it.
     Keep,
-    /// A fact could not be read: keep the durable intent, a sweep decides again.
+    /// A fact could not be read: leave the manifest; the purge of the name (`purge_absent_export`) decides again.
     Retry,
 }
 
@@ -134,7 +134,7 @@ pub proof fn thm_an_unwind_deletes_only_what_the_attach_made(defined_before: boo
 {
 }
 
-/// What one decision leaves of the number of undecided intents (`pending`): a `Delete` or a `Keep` settles its intent, a `Retry` leaves it.
+/// What one decision leaves of the number of undecided unwinds (`pending`): a `Delete` or a `Keep` settles it, a `Retry` leaves it.
 pub open spec fn pending_after(pending: nat, p: Purge) -> nat {
     match p {
         Purge::Retry => pending,
@@ -142,9 +142,9 @@ pub open spec fn pending_after(pending: nat, p: Purge) -> nat {
     }
 }
 
-/// Liveness partner, a ranking under FA-unsaved-sweep (the sweep timer fires infinitely often, and every store read and delete eventually
-/// answers): once the sweep reads a fact it could not read, the verdict for an undefined volume is `Delete` or `Keep`, never `Retry`, and each
-/// such decision lowers the number of undecided intents (`pending`), so under the axiom every intent is decided. A new volume that is still
+/// Liveness partner, a ranking under FA-unsaved-purge (instd sends the purge of a failed create's name until it is answered, and every store read and
+/// delete eventually answers): once the purge reads a fact it could not read, the verdict for an undefined volume is `Delete` or `Keep`, never `Retry`, and each
+/// such decision lowers the number of undecided unwinds (`pending`), so under the axiom every unwind is decided. A new volume that is still
 /// undefined and admitted is always deleted; an unreadable fact is retried while the volume is new.
 pub proof fn lemma_an_unwind_of_a_new_unsaved_volume_deletes(defined_now: Know, admitted: Know, pending: nat)
     requires
