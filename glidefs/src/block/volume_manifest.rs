@@ -330,6 +330,7 @@ impl VolumeManifest {
     /// diverged (e.g., a concurrent drain appended packs during compaction).
     /// On `false`, the caller should abort — the orphaned new base pack in S3
     /// will be cleaned up by GC.
+    #[cfg(test)]
     pub fn replace_packs_cas(
         &mut self,
         chunk_idx: u32,
