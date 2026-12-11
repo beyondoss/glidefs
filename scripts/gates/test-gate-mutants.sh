@@ -3,7 +3,7 @@
 # Red: an unregistered mutant, an unforwarded one, a vacuous one, an undeclared cfg, a filter naming no test, a stale row, a hand list
 # in CI, an unused kernel module, a tracked gap added vs base, and a new mutant with no red Rust test.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd); d=$(mktemp -d "${TMPDIR:-$HOME/.cache/tmp}/mutgate.XXXXXX"); trap 'rm -rf "$d"' EXIT
+here=$(cd "$(dirname "$0")" && pwd); t=${TMPDIR:-$HOME/.cache/tmp}; mkdir -p "$t"; d=$(mktemp -d "$t/mutgate.XXXXXX"); trap 'rm -rf "$d"' EXIT
 cd "$d"; git init -q; git config user.email t@t; git config user.name t
 mkdir -p kernels/src glidefs/src scripts/gates .github/workflows
 printf '[features]\nmut_a = []\n' > kernels/Cargo.toml; printf '[features]\nmut_a = ["glidefs-kernels/mut_a"]\n' > glidefs/Cargo.toml

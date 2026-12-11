@@ -2,7 +2,7 @@
 # test-gate-sites.sh: gate-sites.py on a fixture repo. Green: one guarded effect, one ok failloud, one tracked gap. Red: a new
 # unguarded effect, a new swallowed error, a new give-up bound, a gap row added vs base, a stale row, an ok row with no reason.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd); d=$(mktemp -d "${TMPDIR:-$HOME/.cache/tmp}/sitesgate.XXXXXX"); trap 'rm -rf "$d"' EXIT
+here=$(cd "$(dirname "$0")" && pwd); t=${TMPDIR:-$HOME/.cache/tmp}; mkdir -p "$t"; d=$(mktemp -d "$t/sitesgate.XXXXXX"); trap 'rm -rf "$d"' EXIT
 cd "$d"; git init -q; git config user.email t@t; git config user.name t
 mkdir -p kernels/src glidefs/src scripts/gates
 echo 'pub fn verdict() {}' > kernels/src/purge_gate.rs; echo 'pub mod purge_gate;' > kernels/src/lib.rs

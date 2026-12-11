@@ -12,7 +12,7 @@ wt=$(cd "${1:?usage: sweep-mutants.sh <worktree> [--changed base] [--only re] [-
 changed="" only="." name="gfs-mut-$(git -C "$wt" rev-parse --short HEAD)" type=c8i.2xlarge
 while [ $# -gt 0 ]; do case "$1" in --changed) changed=$2; shift 2;; --only) only=$2; shift 2;; --name) name=$2; shift 2;; --type) type=$2; shift 2;; *) echo "unknown arg $1" >&2; exit 2;; esac; done
 MR=${MODEL_RUN_AWS:-$HOME/.cache/tmp/model-run-aws.sh}; export MR_LAUNCH_TREE=${MR_LAUNCH_TREE:?a beyond tree with proof/aws/up.sh}
-sel=$(mktemp "${TMPDIR:-$HOME/.cache/tmp}/sweep.XXXXXX"); trap 'rm -f "$sel"' EXIT
+t=${TMPDIR:-$HOME/.cache/tmp}; mkdir -p "$t"; sel=$(mktemp "$t/sweep.XXXXXX"); trap 'rm -f "$sel"' EXIT
 python3 - "$wt" "$changed" "$only" >"$sel" <<'PY'
 import sys, re, subprocess, os
 wt, base, only = sys.argv[1:4]
