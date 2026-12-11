@@ -200,6 +200,8 @@ struct GcStats {
     /// Own layer or blob claims whose delete failed on every try (`attempts::Site::ClaimRelease`): only the owner's token may remove a claim
     /// and the next pass has a new token, so the claim stays and stops a bless or publish of that digest until an operator's abandon.
     claims_undeleted: usize,
+    /// Packs decided `Delete` whose bulk DELETE the store did not confirm: they stay in the store (not counted as deleted) and the next pass reclaims them.
+    pack_deletes_failed: usize,
     /// Claims refused because a claim already stood under this pass's token (two passes holding one token): counted in `claims_failed` too.
     token_collisions: usize,
     /// Deletes the shared budget refused (the item is left for the next pass).
@@ -244,6 +246,7 @@ impl GcStats {
         self.claims_expired += other.claims_expired;
         self.leases_unreaped += other.leases_unreaped;
         self.claims_undeleted += other.claims_undeleted;
+        self.pack_deletes_failed += other.pack_deletes_failed;
         self.budget_denied += other.budget_denied;
         self.token_collisions += other.token_collisions;
         self.live_packs += other.live_packs;
@@ -359,6 +362,7 @@ pub async fn run_gc(
     println!("Claims past lease expiry:{}", stats.claims_expired);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Claims undeleted:        {}", stats.claims_undeleted);
+    println!("Pack deletes failed:     {}", stats.pack_deletes_failed);
     println!("Budget denied:           {}", stats.budget_denied);
     println!("Token collisions:        {}", stats.token_collisions);
     println!("Live packs:              {}", stats.live_packs);
@@ -443,6 +447,8 @@ async fn gc_orchestrate(
 
 /// How many index entries are read (a GET of the entry, a HEAD of its manifest) at once: the sweep's rate bound, beside the shared delete budget.
 const INDEX_SWEEP_CONCURRENCY: usize = 8;
+/// Packs a pass claims (claim, marker listing, dead-marker deletes) at once; the steps share nothing, and each checks the lease window itself.
+const CLAIM_CONCURRENCY: usize = 16;
 
 /// Sweep the orphaned snapshot index entries: `index/snapshots/{volume}@{sequence}.json` whose manifest `exports/{pool}/snapshots/{volume}/{sequence}`
 /// is absent. A delete order older than `purge_index` removed the manifest first, and a crash before the entry left one no purge lists (a purge finds
@@ -1361,45 +1367,54 @@ async fn reconcile_chunk_packs(
     }
 
     // Claim every chosen pack, then list its markers (removing those whose holder cannot publish): from here a writer that finds the
-    // pack stored sees the claim and retries.
-    let mut claimed: Vec<((u32, PackId), bool, bool)> = Vec::new();
-    for &(chunk_idx, pack_id) in &to_claim {
-        // A step starts only if it ends before the lease expires (`gc_liveness::may_act`): the rest is left to the next pass.
-        if !gc_liveness::may_act(now_ms(), expires_ms) {
-            stats.claims_expired += 1;
-            warn!(chunk_idx, pack_id, "claim skipped: the collector lease would expire first");
-            continue;
-        }
-        // The collector's own claim key: no other collector's claim stops it, none of its own is ever removed by another.
-        let own_claim = match content_store.claim_pack(chunk_idx, pack_id, token).await {
-            Ok(()) => true,
-            Err(e) => {
-                stats.claims_failed += 1;
-                if matches!(e, crate::block::content_store::ContentStoreError::PackClaimStanding { .. }) {
-                    stats.token_collisions += 1;
-                }
-                error!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
-                false
+    // pack stored sees the claim and retries. The packs are independent (no step reads another pack's claim), so the loop runs
+    // `CLAIM_CONCURRENCY` wide; each step keeps its own stats and they are merged.
+    let claim_one = |(chunk_idx, pack_id): (u32, PackId)| {
+        let db = &db;
+        async move {
+            let mut stats = GcStats::default();
+            // A step starts only if it ends before the lease expires (`gc_liveness::may_act`): the rest is left to the next pass.
+            if !gc_liveness::may_act(now_ms(), expires_ms) {
+                stats.claims_expired += 1;
+                warn!(chunk_idx, pack_id, "claim skipped: the collector lease would expire first");
+                return (None, stats);
             }
-        };
-        let blocking = match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
-            Ok((blocking, reclaim)) => {
-                for key in reclaim {
-                    if let Err(e) = content_store.delete_marker(&key).await {
-                        stats.markers_undeleted += 1;
-                        warn!(chunk_idx, pack_id, marker = %key, error = %e, "failed to delete a dead marker");
+            // The collector's own claim key: no other collector's claim stops it, none of its own is ever removed by another.
+            let own_claim = match content_store.claim_pack(chunk_idx, pack_id, token).await {
+                Ok(()) => true,
+                Err(e) => {
+                    stats.claims_failed += 1;
+                    if matches!(e, crate::block::content_store::ContentStoreError::PackClaimStanding { .. }) {
+                        stats.token_collisions += 1;
                     }
+                    error!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
+                    false
                 }
-                blocking
-            }
-            Err(e) => {
-                stats.markers_unreadable += 1;
-                warn!(chunk_idx, pack_id, error = %e, "pack kept: its markers could not be listed or judged");
-                true
-            }
-        };
-        claimed.push(((chunk_idx, pack_id), own_claim, blocking));
+            };
+            let blocking = match markers_block(content_store, db, chunk_idx, pack_id, &mut stats).await {
+                Ok((blocking, reclaim)) => {
+                    for key in content_store.delete_reclaimable_markers(&reclaim).await {
+                        stats.markers_undeleted += 1;
+                        warn!(chunk_idx, pack_id, marker = %key, "failed to delete a dead marker");
+                    }
+                    blocking
+                }
+                Err(e) => {
+                    stats.markers_unreadable += 1;
+                    warn!(chunk_idx, pack_id, error = %e, "pack kept: its markers could not be listed or judged");
+                    true
+                }
+            };
+            (Some(((chunk_idx, pack_id), own_claim, blocking)), stats)
+        }
+    };
+    let mut claimed: Vec<((u32, PackId), bool, bool)> = Vec::new();
+    let mut claims = futures::stream::iter(to_claim.iter().copied()).map(claim_one).buffer_unordered(CLAIM_CONCURRENCY);
+    while let Some((step, step_stats)) = claims.next().await {
+        stats.merge(step_stats);
+        claimed.extend(step);
     }
+    drop(claims);
 
     // Second scan, after the claims and the marker listing: the delete rests on this one.
     let mut second: HashMap<(u32, PackId), ListedPack> = claimed
@@ -1411,39 +1426,47 @@ async fn reconcile_chunk_packs(
     } else {
         scan_roots(content_store, &mut second, &mut GcStats::default()).await
     };
-    for ((chunk_idx, pack_id), own_claim, blocking) in claimed {
+    let mut decisions: Vec<(u32, PackId, FinalAction)> = Vec::with_capacity(claimed.len());
+    for &((chunk_idx, pack_id), own_claim, blocking) in &claimed {
         let listed = &second[&(chunk_idx, pack_id)];
-        let mut decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
-        if decision == FinalAction::Delete && !gc_liveness::may_act(now_ms(), expires_ms) {
+        decisions.push((chunk_idx, pack_id, gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)));
+    }
+    // The lease window is read once, before the batch is sent: a batch that would end after the lease expires is not sent, and every pack in
+    // it is released (the claims are removed below, the packs stay for the next pass).
+    if decisions.iter().any(|d| d.2 == FinalAction::Delete) && !gc_liveness::may_act(now_ms(), expires_ms) {
+        for d in decisions.iter_mut().filter(|d| d.2 == FinalAction::Delete) {
             stats.claims_expired += 1;
-            warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
-            decision = FinalAction::Release;
+            warn!(chunk_idx = d.0, pack_id = d.1, "delete skipped: the collector lease would expire first");
+            d.2 = FinalAction::Release;
         }
-        let result: Result<bool> = async {
-            if decision == FinalAction::Delete {
-                content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
+    }
+    // One bulk DELETE of exactly the packs decided `Delete` (`gc_liveness::batch_keys`), then one of the collector's own claims. A pack the
+    // store did not confirm gone stays (counted, logged at error) and is never reported as deleted; the next pass reclaims it.
+    let deleted = content_store.delete_decided_packs(&decisions).await;
+    stats.pack_deletes_failed += deleted.failed.len();
+    for &(chunk_idx, pack_id) in &deleted.failed {
+        warn!(chunk_idx, pack_id, errors = ?deleted.errors, "failed to delete pack");
+    }
+    let deleted_keys: HashSet<(u32, PackId)> = deleted.gone.iter().copied().collect();
+    // After the deletes (or on release, or when a delete failed): the collector drops its own claims, and only those. A claim another
+    // collector left (crashed, slow) stays: it retires the key for writers and blocks no collector. One that cannot be removed stays for
+    // good (the next pass has a new token): it is counted and logged at error, never dropped quietly.
+    let own: Vec<(u32, PackId)> = claimed.iter().filter(|c| c.1).map(|c| c.0).collect();
+    if !own.is_empty() {
+        let cleared = content_store.clear_own_claims(&own, token).await;
+        for &(chunk_idx, pack_id) in &cleared.failed {
+            if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
+                stats.claims_undeleted += 1;
             }
-            Ok(decision == FinalAction::Delete)
+            error!(chunk_idx, pack_id, errors = ?cleared.errors, "failed to remove the collector's own pack claim");
         }
-        .await;
-        // After the delete (or on release, or when the delete failed): the collector drops its own claim, and only that one. A claim another
-        // collector left (crashed, slow) stays: it retires the key for writers and blocks no collector. One that cannot be removed stays for
-        // good (the next pass has a new token): it is counted and logged at error, never dropped quietly.
-        if own_claim {
-            if let Err(e) = content_store.clear_own_claim(chunk_idx, pack_id, token).await {
-                if !cfg!(feature = "mut_gc_claim_delete_uncounted") {
-                    stats.claims_undeleted += 1;
-                }
-                error!(chunk_idx, pack_id, error = %e, "failed to remove the collector's own pack claim");
-            }
-        }
-        match result {
-            Ok(true) => {
-                delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
-                stats.packs_deleted += 1;
-            }
-            Ok(false) => info!(chunk_idx, pack_id, "pack not deleted: a marker or a root holds it"),
-            Err(e) => warn!(chunk_idx, pack_id, error = %e, "failed to delete pack"),
+    }
+    for &((chunk_idx, pack_id), _, _) in &claimed {
+        if deleted_keys.contains(&(chunk_idx, pack_id)) {
+            delta.deleted_packs.push(pack_key(chunk_idx, pack_id));
+            stats.packs_deleted += 1;
+        } else if !deleted.failed.contains(&(chunk_idx, pack_id)) {
+            info!(chunk_idx, pack_id, "pack not deleted: a marker or a root holds it");
         }
     }
 
@@ -1907,6 +1930,10 @@ impl GcTestReport {
     pub fn claims_undeleted(&self) -> usize {
         self.stats.claims_undeleted
     }
+    /// Packs decided `Delete` whose bulk DELETE the store did not confirm (they stay for the next pass).
+    pub fn pack_deletes_failed(&self) -> usize {
+        self.stats.pack_deletes_failed
+    }
     /// Claims refused because one already stood under the pass's token.
     pub fn token_collisions(&self) -> usize {
         self.stats.token_collisions
@@ -1929,7 +1956,7 @@ impl GcTestReport {
 }
 
 #[cfg(test)]
-#[path = "gc_cost.rs"]
+#[path = "gc_cost_test.rs"]
 mod gc_cost;
 
 #[cfg(test)]
@@ -3099,7 +3126,7 @@ mod tests {
         assert_eq!(cs.list_markers(0, id2).await.unwrap().len(), 1);
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, id2)));
         // The claim stays until its owner drops it; then the key is the content id again.
-        cs.clear_own_claim(0, pack, 7).await.unwrap();
+        assert!(cs.clear_own_claims(&[(0, pack)], 7).await.failed.is_empty());
         let (id3, _) = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm3", 1)).await.unwrap();
         assert_eq!(id3, pack);
     }
@@ -3351,6 +3378,55 @@ mod tests {
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 1, "the pack itself goes");
         assert_eq!(report.claims_undeleted(), 1, "its own claim could not be removed and the pass says so");
+    }
+
+    /// A pack the bulk DELETE does not confirm gone stays in the store, is counted (`pack_deletes_failed`) and is not reported as deleted; its own
+    /// claim is still removed (so no tombstone is left), and the next pass reclaims it. The pack that did go is deleted in the same batch.
+    #[tokio::test]
+    async fn test_a_pack_the_bulk_delete_did_not_confirm_stays_counted_and_is_reclaimed_next_pass() {
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let (a, b): (PackId, PackId) = (0x6767676767676701, 0x6767676767676702);
+        cs.put_chunk_pack(0, a, vec![0u8; 100]).await.unwrap();
+        cs.put_chunk_pack(0, b, vec![0u8; 100]).await.unwrap();
+        // The first matching delete is a pack's (the packs go before the claims): it fails, once.
+        faulty.flaky_delete.lock().unwrap().push((".pack".into(), 1));
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!((report.packs_deleted(), report.pack_deletes_failed()), (1, 1), "one pack went, one is counted and kept");
+        assert_eq!(report.claims_undeleted(), 0, "both own claims are removed, the failed pack's too");
+        assert_eq!(list_all_packs(&cs).await.unwrap().len(), 1, "the unconfirmed pack stays in the store");
+        for pack in [a, b] {
+            assert!(cs.list_claims(0, pack).await.unwrap().is_empty(), "no claim left behind");
+        }
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!((report.packs_deleted(), report.pack_deletes_failed()), (1, 0), "the next pass reclaims it");
+        assert!(list_all_packs(&cs).await.unwrap().is_empty());
+    }
+
+    /// One pass reclaims every unnamed pack in one bulk DELETE and spares the pack a manifest names: the batch carries only the packs decided
+    /// `Delete`, and every own claim is gone after it.
+    #[tokio::test]
+    async fn test_a_bulk_delete_reclaims_every_unnamed_pack_and_spares_the_named_one() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let live: PackId = 0x6868686868686800;
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.append_pack(0, live, None);
+        cs.put_chunk_pack(0, live, vec![0u8; 100]).await.unwrap();
+        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        let dead: Vec<PackId> = (1..=20).map(|i| 0x6868686868686800 + i).collect();
+        for &d in &dead {
+            cs.put_chunk_pack((d % 4) as u32, d, vec![0u8; 100]).await.unwrap();
+        }
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!((report.packs_deleted(), report.pack_deletes_failed(), report.claims_undeleted()), (20, 0, 0));
+        assert_eq!(list_all_packs(&cs).await.unwrap(), HashSet::from([(0, live)]), "the named pack stays");
+        for &d in &dead {
+            assert!(cs.list_claims((d % 4) as u32, d).await.unwrap().is_empty(), "no claim left behind");
+        }
     }
 
     /// A claim whose PUT landed and was re-sent by the client (so the store answered "already exists") is the pass's own: the layer and the

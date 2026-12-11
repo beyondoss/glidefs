@@ -116,6 +116,22 @@ pub fn fresh_pack_id(pack_id: super::pack::PackId, attempt: u32) -> super::pack:
     pack_id.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
+/// The outcome of a bulk delete, per key: `gone` the store confirmed (a 404 counts), `failed` it did not (still in the store as far as the
+/// caller knows); `errors` are the store's errors, which a whole-request failure cannot tie to one key.
+#[derive(Debug, Default)]
+pub struct BulkDelete {
+    pub gone: Vec<(u32, super::pack::PackId)>,
+    pub failed: Vec<(u32, super::pack::PackId)>,
+    pub errors: Vec<String>,
+}
+
+impl BulkDelete {
+    fn all_failed(keys: &[(u32, super::pack::PackId)], why: &str) -> Self {
+        tracing::error!(keys = keys.len(), why, "a bulk delete was not sent");
+        Self { gone: Vec::new(), failed: keys.to_vec(), errors: vec![why.to_string()] }
+    }
+}
+
 /// How a collector's claim PUT ended.
 pub enum ClaimEnd {
     /// The claim is the collector's.
@@ -2006,23 +2022,72 @@ impl ContentStore {
         self.owed_takebacks.lock().len()
     }
 
-    /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
-    /// owner removes a claim.
-    pub async fn clear_own_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
-        let path = self.claim_path(chunk_idx, pack_id, token);
-        // The owner is the claim's body (`put_claim` writes the token), read here: a claim that is not this pass's is left standing.
-        let owner = match self.object_store.get(&path).await {
-            Ok(r) => String::from_utf8_lossy(&r.bytes().await?).parse::<u64>(),
-            Err(object_store::Error::NotFound { .. }) => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        if !matches!(owner, Ok(o) if glidefs_kernels::gc_liveness::claim_removable(o, token, false)) {
-            return Err(ContentStoreError::PackClaimStanding { chunk_idx, pack_id, token });
+    /// Drop the collector's own claims (idempotent), in bulk: after its deletes, or on abandon. `keys` are packs this pass holds a claim on
+    /// (`claim_pack` returned Ok for each: it created the key with the token as its body, or found it standing with that body). A claim key
+    /// ends in the pass's token and tokens are unique per pass, so every key built here is this pass's own: `gc_liveness::claim_removable`
+    /// (owner == who) is the rule, and no read of the body is needed to know the owner. Per-key outcomes: a key the store did not confirm gone
+    /// is in `failed` (and its error is logged at error); the caller counts it and the claim stays for good (the next pass has a new token).
+    pub async fn clear_own_claims(&self, keys: &[(u32, super::pack::PackId)], token: u64) -> BulkDelete {
+        if !glidefs_kernels::gc_liveness::claim_removable(token, token, false) {
+            return BulkDelete::all_failed(keys, "a claim of this pass is not removable by it");
         }
-        match self.object_store.delete(&path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+        let paths: Vec<ObjectPath> = keys.iter().map(|&(c, p)| self.claim_path(c, p, token)).collect();
+        self.delete_bulk(keys, paths).await
+    }
+
+    /// Delete the packs a pass decided `Delete`, in bulk (S3 `DeleteObjects`, at most 1000 keys per request). `batch_keys` picks exactly the
+    /// `Delete` decisions: no pack decided `Release` is ever sent. A pack already gone is gone (404 is done). Per-key outcomes: `failed` holds
+    /// every key the store did not confirm gone (logged at error); the pack stays and the next pass reclaims it.
+    pub async fn delete_decided_packs(&self, decisions: &[(u32, super::pack::PackId, glidefs_kernels::gc_liveness::FinalAction)]) -> BulkDelete {
+        let keys = glidefs_kernels::gc_liveness::batch_keys(decisions);
+        if keys.is_empty() {
+            return BulkDelete::default();
         }
+        if let Err(e) = self.check_circuit() {
+            return BulkDelete::all_failed(&keys, &e.to_string());
+        }
+        let paths: Vec<ObjectPath> =
+            keys.iter().map(|&(c, p)| ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, c, p))).collect();
+        self.delete_bulk(&keys, paths).await
+    }
+
+    /// One bulk delete of `paths` (`keys[i]` names `paths[i]`). A path is gone when the store returned it or answered 404; every other path is
+    /// failed, whatever the stream's errors say about which key they belong to (a whole-request failure carries no key).
+    async fn delete_bulk(&self, keys: &[(u32, super::pack::PackId)], paths: Vec<ObjectPath>) -> BulkDelete {
+        let (gone, errors) = self.delete_paths(&paths).await;
+        let mut out = BulkDelete { errors, ..BulkDelete::default() };
+        for (&key, path) in keys.iter().zip(&paths) {
+            if gone.contains(path.as_ref()) {
+                out.gone.push(key);
+            } else {
+                out.failed.push(key);
+            }
+        }
+        if !out.failed.is_empty() {
+            tracing::error!(failed = out.failed.len(), of = keys.len(), errors = ?out.errors, "a bulk delete left keys in the store");
+        }
+        out
+    }
+
+    /// The bulk request itself: the paths the store confirmed gone (returned, or 404) and the errors it answered with.
+    async fn delete_paths(&self, paths: &[ObjectPath]) -> (std::collections::HashSet<String>, Vec<String>) {
+        let input = futures::stream::iter(paths.iter().map(|p| Ok(p.clone()))).boxed();
+        let results: Vec<_> = self.object_store.delete_stream(input).collect().await;
+        let mut gone = std::collections::HashSet::new();
+        let mut errors = Vec::new();
+        for r in results {
+            self.record_s3_result(&r);
+            match r {
+                Ok(p) => {
+                    gone.insert(p.to_string());
+                }
+                Err(object_store::Error::NotFound { path, .. }) => {
+                    gone.insert(path);
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        (gone, errors)
     }
 
     /// The markers standing on a pack: `(key, owner token)`.
@@ -2048,12 +2113,19 @@ impl ContentStore {
         Ok(out)
     }
 
-    /// Delete a marker (idempotent).
-    pub async fn delete_marker(&self, key: &ObjectPath) -> Result<(), ContentStoreError> {
-        match self.object_store.delete(key).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
+    /// Delete the markers `markers_block` judged reclaimable (`gc_liveness::marker_reclaimable`), in one bulk request (idempotent: 404 is done).
+    /// Returns the markers the store did not confirm gone (logged at error by the caller's count, `markers_undeleted`); each stays and is
+    /// judged again by the next pass.
+    pub async fn delete_reclaimable_markers(&self, markers: &[ObjectPath]) -> Vec<ObjectPath> {
+        if markers.is_empty() {
+            return Vec::new();
         }
+        let (gone, errors) = self.delete_paths(markers).await;
+        let failed: Vec<ObjectPath> = markers.iter().filter(|m| !gone.contains(m.as_ref())).cloned().collect();
+        if !failed.is_empty() {
+            tracing::error!(failed = failed.len(), of = markers.len(), ?errors, "a dead marker was not confirmed deleted");
+        }
+        failed
     }
 
     /// Take the markers of every upload so far, BEFORE the manifest that will name those packs is serialized.
@@ -2089,27 +2161,6 @@ impl ContentStore {
             if marker_release::fate(true, deleted.contains(&key)) == marker_release::Fate::Kept {
                 self.pending_markers.lock().push((key, c, p));
             }
-        }
-    }
-
-    /// Delete a chunk pack from S3 (idempotent).
-    pub async fn delete_chunk_pack(
-        &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-    ) -> Result<(), ContentStoreError> {
-        self.check_circuit()?;
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
-        let path = ObjectPath::from(key);
-        let result = self.object_store.delete(&path).await;
-        self.record_s3_result(&result);
-        match result {
-            Ok(()) => Ok(()),
-            Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
         }
     }
 
@@ -3013,7 +3064,7 @@ mod tests {
         store.claim_pack(0, 0xabc, 7).await.expect("the claim landed: it is ours");
         assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1);
         assert_eq!(store.owed_takebacks(), 0);
-        store.clear_own_claim(0, 0xabc, 7).await.unwrap();
+        assert!(store.clear_own_claims(&[(0, 0xabc)], 7).await.failed.is_empty());
         assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "and removable: it does not leak");
 
         arm(&raw.landed_then_resent);

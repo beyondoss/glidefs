@@ -196,6 +196,10 @@ mut_unknown_reads_absent = []
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
 mut_clears_stale_claim = []
+# The bulk DELETE of a pass's decisions also sends the packs decided `Release` (a pack a marker or a root holds): Verus red on `gc_liveness::batch_keys`; `kernels/tests/gc_batch.rs`.
+mut_batch_includes_released = []
+# The bulk DELETE leaves out the first pack decided `Delete` (claimed, decided, then silently kept): Verus red on `gc_liveness::batch_keys`; `kernels/tests/gc_batch.rs`.
+mut_batch_drops_a_decision = []
 # The delete ignores a snapshot that names the pack.
 mut_delete_ignores_snapshots = []
 # Purge-index (`purge_index`): the entry of each listed snapshot goes with it, entry before manifest.

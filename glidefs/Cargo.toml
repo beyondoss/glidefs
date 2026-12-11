@@ -102,6 +102,8 @@ mut_marker_never_reclaimed = ["glidefs-kernels/mut_marker_never_reclaimed"]
 mut_unknown_reads_absent = ["glidefs-kernels/mut_unknown_reads_absent"]
 mut_drops_older_claim = ["glidefs-kernels/mut_drops_older_claim"]
 mut_clears_stale_claim = ["glidefs-kernels/mut_clears_stale_claim"]
+mut_batch_includes_released = ["glidefs-kernels/mut_batch_includes_released"]
+mut_batch_drops_a_decision = ["glidefs-kernels/mut_batch_drops_a_decision"]
 # Origin's layered bless and layer collection: no marker, no claim, no second read (glidefs only).
 mut_g14_today = []
 mut_gc_claim_delete_uncounted = []

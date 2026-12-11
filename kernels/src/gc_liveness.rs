@@ -255,6 +255,88 @@ pub fn claim_removable(owner: u64, who: u64, after_own_delete: bool) -> (r: bool
         || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
 }
 
+/// The pack keys one bulk DELETE removes, from a pass's final decisions `(chunk, pack, decision)`: exactly the packs decided `Delete`, in
+/// order. No `Release` key is ever sent (a pack a marker or a root still holds), and no `Delete` key is left out (it would be claimed, decided
+/// and then silently kept). The batch is only the grouping of decisions already made: each pack's decision rests on its own claim and the
+/// second scan, as when it was one DELETE per pack (a collector's decision and its DELETE are separate events: `Ev::GDelete`).
+/// Mutants: `mut_batch_includes_released` (every key goes), `mut_batch_drops_a_decision` (the first `Delete` is not sent).
+pub fn batch_keys(decisions: &[(u32, u64, FinalAction)]) -> (keys: Vec<(u32, u64)>)
+    ensures
+        keys@ == delete_keys_spec(decisions@),
+{
+    let mut keys: Vec<(u32, u64)> = Vec::new();
+    let mut skipped = false;
+    let mut i = 0;
+    while i < decisions.len()
+        invariant
+            0 <= i <= decisions.len(),
+            keys@ == delete_keys_spec(decisions@.take(i as int)),
+        decreases decisions.len() - i,
+    {
+        let (chunk, pack, decision) = decisions[i];
+        let send = match decision {
+            FinalAction::Delete => {
+                if cfg!(feature = "mut_batch_drops_a_decision") && !skipped {
+                    skipped = true;
+                    false
+                } else {
+                    true
+                }
+            },
+            FinalAction::Release => cfg!(feature = "mut_batch_includes_released"),
+        };
+        proof {
+            let t = decisions@.take(i as int + 1);
+            assert(t.drop_last() =~= decisions@.take(i as int));
+            assert(t.last() == decisions@[i as int]);
+        }
+        if send {
+            keys.push((chunk, pack));
+        }
+        i += 1;
+    }
+    assert(decisions@.take(decisions.len() as int) =~= decisions@);
+    keys
+}
+
+/// The keys of the `Delete` decisions, in order: what `batch_keys` returns, and so the whole of the claim that a batch is exactly the
+/// packs decided `Delete`, none decided `Release`, none dropped.
+pub open spec fn delete_keys_spec(ds: Seq<(u32, u64, FinalAction)>) -> Seq<(u32, u64)>
+    decreases ds.len(),
+{
+    if ds.len() == 0 {
+        Seq::empty()
+    } else {
+        let rest = delete_keys_spec(ds.drop_last());
+        let last = ds.last();
+        if last.2 == FinalAction::Delete {
+            rest.push((last.0, last.1))
+        } else {
+            rest
+        }
+    }
+}
+
+/// The most keys one bulk DELETE request carries (S3 `DeleteObjects`; `object_store` splits a longer batch into requests of this size).
+pub const DELETE_BATCH: usize = 1000;
+
+/// Requests a batch of `n` keys takes.
+pub open spec fn batch_requests_spec(n: nat) -> nat {
+    (n + 999) / 1000
+}
+
+/// Liveness partner of [`batch_keys`]: a batch of `n` decided deletes is sent in `ceil(n / 1000)` requests: bounded, enough to carry every key
+/// (`requests * 1000 >= n`), none when there is nothing to send, at least one when there is, and never more requests than keys (a batch costs
+/// no more than the per-pack DELETEs it replaces).
+pub proof fn lemma_every_decided_delete_is_sent_in_bounded_requests(n: nat)
+    ensures
+        batch_requests_spec(n) * 1000 >= n,
+        n == 0 ==> batch_requests_spec(n) == 0,
+        n > 0 ==> batch_requests_spec(n) >= 1,
+        batch_requests_spec(n) <= n,
+{
+}
+
 /// Whether a pass takes the prefix's collector lease: only to claim a pack. The lease is a conditional PUT that CREATES `{prefix}/gc.lease`
 /// when absent, so taking it for a prefix that has nothing to claim resurrects a prefix its purge removed after the pass listed it
 /// (a lone 1-byte object no later pass or purge ever looks at).

@@ -18,6 +18,8 @@ mut_attempts_retries_permanent	-	kernels	-
 mut_attempts_unbounded	-	kernels	-
 mut_backoff_unbounded	-	kernels	-
 mut_backoff_uncapped	-	kernels	-
+mut_batch_drops_a_decision	y	kernels	-
+mut_batch_includes_released	y	kernels	-
 mut_bless_drain_claimed_only	claimed	kernels	GATES-1
 mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
