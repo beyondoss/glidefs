@@ -10,7 +10,7 @@ use object_store::{GetOptions, GetRange, ObjectStore, PutMode, PutMultipartOptio
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Semaphore;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 
 use glidefs_kernels::attempts::{next_try, Next, Site};
 use glidefs_kernels::marker_release;
@@ -356,9 +356,20 @@ pub struct ContentStore {
     download_semaphore: Option<Arc<Semaphore>>,
     /// Markers of this store's uploads not yet released by a published manifest.
     pending_markers: Arc<parking_lot::Mutex<Vec<(ObjectPath, u32, u64)>>>,
+    /// Keys whose PUT errored (so it may have landed) and whose take-back DELETE failed too: still owed a delete (a collector claim; a failed upload's
+    /// marker is `stranded_markers`). Retried before every claim PUT and every `end_publish`.
+    owed_takebacks: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+}
+
+/// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
+static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total failed take-back DELETEs since start.
+pub fn take_backs_failed() -> u64 {
+    TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
@@ -376,6 +387,7 @@ impl ContentStore {
             upload_semaphore: None,
             download_semaphore: None,
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
@@ -447,7 +459,7 @@ impl ContentStore {
         seen: &ManifestSeen,
         held_token: u128,
     ) -> Result<ManifestSeen, ContentStoreError> {
-        use glidefs_kernels::manifest_publish::{Mode, Resolution, on_conflict, publish_mode};
+        use glidefs_kernels::manifest_publish::{Landing, Mode, Resolution, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
@@ -514,7 +526,25 @@ impl ContentStore {
                         Resolution::Conflict => return Err(ContentStoreError::PreconditionFailed(e)),
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // Neither success nor a refusal (503, timeout, reset): the PUT may have taken effect with its response lost. The store's
+                    // bytes decide (`on_ambiguous`): a landed PUT is the writer's (it holds the store's version and the caller owns the object);
+                    // any other outcome, or a re-read that fails too, surfaces the original error.
+                    match self.get_manifest(name).await {
+                        Ok(read) => {
+                            let (bytes, etag) = match read {
+                                Some((bytes, etag)) => (Some(bytes), etag),
+                                None => (None, None),
+                            };
+                            if on_ambiguous(bytes.as_deref(), &data) == Landing::Landed {
+                                warn!(name, error = %e, "manifest PUT errored but landed; adopted");
+                                return Ok(ManifestSeen::read(true, etag));
+                            }
+                        }
+                        Err(reread) => warn!(name, error = %e, %reread, "manifest PUT errored and the re-read failed: whether it landed is unknown"),
+                    }
+                    return Err(e.into());
+                }
             }
         }
     }
@@ -1814,7 +1844,13 @@ impl ContentStore {
         let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
         let result = self.object_store.put(&path, PutPayload::from_static(b"")).await;
         self.record_s3_result(&result);
-        result?;
+        if let Err(e) = result {
+            // A PUT that errored may have landed (its response lost): the caller never learns the key, so nothing else would delete it, and a
+            // marker stands between the collector and its pack for as long as the volume holds the token. Delete it here; a delete that fails
+            // too is owed (`release_marker`: `stranded_markers`, `glidefs_owed_markers`).
+            self.release_marker(path).await;
+            return Err(e.into());
+        }
         Ok(path)
     }
 
@@ -1844,10 +1880,57 @@ impl ContentStore {
     /// The collector's own claim on the key. Always its own key, so it never loses to another collector.
     pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let result = self.object_store.put(&self.claim_path(chunk_idx, pack_id, token), PutPayload::from(token.to_string())).await;
+        self.settle_takebacks().await;
+        let path = self.claim_path(chunk_idx, pack_id, token);
+        let result = self.object_store.put(&path, PutPayload::from(token.to_string())).await;
         self.record_s3_result(&result);
-        result?;
+        if let Err(e) = result {
+            // The collector treats an errored claim as no claim and never clears it: a landed one would retire the key for every writer.
+            self.take_back(&path, "pack claim").await;
+            return Err(e.into());
+        }
         Ok(())
+    }
+
+    /// Delete an object whose PUT errored and so may have landed (idempotent: 404 is done). A delete that fails too puts the key on the owed
+    /// list (retried by `settle_takebacks`), counts it (`take_backs_failed`) and logs at error: the object is never forgotten. The decision
+    /// is `object_owner::marker_fate` (owed iff the store did not confirm the delete), the one `release_marker` runs.
+    async fn take_back(&self, path: &ObjectPath, what: &str) {
+        if self.delete_or_owe(path, what).await {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Delete `path` (404 is done); on a failure the key goes on `owed_takebacks`. Returns whether it is owed.
+    async fn delete_or_owe(&self, path: &ObjectPath, what: &str) -> bool {
+        use glidefs_kernels::object_owner::{MarkerDelete, MarkerFate, marker_fate};
+        let result = self.object_store.delete(path).await;
+        self.record_s3_result(&result);
+        let deleted = match result {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => MarkerDelete::Gone,
+            Err(e) => {
+                tracing::error!(key = %path, error = %e, "could not take back a {what} whose PUT errored; owed, retried on the next claim or publish");
+                MarkerDelete::Failed
+            }
+        };
+        let owed = marker_fate(deleted) == MarkerFate::Owed;
+        if owed && !cfg!(feature = "mut_takeback_forgotten") {
+            self.owed_takebacks.lock().push(path.clone());
+        }
+        owed
+    }
+
+    /// Retry every owed take-back (idempotent). A key still not gone stays owed (and logs at error again).
+    pub async fn settle_takebacks(&self) {
+        let owed = std::mem::take(&mut *self.owed_takebacks.lock());
+        for path in owed {
+            self.delete_or_owe(&path, "owed take-back").await;
+        }
+    }
+
+    /// Keys still owed a take-back delete.
+    pub fn owed_takebacks(&self) -> usize {
+        self.owed_takebacks.lock().len()
     }
 
     /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
@@ -1902,6 +1985,7 @@ impl ContentStore {
     /// serialized). A marker whose pack the manifest does not name (an upload that finished after the manifest was serialized, a
     /// compaction's pack) stays for the publish that does. A marker that cannot be removed now goes back for the next publish.
     pub async fn end_publish(&self, mut ticket: PublishTicket, named: &[(u32, u64)]) {
+        self.settle_takebacks().await;
         self.retry_stranded_markers().await;
         if ticket.keys.is_empty() {
             return;
@@ -2642,6 +2726,247 @@ mod tests {
         let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, 0).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::ManifestGone(_)), "{err}");
         assert!(store.get_manifest("vol").await.unwrap().is_none());
+    }
+
+    /// An object store whose next write or delete errors AFTER it took effect (`effect_then_err`: the S3 503 whose PUT landed) or BEFORE
+    /// (`err_before`: it did not). The error is a 503-shaped `Generic`, never a precondition refusal.
+    #[derive(Debug)]
+    struct EffectThenErr {
+        inner: InMemory,
+        effect_then_err: std::sync::atomic::AtomicU32,
+        err_before: std::sync::atomic::AtomicU32,
+        /// Reads (`get_opts`, `head`) fail while set: the re-read after an ambiguous error cannot answer.
+        reads_down: std::sync::atomic::AtomicBool,
+        /// Deletes fail (nothing applied) while set: the take-back cannot remove the key.
+        deletes_down: std::sync::atomic::AtomicBool,
+    }
+
+    impl EffectThenErr {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: InMemory::new(),
+                effect_then_err: 0.into(),
+                err_before: 0.into(),
+                reads_down: false.into(),
+                deletes_down: false.into(),
+            })
+        }
+        fn take(counter: &std::sync::atomic::AtomicU32) -> bool {
+            counter.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
+        }
+        fn s3_503() -> object_store::Error {
+            object_store::Error::Generic { store: "EffectThenErr", source: "503 SlowDown".into() }
+        }
+    }
+
+    impl std::fmt::Display for EffectThenErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "EffectThenErr")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for EffectThenErr {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
+            if Self::take(&self.err_before) {
+                return Err(Self::s3_503());
+            }
+            let r = self.inner.put_opts(l, p, o).await;
+            if r.is_ok() && Self::take(&self.effect_then_err) {
+                return Err(Self::s3_503());
+            }
+            r
+        }
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
+            if self.reads_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Self::s3_503());
+            }
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            if self.deletes_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Self::s3_503());
+            }
+            if Self::take(&self.err_before) {
+                return Err(Self::s3_503());
+            }
+            let r = self.inner.delete(l).await;
+            if r.is_ok() && Self::take(&self.effect_then_err) {
+                return Err(Self::s3_503());
+            }
+            r
+        }
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    fn arm(n: &std::sync::atomic::AtomicU32) {
+        n.store(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A create-only manifest PUT that landed and answered 503 is the writer's: it holds the store's version and can publish on it
+    /// (`manifest_publish::on_ambiguous`, red under `mut_ambiguous_not_landed`). Before the fix this returned the 503 and the object sat in the
+    /// store with no holder: a GC root nothing owned.
+    #[tokio::test]
+    async fn a_create_only_put_that_landed_and_errored_is_owned() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        arm(&raw.effect_then_err);
+        let ours = manifest_at(1, 0);
+        let seen = store.publish_manifest("vol", ours.clone(), &ManifestSeen::Absent, 0).await.expect("the landed PUT is adopted, not reported failed");
+        assert_eq!(stored(&store, "vol").await, ours);
+        assert_eq!(seen, store.head_manifest_seen("vol").await.unwrap(), "the writer holds the store's version");
+        store.publish_manifest("vol", manifest_at(2, 0), &seen, 0).await.expect("and its next publish lands on it");
+    }
+
+    /// The same for an If-Match PUT (a flush, a seize): it landed, the 503 is the lost response.
+    #[tokio::test]
+    async fn a_conditional_put_that_landed_and_errored_is_owned() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
+        arm(&raw.effect_then_err);
+        let next = manifest_at(2, 0);
+        let held = store.publish_manifest("vol", next.clone(), &seen, 0).await.expect("the landed PUT is adopted");
+        assert_eq!(stored(&store, "vol").await, next);
+        assert_eq!(held, store.head_manifest_seen("vol").await.unwrap());
+    }
+
+    /// A 503 that did NOT take effect stays an error and nothing is adopted or written (the bytes decide, not the error).
+    #[tokio::test]
+    async fn a_put_that_errored_before_it_landed_stays_an_error() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let theirs = manifest_at(1, 7);
+        let seen = store.publish_manifest("vol", theirs.clone(), &ManifestSeen::Absent, 0).await.unwrap();
+        arm(&raw.err_before);
+        let err = store.publish_manifest("vol", manifest_at(2, 0), &seen, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ObjectStore(_)), "{err}");
+        assert_eq!(stored(&store, "vol").await, theirs);
+        // Create-only: nothing there, the 503 left nothing there.
+        arm(&raw.err_before);
+        store.publish_manifest("fresh", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
+        assert!(store.get_manifest("fresh").await.unwrap().is_none());
+    }
+
+    /// A 503 whose re-read cannot answer either is surfaced, never guessed landed.
+    #[tokio::test]
+    async fn an_unreadable_store_after_a_503_surfaces_the_error() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        arm(&raw.effect_then_err);
+        raw.reads_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ObjectStore(_)), "{err}");
+        // The PUT did land: the retry reads its own bytes as a conflict and adopts them.
+        raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.expect("the retry adopts its own landed PUT");
+    }
+
+    /// A pending-publish marker whose PUT landed and answered 503 is taken back: the upload never learned the key, and a marker pins its pack for
+    /// as long as the volume holds the token.
+    #[tokio::test]
+    async fn a_marker_put_that_landed_and_errored_is_taken_back() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        arm(&raw.effect_then_err);
+        let owner = PublishOwner::new("vol", 1, 1);
+        store.stream_chunk_pack(0, 0xabc, vec![], 4096, &owner).await.err().expect("503");
+        assert!(store.list_markers(0, 0xabc).await.unwrap().is_empty(), "no marker outlives the failed upload");
+    }
+
+    /// A collector's claim whose PUT landed and answered 503 is taken back: the collector treats it as no claim and never clears it, and a
+    /// standing claim retires the key for every writer.
+    #[tokio::test]
+    async fn a_claim_put_that_landed_and_errored_is_taken_back() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        arm(&raw.effect_then_err);
+        store.claim_pack(0, 0xabc, 7).await.unwrap_err();
+        assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "no claim outlives the failed claim");
+        store.claim_pack(0, 0xabc, 7).await.expect("the retry claims");
+    }
+
+    /// A take-back whose DELETE fails too is owed, counted, and removed by the next call that reaches the store (mutant-free: asserts the
+    /// key stands while owed and is gone after the retry).
+    #[tokio::test]
+    async fn a_failed_take_back_is_owed_counted_and_removed_on_retry() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let before = take_backs_failed();
+        arm(&raw.effect_then_err);
+        raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        store.claim_pack(0, 0xabc, 7).await.unwrap_err();
+        assert!(take_backs_failed() > before, "the failed take-back is counted");
+        assert_eq!(store.owed_takebacks(), 1, "and the key is owed");
+        assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1, "it stands while the store cannot delete");
+        raw.deletes_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.settle_takebacks().await;
+        assert_eq!(store.owed_takebacks(), 0);
+        assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "the owed key is removed");
+        // The same through the next claim PUT, which settles first.
+        arm(&raw.effect_then_err);
+        raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        store.claim_pack(0, 0xdef, 7).await.unwrap_err();
+        raw.deletes_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.claim_pack(0, 0x123, 7).await.unwrap();
+        assert!(store.list_claims(0, 0xdef).await.unwrap().is_empty());
+        assert_eq!(store.owed_takebacks(), 0);
+    }
+
+    /// A snapshot manifest PUT that landed and answered 503 is reported failed (its cut's owner retry answers the same sequence), and the retry
+    /// is the idempotent one: identical bytes are an Ack, never a conflict.
+    #[tokio::test]
+    async fn a_snapshot_put_that_landed_and_errored_is_an_idempotent_retry() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        arm(&raw.effect_then_err);
+        store.put_snapshot("vol", 7, b"cut".to_vec()).await.err().expect("503");
+        let acked = store.put_snapshot("vol", 7, b"cut".to_vec()).await.expect("the retry of a landed cut acks");
+        assert!(acked.etag.is_some());
+    }
+
+    /// A definition or index PUT that landed and answered 503: the retry replaces its own version (HEAD then If-Match) and a create-only retry
+    /// is a PreconditionFailed the caller turns into the guarded save (`save_new_export`), never a lost definition.
+    #[tokio::test]
+    async fn a_json_put_that_landed_and_errored_is_retried_cleanly() {
+        let raw = EffectThenErr::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        arm(&raw.effect_then_err);
+        put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await.unwrap_err();
+        assert!(matches!(put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await, Err(ContentStoreError::PreconditionFailed(_))));
+        arm(&raw.effect_then_err);
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.unwrap_err();
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("the guarded retry replaces the version it reads");
+    }
+
+    /// A delete that took effect and answered 503 is done on the retry (404 is success), for every key a purge deletes.
+    #[tokio::test]
+    async fn a_delete_that_took_effect_and_errored_is_done_on_the_retry() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db/exports/vol");
+        store.seed_manifest("vol", manifest_at(1, 0)).await.unwrap();
+        arm(&raw.effect_then_err);
+        store.delete_manifest("db", "vol").await.unwrap_err();
+        store.delete_manifest("db", "vol").await.expect("already gone is done");
+        store.put_snapshot("vol", 7, b"s".to_vec()).await.unwrap();
+        arm(&raw.effect_then_err);
+        store.delete_snapshot("vol", 7).await.unwrap_err();
+        store.delete_snapshot("vol", 7).await.expect("already gone is done");
+        assert!(store.get_snapshot("vol", 7).await.unwrap().is_none());
     }
 
     /// A cached manifest is served only at the store's ETag (`mut_cache_serves_unchecked`).

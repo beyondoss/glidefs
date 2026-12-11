@@ -609,7 +609,7 @@ async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
 }
 
 /// An object store whose manifest PUTs can lose their reply: while `down` is set, the first conditional manifest PUT lands and answers
-/// with an error, and every later one answers with an error without landing (the connection stays down).
+/// with an error, and every later one answers with an error without landing; manifest reads fail too (the connection stays down).
 #[derive(Debug)]
 struct LostReplyStore {
     inner: InMemory,
@@ -648,6 +648,11 @@ impl object_store::ObjectStore for LostReplyStore {
         self.inner.put_multipart_opts(location, opts).await
     }
     async fn get_opts(&self, location: &object_store::path::Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        // The connection is down for reads too: the writer cannot re-read after the lost reply to learn that its PUT landed
+        // (`manifest_publish::on_ambiguous` would adopt it), so the flush fails and pass 2 meets its own landed bytes through the refusal.
+        if location.as_ref().contains("manifests/") && self.down.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic { store: "LostReplyStore", source: "connection down".into() });
+        }
         self.inner.get_opts(location, options).await
     }
     async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {

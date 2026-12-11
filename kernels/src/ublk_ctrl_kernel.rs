@@ -9,14 +9,24 @@
 //! * [`ctrl_verdict`]: a control command's result is `Done` only when non-negative. `-EBUSY` is `Retry` only for a command that may retry and
 //!   only while its wait is under budget; it is never success.
 //!
+//! * [`legacy_retry`]: a control command is asked again with the legacy opcode only when the kernel answered the ioctl-encoded opcode `-EOPNOTSUPP`
+//!   (`ublk_drv.c`'s `default: ret = -EOPNOTSUPP` for an opcode it does not know: a kernel before the ioctl encoding). Any other failure is the command's own
+//!   answer and is the result: a kernel built without `CONFIG_BLKDEV_UBLK_LEGACY_OPCODES` answers the retry `-EOPNOTSUPP`, which used to replace the real
+//!   error (`-EEXIST`, `-ENOMEM`, `-EINVAL`) of the first attempt (`UringIOError(-95)`).
+//! * [`add_id_after`]: an `ADD_DEV` that asked for a specific id and found it taken (`-EEXIST`) asks again for any id, once; an id is a hint,
+//!   never a requirement. An `ADD_DEV` that asked for any id is not asked again.
+//!
 //! Theorems (the rows' whole text, no bound on names or retries):
 //! * [`thm_a_device_is_recovered_onto_an_export_only_when_it_is_glidefs_quiesced_and_records_that_export`]
 //! * [`thm_a_scan_kills_only_an_owned_quiesced_device_and_recovers_only_a_placeable_one`]
 //! * [`thm_a_control_command_succeeds_only_on_a_non_negative_result`], with liveness [`thm_a_busy_command_under_budget_retries_and_the_wait_is_bounded`]
+//! * [`thm_only_an_unknown_opcode_is_retried_with_the_legacy_one`] (liveness: `-EOPNOTSUPP` is retried)
+//! * [`thm_a_taken_id_is_replaced_by_any_id_once`] (liveness: a taken id is replaced)
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv4_today` (the recorded export is never compared),
 //! `mut_scan_ignores_ownership` (the scan judges a device on its recorded export alone: a foreign or serving device is killed or recovered),
-//! `mut_dv10_today` (`-EBUSY` is success).
+//! `mut_dv10_today` (`-EBUSY` is success), `mut_legacy_retries_any_error` (every failure is retried with the legacy opcode),
+//! `mut_a_taken_id_is_fatal` (a taken id fails the add), `mut_any_id_failure_asks_again` (every failure asks again, forever).
 
 use vstd::prelude::*;
 
@@ -299,6 +309,104 @@ pub proof fn thm_a_busy_command_under_budget_retries_and_the_wait_is_bounded(wai
         (waited_ms as int + unit_ms as int) <= (u32::MAX as int) ==> (budget_ms as int - (waited_ms as int + unit_ms as int)) < (budget_ms as int - waited_ms as int),
         (waited_ms as int + unit_ms as int) >= budget_ms as int && (waited_ms as int + unit_ms as int) <= (u32::MAX as int)
             ==> ctrl_verdict_spec(NEG_EBUSY, (waited_ms + unit_ms) as u32, budget_ms) == Ctrl::Failed,
+{
+}
+
+// ---- the legacy opcode and the id hint ----
+
+pub const EINVAL: i32 = 22;
+pub const NEG_EINVAL: i32 = -22;
+pub const NEG_EOPNOTSUPP: i32 = -95;
+pub const EEXIST: i32 = 17;
+pub const NEG_EEXIST: i32 = -17;
+/// Ask the kernel for any free device id.
+pub const ANY_ID: i32 = -1;
+
+pub open spec fn legacy_retry_spec(res: i32) -> bool {
+    if cfg!(feature = "mut_legacy_retries_any_error") {
+        res < 0 && res != NEG_EBUSY
+    } else {
+        res == NEG_EOPNOTSUPP
+    }
+}
+
+/// `res`: the result of the command with its ioctl-encoded opcode. True: ask again with the legacy opcode.
+#[cfg(not(feature = "mut_legacy_retries_any_error"))]
+pub fn legacy_retry(res: i32) -> (r: bool)
+    ensures
+        r == legacy_retry_spec(res),
+{
+    res == NEG_EOPNOTSUPP
+}
+
+/// Mutation (today's `ctrl.rs:1522`): every failure but `-EBUSY` is asked again with the legacy opcode.
+#[cfg(feature = "mut_legacy_retries_any_error")]
+pub fn legacy_retry(res: i32) -> (r: bool)
+    ensures
+        r == legacy_retry_spec(res),
+{
+    res < 0 && res != NEG_EBUSY
+}
+
+pub proof fn thm_only_an_unknown_opcode_is_retried_with_the_legacy_one(res: i32)
+    ensures
+        // Only `-EOPNOTSUPP` is asked again: no other result (a taken id, no memory, bad parameters, a busy device, success) is replaced by the retry's.
+        legacy_retry_spec(res) ==> res == NEG_EOPNOTSUPP,
+        // Liveness partner: the kernel's answer to an opcode it does not know is asked again with the legacy one.
+        res == NEG_EOPNOTSUPP ==> legacy_retry_spec(res),
+{
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddId {
+    /// The device was added.
+    Done,
+    /// The id asked for is taken: ask again for any id.
+    AnyId,
+    /// The add failed for a reason a different id does not change.
+    Failed,
+}
+
+pub open spec fn add_id_after_spec(res: i32, asked_id: i32) -> AddId {
+    if res >= 0 {
+        AddId::Done
+    } else if cfg!(feature = "mut_a_taken_id_is_fatal") {
+        AddId::Failed
+    } else if cfg!(feature = "mut_any_id_failure_asks_again") {
+        AddId::AnyId
+    } else if res == NEG_EEXIST && asked_id >= 0 {
+        AddId::AnyId
+    } else {
+        AddId::Failed
+    }
+}
+
+/// `res`: the `ADD_DEV` result; `asked_id`: the id it asked for (`-1`: any).
+pub fn add_id_after(res: i32, asked_id: i32) -> (r: AddId)
+    ensures
+        r == add_id_after_spec(res, asked_id),
+{
+    if res >= 0 {
+        AddId::Done
+    } else if cfg!(feature = "mut_a_taken_id_is_fatal") {
+        AddId::Failed
+    } else if cfg!(feature = "mut_any_id_failure_asks_again") {
+        AddId::AnyId
+    } else if res == NEG_EEXIST && asked_id >= 0 {
+        AddId::AnyId
+    } else {
+        AddId::Failed
+    }
+}
+
+pub proof fn thm_a_taken_id_is_replaced_by_any_id_once(res: i32, asked_id: i32)
+    ensures
+        add_id_after_spec(res, asked_id) == AddId::Done <==> res >= 0,
+        // Asked again only when a specific id was taken; and the second ask (any id) is never asked again, so there is at most one retry.
+        add_id_after_spec(res, asked_id) == AddId::AnyId ==> res == NEG_EEXIST && asked_id >= 0,
+        add_id_after_spec(res, ANY_ID) != AddId::AnyId,
+        // Liveness partner: a taken specific id is replaced by any id.
+        (res == NEG_EEXIST && asked_id >= 0) ==> add_id_after_spec(res, asked_id) == AddId::AnyId,
 {
 }
 
