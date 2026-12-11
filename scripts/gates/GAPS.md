@@ -113,7 +113,7 @@ Read 12-11. Each is a `gap GFSB-2` row in `sites.tsv` because the gate's guard t
 
 | fn | guard (where it actually is) |
 |---|---|
-| `clear_own_claim` | deletes the key that ends in the pass's own token; no other pass writes or deletes it (`claim_removable`); errors returned |
+| `clear_own_claim` | reads the claim first and deletes it only when its body names the pass's token (`claim_removable(owner, token)`); no other pass writes or deletes that key; errors returned, and `reconcile_chunk_packs` counts them (`claims_undeleted`) and logs at error |
 | `delete_all_snapshots` (5 deletes) | `purge_gate` on every key, `purge_tally`/`purge_verdict` fold every failure into a `PurgeIncomplete` the retry reruns |
 | `delete_chunk_pack` | only caller is `reconcile_chunk_packs` after `gc_liveness::delete_decision == Delete`; errors returned |
 | `delete_marker` | only caller deletes what `marker_reclaimable` released; a failure is counted (`markers_undeleted`) and the pack kept |

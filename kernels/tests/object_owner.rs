@@ -26,8 +26,10 @@ fn oo4_a_purge_of_a_name_with_no_definition_sweeps_the_manifest_a_failed_create_
 }
 
 #[test]
-fn oo5_a_standing_claim_is_refused_never_taken_back() {
+fn oo5_a_claim_is_held_only_when_it_is_ours_and_taken_back_only_when_the_put_failed() {
     assert_eq!(claim_fate(ClaimPut::Created), ClaimFate::Hold);
-    assert_eq!(claim_fate(ClaimPut::Standing), ClaimFate::Refuse, "a claim that stood under this token is not ours to delete");
+    assert_eq!(claim_fate(ClaimPut::StandingOurs), ClaimFate::Hold, "our PUT landed and its retry was refused: the claim is ours");
+    assert_eq!(claim_fate(ClaimPut::StandingOther), ClaimFate::Refuse, "a claim that stood under this token is not ours to delete");
+    assert_eq!(claim_fate(ClaimPut::StandingUnread), ClaimFate::Refuse, "whose it is is unknown: refused and left, never deleted");
     assert_eq!(claim_fate(ClaimPut::Failed), ClaimFate::TakeBack, "a PUT that errored may have landed: it is retracted");
 }
