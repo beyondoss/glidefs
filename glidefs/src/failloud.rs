@@ -1,0 +1,171 @@
+//! Fail loud: an effect whose failure leaves something behind is either returned to the caller or counted here and logged.
+//!
+//! Two outcomes are legal for an operation: it happened, or it failed visibly and was cleaned up. A cleanup that itself fails is the
+//! third, illegal one when it is swallowed: the operation looks clean and an object, marker or manifest is stranded. Every such site
+//! calls [`record`], which counts the leak by [`Leak`] and logs the error, and `/metrics` exports the counts as
+//! `glidefs_failloud_total{kind}` (alert: `deploy/prometheus/glidefs-failloud.rules.yml`).
+//!
+//! [`settle`] is the decision for "an operation, then its cleanup": the cleanup's failure fails an operation that succeeded
+//! (the caller retries; every operation here is idempotent) and never replaces the error of one that already failed.
+
+use std::fmt::Display;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// What a failed effect left behind. One counter each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leak {
+    /// `manifests/bless-*-{name}`: a live GC root pinning the packs a bless uploaded.
+    ScratchManifest,
+    /// A pending-publish marker (`*.mk`) of a manifest publish: pins its pack while the holder lives.
+    PendingMarker,
+    /// An OCI blob or layer marker (`pending/`, `layer-pending/`): pins its blob or layer.
+    OciMarker,
+    /// A base's `.runspec` / `.boot-set.meta` sidecar did not land.
+    Sidecar,
+    /// A disk-cache index read failed and was served as a miss.
+    PackIndexCache,
+    /// A probe object of the storage compatibility check was not removed.
+    ProbeObject,
+}
+
+const KINDS: [(Leak, &str); 6] = [
+    (Leak::ScratchManifest, "scratch_manifest"),
+    (Leak::PendingMarker, "pending_marker"),
+    (Leak::OciMarker, "oci_marker"),
+    (Leak::Sidecar, "sidecar"),
+    (Leak::PackIndexCache, "pack_index_cache"),
+    (Leak::ProbeObject, "probe_object"),
+];
+
+static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
+
+fn slot(kind: Leak) -> usize {
+    KINDS.iter().position(|(k, _)| *k == kind).expect("every Leak is in KINDS")
+}
+
+/// Count a failed effect and log it, with what it left (`what`: a name or key).
+pub fn record(kind: Leak, what: &str, err: &dyn Display) {
+    COUNTS[slot(kind)].fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(kind = KINDS[slot(kind)].1, what, error = %err, "an effect failed and left something behind (glidefs_failloud_total)");
+}
+
+/// How many effects of this kind failed since the process started.
+pub fn count(kind: Leak) -> u64 {
+    COUNTS[slot(kind)].load(Ordering::Relaxed)
+}
+
+/// An operation's outcome, then its cleanup's: the operation's error stands; a cleanup that failed after a success fails the operation.
+pub fn settle<T, E: Display>(outcome: Result<T, E>, cleanup: Result<(), E>, kind: Leak, what: &str) -> Result<T, E> {
+    if let Err(e) = &cleanup {
+        record(kind, what, e);
+    }
+    if cfg!(feature = "mut_failloud_cleanup_swallowed") {
+        // Today: a failed cleanup is logged and the operation still reports success.
+        return outcome;
+    }
+    match (outcome, cleanup) {
+        (Ok(v), Ok(())) => Ok(v),
+        (Ok(_), Err(e)) => Err(e),
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Delete an object; one that is already gone is fine (idempotent).
+pub async fn delete_idempotent(store: &dyn object_store::ObjectStore, key: &object_store::path::Path) -> object_store::Result<()> {
+    match store.delete(key).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The Prometheus text for every counter.
+pub fn write_prometheus(out: &mut String) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "# HELP glidefs_failloud_total Effects that failed and left something behind (a marker, a manifest, a sidecar), by kind");
+    let _ = writeln!(out, "# TYPE glidefs_failloud_total counter");
+    for (kind, name) in KINDS {
+        let _ = writeln!(out, "glidefs_failloud_total{{kind=\"{name}\"}} {}", count(kind));
+    }
+}
+
+/// A store whose deletes of keys containing `needle` fail while armed: the fault every cleanup site is tested against.
+#[cfg(test)]
+pub(crate) mod test_store {
+    use object_store::path::Path;
+    use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    pub struct DeleteFailing {
+        pub inner: object_store::memory::InMemory,
+        pub needle: &'static str,
+        pub armed: AtomicBool,
+    }
+
+    impl DeleteFailing {
+        pub fn new(needle: &'static str) -> Self {
+            Self { inner: object_store::memory::InMemory::new(), needle, armed: AtomicBool::new(true) }
+        }
+        pub fn heal(&self) {
+            self.armed.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl std::fmt::Display for DeleteFailing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "DeleteFailing({})", self.needle)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for DeleteFailing {
+        async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &Path, o: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &Path) -> object_store::Result<()> {
+            if self.armed.load(Ordering::SeqCst) && l.as_ref().contains(self.needle) {
+                return Err(object_store::Error::Generic {
+                    store: "DeleteFailing",
+                    source: Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "simulated delete failure")),
+                });
+            }
+            self.inner.delete(l).await
+        }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cleanup_failure_fails_a_success_and_never_replaces_an_error() {
+        let before = count(Leak::ScratchManifest);
+        let ok: Result<u8, String> = settle(Ok(1), Ok(()), Leak::ScratchManifest, "t");
+        assert_eq!(ok, Ok(1));
+        assert_eq!(count(Leak::ScratchManifest), before);
+        let r: Result<u8, String> = settle(Ok(1), Err("cleanup".into()), Leak::ScratchManifest, "t");
+        assert_eq!(r, Err("cleanup".to_string()), "a leaked root behind a success is a failure");
+        let r: Result<u8, String> = settle(Err("op".into()), Err("cleanup".into()), Leak::ScratchManifest, "t");
+        assert_eq!(r, Err("op".to_string()), "the operation's own error stands");
+        assert_eq!(count(Leak::ScratchManifest), before + 2, "both leaks are counted");
+    }
+}

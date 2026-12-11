@@ -69,14 +69,21 @@ pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str,
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
         Some(Err(e)) => {
-            let _ = store.delete(&marker).await;
+            // The claims could not be read: the marker goes, and one that cannot is counted (it pins the blob while the publisher lives).
+            if let Err(d) = crate::failloud::delete_idempotent(store.as_ref(), &marker).await {
+                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
+            }
             return Err(e).context("read blob claims");
         }
     };
     match upload_verdict(claim, attempt, max) {
         UploadVerdict::Proceed => Ok(Hold::Held),
         verdict => {
-            let _ = store.delete(&marker).await;
+            // A claim stands: the marker must go before the retry or the failure is reported, or the blob stays pinned while this holder lives.
+            crate::failloud::delete_idempotent(store.as_ref(), &marker).await.map_err(|d| {
+                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
+                anyhow::anyhow!("could not remove the marker {marker}: {d}")
+            })?;
             if verdict == UploadVerdict::FreshId {
                 Ok(Hold::Retry)
             } else {
@@ -209,3 +216,24 @@ pub async fn scan_manifests(store: &Arc<dyn ObjectStore>, oci_base: &str) -> (Ve
 
 /// How many times a publish asks to hold a blob a collector has claimed (the collector deletes it, its claim goes, the next try finds none).
 pub const HOLD_ATTEMPTS: u32 = 5;
+
+#[cfg(test)]
+mod failloud_tests {
+    use super::*;
+    use crate::failloud::{Leak, count, test_store::DeleteFailing};
+
+    /// A claim stands, so the marker must go; a marker that cannot be removed is an error (never `Retry` over a stranded marker), counted.
+    #[tokio::test]
+    async fn a_marker_that_cannot_be_removed_under_a_claim_fails_the_hold() {
+        let fail = Arc::new(DeleteFailing::new("/pending/"));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
+        let claim = ObjectPath::from("oci/claims/abc/7");
+        store.put(&claim, PutPayload::from_static(b"")).await.unwrap();
+        let before = count(Leak::OciMarker);
+        let r = hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await;
+        assert!(r.is_err(), "a stranded marker under a claim is a failure, got {r:?}");
+        assert!(count(Leak::OciMarker) > before, "and it is counted");
+        fail.heal();
+        assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Retry, "healed: the marker goes and the hold retries");
+    }
+}

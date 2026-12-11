@@ -1630,6 +1630,8 @@ where
                 let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
                 let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
             }
+            // Effects that failed and left something behind (failloud): alert on any increase.
+            crate::failloud::write_prometheus(&mut output);
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {
                 use crate::circuit_breaker::CircuitState;

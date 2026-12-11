@@ -62,8 +62,18 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
     // Clean up any old test files from previous runs (best effort)
     let prefix_path = Path::from(db_path).child(TEST_FILE_PREFIX);
     let mut list = object_store.list(Some(&prefix_path));
-    while let Some(Ok(meta)) = list.next().await {
-        let _ = object_store.delete(&meta.location).await;
+    while let Some(listed) = list.next().await {
+        match listed {
+            Ok(meta) => {
+                if let Err(e) = crate::failloud::delete_idempotent(object_store.as_ref(), &meta.location).await {
+                    crate::failloud::record(crate::failloud::Leak::ProbeObject, meta.location.as_ref(), &e);
+                }
+            }
+            Err(e) => {
+                crate::failloud::record(crate::failloud::Leak::ProbeObject, db_path, &e);
+                break;
+            }
+        }
     }
 
     let test_id: u64 = rand::random();
@@ -77,7 +87,9 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
         .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
 
     let outcome = run_probes(object_store, &test_path, initial.e_tag).await;
-    let _ = object_store.delete(&test_path).await;
+    if let Err(e) = crate::failloud::delete_idempotent(object_store.as_ref(), &test_path).await {
+        crate::failloud::record(crate::failloud::Leak::ProbeObject, test_path.as_ref(), &e);
+    }
     match outcome {
         Step::Pass => {
             tracing::info!("Storage provider compatibility check passed");

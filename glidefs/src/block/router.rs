@@ -3227,10 +3227,10 @@ impl ExportRouter {
             // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
             return outcome;
         }
-        if let Err(e) = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await {
-            warn!(name = %name, error = %e, "bless scratch manifest not removed");
-        }
-        outcome
+        // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
+        // (`failloud::settle`); the retry removes it again (idempotent).
+        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(RouterError::ContentStore);
+        crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, name)
     }
 
     async fn run_bless_oci_task_inner(

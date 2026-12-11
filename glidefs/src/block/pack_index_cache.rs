@@ -149,7 +149,7 @@ impl PackIndexCache {
             Ok(Some(entry)) => Some(Arc::clone(&entry.value().0)),
             Ok(None) => None,
             Err(e) => {
-                tracing::warn!(pack_id, error = %e, "pack index cache error, treating as miss");
+                crate::failloud::record(crate::failloud::Leak::PackIndexCache, &format!("pack {pack_id:016x}"), &e);
                 None
             }
         }
@@ -169,7 +169,15 @@ impl PackIndexCache {
         pack_id: PackId,
         chunk_offset: u32,
     ) -> Option<(Blake3Hash, u32, u32)> {
-        let entry = self.inner.get(&pack_id).await.ok()??;
+        let entry = match self.inner.get(&pack_id).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return None,
+            Err(e) => {
+                // A disk-cache read error is served as a miss (the caller fetches the index from the store), counted so a failing disk shows.
+                crate::failloud::record(crate::failloud::Leak::PackIndexCache, &format!("pack {pack_id:016x}"), &e);
+                return None;
+            }
+        };
         let entries = &entry.value().0;
         entries
             .binary_search_by_key(&chunk_offset, |e| e.chunk_offset)
