@@ -8167,6 +8167,17 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            // The outage covers manifest reads too: a PUT that errored and cannot be re-read stays an error (`manifest_publish::on_ambiguous`
+            // adopts only what the store shows; identical bytes already in the store are the manifest the writer wanted, so a readable store
+            // would make the failed PUT a success).
+            if location.as_ref().contains("manifests/")
+                && (self.fail_manifest.load(Ordering::SeqCst) || self.manifest_puts.load(Ordering::SeqCst) >= self.fail_from.load(Ordering::SeqCst))
+            {
+                return Err(object_store::Error::Generic {
+                    store: "ManifestFailingStore",
+                    source: Box::new(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "simulated manifest outage")),
+                });
+            }
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
