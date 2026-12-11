@@ -55,8 +55,11 @@ struct Snapshot {
     ids: Vec<(String, i32)>,
 }
 
+type WriteFn = Arc<dyn Fn(&Path, &[(String, i32)]) -> std::io::Result<()> + Send + Sync>;
+
 pub(super) struct DeviceMap {
     path: Option<PathBuf>,
+    write: WriteFn,
     latest: parking_lot::Mutex<Snapshot>,
     written: watch::Sender<u64>,
     dirty: Arc<Notify>,
@@ -80,8 +83,14 @@ impl Flush {
 
 impl DeviceMap {
     pub(super) fn new(path: Option<PathBuf>) -> Arc<Self> {
+        Self::with_writer(path, Arc::new(write_file))
+    }
+
+    /// `new` with the file write replaced (tests hold a write open to see what arrives meanwhile).
+    fn with_writer(path: Option<PathBuf>, write: WriteFn) -> Arc<Self> {
         Arc::new(Self {
             path,
+            write,
             latest: parking_lot::Mutex::new(Snapshot { rev: 0, ids: Vec::new() }),
             written: watch::channel(0).0,
             dirty: Arc::new(Notify::new()),
@@ -111,7 +120,7 @@ impl DeviceMap {
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 self.writer.call_once(|| {
-                    rt.spawn(write_loop(Arc::downgrade(self), Arc::clone(&self.dirty), path));
+                    rt.spawn(write_loop(Arc::downgrade(self), Arc::clone(&self.dirty), path, Arc::clone(&self.write)));
                 });
                 self.dirty.notify_one();
                 Flush { written: Some(self.written.subscribe()), rev }
@@ -119,7 +128,7 @@ impl DeviceMap {
             // No runtime (a synchronous caller): write now, as before.
             Err(_) => {
                 let ids = self.latest.lock().ids.clone();
-                if let Err(e) = write_file(&path, &ids) {
+                if let Err(e) = (self.write)(&path, &ids) {
                     note_failure(&path, &e); // no writer task to retry: the next change rewrites the whole map
                 }
                 Flush { written: None, rev }
@@ -163,7 +172,7 @@ fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<()> {
     })
 }
 
-async fn write_loop(map: std::sync::Weak<DeviceMap>, dirty: Arc<Notify>, path: PathBuf) {
+async fn write_loop(map: std::sync::Weak<DeviceMap>, dirty: Arc<Notify>, path: PathBuf, write: WriteFn) {
     let mut wait_ms = 0;
     loop {
         dirty.notified().await;
@@ -176,8 +185,8 @@ async fn write_loop(map: std::sync::Weak<DeviceMap>, dirty: Arc<Notify>, path: P
             if !needs_write(rev, *m.written.borrow()) {
                 break;
             }
-            let p = path.clone();
-            let res = match tokio::task::spawn_blocking(move || write_file(&p, &ids)).await {
+            let (p, w) = (path.clone(), Arc::clone(&write));
+            let res = match tokio::task::spawn_blocking(move || w(&p, &ids)).await {
                 Ok(r) => r,
                 Err(e) => Err(std::io::Error::other(e)),
             };
@@ -206,48 +215,53 @@ mod tests {
         (0..n).map(|i| (format!("e{i}"), i)).collect()
     }
 
+    /// A writer that blocks inside the write until the test sends on `go`, then writes for real.
+    fn gated() -> (WriteFn, std::sync::mpsc::Sender<()>, Arc<AtomicU64>) {
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let started = Arc::new(AtomicU64::new(0));
+        let s = Arc::clone(&started);
+        let w: WriteFn = Arc::new(move |p, ids| {
+            s.fetch_add(1, Ordering::SeqCst);
+            go_rx.lock().unwrap().recv().unwrap();
+            write_file(p, ids)
+        });
+        (w, go_tx, started)
+    }
+
     /// `device_map_kernel::covered`: a flush is not resolved before the write of its change lands (red under `mut_flush_unwritten`).
-    /// The file is a FIFO with no reader, so the writer cannot finish until the test opens it.
+    /// The write is held open until the test releases it.
     #[tokio::test]
     async fn a_flush_waits_for_the_file_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
-        let map = DeviceMap::new(Some(path.clone()));
+        let (w, go, _) = gated();
+        let map = DeviceMap::with_writer(Some(path.clone()), w);
         let flush = map.record(ids(3));
         let waited = tokio::time::timeout(Duration::from_millis(300), flush.wait()).await;
         assert!(waited.is_err(), "the flush resolved before its change was written");
-        // Release the writer: the same flush, taken again, resolves once the write lands.
-        let reader = std::thread::spawn({
-            let path = path.clone();
-            move || std::fs::read_to_string(path).unwrap()
-        });
+        go.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), map.flush().wait()).await.expect("the write lands and the flush resolves");
-        let written: HashMap<String, i32> = serde_json::from_str(&reader.join().unwrap()).unwrap();
+        let written: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.len(), 3);
     }
 
     /// `device_map_kernel::needs_write`: a change recorded while a write runs is written too, and its flush resolves (red under
-    /// `mut_writer_stops_early`). The first write is held open on a FIFO while two more changes arrive.
+    /// `mut_writer_stops_early`). The first write is held open while two more changes arrive.
     #[tokio::test]
     async fn a_change_that_arrives_during_a_write_is_written_too() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
-        let map = DeviceMap::new(Some(path.clone()));
+        let (w, go, started) = gated();
+        let map = DeviceMap::with_writer(Some(path.clone()), w);
         let first = map.record(ids(1));
-        tokio::time::sleep(Duration::from_millis(200)).await; // the writer holds change 1 and blocks opening the file
+        while started.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await; // the writer holds change 1 inside its write
+        }
         let second = map.record(ids(5));
         let third = map.record(ids(7));
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn({
-            let path = path.clone();
-            move || {
-                for _ in 0..2 {
-                    let _ = tx.send(std::fs::read_to_string(&path).unwrap());
-                }
-            }
-        });
+        go.send(()).unwrap();
+        go.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             first.wait().await;
             second.wait().await;
@@ -255,9 +269,9 @@ mod tests {
         })
         .await
         .expect("every flush resolves");
-        let one: HashMap<String, i32> = serde_json::from_str(&rx.recv().unwrap()).unwrap();
-        let two: HashMap<String, i32> = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
-        assert_eq!((one.len(), two.len()), (1, 7), "the second write holds the newest snapshot");
+        let on_disk: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.len(), 7, "the second write holds the newest snapshot");
+        assert_eq!(started.load(Ordering::SeqCst), 2, "one write for the change in flight, one for everything that arrived meanwhile");
     }
 
     /// `device_map_kernel::written_after`: a write that fails marks nothing written; the writer retries and the map lands once the
