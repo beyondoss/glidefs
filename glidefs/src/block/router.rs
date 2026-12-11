@@ -677,6 +677,10 @@ pub struct ExportRouter {
     fork_stale_cache_retries: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
+    /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
+    /// find a fork child's pool; documented in ARCHITECTURE.md).
+    owed_fork_children: parking_lot::Mutex<std::collections::HashMap<String, Vec<u8>>>,
 
     /// NBD kernel device manager (Linux only).
     #[cfg(target_os = "linux")]
@@ -1005,6 +1009,7 @@ impl ExportRouter {
             ssd_utilization: Arc::new(AtomicU64::new(0f64.to_bits())),
             fork_stale_cache_retries: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "linux")]
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -1941,6 +1946,19 @@ impl ExportRouter {
     /// `sent`, a refused create-only PUT reads as `Other` (kept), and a name with no definition is held by no attach, flush or purge.
     /// (`two_creators_of_one_name_never_delete_each_others_manifest`.)
     async fn rollback_fork_child(&self, content_store: &ContentStore, name: &str, sent: &[u8], cause: RouterError) -> RouterError {
+        match self.settle_child(content_store, name, sent).await {
+            Ok(()) => cause,
+            Err(failed) => {
+                self.fork_rollback_failures.fetch_add(1, Ordering::Relaxed);
+                self.owed_fork_children.lock().insert(name.to_string(), sent.to_vec());
+                error!(export = %name, cause = %cause, rollback = %failed, "a failed fork left its child manifest in the store: it pins the packs it names until it is deleted; the next create of the name deletes it");
+                RouterError::ForkRollbackFailed { name: name.to_string(), cause: cause.to_string(), rollback: failed }
+            }
+        }
+    }
+
+    /// Read the child's name and delete it if it holds exactly `sent` (`object_owner::child_rollback`). `Err` says why it could not be settled.
+    async fn settle_child(&self, content_store: &ContentStore, name: &str, sent: &[u8]) -> Result<(), String> {
         use glidefs_kernels::object_owner::{ChildRead, Rollback, child_rollback};
         let read = match content_store.get_manifest(name).await {
             Ok(Some((bytes, _))) if bytes == sent => ChildRead::Sent,
@@ -1948,17 +1966,29 @@ impl ExportRouter {
             Ok(None) => ChildRead::Absent,
             Err(_) => ChildRead::Failed,
         };
-        let failed = match child_rollback(read) {
-            Rollback::Keep => return cause,
-            Rollback::Delete => match content_store.delete_manifest(&self.db_path, name).await {
-                Ok(()) => return cause,
-                Err(e) => format!("the delete failed: {e}"),
-            },
-            Rollback::Report => "the manifest could not be read to tell".to_string(),
-        };
-        self.fork_rollback_failures.fetch_add(1, Ordering::Relaxed);
-        error!(export = %name, cause = %cause, rollback = %failed, "a failed fork left its child manifest in the store: it pins the packs it names until it is deleted");
-        RouterError::ForkRollbackFailed { name: name.to_string(), cause: cause.to_string(), rollback: failed }
+        match child_rollback(read) {
+            Rollback::Keep => Ok(()),
+            Rollback::Delete => content_store.delete_manifest(&self.db_path, name).await.map_err(|e| format!("the delete failed: {e}")),
+            Rollback::Report => Err("the manifest could not be read to tell".to_string()),
+        }
+    }
+
+    /// A fork into `name` first settles the child an earlier failed fork of the name left owed (its rollback could not finish). A child that
+    /// still cannot be settled fails this fork with `ForkRollbackFailed` rather than being refused opaquely by the create-only PUT.
+    async fn settle_owed_child(&self, content_store: &ContentStore, name: &str) -> Result<(), RouterError> {
+        let Some(sent) = self.owed_fork_children.lock().get(name).cloned() else { return Ok(()) };
+        match self.settle_child(content_store, name, &sent).await {
+            Ok(()) => {
+                self.owed_fork_children.lock().remove(name);
+                Ok(())
+            }
+            Err(rollback) => Err(RouterError::ForkRollbackFailed { name: name.to_string(), cause: "an earlier fork of the name left its child".to_string(), rollback }),
+        }
+    }
+
+    /// Child manifests still owed a delete (`glidefs_owed_fork_children`).
+    pub fn owed_fork_children(&self) -> usize {
+        self.owed_fork_children.lock().len()
     }
 
     /// The manifest cached at `key`, with no check against the store: a fork's recheck after its child is PUT (`fork_source_verdict`)
@@ -2085,6 +2115,9 @@ impl ExportRouter {
             // A cached entry is served only while the store's object still has the ETag it was fetched at (one HEAD,
             // `manifest_publish::cache_verdict`): a re-bless replaces a base, and a purge and recreate of a name restarts its snapshot
             // sequences, so neither key names one object for ever.
+            if manifest_name != name.as_str() {
+                self.settle_owed_child(&content_store, &name).await?;
+            }
             let mut source_seen: Option<ManifestSeen> = None;
             let mut source_cache_key: Option<String> = None;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
@@ -8616,8 +8649,9 @@ mod tests {
     }
 
     /// A rollback whose delete fails is loud, not the bare cause: `ForkRollbackFailed` names both, the failure is counted, and the child
-    /// remains in the store. The retry of the same fork finds the bytes it sent (`Adopt`) and completes, and a purge of the child then leaves
-    /// the store as it was: the leak's cleanup is the retry. (Today's `let _ = delete(..)` returned `ForkSourceChanged` and said nothing.)
+    /// remains in the store and is owed. The retry of the same fork settles it first (the name holds exactly the bytes the earlier fork sent),
+    /// then creates the child afresh, and a purge of the child leaves the store as it was. (Today's `let _ = delete(..)` returned
+    /// `ForkSourceChanged` and said nothing.)
     #[tokio::test]
     async fn a_fork_rollback_that_cannot_delete_reports_it_and_the_retry_finishes_it() {
         let temp = TempDir::new().unwrap();
@@ -8636,8 +8670,10 @@ mod tests {
         assert_eq!(router.fork_rollback_failures(), 1);
         assert!(store.keys().await.contains("test/exports/src/manifests/child"), "the manifest remains, loudly");
 
-        // The cleanup: the same fork again adopts the bytes it sent, then is purged like any volume.
-        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry adopts the child it sent");
+        assert_eq!(router.owed_fork_children(), 1, "the leftover is owed, not forgotten");
+        // The cleanup: the next create of the name deletes the owed child, then the fork goes through and is purged like any volume.
+        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry settles the owed child and creates afresh");
+        assert_eq!(router.owed_fork_children(), 0);
         router.save_export(&fork_child_config()).await.unwrap();
         router.purge_export("child", 0, 0).await.unwrap();
         assert_eq!(store.keys().await, before, "nothing of the fork is left after the retry and the purge");

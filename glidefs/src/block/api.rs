@@ -1632,6 +1632,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
+                let _ = writeln!(output, "# HELP glidefs_owed_fork_children Child manifests of failed forks whose delete is owed: each pins its packs until the name is created again");
+                let _ = writeln!(output, "# TYPE glidefs_owed_fork_children gauge");
+                let _ = writeln!(output, "glidefs_owed_fork_children {}", router.owed_fork_children());
                 let _ = writeln!(output, "# HELP glidefs_owed_markers Pending-publish markers of failed uploads whose delete the store has not confirmed: each pins its pack until a later publish deletes it");
                 let _ = writeln!(output, "# TYPE glidefs_owed_markers gauge");
                 let _ = writeln!(output, "glidefs_owed_markers {}", crate::block::content_store::owed_markers());
