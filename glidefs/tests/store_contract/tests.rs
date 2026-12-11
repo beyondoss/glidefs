@@ -261,8 +261,9 @@ mod live_tests {
         .await;
         let inc = stale_incarnation_is_refused(&ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child("inc") }, 1 << 41).await;
         clean(&store, &base).await;
-        inc.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
         eprintln!("S3 Standard: {:?}", result.as_ref().map_err(|v| &v.0));
+        eprintln!("S3 Standard, stale incarnation: {inc:?}");
+        inc.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
         result.unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
     }
 

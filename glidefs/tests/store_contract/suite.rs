@@ -146,11 +146,14 @@ pub async fn stale_incarnation_is_refused(store: &dyn ContractStore, val_base: V
     let (a, b, c) = (val_base, val_base + 1, val_base + 2);
     let key = 0;
     let put = |val, cond| Op::Put { key, val, cond };
-    let Outcome::Reply(Reply::PutOk { etag: e1 }) = store.call(&put(a, Cond::Create)).await else { return Err("first create".into()) };
-    if store.call(&Op::Delete { key }).await != Outcome::Reply(Reply::Deleted) {
-        return Err("delete".into());
+    let first = store.call(&put(a, Cond::Create)).await;
+    let Outcome::Reply(Reply::PutOk { etag: e1 }) = first else { return Err(format!("first create answered {first:?}")) };
+    let del = store.call(&Op::Delete { key }).await;
+    if del != Outcome::Reply(Reply::Deleted) {
+        return Err(format!("delete answered {del:?}"));
     }
-    let Outcome::Reply(Reply::PutOk { etag: e2 }) = store.call(&put(b, Cond::Create)).await else { return Err("second create".into()) };
+    let second = store.call(&put(b, Cond::Create)).await;
+    let Outcome::Reply(Reply::PutOk { etag: e2 }) = second else { return Err(format!("second create answered {second:?}")) };
     if e1 == e2 {
         return Err(format!("the second incarnation has the first's ETag {e1}"));
     }
