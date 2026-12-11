@@ -32,6 +32,7 @@ mut_m5_today = []
 mut_m2_today = []
 # A conflict adopts another writer's version: `a_foreign_version_is_a_conflict_not_adopted`.
 mut_adopt_foreign = []
+mut_ambiguous_not_landed = []
 # A cached manifest is served without asking the store: `a_cached_manifest_is_served_only_at_the_stores_etag`.
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
@@ -314,6 +315,9 @@ mut_any_error_is_gone = []
 mut_queues_unbounded = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
+mut_legacy_retries_any_error = []
+mut_a_taken_id_is_fatal = []
+mut_any_id_failure_asks_again = []
 
 # A pack index that names the block counts as lacking it: Verus red on `backfill_kernel::needs_backfill`.
 mut_dv12_today = []

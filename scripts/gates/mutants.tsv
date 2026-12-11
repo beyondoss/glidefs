@@ -1,9 +1,12 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
 # rust `-` and verus `claimed` are tracked gaps (ref = GAPS:C2 audit row, GATES-1 = promote claimed Verus mutants to the sweep); the tracked set only shrinks. Row order = mutant name.
+mut_a_taken_id_is_fatal	y	kernels	-
 mut_absent_block_reads_local	-	-	GAPS:C2
 mut_admit_ignores_need	-	kernels	-
 mut_adopt_foreign	-	kernels	-
+mut_ambiguous_not_landed	y	kernels	-
 mut_any_error_is_gone	-	kernels	-
+mut_any_id_failure_asks_again	y	kernels	-
 mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	-	GAPS:C2
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
@@ -14,6 +17,7 @@ mut_attempts_unbounded	-	kernels	-
 mut_backoff_unbounded	-	kernels	-
 mut_backoff_uncapped	-	kernels	-
 mut_bless_drain_claimed_only	claimed	kernels	GATES-1
+mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
 mut_c2_close_owed	-	kernels	-
 mut_c2_closed_stays_stranded	-	kernels	-
@@ -90,6 +94,9 @@ mut_f2_today	claimed	glidefs:test_a_failed_checkpoint_keeps_the_flushing_file_un
 mut_f3_today	-	glidefs:test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded	-
 mut_f6_today	-	glidefs:a_wal_that_fails_to_open_is_refused	-
 mut_failed_write_marked_written	-	kernels	-
+mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
+mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
+mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
 mut_flush_unwritten	-	kernels	-
 mut_fork_no_writer_nonce	-	glidefs:two_creators_of_one_name_never_delete_each_others_manifest	-
 mut_g14_today	-	-	GAPS:C2
@@ -111,6 +118,7 @@ mut_h_succeeded_reopens	-	kernels	-
 mut_index_off_by_one	claimed	-	GAPS:C2
 mut_index_skips_listed	claimed	-	GAPS:C2
 mut_keep_omits_clock_skew	y	-	GAPS:C2
+mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
 mut_list_ignores_owner	y	kernels	-
 mut_m1_today	-	kernels	-
@@ -184,6 +192,7 @@ mut_sweep_deletes_unknown	-	kernels	-
 mut_sweep_ignores_age	-	kernels	-
 mut_sweep_ignores_manifest	claimed	kernels	GATES-1
 mut_sweep_ignores_version	-	-	GAPS:C2
+mut_takeback_forgotten	-	glidefs:a_failed_take_back_is_owed_counted_and_removed_on_retry	-
 mut_teardown_deletes_unstopped	-	kernels	-
 mut_teardown_detach_in_caller	-	-	GAPS:C2
 mut_teardown_releases_before_delete	-	kernels	-
