@@ -1280,6 +1280,9 @@ async fn reconcile_chunk_packs(
             Ok(()) => true,
             Err(e) => {
                 stats.claims_failed += 1;
+                if matches!(e, crate::block::content_store::ContentStoreError::PackClaimStanding { .. }) {
+                    stats.token_collisions += 1;
+                }
                 error!(chunk_idx, pack_id, error = %e, "failed to claim a pack");
                 false
             }
@@ -1691,6 +1694,14 @@ impl GcTestReport {
 
     pub fn dead_found(&self) -> usize {
         self.stats.dead_found
+    }
+    /// Own claims that could not be written (the pack is kept).
+    pub fn claims_failed(&self) -> usize {
+        self.stats.claims_failed
+    }
+    /// Claims refused because one already stood under the pass's token.
+    pub fn token_collisions(&self) -> usize {
+        self.stats.token_collisions
     }
     pub fn eligible_for_deletion(&self) -> usize {
         self.stats.eligible_for_deletion
@@ -3080,6 +3091,24 @@ mod tests {
         assert_eq!(claims[0].1, 99, "another collector's claim is never removed");
         let (id, _) = cs.stream_chunk_pack(0, pack, one_block_pack(9), 4096, &owner("vm1", 1)).await.unwrap();
         assert_ne!(id, pack, "the claimed key stays retired for writers");
+    }
+
+    /// A pack claim that already stands under the pass's token (two passes holding one token) is refused: the pack is kept, the collision is
+    /// counted, and the standing claim is neither overwritten nor deleted. (`mut_pack_claim_plain_put` overwrites it and deletes the pack.)
+    #[tokio::test]
+    async fn a_pack_claim_under_a_standing_token_keeps_the_pack_and_the_claim() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x4545454545454545;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        // The first pass on a store with no lease holds token 1.
+        let standing = cs.claim_path_for_test(0, pack, 1);
+        s3.put(&standing, vec![9u8].into()).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!((report.packs_deleted(), report.token_collisions(), report.claims_failed()), (0, 1, 1), "the pack is kept and the collision counted");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), "the pack stands");
+        assert_eq!(s3.get(&standing).await.unwrap().bytes().await.unwrap().as_ref(), &[9u8], "the standing claim is untouched");
     }
 
     /// Collector tokens are unique and rising, so claim keys of different collectors never collide.
