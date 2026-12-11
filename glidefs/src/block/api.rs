@@ -611,7 +611,7 @@ async fn create_or_attach_volume(
         match router.begin_unsaved(name, &pool, my_gen, my_lease).await {
             Ok(a) => Some(a),
             Err(e) => {
-                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not record the create of '{name}' before writing it: {e}"));
+                return error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("could not record the create of '{name}' before writing it: {e}"));
             }
         }
     };
@@ -4293,8 +4293,8 @@ mod tests {
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
         // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
         // snapshot's manifest after the child is PUT: the source is served from the cache with no HEAD of its own), 2 PUTs (the child
-        // manifest, the definition), 0 LISTs.
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 2, 0), "{}", store.table());
+        // manifest, the definition) plus the create's durable intent (1 PUT, deleted once the attach is whole), 0 LISTs.
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
