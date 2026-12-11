@@ -772,6 +772,8 @@ pub(crate) struct CacheInner {
     /// a directory fsync has covered. A change is durable only after a directory fsync (`durability` E-rename).
     pub(super) dir_epoch: AtomicU64,
     pub(super) dir_synced_epoch: AtomicU64,
+    /// Directory fsyncs that failed after the flushing file's unlink, for this cache (also added to the process-wide `UNLINK_DIR_SYNC_FAILURES`).
+    pub(super) unlink_dir_sync_failures: AtomicU64,
 
     /// Group commit of FLUSHes (`WriteCache::flush`, `durability::group_verdict`): the flush in progress and the outcome of the ones done.
     pub(super) flush_group: parking_lot::Mutex<glidefs_kernels::durability::GroupState>,

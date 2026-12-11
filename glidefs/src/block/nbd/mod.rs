@@ -425,8 +425,13 @@ impl NbdDeviceManager {
         // during the netlink disconnect lands on a dead socket.
         // No disconnect has reached the session yet: no drain to wait for (budget 0).
         stop_session_of(device.shutdown, device.session_handle, false).await;
-        if let Err(e) = tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
-            warn!(export = %export_name, index, error = %e, "netlink disconnect failed");
+        // A disconnect that fails for a reason other than "already gone" is an error to the caller: the device is still connected.
+        match tokio::task::spawn_blocking(move || netlink::disconnect(index)).await? {
+            Err(e) if !disconnect_means_gone(&e) => {
+                return Err(anyhow::anyhow!("crash_disconnect of '{export_name}': netlink disconnect of index {index} failed: {e}"));
+            }
+            Err(e) => info!(export = %export_name, index, error = %e, "crash_disconnect: nbd device already gone"),
+            Ok(()) => {}
         }
         // Intentionally NOT calling persist_devices() — the map still has the old index.
         Ok(())

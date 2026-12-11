@@ -1670,6 +1670,12 @@ where
                 let _ = writeln!(output, "# HELP glidefs_unlink_dir_sync_failures_total Directory fsyncs that failed after the flushing file was unlinked (every FLUSH retries it and fails until it succeeds)");
                 let _ = writeln!(output, "# TYPE glidefs_unlink_dir_sync_failures_total counter");
                 let _ = writeln!(output, "glidefs_unlink_dir_sync_failures_total {}", crate::block::write_cache::UNLINK_DIR_SYNC_FAILURES.load(std::sync::atomic::Ordering::Relaxed));
+                let _ = writeln!(output, "# HELP glidefs_profile_cgroup_failures_total Profiling cgroup limit writes, kills and removals that failed (a run without its limits, or with processes the kill did not reach)");
+                let _ = writeln!(output, "# TYPE glidefs_profile_cgroup_failures_total counter");
+                let _ = writeln!(output, "glidefs_profile_cgroup_failures_total {}", crate::oci::sandbox::cgroup::CGROUP_FAILURES.load(std::sync::atomic::Ordering::Relaxed));
+                let _ = writeln!(output, "# HELP glidefs_handoff_ctl_socket_failures_total Handoff control socket listeners that exited with an error (no handoff can be requested while it is down)");
+                let _ = writeln!(output, "# TYPE glidefs_handoff_ctl_socket_failures_total counter");
+                let _ = writeln!(output, "glidefs_handoff_ctl_socket_failures_total {}", crate::failloud::HANDOFF_CTL_FAILURES.load(std::sync::atomic::Ordering::Relaxed));
                 let _ = writeln!(output, "# HELP glidefs_bless_failures_total Background OCI blesses that failed (the next poll starts one again)");
                 let _ = writeln!(output, "# TYPE glidefs_bless_failures_total counter");
                 let _ = writeln!(output, "glidefs_bless_failures_total {}", router.bless_failures());

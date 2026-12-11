@@ -966,8 +966,7 @@ impl UblkServer {
         self.pool.capacity_snapshot()
     }
 
-    /// Returns `Ok(())` always — there's no per-device failure mode in
-    /// this path, just resource drops.
+    /// There is no per-device failure mode in this path, just resource drops; a worker thread that panicked while stopping is returned.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         let device_count = self.devices.len();
         let dev_ids: Vec<i32> = self.devices.values().map(|d| d.dev_id()).collect();
@@ -977,9 +976,8 @@ impl UblkServer {
         // cancelled by executor drop), and exits. The kernel sees each
         // worker's io_uring fd close and transitions the corresponding
         // ublk device(s) to QUIESCED via UBLK_F_USER_RECOVERY.
-        if let Err(e) = self.pool.shutdown().await {
-            tracing::warn!(error = %e, "ublk worker pool shutdown reported an error");
-        }
+        // A failed pool shutdown (a worker thread panicked) is returned once the rest of the shutdown has run: the devices are still released.
+        let pool_result = self.pool.shutdown().await;
 
         // Drop the per-device records (they hold Arc<UblkDev>; once
         // every UblkQueue's Arc clone is gone via the pool drop, this
@@ -1058,52 +1056,6 @@ impl UblkServer {
             count = device_count,
             "ublk transport shut down (kernel devices left QUIESCED for recovery)"
         );
-        Ok(())
-    }
-
-    /// **Legacy / unused**: the previous shutdown path that called
-    /// `kill_dev` on every device. Kept here to document the deadlock
-    /// hazard described above — this is what NOT to do on the daemon
-    /// hot path.
-    #[doc(hidden)]
-    #[allow(dead_code)]
-    async fn shutdown_with_kill_dev_legacy(self) -> anyhow::Result<()> {
-        // Remove persisted mapping — devices are being shut down.
-        if let Some(ref cache_dir) = self.cache_dir {
-            let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
-        }
-
-        let mut set = tokio::task::JoinSet::new();
-
-        for (name, device) in self.devices {
-            set.spawn(async move {
-                tracing::info!(export = %name, "shutting down ublk device");
-                (name, device.unregister().await)
-            });
-        }
-
-        let mut failed: Vec<String> = Vec::new();
-        while let Some(result) = set.join_next().await {
-            match result {
-                Ok((name, Err(e))) => {
-                    tracing::error!(export = %name, error = %e, "failed to unregister ublk device");
-                    failed.push(format!("{name}: {e}"));
-                }
-                Err(e) => {
-                    failed.push(format!("shutdown task failed: {e}"));
-                }
-                Ok((_, Ok(()))) => {}
-            }
-        }
-
-        if !failed.is_empty() {
-            anyhow::bail!(
-                "ublk shutdown incomplete — {} device(s) failed: {}",
-                failed.len(),
-                failed.join(", ")
-            );
-        }
-
-        Ok(())
+        pool_result.map_err(|e| anyhow::anyhow!("ublk worker pool shutdown failed: {e}"))
     }
 }
