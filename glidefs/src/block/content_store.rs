@@ -425,6 +425,8 @@ pub struct ContentStore {
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
     /// The background marker refresher is running (`ensure_refresher`).
     refresher: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes marker recoveries at a publish (`recover_marker`).
+    recovery: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Marker refreshes whose PUT failed (`glidefs_marker_refresh_failures_total`): each is tried again at the next tick.
@@ -486,6 +488,7 @@ impl ContentStore {
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             refresher: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recovery: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -2117,7 +2120,7 @@ impl ContentStore {
                 continue;
             }
             let start = std::time::Instant::now();
-            match self.recover_marker(key, *c, *p).await {
+            match self.recover_marker(key, *c, *p, age_secs).await {
                 Ok(()) => {
                     *born = start;
                     MARKERS_RECOVERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2135,7 +2138,12 @@ impl ContentStore {
 
     /// Marker down, claims listed, pack found: the order that makes committing over a possibly reaped marker safe (`gc_liveness`: a collector
     /// claims, then lists markers; a writer puts its marker, then lists claims).
-    async fn recover_marker(&self, key: &ObjectPath, chunk_idx: u32, pack_id: u64) -> Result<(), String> {
+    async fn recover_marker(&self, key: &ObjectPath, chunk_idx: u32, pack_id: u64, age_secs: u64) -> Result<(), String> {
+        // One recovery at a time per store (they are rare), and the decision is the kernel's, read again under it: a lease that is in time needs none.
+        let _one = self.recovery.lock().await;
+        if glidefs_kernels::gc_liveness::publish_in_time(age_secs) {
+            return Ok(());
+        }
         let put = self.object_store.put(key, PutPayload::from_static(b"")).await;
         self.record_s3_result(&put);
         put.map_err(|e| format!("the marker could not be re-stamped: {e}"))?;
