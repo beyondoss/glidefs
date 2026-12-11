@@ -3020,7 +3020,7 @@ mod tests {
         let router = create_test_router_with_store(&temp, store.clone()).await;
         store.fail_puts.store(true, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(keys(&store).await.is_empty(), "objects written: {:?}", keys(&store).await);
         assert!(router.unsaved_unwind_failures() >= 1);
     }
