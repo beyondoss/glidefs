@@ -413,9 +413,7 @@ impl HandoffCoordinator {
     /// causes the kernel to transition every device to QUIESCED.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub async fn take_ublk_server(&self) -> Result<(), RouterError> {
-        let mut guard = self.router.ublk_server_mutex().lock().await;
-        let old = std::mem::take(&mut *guard);
-        drop(guard);
+        let old = self.router.take_ublk_server_idle().await;
         if let Err(e) = old.shutdown().await {
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,

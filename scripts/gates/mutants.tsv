@@ -63,6 +63,7 @@ mut_d_gc_start_while_running	-	kernels	-
 mut_del_before_removed	-	kernels	-
 mut_del_mode_ignores_support	y	kernels	-
 mut_delete_ignores_marker	-	kernels	-
+mut_delete_ignores_pending	y	kernels	-
 mut_delete_ignores_snapshots	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_delete_keeps_markers	-	kernels	-
 mut_delete_one_owner	-	kernels	-
@@ -101,6 +102,7 @@ mut_f19_today	-	glidefs:test_a_crash_after_a_rotation_and_before_a_checkpoint_re
 mut_f2_today	claimed	glidefs:test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands	GATES-1
 mut_f3_today	-	glidefs:test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded	-
 mut_f6_today	-	glidefs:a_wal_that_fails_to_open_is_refused	-
+mut_failed_register_keeps_slots	y	kernels	-
 mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
@@ -158,6 +160,7 @@ mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_register_under_no_reservation	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-

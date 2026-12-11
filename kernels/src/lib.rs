@@ -49,3 +49,4 @@ pub mod write_guard;
 pub mod write_order;
 pub mod ublk_admit_kernel;
 pub mod ublk_ctrl_kernel;
+pub mod ublk_reserve_kernel;

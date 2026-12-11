@@ -3871,43 +3871,122 @@ impl ExportRouter {
                     .await
                     .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
                 let queues = self.exports.get(name).and_then(|e| e.value().ublk_queues);
-                let t_lock = Instant::now();
-                let (path, flush, lock_wait_ms, add_device_ms) = {
-                    let mut ublk = self.ublk_server.lock().await;
-                    let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
-                    let t_add = Instant::now();
-                    let path = ublk.add_device(name, handler, queues).await.map_err(|e| {
-                        match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
-                            Some(c) => RouterError::DeviceCapacity {
-                                name: name.to_string(),
-                                held: c.held,
-                                need: c.need,
-                                capacity: c.capacity,
-                            },
-                            None => RouterError::Io(std::io::Error::other(e)),
-                        }
-                    })?;
-                    (path, ublk.flush(), lock_wait_ms, t_add.elapsed().as_millis() as u64)
-                };
-                // The device map names this device before the caller is told it exists, written with the mutex dropped.
-                if let Err(e) = flush.wait().await {
-                    // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
-                    let device = self.ublk_server.lock().await.take_device(name);
-                    let mut msg = e.to_string();
-                    if let Some(device) = device
-                        && let Err(u) = crate::block::ublk::unregister_device(name, device).await
-                    {
-                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
-                        error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
-                        msg = format!("{msg}; and taking the device down failed: {u}");
-                    }
-                    return Err(RouterError::Io(std::io::Error::other(msg)));
-                }
-                info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
-                info!(export = %name, path = %path.display(), "ublk device registered");
-                Ok(())
+                // The whole add runs in its own task: a caller that gives up (a dropped request) must not strand a reservation, which a delete of
+                // the name would wait on for ever.
+                let router = Arc::clone(self);
+                let name = name.to_string();
+                tokio::spawn(async move { router.register_ublk(&name, handler, queues).await })
+                    .await
+                    .map_err(|e| RouterError::Io(std::io::Error::other(format!("ublk register task failed: {e}"))))?
             }
             _ => Ok(()), // unknown transport, no device to register
+        }
+    }
+
+    /// Add a ublk device in three steps so the slow kernel work runs outside the `ublk_server` lock (`ublk_reserve_kernel`): reserve (slots and
+    /// the name, under the lock), register (`ADD_DEV`..`START_DEV`, no lock), commit (under the lock, then the device-map flush with it dropped).
+    /// A failed register gives its reservation back under the lock and returns the error it always did.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn register_ublk(&self, name: &str, handler: Arc<BlockHandler>, queues: Option<u16>) -> Result<(), RouterError> {
+        use futures::FutureExt;
+        let t_lock = Instant::now();
+        let reservation = {
+            let mut ublk = self.ublk_server.lock().await;
+            ublk.reserve_device(name, handler, queues).await
+        }
+        .map_err(|e| match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+            Some(c) => RouterError::DeviceCapacity { name: name.to_string(), held: c.held, need: c.need, capacity: c.capacity },
+            None => RouterError::Io(std::io::Error::other(e)),
+        })?;
+        let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
+        let t_add = Instant::now();
+        // A panic in the register is a failed register: the reservation is still settled.
+        let built = match std::panic::AssertUnwindSafe(reservation.register()).catch_unwind().await {
+            Ok(built) => built,
+            Err(_) => Err(anyhow::anyhow!("ublk register panicked")),
+        };
+        let add_device_ms = t_add.elapsed().as_millis() as u64;
+        let (committed, flush) = {
+            let mut ublk = self.ublk_server.lock().await;
+            (ublk.commit_device(name, built), ublk.flush())
+        };
+        let path = match committed {
+            Ok(crate::block::ublk::Committed::Published(path)) => path,
+            Ok(crate::block::ublk::Committed::TearDown(device)) => {
+                // Nothing reserved the device any more (the server was replaced under the register): it must not stay up unnamed.
+                return Err(match crate::block::ublk::unregister_device(name, device).await {
+                    Ok(()) => RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation and was taken down"))),
+                    Err(u) => {
+                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        error!(export = %name, unregister_error = %u, "ublk device lost its reservation and could not be taken down: the device is leaked");
+                        RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation, and taking it down failed: {u}")))
+                    }
+                });
+            }
+            Err(e) => {
+                return Err(match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+                    Some(c) => RouterError::DeviceCapacity { name: name.to_string(), held: c.held, need: c.need, capacity: c.capacity },
+                    None => RouterError::Io(std::io::Error::other(e)),
+                });
+            }
+        };
+        // The device map names this device before the caller is told it exists, written with the mutex dropped.
+        if let Err(e) = flush.wait().await {
+            // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
+            let device = self.take_ublk_device(name).await;
+            let mut msg = e.to_string();
+            if let Some(device) = device
+                && let Err(u) = crate::block::ublk::unregister_device(name, device).await
+            {
+                crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
+                msg = format!("{msg}; and taking the device down failed: {u}");
+            }
+            return Err(RouterError::Io(std::io::Error::other(msg)));
+        }
+        info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
+        info!(export = %name, path = %path.display(), "ublk device registered");
+        Ok(())
+    }
+
+    /// Take the named ublk device out of the table (with the device-map flush it owes). A name whose register is running is waited for, not
+    /// skipped: when this returns, no device for the name is coming up behind it (`ublk_reserve_kernel::delete_action`).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn take_ublk_device(&self, name: &str) -> Option<crate::block::ublk::device::UblkDevice> {
+        self.take_ublk_device_flush(name).await.0
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn take_ublk_device_flush(&self, name: &str) -> (Option<crate::block::ublk::device::UblkDevice>, crate::block::ublk::Flush) {
+        use crate::block::ublk::Taken;
+        loop {
+            let mut ublk = self.ublk_server.lock().await;
+            match ublk.take_or_wait(name) {
+                Taken::Device(d) => return (Some(d), ublk.flush()),
+                Taken::Gone => return (None, ublk.flush()),
+                Taken::Wait(settled) => {
+                    // Created while the lock is held, so the commit's wake-up cannot be missed.
+                    let woken = settled.notified();
+                    drop(ublk);
+                    woken.await;
+                }
+            }
+        }
+    }
+
+    /// Swap the `UblkServer` out for a fresh one once no register is running (a register that finds its server replaced has nothing to publish
+    /// into). Waits for the commits; each one wakes it.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) async fn take_ublk_server_idle(&self) -> crate::block::ublk::UblkServer {
+        loop {
+            let mut ublk = self.ublk_server.lock().await;
+            if ublk.is_idle() {
+                return std::mem::take(&mut *ublk);
+            }
+            let settled = ublk.settled();
+            let woken = settled.notified();
+            drop(ublk);
+            woken.await;
         }
     }
 
@@ -3934,10 +4013,7 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             "ublk" => {
                 // Phase 1: take the device under the lock (microseconds).
-                let (device, flush) = {
-                    let mut ublk = self.ublk_server.lock().await;
-                    (ublk.take_device(name), ublk.flush())
-                };
+                let (device, flush) = self.take_ublk_device_flush(name).await;
                 // Nothing taken (an earlier call removed it): nothing to wait for. A device map that cannot be written must not hold a retry
                 // of a device that is already gone.
                 let Some(device) = device else {
@@ -4019,10 +4095,7 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             {
                 info!("Shutting down ublk devices...");
-                let ublk = {
-                    let mut guard = self.ublk_server.lock().await;
-                    std::mem::take(&mut *guard)
-                };
+                let ublk = self.take_ublk_server_idle().await;
                 let ublk_result = ublk.shutdown().await;
                 if let Err(e) = ublk_result {
                     error!("ublk device shutdown failed: {}", e);

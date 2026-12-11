@@ -197,6 +197,16 @@ A worker's io_uring registers a sparse fixed-file table of `MAX_FIXED_FILES` slo
 
 The file is written **off the `UblkServer` mutex** (`device_map.rs`, decisions in `glidefs_kernels::device_map_kernel`, Verus). The mutex holder only records the new map and a change number (`DeviceMap::record`: a copy, no I/O); a writer task writes the newest snapshot, one write for every change that arrived while the last one ran. A caller that must not answer before its change is on disk awaits `Flush::wait` with the mutex dropped: `register_device` (the 201 names a device the file lists) and `remove_device` (the device is gone from the file before `kill_dev`). A flush resolves only when a write of at least its change landed (`covered`), and the writer stops only when none is past the last write (`needs_write`). Before, every add and delete rewrote the whole file with `std::fs::write` under the mutex: 7.8 ms (add) and 9.5 ms (take) on average at 50 creates/s on ext4, 76% of the mutex's hold time, a create waiting p50 311 ms / p95 3.8 s for it.
 
+### Adding a device: reserve, register, commit
+
+The router's `ublk_server` mutex is held only for table work, never across the kernel's `ADD_DEV`/`START_DEV` (8-20 ms each at `nr_queues=1`, which capped creates and made `/api/stats`, list and delete queue behind them). An add runs in its own task (a dropped request cannot strand a reservation) in three steps; every decision is `glidefs_kernels::ublk_reserve_kernel` (Verus, with `ublk_admit_kernel::admit`):
+
+1. **Reserve** (`UblkServer::reserve_device`, under the mutex): the name's entry must be `Absent` (a name that has a device or a reservation is refused, never two devices for one name) and its queue slots must fit. A grant inserts a `Pending` entry whose slots count in `queues_held` at once, so the 507 `ublk_capacity` stays exact while the register runs. The only slow thing left under the lock is the probe of a QUIESCED device the previous run persisted for this name.
+2. **Register** (`Reservation::register`, no lock): `UblkDevice::register` / `recover`, on the pool and features the reservation owns.
+3. **Commit** (`UblkServer::commit_device`, under the mutex, then the device-map `Flush` awaited with it dropped): `settle` publishes a built device under its `Pending` entry (`Live`), releases the reservation of a failed register (counted: `glidefs_ublk_reservation_releases_total`; the creator gets the register's own error, e.g. the 507 or 500), and takes down a built device nothing reserves.
+
+What each operation does with a `Pending` name: a second add is refused at once; `get_device_path`, `snapshot_dev_ids` and the list read only `Live` entries, so they report nothing for it; a delete (`take_or_wait`) **waits** for the commit (`UblkServer::settled`, a `Notify` woken at every commit, created before the lock is dropped) and then takes the device or finds nothing, so a delete that returns has no device coming up behind it. Chosen over cancelling the register because a cancel would let the delete return while the device is still being built and torn down, and a retry of the same name would meet a half-gone device. The router swaps the `UblkServer` out (handoff cutover, shutdown) only when no register is running (`take_ublk_server_idle`); `UblkServer::shutdown` refuses a pool still shared.
+
 ## State Machines
 
 ### Device add lifecycle
@@ -339,6 +349,9 @@ On hardware where the kernel can't identify the backing device's node (single-so
 
 | Failure | What Actually Happens | Recovery |
 |---------|----------------------|---------|
+| A register fails after its reservation (ADD_DEV, START_DEV or AddQueue error, or a panic) | `commit_device` -> `Settle::Release`: the `Pending` entry and its slots go back under the lock (`glidefs_ublk_reservation_releases_total`); the creator gets the register's error; the failed device is rolled back by `UblkDevice::register` as before (red under `mut_failed_register_keeps_slots`) | Retry the create; nothing leaked |
+| A delete or second add meets a name whose register is running | Second add: refused at once (`already registered or being registered`). Delete: waits for the commit, then takes the device or finds nothing (red under `mut_delete_ignores_pending`) | None needed; a register that never ends holds only its own name's delete, not the server |
+| A built device finds no reservation (the server was swapped under it) | `Settle::TearDown`: the device is taken down and the create fails (red under `mut_register_under_no_reservation`); the router swaps the server only when idle, so this is a backstop | Retry the create |
 | `register_files_update` fails on AddQueue | `ready` oneshot returns `Err`; `add_device` rolls back the device | Caller retries; no leaked kernel device |
 | `QueueExecutor::spawn` at capacity | `SpawnError::AtCapacity` returned via `ready` oneshot; `add_device` aborts | Caller sees 500; operator distributes load or raises `WORKER_WAKEUP_WORDS` |
 | A task panics inside `tick()` | `catch_unwind` captures it; task is dropped; co-tenants keep running | The kernel sees no COMMIT for that tag and may eventually timeout the I/O |
