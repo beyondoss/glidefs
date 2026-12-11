@@ -719,6 +719,8 @@ pub struct ExportRouter {
     cleanup_failures: AtomicU64,
     /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
     bless_failures: AtomicU64,
+    /// Pressure flushes that outlived their budget (`glidefs_pressure_flush_timeouts_total`).
+    pressure_flush_timeouts: AtomicU64,
     /// ublk devices whose unregister failed (handed to the background teardown), by export name: the device number to ask the kernel about. A
     /// retry of the removal finds the name here and answers only once the kernel says the device is gone.
     ublk_owed: parking_lot::Mutex<HashMap<String, i32>>,
@@ -1085,6 +1087,7 @@ impl ExportRouter {
             create_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
             bless_failures: AtomicU64::new(0),
+            pressure_flush_timeouts: AtomicU64::new(0),
             ublk_owed: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
@@ -4950,6 +4953,28 @@ impl ExportRouter {
         Err(RouterError::Io(std::io::Error::other(format!("ublk device {dev_id} of '{name}' is still being torn down"))))
     }
 
+    /// A pressure flush with a budget: one that outlives it is abandoned (the next poll of the capacity monitor runs it again), counted
+    /// (`glidefs_pressure_flush_timeouts_total`) and logged. A timeout means the SSD stays full while the flush is stuck.
+    pub async fn pressure_flush_within(&self, budget: std::time::Duration) -> bool {
+        self.within_pressure_budget(budget, self.pressure_flush()).await
+    }
+
+    async fn within_pressure_budget(&self, budget: std::time::Duration, flush: impl std::future::Future<Output = ()>) -> bool {
+        let Err(_elapsed) = tokio::time::timeout(budget, flush).await else {
+            return true;
+        };
+        if !cfg!(feature = "mut_pressure_timeout_uncounted") {
+            self.pressure_flush_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        warn!(budget_secs = budget.as_secs(), "pressure flush timed out");
+        false
+    }
+
+    /// Pressure flushes that timed out (`glidefs_pressure_flush_timeouts_total`).
+    pub fn pressure_flush_timeouts(&self) -> u64 {
+        self.pressure_flush_timeouts.load(Ordering::Relaxed)
+    }
+
     /// A background bless failed: counted, and the client sees the bless start again on its next poll.
     fn fail_bless(&self) {
         self.bless_failures.fetch_add(1, Ordering::Relaxed);
@@ -5705,6 +5730,18 @@ fn bless_uuid(manifest_digest: &str) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+
+    /// `mut_pressure_timeout_uncounted`: a pressure flush that outlives its budget is counted, one that finishes is not.
+    #[tokio::test]
+    async fn a_pressure_flush_that_times_out_is_counted() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let ok = router.within_pressure_budget(std::time::Duration::from_secs(5), async {}).await;
+        assert!(ok && router.pressure_flush_timeouts() == 0);
+        let ok = router.within_pressure_budget(std::time::Duration::from_millis(20), std::future::pending()).await;
+        assert!(!ok);
+        assert_eq!(router.pressure_flush_timeouts(), 1);
+    }
     use super::*;
     use crate::block::cache::SimpleBlockCache;
     use std::sync::Arc;

@@ -911,6 +911,8 @@ Per-export Prometheus metrics exposed at `/metrics`. Latency histograms are samp
 | `glidefs_s3_put_errors_total` | Counter | S3 upload failures |
 | `glidefs_s3_get_errors_total` | Counter | S3 fetch failures |
 | `glidefs_flush_errors_total` | Counter | Failed flush cycles |
+| `glidefs_pressure_flush_timeouts_total` | Counter | Pressure flushes abandoned after their 30 s budget while the SSD was under pressure; the capacity monitor runs the next one on its next poll (`mut_pressure_timeout_uncounted`) |
+| `glidefs_unlink_dir_sync_failures_total` | Counter | Directory fsyncs that failed after the flushing file was unlinked; every FLUSH retries it and fails until it succeeds |
 | `glidefs_checkpoint_errors_total` | Counter | Local checkpoints that failed in the flush scheduler: the WAL is kept and the next cycle retries (`mut_checkpoint_failure_uncounted`) |
 | `glidefs_flush_blocks_cas_failed_total` | Counter | Blocks left dirty per flush due to concurrent writes (flush starvation indicator) |
 | `glidefs_failloud_total{kind}` | Counter | An effect failed and left something behind (`failloud.rs`): `scratch_manifest`, `pending_marker`, `oci_marker`, `sidecar`, `pack_index_cache`, `probe_object`. Alert on any increase: `deploy/prometheus/glidefs-failloud.rules.yml` |
