@@ -98,6 +98,14 @@ impl WriteCache<Active> {
         ZcPin { inner: Arc::clone(&self.inner), blocks: first..=last }
     }
 
+    /// Some block of `[offset, offset + length)` has its promote slot held (a sibling's materialization in flight, or a promoter).
+    pub fn zc_range_slot_held(&self, offset: u64, length: u64) -> bool {
+        let bs = self.inner.config.block_size as u64;
+        let first = (offset / bs) as usize;
+        let last = (((offset + length.max(1) - 1) / bs) as usize).min(self.inner.num_blocks.saturating_sub(1));
+        (first..=last).any(|idx| self.inner.promote_claim.with_presence(idx, |held| held))
+    }
+
     /// An empty claim set for one write.
     pub fn claim_set(&self) -> ClaimSet {
         ClaimSet {

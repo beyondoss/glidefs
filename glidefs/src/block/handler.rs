@@ -1680,12 +1680,17 @@ impl BlockHandler {
                     // A flush evicted a block before the pin was seen (or a stranded block has no flushing file). Drop the gate (so
                     // rotation can proceed) and re-backfill; the block is now present and pinned.
                     drop(gate);
-                    {
-                        let bs = self.cache.block_size() as u64;
-                        let states: Vec<String> = (offset / bs..=(offset + length.max(1) - 1) / bs).map(|b| format!("{b}:{:?}", self.cache.block_state(b as usize))).collect();
-                        tracing::error!(offset, length, attempt, ?states, "DIAG ZC write: promote refused (BlockEvicted)");
+                    tracing::debug!(offset, length, attempt, "ZC write: promote refused in backfill→gate gap; re-backfilling");
+                    // Give back our CLEANs (they invalidate a sibling's materialization token, but the slot stays held), then wait the slot out:
+                    // a refusal over a held slot is the sibling's fetch in flight, not an eviction, and retrying before it ends is refused again.
+                    drop(claims);
+                    loop {
+                        use backfill_kernel::{slot_wait, Wait};
+                        match slot_wait(self.cache.zc_range_slot_held(offset, length)) {
+                            Wait::Proceed => break,
+                            Wait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
+                        }
                     }
-                    tracing::debug!(offset, length, attempt, "ZC write: block evicted in backfill→gate gap; re-backfilling");
                     evicted += 1;
                     if zc_evicted_next(evicted, blocks) == Next::GiveUp {
                         self.metrics.record_zc_prepare_gave_up();

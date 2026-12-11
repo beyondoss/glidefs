@@ -237,6 +237,32 @@ pub fn clean_wait(is_clean: bool) -> (r: Wait)
     if is_clean && !expired() { Wait::Again } else { Wait::Proceed }
 }
 
+pub open spec fn slot_wait_spec(held: bool) -> Wait {
+    if held { Wait::Again } else { Wait::Proceed }
+}
+
+/// A zero-copy write whose promote was refused (`BlockEvicted`) looks again only once no block of its range has its promote slot held: a held slot
+/// is a sibling's materialization in flight (the refusal is its, not an eviction's), and a retry before it ends is refused again, so the retries
+/// would be spent in microseconds against a fetch that takes milliseconds (`fio_verify_random_cold_wake`: two refusals 9 us apart, then EIO).
+#[cfg(not(feature = "mut_zc3_slot_wait_proceeds"))]
+pub fn slot_wait(held: bool) -> (r: Wait)
+    ensures
+        r == slot_wait_spec(held),
+        r is Again <==> held,
+{
+    if held { Wait::Again } else { Wait::Proceed }
+}
+
+/// Mutation: the retry goes on whatever holds the slot (the hot spin).
+#[cfg(feature = "mut_zc3_slot_wait_proceeds")]
+pub fn slot_wait(held: bool) -> (r: Wait)
+    ensures
+        r == slot_wait_spec(held),
+        r is Again <==> held,
+{
+    Wait::Proceed
+}
+
 pub proof fn thm_a_write_never_proceeds_past_a_clean_block(is_clean: bool)
     ensures
         clean_wait_spec(is_clean) == Wait::Proceed <==> !is_clean,
