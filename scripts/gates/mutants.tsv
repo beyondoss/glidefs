@@ -6,7 +6,9 @@ mut_admit_ignores_need	-	kernels	-
 mut_adopt_foreign	-	kernels	-
 mut_ambiguous_not_landed	y	kernels	-
 mut_any_error_is_gone	-	kernels	-
+mut_any_error_is_unsupported	y	kernels	-
 mut_any_id_failure_asks_again	y	kernels	-
+mut_async_delete_counts_as_deleted	y	kernels	-
 mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	-	GAPS:C2
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
@@ -57,6 +59,7 @@ mut_d_gc_end_keeps_running	-	kernels	-
 mut_d_gc_running_covers	-	kernels	-
 mut_d_gc_start_while_running	-	kernels	-
 mut_del_before_removed	-	kernels	-
+mut_del_mode_ignores_support	y	kernels	-
 mut_delete_ignores_marker	-	kernels	-
 mut_delete_ignores_snapshots	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_delete_keeps_markers	-	-	GAPS:C2
@@ -176,6 +179,7 @@ mut_purge_prefix_refuses_all	claimed	-	GAPS:C2
 mut_purge_prefix_unchecked	claimed	-	GAPS:C2
 mut_purge_refuses_clean	claimed	-	GAPS:C2
 mut_queues_unbounded	-	kernels	-
+mut_reissue_delete_on_retry	y	kernels	-
 mut_release_ignores_token	claimed	kernels	GATES-1
 mut_report_refuses_an_indexed_cut	claimed	-	GAPS:C2
 mut_report_without_index	claimed	glidefs:test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source	GATES-1
@@ -201,6 +205,7 @@ mut_sweep_ignores_age	-	kernels	-
 mut_sweep_ignores_manifest	claimed	kernels	GATES-1
 mut_sweep_ignores_version	-	-	GAPS:C2
 mut_takeback_forgotten	-	glidefs:a_failed_take_back_is_owed_counted_and_removed_on_retry	-
+mut_teardown_closes_before_delete	y	kernels	-
 mut_teardown_deletes_unstopped	-	kernels	-
 mut_teardown_detach_in_caller	-	-	GAPS:C2
 mut_teardown_releases_before_delete	-	kernels	-

@@ -212,6 +212,50 @@ fn ua6_only_a_missing_device_counts_as_deleted() {
 }
 
 #[test]
+fn ua8_the_delete_mode_follows_the_kernel_and_the_handle_outlives_only_an_async_delete() {
+    use glidefs_kernels::ublk_admit_kernel::{close_before_delete, del_mode, DelMode};
+    assert_eq!(del_mode(true), DelMode::Async);
+    assert_eq!(del_mode(false), DelMode::Sync, "a kernel without DEL_DEV_ASYNC is asked with DEL_DEV, never the opcode it does not know");
+    assert!(!close_before_delete(DelMode::Async), "the handle stays open across the asynchronous delete: the release runs in our close, outside ublk_ctl_mutex");
+    assert!(close_before_delete(DelMode::Sync), "the synchronous delete waits for the last handle");
+}
+
+#[test]
+fn ua9_only_an_unknown_opcode_falls_back_to_the_synchronous_delete() {
+    use glidefs_kernels::ublk_admit_kernel::{del_verdict, DelMode, DelVerdict};
+    assert_eq!(del_verdict(DelMode::Async, -95), DelVerdict::Unsupported);
+    assert_eq!(del_verdict(DelMode::Sync, -95), DelVerdict::Failed, "the synchronous delete has no fallback");
+    for res in [-16, -5, -22, -1, -12] {
+        assert_eq!(del_verdict(DelMode::Async, res), DelVerdict::Failed, "{res} is the command's own failure, retried, not a fallback");
+        assert_eq!(del_verdict(DelMode::Sync, res), DelVerdict::Failed);
+    }
+    for mode in [DelMode::Async, DelMode::Sync] {
+        assert_eq!(del_verdict(mode, 0), DelVerdict::Issued);
+        assert_eq!(del_verdict(mode, -19), DelVerdict::Issued, "-ENODEV: the device does not exist, the delete is done");
+        assert_eq!(del_verdict(mode, -2), DelVerdict::Issued);
+    }
+}
+
+#[test]
+fn ua10_an_async_delete_is_done_only_once_the_kernel_released_the_device() {
+    use glidefs_kernels::ublk_admit_kernel::{deleted, DelMode};
+    assert!(!deleted(DelMode::Async, false), "issued is not deleted: the slots and the number stay held");
+    assert!(deleted(DelMode::Async, true));
+    assert!(deleted(DelMode::Sync, false), "the synchronous delete returns after the release");
+    assert!(deleted(DelMode::Sync, true));
+}
+
+#[test]
+fn ua11_a_delete_the_kernel_took_is_never_issued_again() {
+    use glidefs_kernels::ublk_admit_kernel::{del_verdict, issue_delete, DelMode, DelVerdict};
+    assert!(issue_delete(false), "no delete taken yet: send it");
+    assert!(!issue_delete(true), "taken: a retry only polls for the release (the number may already be another device's)");
+    for mode in [DelMode::Async, DelMode::Sync] {
+        assert_eq!(del_verdict(mode, -4), DelVerdict::Interrupted, "-EINTR: the kernel may have removed the device");
+    }
+}
+
+#[test]
 fn ua7_a_ublk_queues_request_is_valid_from_one_to_the_cap() {
     use glidefs_kernels::ublk_admit_kernel::{queues_request_ok, MAX_DEVICE_QUEUES};
     assert_eq!(MAX_DEVICE_QUEUES, 4);
