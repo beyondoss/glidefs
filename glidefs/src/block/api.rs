@@ -7,7 +7,7 @@
 use crate::block::metrics::prometheus_header;
 use glidefs_kernels::attach_kernel;
 use crate::block::registry::FromRef;
-use crate::block::router::{ExportInfo, ExportRouter, RouterError};
+use crate::block::router::{ExportInfo, ExportRouter, RouterError, UnsavedAttempt};
 use crate::block::write_cache::CacheError;
 use crate::config::{ExportConfig, ExportKind};
 use crate::task;
@@ -603,6 +603,18 @@ async fn create_or_attach_volume(
 
     let t_handler = Instant::now();
     let t_create = Instant::now();
+    // A new volume's intent is durable BEFORE the create writes anything to the store (`begin_unsaved`); a refused intent refuses the create.
+    let mut attempt = if defined {
+        None
+    } else {
+        let pool = config.s3_prefix.clone().unwrap_or_else(|| name.to_string());
+        match router.begin_unsaved(name, &pool, my_gen, my_lease).await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("could not record the create of '{name}' before writing it: {e}"));
+            }
+        }
+    };
     let create_result = router
         .create_export(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq)
         .await;
@@ -613,7 +625,10 @@ async fn create_or_attach_volume(
             // From here the export is in the map without its definition or its device: if the client goes away (this future is dropped)
             // before the attach is whole, the guard asks `attach_kernel::attach_fate` and unwinds it.
             let needs_device = cfg!(target_os = "linux") && transport == "ublk";
-            let mut attach = AttachGuard::new(router, name, &transport, needs_device, (!defined).then_some((my_gen, my_lease)));
+            if let Some(a) = &attempt {
+                router.stamp_writer(name, a);
+            }
+            let mut attach = AttachGuard::new(router, name, &transport, needs_device, attempt.take());
             // Attach-time fence + seize, BEFORE persisting the index, registering
             // the device, or serving any I/O. A rejected attach has uploaded zero
             // data packs, so there is nothing to orphan — this is what prevents
@@ -623,7 +638,7 @@ async fn create_or_attach_volume(
                 Ok(crate::block::fence::Fence::Grant) => {}
                 Ok(crate::block::fence::Fence::Reject) => {
                     attach.finish();
-                    unwind_unsaved(router, name, &transport, defined, (my_gen, my_lease)).await;
+                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
                     return error_response(
                         StatusCode::CONFLICT,
                         &format!(
@@ -634,7 +649,7 @@ async fn create_or_attach_volume(
                 }
                 Err(e) => {
                     attach.finish();
-                    unwind_unsaved(router, name, &transport, defined, (my_gen, my_lease)).await;
+                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &format!("attach fence failed for '{name}': {e}"),
@@ -685,7 +700,7 @@ async fn create_or_attach_volume(
             // is not a failure.
             if attach_kernel::attach_fate(needs_device, attach.registered, attach.saved) == attach_kernel::Fate::Unwind {
                 attach.finish();
-                unwind_unsaved(router, name, &transport, defined, (my_gen, my_lease)).await;
+                unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
                 if let Err(e) = save_result {
                     return error_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -707,6 +722,10 @@ async fn create_or_attach_volume(
             #[cfg(target_os = "linux")]
             if let Err(e) = register_result {
                 warn!(export = %name, error = %e, "device registration failed");
+            }
+            // The definition is saved: the intent is done (a failure to drop it is left to the sweep, which finds the definition).
+            if let Some(a) = &attach.attempt {
+                router.settle_unsaved(a).await;
             }
             attach.finish();
             let _ = transport;
@@ -750,8 +769,8 @@ async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: 
 /// Unwind a failed attach (`unwind_failed_create`): a volume this create made (no definition before it: `defined` false) also loses the store
 /// state the create wrote, decided by `attach_kernel::unwind_purge`; a re-attach of a defined volume only leaves the map. A failed purge is
 /// counted and its durable intent stays for the sweep.
-async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, defined: bool, token: (u64, u64)) {
-    if let Err(e) = router.unwind_failed_create(name, transport, defined, token.0, token.1).await {
+async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) {
+    if let Err(e) = router.unwind_failed_create(name, transport, attempt).await {
         error!(export = %name, error = %e, "unwind of a failed create left its store state to the sweep");
     }
 }
@@ -765,8 +784,9 @@ struct AttachGuard {
     name: String,
     transport: String,
     needs_device: bool,
-    /// The caller's fence token, when the volume was new (no definition before this create): its unwind deletes what the create wrote.
-    new_volume: Option<(u64, u64)>,
+    /// The attempt, when the volume was new (no definition before this create): its unwind deletes what the create wrote, and its intent is
+    /// already durable, so a drop whose spawned unwind never runs leaves an intent the sweep decides.
+    attempt: Option<UnsavedAttempt>,
     registered: bool,
     saved: bool,
     /// `register_device` is in flight (set before the join, cleared after it): true at a drop means the registration was cut off.
@@ -775,13 +795,13 @@ struct AttachGuard {
 }
 
 impl AttachGuard {
-    fn new(router: &Arc<ExportRouter>, name: &str, transport: &str, needs_device: bool, new_volume: Option<(u64, u64)>) -> Self {
+    fn new(router: &Arc<ExportRouter>, name: &str, transport: &str, needs_device: bool, attempt: Option<UnsavedAttempt>) -> Self {
         Self {
             router: Arc::clone(router),
             name: name.to_string(),
             transport: transport.to_string(),
             needs_device,
-            new_volume,
+            attempt,
             registered: false,
             saved: false,
             registering: false,
@@ -805,18 +825,15 @@ impl Drop for AttachGuard {
         }
         warn!(export = %self.name, "attach interrupted before it was whole; tearing the export down");
         let router = Arc::clone(&self.router);
-        let (name, transport, new_volume) = (std::mem::take(&mut self.name), std::mem::take(&mut self.transport), self.new_volume);
+        let (name, transport, attempt) = (std::mem::take(&mut self.name), std::mem::take(&mut self.transport), self.attempt.take());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                match new_volume {
-                    Some((g, l)) => unwind_unsaved(&router, &name, &transport, false, (g, l)).await,
-                    None => router.cleanup_failed_create(&name, &transport).await,
-                }
-            });
+            // The attempt moves into the task: it stays live (the sweep leaves its intent) until the unwind has run.
+            handle.spawn(async move { unwind_unsaved(&router, &name, &transport, attempt.as_ref()).await });
         } else {
-            // No runtime to run the unwind on: the export stays in the map until restart. Never silent.
-            router.count_skipped_unwind();
-            error!(export = %self.name, "attach interrupted with no runtime to unwind it on");
+            // No runtime to run the unwind on: the export stays in the map until restart. Never silent. The attempt's intent is already durable;
+            // it leaves the live set as `attempt` drops here, and the sweep (or the next start's) decides it.
+            router.count_skipped_unwind(&name);
+            error!(export = %name, "attach interrupted with no runtime to unwind it on: its intent is left to the sweep");
         }
     }
 }
@@ -2868,7 +2885,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let left = keys(&store).await;
         assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "the failed purge left the manifest: {left:?}");
-        assert!(left.iter().any(|k| k.ends_with("/index/unsaved/vol1.json")), "and its intent: {left:?}");
+        assert!(left.iter().any(|k| k.contains("/index/unsaved/vol1.")), "and its intent: {left:?}");
         assert!(router.unsaved_unwind_failures() >= 1, "the failure is counted");
 
         assert_eq!(router.sweep_unsaved().await, 0);
@@ -2876,14 +2893,8 @@ mod tests {
         assert_eq!(router.unsaved_unwind_pending(), 0);
     }
 
-    /// `defined` is read before the attach: a definition saved for the name by the time of the purge (another node's equal-token save) is not
-    /// purged. The unwind re-reads it (`attach_kernel::unwind_purge`).
-    #[tokio::test]
-    async fn an_unwind_never_purges_a_volume_defined_since_the_attach_began() {
-        let temp = TempDir::new().unwrap();
-        let store = Arc::new(PutFailingStore::new());
-        let router = create_test_router_with_store(&temp, store.clone()).await;
-        let config = crate::config::ExportConfig {
+    fn blank_config() -> crate::config::ExportConfig {
+        crate::config::ExportConfig {
             name: "vol1".to_string(),
             size_gb: 0.01,
             s3_prefix: None,
@@ -2895,17 +2906,89 @@ mod tests {
             source: None,
             kind: None,
             ublk_queues: None,
-        };
-        router.create_export(config.clone(), false, None, None).await.unwrap();
-        assert_eq!(router.enforce_attach_fence("vol1", 1, 1).await.unwrap(), crate::block::fence::Fence::Grant);
-        // Another writer saves the definition under the same token, after `defined` was read as false.
-        router.save_export(&config).await.unwrap();
+        }
+    }
 
-        router.unwind_failed_create("vol1", "nbd", false, 1, 1).await.unwrap();
+    /// An attempt as the handler runs it: intent, create, stamp, seize. Its manifest carries its nonce.
+    async fn attempt_through_seize(router: &Arc<ExportRouter>) -> crate::block::router::UnsavedAttempt {
+        let a = router.begin_unsaved("vol1", "vol1", 1, 1).await.unwrap();
+        router.create_export(blank_config(), false, None, None).await.unwrap();
+        router.stamp_writer("vol1", &a);
+        assert_eq!(router.enforce_attach_fence("vol1", 1, 1).await.unwrap(), crate::block::fence::Fence::Grant);
+        a
+    }
+
+    /// `defined` is read before the attach: a definition saved for the name by the time of the purge (another node's equal-token save) is not
+    /// purged. The unwind re-reads it (`attach_kernel::unwind_purge`).
+    #[tokio::test]
+    async fn an_unwind_never_purges_a_volume_defined_since_the_attach_began() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let a = attempt_through_seize(&router).await;
+        // Another writer saves the definition under the same token, after `defined` was read as false.
+        router.save_export(&blank_config()).await.unwrap();
+
+        router.unwind_failed_create("vol1", "nbd", Some(&a)).await.unwrap();
         let left = keys(&store).await;
         assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "a defined volume's manifest was purged: {left:?}");
         assert!(left.iter().any(|k| k.ends_with("/vol1/export.json")), "its definition was purged: {left:?}");
-        assert!(!left.iter().any(|k| k.contains("/index/unsaved/")), "the intent stays: {left:?}");
+        assert!(!left.iter().any(|k| k.contains("/index/unsaved/")), "a decided intent stays: {left:?}");
+    }
+
+    /// The reviewer's race: attempt A's intent is left (a lost unwind), and a same-token attempt B has since written the manifest. The sweep
+    /// decides A's intent against the manifest it reads: it carries B's nonce, so nothing of B's is deleted and A's intent goes. Red under
+    /// `mut_unwind_ignores_identity` (an equal token is admitted, and the sweep purges B's live volume).
+    #[tokio::test]
+    async fn a_sweep_never_purges_a_live_same_token_attach() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        // A: only its intent exists (its unwind never ran; no owed mark, as a crash leaves none).
+        let a = router.begin_unsaved("vol1", "vol1", 1, 1).await.unwrap();
+        drop(a);
+        // B: a live attempt, its manifest PUT by the seize.
+        let _b = attempt_through_seize(&router).await;
+        assert_eq!(keys(&store).await.iter().filter(|k| k.contains("/index/unsaved/")).count(), 2);
+
+        router.sweep_unsaved().await;
+        let left = keys(&store).await;
+        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "B's live manifest was purged: {left:?}");
+        assert_eq!(left.iter().filter(|k| k.contains("/index/unsaved/")).count(), 1, "A's intent is decided, B's is live: {left:?}");
+    }
+
+    /// A same-name create settles what an earlier attempt left undecided before it writes: the leftover manifest is deleted under the claim,
+    /// and when it cannot be decided the create is refused (nothing is written over it).
+    #[tokio::test]
+    async fn a_create_settles_the_leftover_of_an_earlier_attempt_first() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let a = attempt_through_seize(&router).await;
+        store.fail_manifest_deletes.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(router.unwind_failed_create("vol1", "nbd", Some(&a)).await.is_err(), "the purge failed");
+        drop(a);
+        // B is refused while A's leftover cannot be deleted (its second delete fails).
+        assert!(router.begin_unsaved("vol1", "vol1", 1, 1).await.is_err());
+        assert!(keys(&store).await.iter().any(|k| k.ends_with("/manifests/vol1")));
+        // The store answers: B settles A's, then writes its own.
+        let _b = attempt_through_seize(&router).await;
+        let left = keys(&store).await;
+        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "B's manifest: {left:?}");
+        assert_eq!(left.iter().filter(|k| k.contains("/index/unsaved/")).count(), 1, "only B's intent: {left:?}");
+    }
+
+    /// A refused intent PUT refuses the create: nothing is written to the store without a record that can undo it.
+    #[tokio::test]
+    async fn a_create_whose_intent_cannot_be_written_writes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        store.fail_puts.store(true, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(keys(&store).await.is_empty(), "objects written: {:?}", keys(&store).await);
+        assert!(router.unsaved_unwind_failures() >= 1);
     }
 
     /// The mapping a full ublk server takes to the wire: 507 `ublk_capacity`, and any other

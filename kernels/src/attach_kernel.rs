@@ -134,13 +134,27 @@ pub proof fn thm_an_unwind_deletes_only_what_the_attach_made(defined_before: boo
 {
 }
 
-/// Liveness partner: a new volume that is still undefined and admitted is always deleted (the leak cannot stay for want of a decision), and
-/// an unreadable fact is retried while the volume is new.
-pub proof fn lemma_an_unwind_of_a_new_unsaved_volume_deletes(defined_now: Know, admitted: Know)
+/// What one decision leaves of the number of undecided intents (`pending`): a `Delete` or a `Keep` settles its intent, a `Retry` leaves it.
+pub open spec fn pending_after(pending: nat, p: Purge) -> nat {
+    match p {
+        Purge::Retry => pending,
+        _ => if pending > 0 { (pending - 1) as nat } else { 0 },
+    }
+}
+
+/// Liveness partner, a ranking under FA-unsaved-sweep (the sweep timer fires infinitely often, and every store read and delete eventually
+/// answers): once the sweep reads a fact it could not read, the verdict for an undefined volume is `Delete` or `Keep`, never `Retry`, and each
+/// such decision lowers the number of undecided intents (`pending`), so under the axiom every intent is decided. A new volume that is still
+/// undefined and admitted is always deleted; an unreadable fact is retried while the volume is new.
+pub proof fn lemma_an_unwind_of_a_new_unsaved_volume_deletes(defined_now: Know, admitted: Know, pending: nat)
+    requires
+        pending > 0,
     ensures
         unwind_purge_spec(false, Know::No, Know::Yes) == Purge::Delete,
         (defined_now == Know::Unknown && admitted != Know::No) ==> unwind_purge_spec(false, defined_now, admitted) == Purge::Retry,
         (defined_now == Know::No && admitted == Know::Unknown) ==> unwind_purge_spec(false, defined_now, admitted) == Purge::Retry,
+        (defined_now != Know::Unknown && admitted != Know::Unknown) ==> unwind_purge_spec(false, defined_now, admitted) != Purge::Retry,
+        (defined_now != Know::Unknown && admitted != Know::Unknown) ==> pending_after(pending, unwind_purge_spec(false, defined_now, admitted)) < pending,
 {
 }
 

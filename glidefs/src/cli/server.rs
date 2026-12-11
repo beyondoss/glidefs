@@ -259,13 +259,16 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         });
     }
 
-    // A failed create's store state whose unwind failed or never ran is found by its intent and deleted (`sweep_unsaved`), at start and on a timer.
+    // A failed create's store state whose unwind failed or never ran is found by its intent and deleted (`sweep_unsaved`): once before this node
+    // serves (an intent of a previous run cannot be a running attempt), then on a timer (FA-unsaved-sweep: the timer fires infinitely often and
+    // the store answers infinitely often).
+    router.sweep_unsaved().await;
     {
         let router = Arc::clone(&router);
         tokio::spawn(async move {
             loop {
-                router.sweep_unsaved().await;
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                router.sweep_unsaved().await;
             }
         });
     }
