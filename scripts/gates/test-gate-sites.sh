@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# test-gate-sites.sh: gate-sites.py on a fixture repo. Green: one guarded effect, one ok failloud, one tracked gap. Red: a new
+# unguarded effect, a new swallowed error, a new give-up bound, a gap row added vs base, a stale row, an ok row with no reason.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); t=${TMPDIR:-$HOME/.cache/tmp}; mkdir -p "$t"; d=$(mktemp -d "$t/sitesgate.XXXXXX"); trap 'rm -rf "$d"' EXIT
+cd "$d"; git init -q; git config user.email t@t; git config user.name t
+mkdir -p kernels/src glidefs/src scripts/gates
+echo 'pub fn verdict() {}' > kernels/src/purge_gate.rs; echo 'pub mod purge_gate;' > kernels/src/lib.rs
+cat > glidefs/src/a.rs <<'RS'
+fn guarded(s: &S) { let g = s.lock(); let v = purge_gate::verdict(); s.object_store.delete(&p).await?; }
+fn quiet(tx: &T) { let _ = tx.send(1).await; }
+fn tracked(s: &S) { let _ = s.object_store.delete(&m).await; }
+#[cfg(test)]
+mod tests { fn t(s: &S) { let _ = s.object_store.delete(&m).await; } }
+RS
+rows=scripts/gates/sites.tsv
+printf 'failloud\tglidefs/src/a.rs\tquiet\tlet_discard\t1\tok\t-\tchannel closed means the peer is gone, nobody to tell\n' > $rows
+printf 'failloud\tglidefs/src/a.rs\ttracked\tlet_discard\t1\tgap\tGAPS:D3\tknown audit row\n' >> $rows
+printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tGAPS:A1\tknown audit row\n' >> $rows
+touch scripts/gates/gate-sites.py   # the base has the gate (else the run is a bootstrap)
+git add -A; git commit -qm base
+g() { python3 "$here/gate-sites.py" "$d" HEAD; }
+out=$(g); echo "$out" | grep -q 'effect 2 sites (1 guarded, 0 ok, 1 gap, 0 new)' && echo "$out" | grep -q 'gate-sites OK' || { echo "FAIL: fixture not green"; echo "$out"; exit 1; }
+red() { if out=$(g); then echo "FAIL: $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; git checkout -q -- . ; git reset -q; git clean -fdq; }
+echo 'fn fresh(p: &str) { std::fs::remove_dir_all(p).unwrap(); }' >> glidefs/src/a.rs; red "new effect site" 'NEW-SITE .*effect/fs_remove'
+echo 'fn swallow(s: &S) { s.object_store.head(&p).await.is_ok() }' >> glidefs/src/a.rs; red "new is_ok bool on a store effect" 'NEW-SITE .*failloud/is_ok_bool'
+echo 'fn retry(s: &S) { for _ in 0..3 { s.try_it(); } }' >> glidefs/src/a.rs; red "new inline give-up bound" 'NEW-SITE .*bound/for_bound'
+echo 'fn kbound(s: &S) { for _ in 0..purge_gate::MAX { s.try_it(); } }' >> glidefs/src/a.rs
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a kernel-owned bound must be green"; exit 1; }; echo "green ok: kernel-owned bound"; git checkout -q -- .
+echo 'fn extra(s: &S) { let _ = s.object_store.put(&p, b).await; }' >> glidefs/src/a.rs
+printf 'failloud\tglidefs/src/a.rs\textra\tlet_discard\t1\tgap\tUNREVIEWED\tnew\n' >> $rows; printf 'effect\tglidefs/src/a.rs\textra\tstore_put\t1\tgap\tUNREVIEWED\tnew\n' >> $rows
+red "gap rows added vs base" GAP-GREW
+printf 'effect\tglidefs/src/a.rs\tgone\tstore_delete\t1\tgap\tGAPS:A1\tx\n' >> $rows; red "stale row" STALE-ROW
+printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tsoon\tx\n' > $rows; red "gap without a tracker row" BAD-GAP-REF
+sed -i 's/channel closed means the peer is gone, nobody to tell/fine/' $rows; red "ok row without a reason" BAD-OK-WHY
+sed -i '/tracked/d' $rows; red "known gap row deleted while the site stays" NEW-SITE
+printf 'failloud\tglidefs/src/a.rs\tquiet\tlet_discard\t1\tok\t-\tchannel closed means the peer is gone, nobody to tell\n' > $rows
+printf 'failloud\tglidefs/src/a.rs\ttracked\tlet_discard\t1\tok\t-\tvisible: metric probe_delete_failed counts it; the next probe overwrites\n' >> $rows
+printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tGAPS:A1\tknown audit row\n' >> $rows
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a failloud gap flipped to ok WITH a visible: reason must be green"; exit 1; }; echo "green ok: failloud gap moved to ok with a visible outcome"
+sed -i 's/visible: metric probe_delete_failed counts it; the next probe overwrites/the probe object delete may fail; the next probe overwrites it/' $rows
+red "a failloud gap flipped to ok with no visible outcome" ALLOW-GREW
+git checkout -q -- .
+printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tok\t-\tthe delete is of the probe object this process wrote\n' > $rows
+printf 'failloud\tglidefs/src/a.rs\tquiet\tlet_discard\t1\tok\t-\tchannel closed means the peer is gone, nobody to tell\n' >> $rows
+printf 'failloud\tglidefs/src/a.rs\ttracked\tlet_discard\t1\tgap\tGAPS:D3\tknown audit row\n' >> $rows
+red "an effect gap flipped to ok" ALLOW-GREW
+echo 'fn extra(s: &S) { let _ = s.object_store.put(&p, b).await; }' >> glidefs/src/a.rs
+printf 'failloud\tglidefs/src/a.rs\textra\tlet_discard\t1\tok\t-\tthe put is advisory and nobody reads it back\n' >> $rows
+printf 'effect\tglidefs/src/a.rs\textra\tstore_put\t1\tgap\tUNREVIEWED\tnew\n' >> $rows
+red "a new swallowed error added as ok" ALLOW-GREW
+printf 'effect\tglidefs/src/a.rs\textra\tstore_put\t1\tok\t-\tthe delete is of the probe object this process wrote\n' >> $rows
+git checkout -q -- .
+printf 'struct A; struct B;\nimpl A { fn cleanup(s: &S) { s.object_store.delete(&p).await?; } }\nimpl B { fn cleanup(s: &S) { let g = s.lock(); let v = purge_gate::verdict(); s.object_store.delete(&p).await?; } }\n' > glidefs/src/b.rs
+git add glidefs/src/b.rs
+red "same-named fns: the unguarded one is not hidden by the guarded one" 'NEW-SITE glidefs/src/b.rs.*cleanup#1'
+red_base() { if out=$(python3 "$here/gate-sites.py" "$d" "$1"); then echo "FAIL: base $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: base $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; }
+red_base no-such-ref BAD-BASE
+if out=$(python3 "$here/gate-sites.py" "$d"); then echo "FAIL: no base stayed green"; exit 1; fi; echo "red ok: no base ref"
+git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
+python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
+echo "test-gate-sites OK"
