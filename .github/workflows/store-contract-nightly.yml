@@ -1,0 +1,36 @@
+name: Store contract (live)
+
+# The object-store contract suite against real backends. CI (rust.yml) runs the in-memory leg with every test; this runs the ignored
+# live legs: S3 Standard (+ the multipart create-only probe) and DynamoDB. Low volume by rule: 25 histories x 4 clients x 9 calls
+# (about 900 requests) per leg, no ramp. Needs the repository secrets AWS_ROLE_ARN, STORE_CONTRACT_S3_BUCKET and
+# STORE_CONTRACT_DDB_TABLE (a table with hash key `pk` S, range key `sk` S, on-demand).
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-west-2
+      - name: Install initramfs toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools cpio
+      - name: Live legs
+        env:
+          BEYOND_S3_TEST_BUCKET: ${{ secrets.STORE_CONTRACT_S3_BUCKET }}
+          BEYOND_DDB_TEST_TABLE: ${{ secrets.STORE_CONTRACT_DDB_TABLE }}
+          STORE_CONTRACT_HISTORIES: "25"
+        run: cargo test -p glidefs --test store_contract -- --ignored --test-threads=1 --nocapture
