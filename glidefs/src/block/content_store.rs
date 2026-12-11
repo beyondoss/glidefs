@@ -2457,7 +2457,7 @@ mod tests {
         assert_eq!(marker_count(), 1, "and the marker stays");
         fail.heal();
         let ticket = store.begin_publish();
-        store.end_publish(ticket, &[]).await;
-        assert_eq!(marker_count(), 0, "the next publish removes it");
+        store.end_publish(ticket, &[(3, pack)]).await;
+        assert_eq!(marker_count(), 0, "the next publish naming the pack removes it");
     }
 }
