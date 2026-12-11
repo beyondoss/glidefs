@@ -620,6 +620,11 @@ pub(crate) struct CacheInner {
     pub(super) clean_owners: parking_lot::Mutex<std::collections::HashMap<usize, u64>>,
     pub(super) next_owner: AtomicU64,
 
+    /// The blocks a zero-copy write is preparing, with how many writes pin each (`zc_pin`). An eviction of a SYNCING block skips a pinned one
+    /// (`promote::evict_admitted`: the block stays SYNCING and the write's promote copies it back from the flushing file), so a write never loses a
+    /// block to the flusher between its backfill and its rotation gate.
+    pub(super) zc_pins: parking_lot::Mutex<std::collections::HashMap<usize, u32>>,
+
     /// Number of blocks (for bounds checking)
     pub(super) num_blocks: usize,
 
@@ -1415,7 +1420,8 @@ impl CacheInner {
     #[inline]
     pub(super) fn evict_synced(&self, _drained: &Drained<'_>, idx: usize, covered: bool) -> bool {
         // The kernel's decision (`promote::evict_admitted`): with the data-file write lock held, so that no promoter's claimed state flips under it.
-        let admitted = glidefs_kernels::promote::evict_admitted(self.data_file.is_locked_exclusive(), covered);
+        let pinned = self.zc_pins.lock().contains_key(&idx);
+        let admitted = glidefs_kernels::promote::evict_admitted(self.data_file.is_locked_exclusive(), covered, pinned);
         if self.state_map.evict_synced(idx, admitted) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
             self.evicted_epoch.fetch_add(1, Ordering::AcqRel);

@@ -263,7 +263,15 @@ pub struct BlockHandler {
     /// Test-only: sync points for deterministic interleaving tests.
     #[cfg(feature = "test-utils")]
     backfill_sync: Option<Arc<BackfillSyncPoints>>,
+
+    /// Test-only: runs in `zc_prepare_write`'s gap between the backfill and the rotation gate (what a flush that completes there does).
+    #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+    zc_gap_hook: Option<ZcGapHook>,
 }
+
+/// Test-only: the attempt number (0 for the first), awaited in `zc_prepare_write`'s backfill-to-gate gap.
+#[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+pub type ZcGapHook = Arc<dyn Fn(u32) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// Number of shards for per-block write serialization. Power of two so the
 /// shard index is a cheap mask. Far larger than any realistic ublk queue count,
@@ -316,7 +324,16 @@ impl BlockHandler {
                 .collect(),
             #[cfg(feature = "test-utils")]
             backfill_sync: None,
+            #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+            zc_gap_hook: None,
         }
+    }
+
+    /// Test-only: run `hook` in `zc_prepare_write`'s backfill-to-gate gap, each attempt.
+    #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+    pub fn with_zc_gap_hook(mut self, hook: ZcGapHook) -> Self {
+        self.zc_gap_hook = Some(hook);
+        self
     }
 
     /// Attach a read-fault recorder. Used ONLY by the disposable boot-fault
@@ -1627,57 +1644,54 @@ impl BlockHandler {
         length: u64,
         fua: bool,
     ) -> CommandResult<ZcWriteHold> {
-        // Bounded: a retry only happens when a flush eviction actually raced
-        // this write. A handful absorbs even pathological flush churn; the cap
-        // prevents an unbounded spin if something is wedged — we'd rather fail
-        // the IO loudly (-EIO) than hang the queue.
-        use glidefs_kernels::attempts::{bound, next_try, Next, Site};
-        // The bound is the kernel's (`attempts::Site::ZcBackfill`), and is a loud EIO at the end.
-        let mut raced = 0u32;
+        use glidefs_kernels::attempts::{bound, next_try, zc_evicted_next, Next, Site};
+        // The blocks the write covers pin against eviction from before the first state read to the return (the gate held by the returned hold
+        // keeps the flusher out after that): an eviction can take a block only before the pin is seen, once each, so the evicted retry below
+        // is bounded by the range (`attempts::zc_evicted_next`), and the handoff retry by `Site::ZcBackfill`. Either bound ends in a loud EIO.
+        let _pin = self.cache.zc_pin(offset, length);
+        let block_size = self.cache.block_size() as u64;
+        let blocks = u32::try_from(if length == 0 { 1 } else { (offset + length - 1) / block_size - offset / block_size + 1 }).unwrap_or(u32::MAX);
+        let mut cut = 0u32;
+        let mut evicted = 0u32;
         loop {
-            let attempt = raced;
+            let attempt = cut + evicted;
             // Held (not failed) while the handoff gate is frozen or cut; see `cut_for_handoff` for the re-check under the rotation gate below.
             // Order: handoff gate first, then claims, so a frozen volume never takes a claim.
             self.gate.wait_admits().await;
             let claims = self.pre_write(offset, length, fua).await?;
+            #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
+            if let Some(hook) = &self.zc_gap_hook {
+                hook(attempt).await;
+            }
             let gate = self.zc_inflight_enter();
             // Under the rotation gate just taken (see `cut_for_handoff`): a write the handoff gate refuses never reaches the kernel.
             if !self.gate.admits() {
                 drop(gate);
-                raced += 1;
-                if next_try(Site::ZcBackfill, raced, true) == Next::GiveUp {
-                    break;
+                cut += 1;
+                if next_try(Site::ZcBackfill, cut, true) == Next::GiveUp {
+                    tracing::error!(offset, length, retries = bound(Site::ZcBackfill), "ZC write: gave up after repeated handoff cuts");
+                    return Err(CommandError::IoError);
                 }
                 continue;
             }
             match self.zc_promote_for_write_with(&gate, offset, length) {
                 Ok(promoted) => return Ok(ZcWriteHold::new(claims, gate, promoted)),
                 Err(CommandError::BlockEvicted) => {
-                    // A flush evicted a block in the backfill→gate gap. Drop
-                    // the gate (so rotation can proceed) and re-backfill.
+                    // A flush evicted a block before the pin was seen (or a stranded block has no flushing file). Drop the gate (so
+                    // rotation can proceed) and re-backfill; the block is now present and pinned.
                     drop(gate);
-                    tracing::debug!(
-                        offset,
-                        length,
-                        attempt,
-                        "ZC write: block evicted in backfill→gate gap; re-backfilling"
-                    );
-                    raced += 1;
-                    if next_try(Site::ZcBackfill, raced, true) == Next::GiveUp {
-                        break;
+                    tracing::debug!(offset, length, attempt, "ZC write: block evicted in backfill→gate gap; re-backfilling");
+                    evicted += 1;
+                    if zc_evicted_next(evicted, blocks) == Next::GiveUp {
+                        self.metrics.record_zc_prepare_gave_up();
+                        tracing::error!(offset, length, blocks, evicted, "ZC write: gave up, a block stayed evicted or stranded despite its pin");
+                        return Err(CommandError::IoError);
                     }
                     continue;
                 }
                 Err(e) => return Err(e),
             }
         }
-        tracing::error!(
-            offset,
-            length,
-            retries = bound(Site::ZcBackfill),
-            "ZC write: gave up after repeated flush-eviction races during backfill"
-        );
-        Err(CommandError::IoError)
     }
 
     /// Phase 2 of ublk zero-copy write: metadata commit for kernel-completed
@@ -1974,6 +1988,73 @@ pub(crate) mod tests {
             handler.commit_after_zc_write_with(&gate, landed, 0, 4096, true),
             Err(CommandError::IoError)
         ));
+    }
+
+    /// A zero-copy write the guest issued lands: a flush that runs a whole cycle (rotate, upload, manifest, eviction) in EVERY backfill-to-gate
+    /// gap does not take the block the write is preparing. Before the pin, each attempt's backfill left the block DIRTY and the flush evicted it
+    /// before the gate: `BlockEvicted` 16 times, then EIO ("gave up after repeated flush-eviction races").
+    /// Red under `mut_zc1_evict_ignores_pin` (the flusher evicts the pinned block: EIO), and `mut_zc2_evict_retry_off_by_one` is red in the kernel.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zc_prepare_write_never_loses_to_the_flusher() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+
+        let flushes = Arc::new(AtomicU64::new(0));
+        let hook: ZcGapHook = {
+            let (cache, cs, pic, vm, flushes) = (Arc::clone(&cache), Arc::clone(&content_store), Arc::clone(&pack_index_cache), Arc::clone(&volume_manifest), Arc::clone(&flushes));
+            Arc::new(move |_attempt| {
+                let (cache, cs, pic, vm, flushes) = (Arc::clone(&cache), Arc::clone(&cs), Arc::clone(&pic), Arc::clone(&vm), Arc::clone(&flushes));
+                Box::pin(async move {
+                    cache.flush_to_s3(&cs, &pic, &vm).await.expect("the gap flush");
+                    flushes.fetch_add(1, Ordering::Relaxed);
+                })
+            })
+        };
+        let handler = BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            clean_cache,
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            1024 * 1024,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        )
+        .with_zc_gap_hook(hook);
+
+        // Block 0 lives only in the store: written, flushed, evicted.
+        handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert_eq!(cache.block_state(0), crate::block::block_map::SparseBlockState::NOT_PRESENT);
+
+        // A sub-block zero-copy write: its backfill must fetch the rest of the block, and a flush runs in the gap after it.
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(60), handler.zc_prepare_write(512, 512, false))
+            .await
+            .expect("zc_prepare_write hung")
+            .expect("the guest's write failed against our own flusher");
+        assert!(flushes.load(Ordering::Relaxed) >= 1, "the gap flush never ran: the test did not exercise the race");
+        // The kernel's WRITE_FIXED, then the commit.
+        hold.gate().write_all_at(&[0xBBu8; 512], 512).unwrap();
+        let landed = hold.landed().unwrap();
+        handler.commit_after_zc_write_with(hold.gate(), landed, 512, 512, false).unwrap();
+        drop(hold);
+
+        let got = handler.read(0, 4096).await.unwrap();
+        assert!(got[..512].iter().all(|&b| b == 0xAA), "the block's head was lost");
+        assert!(got[512..1024].iter().all(|&b| b == 0xBB), "the write did not land");
+        assert!(got[1024..].iter().all(|&b| b == 0xAA), "the block's tail was lost");
+        assert_eq!(handler.metrics.zc_prepare_gave_up.load(Ordering::Relaxed), 0);
     }
 
     /// Red under `mut_x6_shard_out_of_range`: a block past the lock array's length locks a shard of the array (and a range locks each of its shards once).

@@ -4822,11 +4822,11 @@ async fn an_eviction_needs_the_write_lock() {
     {
         // A writer inside the gate holds the read lock: the write lock is not held, the kernel admits no eviction.
         let _writer = inner.data_file.read();
-        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
+        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
     }
     let drained = inner.drain();
-    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true));
-    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false));
+    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
+    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false, false));
     assert!(inner.evict_synced(&drained, 0, true));
     assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 }

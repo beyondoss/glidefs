@@ -26,6 +26,9 @@ pub struct ExportMetrics {
     /// Total number of NBD write commands from guest
     pub guest_write_ops: AtomicU64,
 
+    /// Zero-copy writes `zc_prepare_write` gave up on (EIO to the guest): a block stayed evicted or stranded despite its pin. Expected 0.
+    pub zc_prepare_gave_up: AtomicU64,
+
     /// Total bytes read by guest
     pub guest_bytes_read: AtomicU64,
 
@@ -363,6 +366,7 @@ impl Default for ExportMetrics {
         Self {
             guest_bytes_written: AtomicU64::new(0),
             guest_write_ops: AtomicU64::new(0),
+            zc_prepare_gave_up: AtomicU64::new(0),
             guest_bytes_read: AtomicU64::new(0),
             guest_read_ops: AtomicU64::new(0),
             s3_bytes_written: AtomicU64::new(0),
@@ -435,6 +439,11 @@ impl ExportMetrics {
     }
 
     /// Record a guest write operation.
+    /// A zero-copy write was failed with EIO by `zc_prepare_write`'s eviction bound.
+    pub fn record_zc_prepare_gave_up(&self) {
+        self.zc_prepare_gave_up.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[inline]
     pub fn record_guest_write(&self, bytes: u64) {
         self.guest_bytes_written.fetch_add(bytes, Ordering::Relaxed);
@@ -603,6 +612,7 @@ impl ExportMetrics {
         MetricsSnapshot {
             guest_bytes_written,
             guest_write_ops,
+            zc_prepare_gave_up: self.zc_prepare_gave_up.load(Ordering::Relaxed),
             guest_bytes_read: self.guest_bytes_read.load(Ordering::Relaxed),
             guest_read_ops: self.guest_read_ops.load(Ordering::Relaxed),
             s3_bytes_written,
@@ -649,6 +659,7 @@ pub struct MetricsSnapshot {
     // Raw counters
     pub guest_bytes_written: u64,
     pub guest_write_ops: u64,
+    pub zc_prepare_gave_up: u64,
     pub guest_bytes_read: u64,
     pub guest_read_ops: u64,
     pub s3_bytes_written: u64,
@@ -767,6 +778,7 @@ impl MetricsSnapshot {
         // Guest I/O counters
         let _ = writeln!(out, "glidefs_guest_bytes_written_total{{{label}}} {}", self.guest_bytes_written);
         let _ = writeln!(out, "glidefs_guest_write_ops_total{{{label}}} {}", self.guest_write_ops);
+        let _ = writeln!(out, "glidefs_zc_prepare_gave_up_total{{{label}}} {}", self.zc_prepare_gave_up);
         let _ = writeln!(out, "glidefs_guest_bytes_read_total{{{label}}} {}", self.guest_bytes_read);
         let _ = writeln!(out, "glidefs_guest_read_ops_total{{{label}}} {}", self.guest_read_ops);
 
@@ -887,6 +899,8 @@ pub fn prometheus_header() -> &'static str {
 # TYPE glidefs_guest_bytes_written_total counter
 # HELP glidefs_guest_write_ops_total Total NBD write commands from guest
 # TYPE glidefs_guest_write_ops_total counter
+# HELP glidefs_zc_prepare_gave_up_total Zero-copy writes failed with EIO after a block stayed evicted despite its pin (expected 0)
+# TYPE glidefs_zc_prepare_gave_up_total counter
 # HELP glidefs_guest_bytes_read_total Total bytes read by guest
 # TYPE glidefs_guest_bytes_read_total counter
 # HELP glidefs_guest_read_ops_total Total NBD read commands from guest

@@ -61,7 +61,43 @@ pub struct ClaimSet {
     cap: ClaimCap,
 }
 
+/// The blocks one zero-copy write is preparing, pinned against eviction until this drops (see `CacheInner::zc_pins`).
+#[must_use = "dropping a ZcPin unpins its blocks"]
+pub struct ZcPin {
+    inner: Arc<CacheInner>,
+    blocks: std::ops::RangeInclusive<usize>,
+}
+
+impl Drop for ZcPin {
+    fn drop(&mut self) {
+        let mut pins = self.inner.zc_pins.lock();
+        for idx in self.blocks.clone() {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = pins.entry(idx) {
+                if *e.get() <= 1 {
+                    e.remove();
+                } else {
+                    *e.get_mut() -= 1;
+                }
+            }
+        }
+    }
+}
+
 impl WriteCache<Active> {
+    /// Pin the blocks `[offset, offset + length)` covers against eviction, from now until the pin drops. Take it BEFORE the first read of their
+    /// state: an eviction that ran before the pin is seen as a state (`BlockEvicted`, one re-backfill), and none can run after it.
+    pub fn zc_pin(&self, offset: u64, length: u64) -> ZcPin {
+        let bs = self.inner.config.block_size as u64;
+        let first = (offset / bs) as usize;
+        let last = ((offset + length.max(1) - 1) / bs) as usize;
+        let last = last.min(self.inner.num_blocks.saturating_sub(1));
+        let mut pins = self.inner.zc_pins.lock();
+        for idx in first..=last {
+            *pins.entry(idx).or_insert(0) += 1;
+        }
+        ZcPin { inner: Arc::clone(&self.inner), blocks: first..=last }
+    }
+
     /// An empty claim set for one write.
     pub fn claim_set(&self) -> ClaimSet {
         ClaimSet {

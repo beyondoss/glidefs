@@ -160,6 +160,40 @@ pub proof fn lemma_a_permanent_failure_gives_up_at_once(s: Site, failed: u32)
 {
 }
 
+/// How many times `Handler::zc_prepare_write` may lose a block to a flush eviction. The write pins its range before its first state read
+/// (`promote::evict_admitted`: a pinned block is never evicted), so an eviction can take a block only before the pin is seen: each block is
+/// lost at most once, and the write's retry (re-backfill) leaves it present and pinned. `lost` counts the losses so far, including the one that
+/// just happened; `blocks` is the number of blocks the write covers.
+#[cfg(not(feature = "mut_zc2_evict_retry_off_by_one"))]
+pub open spec fn zc_evicted_spec(lost: u32, blocks: u32) -> Next {
+    if lost <= blocks { Next::Again } else { Next::GiveUp }
+}
+
+/// Mutation: one loss too few is allowed (a write that can still win its last block gives up).
+#[cfg(feature = "mut_zc2_evict_retry_off_by_one")]
+pub open spec fn zc_evicted_spec(lost: u32, blocks: u32) -> Next {
+    if lost < blocks { Next::Again } else { Next::GiveUp }
+}
+
+/// The verdict after the zero-copy prepare lost a block to an eviction (see [`zc_evicted_spec`]).
+pub fn zc_evicted_next(lost: u32, blocks: u32) -> (r: Next)
+    ensures
+        r == zc_evicted_spec(lost, blocks),
+        // Liveness: a write that has lost at most one block per block it covers is never given up on (the pin makes that the most it can lose).
+        lost <= blocks ==> r is Again,
+        // Termination: the loop ends, as it gives up at `blocks + 1` losses whatever the pin did.
+        lost > blocks ==> r is GiveUp,
+{
+    #[cfg(not(feature = "mut_zc2_evict_retry_off_by_one"))]
+    {
+        if lost <= blocks { Next::Again } else { Next::GiveUp }
+    }
+    #[cfg(feature = "mut_zc2_evict_retry_off_by_one")]
+    {
+        if lost < blocks { Next::Again } else { Next::GiveUp }
+    }
+}
+
 /// The first wait after a failed drain pass, and what a passing pass resets to.
 pub const BACKOFF_START_MS: u64 = 100;
 /// The longest wait between two drain passes.

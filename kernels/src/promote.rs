@@ -22,7 +22,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red on `preimage::thm_x_a_committed_write_is_never_lost`):
 //! `mut_x10_stale_zero_copied`, `mut_x11_waiter_skips_recheck`, `mut_x12_claim_without_recheck`, `mut_x13_copy_ignores_token`,
-//! `mut_x14_evict_without_drain`, `mut_x15_reread_clean_proceeds`; each is also red in `kernels/tests/promote.rs`.
+//! `mut_x14_evict_without_drain`, `mut_x15_reread_clean_proceeds`, `mut_zc1_evict_ignores_pin` (red on the `pinned ==> !r` ensure); each is also red in `kernels/tests/promote.rs`.
 
 use crate::flush_kernel::Phase;
 use crate::preimage::{claim_step, CEv, Slot};
@@ -273,27 +273,39 @@ pub fn copy_verdict(seen: Phase, zero: bool, require: bool, live: bool) -> (r: C
     }
 }
 
-#[cfg(not(feature = "mut_x14_evict_without_drain"))]
-pub open spec fn evict_spec(write_locked: bool, covered: bool) -> bool {
-    write_locked && covered
+#[cfg(not(any(feature = "mut_x14_evict_without_drain", feature = "mut_zc1_evict_ignores_pin")))]
+pub open spec fn evict_spec(write_locked: bool, covered: bool, pinned: bool) -> bool {
+    write_locked && covered && !pinned
 }
 
 /// Mutation: an eviction runs whether or not the data-file write lock is held (a writer may be inside the gate).
 #[cfg(feature = "mut_x14_evict_without_drain")]
-pub open spec fn evict_spec(write_locked: bool, covered: bool) -> bool {
-    covered
+pub open spec fn evict_spec(write_locked: bool, covered: bool, pinned: bool) -> bool {
+    covered && !pinned
+}
+
+/// Mutation: an eviction takes a block a zero-copy write is preparing (the flusher wins the race the pin exists to close).
+#[cfg(feature = "mut_zc1_evict_ignores_pin")]
+pub open spec fn evict_spec(write_locked: bool, covered: bool, pinned: bool) -> bool {
+    write_locked && covered
 }
 
 /// `write_locked`: the data-file write lock is held (`Drained`), so no writer is inside the gate; `covered`: the flush's manifest names the
-/// block's upload. An eviction is admitted only then.
-pub fn evict_admitted(write_locked: bool, covered: bool) -> (r: bool)
+/// block's upload; `pinned`: a zero-copy write is preparing the block (`zc_prepare_write` pins its range from before its first state read until
+/// its promote has landed under the gate). An eviction is admitted only when the lock is held, the block is covered and it is not pinned: a
+/// pinned block stays SYNCING (the not-covered path of `flush_kernel`), its flushing file stays, and the write's promote copies it back.
+pub fn evict_admitted(write_locked: bool, covered: bool, pinned: bool) -> (r: bool)
     ensures
-        r == evict_spec(write_locked, covered),
+        r == evict_spec(write_locked, covered, pinned),
+        // A pinned block is never evicted: the write that pinned it never loses it to the flusher.
+        pinned ==> !r,
 {
-    #[cfg(not(feature = "mut_x14_evict_without_drain"))]
-    { write_locked && covered }
+    #[cfg(not(any(feature = "mut_x14_evict_without_drain", feature = "mut_zc1_evict_ignores_pin")))]
+    { write_locked && covered && !pinned }
     #[cfg(feature = "mut_x14_evict_without_drain")]
-    { covered }
+    { covered && !pinned }
+    #[cfg(feature = "mut_zc1_evict_ignores_pin")]
+    { write_locked && covered }
 }
 
 } // verus!

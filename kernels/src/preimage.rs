@@ -362,7 +362,7 @@ pub open spec fn newer(old: nat, v: nat) -> nat {
 /// The eviction of a SYNCING block that the flush uploaded: its batch holds the data-file write lock, granted only when no writer is inside
 /// (AX-rwlock); `evict_spec` is the kernel's decision.
 pub open spec fn evict_ok(s: Sys, b: int) -> bool {
-    (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b) && evict_spec(quiet(s), (s.up)(b))
+    (s.phase)(b) == Phase::Syncing && (s.snap)(b) && (s.up)(b) && evict_spec(quiet(s), (s.up)(b), false)
 }
 
 /// A write may take the gate on block `b`: a present block, or a full-block write over a CLEAN or NOT_PRESENT one (it covers every byte).

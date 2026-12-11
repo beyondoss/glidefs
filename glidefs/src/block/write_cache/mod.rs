@@ -38,7 +38,7 @@ use crate::block::state::Draining;
 
 pub use config::WriteCacheConfig;
 pub use error::CacheError;
-pub use claim::{ClaimCap, ClaimSet};
+pub use claim::{ClaimCap, ClaimSet, ZcPin};
 pub use order::{Committed, Landed, Promoted};
 pub use flush::MaterializationClaim;
 #[cfg(all(target_os = "linux", feature = "ublk"))]
