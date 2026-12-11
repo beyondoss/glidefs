@@ -1532,7 +1532,15 @@ impl UblkCtrlInner {
         //
         // 2) this is new command which has been issued via ioctl encoding
         // already
-        if res >= 0 || res == -libc::EBUSY || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2) {
+        //
+        // 3) the device does not exist (-ENODEV): a legacy opcode cannot find it
+        // either, and on a kernel without legacy opcodes it answers -EOPNOTSUPP,
+        // which hides "the device is gone" from the caller
+        if res >= 0
+            || res == -libc::EBUSY
+            || res == -libc::ENODEV
+            || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2)
+        {
             false
         } else {
             *new_data = *data;
