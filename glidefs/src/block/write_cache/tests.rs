@@ -4831,6 +4831,27 @@ async fn an_eviction_needs_the_write_lock() {
     assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 }
 
+/// A block a zero-copy write has pinned is not evicted: the eviction of a covered SYNCING block under the drain leaves it SYNCING, and goes through
+/// once the pin drops. Red under `mut_zc1_evict_ignores_pin`.
+#[tokio::test]
+async fn a_pinned_block_is_not_evicted() {
+    let block_size = 128 * 1024usize;
+    let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
+    h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
+    assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
+    let inner = &h.cache.inner;
+    let pin = h.cache.zc_pin(0, 512);
+    {
+        let drained = inner.drain();
+        assert!(!inner.evict_synced(&drained, 0, true), "the flusher evicted a block a write is preparing");
+    }
+    assert_eq!(inner.state_map.get(0), SparseBlockState::SYNCING);
+    drop(pin);
+    let drained = inner.drain();
+    assert!(inner.evict_synced(&drained, 0, true), "the pin must not outlive its write");
+    assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+}
+
 /// A promoter takes over a materialization's claim of a NOT_PRESENT block too (a straggler committed the CLEAN block, a flush rotated and evicted
 /// it, the claim is still held by the fetch): the materialization lands only on a CLEAN block, so waiting for it would park a writer inside the
 /// gate behind a landing that needs the gate empty.
