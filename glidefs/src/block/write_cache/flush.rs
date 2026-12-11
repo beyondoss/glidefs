@@ -1610,6 +1610,10 @@ impl WriteCache<Active> {
             if !cfg!(feature = "mut_unlink_dir_sync_forgiven") {
                 let epoch = self.inner.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Err(e) = self.inner.sync_cache_dir(epoch) {
+                    if !cfg!(feature = "mut_unlink_dir_sync_uncounted") {
+                        self.inner.unlink_dir_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        super::UNLINK_DIR_SYNC_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
                     warn!(error = %e, "dir fsync after retiring the flushing file failed: every FLUSH retries it until it succeeds");
                 }
             }

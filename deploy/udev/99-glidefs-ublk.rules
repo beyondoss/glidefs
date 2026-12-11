@@ -30,9 +30,15 @@
 #   handler (`trigger_readahead` in `block/handler.rs`), tuned for our
 #   pack/chunk geometry. Kernel readahead duplicates work and pollutes
 #   the hot-set cache with prefetches we'd issue ourselves anyway.
+#
+# Each tunable is written only when the device is not already there (a `!=` match before the assignment). Every write here goes through
+# the queue's sysfs store: a write freezes the queue and waits an RCU grace period (blk_mq_freeze_queue_wait, synchronize_rcu) on a udev
+# worker, and a `scheduler` write the kernel does not find a module for (`none`) also runs `modprobe none-iosched`. A multi-queue ublk
+# device (`nr_queues` > 1, production's 4) already has scheduler none and add_random 0, so those two writes were a fork+exec and two
+# grace periods per device create for no change. A single-queue device defaults to mq-deadline, so the scheduler write still lands.
+# One rule per tunable: a failed match ends its rule, so the later tunables must not share it.
 
-ACTION=="add", SUBSYSTEM=="block", KERNEL=="ublkb*", \
-    ATTR{queue/scheduler}="none", \
-    ATTR{queue/wbt_lat_usec}="0", \
-    ATTR{queue/add_random}="0", \
-    ATTR{queue/read_ahead_kb}="0"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="ublkb*", ATTR{queue/scheduler}!="\[none\]*", ATTR{queue/scheduler}="none"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="ublkb*", ATTR{queue/wbt_lat_usec}!="0", ATTR{queue/wbt_lat_usec}="0"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="ublkb*", ATTR{queue/add_random}!="0", ATTR{queue/add_random}="0"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="ublkb*", ATTR{queue/read_ahead_kb}!="0", ATTR{queue/read_ahead_kb}="0"

@@ -719,6 +719,8 @@ pub struct ExportRouter {
     cleanup_failures: AtomicU64,
     /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
     bless_failures: AtomicU64,
+    /// Pressure flushes that outlived their budget (`glidefs_pressure_flush_timeouts_total`).
+    pressure_flush_timeouts: AtomicU64,
     /// ublk devices whose unregister failed (handed to the background teardown), by export name: the device number to ask the kernel about. A
     /// retry of the removal finds the name here and answers only once the kernel says the device is gone.
     ublk_owed: parking_lot::Mutex<HashMap<String, i32>>,
@@ -1085,6 +1087,7 @@ impl ExportRouter {
             create_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
             bless_failures: AtomicU64::new(0),
+            pressure_flush_timeouts: AtomicU64::new(0),
             ublk_owed: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
@@ -3794,9 +3797,12 @@ impl ExportRouter {
 
         // Second pass: populate device paths and fs_used_bytes (async,
         // outside any shard guard).
-        for (info, (handler, stored)) in result.iter_mut().zip(handlers.iter()) {
+        // The device paths come from one look at each device server: a lock per export made the list wait N times behind every create
+        // holding the ublk server.
+        let paths = self.get_device_paths(result.iter().map(|i| i.name.as_str())).await;
+        for ((info, (handler, stored)), path) in result.iter_mut().zip(handlers.iter()).zip(paths) {
             info.stored_bytes = stored.exact(info.stored_bytes).await;
-            info.device = self.get_device_path(&info.name).await;
+            info.device = path;
             info.fs_used_bytes = read_fs_used_bytes(handler).await;
         }
 
@@ -3967,26 +3973,33 @@ impl ExportRouter {
 
     /// Get the device path for an export, if a kernel device is registered.
     pub async fn get_device_path(&self, name: &str) -> Option<PathBuf> {
+        self.get_device_paths([name]).await.pop().flatten()
+    }
+
+    /// The device path of each named export (NBD first, then ublk), in order, each device server locked once for all of them.
+    pub async fn get_device_paths<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<Option<PathBuf>> {
+        let names: Vec<&str> = names.into_iter().collect();
+        #[allow(unused_mut)]
+        let mut paths: Vec<Option<PathBuf>> = vec![None; names.len()];
         #[cfg(target_os = "linux")]
         {
-            // Check NBD first
             {
                 let nbd = self.nbd_devices.lock().await;
-                if let Some(path) = nbd.get_device_path(name) {
-                    return Some(path.to_path_buf());
+                for (path, name) in paths.iter_mut().zip(&names) {
+                    *path = nbd.get_device_path(name).map(|p| p.to_path_buf());
                 }
             }
-            // Check ublk
             #[cfg(feature = "ublk")]
-            {
+            if paths.iter().any(Option::is_none) {
                 let ublk = self.ublk_server.lock().await;
-                if let Some(path) = ublk.get_device_path(name) {
-                    return Some(path.to_path_buf());
+                for (path, name) in paths.iter_mut().zip(&names) {
+                    if path.is_none() {
+                        *path = ublk.get_device_path(name).map(|p| p.to_path_buf());
+                    }
                 }
             }
         }
-        let _ = name;
-        None
+        paths
     }
 
     /// Shutdown all device managers (full shutdown — disconnects kernel devices).
@@ -4950,6 +4963,28 @@ impl ExportRouter {
         Err(RouterError::Io(std::io::Error::other(format!("ublk device {dev_id} of '{name}' is still being torn down"))))
     }
 
+    /// A pressure flush with a budget: one that outlives it is abandoned (the next poll of the capacity monitor runs it again), counted
+    /// (`glidefs_pressure_flush_timeouts_total`) and logged. A timeout means the SSD stays full while the flush is stuck.
+    pub async fn pressure_flush_within(&self, budget: std::time::Duration) -> bool {
+        self.within_pressure_budget(budget, self.pressure_flush()).await
+    }
+
+    async fn within_pressure_budget(&self, budget: std::time::Duration, flush: impl std::future::Future<Output = ()>) -> bool {
+        let Err(_elapsed) = tokio::time::timeout(budget, flush).await else {
+            return true;
+        };
+        if !cfg!(feature = "mut_pressure_timeout_uncounted") {
+            self.pressure_flush_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        warn!(budget_secs = budget.as_secs(), "pressure flush timed out");
+        false
+    }
+
+    /// Pressure flushes that timed out (`glidefs_pressure_flush_timeouts_total`).
+    pub fn pressure_flush_timeouts(&self) -> u64 {
+        self.pressure_flush_timeouts.load(Ordering::Relaxed)
+    }
+
     /// A background bless failed: counted, and the client sees the bless start again on its next poll.
     fn fail_bless(&self) {
         self.bless_failures.fetch_add(1, Ordering::Relaxed);
@@ -5705,6 +5740,18 @@ fn bless_uuid(manifest_digest: &str) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
+
+    /// `mut_pressure_timeout_uncounted`: a pressure flush that outlives its budget is counted, one that finishes is not.
+    #[tokio::test]
+    async fn a_pressure_flush_that_times_out_is_counted() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let ok = router.within_pressure_budget(std::time::Duration::from_secs(5), async {}).await;
+        assert!(ok && router.pressure_flush_timeouts() == 0);
+        let ok = router.within_pressure_budget(std::time::Duration::from_millis(20), std::future::pending()).await;
+        assert!(!ok);
+        assert_eq!(router.pressure_flush_timeouts(), 1);
+    }
     use super::*;
     use crate::block::cache::SimpleBlockCache;
     use std::sync::Arc;
@@ -8525,6 +8572,10 @@ mod tests {
         // Without explicit device registration, get_device_path returns None.
         assert!(router.get_device_path("vol1").await.is_none());
         assert!(router.get_device_path("nonexistent").await.is_none());
+        // The batch answers one slot per name, in order, and agrees with the single lookup.
+        let paths = router.get_device_paths(["vol1", "nonexistent", "vol1"]).await;
+        assert_eq!(paths, vec![None, None, None]);
+        assert!(router.get_device_paths([]).await.is_empty());
     }
 
     #[tokio::test]

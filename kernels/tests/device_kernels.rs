@@ -1,7 +1,7 @@
 //! The device-I/O kernels called as production calls them: each test is red under the mutant its name says
 //! (`cargo test -p glidefs-kernels --features mut_x --test device_kernels`).
 
-use glidefs_kernels::backfill_kernel::{Probe, Wait, clean_wait, needs_backfill};
+use glidefs_kernels::backfill_kernel::{Probe, SlotWait, ZC_SLOT_WAIT_DEADLINE_MS as D, clean_wait, needs_backfill};
 use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
 use glidefs_kernels::device_map_kernel::{Load, covered, load_verdict, needs_write, written_after};
 use glidefs_kernels::ublk_ctrl_kernel::{Add, AddId, Ctrl, Scan, add_id_after, add_verdict, ctrl_verdict, legacy_retry, scan_verdict};
@@ -87,12 +87,13 @@ fn dv12_a_pack_that_names_the_block_is_backfilled() {
 }
 
 #[test]
-fn dv11_a_write_never_proceeds_past_a_clean_block() {
-    // Well past 5 s of 50 us looks.
-    for _ in 0..300_000 {
-        assert_eq!(clean_wait(true), Wait::Again);
-    }
-    assert_eq!(clean_wait(false), Wait::Proceed);
+fn a_write_never_proceeds_past_a_clean_block_and_fails_at_the_deadline() {
+    assert_eq!(clean_wait(true, 0, D), SlotWait::Again);
+    assert_eq!(clean_wait(true, D - 1, D), SlotWait::Again);
+    assert_eq!(clean_wait(true, D, D), SlotWait::TimedOut, "a hung claimant holds the write for ever");
+    assert_eq!(clean_wait(true, D * 30, D), SlotWait::TimedOut);
+    assert_eq!(clean_wait(false, 0, D), SlotWait::Go);
+    assert_eq!(clean_wait(false, D * 30, D), SlotWait::Go);
 }
 
 #[test]
