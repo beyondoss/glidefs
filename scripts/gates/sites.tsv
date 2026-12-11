@@ -238,6 +238,3 @@ failloud	glidefs/ublk-core/src/zc.rs	send	let_discard	1	ok	-	channel/session end
 failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_layers	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	2	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
-effect	glidefs/src/block/content_store.rs	take_back	store_delete	1	ok	-	deletes the key of a PUT that errored (404 is done); a failed delete is counted (glidefs_take_back_failed_total), logged and owed (owed_takebacks), never dropped
-effect	glidefs/src/block/content_store.rs	settle_takebacks	store_delete	1	ok	-	retries the owed take-back deletes (404 is done); a key still failing stays owed and is retried at the next claim or publish
-failloud	glidefs/src/block/content_store.rs	settle_takebacks	log_only	1	ok	-	visible: the key stays on owed_takebacks (owed_takebacks()), warned each retry, and the first failure is counted on glidefs_take_back_failed_total

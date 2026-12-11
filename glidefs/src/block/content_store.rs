@@ -1884,31 +1884,38 @@ impl ContentStore {
     }
 
     /// Delete an object whose PUT errored and so may have landed (idempotent: 404 is done). A delete that fails too puts the key on the owed
-    /// list (retried by `settle_takebacks`), counts it (`take_backs_failed`) and logs at error: the object is never forgotten.
+    /// list (retried by `settle_takebacks`), counts it (`take_backs_failed`) and logs at error: the object is never forgotten. The decision
+    /// is `object_owner::marker_fate` (owed iff the store did not confirm the delete), the one `release_marker` runs.
     async fn take_back(&self, path: &ObjectPath, what: &str) {
-        match self.object_store.delete(path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => {
-                TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::error!(key = %path, error = %e, "could not take back a {what} whose PUT errored; owed, retried on the next claim or publish");
-                if !cfg!(feature = "mut_takeback_forgotten") {
-                    self.owed_takebacks.lock().push(path.clone());
-                }
-            }
+        if self.delete_or_owe(path, what).await {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    /// Retry every owed take-back (idempotent). A key still not gone stays owed.
+    /// Delete `path` (404 is done); on a failure the key goes on `owed_takebacks`. Returns whether it is owed.
+    async fn delete_or_owe(&self, path: &ObjectPath, what: &str) -> bool {
+        use glidefs_kernels::object_owner::{MarkerDelete, MarkerFate, marker_fate};
+        let result = self.object_store.delete(path).await;
+        self.record_s3_result(&result);
+        let deleted = match result {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => MarkerDelete::Gone,
+            Err(e) => {
+                tracing::error!(key = %path, error = %e, "could not take back a {what} whose PUT errored; owed, retried on the next claim or publish");
+                MarkerDelete::Failed
+            }
+        };
+        let owed = marker_fate(deleted) == MarkerFate::Owed;
+        if owed && !cfg!(feature = "mut_takeback_forgotten") {
+            self.owed_takebacks.lock().push(path.clone());
+        }
+        owed
+    }
+
+    /// Retry every owed take-back (idempotent). A key still not gone stays owed (and logs at error again).
     pub async fn settle_takebacks(&self) {
         let owed = std::mem::take(&mut *self.owed_takebacks.lock());
         for path in owed {
-            match self.object_store.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => {
-                    tracing::warn!(key = %path, error = %e, "owed take-back still failing; stays owed");
-                    self.owed_takebacks.lock().push(path);
-                }
-            }
+            self.delete_or_owe(&path, "owed take-back").await;
         }
     }
 
