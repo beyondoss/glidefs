@@ -11,7 +11,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and the glidefs `block::fence` tests fail):
 //! `mut_attach_admits_older` (every token is admitted), `mut_token_revision_dominates` (the revision takes the high bits),
-//! `mut_seize_stamps_the_lower` (a granted attach leaves the stored token as the holder; Verus only).
+//! `mut_seize_stamps_the_lower` (a granted attach leaves the stored token as the holder; red in a kernels test and in Verus).
 
 use vstd::prelude::*;
 

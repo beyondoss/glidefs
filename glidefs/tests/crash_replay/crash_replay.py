@@ -382,6 +382,9 @@ def record(a, zc):
             for r in ev.rows:
                 f.write(json.dumps(r) + "\n")
         print(f"[{zc}] recorded {a.ops} ops in {secs:.1f}s ({a.ops/secs:.0f}/s), s3 ops {st.n}, s3 faults {st.faults}, errors {len(errors)}", flush=True)
+        if errors:
+            # A driver error under faults is the daemon failing a write the oracle would then misjudge: stop, never print and go on.
+            raise SystemExit(f"[{zc}] {len(errors)} recording errors, first: {errors[0]!r}")
     finally:
         for p in watchers:
             p.kill()
@@ -565,7 +568,9 @@ def replay(a, zc):
             os.makedirs(mnt, exist_ok=True)
             r = sh(["mount", lo, mnt], check=False)
             if r.returncode:
-                res.update(verdict="INVALID", why="fs mount failed: " + r.stderr.strip()[-200:])
+                # Every crash point is after the base image (a made fs), and ext4 replays its journal on any prefix the device
+                # was guaranteed to hold: an fs that will not mount is a filesystem lost at the cut, not a harness fault.
+                res.update(verdict="FAIL", why="fs mount failed: " + r.stderr.strip()[-200:], log=None)
                 return res
             cut = bisect.bisect_left(s3_pos, p)
             st = s3stub.State()
@@ -625,7 +630,7 @@ def replay(a, zc):
                 rf.write(json.dumps(r) + "\n")
             print(f"[{zc}] {len(results)}/{len(jobs)} entry={r['entry']} {r['policy']:>10} {r['verdict']}"
                   + (f" missing={r.get('missing')}" if r["verdict"] == "FAIL" else "")
-                  + (f" ({r.get('why','')[:80]})" if r["verdict"] in ("INVALID", "RECOVERY_FAIL") else "")
+                  + (f" ({r.get('why','')[:80]})" if r["verdict"] in ("INVALID", "RECOVERY_FAIL") or r.get("why") else "")
                   + f" {r['secs']}s", flush=True)
         with free_lock:
             free.append(r["slot"])
@@ -667,7 +672,7 @@ def replay(a, zc):
     ex.shutdown()
     summ = {v: sum(1 for r in results if r["verdict"] == v) for v in ("PASS", "FAIL", "RECOVERY_FAIL", "INVALID")}
     summ.update(zc=zc, states=len(jobs), points=len(pts), rotation_windows=nwin, wall_s=round(time.time() - t0),
-                fail_in_rotation_window=sum(1 for r in results if r["verdict"] == "FAIL" and r["trace"]["inside_rotation_window"]),
+                fail_in_rotation_window=sum(1 for r in results if r["verdict"] == "FAIL" and r.get("trace", {}).get("inside_rotation_window")),
                 control=next((r["verdict"] for r in results if r["entry"] == synced_i), "missing"))
     json.dump(summ, open(f"{out}/summary.json", "w"), indent=1)
     print(f"[{zc}] SUMMARY {json.dumps(summ)}", flush=True)
@@ -706,6 +711,11 @@ SCENARIOS = {
     "flushnorot": {"p_fua": 0.0, "flush_threshold": 1_000_000},               # FLUSH only, no rotation: must pass (zero-copy too)
     "fua": {"p_flush": 0.0, "p_fua": 0.5, "flush_threshold": 1_000_000},      # FUA only, no rotation (D-2)
 }
+
+
+def bad_states(summaries):
+    """States that fail the run: FAIL, RECOVERY_FAIL and INVALID (a state the oracle could not judge is not a pass)."""
+    return sum(s["FAIL"] + s["RECOVERY_FAIL"] + s["INVALID"] for s in summaries)
 
 
 def main():
@@ -754,7 +764,8 @@ def main():
                 r["scenario"] = sc
                 summaries.append(r)
     json.dump(summaries, open(f"{a.out}/summary.json", "w"), indent=1)
-    bad = sum(s["FAIL"] + s["RECOVERY_FAIL"] for s in summaries)
+    # INVALID is a harness fault (the oracle could not judge the state): it fails the run, so an all-INVALID run never passes.
+    bad = bad_states(summaries)
     print("== scenario zc states PASS FAIL RECOVERY_FAIL INVALID control")
     for s in summaries:
         print(f"== {s['scenario']:6} {s['zc']:3} {s['states']:5} {s['PASS']:5} {s['FAIL']:5} {s['RECOVERY_FAIL']:5} {s['INVALID']:5} {s['control']}")

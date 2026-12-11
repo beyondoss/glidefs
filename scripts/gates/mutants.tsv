@@ -42,7 +42,7 @@ mut_counter_wraps	y	kernels	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
 mut_cut_publishes_with_skips	claimed	kernels	GATES-1
 mut_cut_refuses_a_clean_pass	claimed	kernels	GATES-1
-mut_cut_steps_skip_the_lock	y	-	GAPS:C2
+mut_cut_steps_skip_the_lock	y	verus-only	changes a spec fn (body_may_run) only: no executable decision differs; production guard is the CutHold type, pinned by cut_hold_structure
 mut_d1_today	claimed	kernels	GATES-1
 mut_d2_today	-	kernels	-
 mut_d4_today	-	kernels	-
@@ -172,7 +172,7 @@ mut_oci8_today	claimed	kernels	GATES-1
 mut_oci9_today	-	glidefs:test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it	-
 mut_orphan_purge_skips_pool	-	kernels	-
 mut_own_conflict_ends_the_drain	-	kernels	-
-mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	-
+mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
 mut_probe_unreachable_is_unsupported	claimed	kernels	GATES-1

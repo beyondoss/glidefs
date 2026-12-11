@@ -181,6 +181,8 @@ def make_handler(st, bucket):
 
         def do_HEAD(self):
             b, k, q = self._key()
+            if st.fault():
+                return self._send(503, b"", {"Content-Length": "0"})
             with st.lock:
                 data = st.objs.get(k)
             if data is None:

@@ -58,7 +58,7 @@ Legend for ends: S = success, F = failure after a partial write, L = write error
 | # | Kernel / mutant | Evidence | Gap |
 |---|---|---|---|
 | C1 | `pack_liveness` | no glidefs caller of `pack_liveness::` (grep: only gc_liveness.rs:43-44 and snapshot_objects.rs:27 use it); gc.rs:1737 cites its theorem in a comment | Reachable only through `gc_liveness::gc_action` (gc.rs:1112). Its own mutants `mut_gc_reclaims_named`, `mut_gc_ignores_manifests` have a glidefs forward and cut by Verus; OK if gc_action is the sole caller, but nothing asserts that gc_action calls pack_verdict |
-| C2 | `mut_cut_steps_skip_the_lock` (kernels/src/cut_hold.rs:81-90) | the only registered mutant with no Rust red: it changes a `spec fn` (`body_may_run`), so no executable decision differs. Production's guard is the `CutHold` type (a step cannot be called without `&CutHold`) pinned by glidefs `cut_hold_structure`; Verus sweeps it red. Every other mutant (the 36 that were `-` on 12-11) now has a red test through the real kernel or production fn | Verus-only by construction; decision needed: keep the row `-` (Verus is the red) or add a registry value for spec-only mutants |
+| C2 | `mut_cut_steps_skip_the_lock` | registered `verus-only` in mutants.tsv: it changes a spec fn, so no executable decision differs; Verus sweeps it red; production guard is the `CutHold` type, pinned by `cut_hold_structure`. Not counted as Rust-red | closed 12-11 |
 | C3 | `cut_publish` (kernels/src/cut_publish.rs) | only caller flush.rs `pass_verdict`; kernels/tests/cut_publish.rs now calls it, red under its mutants | closed 12-11 |
 | C4 | `purge_gate` | kernels/tests has no file; in-file tests kernels/src/purge_gate.rs:414-440 exist but `mut_purge_gate_admits_packs` is in C2 | the one invariant "a purge deletes no pack" has no red Rust test |
 | C5 | `purge_tally`, `snapshot_objects`, `snapshot_owner`, `snapshot_put`, `manifest_publish`, `fence_kernel`, `pack_index`, `live_after`, `manifest_cover`, `seq_counter`, `read_locate`, `store_probe`, `handoff_phase`, `durability`, `block_counters`, `cut_hold` | kernels/tests has no file naming them (13 of 43 kernels have a kernels/tests file) | Tests live in glidefs (router/cs/flush tests) instead; acceptable only where the mutant is forwarded, which C2 shows is not uniform |
@@ -89,7 +89,7 @@ Legend for ends: S = success, F = failure after a partial write, L = write error
 4. A12/D4: multipart uploads are not aborted on most failure ends; no lifecycle rule in repo.
 5. A13/D3: stranded `.mk` marker on a live volume pins its pack with no age rule (gc.rs:1256-1282).
 6. B8/D7: transient HEAD error read as "definition absent" in the GC marker decision.
-7. C2: one spec-only mutant with no Rust red (above).
+7. C2: closed (one spec-only mutant, verus-only).
 8. A18/A19: local tmp files not in the purge list or any boot sweep.
 9. A7/A8: bases and their sidecars have no deleter at all (decide: immortal by design or a gap).
 

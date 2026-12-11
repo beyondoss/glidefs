@@ -57,6 +57,10 @@ for m, r in sorted(rows.items()):
     if rust.startswith("glidefs:"):
         flt = rust[8:]; last = flt.split("::")[-1]
         if not flt or not any(n == last for _, n in tests): bad.append(f"NO-TEST {m}: filter `{flt}` names no test fn")
+    elif rust == "verus-only":
+        # A mutant of a spec fn: no executable decision differs, so no Rust test can see it. Verus is its red; the ref says why.
+        if r[1] != "y": bad.append(f"BAD-ROW {m}: verus-only needs verus `y` (Verus must sweep it red)")
+        if len(r[3]) < 20: bad.append(f"BAD-ROW {m}: verus-only needs a reason (>= 20 chars) in ref")
     elif rust not in ("kernels", "-"): bad.append(f"BAD-ROW {m}: rust column {rust!r}")
     if (rust == "-" or r[1] == "claimed") and not re.match(r"^(GAPS:[A-D]\d+|[A-Za-z]+-\d+|#\d+)$", r[3]): bad.append(f"NO-TRACKER {m}: rust `-` or verus `claimed` needs a tracker row in ref")
 # CI holds no hand-written mutant list
@@ -82,9 +86,9 @@ else:
         if brows is not None:
             for m in sorted(tracked(rows) - tracked(brows)):
                 bad.append(f"TRACKED-GREW {m}: " + ("a new mutant has no red Rust test" if m not in brows else "tracked gap added vs " + base) + " (the tracked set only shrinks)")
-n_rust = sum(1 for r in rows.values() if r[2] != "-"); n_y = sum(1 for r in rows.values() if r[1] == "y")
+n_rust = sum(1 for r in rows.values() if r[2] not in ("-", "verus-only")); n_y = sum(1 for r in rows.values() if r[1] == "y")
 print(f"gate-mutants: {len(rows)} mutants ({len(K)} kernels, {len(G)} glidefs); rust-red registered {n_rust}, verus-swept {n_y}; tracked {len(tracked(rows))} "
-      f"(rust none {sum(1 for r in rows.values() if r[2]=='-')}, verus claimed-unswept {sum(1 for r in rows.values() if r[1]=='claimed')})")
+      f"(rust none {sum(1 for r in rows.values() if r[2]=='-')}, verus-only {sum(1 for r in rows.values() if r[2]=='verus-only')}, verus claimed-unswept {sum(1 for r in rows.values() if r[1]=='claimed')})")
 for b in bad: print(b)
 if bad: print("GATE-MUTANTS-RED"); sys.exit(1)
 print("gate-mutants OK")
