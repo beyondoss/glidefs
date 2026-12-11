@@ -61,6 +61,10 @@ pub enum ContentStoreError {
     #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
     PackClaimed { chunk_idx: u32, pack_id: u64 },
 
+    /// A claim already stands under the collector's token (two passes hold one token): nothing was written or deleted at the key.
+    #[error("pack {chunk_idx:04}/{pack_id:016x} already has a claim under token {token}: two collector passes hold one token")]
+    PackClaimStanding { chunk_idx: u32, pack_id: u64, token: u64 },
+
     #[error("snapshot {0} is already published with other bytes")]
     SnapshotConflict(String),
 
@@ -110,6 +114,58 @@ const MAX_PACK_ID_ATTEMPTS: u32 = 8;
 /// The id an upload uses on its `attempt`-th try: the content id itself first, then fresh ones.
 pub fn fresh_pack_id(pack_id: super::pack::PackId, attempt: u32) -> super::pack::PackId {
     pack_id.wrapping_add(u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// How a collector's claim PUT ended.
+pub enum ClaimEnd {
+    /// The claim is the collector's.
+    Held,
+    /// "Already exists" and not ours (another pass's body, or a body that could not be read): refused, counted and logged at error by the
+    /// caller; the key is left as it is.
+    Standing,
+    /// The PUT failed: the claim may have landed.
+    Failed(object_store::Error),
+}
+
+/// Put the claim `path` with `token` as its body, create-if-absent. The store's client re-sends a PUT whose response was a 5xx, so a claim
+/// that landed can come back as "already exists": the body is read, and one that is this token's is the pass's own claim
+/// (`object_owner::claim_fate`: `StandingOurs` is held); another token's is a collision, and an unreadable body is refused: the key is never
+/// deleted unless the PUT itself failed. `mode` is `PutMode::Create` (the mutations pass `Overwrite`).
+pub async fn put_claim(store: &Arc<dyn ObjectStore>, path: &ObjectPath, token: u64, mode: PutMode) -> ClaimEnd {
+    use glidefs_kernels::object_owner::{claim_fate, ClaimFate, ClaimPut};
+    // Create-if-absent is the one production mode; `Overwrite` is the mutation's.
+    let opts = match mode {
+        PutMode::Create => PutOptions::from(PutMode::Create),
+        other => PutOptions::from(other),
+    };
+    let mut failed = None;
+    let put = match store.put_opts(path, PutPayload::from(token.to_string()), opts).await {
+        Ok(_) => ClaimPut::Created,
+        Err(object_store::Error::AlreadyExists { .. }) => match store.get(path).await {
+            Ok(r) => match r.bytes().await {
+                Ok(b) if b.as_ref() == token.to_string().as_bytes() => ClaimPut::StandingOurs,
+                Ok(_) => ClaimPut::StandingOther,
+                Err(e) => {
+                    tracing::error!(key = %path, error = %e, "a claim already stands and its body could not be read: refused");
+                    ClaimPut::StandingUnread
+                }
+            },
+            Err(e) => {
+                tracing::error!(key = %path, error = %e, "a claim already stands and could not be read: refused");
+                ClaimPut::StandingUnread
+            }
+        },
+        Err(e) => {
+            failed = Some(e);
+            ClaimPut::Failed
+        }
+    };
+    match (claim_fate(put), failed) {
+        (ClaimFate::Hold, _) => ClaimEnd::Held,
+        (ClaimFate::Refuse, _) => ClaimEnd::Standing,
+        (ClaimFate::TakeBack, Some(e)) => ClaimEnd::Failed(e),
+        (ClaimFate::TakeBack, None) => ClaimEnd::Failed(object_store::Error::Generic { store: "put_claim", source: "a standing claim was judged taken back".into() }),
+    }
 }
 
 /// Who a pack upload is for: the volume (or base, or layer pool) whose manifest will name it, under the fence token it holds. Its marker
@@ -1504,11 +1560,11 @@ impl ContentStore {
         }
     }
 
-    /// Upload a chunk pack to S3 (non-streaming, used by tests and GC).
+    /// Upload a chunk pack to S3 (non-streaming; tests, benches and `test-utils` only).
     ///
     /// S3 key: `{base_path}/chunks/{chunk_idx:04}/{pack_id:016x}.pack`
+    #[cfg(any(test, feature = "test-utils"))]
     #[instrument(skip(self, data), fields(chunk_idx, pack_id, size = data.len()))]
-    #[allow(dead_code)]
     pub async fn put_chunk_pack(
         &self,
         chunk_idx: u32,
@@ -1877,19 +1933,36 @@ impl ContentStore {
         Ok(out)
     }
 
-    /// The collector's own claim on the key. Always its own key, so it never loses to another collector.
+    /// The collector's own claim on the key. Always its own key, so it never loses to another collector. Create-if-absent ([`put_claim`]):
+    /// a claim of another pass under the same token is refused ([`ContentStoreError::PackClaimStanding`]) and never touched.
     pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         self.settle_takebacks().await;
         let path = self.claim_path(chunk_idx, pack_id, token);
-        let result = self.object_store.put(&path, PutPayload::from(token.to_string())).await;
-        self.record_s3_result(&result);
-        if let Err(e) = result {
-            // The collector treats an errored claim as no claim and never clears it: a landed one would retire the key for every writer.
-            self.take_back(&path, "pack claim").await;
-            return Err(e.into());
+        let end = put_claim(&self.object_store, &path, token, if cfg!(feature = "mut_pack_claim_plain_put") { PutMode::Overwrite } else { PutMode::Create }).await;
+        match end {
+            ClaimEnd::Held => {
+                self.record_s3_result(&Ok(()));
+                Ok(())
+            }
+            ClaimEnd::Standing => {
+                self.record_s3_result(&Ok(()));
+                Err(ContentStoreError::PackClaimStanding { chunk_idx, pack_id, token })
+            }
+            ClaimEnd::Failed(e) => {
+                let failed: Result<(), object_store::Error> = Err(e);
+                self.record_s3_result(&failed);
+                // The collector treats an errored claim as no claim and never clears it: a landed one would retire the key for every writer.
+                self.take_back(&path, "pack claim").await;
+                failed.map_err(ContentStoreError::from)
+            }
         }
-        Ok(())
+    }
+
+    /// The claim key of a pass, for tests that arrange a standing claim.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn claim_path_for_test(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {
+        self.claim_path(chunk_idx, pack_id, token)
     }
 
     /// Delete an object whose PUT errored and so may have landed (idempotent: 404 is done). A delete that fails too puts the key on the owed
@@ -1936,10 +2009,17 @@ impl ContentStore {
     /// Drop the collector's own claim (idempotent): after its delete, or on abandon. `gc_liveness::claim_removable` is the rule: only the
     /// owner removes a claim.
     pub async fn clear_own_claim(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
-        if !glidefs_kernels::gc_liveness::claim_removable(token, token, false) {
-            return Ok(());
+        let path = self.claim_path(chunk_idx, pack_id, token);
+        // The owner is the claim's body (`put_claim` writes the token), read here: a claim that is not this pass's is left standing.
+        let owner = match self.object_store.get(&path).await {
+            Ok(r) => String::from_utf8_lossy(&r.bytes().await?).parse::<u64>(),
+            Err(object_store::Error::NotFound { .. }) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if !matches!(owner, Ok(o) if glidefs_kernels::gc_liveness::claim_removable(o, token, false)) {
+            return Err(ContentStoreError::PackClaimStanding { chunk_idx, pack_id, token });
         }
-        match self.object_store.delete(&self.claim_path(chunk_idx, pack_id, token)).await {
+        match self.object_store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -2734,6 +2814,8 @@ mod tests {
     struct EffectThenErr {
         inner: InMemory,
         effect_then_err: std::sync::atomic::AtomicU32,
+        /// The next write lands and the client re-sends it after a 5xx: the answer is the re-send's (a create-only PUT is "already exists").
+        landed_then_resent: std::sync::atomic::AtomicU32,
         err_before: std::sync::atomic::AtomicU32,
         /// Reads (`get_opts`, `head`) fail while set: the re-read after an ambiguous error cannot answer.
         reads_down: std::sync::atomic::AtomicBool,
@@ -2746,6 +2828,7 @@ mod tests {
             Arc::new(Self {
                 inner: InMemory::new(),
                 effect_then_err: 0.into(),
+                landed_then_resent: 0.into(),
                 err_before: 0.into(),
                 reads_down: false.into(),
                 deletes_down: false.into(),
@@ -2770,6 +2853,10 @@ mod tests {
         async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
             if Self::take(&self.err_before) {
                 return Err(Self::s3_503());
+            }
+            if Self::take(&self.landed_then_resent) {
+                self.inner.put_opts(l, p.clone(), o.clone()).await?;
+                return self.inner.put_opts(l, p, o).await;
             }
             let r = self.inner.put_opts(l, p, o).await;
             if r.is_ok() && Self::take(&self.effect_then_err) {
@@ -2898,6 +2985,44 @@ mod tests {
         store.claim_pack(0, 0xabc, 7).await.unwrap_err();
         assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "no claim outlives the failed claim");
         store.claim_pack(0, 0xabc, 7).await.expect("the retry claims");
+    }
+
+    /// A claim that already stands under the collector's token is refused, never overwritten and never taken back: it is another pass's.
+    /// (`mut_pack_claim_plain_put` overwrites it; `mut_claim_collision_taken_back` deletes it.)
+    #[tokio::test]
+    async fn a_pack_claim_that_already_stands_is_refused_and_left() {
+        let store = test_store("db");
+        let standing = store.claim_path(0, 0xabc, 7);
+        store.object_store.put(&standing, PutPayload::from(vec![9u8])).await.unwrap();
+        let err = store.claim_pack(0, 0xabc, 7).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PackClaimStanding { chunk_idx: 0, pack_id: 0xabc, token: 7 }), "{err:?}");
+        assert_eq!(store.owed_takebacks(), 0, "nothing is owed: the claim is not ours to delete");
+        let body = store.object_store.get(&standing).await.unwrap().bytes().await.unwrap();
+        assert_eq!(body.as_ref(), &[9u8], "the standing claim is untouched");
+        store.claim_pack(0, 0xabc, 8).await.expect("another token claims the same key");
+    }
+
+    /// A claim PUT that landed, answered 503 and was re-sent by the client (so the answer is "already exists") is the pass's own claim: held,
+    /// not refused, and it is cleared like any other (a refused one would stand for good: only its owner removes it). A body that cannot be
+    /// read is refused and left. (`mut_claim_own_landed_refused` refuses it.)
+    #[tokio::test]
+    async fn a_claim_that_landed_under_a_retried_put_is_held() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        arm(&raw.landed_then_resent);
+        store.claim_pack(0, 0xabc, 7).await.expect("the claim landed: it is ours");
+        assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1);
+        assert_eq!(store.owed_takebacks(), 0);
+        store.clear_own_claim(0, 0xabc, 7).await.unwrap();
+        assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "and removable: it does not leak");
+
+        arm(&raw.landed_then_resent);
+        raw.reads_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = store.claim_pack(0, 0xdef, 7).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PackClaimStanding { .. }), "an unreadable body is refused: {err:?}");
+        raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.list_claims(0, 0xdef).await.unwrap().len(), 1, "and the claim is left alone");
+        assert_eq!(store.owed_takebacks(), 0);
     }
 
     /// A take-back whose DELETE fails too is owed, counted, and removed by the next call that reaches the store (mutant-free: asserts the
