@@ -16,12 +16,12 @@
 //! deleted), so admission never over-admits while a kernel device is still there. Each hand-off, failed attempt and completion is logged and counted.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glidefs_kernels::ublk_admit_kernel as kernel;
-use glidefs_kernels::ublk_admit_kernel::TeardownStep;
+use glidefs_kernels::ublk_admit_kernel::{DelMode, DelVerdict, TeardownStep};
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use ublk_core::ctrl::UblkCtrl;
 use ublk_core::UblkError;
@@ -39,11 +39,26 @@ pub static TEARDOWNS_COMPLETED: AtomicU64 = AtomicU64::new(0);
 /// Teardown attempts that failed a control command (`STOP_DEV` or `DEL_DEV`).
 pub static TEARDOWN_ATTEMPTS_FAILED: AtomicU64 = AtomicU64::new(0);
 
+/// Deletes that fell back to the synchronous `DEL_DEV` because the kernel answered `DEL_DEV_ASYNC` `-EOPNOTSUPP` (counted once per kernel, then every delete is
+/// synchronous: `glidefs_ublk_del_async_unsupported_total`, `glidefs_ublk_del_sync_total`).
+pub static DEL_ASYNC_UNSUPPORTED: AtomicU64 = AtomicU64::new(0);
+/// Deletes issued synchronously (a kernel without `DEL_DEV_ASYNC`).
+pub static DEL_SYNC: AtomicU64 = AtomicU64::new(0);
+/// Asynchronous deletes the kernel took whose device was not released within the wait (the step failed and is retried, its slots held).
+pub static DEL_NOT_RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Whether this kernel has `DEL_DEV_ASYNC`: true until a kernel answers the opcode `-EOPNOTSUPP`.
+static KERNEL_HAS_DEL_ASYNC: AtomicBool = AtomicBool::new(true);
+
 /// The control commands a teardown issues. `Err` carries the negative errno.
 pub(super) trait CtrlOps: Send + Sync {
     fn stop(&self, dev_id: i32) -> Result<(), i32>;
-    /// `DEL_DEV_ASYNC`: the device leaves the kernel's namespace and is released with its last open handle. Idempotent.
-    fn delete(&self, dev_id: i32) -> Result<(), i32>;
+    /// `DEL_DEV_ASYNC` (`DelMode::Async`): the device leaves the kernel's namespace and is released with its last open handle. `DEL_DEV` (`Sync`):
+    /// returns once the device is released, every handle closed. Idempotent.
+    fn delete(&self, dev_id: i32, mode: DelMode) -> Result<(), i32>;
+    /// Whether the kernel is believed to have `DEL_DEV_ASYNC`.
+    fn async_supported(&self) -> bool;
+    /// The kernel answered `DEL_DEV_ASYNC` as an opcode it does not know: every later delete is synchronous.
+    fn async_unsupported(&self);
     /// `Ok` once the kernel no longer has the device (its number is free); `Err(-EBUSY)` while it still does after a bounded wait.
     fn gone(&self, dev_id: i32) -> Result<(), i32>;
 }
@@ -68,9 +83,22 @@ impl CtrlOps for KernelOps {
         ctrl.kill_dev().map(|_| ()).map_err(|e| errno(&e))
     }
 
-    fn delete(&self, dev_id: i32) -> Result<(), i32> {
+    fn delete(&self, dev_id: i32, mode: DelMode) -> Result<(), i32> {
         let ctrl = UblkCtrl::new_simple(dev_id).map_err(|e| errno(&e))?;
-        ctrl.del_dev_async().map(|_| ()).map_err(|e| errno(&e))
+        match mode {
+            DelMode::Async => ctrl.del_dev_async(),
+            DelMode::Sync => ctrl.del_dev(),
+        }
+        .map(|_| ())
+        .map_err(|e| errno(&e))
+    }
+
+    fn async_supported(&self) -> bool {
+        KERNEL_HAS_DEL_ASYNC.load(Ordering::Relaxed)
+    }
+
+    fn async_unsupported(&self) {
+        KERNEL_HAS_DEL_ASYNC.store(false, Ordering::Relaxed);
     }
 
     fn gone(&self, dev_id: i32) -> Result<(), i32> {
@@ -222,21 +250,39 @@ impl Teardown {
                     return Step::Waiting;
                 }
                 TeardownStep::Delete => {
-                    // Under `mut_teardown_closes_before_delete` the handle closes first, so the kernel's put inside `DEL_DEV` is the last
+                    let mode = kernel::del_mode(self.ops.async_supported());
+                    // Under `mut_teardown_closes_before_delete` the handle closes first, so the kernel's put inside the asynchronous delete is the last
                     // one and the release (an SRCU grace period) runs under its global mutex.
-                    if cfg!(feature = "mut_teardown_closes_before_delete") {
+                    if kernel::close_before_delete(mode) {
                         self.dev = None;
                     }
-                    match self.ops.delete(self.dev_id) {
-                        Ok(()) => {}
-                        Err(e) if kernel::gone_errno(e) => {}
-                        Err(e) => return self.failed("DEL_DEV_ASYNC", e),
+                    let res = match self.ops.delete(self.dev_id, mode) {
+                        Ok(()) => 0,
+                        Err(e) => e,
+                    };
+                    match kernel::del_verdict(mode, res) {
+                        DelVerdict::Issued => {}
+                        DelVerdict::Unsupported => {
+                            // This kernel has no `DEL_DEV_ASYNC`: every delete from now is synchronous. Visible: counted and logged, never silent.
+                            self.ops.async_unsupported();
+                            DEL_ASYNC_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(dev_id = self.dev_id, "ublk teardown: the kernel does not know DEL_DEV_ASYNC; deleting synchronously (slower under churn)");
+                            continue;
+                        }
+                        DelVerdict::Failed => return self.failed(if matches!(mode, DelMode::Async) { "DEL_DEV_ASYNC" } else { "DEL_DEV" }, res),
+                    }
+                    if matches!(mode, DelMode::Sync) {
+                        DEL_SYNC.fetch_add(1, Ordering::Relaxed);
                     }
                     // Closing the handle is what releases the device (outside the kernel's mutex); the device is deleted when its number is free.
                     self.dev = None;
-                    match self.ops.gone(self.dev_id) {
-                        Ok(()) => {}
-                        Err(e) => return self.failed("DEL_DEV (device not released)", e),
+                    let released = match mode {
+                        DelMode::Async => self.ops.gone(self.dev_id),
+                        DelMode::Sync => Ok(()),
+                    };
+                    if !kernel::deleted(mode, released.is_ok()) {
+                        DEL_NOT_RELEASED.fetch_add(1, Ordering::Relaxed);
+                        return self.failed("DEL_DEV_ASYNC (device not released)", released.err().unwrap_or(-libc::EBUSY));
                     }
                     self.settle(true);
                     return Step::Done;
@@ -349,6 +395,12 @@ mod tests {
         deleted: AtomicBool,
         del_errno: i32,
         gone_fails: AtomicUsize,
+        /// The kernel knows `DEL_DEV_ASYNC` (when false it answers it `-EOPNOTSUPP`).
+        async_ok: AtomicBool,
+        /// The errno the asynchronous delete answers when `async_ok` is false.
+        async_errno: i32,
+        /// The teardown has learned the kernel lacks `DEL_DEV_ASYNC`.
+        marked_sync: AtomicBool,
     }
 
     impl Fake {
@@ -360,6 +412,9 @@ mod tests {
                 deleted: AtomicBool::new(false),
                 del_errno: -libc::EBUSY,
                 gone_fails: AtomicUsize::new(0),
+                async_ok: AtomicBool::new(true),
+                async_errno: -libc::EOPNOTSUPP,
+                marked_sync: AtomicBool::new(false),
             })
         }
     }
@@ -378,13 +433,31 @@ mod tests {
             Ok(())
         }
 
-        fn delete(&self, _: i32) -> Result<(), i32> {
+        fn delete(&self, _: i32, mode: DelMode) -> Result<(), i32> {
+            if matches!(mode, DelMode::Async) && !self.async_ok.load(Ordering::SeqCst) {
+                self.log.lock().unwrap().push("del-async-unsupported");
+                return Err(self.async_errno);
+            }
             if dec(&self.del_fails) {
                 self.log.lock().unwrap().push("del-fail");
                 return Err(self.del_errno);
             }
-            self.log.lock().unwrap().push("del");
+            if matches!(mode, DelMode::Sync) {
+                self.log.lock().unwrap().push("del-sync");
+                self.deleted.store(true, Ordering::SeqCst);
+            } else {
+                self.log.lock().unwrap().push("del");
+            }
             Ok(())
+        }
+
+        fn async_supported(&self) -> bool {
+            !self.marked_sync.load(Ordering::SeqCst)
+        }
+
+        fn async_unsupported(&self) {
+            self.log.lock().unwrap().push("mark-sync");
+            self.marked_sync.store(true, Ordering::SeqCst);
         }
 
         fn gone(&self, _: i32) -> Result<(), i32> {
@@ -524,6 +597,9 @@ mod tests {
             deleted: AtomicBool::new(false),
             del_errno: -libc::ENODEV,
             gone_fails: AtomicUsize::new(0),
+            async_ok: AtomicBool::new(true),
+            async_errno: -libc::EOPNOTSUPP,
+            marked_sync: AtomicBool::new(false),
         });
         let (td, _w) = job(Arc::clone(&ops), &counter, 2);
         assert!(td.run_inline(Duration::from_secs(5)).is_ok(), "-ENODEV on the delete is success");
@@ -593,6 +669,7 @@ mod tests {
         ops.gone_fails.store(3, Ordering::SeqCst);
         let (td, _w) = job(Arc::clone(&ops), &counter, 4);
         let td = td.run_inline(Duration::from_secs(5)).err().expect("the device is still there: unfinished");
+        let unreleased0 = DEL_NOT_RELEASED.load(Ordering::Relaxed);
         td.detach("test");
         loop {
             let held = counter.load(Ordering::SeqCst);
@@ -605,6 +682,50 @@ mod tests {
         wait_for(|| counter.load(Ordering::SeqCst) == 0);
         let log = ops.log.lock().unwrap().clone();
         assert_eq!(log.iter().filter(|l| **l == "gone-fail").count(), 3);
+        assert!(DEL_NOT_RELEASED.load(Ordering::Relaxed) >= unreleased0 + 3, "every delete the kernel took but did not release is counted");
         assert_eq!(log.last(), Some(&"gone"));
+    }
+    /// A kernel without `DEL_DEV_ASYNC` answers it `-EOPNOTSUPP`: the delete falls back to the synchronous `DEL_DEV`, handle closed first, counted and
+    /// remembered (the next delete does not ask the async opcode again). Red under `mut_del_mode_ignores_support` (never learns, never deletes).
+    #[test]
+    fn a_kernel_without_async_delete_falls_back_to_the_synchronous_delete_visibly() {
+        struct Handle(Arc<Fake>);
+        impl Drop for Handle {
+            fn drop(&mut self) {
+                self.0.log.lock().unwrap().push("close");
+            }
+        }
+        let fallbacks0 = DEL_ASYNC_UNSUPPORTED.load(Ordering::Relaxed);
+        let sync0 = DEL_SYNC.load(Ordering::Relaxed);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ops = Fake::new(0, 0);
+        ops.async_ok.store(false, Ordering::SeqCst);
+        let (mut td, _w) = job(Arc::clone(&ops), &counter, 2);
+        td.dev = Some(Arc::new(Handle(Arc::clone(&ops))));
+        assert!(td.run_inline(Duration::from_secs(5)).is_ok());
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del-async-unsupported", "mark-sync", "close", "del-sync"], "the synchronous delete runs with the handle closed, and no release wait");
+        assert!(DEL_ASYNC_UNSUPPORTED.load(Ordering::Relaxed) > fallbacks0, "the fallback is counted");
+        assert!(DEL_SYNC.load(Ordering::Relaxed) > sync0, "the synchronous delete is counted");
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        // The next device on this kernel does not ask the asynchronous opcode again.
+        ops.log.lock().unwrap().clear();
+        let (td, _w) = job(Arc::clone(&ops), &counter, 1);
+        assert!(td.run_inline(Duration::from_secs(5)).is_ok());
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del-sync"]);
+    }
+
+    /// Only the answer to an opcode the kernel does not know falls back: an `-EBUSY` (or any other failure) of the asynchronous delete fails the step
+    /// visibly and is retried asynchronously, never turned into a synchronous delete that could hang on a handle that is still open.
+    /// Red under `mut_any_error_is_unsupported`.
+    #[test]
+    fn a_failed_async_delete_is_retried_not_turned_into_a_synchronous_one() {
+        let failed0 = TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let ops = Fake::new(0, 1);
+        let (td, _w) = job(Arc::clone(&ops), &counter, 1);
+        let td = td.run_inline(Duration::from_secs(5)).err().expect("the delete failed: unfinished");
+        assert!(TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed) > failed0, "the failure is counted");
+        assert!(td.run_inline(Duration::from_secs(5)).is_ok());
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del-fail", "del", "gone"], "retried with the same asynchronous delete");
     }
 }

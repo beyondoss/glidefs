@@ -6,7 +6,9 @@ mut_admit_ignores_need	-	kernels	-
 mut_adopt_foreign	-	kernels	-
 mut_ambiguous_not_landed	y	kernels	-
 mut_any_error_is_gone	-	kernels	-
+mut_any_error_is_unsupported	y	kernels	-
 mut_any_id_failure_asks_again	y	kernels	-
+mut_async_delete_counts_as_deleted	y	kernels	-
 mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	-	GAPS:C2
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
@@ -55,6 +57,7 @@ mut_d_gc_end_keeps_running	-	kernels	-
 mut_d_gc_running_covers	-	kernels	-
 mut_d_gc_start_while_running	-	kernels	-
 mut_del_before_removed	-	kernels	-
+mut_del_mode_ignores_support	y	kernels	-
 mut_delete_ignores_marker	-	kernels	-
 mut_delete_ignores_snapshots	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_delete_keeps_markers	-	-	GAPS:C2
@@ -193,7 +196,7 @@ mut_sweep_ignores_age	-	kernels	-
 mut_sweep_ignores_manifest	claimed	kernels	GATES-1
 mut_sweep_ignores_version	-	-	GAPS:C2
 mut_takeback_forgotten	-	glidefs:a_failed_take_back_is_owed_counted_and_removed_on_retry	-
-mut_teardown_closes_before_delete	-	glidefs:the_char_device_handle_closes_after_the_delete_not_before	-
+mut_teardown_closes_before_delete	y	kernels	-
 mut_teardown_deletes_unstopped	-	kernels	-
 mut_teardown_detach_in_caller	-	-	GAPS:C2
 mut_teardown_releases_before_delete	-	kernels	-
@@ -221,10 +224,6 @@ mut_x12_claim_without_recheck	-	kernels	-
 mut_x13_copy_ignores_token	-	kernels	-
 mut_x14_evict_without_drain	-	kernels	-
 mut_x15_reread_clean_proceeds	-	kernels	-
-mut_zc1_evict_ignores_pin	y	glidefs:a_pinned_block_is_not_evicted	-
-mut_zc2_evict_retry_off_by_one	y	kernels	-
-mut_zc3_slot_wait_proceeds	y	kernels	-
-mut_zc4_slot_wait_ignores_deadline	y	kernels	-
 mut_x1_today	claimed	kernels	GATES-1
 mut_x2_commit_before_data	-	kernels	-
 mut_x4_preimage_ignores_token	-	kernels	-
@@ -233,3 +232,7 @@ mut_x6_shard_out_of_range	-	kernels	-
 mut_x7_today	-	kernels	-
 mut_x8_block_order	-	kernels	-
 mut_x9_fetch_before_claim	-	kernels	-
+mut_zc1_evict_ignores_pin	y	glidefs:a_pinned_block_is_not_evicted	-
+mut_zc2_evict_retry_off_by_one	y	kernels	-
+mut_zc3_slot_wait_proceeds	y	kernels	-
+mut_zc4_slot_wait_ignores_deadline	y	kernels	-

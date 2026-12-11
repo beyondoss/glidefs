@@ -1793,6 +1793,15 @@ where
                     let _ = writeln!(output, "# HELP glidefs_ublk_teardown_attempts_failed_total STOP_DEV or DEL_DEV commands of a teardown that failed (retried)");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_teardown_attempts_failed_total counter");
                     let _ = writeln!(output, "glidefs_ublk_teardown_attempts_failed_total {failed}");
+                    for (name, help, v) in [
+                        ("glidefs_ublk_del_async_unsupported_total", "Times the kernel answered DEL_DEV_ASYNC as an opcode it does not know; every delete after is the slower synchronous DEL_DEV. Non-zero means a host kernel without DEL_DEV_ASYNC (delete throughput under churn is capped by one SRCU wait per device)", crate::block::ublk::teardown::DEL_ASYNC_UNSUPPORTED.load(Ordering::Relaxed)),
+                        ("glidefs_ublk_del_sync_total", "ublk devices deleted with the synchronous DEL_DEV (a kernel without DEL_DEV_ASYNC)", crate::block::ublk::teardown::DEL_SYNC.load(Ordering::Relaxed)),
+                        ("glidefs_ublk_del_unreleased_total", "DEL_DEV_ASYNC commands the kernel took whose device was not released within the wait (the step failed, the device keeps its slots and is retried)", crate::block::ublk::teardown::DEL_NOT_RELEASED.load(Ordering::Relaxed)),
+                    ] {
+                        let _ = writeln!(output, "# HELP {name} {help}");
+                        let _ = writeln!(output, "# TYPE {name} counter");
+                        let _ = writeln!(output, "{name} {v}");
+                    }
                 }
                 {
                     use crate::block::ublk::device_map::{GIVE_UPS, QUARANTINED, UNREGISTER_FAILURES, WRITE_FAILURES};
