@@ -26,15 +26,18 @@ pub enum Leak {
     PackIndexCache,
     /// A probe object of the storage compatibility check was not removed.
     ProbeObject,
+    /// A sandbox host mount (`HostMount`) could not be detached on drop: the mount stays until an operator unmounts it.
+    HostMount,
 }
 
-const KINDS: [(Leak, &str); 6] = [
+const KINDS: [(Leak, &str); 7] = [
     (Leak::ScratchManifest, "scratch_manifest"),
     (Leak::PendingMarker, "pending_marker"),
     (Leak::OciMarker, "oci_marker"),
     (Leak::Sidecar, "sidecar"),
     (Leak::PackIndexCache, "pack_index_cache"),
     (Leak::ProbeObject, "probe_object"),
+    (Leak::HostMount, "host_mount"),
 ];
 
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];

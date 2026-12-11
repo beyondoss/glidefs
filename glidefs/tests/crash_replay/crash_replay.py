@@ -337,7 +337,8 @@ def record(a, zc):
     dm = DM(DM_NAME)
     journal = f"{out}/s3journal"
     os.makedirs(journal)
-    st = s3stub.State(mark=dm.mark, journal_dir=journal, delay=a.s3_delay_ms / 1000)
+    st = s3stub.State(mark=dm.mark, journal_dir=journal, delay=a.s3_delay_ms / 1000,
+                       fault_rate=a.s3_fault_rate, fault_seed=a.seed)
     srv = s3stub.serve(st, 19500)
     g = Glidefs(a, "crash", cache, 19500, 19000, f"{out}/glidefs-record.log", zc)
     watchers = []
@@ -380,7 +381,10 @@ def record(a, zc):
         with open(f"{out}/events.jsonl", "w") as f:
             for r in ev.rows:
                 f.write(json.dumps(r) + "\n")
-        print(f"[{zc}] recorded {a.ops} ops in {secs:.1f}s ({a.ops/secs:.0f}/s), s3 ops {st.n}, errors {len(errors)}", flush=True)
+        print(f"[{zc}] recorded {a.ops} ops in {secs:.1f}s ({a.ops/secs:.0f}/s), s3 ops {st.n}, s3 faults {st.faults}, errors {len(errors)}", flush=True)
+        if errors:
+            # A driver error under faults is the daemon failing a write the oracle would then misjudge: stop, never print and go on.
+            raise SystemExit(f"[{zc}] {len(errors)} recording errors, first: {errors[0]!r}")
     finally:
         for p in watchers:
             p.kill()
@@ -564,7 +568,9 @@ def replay(a, zc):
             os.makedirs(mnt, exist_ok=True)
             r = sh(["mount", lo, mnt], check=False)
             if r.returncode:
-                res.update(verdict="INVALID", why="fs mount failed: " + r.stderr.strip()[-200:])
+                # Every crash point is after the base image (a made fs), and ext4 replays its journal on any prefix the device
+                # was guaranteed to hold: an fs that will not mount is a filesystem lost at the cut, not a harness fault.
+                res.update(verdict="FAIL", why="fs mount failed: " + r.stderr.strip()[-200:], log=None)
                 return res
             cut = bisect.bisect_left(s3_pos, p)
             st = s3stub.State()
@@ -624,7 +630,7 @@ def replay(a, zc):
                 rf.write(json.dumps(r) + "\n")
             print(f"[{zc}] {len(results)}/{len(jobs)} entry={r['entry']} {r['policy']:>10} {r['verdict']}"
                   + (f" missing={r.get('missing')}" if r["verdict"] == "FAIL" else "")
-                  + (f" ({r.get('why','')[:80]})" if r["verdict"] in ("INVALID", "RECOVERY_FAIL") else "")
+                  + (f" ({r.get('why','')[:80]})" if r["verdict"] in ("INVALID", "RECOVERY_FAIL") or r.get("why") else "")
                   + f" {r['secs']}s", flush=True)
         with free_lock:
             free.append(r["slot"])
@@ -666,7 +672,7 @@ def replay(a, zc):
     ex.shutdown()
     summ = {v: sum(1 for r in results if r["verdict"] == v) for v in ("PASS", "FAIL", "RECOVERY_FAIL", "INVALID")}
     summ.update(zc=zc, states=len(jobs), points=len(pts), rotation_windows=nwin, wall_s=round(time.time() - t0),
-                fail_in_rotation_window=sum(1 for r in results if r["verdict"] == "FAIL" and r["trace"]["inside_rotation_window"]),
+                fail_in_rotation_window=sum(1 for r in results if r["verdict"] == "FAIL" and r.get("trace", {}).get("inside_rotation_window")),
                 control=next((r["verdict"] for r in results if r["entry"] == synced_i), "missing"))
     json.dump(summ, open(f"{out}/summary.json", "w"), indent=1)
     print(f"[{zc}] SUMMARY {json.dumps(summ)}", flush=True)
@@ -707,6 +713,11 @@ SCENARIOS = {
 }
 
 
+def bad_states(summaries):
+    """States that fail the run: FAIL, RECOVERY_FAIL and INVALID (a state the oracle could not judge is not a pass)."""
+    return sum(s["FAIL"] + s["RECOVERY_FAIL"] + s["INVALID"] for s in summaries)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["run", "record", "replay"])
@@ -724,6 +735,8 @@ def main():
                     help="dirty blocks that trigger a rotation + pack upload")
     ap.add_argument("--s3-delay-ms", dest="s3_delay_ms", type=float, default=10,
                     help="delay the stub adds to every PUT while recording (widens the rotation->upload window)")
+    ap.add_argument("--s3-fault-rate", dest="s3_fault_rate", type=float, default=0.0,
+                    help="fraction of S3 requests the stub answers 503 SlowDown (seeded; no effect on the store)")
     ap.add_argument("--fs-mb", dest="fs_mb", type=int, default=2048)
     ap.add_argument("--points", type=int, default=100)
     ap.add_argument("--policies", default="min,rand",
@@ -751,7 +764,8 @@ def main():
                 r["scenario"] = sc
                 summaries.append(r)
     json.dump(summaries, open(f"{a.out}/summary.json", "w"), indent=1)
-    bad = sum(s["FAIL"] + s["RECOVERY_FAIL"] for s in summaries)
+    # INVALID is a harness fault (the oracle could not judge the state): it fails the run, so an all-INVALID run never passes.
+    bad = bad_states(summaries)
     print("== scenario zc states PASS FAIL RECOVERY_FAIL INVALID control")
     for s in summaries:
         print(f"== {s['scenario']:6} {s['zc']:3} {s['states']:5} {s['PASS']:5} {s['FAIL']:5} {s['RECOVERY_FAIL']:5} {s['INVALID']:5} {s['control']}")

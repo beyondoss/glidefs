@@ -34,6 +34,10 @@ mod tests;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+/// Directory fsyncs that failed after the flushing file's unlink (`glidefs_unlink_dir_sync_failures_total`): every FLUSH retries the sync and fails
+/// until it succeeds, so this counts the failures an operator would otherwise see only as failing flushes.
+pub static UNLINK_DIR_SYNC_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 use crate::block::state::Draining;
 
 pub use config::WriteCacheConfig;
