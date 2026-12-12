@@ -20,7 +20,7 @@
 //! not [`tombed`]), [`thm_a_copy_commits_if_its_source_still_names`] (the converse), [`thm_a_first_read_needs_no_version`],
 //! [`thm_cut_recheck_iff_published_and_manifest_unchanged`], [`thm_sameness_is_equality_of_known_versions`].
 //! Liveness partners (a validator's completeness): [`lemma_a_wiped_volumes_snapshot_is_forkable`] (CE-9), [`lemma_a_live_source_commits`],
-//! [`lemma_a_changed_source_commits_on_a_new_read`], [`lemma_a_cut_whose_head_moved_only_in_version_commits`] (a promote flag does not fail the holder's cut),
+//! [`lemma_a_changed_source_commits_on_a_new_read`], [`lemma_a_fork_source_without_an_etag_is_refused_and_an_etag_cures_it`] (terminal and visible; an ETag from the store cures it), [`lemma_a_cut_whose_head_moved_only_in_version_commits`] (a promote flag does not fail the holder's cut),
 //! and one per refusal: `lemma_a_source_gone_*` (`SourceGone`), `lemma_a_source_tombed_*` (`SourceTombed`), `lemma_a_head_of_another_inc_*` (`HeadOfAnotherInc`),
 //! `lemma_a_head_purging_*` (`HeadPurging`), `lemma_a_inc_tombed_*` (`IncTombed`), [`lemma_a_cut_refusal_is_exactly_its_cause`] (`CutHeadGone`): the refusal is
 //! exactly its cause and the read with that cause cured commits. The cut's own recheck has no production caller yet (`kernels/AHEAD.toml`).
@@ -411,6 +411,38 @@ pub proof fn lemma_a_changed_source_commits_on_a_new_read(via: Via, s_inc: u128)
             via,
             Phase::First,
             SourceRead { s_inc, s: SObs::Present { sameness: Sameness::Differs }, tomb: false, head: Head::Present { inc: s_inc, purging: false } },
+        ) == Verdict::Commit,
+{
+}
+
+/// A fork whose source read carries no ETag (on the first read or the recheck's HEAD) is refused, and that refusal is TERMINAL and VISIBLE, not a wait:
+/// whatever the tomb and the head say, the recheck refuses `SourceChanged` (`router.rs` returns it as `RouterError::ForkSourceChanged` after rolling the
+/// child back; a retry reads the same ETag-less store, so nothing waits on it). It is cured only by the store giving an ETag: under the axiom "a HEAD of an
+/// existing object returns its ETag (S3 Standard always does)", the first read and the recheck both carry `e`, the versions are `Same`, and a live
+/// source commits. The axiom is an assumption about the store, not proven here.
+pub proof fn lemma_a_fork_source_without_an_etag_is_refused_and_an_etag_cures_it(
+    via: Via,
+    s_inc: u128,
+    first: Option<Seq<u8>>,
+    now: Option<Seq<u8>>,
+    tomb: bool,
+    head: Head,
+    e: Seq<u8>,
+)
+    requires
+        first is None || now is None,
+    ensures
+        copy_spec(via, Phase::Recheck, SourceRead { s_inc, s: SObs::Present { sameness: sameness_spec(first, now) }, tomb, head })
+            == Verdict::Refuse(Why::SourceChanged),
+        copy_spec(
+            via,
+            Phase::Recheck,
+            SourceRead {
+                s_inc,
+                s: SObs::Present { sameness: sameness_spec(Some(e), Some(e)) },
+                tomb: false,
+                head: Head::Present { inc: s_inc, purging: false },
+            },
         ) == Verdict::Commit,
 {
 }
