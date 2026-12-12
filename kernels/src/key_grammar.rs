@@ -3109,6 +3109,19 @@ pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
     false
 }
 
+/// `t` is the owner markers' directory, which `delete_all_snapshots` clears.
+#[cfg(not(feature = "mut_purge_shape_omits_owners"))]
+pub open spec fn owner_tree(t: Seq<u8>) -> bool {
+    t =~= word_snapshot_owners()
+}
+
+/// Mutation `mut_purge_shape_omits_owners`: the shape gate leaves out the owner markers' directory, so a purge refuses a key it deletes today (and no
+/// refusal changes: only `thm_the_keys_a_purge_deletes_today_are_allowed` falls).
+#[cfg(feature = "mut_purge_shape_omits_owners")]
+pub open spec fn owner_tree(t: Seq<u8>) -> bool {
+    false
+}
+
 /// The segments of a key under `{db}/` (`sg = split(key after "{db}/")`) that a purge deletes today, and no others:
 /// * `exports/{pool}/manifests/{name}` (`ContentStore::delete_manifest`),
 /// * `exports/{pool}/snapshots/{name}/{seq}` and `exports/{pool}/snapshot-owners/{name}/{owner}[/{closed}]` (`delete_all_snapshots`),
@@ -3120,7 +3133,7 @@ pub open spec fn shape_segs(sg: Seq<Seq<u8>>) -> bool {
     (n == 3 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= word_export_json())
         || (n == 4 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && sg[3].len() > 0)
         || ((n == 5 || n == 6) && sg[0] =~= word_exports() && sg[1].len() > 0
-            && (sg[2] =~= word_snapshots() || sg[2] =~= word_snapshot_owners())
+            && (sg[2] =~= word_snapshots() || owner_tree(sg[2]))
             && sg[3].len() > 0 && sg[4].len() > 0 && (n == 5 || sg[5].len() > 0))
         || (n == 3 && sg[0] =~= word_index() && sg[1] =~= word_images() && ends_json(sg[2]))
         || (n == 3 && sg[0] =~= word_index() && sg[1] =~= word_snapshots() && sg[2].len() > 0)
@@ -3420,7 +3433,10 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
         w0e && g.st[1] < g.en[1] && w2m && g.st[3] < g.en[3]
     } else if n == 5 || n == 6 {
         let w2s = seg_is(rest, g.st[2], g.en[2], snapshots.as_slice());
+        #[cfg(not(feature = "mut_purge_shape_omits_owners"))]
         let w2o = seg_is(rest, g.st[2], g.en[2], owners.as_slice());
+        #[cfg(feature = "mut_purge_shape_omits_owners")]
+        let w2o = false;
         w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5])
     } else {
         false
