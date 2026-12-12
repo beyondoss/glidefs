@@ -280,3 +280,5 @@ mut_worker_panic_forgiven	-	glidefs:a_worker_that_panicked_fails_the_shutdown	-
 mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
 mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-
 mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
+mut_create_conflict_retries	y	kernels	-
+mut_halt_without_fence	y	kernels	-

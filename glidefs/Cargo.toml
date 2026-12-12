@@ -76,6 +76,8 @@ mut_ambiguous_not_landed = ["glidefs-kernels/mut_ambiguous_not_landed"]
 # A failed take-back is forgotten, not owed: `a_failed_take_back_is_owed_counted_and_removed_on_retry`.
 mut_takeback_forgotten = []
 mut_own_conflict_ends_the_drain = ["glidefs-kernels/mut_own_conflict_ends_the_drain"]
+mut_create_conflict_retries = ["glidefs-kernels/mut_create_conflict_retries"]
+mut_halt_without_fence = ["glidefs-kernels/mut_halt_without_fence"]
 mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]

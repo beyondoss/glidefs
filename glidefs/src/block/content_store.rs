@@ -368,6 +368,22 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
     }
 }
 
+impl ContentStoreError {
+    /// How a refused manifest publish failed (`manifest_publish::Failure`), or `None` for any other error (a transient store error: retry). The
+    /// one mapping the ending (`ending_of`) and the fence latch (`latches_fence`) both read.
+    pub fn publish_failure(&self) -> Option<glidefs_kernels::manifest_publish::Failure> {
+        use glidefs_kernels::manifest_publish::Failure;
+        match self {
+            ContentStoreError::ManifestFenced { .. } => Some(Failure::Fenced),
+            ContentStoreError::ManifestGone(_) => Some(Failure::Gone),
+            ContentStoreError::PreconditionFailed(_) => Some(Failure::Conflict),
+            ContentStoreError::ManifestUnversioned(_) => Some(Failure::Unversioned),
+            ContentStoreError::ManifestRaced(_) => Some(Failure::Raced),
+            _ => None,
+        }
+    }
+}
+
 impl From<object_store::Error> for ContentStoreError {
     fn from(e: object_store::Error) -> Self {
         match e {
@@ -426,6 +442,42 @@ static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Total failed take-back DELETEs since start.
 pub fn take_backs_failed() -> u64 {
     TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The refusal a conditional manifest PUT got, from the store's HTTP status. `object_store` reports a 412 as `Precondition`, and on a create-only
+/// PUT re-wraps that 412 (or a 304) as `AlreadyExists` with the `Precondition` / `NotModified` as its source (`aws/mod.rs`, `PutMode::Create`):
+/// both are `KeyExisted`. An `AlreadyExists` whose source is anything else is the 409 (`client/retry.rs`: `StatusCode::CONFLICT`).
+fn refusal_of(e: &object_store::Error) -> glidefs_kernels::manifest_publish::Refusal {
+    use glidefs_kernels::manifest_publish::Refusal;
+    match e {
+        object_store::Error::Precondition { .. } => Refusal::KeyExisted,
+        object_store::Error::AlreadyExists { source, .. }
+            if matches!(
+                source.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. })
+            ) =>
+        {
+            Refusal::KeyExisted
+        }
+        _ => Refusal::CreateConflict,
+    }
+}
+
+/// Publishes abandoned because the manifest key was deleted under them (a purge or fork rollback), by refusal: index 0 = 412, 1 = 409
+/// (`glidefs_manifest_publish_abandoned_total{cause}`).
+static PUBLISH_DELETE_RACE: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Publishes that lost every rebase attempt (`glidefs_manifest_publish_raced_total`): terminal (`Failure::Raced` is `Halt`).
+static MANIFEST_RACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total abandoned publishes since start: `(412, 409)`.
+pub fn publish_delete_race() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PUBLISH_DELETE_RACE[0].load(Relaxed), PUBLISH_DELETE_RACE[1].load(Relaxed))
+}
+
+/// Total rebase-exhausted publishes since start.
+pub fn manifest_raced() -> u64 {
+    MANIFEST_RACED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
@@ -515,7 +567,7 @@ impl ContentStore {
         seen: &ManifestSeen,
         held_token: u128,
     ) -> Result<ManifestSeen, ContentStoreError> {
-        use glidefs_kernels::manifest_publish::{Landing, Mode, Resolution, on_ambiguous, on_conflict, publish_mode};
+        use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
@@ -568,10 +620,24 @@ impl ContentStore {
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
+                                MANIFEST_RACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 return Err(ContentStoreError::ManifestRaced(name.to_string()));
                             }
                         }
-                        Resolution::Gone => return Err(ContentStoreError::ManifestGone(name.to_string())),
+                        Resolution::Gone => {
+                            // An absent re-read after a refusal is a DELETE that won (the S3 conditional-writes documentation: a create-only 409 means a
+                            // concurrent DELETE succeeded first): a purge or a fork rollback. The writer is abandoned, never retried, because a retry
+                            // would re-create a purged volume. Counted by cause.
+                            let refusal = refusal_of(&e);
+                            return match absent_after_refusal(refusal) {
+                                AbsentVerdict::Purged => {
+                                    PUBLISH_DELETE_RACE[refusal as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    warn!(name, ?refusal, "manifest publish abandoned: the key was deleted under it (a purge or a rollback)");
+                                    Err(ContentStoreError::ManifestGone(name.to_string()))
+                                }
+                                AbsentVerdict::Retry => continue,
+                            };
+                        }
                         Resolution::Fenced => {
                             let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
                             return Err(ContentStoreError::ManifestFenced {
@@ -2241,6 +2307,19 @@ mod tests {
         assert!(matches!(err, ContentStoreError::ManifestRaced(_)), "{err:?}");
         assert_eq!(store.updates.load(Ordering::SeqCst), glidefs_kernels::attempts::bound(Site::ManifestRebase), "PUTs before it gave up");
         assert_eq!(store.updates.load(Ordering::SeqCst), 3, "the bound the loop had as a literal");
+    }
+
+    /// The metric's `cause` is the store's real refusal: a create-only 412 (re-wrapped by `object_store` as `AlreadyExists` over a `Precondition`) is
+    /// 412 like an If-Match 412; only an `AlreadyExists` with no such source is the 409.
+    #[test]
+    fn a_refusal_is_classified_by_its_status() {
+        use glidefs_kernels::manifest_publish::Refusal;
+        let pre = || object_store::Error::Precondition { path: "m".into(), source: "412".into() };
+        let wrapped = |inner: object_store::Error| object_store::Error::AlreadyExists { path: "m".into(), source: Box::new(inner) };
+        assert_eq!(refusal_of(&pre()), Refusal::KeyExisted);
+        assert_eq!(refusal_of(&wrapped(pre())), Refusal::KeyExisted, "a create-only 412");
+        assert_eq!(refusal_of(&wrapped(object_store::Error::NotModified { path: "m".into(), source: "304".into() })), Refusal::KeyExisted);
+        assert_eq!(refusal_of(&object_store::Error::AlreadyExists { path: "m".into(), source: "409".into() }), Refusal::CreateConflict);
     }
 
     /// `marker_release`: a publish deletes only the markers of packs its manifest names, and a marker whose delete the store did not confirm
