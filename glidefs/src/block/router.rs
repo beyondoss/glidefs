@@ -8517,13 +8517,14 @@ mod tests {
     async fn a_snapshots_tag_whose_snapshot_vanishes_is_taken_back() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
-        // The cut's sequence is the write counter: the snapshot's key is known once it is cut, so cut first and tag that snapshot's bytes.
+        // A cut's sequence is its own W-cut's slot, and every cut takes the next one (CE-11), even with no write between: the tag's cut is the
+        // slot after the probe's, so its snapshot's key is known once the probe is cut.
         let probe = router.snapshot_export("src", None).await.unwrap();
-        let seq = probe.sequence;
+        let seq = probe.sequence + 1;
         let victim = format!("test/exports/src/snapshots/src/{seq:020}");
         *store.vanish_on_put.lock() = Some(("/manifests/rel2".to_string(), victim));
         let tagged = router.snapshot_export("src", Some("rel2")).await;
-        // The second cut shares the sequence (no write between): its snapshot is the one the tag's recheck reads.
+        // The second cut's snapshot is the one the tag's recheck reads.
         match tagged {
             Err(_) => {}
             Ok(r) => assert_eq!(r.sequence, seq),

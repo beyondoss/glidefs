@@ -4631,11 +4631,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let resp = request(&router, Method::POST, "/api/exports/vol/snapshot", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        // The cut's sequence is its W-cut's slot: read it off the snapshot's id.
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        let seq: u64 = id.rsplit('@').next().unwrap().parse().unwrap();
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let entry = store.position("DELETE", "index/snapshots/vol@0.json").unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
-        let manifest = store.position("DELETE", "snapshots/vol/00000000000000000000").unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
+        let entry = store.position("DELETE", &format!("index/snapshots/vol@{seq}.json")).unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
+        let manifest = store.position("DELETE", &format!("snapshots/vol/{seq:020}")).unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
         assert!(entry < manifest, "the index entry goes before its manifest (entry at {entry}, manifest at {manifest})");
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
     }
