@@ -2161,11 +2161,8 @@ fn parse_duration(s: &str) -> Result<Duration> {
 // Public API for testing
 // ---------------------------------------------------------------------------
 
-#[cfg(any(test, feature = "test-utils"))]
-#[allow(dead_code)]
-/// Run GC reconciliation on a single content store prefix.
-/// Exposed for integration testing.
 /// The root scan of the heads alone: whether it completed, and how many heads it read.
+#[cfg(test)]
 pub(crate) async fn scan_heads_for_test(content_store: &ContentStore) -> (bool, usize) {
     let mut packs = HashMap::new();
     let mut stats = GcStats::default();
@@ -2173,6 +2170,10 @@ pub(crate) async fn scan_heads_for_test(content_store: &ContentStore) -> (bool, 
     (complete, stats.manifests_scanned)
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(dead_code)]
+/// Run GC reconciliation on a single content store prefix.
+/// Exposed for integration testing.
 pub async fn reconcile_prefix_for_test(
     content_store: &ContentStore,
     state: &mut GcState,
