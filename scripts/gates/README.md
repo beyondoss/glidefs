@@ -9,6 +9,7 @@ Decisions live in pure kernels (`kernels/`, proven in Verus). These gates keep t
 | `gate-sites.py` failloud | a Result on a store/S3/fs/channel effect is dropped (`let _ =`, `.ok()`, `.is_ok()` as a bool) or only logged | `sites.tsv` |
 | `gate-sites.py` bound | an inline give-up bound (`for _ in 0..N`, `MAX_*` loop limit) is not a kernel item | `sites.tsv` |
 | `gate-mutants.py` | a `mut_*` feature has no registry row, is not forwarded to `glidefs`, has no cfg site (vacuous), is cfg'd but undeclared, or names a test that does not exist; CI names a mutant by hand; a kernel module has no production caller and is not in `kernels/AHEAD.toml`; an `AHEAD.toml` entry has a production caller or names nothing | `mutants.tsv` |
+| `gate-design.py` | a design rule (`DESIGN-RULES.tsv`) is live without its kernel fn, production caller, model actor, test, Verus-swept mutant and backend clause all resolving; an open rule resolves (flip it); a new open rule, a lost live rule or a deleted rule vs base; at a release (`--release`) a rule's kernel is still in `kernels/AHEAD.toml`; the request-budget test (`request_budget` in `glidefs/src/block/api.rs`, T8.3) is missing or accepts fewer requests than its exact budget | `DESIGN-RULES.tsv` |
 | `gate-unsafe.py` | an `unsafe` block/fn/impl has no `// SAFETY:` comment (above it, on its line, or first inside) beyond the per-file backlog in `unsafe-baseline.tsv`; a baseline row is stale or grew | `unsafe-baseline.tsv` |
 | `sweep-mutants.sh` (AWS) | a registered mutant leaves its test green | `mutants.tsv` |
 
@@ -38,3 +39,17 @@ The gate fails `AHEAD-WIRED` when a listed entry gains a production caller (the 
 GlideFS has no `proof/properties.toml` (no property rows). Beyond's `claims` tool checks that every proven row names a mutant and every
 refusal has a liveness partner; `mutants.tsv` is the mutant half of that. Rows with a stated proof, a mutant and a liveness partner are
 the next format step (see the PR body).
+
+## Design rules and the request budget (T8)
+
+`DESIGN-RULES.tsv`: `id section kernel prod model test mutants backend live ref rule`. `live y` = every column resolves, checked by `gate-design.py`
+(the production caller's and the model actor's bodies, outside cfg(test), call the kernel fn: the body walk proves the call is present, not that it
+is reached; the mutant column is the real check). `live n` = tracked (`ref` names the tracker row); an open row only leaves that state. The 80 seed rows
+are the 12-12 conformance audit (layout-v51 e538b334). `backend`: `s3`, `ddb`, or `-` for a rule no backend changes.
+
+`request_budget` (`glidefs/src/block/api.rs`) drives a sandbox's life through the HTTP API in the order instd sends it and asserts the EXACT
+(GET, HEAD, PUT, LIST, DELETE) of each op, warm and cold. A PR that changes a request count changes a number there, deliberately. X (T7.6, the
+unattributed request of the AWS cycle) is a separately named line, never folded in.
+
+The gate's own mutants (`mut_gate_ignores_model_column`, `mut_budget_at_most`) are env switches on `gate-design.py` (`GATE_DESIGN_MUTANT`), not cargo
+features; `test-gate-design.sh --mutants` demands each turns the self-test red.

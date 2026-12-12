@@ -4593,6 +4593,118 @@ mod tests {
         assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
     }
 
+    /// Requests of one op, as (GET, HEAD, PUT, LIST, DELETE).
+    type Reqs = (usize, usize, usize, usize, usize);
+
+    fn reqs_of(store: &CountingStore) -> Reqs {
+        (store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST"), store.total("DELETE"))
+    }
+
+    /// T8.3 request budget: the S3 requests of each op of a sandbox's life, driven through the HTTP API in the order instd sends them
+    /// (create from a base, detach = drain + tag + retaining delete, purge; a churn purges a detached volume by re-attaching it from its tag
+    /// first). Each op's budget is EXACT: a count below budget is a skipped fence or recheck, so it fails too (`mut_budget_at_most` in
+    /// gate-design.py is the gate that refuses a `<=` here). The numbers below are what layout-v51 does TODAY (DESIGN-v5.2-delta T-COUNTS,
+    /// "today" column); every PR that changes a request count changes a number here, deliberately, and says why.
+    ///
+    /// X (T7.6, the unattributed request of the measured AWS cycle) is NOT in these numbers and not in any hermetic run: it is a request
+    /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
+    const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
+
+    /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
+    /// Measured on layout-v51 e538b334 (n = 1: the in-memory store is deterministic). Against T-COUNTS "today": a clean detach is 7 PUTs here (drain 1, tag
+    /// 2, retaining delete 4: the four head writes of T7.1 are the delete's), create from a base is R4 H1 W3 (the head twice and `export.json`), and the
+    /// held purge is R2 H1 W1 L2 D5. The cold node reads the same objects as the warm one: this store has no latency to hide a cache behind, so a cache
+    /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
+    /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
+    const BUDGET_WARM: &[(&str, Reqs)] = &[
+        ("create from a base", (4, 1, 3, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 3, 0, 0)),
+        ("detach clean: drain", (0, 0, 1, 0, 0)),
+        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 5)),
+    ];
+    const BUDGET_COLD: &[(&str, Reqs)] = &[
+        ("create from a base", (4, 1, 3, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 3, 0, 0)),
+        ("detach clean: drain", (0, 0, 1, 0, 0)),
+        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 5)),
+    ];
+
+    /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
+    /// (drain, tag, retaining delete), the churn's re-attach from its tag, and the purge while held.
+    async fn drive_sandbox_life(router: &Arc<ExportRouter>, store: &CountingStore, vol: &str) -> Vec<(&'static str, Reqs)> {
+        let mut out = Vec::new();
+        let mut op = |label: &'static str, store: &CountingStore| {
+            out.push((label, reqs_of(store)));
+            store.reset();
+        };
+        store.reset();
+        let from = r#"{"size_gb": 0.01, "from": "image:ubuntu", "generation": 2, "lease_revision": 1}"#;
+        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "create {vol}:\n{}", store.table());
+        op("create from a base", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/snapshot"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "cut {vol}:\n{}", store.table());
+        op("cut, nothing dirty", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/drain"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "drain {vol}:\n{}", store.table());
+        op("detach clean: drain", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/tag"), Some(&format!(r#"{{"tag": "{vol}"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "tag {vol}:\n{}", store.table());
+        op("detach clean: tag", store);
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "retaining delete {vol}:\n{}", store.table());
+        op("detach clean: retaining delete", store);
+        let again = format!(r#"{{"size_gb": 0.01, "from": "image:{vol}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(&again)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "reattach {vol}:\n{}", store.table());
+        op("churn: reattach from the tag", store);
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}?purge=true&generation=2&lease_revision=1"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "purge {vol}:\n{}", store.table());
+        op("purge, held on this node", store);
+        out
+    }
+
+    /// The ops that moved off their budget, as one line each (empty: every op is exactly on budget). Prints the table either way.
+    fn check_budget(name: &str, got: &[(&'static str, Reqs)], want: &[(&str, Reqs)]) -> Vec<String> {
+        let mut table = String::new();
+        let mut bad = Vec::new();
+        for (i, (label, g)) in got.iter().enumerate() {
+            let (wl, w) = want[i];
+            assert_eq!(*label, wl, "{name}: the budget table and the drive are in the same order");
+            table.push_str(&format!("  {label:<34} GET {} HEAD {} PUT {} LIST {} DELETE {}   (budget {w:?})\n", g.0, g.1, g.2, g.3, g.4));
+            if *g != w {
+                bad.push(format!("{label}: got {g:?}, budget {w:?}"));
+            }
+        }
+        eprintln!("== request_budget ({name}); X: {X_UNATTRIBUTED} ==\n{table}");
+        bad.into_iter().map(|b| format!("{name}: {b}")).collect()
+    }
+
+    /// The request budget of the sandbox cycle (T8.3): exact counts per op on a warm node and on a cold one.
+    #[tokio::test]
+    async fn request_budget() {
+        let store = Arc::new(CountingStore::default());
+        let warm = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        // Setup, not budgeted: a blessed base (`ubuntu`).
+        assert_eq!(request(&warm, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let seq = body_json(request(&warm, Method::POST, "/api/exports/golden/snapshot", None).await).await["sequence"].as_u64().unwrap();
+        let promote = format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#);
+        assert_eq!(request(&warm, Method::POST, "/api/exports/golden/promote-base", Some(&promote)).await.status(), StatusCode::OK);
+
+        let mut moved = check_budget("warm node", &drive_sandbox_life(&warm, &store, "box-warm").await, BUDGET_WARM);
+
+        // A node that has read nothing: every cache is empty, the store is the same.
+        let cold = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        moved.extend(check_budget("cold node", &drive_sandbox_life(&cold, &store, "box-cold").await, BUDGET_COLD));
+        assert!(moved.is_empty(), "the request budget moved (exact, in either direction): update the number deliberately and say why:\n{}", moved.join("\n"));
+    }
+
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
     /// Prints p50 and p95 of the PUT's latency; `--features mut_serial_resolve` is the serial "before".
     #[tokio::test]
