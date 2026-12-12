@@ -498,6 +498,40 @@ enum Detaching {
 }
 
 /// What `claim_for_create` took.
+/// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
+/// once that is acknowledged (`attach_kernel::attach_fate`). Holds the name in `going_live` until dropped.
+pub struct PendingLive {
+    handle: Arc<crate::head::HeadHandle>,
+    /// Milliseconds the create-only head PUT and the source recheck took (the `Live` PUT is timed by the caller, beside its io).
+    pub head_create_ms: u64,
+    pub recheck_ms: u64,
+    _hold: LiveHold,
+}
+
+impl PendingLive {
+    /// `W-live`: `Creating -> Live`. The one PUT the create's recheck gates.
+    pub async fn go_live(&self) -> Result<(), RouterError> {
+        self.handle.live().await.map_err(|e| RouterError::ContentStore(e.into()))
+    }
+
+    /// The head's handle, to run [`Self::go_live`] without borrowing the whole value.
+    pub fn handle(&self) -> Arc<crate::head::HeadHandle> {
+        Arc::clone(&self.handle)
+    }
+}
+
+/// RAII membership of a name in `going_live`: the name leaves when the create's attach ends (acknowledged, unwound, or dropped).
+struct LiveHold {
+    set: Arc<dashmap::DashSet<String>>,
+    name: String,
+}
+
+impl Drop for LiveHold {
+    fn drop(&mut self) {
+        self.set.remove(&self.name);
+    }
+}
+
 enum Creating {
     /// The name is held `Closing` (until the mark drops); `None` only when no claim is made (a mutant).
     Held(Option<ClosingMark>),
@@ -766,6 +800,11 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Creates whose `Creating -> Live` PUT, run beside the attach's local io, failed: the attach was unwound (`glidefs_create_live_failures_total`).
+    create_live_failures: AtomicU64,
+    /// Names whose fork head is `Creating` while its `Live` PUT runs beside the attach's io: a re-PUT of the name is told to retry, never handed the
+    /// export (`LiveHold`).
+    going_live: Arc<dashmap::DashSet<String>>,
     /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
     unindexed_bases: AtomicU64,
     /// The store's conditional DELETE (S3 `If-Match`): a refused promote removes the base its own PUT wrote with it, and with nothing else. `None`
@@ -1169,6 +1208,8 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            create_live_failures: AtomicU64::new(0),
+            going_live: Arc::new(dashmap::DashSet::new()),
             unindexed_bases: AtomicU64::new(0),
             cond_delete,
             #[cfg(any(test, feature = "test-utils"))]
@@ -2071,6 +2112,21 @@ impl ExportRouter {
         self.fork_rollback_failures.load(Ordering::Relaxed)
     }
 
+    /// Creates whose head `Live` PUT failed beside the attach's io (`glidefs_create_live_failures_total`).
+    pub fn create_live_failures(&self) -> u64 {
+        self.create_live_failures.load(Ordering::Relaxed)
+    }
+
+    /// Count a failed `Creating -> Live` PUT of a create that was unwound for it.
+    pub fn count_create_live_failure(&self) {
+        self.create_live_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The name's fork head is `Creating`, its `Live` PUT not yet acknowledged: a re-PUT must not be answered with the export.
+    pub fn is_going_live(&self, name: &str) -> bool {
+        self.going_live.contains(name)
+    }
+
     /// A fork failed with `cause` after it sent `sent` as the child's manifest (or tried to): remove what the fork wrote, and nothing else.
     /// The name is re-read and compared with the bytes sent (`object_owner::child_rollback`): a PUT that landed and answered with an error is
     /// the fork's and goes, a create-only PUT that was refused leaves another writer's volume at the name and it stays, a read that failed
@@ -2195,15 +2251,41 @@ impl ExportRouter {
         snapshot_sequence: Option<u64>,
         attempt: Option<&UnsavedAttempt>,
     ) -> Result<(), RouterError> {
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, attempt, false).await.map(|_| ())
+    }
+
+    /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head
+    /// `Creating`, and the caller must make it `Live` before it answers success (`attach_kernel`: a kept export is live) or unwind it. Order of
+    /// store transitions is unchanged: `Creating` PUT, source recheck, `Live` PUT.
+    pub async fn create_export_deferred(
+        &self,
+        config: ExportConfig,
+        readonly: bool,
+        manifest_name: Option<&str>,
+        snapshot_sequence: Option<u64>,
+        attempt: Option<&UnsavedAttempt>,
+    ) -> Result<Option<PendingLive>, RouterError> {
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, attempt, true).await
+    }
+
+    async fn create_export_with(
+        &self,
+        config: ExportConfig,
+        readonly: bool,
+        manifest_name: Option<&str>,
+        snapshot_sequence: Option<u64>,
+        attempt: Option<&UnsavedAttempt>,
+        defer_live: bool,
+    ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
         // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
         // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
         // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
-        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp).await {
+        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp, defer_live).await {
             Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
                 self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
                 warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
-                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp).await
+                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live).await
             }
             r => r,
         }
@@ -2216,8 +2298,10 @@ impl ExportRouter {
         manifest_name: Option<&str>,
         snapshot_sequence: Option<u64>,
         stamp: Option<(u64, u64, u128)>,
-    ) -> Result<(), RouterError> {
+        defer_live: bool,
+    ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
+        let mut pending: Option<PendingLive> = None;
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
@@ -2241,7 +2325,7 @@ impl ExportRouter {
         // bound, not a hard regulator — acceptable.
         if self.exports.contains_key(&name) {
             info!("Export '{}' already exists, skipping creation", name);
-            return Ok(());
+            return Ok(None);
         }
         if self.exports.len() >= self.max_exports {
             return Err(RouterError::ExportLimitReached {
@@ -2255,7 +2339,7 @@ impl ExportRouter {
         let _creating = match self.claim_for_create(&name)? {
             Creating::Serving => {
                 info!("Export '{}' already exists, skipping creation", name);
-                return Ok(());
+                return Ok(None);
             }
             held => held,
         };
@@ -2458,6 +2542,7 @@ impl ExportRouter {
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
+                let t_head = Instant::now();
                 let handle = match heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
@@ -2478,6 +2563,9 @@ impl ExportRouter {
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
                     Err(e) => return Err(self.rollback_unanswered_create(&content_store, &name, &def, RouterError::ContentStore(e.into())).await),
                 };
+                let head_create_ms = t_head.elapsed().as_millis() as u64;
+                let mut recheck_ms = 0u64;
+                let handle = Arc::new(handle);
                 let (child, _) = handle.current().await;
                 // The collector scans the snapshots, then the heads: a child head in the store before its source goes is seen by the head scan.
                 // The fork goes live only if its source is still found at the version it read; else the child is deleted and the fork fails
@@ -2488,10 +2576,12 @@ impl ExportRouter {
                         None if is_base || source_is_tag => ForkSource::Manifest(manifest_name),
                         None => ForkSource::Head(manifest_name),
                     };
+                    let t_recheck = Instant::now();
                     let recheck = match content_store.head_fork_source(fork_source).await {
                         Ok(head) => head,
                         Err(e) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
                     };
+                    recheck_ms = t_recheck.elapsed().as_millis() as u64;
                     let cached = manifest_cache_hit == Some(true);
                     // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
                     // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
@@ -2511,11 +2601,17 @@ impl ExportRouter {
                         let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string(), cached };
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, changed).await);
                     }
-                    if let Err(e) = handle.live().await {
+                    if defer_live {
+                        // The recheck passed. The head stays `Creating` here: the caller runs `Live` beside its local io and answers success only
+                        // after it is acknowledged. The name is held out of a re-PUT's reach from before the export is visible (`LiveHold`).
+                        self.going_live.insert(name.clone());
+                        pending = Some(PendingLive { handle: Arc::clone(&handle), head_create_ms, recheck_ms, _hold: LiveHold { set: Arc::clone(&self.going_live), name: name.clone() } });
+                    } else if let Err(e) = handle.live().await {
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, RouterError::ContentStore(e.into())).await);
                     }
                 }
-                cache.set_head(Arc::new(handle)).await;
+                // `Live` moves neither `inc`, `published` nor `tok`, which is all `set_head` reads, so a deferred head is set before it.
+                cache.set_head(handle).await;
             } else {
                 // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the head it holds with a copy that names the
                 // same packs: the writer attaches at its own token and commits the copy (the size it grew to) as its next commit.
@@ -2863,7 +2959,7 @@ impl ExportRouter {
                     name
                 );
                 state.flush_handle.abort();
-                return Ok(());
+                return Ok(pending);
             }
             Entry::Vacant(slot) => {
                 slot.insert(state);
@@ -2892,7 +2988,7 @@ impl ExportRouter {
             "create_export timing"
         );
 
-        Ok(())
+        Ok(pending)
     }
 
     /// Snapshot an export: flush dirty blocks to S3 and upload a manifest.
@@ -10542,6 +10638,28 @@ mod tests {
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         assert!(matches!(failed, Err(RouterError::ContentStore(_))), "the HEAD's error is the fork's: {failed:?}");
         assert_eq!(store.keys().await, before, "a failed fork left objects in the store");
+    }
+
+    /// A deferred fork leaves its child head `Creating` in the store, in the map, and its name held (`is_going_live`) until the caller makes it
+    /// `Live`: the caller's `Live` PUT is the one transition the recheck gates, run later and exactly once. Dropping the pending releases the name.
+    #[tokio::test]
+    async fn a_deferred_fork_holds_its_name_until_live_is_acknowledged() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, _before) = fork_fault_setup(&temp).await;
+        let stored_life = || async {
+            let bytes = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
+            crate::head::decode(&crate::head::key_of("child"), &bytes).unwrap().0.head().life
+        };
+
+        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), None, None).await.unwrap().expect("a fork into a new name is deferred");
+        assert!(router.is_going_live("child"), "the name is held from before the export is visible");
+        assert!(router.get_handler("child").await.is_some(), "the export is in the map");
+        assert_eq!(stored_life().await, crate::head::HeadLife::Creating, "the recheck passed and the head is still Creating");
+        pending.go_live().await.expect("the Live PUT");
+        assert_eq!(stored_life().await, crate::head::HeadLife::Live);
+        assert!(router.is_going_live("child"), "released by the attach's end, not by the PUT");
+        drop(pending);
+        assert!(!router.is_going_live("child"));
     }
 
     /// The same end when the source went away before the recheck (`ForkSourceChanged`): the child goes.
