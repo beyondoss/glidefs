@@ -131,29 +131,13 @@ pub enum Readback {
     Unreadable,
 }
 
-/// What a create refused as "exists" means once the key was read back: present, it exists; absent, a delete won; unreadable, no answer.
-#[cfg(not(feature = "mut_metastore_deleted_is_exists"))]
-pub open spec fn refused_create_spec(r: Readback) -> Answer {
-    match r {
-        Readback::Present => Answer::ConditionFailed,
-        Readback::Absent => Answer::Deleted,
-        Readback::Unreadable => Answer::Other,
-    }
-}
-
-/// Mutation: an absent key after a refused create is read as "exists".
-#[cfg(feature = "mut_metastore_deleted_is_exists")]
-pub open spec fn refused_create_spec(r: Readback) -> Answer {
-    match r {
-        Readback::Present => Answer::ConditionFailed,
-        Readback::Absent => Answer::ConditionFailed,
-        Readback::Unreadable => Answer::Other,
-    }
-}
-
+/// What a create refused as "exists" means once the key was read back. The ensures is the property (the verdict each readback must yield),
+/// not a second copy of the body: present is a refusal, absent is a concurrent delete (never a refusal), unreadable is no answer.
 pub fn refused_create(r: Readback) -> (a: Answer)
     ensures
-        a == refused_create_spec(r),
+        r == Readback::Present ==> verdict_spec(Call::Create, a) == Verdict::Rejected,
+        r == Readback::Absent ==> verdict_spec(Call::Create, a) == Verdict::DeletedConcurrently,
+        r == Readback::Unreadable ==> verdict_spec(Call::Create, a) == Verdict::Ambiguous,
 {
     match r {
         Readback::Present => Answer::ConditionFailed,
@@ -183,13 +167,12 @@ pub proof fn thm_a_condition_failure_is_never_ambiguous(c: Call)
 {
 }
 
-/// A create refused with the key read back absent is a concurrent delete, never "already exists" (red under `mut_metastore_deleted_is_exists`).
+/// A create refused with the key read back absent is a concurrent delete, never "already exists": `refused_create`'s ensures carries it (red under
+/// `mut_metastore_deleted_is_exists`); here, the verdicts a refusal's answers map to.
 pub proof fn thm_a_concurrent_delete_is_never_a_refusal()
     ensures
-        verdict_spec(Call::Create, refused_create_spec(Readback::Absent)) == Verdict::DeletedConcurrently,
-        verdict_spec(Call::Create, refused_create_spec(Readback::Absent)) != Verdict::Rejected,
-        verdict_spec(Call::Create, refused_create_spec(Readback::Present)) == Verdict::Rejected,
-        verdict_spec(Call::Create, refused_create_spec(Readback::Unreadable)) == Verdict::Ambiguous,
+        verdict_spec(Call::Create, Answer::Deleted) == Verdict::DeletedConcurrently,
+        verdict_spec(Call::Create, Answer::Deleted) != Verdict::Rejected,
         verdict_spec(Call::PutIf, Answer::Deleted) == Verdict::Ambiguous,
 {
 }
