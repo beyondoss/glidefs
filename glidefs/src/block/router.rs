@@ -5,9 +5,10 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, cached_source_serves, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
+use glidefs_kernels::create_kernel;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
 use crate::block::pack_index_cache::PackIndexCache;
@@ -2423,9 +2424,16 @@ impl ExportRouter {
                 };
                 let cached = manifest_cache_hit == Some(true);
                 // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
-                if fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
-                    || (cached && !cached_source_serves(source_version.as_deref(), &recheck))
-                {
+                // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
+                // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
+                let refused = if snapshot_sequence.is_some() {
+                    let read = fork_source_read(source_version.as_deref(), &recheck);
+                    let (_, act) = create_kernel::step(create_kernel::Req::Snapshot, create_kernel::Ph::Created { w: create_kernel::Witness::None }, create_kernel::Ev::Recheck(read));
+                    act != create_kernel::Act::GoLive
+                } else {
+                    fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
+                };
+                if refused || (cached && !cached_source_serves(source_version.as_deref(), &recheck)) {
                     // Evict the stale entry so the retry reads the store.
                     if let (true, Some(key)) = (cached, &source_cache_key) {
                         self.manifest_cache.remove(key);

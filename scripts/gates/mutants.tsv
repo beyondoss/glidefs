@@ -16,6 +16,7 @@ mut_async_delete_counts_as_deleted	y	kernels	-
 mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	kernels	-
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
+mut_attach_serves_creating	y	kernels	-
 mut_attach_stamp_unconditional	claimed	glidefs:test_an_attach_stamp_cannot_overwrite_a_purge_claim	GATES-1
 mut_attempts_off_by_one	-	kernels	-
 mut_attempts_retries_permanent	-	kernels	-
@@ -36,6 +37,7 @@ mut_c2_purge_keeps_strand	-	kernels	-
 mut_c2_resume_done	-	kernels	-
 mut_c2_today	claimed	kernels	GATES-1
 mut_cache_serves_unchecked	-	kernels	-
+mut_child_live_before_recheck	y	kernels	-
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_own_landed_refused	y	kernels	-
 mut_classify_ignores_suffix	y	kernels	-
@@ -95,6 +97,7 @@ mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
 mut_expired_cut_writes	y	glidefs:test_an_expired_owned_cut_writes_nothing	-
+mut_exists_retries_put	y	kernels	-
 mut_export_leaves_before_the_final_sync	y	kernels	-
 mut_f10_today	-	glidefs:test_replay_fails_on_an_io_error_instead_of_dropping_the_rest	-
 mut_f11_today	-	glidefs:a_skipped_syncing_block_with_no_flushing_file_is_held	-
@@ -185,6 +188,7 @@ mut_probe_reread_unbounded	y	kernels	-
 mut_probe_unreadable_retries	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_rollback_ignores_inc	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_tag_fork_skips_recheck	y	kernels	-
 mut_skip_post_claim_head	y	glidefs:a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again	-
