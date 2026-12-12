@@ -1,5 +1,7 @@
-//! Theorem G: no pack is deleted while any reachable manifest, snapshot, fork or in-flight publish names it; and a pack no root names is
-//! reclaimed. No clock, any grace (`--grace-period 0` included), any number of collectors interleaved in any way. The decisions are kernel
+//! Theorem G: with every root class read in ONE observation (`GObs`), no pack is deleted while any reachable manifest, snapshot, fork or
+//! in-flight publish names it; and a pack no root names is reclaimed. No clock, any grace (`--grace-period 0` included), any number of
+//! collectors interleaved in any way. G does NOT model how production reads a class (LIST, then a GET per object over time) while copies land
+//! new roots and their sources drop the pack or go: that is Theorem H, [`crate::gc_hop`], whose epoch rule the collector's second scan also obeys. The decisions are kernel
 //! fns called verbatim by the collector (`cli::gc::reconcile_prefix`), the pack upload (`ContentStore::stream_chunk_pack`) and the fork
 //! (`ExportRouter::create_export`); the model below calls their specs.
 //!
@@ -23,7 +25,8 @@
 //!   nobody removes its claim, so no writer revives the key meanwhile and its late delete finds nothing named. The collector lease only
 //!   makes tokens unique and orders work (liveness); safety does not read it.
 //! * **Forks.** A fork reads its source, PUTs the child manifest, and re-reads the source; it commits only if the source is still found at
-//!   the version it read ([`copy_verdict::copy_verdict`]), else rolls the child back. Snapshots scanned first, manifests last.
+//!   the version it read ([`copy_verdict::copy_verdict`]), else rolls the child back. Snapshots scanned first, manifests last. (G reads a class in one
+//!   event; a fork child that is itself copied, a cut and a snapshot delete are Theorem H's.)
 //! * **Fail closed.** A root that cannot be read makes the scan incomplete: nothing is deleted.
 //!
 //! * [`thm_g_no_named_pack_is_deleted`]: along every sequence of events of ANY number of collectors (`PS::cols`, a map from token to pass)
