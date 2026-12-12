@@ -19,8 +19,20 @@
 //!   unreachable reply is never a permanent refusal and never a pass: the caller retries from the start, so a store that answers
 //!   eventually under axiom `E-s3-available` is reached; ranking: the probe step, which never goes back without a retry).
 //!
+//! A rejected matching update is not yet a verdict: the object client re-sends a write after a 5xx, and when the first attempt had landed
+//! the re-send meets its own write (`If-Match` at the old ETag is refused). The caller re-reads the scratch key ([`Scratch`]) and
+//! [`match_rejected`] decides: the key holds the update's bytes (`Ours`) -> `Accepted` (the update was applied once); other bytes
+//! (`Other`) -> `Rejected` (the store refused a write it should have applied); a read that failed (`Unread`) -> `Unreachable` (no verdict,
+//! retry with a fresh scratch key).
+//!
+//! * [`thm_only_the_stores_own_update_is_accepted_after_a_rejection`]: `Accepted` comes from a re-read only when the key holds the update.
+//! * Liveness partners: [`thm_a_landed_update_whose_response_was_lost_passes`] (a store that applied the update passes the probe),
+//!   [`thm_an_unreadable_scratch_key_is_waited_out`].
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_s11_probe_create_only` (today: a rejected create passes;
-//! red on `thm_a_pass_saw_both_conditions_enforced`), `mut_probe_unreachable_is_unsupported` (the liveness partner).
+//! red on `thm_a_pass_saw_both_conditions_enforced`), `mut_probe_unreachable_is_unsupported` (the liveness partner),
+//! `mut_probe_landed_match_rejected` (today: a landed update reads as a rejection; red on `thm_a_landed_update_whose_response_was_lost_passes`),
+//! `mut_probe_foreign_match_accepted` (red on `thm_only_the_stores_own_update_is_accepted_after_a_rejection`).
 
 use vstd::prelude::*;
 
@@ -108,6 +120,57 @@ pub fn probe_step(s: ProbeState, r: Reply) -> (out: Step)
         (ProbeState::NeedMatch, Reply::Accepted) => Step::Pass,
         _ => Step::Unsupported,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scratch {
+    /// The scratch key holds the bytes of the matching update: it was applied.
+    Ours,
+    /// The scratch key holds other bytes: the update was not applied.
+    Other,
+    /// The re-read failed.
+    Unread,
+}
+
+/// The reply for a matching update the store rejected, from a re-read of the scratch key.
+pub open spec fn match_rejected_spec(scratch: Scratch) -> Reply {
+    match scratch {
+        Scratch::Ours => if cfg!(feature = "mut_probe_landed_match_rejected") { Reply::Rejected } else { Reply::Accepted },
+        Scratch::Other => if cfg!(feature = "mut_probe_foreign_match_accepted") { Reply::Accepted } else { Reply::Rejected },
+        Scratch::Unread => Reply::Unreachable,
+    }
+}
+
+pub fn match_rejected(scratch: Scratch) -> (r: Reply)
+    ensures
+        r == match_rejected_spec(scratch),
+{
+    match scratch {
+        Scratch::Ours => if cfg!(feature = "mut_probe_landed_match_rejected") { Reply::Rejected } else { Reply::Accepted },
+        Scratch::Other => if cfg!(feature = "mut_probe_foreign_match_accepted") { Reply::Accepted } else { Reply::Rejected },
+        Scratch::Unread => Reply::Unreachable,
+    }
+}
+
+/// A rejection is turned into `Accepted` only when the key holds the update the probe sent.
+pub proof fn thm_only_the_stores_own_update_is_accepted_after_a_rejection(scratch: Scratch)
+    ensures
+        match_rejected_spec(scratch) is Accepted ==> scratch is Ours,
+{
+}
+
+/// Liveness partner: an update that landed with its response lost (the re-send got a rejection) passes the probe at the match step.
+pub proof fn thm_a_landed_update_whose_response_was_lost_passes()
+    ensures
+        step_spec(ProbeState::NeedMatch, match_rejected_spec(Scratch::Ours)) is Pass,
+{
+}
+
+/// Liveness partner: a scratch key that cannot be read gives no verdict: the probe retries, it never calls the store unsupported.
+pub proof fn thm_an_unreadable_scratch_key_is_waited_out()
+    ensures
+        step_spec(ProbeState::NeedMatch, match_rejected_spec(Scratch::Unread)) is Retry,
+{
 }
 
 /// The probe run from `s` over `replies`: the first terminal step, or `Continue` if the replies ran out.

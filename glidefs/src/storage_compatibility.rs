@@ -1,9 +1,11 @@
 use futures::StreamExt;
-use glidefs_kernels::store_probe::{ProbeState, Reply, Step, probe_step};
+use glidefs_kernels::store_probe::{ProbeState, Reply, Scratch, Step, match_rejected, probe_step};
 use object_store::{Error, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
 use std::sync::Arc;
 use std::time::Duration;
 const TEST_FILE_PREFIX: &str = ".glidefs_compatibility_test_";
+/// The body of the matching update: what a re-read of the scratch key must hold for the update to have landed.
+const MATCH_BODY: &str = "updated";
 
 /// Why the compatibility check did not pass.
 #[derive(Debug)]
@@ -131,8 +133,22 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Opti
                 None => Reply::NotImplemented,
                 Some(tag) => {
                     let update = PutMode::Update(UpdateVersion { e_tag: Some(tag.clone()), version: None });
-                    let r = object_store.put_opts(path, "updated".into(), PutOptions::from(update)).await;
-                    reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
+                    let r = object_store.put_opts(path, MATCH_BODY.into(), PutOptions::from(update)).await;
+                    match reply_of(&r, |e| matches!(e, Error::Precondition { .. })) {
+                        // The client re-sends after a 5xx: a first attempt that landed makes the re-send stale. The key decides.
+                        Reply::Rejected => {
+                            let scratch = match object_store.get(path).await {
+                                Ok(got) => match got.bytes().await {
+                                    Ok(b) if b.as_ref() == MATCH_BODY.as_bytes() => Scratch::Ours,
+                                    Ok(_) => Scratch::Other,
+                                    Err(_) => Scratch::Unread,
+                                },
+                                Err(_) => Scratch::Unread,
+                            };
+                            match_rejected(scratch)
+                        }
+                        other => other,
+                    }
                 }
             },
         };
@@ -159,15 +175,30 @@ mod tests {
         conditional_writes: bool,
         /// Enforces `PutMode::Create` but ignores `If-Match` updates (the update then overwrites).
         ignores_if_match: bool,
+        /// The matching update lands and the client's re-send after a 5xx meets its own write: the answer is `Precondition`.
+        match_landed_then_resent: bool,
+        /// Reads fail (the re-read after a rejection cannot answer).
+        reads_down: bool,
     }
 
     impl Flaky {
         fn store(unreachable_puts: u32, conditional_writes: bool) -> Arc<dyn ObjectStore> {
-            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(unreachable_puts), conditional_writes, ignores_if_match: false })
+            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(unreachable_puts), conditional_writes, ignores_if_match: false, match_landed_then_resent: false, reads_down: false })
+        }
+
+        fn landed_then_resent(reads_down: bool) -> Arc<dyn ObjectStore> {
+            Arc::new(Self {
+                inner: InMemory::new(),
+                unreachable_puts: AtomicU32::new(0),
+                conditional_writes: true,
+                ignores_if_match: false,
+                match_landed_then_resent: true,
+                reads_down,
+            })
         }
 
         fn create_only() -> Arc<dyn ObjectStore> {
-            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(0), conditional_writes: true, ignores_if_match: true })
+            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(0), conditional_writes: true, ignores_if_match: true, match_landed_then_resent: false, reads_down: false })
         }
     }
 
@@ -190,12 +221,19 @@ mod tests {
                 _ if !self.conditional_writes => PutOptions::default(),
                 _ => opts,
             };
+            if self.match_landed_then_resent && matches!(&opts.mode, PutMode::Update(v) if v.e_tag.as_deref() != Some("glidefs-probe-stale-etag")) {
+                self.inner.put_opts(location, payload.clone(), opts.clone()).await?;
+                return self.inner.put_opts(location, payload, opts).await;
+            }
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+            if self.reads_down {
+                return Err(Error::Generic { store: "Flaky", source: "503 SlowDown".into() });
+            }
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
@@ -278,6 +316,23 @@ mod tests {
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match must fail startup at once: {result:?}"
         );
+    }
+
+    /// `store_probe::match_rejected`: the matching update landed, its response was a 5xx, and the client's re-send met its own write
+    /// (`Precondition`). The store is fine: the probe passes (red under `mut_probe_landed_match_rejected`). Before the fix this was
+    /// "does not enforce conditional writes" and the daemon refused to start.
+    #[tokio::test]
+    async fn a_matching_update_that_landed_and_was_resent_passes() {
+        let store = Flaky::landed_then_resent(false);
+        check_once(&store, "landed").await.expect("the store applied the update once");
+    }
+
+    /// A rejection whose re-read fails gives no verdict: unreachable (retried), never "unsupported".
+    #[tokio::test]
+    async fn a_rejected_update_whose_key_cannot_be_read_is_retried() {
+        let store = Flaky::landed_then_resent(true);
+        // the initial write's read-free path still works; the cleanup list is unaffected
+        assert!(matches!(check_once(&store, "unread").await, Err(CheckFailure::Unreachable(_))));
     }
 
     /// Each cleanup site of the probe counts: a stale object that cannot be removed, a listing that fails, the check's own object.

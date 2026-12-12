@@ -317,13 +317,14 @@ pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
 
 /// PUT a small JSON object of the store (an export definition, an image or snapshot index entry) create-or-If-Match: HEAD the key, then
 /// `manifest_publish::publish_mode` picks create-only (absent), `If-Match` (at an ETag) or a refusal (no ETag to name). A writer that raced
-/// this one makes the PUT fail with [`ContentStoreError::PreconditionFailed`]; nothing it wrote is replaced unread.
+/// this one makes the PUT fail with [`ContentStoreError::PreconditionFailed`]; nothing it wrote is replaced unread. A refusal whose re-read
+/// finds exactly the bytes sent is the caller's own landed write (the client re-sent after a 5xx): `Ok`.
 pub async fn put_json_guarded(
     store: &dyn ObjectStore,
     path: &ObjectPath,
     json: Vec<u8>,
 ) -> Result<(), ContentStoreError> {
-    use glidefs_kernels::manifest_publish::{Mode, publish_mode};
+    use glidefs_kernels::manifest_publish::{Landing, Mode, on_ambiguous, publish_mode};
     let seen = match store.head(path).await {
         Ok(meta) => ManifestSeen::read(true, meta.e_tag),
         Err(object_store::Error::NotFound { .. }) => ManifestSeen::Absent,
@@ -335,8 +336,25 @@ pub async fn put_json_guarded(
         Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion { e_tag: seen.etag().map(str::to_string), version: None })),
         Mode::Overwrite => PutOptions::default(),
     };
-    store.put_opts(path, PutPayload::from(json), opts).await?;
-    Ok(())
+    let json = bytes::Bytes::from(json);
+    match store.put_opts(path, PutPayload::from(json.clone()), opts).await {
+        Ok(_) => Ok(()),
+        // The client re-sends a PUT after a 5xx; when the first attempt had landed the re-send meets its own write (`AlreadyExists` for a
+        // create-only PUT, `Precondition` for an If-Match one). The bytes decide (`on_ambiguous`): the key holds what was sent -> done; any
+        // other bytes or none -> the conflict stands, and a failed re-read surfaces as the read's error.
+        Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
+            let stored = match store.get(path).await {
+                Ok(got) => Some(got.bytes().await?),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(reread) => return Err(reread.into()),
+            };
+            match on_ambiguous(stored.as_deref(), &json) {
+                Landing::Landed => Ok(()),
+                Landing::NotLanded => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// PUT a small JSON object of the store that the caller read as absent: create-only, no HEAD first (`publish_mode(Absent)` is create-only, the
@@ -3076,6 +3094,19 @@ mod tests {
         arm(&raw.effect_then_err);
         put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.unwrap_err();
         put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("the guarded retry replaces the version it reads");
+    }
+
+    /// A guarded PUT whose first attempt landed and whose client re-send answered `AlreadyExists` (create-only) or `Precondition` (If-Match) is
+    /// the caller's own write, not a conflict (`manifest_publish::on_ambiguous`, red under `mut_ambiguous_not_landed`).
+    #[tokio::test]
+    async fn a_guarded_json_put_that_landed_and_was_resent_is_ok() {
+        let raw = EffectThenErr::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        arm(&raw.landed_then_resent);
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("create landed, re-send got AlreadyExists");
+        arm(&raw.landed_then_resent);
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.expect("update landed, re-send got Precondition");
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"a\":2}");
     }
 
     /// A delete that took effect and answered 503 is done on the retry (404 is success), for every key a purge deletes.

@@ -185,6 +185,8 @@ mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
+mut_probe_foreign_match_accepted	y	kernels	-
+mut_probe_landed_match_rejected	y	kernels	-
 mut_probe_unreachable_is_unsupported	claimed	kernels	GATES-1
 mut_promote_admits_stale	-	kernels	-
 mut_purge_admits_stale	claimed	kernels	GATES-1

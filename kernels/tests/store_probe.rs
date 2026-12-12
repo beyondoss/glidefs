@@ -32,3 +32,18 @@ fn a_store_that_answers_wrongly_is_unsupported() {
         assert_eq!(probe_step(s, r), Step::Unsupported, "{s:?} {r:?}");
     }
 }
+
+use glidefs_kernels::store_probe::{match_rejected, Scratch};
+
+/// A matching update whose first attempt landed and whose re-send was rejected (red under `mut_probe_landed_match_rejected`).
+#[test]
+fn a_landed_matching_update_passes() {
+    assert_eq!(probe_step(ProbeState::NeedMatch, match_rejected(Scratch::Ours)), Step::Pass);
+}
+
+/// A rejection over other bytes stays a rejection, and an unreadable key is retried (red under `mut_probe_foreign_match_accepted`).
+#[test]
+fn a_foreign_key_after_a_rejection_is_not_accepted() {
+    assert_eq!(probe_step(ProbeState::NeedMatch, match_rejected(Scratch::Other)), Step::Unsupported);
+    assert_eq!(probe_step(ProbeState::NeedMatch, match_rejected(Scratch::Unread)), Step::Retry);
+}
