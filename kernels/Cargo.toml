@@ -252,6 +252,8 @@ mut_hop_epoch_late = []
 mut_hop_bump_before_land = []
 # gc_hop: a cut does not hold its source head's flush lock until it bumps (Verus red).
 mut_hop_cut_unlocked = []
+# gc_hop: a copy may write the token 0, which a pool no copy touched reads (kernels `gc_hop::a_copy_never_writes_the_untouched_token`).
+mut_hop_zero_token = []
 # An unreadable root names nothing: the pass decides on an incomplete scan.
 mut_g4_skip_unreadable = []
 

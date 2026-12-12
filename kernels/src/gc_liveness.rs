@@ -1,5 +1,7 @@
-//! Theorem G: no pack is deleted while any reachable manifest, snapshot, fork or in-flight publish names it; and a pack no root names is
-//! reclaimed. No clock, any grace (`--grace-period 0` included), any number of collectors interleaved in any way. The decisions are kernel
+//! Theorem G: with every root class read in ONE observation (`GObs`), no pack is deleted while any reachable manifest, snapshot, fork or
+//! in-flight publish names it; and a pack no root names is reclaimed. No clock, any grace (`--grace-period 0` included), any number of
+//! collectors interleaved in any way. G does NOT model how production reads a class (LIST, then a GET per object over time) while copies land
+//! new roots and their sources drop the pack or go: that is Theorem H, [`crate::gc_hop`], whose epoch rule the collector's second scan also obeys. The decisions are kernel
 //! fns called verbatim by the collector (`cli::gc::reconcile_prefix`), the pack upload (`ContentStore::stream_chunk_pack`) and the fork
 //! (`ExportRouter::create_export`); the model below calls their specs.
 //!
@@ -21,7 +23,8 @@
 //!   nobody removes its claim, so no writer revives the key meanwhile and its late delete finds nothing named. The collector lease only
 //!   makes tokens unique and orders work (liveness); safety does not read it.
 //! * **Forks.** A fork reads its source, PUTs the child manifest, and re-reads the source; it commits only if the source is still found at
-//!   the version it read ([`fork_verdict`]), else rolls the child back. Snapshots scanned first, manifests last.
+//!   the version it read ([`fork_verdict`]), else rolls the child back. Snapshots scanned first, manifests last. (G reads a class in one
+//!   event; a fork child that is itself copied, a cut and a snapshot delete are Theorem H's.)
 //! * **Fail closed.** A root that cannot be read makes the scan incomplete: nothing is deleted.
 //!
 //! * [`thm_g_no_named_pack_is_deleted`]: along every sequence of events of ANY number of collectors (`PS::cols`, a map from token to pass)
@@ -91,29 +94,6 @@ pub enum ForkVerdict {
     Commit,
     /// The source changed or vanished between the fork's read and its child's PUT: delete the child, fail the fork.
     Rollback,
-}
-
-/// The copy epoch: every fork, cut, tag and promote bumps a prefix-wide epoch after its new root lands and before it commits; a pass reads
-/// it before it LISTs any root class and trusts its second scan only if it is unchanged after the last read ([`crate::gc_hop`], Theorem H).
-/// A copy that landed after the LIST is not read, and the root it copied from may drop the pack before the pass reads that: its bump falls
-/// inside the scan. `mut_hop_today`: today's collector, which trusts its scan whatever landed. Axiom `E-fresh`: each bump writes a value no
-/// earlier bump wrote.
-pub open spec fn epoch_stable_spec(before: int, after: int) -> bool {
-    before == after || cfg!(feature = "mut_hop_today")
-}
-
-pub fn epoch_stable(before: u64, after: u64) -> (r: bool)
-    ensures
-        r == epoch_stable_spec(before as int, after as int),
-{
-    before == after || cfg!(feature = "mut_hop_today")
-}
-
-/// Liveness partner: a pass over a store no copy touched is trusted (no refusal without a copy).
-pub proof fn lemma_a_pass_no_copy_touched_is_trusted(e: int)
-    ensures
-        epoch_stable_spec(e, e),
-{
 }
 
 /// The second look, after the claim and the marker listing.

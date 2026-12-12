@@ -30,7 +30,7 @@
 //! The epoch values are distinct per bump (axiom `E-fresh`: production writes a fresh random 64-bit token; a repeat has probability 2^-64).
 
 #[cfg(verus_only)]
-use crate::gc_liveness::{delete_decision_spec, epoch_stable_spec, fork_verdict_spec, scan_after_spec, FinalAction, ForkVerdict, Kind};
+use crate::gc_liveness::{delete_decision_spec, fork_verdict_spec, scan_after_spec, FinalAction, ForkVerdict, Kind};
 use crate::gc_liveness::Root;
 use vstd::prelude::*;
 
@@ -101,6 +101,49 @@ pub enum HEv {
     HFinal { w: int },
     HDelete { w: int },
     HCrash { w: int },
+}
+
+/// A pass trusts its second scan only if no copy landed during it: the copy epoch it read before it LISTed any root class is the one it reads
+/// after its last read. A copy that landed after the LIST is not read, and the root it copied from may drop the pack before the pass reads
+/// that: the copy's bump falls inside the scan. `mut_hop_today`: today's collector, which trusts its scan whatever landed.
+pub open spec fn epoch_stable_spec(before: int, after: int) -> bool {
+    before == after || cfg!(feature = "mut_hop_today")
+}
+
+pub fn epoch_stable(before: u64, after: u64) -> (r: bool)
+    ensures
+        r == epoch_stable_spec(before as int, after as int),
+{
+    before == after || cfg!(feature = "mut_hop_today")
+}
+
+/// Liveness partner: a pass over a store no copy touched is trusted (no refusal without a copy).
+pub proof fn lemma_a_pass_no_copy_touched_is_trusted(e: int)
+    ensures
+        epoch_stable_spec(e, e),
+{
+}
+
+/// The value a copy writes to the epoch object from a random 64-bit draw: never `0`, which is what a pool no copy touched reads
+/// (`mut_hop_zero_token`: the first copy would leave the epoch where it was).
+pub open spec fn epoch_token_spec(random: int) -> int {
+    if random == 0 && !cfg!(feature = "mut_hop_zero_token") {
+        1
+    } else {
+        random
+    }
+}
+
+pub fn epoch_token(random: u64) -> (t: u64)
+    ensures
+        t as int == epoch_token_spec(random as int),
+        !cfg!(feature = "mut_hop_zero_token") ==> t != 0,
+{
+    if random == 0 && !cfg!(feature = "mut_hop_zero_token") {
+        1
+    } else {
+        random
+    }
 }
 
 pub open spec fn new_col() -> HCol {

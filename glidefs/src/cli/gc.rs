@@ -1435,7 +1435,7 @@ async fn reconcile_chunk_packs(
                         (false, false)
                     }
                     Ok(after) => {
-                        let stable = gc_liveness::epoch_stable(before, after);
+                        let stable = glidefs_kernels::gc_hop::epoch_stable(before, after);
                         (scanned && stable, !stable)
                     }
                 }

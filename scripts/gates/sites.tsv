@@ -151,7 +151,7 @@ failloud	glidefs/src/block/write_cache/read.rs	prefetch_data_blocks	log_only	1	o
 failloud	glidefs/src/block/write_trace.rs	finish	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.flush()
 failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.write_all(&buf)
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
-failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
+failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	6	ok	-	visible: metric GcStats.claims_failed/markers_unreadable/copy_epoch_unreadable/copy_epoch_moved, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	settle_lease	log_only	1	ok	-	visible: error log plus metric GcStats.leases_unreaped (printed in the gc report); the lone lease stays and the next pass retries
 failloud	glidefs/src/cli/gc.rs	snapshot_manifest_state	log_only	1	ok	-	visible: metric GcStats.index_unreadable, the sweep counts every entry this returns Unknown for (warned with the key); Unknown is never swept

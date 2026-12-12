@@ -1966,13 +1966,14 @@ impl ContentStore {
 
     /// A copy that landed a new root (a fork child, a cut, a tag, a promoted base) moves the epoch: after the root is in the store and before
     /// the copy commits. A collector pass reads the epoch before it LISTs a root class and trusts its scan only if it is unchanged after the
-    /// last read ([`glidefs_kernels::gc_liveness::epoch_stable`], Theorem H): a root that landed after the LIST is not read, and the root it
+    /// last read ([`glidefs_kernels::gc_hop::epoch_stable`], Theorem H): a root that landed after the LIST is not read, and the root it
     /// copied from may drop the pack before the collector reads that. Unconditional (last writer wins): any write moves it, and the value is
     /// fresh (axiom `E-fresh`, 2^-64 repeat). An error fails the copy; a PUT that errored but landed only moves the epoch once more.
     pub async fn note_copy(&self) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let token = rand::random::<u64>().max(1);
-        let result = self.object_store.put(&self.copy_epoch_path(), PutPayload::from(token.to_le_bytes().to_vec())).await;
+        // The epoch is a fence against the collector, written blind on purpose (no CAS): any write moves it, whichever copy lands last.
+        let fence_token = glidefs_kernels::gc_hop::epoch_token(rand::random::<u64>());
+        let result = self.object_store.put(&self.copy_epoch_path(), PutPayload::from(fence_token.to_le_bytes().to_vec())).await;
         self.record_s3_result(&result);
         result?;
         Ok(())
