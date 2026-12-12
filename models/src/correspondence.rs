@@ -26,6 +26,9 @@ pub enum Site {
     GcDeletePack,
     GcClearClaim,
     GcPassFails,
+    GcEpochGet,
+    GcRelistList,
+    GcReread,
     // writer
     WrMarkerPut,
     WrPackPut,
@@ -52,6 +55,8 @@ pub enum Site {
     CutSourceGet,
     CutSnapshotPut,
     CutFlushLock,
+    CutEpochPut,
+    CutTakeBack,
     // purge
     PurgeManifest,
     PurgeSnapshot,
@@ -100,6 +105,9 @@ pub fn info(s: Site) -> SiteInfo {
         GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_decided_packs("),
         GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claims(&own, token).await"),
         GcPassFails => s!("collector: an I/O error ends the pass (`?`)", GC, "let (token, expires_ms) = if leased { acquire_lease(content_store.object_store(), &lease_key, now_ms()).await? }"),
+        GcEpochGet => s!("collector: read the copy epoch (before the second scan's first LIST, and again after its last read)", GC, "match content_store.copy_epoch().await {"),
+        GcRelistList => s!("collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows)", GC, "let listed = match list_manifests(content_store).await {"),
+        GcReread => s!("collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread)", GC, "read_manifest(&store, &location, &name).await.map(|r| (name, r))"),
         WrMarkerPut => s!("writer: PUT the pending-publish marker before the first byte of the pack", CS, "let marker = self.put_marker(chunk_idx, id, owner).await?;"),
         WrPackPut => s!("writer: PUT the pack, create-only", CS, "let result = self.object_store.put_opts(path, payload.clone(), opts.clone()).await;"),
         WrPackProbe => s!("writer: \"already exists\": HEAD the key, then pack_put::after_exists decides (stored, create again, fail)", CS, "match after_exists(probe, failed) {"),
@@ -122,7 +130,9 @@ pub fn info(s: Site) -> SiteInfo {
         ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
         CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn put_snapshot("),
         CutSnapshotPut => s!("cut: PUT the snapshot manifest, create-only; no collector claim is consulted", CS, "pub async fn put_snapshot("),
-        CutFlushLock => s!("cut: the cut holds its head's flush lock from its read to its landing", FL, "The cut's one hold of the lock"),
+        CutFlushLock => s!("cut: the cut holds its head's flush lock from its read to its epoch bump", FL, "The cut's one hold of the lock"),
+        CutEpochPut => s!("cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token)", CS, "pub async fn note_copy(&self)"),
+        CutTakeBack => s!("cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged", CS, "pub async fn take_back_snapshot("),
         PurgeManifest => s!("purge: DELETE the volume's manifest, first", RT, "cs.delete_manifest(&self.db_path, name).await"),
         PurgeSnapshot => s!("purge: DELETE a snapshot manifest at once", RT, "cs.delete_all_snapshots(&self.db_path, name).await"),
         PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
@@ -140,9 +150,9 @@ pub const ALL: &[Site] = &{
     [
         GcListChunks, GcScanAfter, GcListSnapshots, GcGetSnapshot, GcListManifests, GcGetManifest, GcScanIncomplete,
         GcAction, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
-        GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
+        GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, GcEpochGet, GcRelistList, GcReread, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
         WrMultipartComplete, WrClaimsList, WrUploadVerdict, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm, WrFenced,
-        WrJobDone, WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, PurgeManifest,
+        WrJobDone, WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
         PurgeSnapshot, PurgeDef,
     ]
 };

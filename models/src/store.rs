@@ -35,6 +35,8 @@ pub enum Class {
     Marker,
     /// `snapshots/{name}`
     Snapshot,
+    /// `copy.epoch`: the pool's copy epoch (`gc_hop`, Theorem H), one object.
+    Epoch,
 }
 
 /// A key: its class, then the fields its name carries, so byte order is `(class, a, b, c)`.
@@ -88,6 +90,9 @@ impl Key {
     pub const fn def(vol: u8) -> Key {
         Key { class: Class::Def, a: vol, b: 0, c: 0 }
     }
+    pub const fn epoch() -> Key {
+        Key { class: Class::Epoch, a: 0, b: 0, c: 0 }
+    }
 }
 
 /// A LIST prefix: a class, and optionally the pack or name that follows it (`chunks/{pack}.pack.`).
@@ -126,6 +131,8 @@ pub enum Body {
     /// A volume manifest: the packs it names and the fence generation of its holder.
     Manifest { packs: PackSet, fence: u8 },
     Snapshot { packs: PackSet },
+    /// The copy epoch: the token the last cut or live tag wrote (`gc_hop::epoch_token`).
+    Epoch(u8),
 }
 
 impl Body {
@@ -159,7 +166,7 @@ pub enum Cond {
 pub struct ListToken {
     pub start: u32,
     pub after: Key,
-    pub start_keys: Vec<Key>,
+    pub start_keys: Vec<(Key, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -183,7 +190,8 @@ pub enum Reply {
     Got { etag: u32, body: Body },
     Deleted,
     CondDeleted(bool),
-    Listed { keys: Vec<Key>, next: Option<ListToken> },
+    /// `etags[i]` is the version of `keys[i]` the listing shows (a LIST shows each key's metadata at some moment while it runs).
+    Listed { keys: Vec<Key>, etags: Vec<u32>, next: Option<ListToken> },
     Mpu(u8),
 }
 
@@ -298,33 +306,50 @@ impl Store {
     pub fn open_list(&self, prefix: Prefix) -> (Store, Open) {
         let mut s = self.clone();
         s.epoch += 1;
-        let open = Open { start: s.epoch, keys: self.objs.keys().filter(|k| prefix.covers(k)).copied().collect() };
+        let open = Open { start: s.epoch, keys: self.objs.iter().filter(|(k, _)| prefix.covers(k)).map(|(k, (o, _))| (*k, o.etag)).collect() };
         (s, open)
     }
 
     /// C8: the pages a LIST step may return. A key under the prefix when the LIST began that is present now and was never absent since
     /// (overwrites do not count) MUST be returned; a key created since, deleted since (a ghost) or re-created since MAY be.
-    pub fn pages(&self, prefix: Prefix, start: u32, after: Option<Key>, start_keys: &[Key], page: usize) -> Vec<Reply> {
+    pub fn pages(&self, prefix: Prefix, start: u32, after: Option<Key>, start_keys: &[(Key, u32)], page: usize) -> Vec<Reply> {
         let past = |k: &Key| after.is_none_or(|a| *k > a);
+        let was = |k: &Key| start_keys.iter().find(|(s, _)| s == k).map(|(_, e)| *e);
         let mut must = BTreeSet::new();
         let mut may = BTreeSet::new();
         for (k, (_, born)) in self.objs.iter().filter(|(k, _)| prefix.covers(k) && past(k)) {
             if *born < start { must.insert(*k) } else { may.insert(*k) };
         }
-        for k in start_keys.iter().filter(|k| past(k) && !self.objs.contains_key(k)) {
+        for (k, _) in start_keys.iter().filter(|(k, _)| past(k) && !self.objs.contains_key(k)) {
             may.insert(*k);
         }
         let may: Vec<Key> = may.into_iter().collect();
         assert!(may.len() <= 8, "a LIST overlapped too many writes for the model's bound");
+        // A key rewritten since the LIST began shows the version it had then or the one it has now (each key's metadata is read at some
+        // moment while the LIST runs).
+        let current = |k: &Key| self.objs.get(k).map(|(o, _)| o.etag);
+        let mut rewritten: Vec<Key> = must.iter().chain(may.iter()).filter(|k| was(k).is_some() && current(k).is_some_and(|c| Some(c) != was(k))).copied().collect();
+        rewritten.sort();
+        rewritten.dedup();
+        assert!(rewritten.len() <= 4, "a LIST overlapped too many rewrites for the model's bound");
         let mut out: Vec<Reply> = Vec::new();
         for mask in 0u32..(1 << may.len()) {
             let mut all = must.clone();
             all.extend(may.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, k)| *k));
-            let keys: Vec<Key> = all.iter().copied().take(page).collect();
-            let next = (all.len() > page).then(|| ListToken { start, after: *keys.last().expect("a page is not empty"), start_keys: start_keys.to_vec() });
-            let reply = Reply::Listed { keys, next };
-            if !out.contains(&reply) {
-                out.push(reply);
+            for old in 0u32..(1 << rewritten.len()) {
+                let keys: Vec<Key> = all.iter().copied().take(page).collect();
+                let etags: Vec<u32> = keys
+                    .iter()
+                    .map(|k| match rewritten.iter().position(|r| r == k) {
+                        Some(i) if old >> i & 1 == 1 => was(k).unwrap_or(0),
+                        _ => current(k).or_else(|| was(k)).unwrap_or(0),
+                    })
+                    .collect();
+                let next = (all.len() > page).then(|| ListToken { start, after: *keys.last().expect("a page is not empty"), start_keys: start_keys.to_vec() });
+                let reply = Reply::Listed { keys, etags, next };
+                if !out.contains(&reply) {
+                    out.push(reply);
+                }
             }
         }
         out
@@ -346,7 +371,7 @@ impl Store {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Open {
     pub start: u32,
-    pub keys: Vec<Key>,
+    pub keys: Vec<(Key, u32)>,
 }
 
 impl Key {
@@ -359,8 +384,10 @@ impl Key {
             Class::Manifest => "manifest",
             Class::Marker => "marker",
             Class::Snapshot => "snapshot",
+            Class::Epoch => "copy.epoch",
         };
         match self.class {
+            Class::Epoch => n.to_string(),
             Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def => format!("{n}/{}", self.a),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
             Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),
@@ -382,6 +409,7 @@ impl Body {
             Body::Def => "def".into(),
             Body::Manifest { packs, fence } => format!("manifest{}@g{fence}", packs_short(*packs)),
             Body::Snapshot { packs } => format!("snapshot{}", packs_short(*packs)),
+            Body::Epoch(t) => format!("epoch#{t}"),
         }
     }
 }
@@ -448,7 +476,7 @@ mod tests {
         let s = Store::with([(Key::manifest(1), Body::Def), (Key::manifest(3), Body::Def)]);
         let first = s.outcomes(&Op::ListPage { prefix: Prefix::class(Class::Manifest), token: None }, 1);
         assert_eq!(first.len(), 1);
-        let Reply::Listed { keys, next: Some(tok) } = &first[0].1 else { panic!() };
+        let Reply::Listed { keys, next: Some(tok), .. } = &first[0].1 else { panic!() };
         assert_eq!(keys, &vec![Key::manifest(1)]);
         let s = first[0].0.clone();
         // Between the pages: manifest 2 appears behind nothing (past the cursor) and manifest 3 is rewritten.
@@ -486,12 +514,13 @@ mod tests {
         let (open_store, open) = s.open_list(Prefix::class(Class::Manifest));
         let (s, _) = one(&open_store, put(Key::manifest(1), Body::Pack, Cond::Overwrite));
         let pages = s.pages(Prefix::class(Class::Manifest), open.start, None, &open.keys, 10);
-        assert_eq!(pages, vec![Reply::Listed { keys: vec![Key::manifest(1)], next: None }], "a rewrite keeps the key in the listing");
+        assert!(pages.iter().all(|r| matches!(r, Reply::Listed { keys, next: None, .. } if *keys == vec![Key::manifest(1)])), "a rewrite keeps the key in the listing");
+        assert_eq!(pages.len(), 2, "it shows the version it had when the LIST began or the one it has now");
         // Deleted and created again, it may be omitted.
         let (s, _) = one(&s, Op::Delete { key: Key::manifest(1) });
         let (s, _) = one(&s, put(Key::manifest(1), Body::Def, Cond::Create));
         let pages = s.pages(Prefix::class(Class::Manifest), open.start, None, &open.keys, 10);
-        assert_eq!(pages.len(), 2);
+        assert_eq!(pages.len(), 3, "omitted, listed at its new version, or listed at the version it had when the LIST began");
     }
 
     #[test]
