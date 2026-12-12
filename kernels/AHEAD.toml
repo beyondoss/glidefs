@@ -28,3 +28,9 @@ fn = "head_kernel"
 tracker = "gfs-head-register-wiring"
 wired_by = "#236"
 since = "2026-12-12"
+
+[[ahead]]
+fn = "purge_plan"
+tracker = "gfs-purge-plan-wiring"
+wired_by = "W4 (layout-v51 cut/tag/purge wiring)"
+since = "2026-12-12"

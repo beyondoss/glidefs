@@ -300,6 +300,13 @@ mut_worker_panic_forgiven	-	glidefs:a_worker_that_panicked_fails_the_shutdown	-
 mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
 mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-
 mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
+mut_head_deleted_first	y	kernels	-
+mut_head_deleted_before_inc_tomb	y	kernels	-
+mut_purge_absent_creates_head	y	kernels	-
+mut_fast_path_with_cut_hw	y	kernels	-
+mut_purge_plan_ignores_inc	y	kernels	-
+mut_ix_deleted_by_cut_hw_range	y	kernels	-
+mut_image_delete_ignores_inc	y	kernels	-
 mut_claim_admitted_on_creating	y	kernels	head_kernel
 mut_commit_accepts_fresh	y	kernels	head_kernel
 mut_commit_conditions_on_fresh_read	y	kernels	head_kernel
