@@ -1967,6 +1967,10 @@ impl GcTestReport {
     pub fn claims_undeleted(&self) -> usize {
         self.stats.claims_undeleted
     }
+    /// Packs whose DELETE was not sent because the circuit breaker was open.
+    pub fn deletes_not_sent(&self) -> usize {
+        self.stats.deletes_not_sent
+    }
     /// Own claims kept because their pack's DELETE was not confirmed.
     pub fn claims_kept(&self) -> usize {
         self.stats.claims_kept
@@ -2889,6 +2893,8 @@ mod tests {
         flaky_delete: Mutex<Vec<(String, usize)>>,
         /// The next put() of a key containing the string lands and is then re-sent (the client retried a 5xx): the answer is the re-send's.
         land_resent: Mutex<Vec<String>>,
+        /// After the `n`th get() of a key containing the string, the circuit breaker is forced open.
+        open_circuit_after_get: Mutex<Option<(String, usize, Arc<crate::circuit_breaker::CircuitBreaker>)>>,
     }
 
     impl FaultyGetStore {
@@ -2900,6 +2906,7 @@ mod tests {
                 fail_delete: Mutex::new(Vec::new()),
                 flaky_delete: Mutex::new(Vec::new()),
                 land_resent: Mutex::new(Vec::new()),
+                open_circuit_after_get: Mutex::new(None),
             }
         }
 
@@ -2960,7 +2967,13 @@ mod tests {
                     )),
                 });
             }
-            self.inner.get_opts(location, options).await
+            let got = self.inner.get_opts(location, options).await;
+            if let Some((pat, nth, cb)) = &*self.open_circuit_after_get.lock().unwrap() {
+                if self.gets.lock().unwrap().iter().filter(|k| k.contains(pat.as_str())).count() >= *nth {
+                    cb.force_state(crate::circuit_breaker::CircuitState::Open);
+                }
+            }
+            got
         }
 
         async fn delete(&self, location: &ObjectPath) -> ObjectStoreResult<()> {
@@ -3451,6 +3464,53 @@ mod tests {
         // The stayed pack, and the writer's fresh-id copy (its holder has no manifest and no definition: its marker is reclaimable).
         assert_eq!((report.packs_deleted(), report.pack_deletes_failed()), (2, 0), "the next pass reclaims it");
         assert!(!list_all_packs(&cs).await.unwrap().contains(&(0, stayed)));
+    }
+
+    /// The circuit breaker opens after the second scan: the DELETE is not sent, so nothing of the pack is in flight. Its claim is cleared
+    /// (`claim_fate`: NotSent), `Deletes not sent` is counted, the error is logged, and the pack stays for the next pass. Red if the pack is deleted
+    /// (a send past an open circuit) or if the claim is kept (a stranded claim for a delete that never went).
+    #[tokio::test]
+    async fn test_an_open_circuit_sends_no_delete_clears_the_claims_and_counts_it() {
+        use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
+        let faulty = Arc::new(FaultyGetStore::new());
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
+        let cb = Arc::new(CircuitBreaker::new(CircuitBreakerConfig::consecutive(100)));
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_circuit_breaker(Arc::clone(&cb));
+        let pack: PackId = 0x6969696969696901;
+        cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        // Scan 1 reads the manifest, then the claims, then scan 2 reads it again: the circuit opens right after that read.
+        *faulty.open_circuit_after_get.lock().unwrap() = Some(("manifests/".into(), 2, Arc::clone(&cb)));
+        let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let guard = tracing::subscriber::set_default(tracing_subscriber::fmt().with_writer(Sink(Arc::clone(&logs))).with_ansi(false).finish());
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        drop(guard);
+        assert_eq!(report.packs_deleted(), 0, "no delete was sent past an open circuit");
+        assert_eq!(report.deletes_not_sent(), 1, "the unsent delete is counted");
+        assert_eq!((report.claims_kept(), report.pack_deletes_failed()), (0, 0), "nothing was in flight: not a failed delete, no claim kept");
+        assert!(cs.list_claims(0, pack).await.unwrap().is_empty(), "the claim of a delete that never went is cleared");
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), "the pack stays for the next pass");
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("ERROR") && text.contains("delete not sent"), "the error is logged: {text}");
     }
 
     /// One pass reclaims every unnamed pack in one bulk DELETE and spares the pack a manifest names: the batch carries only the packs decided
