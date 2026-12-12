@@ -553,6 +553,8 @@ mut_child_live_before_recheck = []
 mut_rollback_ignores_inc = []
 # A reader of a Creating head serves it.
 mut_attach_serves_creating = []
+# A create whose put found a head at the name puts again instead of adopting it (liveness: the create never terminates against an existing head).
+mut_exists_retries_put = []
 
 
 # `head_kernel` (the per-volume head register, DESIGN-v5.1 s2). Each is red in Verus (`--verify-module head_kernel`) and in `kernels/tests/` (head_kernel.rs, head_kernel_compile_fail.rs), calling the real kernel.

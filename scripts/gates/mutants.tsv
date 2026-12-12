@@ -94,6 +94,7 @@ mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
 mut_expired_cut_writes	y	glidefs:test_an_expired_owned_cut_writes_nothing	-
+mut_exists_retries_put	y	kernels	-
 mut_export_leaves_before_the_final_sync	y	kernels	-
 mut_f10_today	-	glidefs:test_replay_fails_on_an_io_error_instead_of_dropping_the_rest	-
 mut_f11_today	-	glidefs:a_skipped_syncing_block_with_no_flushing_file_is_held	-

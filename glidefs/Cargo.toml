@@ -380,6 +380,7 @@ mut_zero_held_below_is_fenced = ["glidefs-kernels/mut_zero_held_below_is_fenced"
 mut_child_live_before_recheck = ["glidefs-kernels/mut_child_live_before_recheck"]
 mut_rollback_ignores_inc = ["glidefs-kernels/mut_rollback_ignores_inc"]
 mut_attach_serves_creating = ["glidefs-kernels/mut_attach_serves_creating"]
+mut_exists_retries_put = ["glidefs-kernels/mut_exists_retries_put"]
 
 [dependencies]
 glidefs-kernels = { path = "../kernels" }
