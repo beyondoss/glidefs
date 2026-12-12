@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, cached_source_serves, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
 use crate::block::flush_scheduler::flush_scheduler;
@@ -7702,6 +7702,47 @@ mod tests {
         let mut resized = a.clone();
         resized.size_gb = a.size_gb + 1.0;
         router.save_export(&resized).await.unwrap();
+    }
+
+    /// CE-7a: a promote to a name a tag's index entry holds is refused (409) and the entry still names the tag. Before `promote_plan::index_plan`,
+    /// `index_image` wrote the base's entry over the tag's, so `image:img` forked the base and the tag was unreachable.
+    #[tokio::test]
+    async fn a_promote_never_replaces_a_tags_index_entry() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        router.tag_export("composed", "img").await.unwrap();
+        let before = router.load_image_entry("img").await.unwrap().unwrap();
+        assert_eq!(before.manifest, "img", "the tag's entry names the tag");
+
+        let promoted = router.promote_snapshot_to_base("composed", snap.sequence, "img").await;
+        assert!(matches!(promoted, Err(RouterError::BaseConflict(_))), "the promote is refused: {promoted:?}");
+        let after = router.load_image_entry("img").await.unwrap().unwrap();
+        assert_eq!((after.pool, after.manifest), (before.pool, before.manifest), "the tag's entry was replaced by the base's");
+    }
+
+    /// A promote whose index write is refused leaves its base unindexed and counted (today's store has no delete-if), and a promote of the same
+    /// snapshot under a free name, or a retry once the name is free, is indexed.
+    #[tokio::test]
+    async fn a_refused_promote_leaves_an_unindexed_base_that_a_retry_indexes() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        router.tag_export("composed", "img").await.unwrap();
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img").await.is_err());
+        assert_eq!(router.unindexed_bases(), 1, "the refused promote's base is counted");
+        assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays: today's store cannot delete it safely");
+        assert!(router.load_image_entry("img").await.unwrap().unwrap().manifest == "img");
+        // Another snapshot name is free: it is promoted and indexed as a base.
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img2").await.unwrap());
+        let entry = router.load_image_entry("img2").await.unwrap().unwrap();
+        assert_eq!(entry.manifest, "bases/img2");
     }
 
     #[tokio::test]
