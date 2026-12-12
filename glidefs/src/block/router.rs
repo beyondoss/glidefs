@@ -4050,7 +4050,7 @@ impl ExportRouter {
         let t_add = Instant::now();
         // A panic in the register tears its kernel device down and fails loud (`register_caught`); the reservation is settled either way.
         // The register runs in a task of its own that owns the reservation until the register (its blocking thread included) returns. The caller waits at most the
-        // add's deadline (`ublk_reserve_kernel::remaining_ms`; the map write after it shares it). A caller that gives up fails loudly, and the name stays reserved
+        // add's deadline (`ublk_reserve_kernel::deadline_step`; the map write after it shares it). A caller that gives up fails loudly, and the name stays reserved
         // until the register returns: then a device it built is deleted, never published, and the name released (`late_step`, `finish_late_register`).
         let reservation = Arc::new(reservation);
         let (tx, mut rx) = tokio::sync::oneshot::channel();
@@ -4063,21 +4063,26 @@ impl ExportRouter {
                 }
             });
         }
-        let budget = std::time::Duration::from_millis(glidefs_kernels::ublk_reserve_kernel::remaining_ms(0, deadline_ms));
-        let built = match tokio::time::timeout(budget, &mut rx).await {
-            Ok(Ok(built)) => built,
-            Ok(Err(_)) => Err(anyhow::anyhow!("ublk register task for '{name}' ended without a result")),
-            Err(_) => {
+        use glidefs_kernels::ublk_reserve_kernel::{deadline_step, late_step, Deadline, Late};
+        let waited = match deadline_step(t_add.elapsed().as_millis() as u64, deadline_ms) {
+            Deadline::Within(left) => tokio::time::timeout(std::time::Duration::from_millis(left), &mut rx).await.ok(),
+            Deadline::Expired => None,
+        };
+        let built = match waited {
+            Some(Ok(built)) => built,
+            Some(Err(_)) => Err(anyhow::anyhow!("ublk register task for '{name}' ended without a result")),
+            None => {
                 // Closed first, so a result sent from here on is the task's to clean up; one already sent is ours.
                 rx.close();
-                match rx.try_recv() {
-                    Ok(built) => built,
-                    Err(_) => {
-                        use glidefs_kernels::ublk_reserve_kernel::{late_step, Late};
+                let got = rx.try_recv().ok();
+                match (late_step(got.is_some(), got.as_ref().is_some_and(|b| b.is_ok()), got.is_some()), got) {
+                    (Late::Deliver, Some(built)) => built,
+                    (step, _) => {
                         crate::block::ublk::ADD_DEADLINES_EXPIRED.fetch_add(1, Ordering::Relaxed);
-                        error!(export = %name, deadline_ms, "ublk register hit its deadline: the name stays reserved until it returns");
-                        // `Hold` is the only answer for a register still running; whatever else the kernel said would release the name under it.
-                        let held = matches!(late_step(false, false, false), Late::Hold);
+                        error!(export = %name, deadline_ms, "ublk register hit its deadline");
+                        // A register still running is `Hold`: its name stays reserved and the register's task releases it. Any other step would release the name
+                        // under a running register (the mutant `mut_release_before_late_register_returns`); the code does what the kernel says.
+                        let held = step == Late::Hold;
                         if !held {
                             let _ = self.ublk_server.lock().await.commit_device(&reservation, Err(anyhow::anyhow!("ublk register abandoned at its deadline")));
                             self.ublk_settled.notify_waiters();
@@ -4118,18 +4123,17 @@ impl ExportRouter {
             }
         };
         // The device map names this device before the caller is told it exists, written with the mutex dropped.
-        let flushed = match tokio::time::timeout(
-            std::time::Duration::from_millis(glidefs_kernels::ublk_reserve_kernel::remaining_ms(t_add.elapsed().as_millis() as u64, deadline_ms)),
-            flush.wait(),
-        )
-        .await
-        {
-            Ok(done) => done.map_err(|e| e.to_string()),
-            Err(_) => {
-                crate::block::ublk::ADD_DEADLINES_EXPIRED.fetch_add(1, Ordering::Relaxed);
-                Err(format!("the device map write for '{name}' did not finish in {}s", deadline_ms / 1000))
-            }
+        let flushed = match deadline_step(t_add.elapsed().as_millis() as u64, deadline_ms) {
+            Deadline::Within(left) => match tokio::time::timeout(std::time::Duration::from_millis(left), flush.wait()).await {
+                Ok(done) => Some(done.map_err(|e| e.to_string())),
+                Err(_) => None,
+            },
+            Deadline::Expired => None,
         };
+        let flushed = flushed.unwrap_or_else(|| {
+            crate::block::ublk::ADD_DEADLINES_EXPIRED.fetch_add(1, Ordering::Relaxed);
+            Err(format!("the device map write for '{name}' did not finish in {}s", deadline_ms / 1000))
+        });
         if let Err(e) = flushed {
             // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
             let mut msg = e.clone();

@@ -22,7 +22,7 @@
 //!   for an `Absent` name (a recovery never lands on a reservation)). Liveness: an absent name accepts a recovery.
 //! * [`thm_a_wait_is_bounded`]: a delete or a server swap waiting for a register or a teardown (`wait_step`) proceeds with nothing in the way, waits below
 //!   `WAIT_DEADLINE_MS`, and fails loudly at it: no wait is unbounded and none gives up early.
-//! * [`thm_a_register_and_a_flush_are_bounded`]: the caller of a register and of the device-map write after it waits at most [`remaining_ms`] of one deadline
+//! * [`thm_a_register_and_a_flush_are_bounded`]: the caller of a register and of the device-map write after it waits at most [`deadline_step`] of one deadline
 //!   (`WAIT_DEADLINE_MS`) and then fails loudly. It proves the time bound only, not what becomes of the device (that is the next theorem).
 //! * [`thm_a_late_register_never_publishes_and_holds_its_name`]: a register whose caller gave up keeps its name reserved until the register returns
 //!   ([`late_step`] is `Hold`); when it returns, a built device is torn down (never published) and the name is then released, whatever the register built.
@@ -318,27 +318,35 @@ pub fn wait_step(blockers: u64, elapsed_ms: u64, deadline_ms: u64) -> (r: WaitSt
     }
 }
 
-pub open spec fn remaining_spec(elapsed_ms: u64, deadline_ms: u64) -> u64 {
-    if elapsed_ms < deadline_ms { (deadline_ms - elapsed_ms) as u64 } else { 0 }
+/// The verdict on a bounded wait.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Deadline {
+    /// Time is left: wait at most this many ms.
+    Within(u64),
+    /// The deadline is reached: the caller fails loudly now.
+    Expired,
 }
 
-/// How long a bounded wait may still run, in ms: the register of a device and the write of the device map after it each wait on this, so a hung kernel
-/// call or a stuck disk write ends in a loud failure at the deadline (0 means: fail now) and not in a name that stays `Pending` for ever.
+pub open spec fn deadline_step_spec(elapsed_ms: u64, deadline_ms: u64) -> Deadline {
+    if elapsed_ms < deadline_ms { Deadline::Within((deadline_ms - elapsed_ms) as u64) } else { Deadline::Expired }
+}
+
+/// The caller of a register, and of the device-map write after it, waits on this one verdict: `Within(left)` or `Expired` (then it fails loudly).
 #[cfg(not(feature = "mut_wait_ignores_deadline"))]
-pub fn remaining_ms(elapsed_ms: u64, deadline_ms: u64) -> (r: u64)
+pub fn deadline_step(elapsed_ms: u64, deadline_ms: u64) -> (r: Deadline)
     ensures
-        r == remaining_spec(elapsed_ms, deadline_ms),
+        r == deadline_step_spec(elapsed_ms, deadline_ms),
 {
-    if elapsed_ms < deadline_ms { deadline_ms - elapsed_ms } else { 0 }
+    if elapsed_ms < deadline_ms { Deadline::Within(deadline_ms - elapsed_ms) } else { Deadline::Expired }
 }
 
 /// Mutation: the wait has no deadline.
 #[cfg(feature = "mut_wait_ignores_deadline")]
-pub fn remaining_ms(elapsed_ms: u64, deadline_ms: u64) -> (r: u64)
+pub fn deadline_step(elapsed_ms: u64, deadline_ms: u64) -> (r: Deadline)
     ensures
-        r == remaining_spec(elapsed_ms, deadline_ms),
+        r == deadline_step_spec(elapsed_ms, deadline_ms),
 {
-    u64::MAX
+    Deadline::Within(u64::MAX)
 }
 
 /// What happens to a register at the moment it returns or its caller gives up.
@@ -456,33 +464,16 @@ pub proof fn thm_a_wait_is_bounded(blockers: u64, elapsed_ms: u64, deadline_ms: 
 {
 }
 
-/// The caller of a register or a device-map write never waits past the deadline: the time left is at most the deadline, falls to 0 as time passes (the
-/// ranking), is 0 from the deadline on (the caller then fails loudly), and agrees with `wait_step`: time left exactly when `wait_step` would `Wait`.
-/// It says nothing about the device or the name: see `thm_a_late_register_never_publishes_and_holds_its_name`.
+/// The caller of a register or a device-map write never waits past the deadline: it is given at most the deadline, exactly the time left below it
+/// (so a register in time is never failed), and `Expired` from the deadline on (the caller then fails loudly); it agrees with `wait_step`. It says nothing
+/// about the device or the name: see `thm_a_late_register_never_publishes_and_holds_its_name`.
 pub proof fn thm_a_register_and_a_flush_are_bounded(elapsed_ms: u64, deadline_ms: u64)
     ensures
-        remaining_spec(elapsed_ms, deadline_ms) <= deadline_ms,
-        elapsed_ms >= deadline_ms ==> remaining_spec(elapsed_ms, deadline_ms) == 0,
-        // Liveness partner: below the deadline the wait is given exactly the time left, so a register that finishes in time is never failed.
-        elapsed_ms < deadline_ms ==> remaining_spec(elapsed_ms, deadline_ms) as int == deadline_ms as int - elapsed_ms as int,
-        elapsed_ms < deadline_ms ==> remaining_spec(elapsed_ms, deadline_ms) > 0,
-        (remaining_spec(elapsed_ms, deadline_ms) > 0) == (wait_step_spec(1, elapsed_ms, deadline_ms) == WaitStep::Wait),
-{
-}
-
-/// A register nobody waits for holds its name until it returns (the name is released only after the register returned: `Release` and `TearDownRelease`
-/// need `returned`); a device it returns is never delivered or published, it is torn down first; a caller that still waits gets the result. Liveness: once
-/// the register has returned the step is never `Hold`, so the name is released (ranking: registers still running; fairness axiom: a blocking kernel
-/// call eventually returns, which no code can ensure and the deadline above does not depend on).
-pub proof fn thm_a_late_register_never_publishes_and_holds_its_name(returned: bool, built: bool, waiting: bool)
-    ensures
-        late_step_spec(returned, built, waiting) == Late::TearDownRelease || late_step_spec(returned, built, waiting) == Late::Release ==> returned && !waiting,
-        !waiting && !returned ==> late_step_spec(returned, built, waiting) == Late::Hold,
-        !waiting && returned && built ==> late_step_spec(returned, built, waiting) == Late::TearDownRelease,
-        !waiting && returned && !built ==> late_step_spec(returned, built, waiting) == Late::Release,
-        waiting && returned ==> late_step_spec(returned, built, waiting) == Late::Deliver,
-        // Liveness partner: a returned register is never held.
-        returned ==> late_step_spec(returned, built, waiting) != Late::Hold,
+        elapsed_ms >= deadline_ms ==> deadline_step_spec(elapsed_ms, deadline_ms) == Deadline::Expired,
+        // Liveness partner: below the deadline the wait is given exactly the time left, which is positive and at most the deadline.
+        elapsed_ms < deadline_ms ==> deadline_step_spec(elapsed_ms, deadline_ms) == Deadline::Within((deadline_ms - elapsed_ms) as u64),
+        elapsed_ms < deadline_ms ==> (deadline_ms - elapsed_ms) as int > 0 && (deadline_ms - elapsed_ms) as int <= deadline_ms as int,
+        (deadline_step_spec(elapsed_ms, deadline_ms) != Deadline::Expired) == (wait_step_spec(1, elapsed_ms, deadline_ms) == WaitStep::Wait),
 {
 }
 

@@ -43,7 +43,7 @@ pub static RESERVATION_RELEASES: AtomicU64 = AtomicU64::new(0);
 /// Reservations dropped without a settle: a register whose future was cancelled. The next operation on the table releases the name.
 pub static RESERVATIONS_ABANDONED: AtomicU64 = AtomicU64::new(0);
 
-/// Adds that hit their deadline (`ublk_reserve_kernel::remaining_ms`): a register or a device-map write that did not end in time. Every one is also a visible
+/// Adds that hit their deadline (`ublk_reserve_kernel::deadline_step`): a register or a device-map write that did not end in time. Every one is also a visible
 /// error to the creator, and the name has left `Pending` (the placed kernel device was deleted, the reservation settled).
 pub static ADD_DEADLINES_EXPIRED: AtomicU64 = AtomicU64::new(0);
 
