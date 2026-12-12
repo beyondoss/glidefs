@@ -399,6 +399,7 @@ mut_fork_recheck_ignores_source_head = ["glidefs-kernels/mut_fork_recheck_ignore
 mut_absent_head_refuses_fork = ["glidefs-kernels/mut_absent_head_refuses_fork"]
 mut_cut_reports_without_recheck = ["glidefs-kernels/mut_cut_reports_without_recheck"]
 mut_cut_recheck_on_ver = ["glidefs-kernels/mut_cut_recheck_on_ver"]
+mut_unknown_version_is_same = ["glidefs-kernels/mut_unknown_version_is_same"]
 # `head_kernel` mutants (kernels/Cargo.toml).
 mut_claim_admitted_on_creating = ["glidefs-kernels/mut_claim_admitted_on_creating"]
 mut_commit_accepts_fresh = ["glidefs-kernels/mut_commit_accepts_fresh"]
