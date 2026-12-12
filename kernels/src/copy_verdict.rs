@@ -27,7 +27,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` red in Verus, and `kernels/tests/copy_verdict.rs` red): `mut_g3_no_recheck` (the recheck
 //! commits whatever it found), `mut_promote_no_recheck`, `mut_tag_fork_skips_recheck`, `mut_fork_ignores_tomb`, `mut_fork_ignores_inc_tomb`,
-//! `mut_fork_recheck_ignores_source_head`, `mut_absent_head_refuses_fork` (liveness), `mut_cut_reports_without_recheck`, `mut_cut_recheck_on_ver` (liveness).
+//! `mut_fork_recheck_ignores_source_head`, `mut_absent_head_refuses_fork` (liveness), `mut_unknown_version_is_same` (a missing ETag compares Same), `mut_cut_reports_without_recheck`, `mut_cut_recheck_on_ver` (liveness).
 
 use vstd::prelude::*;
 
@@ -224,7 +224,7 @@ pub fn copy_verdict(via: Via, phase: Phase, r: SourceRead) -> (v: Verdict)
 pub open spec fn sameness_spec(first: Option<Seq<u8>>, now: Option<Seq<u8>>) -> Sameness {
     match (first, now) {
         (Some(a), Some(b)) => if a == b { Sameness::Same } else { Sameness::Differs },
-        _ => Sameness::Unknown,
+        _ => if cfg!(feature = "mut_unknown_version_is_same") { Sameness::Same } else { Sameness::Unknown },
     }
 }
 
@@ -264,7 +264,7 @@ pub fn sameness(first: Option<&[u8]>, now: Option<&[u8]>) -> (s: Sameness)
 {
     match (first, now) {
         (Some(a), Some(b)) => if bytes_equal(a, b) { Sameness::Same } else { Sameness::Differs },
-        _ => Sameness::Unknown,
+        _ => if cfg!(feature = "mut_unknown_version_is_same") { Sameness::Same } else { Sameness::Unknown },
     }
 }
 
@@ -507,3 +507,16 @@ pub proof fn lemma_a_cut_refusal_is_exactly_its_cause(c: CutCommit, h: CutHead)
 }
 
 } // verus!
+
+/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
+/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
+/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed. `now` is the
+/// recheck's HEAD: `None` the object is gone, `Some(None)` it is there and the store gave no ETag. Production (`content_store::fork_source_verdict`)
+/// and the GC model (`models/src/gc.rs`) both build the read here.
+pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> SourceRead {
+    let s = match now {
+        None => SObs::Absent,
+        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
+    };
+    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
+}

@@ -91,6 +91,7 @@ pub open spec fn unwind_purge_spec(defined_before: bool, defined_now: Know, admi
 }
 
 #[cfg(not(feature = "mut_unwind_keeps_manifest"))]
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 pub fn unwind_purge(defined_before: bool, defined_now: Know, admitted: Know) -> (p: Purge)
     ensures
         p == unwind_purge_spec(defined_before, defined_now, admitted),

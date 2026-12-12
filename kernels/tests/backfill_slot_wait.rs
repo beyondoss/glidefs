@@ -16,5 +16,5 @@ fn a_held_slot_is_waited_on_until_the_deadline_and_a_free_one_is_not() {
 /// The deadline is under the guest block layer's 30 s request timeout.
 #[test]
 fn the_deadline_is_under_the_guests_request_timeout() {
-    assert!(D < 30_000);
+    const { assert!(D < 30_000) };
 }

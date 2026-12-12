@@ -126,11 +126,8 @@ mod tests {
         ] {
             assert!(purge_gate("db", &refused).is_none(), "{refused}");
         }
-        for allowed in [
-            "db/index/images/vol.json".to_string(),
-        ] {
-            assert!(purge_gate("db", &allowed).is_some(), "{allowed}");
-        }
+        let allowed = "db/index/images/vol.json".to_string();
+        assert!(purge_gate("db", &allowed).is_some(), "{allowed}");
         // A head, an owner marker and an index entry of the new layout are not deleted by today's purge, and a key nothing names is refused.
         for refused in [
             format!("db/exports/pool/h/{h}/vol"),

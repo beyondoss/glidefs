@@ -196,6 +196,8 @@ pub fn manifest_sidecar(s: &[u8]) -> (r: bool)
 }
 
 /// Whether a name may become a disk, base or snapshot name.
+#[allow(clippy::len_zero)] // verus! exec code: keep the form Verus verifies
+#[allow(clippy::manual_range_contains)] // verus! exec code: Verus does not reason about Range::contains
 pub fn export_name_admitted(n: &[u8]) -> (ok: bool)
     ensures
         ok == name_ok_spec(n@),
