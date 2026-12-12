@@ -128,11 +128,13 @@ mut_h_opens_before_revive	-	kernels	-
 mut_h_partial_revival_ok	-	kernels	-
 mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
-mut_hop_bump_before_land	y	verus-only	changes the order of spec events only (the copy bumps before its root lands); production bumps after the PUT, pinned by glidefs router::tests::test_every_copy_moves_the_copy_epoch
-mut_hop_cut_unlocked	y	verus-only	a spec guard only (a cut holds its head flush lock from read to bump); production guard is the CutHold type and publish_tag taking flush_lock, pinned by cut_hold_structure
-mut_hop_epoch_late	y	verus-only	changes the order of spec events only (the epoch read after the first LIST); production reads the epoch before scan_roots, pinned by glidefs gc::hop_tests
+mut_hop_bump_before_land	y	glidefs:a_cut_lands_its_snapshot_then_moves_the_epoch_under_the_flush_lock	-
+mut_hop_cut_unlocked	y	glidefs:a_live_tag_lands_then_moves_the_epoch_under_the_flush_lock	-
+mut_hop_epoch_late	y	glidefs:hop_tests::a_cut_that_lands_during_the_second_scan_keeps_the_pack_the_cut_names	-
+mut_hop_no_relist	y	glidefs:hop_tests::a_fork_chain_never_loses_a_named_pack	-
+mut_hop_relist_keys_only	y	glidefs:hop_tests::a_manifest_overwritten_after_it_was_read_is_read_again	-
 mut_hop_today	y	kernels	-
-mut_hop_zero_token	y	kernels	-
+mut_hop_zero_token	-	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
 mut_index_skips_listed	claimed	kernels	GATES-1
 mut_keep_omits_clock_skew	y	kernels	-

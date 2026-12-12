@@ -70,26 +70,52 @@ fn base_manifest_cache_key(s3_prefix: &str, manifest_name: &str) -> String {
 /// that moved the manifest forward), so the tag can never roll the live
 /// manifest back.
 ///
-/// Any other tag is a separate object nobody CASes: a COPY, and it moves the copy epoch once it has landed (`gc_hop`, Theorem H).
-/// `bytes: Some(..)` is a snapshot's manifest, just cut and not yet named to anyone (the snapshot outlives the tag). `None` is the live
-/// manifest: it is read and published under the export's `flush_lock`, as a cut is, so the head cannot drop a pack between the read and the
-/// landing (a stale copy would name a pack a collector had already deleted) and the epoch moves before the lock is released.
+/// Any other tag is a separate object nobody CASes: a COPY (`gc_hop`, Theorem H).
+/// * `from_snapshot: Some((bytes, sequence))` is a snapshot's manifest, just cut and not yet named to anyone. The tag is a copy of that
+///   snapshot, like a fork: once it has landed the snapshot is read again, and a snapshot deleted in between takes the tag back (a collector
+///   that did not read the tag would delete the packs the deleted snapshot named). A collector's re-LIST of the manifests finds the tag.
+/// * `None` is the live manifest: it is read and published under the export's `flush_lock`, as a cut is, so the head cannot drop a pack
+///   between the read and the landing, and the copy epoch moves before the lock is released. If it cannot move, the tag is taken back.
 async fn publish_tag(
     cache: &WriteCache<Active>,
     content_store: &crate::block::content_store::ContentStore,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     name: &str,
     tag: &str,
-    bytes: Option<Vec<u8>>,
+    from_snapshot: Option<(Vec<u8>, u64)>,
 ) -> Result<(), RouterError> {
     if tag != name {
-        let _flush_guard = if bytes.is_none() { Some(cache.flush_lock().lock().await) } else { None };
-        let bytes = match bytes {
-            Some(b) => b,
-            None => volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(e.to_string()))?,
-        };
+        if let Some((bytes, sequence)) = from_snapshot {
+            content_store.replace_manifest(tag, bytes).await?;
+            let recheck = match content_store.head_fork_source(crate::block::content_store::ForkSource::Snapshot(name, sequence)).await {
+                Ok(head) => head,
+                Err(e) => {
+                    content_store.take_back_tag(tag).await;
+                    return Err(e.into());
+                }
+            };
+            // A snapshot is create-only and never rewritten: found is the version it read.
+            if glidefs_kernels::gc_liveness::fork_verdict(recheck.is_some(), true) == glidefs_kernels::gc_liveness::ForkVerdict::Rollback {
+                content_store.take_back_tag(tag).await;
+                return Err(RouterError::Manifest(format!("snapshot {sequence} of '{name}' was deleted while it was being tagged '{tag}'")));
+            }
+            return Ok(());
+        }
+        // Mutant `mut_hop_cut_unlocked`: the head is read and the tag landed without its flush lock.
+        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { None } else { Some(cache.flush_lock().lock().await) };
+        let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(e.to_string()))?;
+        // Mutant `mut_hop_bump_before_land`: the epoch moves before the tag lands.
+        if cfg!(feature = "mut_hop_bump_before_land") {
+            content_store.note_copy().await?;
+        }
         content_store.replace_manifest(tag, bytes).await?;
-        content_store.note_copy().await?;
+        if cfg!(feature = "mut_hop_bump_before_land") {
+            return Ok(());
+        }
+        if let Err(e) = content_store.note_copy().await {
+            content_store.take_back_tag(tag).await;
+            return Err(e.into());
+        }
         return Ok(());
     }
     let _flush_guard = cache.flush_lock().lock().await;
@@ -2424,12 +2450,9 @@ impl ExportRouter {
             // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the source in place with a copy that
             // names the same packs: there is no second object to race, and the "child" must never be rolled back (it is the volume).
             if let Some(sent) = &sent {
-                // The child is in the store: move the copy epoch BEFORE the source is re-read (`gc_hop`, Theorem H). A collector that LISTed
-                // the manifests before this PUT did not read the child, and the source may drop the pack after the recheck below; its
-                // second scan then sees the epoch move and keeps every pack.
-                if let Err(e) = content_store.note_copy().await {
-                    return Err(self.rollback_fork_child(&content_store, &name, sent, e.into()).await);
-                }
+                // No write marks the copy: a collector that LISTed the manifests before this PUT did not read the child, and the source may
+                // drop the pack after the recheck below; its re-LIST of the manifests, after its last read, shows the child and the
+                // collector reads it (`gc_hop`, Theorem H: `relist_next`). The create path pays nothing for it.
                 let fork_source = match snapshot_sequence {
                     Some(seq) => ForkSource::Snapshot(manifest_name, seq),
                     None => ForkSource::Manifest(manifest_name),
@@ -2978,7 +3001,7 @@ impl ExportRouter {
         // to ensure the tag is a consistent point-in-time snapshot.
         if let Some(tag) = tag {
             self.refuse_tag_of_export(name, tag).await?;
-            publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some(result.manifest_bytes.clone())).await?;
+            publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), result.sequence))).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
             self.index_image(tag, &pool, tag).await?;
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
@@ -3139,11 +3162,8 @@ impl ExportRouter {
             }
             Err(e) => return Err(RouterError::ContentStore(e)),
         }
-        // A copy like a fork (`gc_hop`, Theorem H): the base is in the store, so the epoch moves, and then the snapshot it was copied from
-        // is read again; a snapshot deleted in between takes the base back (a collector that did not read the base would delete its packs).
-        if let Err(e) = content_store.note_copy().await {
-            return Err(self.rollback_fork_child(&content_store, &manifest_name, &snapshot_bytes, e.into()).await);
-        }
+        // A copy like a fork (`gc_hop`, Theorem H): the base is in the store (a collector's re-LIST of the manifests finds it), and the snapshot
+        // it was copied from is read again; a snapshot deleted in between takes the base back.
         let recheck = match content_store.head_fork_source(crate::block::content_store::ForkSource::Snapshot(name, sequence)).await {
             Ok(head) => head,
             Err(e) => return Err(self.rollback_fork_child(&content_store, &manifest_name, &snapshot_bytes, e.into()).await),
@@ -7668,10 +7688,11 @@ mod tests {
         router.save_export(&resized).await.unwrap();
     }
 
-    /// Every copy that lands a new root moves the pool's copy epoch (`gc_hop`, Theorem H): a cut, a tag of the live manifest, a promote, a
-    /// fork. A collector's second scan is trusted only if the epoch stood still, so a copy that skipped it would be the hole.
+    /// Only the copies a collector's re-LIST of the manifests cannot find move the pool's copy epoch (`gc_hop`, Theorem H): a cut (it lands
+    /// a snapshot) and a tag of the live manifest (it overwrites a name under the head's flush lock). A fork, a snapshot's tag and a promote
+    /// land a manifest and write nothing else: the create path pays no extra request.
     #[tokio::test]
-    async fn test_every_copy_moves_the_copy_epoch() {
+    async fn test_only_a_cut_and_a_live_tag_move_the_copy_epoch() {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("src"), false, None, None).await.unwrap();
@@ -7680,25 +7701,204 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
         let mut last = cs.copy_epoch().await.unwrap();
         assert_eq!(last, 0, "no copy has landed in the pool");
-        let mut moved = |what: &str, now: u64| {
-            assert_ne!(now, last, "{what} left the copy epoch where it was");
-            last = now;
-        };
 
         let snap = router.snapshot_export("src", None).await.unwrap();
-        moved("a cut", cs.copy_epoch().await.unwrap());
+        let now = cs.copy_epoch().await.unwrap();
+        assert_ne!(now, last, "a cut left the copy epoch where it was");
+        last = now;
         router.tag_export("src", "release-1").await.unwrap();
-        moved("a tag of the live manifest", cs.copy_epoch().await.unwrap());
+        let now = cs.copy_epoch().await.unwrap();
+        assert_ne!(now, last, "a tag of the live manifest left the copy epoch where it was");
+        last = now;
+
+        router.snapshot_export("src", Some("release-2")).await.unwrap();
+        let after_tagged_cut = cs.copy_epoch().await.unwrap();
+        assert_ne!(after_tagged_cut, last, "the cut of a tagged snapshot moves it");
+        // The tag of that snapshot, a promote and a fork move nothing.
+        let before = after_tagged_cut;
         router.promote_snapshot_to_base("src", snap.sequence, "base-1").await.unwrap();
-        moved("a promote", cs.copy_epoch().await.unwrap());
         let mut fork = test_export_config("child");
         fork.s3_prefix = Some("src".to_string());
         router.create_export(fork, false, Some("bases/base-1"), None).await.unwrap();
-        moved("a fork", cs.copy_epoch().await.unwrap());
-        // A promote that finds the base already there copies nothing.
-        let before = cs.copy_epoch().await.unwrap();
-        assert!(!router.promote_snapshot_to_base("src", snap.sequence, "base-1").await.unwrap());
-        assert_eq!(cs.copy_epoch().await.unwrap(), before, "a promote that published nothing moved the epoch");
+        assert_eq!(cs.copy_epoch().await.unwrap(), before, "a promote or a fork moved the copy epoch");
+    }
+
+    /// An in-memory store that logs every PUT and DELETE in order, tells whether the export's flush lock was held at each PUT (`probe`), fails
+    /// the next PUTs of `copy.epoch`, and can delete a key as another key is PUT.
+    #[derive(Default)]
+    struct CopyStore {
+        inner: object_store::memory::InMemory,
+        log: parking_lot::Mutex<Vec<String>>,
+        probe: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+        held: parking_lot::Mutex<Vec<(String, bool)>>,
+        fail_epoch: AtomicU32,
+        /// When a key ending in `.0` is PUT, delete the key `.1`.
+        vanish_on_put: parking_lot::Mutex<Option<(String, String)>>,
+    }
+
+    impl CopyStore {
+        fn puts(&self) -> Vec<String> {
+            self.log.lock().iter().filter(|l| l.starts_with("PUT ")).cloned().collect()
+        }
+        fn position(&self, line: &str) -> Option<usize> {
+            self.log.lock().iter().position(|l| l.ends_with(line))
+        }
+        fn held_at(&self, suffix: &str) -> Option<bool> {
+            self.held.lock().iter().find(|(k, _)| k.ends_with(suffix)).map(|(_, h)| *h)
+        }
+        async fn keys(&self) -> Vec<String> {
+            use futures::TryStreamExt;
+            let all: Vec<object_store::ObjectMeta> = self.inner.list(None).try_collect().await.unwrap();
+            all.into_iter().map(|m| m.location.to_string()).collect()
+        }
+    }
+
+    impl std::fmt::Debug for CopyStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CopyStore")
+        }
+    }
+
+    impl std::fmt::Display for CopyStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CopyStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CopyStore {
+        async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            let key = location.as_ref().to_string();
+            if key.ends_with("/copy.epoch") && self.fail_epoch.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(object_store::Error::Generic { store: "CopyStore", source: Box::new(std::io::Error::other("503: the epoch PUT failed")) });
+            }
+            let probe = self.probe.lock().clone();
+            if let Some(probe) = probe {
+                self.held.lock().push((key.clone(), probe()));
+            }
+            self.log.lock().push(format!("PUT {key}"));
+            let put = self.inner.put_opts(location, payload, opts).await;
+            let vanish = self.vanish_on_put.lock().clone();
+            if let Some((when, victim)) = vanish {
+                if key.ends_with(&when) {
+                    self.inner.delete(&Path::from(victim)).await.unwrap();
+                }
+            }
+            put
+        }
+        async fn put_multipart_opts(&self, location: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.log.lock().push(format!("DELETE {}", location.as_ref()));
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    async fn copy_setup(temp: &TempDir) -> (ExportRouter, Arc<CopyStore>) {
+        let store = Arc::new(CopyStore::default());
+        let router = create_test_router_on(temp, store.clone()).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        router.drain_export("src").await.unwrap();
+        // The probe: is the export's flush lock held right now?
+        let cache = Arc::clone(&router.exports.get("src").unwrap().cache);
+        *store.probe.lock() = Some(Arc::new(move || cache.flush_lock().try_lock().is_err()));
+        store.log.lock().clear();
+        store.held.lock().clear();
+        (router, store)
+    }
+
+    /// A cut's snapshot lands, THEN the epoch moves, both under the head's flush lock (`gc_hop`: `mut_hop_bump_before_land` bumps first; a
+    /// bump before the root lands is no fence: a pass that reads the epoch between the bump and the landing trusts a scan that missed the root).
+    #[tokio::test]
+    async fn a_cut_lands_its_snapshot_then_moves_the_epoch_under_the_flush_lock() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        let landed = store.position(&format!("/snapshots/src/{:020}", snap.sequence)).expect("the cut put its snapshot");
+        let moved = store.position("/copy.epoch").expect("the cut moved the epoch");
+        assert!(landed < moved, "the epoch moved before the snapshot landed: {:?}", store.puts());
+        assert_eq!(store.held_at(&format!("/snapshots/src/{:020}", snap.sequence)), Some(true), "the snapshot landed without the flush lock");
+        assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
+    }
+
+    /// A tag of the live manifest is a copy of a head: its read, its landing and its epoch bump are one hold of the flush lock, and the bump
+    /// follows the landing (`mut_hop_cut_unlocked`: the tag is read and landed without the lock; `mut_hop_bump_before_land`).
+    #[tokio::test]
+    async fn a_live_tag_lands_then_moves_the_epoch_under_the_flush_lock() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        router.tag_export("src", "rel").await.unwrap();
+        let landed = store.position("/manifests/rel").expect("the tag landed");
+        let moved = store.position("/copy.epoch").expect("the tag moved the epoch");
+        assert!(landed < moved, "the epoch moved before the tag landed: {:?}", store.puts());
+        assert_eq!(store.held_at("/manifests/rel"), Some(true), "the tag landed without the flush lock");
+        assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
+    }
+
+    /// A cut whose epoch cannot move is not acknowledged and leaves nothing behind: the snapshot is taken back before the lock is released
+    /// (an unbumped root a collector never covered must not outlive the lock), the cut is not reported persisted, and no index entry names it.
+    #[tokio::test]
+    async fn a_cut_whose_epoch_cannot_move_is_taken_back_and_not_acknowledged() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        store.fail_epoch.store(10, Ordering::SeqCst);
+        let snap = router.snapshot_export("src", None).await;
+        let persisted = snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false);
+        assert!(!persisted, "a cut with no fence was acknowledged: {snap:?}");
+        let keys = store.keys().await;
+        assert!(!keys.iter().any(|k| k.contains("/snapshots/src/")), "the unfenced snapshot is still in the store: {keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("/snapshot-index/") || k.contains("index/snapshots")), "an index entry names it: {keys:?}");
+        // The fence works again: the next cut is acknowledged.
+        store.fail_epoch.store(0, Ordering::SeqCst);
+        let again = router.snapshot_export("src", None).await.unwrap();
+        assert!(again.snapshot_persisted);
+    }
+
+    /// A tag of the live manifest whose epoch cannot move is taken back: the call fails and no tag is left for a fork to name.
+    #[tokio::test]
+    async fn a_live_tag_whose_epoch_cannot_move_is_taken_back() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        store.fail_epoch.store(10, Ordering::SeqCst);
+        assert!(router.tag_export("src", "rel").await.is_err());
+        assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel")), "the unfenced tag is still in the store");
+    }
+
+    /// A snapshot's tag is a copy of the snapshot, rechecked like a fork: a snapshot deleted after the tag landed takes the tag back
+    /// (a collector that did not read the tag would delete the packs the deleted snapshot named).
+    #[tokio::test]
+    async fn a_snapshots_tag_whose_snapshot_vanishes_is_taken_back() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        // The cut's sequence is the write counter: the snapshot's key is known once it is cut, so cut first and tag that snapshot's bytes.
+        let probe = router.snapshot_export("src", None).await.unwrap();
+        let seq = probe.sequence;
+        let victim = format!("test/exports/src/snapshots/src/{seq:020}");
+        *store.vanish_on_put.lock() = Some(("/manifests/rel2".to_string(), victim));
+        let tagged = router.snapshot_export("src", Some("rel2")).await;
+        // The second cut shares the sequence (no write between): its snapshot is the one the tag's recheck reads.
+        match tagged {
+            Err(_) => {}
+            Ok(r) => assert_eq!(r.sequence, seq),
+        }
+        assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel2")), "a tag of a vanished snapshot is still in the store");
     }
 
     #[tokio::test]
@@ -9448,8 +9648,7 @@ mod tests {
         async fn keys(&self) -> std::collections::BTreeSet<String> {
             use futures::TryStreamExt;
             let all: Vec<object_store::ObjectMeta> = self.inner.list(None).try_collect().await.unwrap();
-            // `copy.epoch` is the prefix's copy counter (Theorem H), not part of any child: it outlives the fork and its purge.
-            all.into_iter().map(|m| m.location.to_string()).filter(|k| !k.ends_with("/copy.epoch")).collect()
+            all.into_iter().map(|m| m.location.to_string()).collect()
         }
     }
 

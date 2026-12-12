@@ -24,6 +24,11 @@ pub enum CacheError {
     #[error("owner_closed: owner tag '{0}' is closed")]
     OwnerClosed(String),
 
+    /// A cut landed its snapshot and the copy epoch could not be moved (`gc_hop`, Theorem H): the snapshot was taken back (or its delete is
+    /// owed) and the cut is not acknowledged; a retry cuts again.
+    #[error("cut {sequence} was not fenced against the collector: the copy epoch could not be moved")]
+    CutUnfenced { sequence: u64 },
+
     /// The owned cut's request outlived the bound before it wrote: nothing was written (`snapshot_owner::cut_may_write`).
     #[error("owned cut expired before it wrote")]
     OwnedCutExpired,

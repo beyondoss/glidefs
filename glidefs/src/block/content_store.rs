@@ -1959,16 +1959,50 @@ impl ContentStore {
         }
     }
 
+    /// A root a copy landed is taken back: a cut's snapshot or a live tag whose copy epoch could not be moved (`note_copy` failed), taken back
+    /// before the head's flush lock is released, so no root the epoch never covered outlives the lock. A delete the store does not confirm leaves the key
+    /// owed (counted in `take_backs_failed`, logged at error, retried by `settle_takebacks`); [`Self::snapshot_owed`] says whether it still is.
+    pub async fn take_back_snapshot(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        let owed = self.delete_or_owe(&path, "snapshot whose copy epoch could not be moved").await;
+        if owed {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        owed
+    }
+
+    /// [`Self::take_back_snapshot`] for a tag (`manifests/{tag}`): also a snapshot's tag whose source was deleted before the recheck.
+    pub async fn take_back_tag(&self, tag: &str) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, manifest_s3_key(tag)));
+        let owed = self.delete_or_owe(&path, "tag whose copy epoch could not be moved").await;
+        if owed {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        owed
+    }
+
+    /// Whether the snapshot's take-back delete is still owed after one more try: such a snapshot is not served (an owned-cut retry must not
+    /// answer a cut the epoch never covered).
+    pub async fn snapshot_owed(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        if !self.owed_takebacks.lock().contains(&path) {
+            return false;
+        }
+        self.settle_takebacks().await;
+        self.owed_takebacks.lock().contains(&path)
+    }
+
     /// The pool's copy epoch (`{base}/copy.epoch`): 8 bytes, a fresh random nonzero value per copy, absent until the first copy.
     fn copy_epoch_path(&self) -> ObjectPath {
         ObjectPath::from(format!("{}/copy.epoch", self.base_path))
     }
 
-    /// A copy that landed a new root (a fork child, a cut, a tag, a promoted base) moves the epoch: after the root is in the store and before
-    /// the copy commits. A collector pass reads the epoch before it LISTs a root class and trusts its scan only if it is unchanged after the
-    /// last read ([`glidefs_kernels::gc_hop::epoch_stable`], Theorem H): a root that landed after the LIST is not read, and the root it
-    /// copied from may drop the pack before the collector reads that. Unconditional (last writer wins): any write moves it, and the value is
-    /// fresh (axiom `E-fresh`, 2^-64 repeat). An error fails the copy; a PUT that errored but landed only moves the epoch once more.
+    /// A cut (and a live tag: a copy of a head under its flush lock) moves the epoch once its root has landed, before the lock is released.
+    /// A collector pass reads the epoch before it LISTs a root class and trusts its scan only if it is unchanged after the last read
+    /// ([`glidefs_kernels::gc_hop::epoch_stable`], Theorem H): a snapshot that landed after the LIST is not read, and the head it copied may
+    /// drop the pack before the collector reads that. A fork, a snapshot's tag and a promote do not write here: the collector's re-LIST of the
+    /// manifests finds their roots (`gc_hop::relist_next`). Unconditional (last writer wins): any write moves it, and the value is fresh (axiom
+    /// `E-fresh`, 2^-64 repeat). An error fails the copy; a PUT that errored but landed only moves the epoch once more.
     pub async fn note_copy(&self) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         // The epoch is a fence against the collector, written blind on purpose (no CAS): any write moves it, whichever copy lands last.

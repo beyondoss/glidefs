@@ -257,6 +257,14 @@ fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
 /// Flush passes a snapshot / drain flush may take to get a skip-free cut.
 const PUBLISH_FLUSH_PASSES: usize = 3;
 
+
+/// Why a cut's manifest write failed: the PUT (retried), or the copy epoch that fences the cut against the collector (not retried: the
+/// cut holds the head's flush lock, and the snapshot was taken back).
+enum CutPutError {
+    Put(crate::block::content_store::ContentStoreError),
+    Unfenced(crate::block::content_store::ContentStoreError),
+}
+
 impl WriteCache<Active> {
     /// Set the block compression level/codec used by the flush path.
     /// `block_map::COMPRESSION_LZ4` selects legacy LZ4; any other value selects
@@ -2366,6 +2374,10 @@ impl WriteCache<Active> {
             let closed = content_store.owner_closed(&self.inner.export_name, owner).await?;
             match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
                 glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
+                    // A cut whose epoch could not be moved and whose take-back delete is still owed is not answered (`gc_hop`, Theorem H).
+                    if content_store.snapshot_owed(&self.inner.export_name, sequence).await {
+                        return Err(CacheError::CutUnfenced { sequence });
+                    }
                     return Ok(SnapshotResult {
                         manifest_etag: None,
                         sequence,
@@ -2423,7 +2435,8 @@ impl WriteCache<Active> {
                         acked = put.manifest;
                         break;
                     }
-                    Err(e) => {
+                    Err(CutPutError::Unfenced(_)) => break,
+                    Err(CutPutError::Put(e)) => {
                         warn!(
                             error = %e, sequence = seq_cutpoint, attempt = attempt + 1,
                             "failed to persist versioned snapshot, retrying"
@@ -2506,12 +2519,24 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         sequence: u64,
         manifest_bytes: Vec<u8>,
-    ) -> Result<crate::block::content_store::PutAcked, crate::block::content_store::ContentStoreError> {
-        let acked = content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await?;
+    ) -> Result<crate::block::content_store::PutAcked, CutPutError> {
+        // Mutant `mut_hop_bump_before_land`: the epoch moves before the snapshot lands, which is no fence.
+        if cfg!(feature = "mut_hop_bump_before_land") {
+            content_store.note_copy().await.map_err(CutPutError::Put)?;
+        }
+        let acked = content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await.map_err(CutPutError::Put)?;
         // A cut is a copy of the head into a new root, made under the head's flush lock: the epoch moves before the lock is released, so
         // the head cannot drop a pack its cut names before a collector that did not read the cut has seen the epoch move (`gc_hop`,
-        // Theorem H). A failure fails the cut; the retry re-puts the same bytes (idempotent) and moves the epoch again.
-        content_store.note_copy().await?;
+        // Theorem H). If it cannot move, the snapshot is taken back under the lock (a delete the store does not confirm is owed and counted,
+        // and an owned retry does not answer it) and the cut fails at once, with no retry that would hold the lock.
+        if cfg!(feature = "mut_hop_bump_before_land") {
+            return Ok(acked);
+        }
+        if let Err(e) = content_store.note_copy().await {
+            let owed = content_store.take_back_snapshot(&self.inner.export_name, sequence).await;
+            tracing::error!(sequence, owed, error = %e, "cut not acknowledged: the copy epoch could not be moved, the snapshot is taken back");
+            return Err(CutPutError::Unfenced(e));
+        }
         Ok(acked)
     }
 

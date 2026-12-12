@@ -4,19 +4,28 @@
 //!
 //! * roots are a map of objects (heads and tags in `manifests/`, cuts in `snapshots/`) that name the pack or do not, each at a version;
 //! * a pass LISTs a class (`HList`) and then reads each listed object separately (`HRead`), the classes in [`scan_after_spec`]'s order;
-//! * a copy (`CpRead`, `CpLand`, `CpBump`, `CpFinish`) reads a root that names the pack, lands a new root naming it (a fork child, a cut,
-//!   a tag, a promoted base: the destination may be a name that exists), bumps the copy epoch, and re-reads its source;
+//! * a copy (`CpRead`, `CpLand`, `CpBump` for a cut, `CpFinish`) reads a root that names the pack, lands a new root naming it (a fork child, a
+//!   cut, a tag, a promoted base: the destination may be a name that exists; a copy without the lock lands a manifest only), and commits
+//!   after its bump (a cut) or after the re-read of its source (a fork);
 //! * any root is a source, a child as well as a head, and any root may drop the pack (`Drop`) or go (`Del`: a snapshot delete, a purge).
 //!
 //! The rules (`mut_hop_*` in Cargo.toml turns each red):
 //!
-//! * **The copy epoch.** Every copy bumps a prefix-wide epoch AFTER its new root lands and BEFORE it commits ([`CpBump`]); a pass reads the
-//!   epoch BEFORE it LISTs any class and trusts its second scan only if the epoch is unchanged at the end ([`epoch_stable_spec`], passed
-//!   to [`delete_decision_spec`] as part of `complete`). A copy that lands after a LIST is therefore a copy whose bump falls inside the
-//!   scan; the pass keeps the pack. `mut_hop_today`: a pass trusts its scan whatever landed (today's collector).
-//!   `mut_hop_epoch_late`: the epoch is read after the first LIST. `mut_hop_bump_before_land`: the copy bumps before its root lands.
-//! * **The recheck.** A fork commits only if its source is still found at the version it read ([`fork_verdict_spec`]: `mut_g3_no_recheck`).
-//!   A cut holds its head's flush lock from its read to its bump, so the head cannot change in between (`mut_hop_cut_unlocked`).
+//! * **The re-LIST (forks, a snapshot's tag, a promote).** A copy that lands a manifest and does not hold its source's flush lock (`cut`
+//!   false) commits only if its source is still found at the version it read ([`fork_verdict_spec`]: `mut_g3_no_recheck`) and writes nothing
+//!   for the collector. After its last read the pass LISTs the manifests again ([`HRelist`]): a manifest it has not read at the listed version
+//!   is read (`Reread`, [`needs_reread_spec`]; `mut_hop_relist_keys_only` compares keys only) until nothing is unread (`Done`, [`relist_next_spec`];
+//!   `mut_hop_no_relist` is done whatever the LIST shows: today's collector) or [`MAX_RELIST_ROUNDS`] ran out (`GiveUp`: complete is false).
+//!   `col_inv` says why that is enough: a manifest the pass read at the version it still has, and that names the pack, was found; so a verified
+//!   pass with nothing found has no named manifest at all, and a copy that lands after it has a source that names the pack (a named manifest, or a
+//!   snapshot, and both are read), which is a contradiction.
+//! * **The copy epoch (cuts, live tags).** A copy that lands a snapshot, or overwrites a name under its head's flush lock (`cut` true), bumps
+//!   a prefix-wide epoch AFTER its root lands and BEFORE the lock is released ([`CpBump`]); a pass reads the epoch BEFORE it LISTs any class and
+//!   trusts its second scan only if the epoch is unchanged at the end ([`epoch_stable_spec`], passed to [`delete_decision_spec`] as part of
+//!   `complete`). A snapshot that lands after the snapshots were LISTed is not found by the re-LIST (it does not list snapshots) and its bump
+//!   falls inside the scan. `mut_hop_today`: a pass trusts its scan whatever landed. `mut_hop_epoch_late`: the epoch is read after the first
+//!   LIST. `mut_hop_bump_before_land`: the copy bumps before its root lands. A cut holds its head's flush lock from its read to its bump, so the
+//!   head cannot change in between (`mut_hop_cut_unlocked`).
 //!
 //! * [`thm_h_no_live_pack_is_deleted`]: along every sequence of events of any number of passes and any number of copies in flight, no
 //!   committed root, and no copy that can still commit, names a pack that is not in the store.
@@ -25,9 +34,16 @@
 //! while no pass stands on the pack: Theorem G's marker and claim, [`crate::gc_liveness`], proves a pass with a writer in flight never
 //! deletes), the claim itself and the marker listing (G), or the time the pass takes. The pass here is the one G allows to delete: its claim
 //! stands, no marker blocks. An uncommitted child is not a source and is not dropped by anyone (its export is not defined yet). It does not
-//! model a fork into the source's own name from a snapshot (a restore in place): that path has no recheck today and is not covered.
+//! model a fork into the source's own name from a snapshot (a restore in place): glidefs refuses it with 409 (D29), no production state reaches it.
+//! A LIST is one instant (axiom `E-list`): a manifest that lands while a paginated LIST runs and is missed by it is shown by the next one
+//! (or is gone).
 //!
 //! The epoch values are distinct per bump (axiom `E-fresh`: production writes a fresh random 64-bit token; a repeat has probability 2^-64).
+//!
+//! Liveness: only a cut's bump moves the epoch ([`lemma_only_a_cuts_bump_moves_the_epoch`]), a fork never does, and when the forks landing in a
+//! round are at most half of what the round reads the pass is verified within `log2` rounds ([`lemma_a_pass_under_forks_is_verified`]; the
+//! Stateright model `tests/gc_hop_live.rs` checks it over the production kernels). A pass under cuts alone is refused whenever a cut lands
+//! during its second scan: P(trusted) = exp(-L*T) for a cut rate L and a scan of T seconds.
 
 #[cfg(verus_only)]
 use crate::gc_liveness::{delete_decision_spec, fork_verdict_spec, scan_after_spec, FinalAction, ForkVerdict, Kind};
@@ -71,6 +87,12 @@ pub struct HCol {
     pub found_s: bool,
     pub found_m: bool,
     pub complete: bool,
+    /// The version of each root the pass has read (a root it has not read, or read and found gone, is absent).
+    pub rd: Map<int, int>,
+    /// The manifests LISTed again after the last read found nothing the pass had not read at its current version.
+    pub vm: bool,
+    /// The rounds of re-reading the re-LIST asked for.
+    pub rounds: int,
 }
 
 pub struct HS {
@@ -98,6 +120,9 @@ pub enum HEv {
     HList { w: int },
     HRead { w: int, r: int, readable: bool },
     HEnd { w: int },
+    /// The manifests are LISTed again after the last read: what the pass has not read at its current version is read (`Reread`), or the
+    /// pass is verified (`Done`) or gives up (`GiveUp`: nothing is deleted).
+    HRelist { w: int },
     HFinal { w: int },
     HDelete { w: int },
     HCrash { w: int },
@@ -146,6 +171,132 @@ pub fn epoch_token(random: u64) -> (t: u64)
     }
 }
 
+/// The most rounds of re-reading a pass takes before it gives up (nothing is deleted): a round reads what landed during the one before.
+pub const MAX_RELIST_ROUNDS: u32 = 16;
+
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum RelistStep {
+    /// Every manifest the re-LIST names was read at the version the re-LIST shows: the pass is verified.
+    Done,
+    /// Read what the re-LIST shows and the pass has not read at that version, then LIST again.
+    Reread,
+    /// The rounds ran out (forks land faster than they are read): the pass keeps every pack.
+    GiveUp,
+}
+
+/// What the pass does after a re-LIST of the manifests: `clean` means the re-LIST showed nothing unread. `mut_hop_no_relist`: the pass
+/// trusts its scan whatever the re-LIST shows (today's collector).
+pub open spec fn relist_next_spec(clean: bool, round: int) -> RelistStep {
+    if clean || cfg!(feature = "mut_hop_no_relist") {
+        RelistStep::Done
+    } else if round >= 16 {
+        RelistStep::GiveUp
+    } else {
+        RelistStep::Reread
+    }
+}
+
+pub fn relist_next(clean: bool, round: u32) -> (r: RelistStep)
+    ensures
+        r == relist_next_spec(clean, round as int),
+{
+    if clean || cfg!(feature = "mut_hop_no_relist") {
+        RelistStep::Done
+    } else if round >= MAX_RELIST_ROUNDS {
+        RelistStep::GiveUp
+    } else {
+        RelistStep::Reread
+    }
+}
+
+/// Whether the pass reads a manifest again: it has not read it, or the re-LIST shows another version than the one it read (an overwrite).
+/// `mut_hop_relist_keys_only`: only a manifest the pass has never read counts (an overwrite that lands after the read is missed).
+pub open spec fn needs_reread_spec(have_read: bool, same_version: bool) -> bool {
+    !have_read || (!same_version && !cfg!(feature = "mut_hop_relist_keys_only"))
+}
+
+pub fn needs_reread(have_read: bool, same_version: bool) -> (r: bool)
+    ensures
+        r == needs_reread_spec(have_read, same_version),
+{
+    !have_read || (!same_version && !cfg!(feature = "mut_hop_relist_keys_only"))
+}
+
+/// Liveness. Forks, a snapshot's tag and a promote bump nothing: only a cut (and a live tag) moves the epoch.
+pub proof fn lemma_only_a_cuts_bump_moves_the_epoch(s: HS, e: HEv)
+    requires
+        !cfg!(feature = "mut_hop_bump_before_land"),
+    ensures
+        step(s, e).ep != s.ep ==> e is CpBump,
+{
+}
+
+/// A fork lands, is rechecked and commits without the epoch moving: a pass under forks alone is never refused for the epoch.
+pub proof fn lemma_a_fork_leaves_the_epoch(s: HS, c: int, dst: int)
+    requires
+        !cfg!(feature = "mut_hop_bump_before_land"),
+    ensures
+        step(s, HEv::CpLand { c, dst }).ep == s.ep,
+        step(s, HEv::CpFinish { c }).ep == s.ep,
+{
+}
+
+pub open spec fn p2(n: nat) -> nat
+    decreases n,
+{
+    if n == 0 { 1 } else { 2 * p2((n - 1) as nat) }
+}
+
+/// What a round must read, round by round (`ms(i)`: the manifests the re-LIST of round `i` shows unread). If the forks that land during a
+/// round are at most half of the ones that round reads, the rounds halve: `ms(k) * 2^k <= ms(0)`.
+pub proof fn lemma_rounds_halve(ms: spec_fn(nat) -> nat, k: nat)
+    requires
+        forall|i: nat| 2 * #[trigger] ms(i + 1) <= ms(i),
+    ensures
+        ms(k) * p2(k) <= ms(0),
+    decreases k,
+{
+    if k == 0 {
+        assert(p2(0) == 1);
+    }
+    if k > 0 {
+        lemma_rounds_halve(ms, (k - 1) as nat);
+        let j = (k - 1) as nat;
+        assert(2 * ms(j + 1) <= ms(j));
+        assert(j + 1 == k);
+        assert(2 * ms(k) <= ms((k - 1) as nat));
+        assert(p2(k) == 2 * p2((k - 1) as nat));
+        assert(ms(k) * p2(k) == (2 * ms(k)) * p2((k - 1) as nat)) by (nonlinear_arith)
+            requires p2(k) == 2 * p2((k - 1) as nat);
+        assert((2 * ms(k)) * p2((k - 1) as nat) <= ms((k - 1) as nat) * p2((k - 1) as nat)) by (nonlinear_arith)
+            requires 2 * ms(k) <= ms((k - 1) as nat);
+    }
+}
+
+/// A pass is verified after `k` rounds when `2^k` exceeds what the first scan missed, if the forks landing in a round are at most half of
+/// what the round reads: with `k <= 16` (`MAX_RELIST_ROUNDS`), up to 65535 forks that landed during the scan are absorbed, never refused.
+pub proof fn lemma_a_pass_under_forks_is_verified(ms: spec_fn(nat) -> nat, k: nat)
+    requires
+        forall|i: nat| 2 * #[trigger] ms(i + 1) <= ms(i),
+        ms(0) < p2(k),
+    ensures
+        ms(k) == 0,
+{
+    lemma_rounds_halve(ms, k);
+    assert(ms(k) * p2(k) <= ms(0));
+    if ms(k) > 0 {
+        assert(ms(k) * p2(k) >= p2(k)) by (nonlinear_arith)
+            requires ms(k) >= 1;
+    }
+}
+
+/// A round that finds nothing unread ends the pass.
+pub proof fn lemma_a_quiet_round_is_verified(round: int)
+    ensures
+        relist_next_spec(true, round) == RelistStep::Done,
+{
+}
+
 pub open spec fn new_col() -> HCol {
     HCol {
         gp: Gp::Idle,
@@ -159,6 +310,9 @@ pub open spec fn new_col() -> HCol {
         found_s: false,
         found_m: false,
         complete: true,
+        rd: Map::empty(),
+        vm: false,
+        rounds: 0,
     }
 }
 
@@ -200,6 +354,31 @@ pub open spec fn class_of(snap: bool) -> Root {
         Root::Snapshots
     } else {
         Root::Manifests
+    }
+}
+
+pub open spec fn k_src(k: Cp) -> int {
+    match k { Cp::Read { src, .. } => src, Cp::Landed { src, .. } => src, Cp::Bumped { src, .. } => src, Cp::Idle => 0 }
+}
+
+pub open spec fn k_rv(k: Cp) -> int {
+    match k { Cp::Read { rv, .. } => rv, Cp::Landed { rv, .. } => rv, Cp::Bumped { rv, .. } => rv, Cp::Idle => 0 }
+}
+
+pub open spec fn k_dst(k: Cp) -> int {
+    match k { Cp::Landed { dst, .. } => dst, Cp::Bumped { dst, .. } => dst, _ => 0 }
+}
+
+pub open spec fn k_cut(k: Cp) -> bool {
+    match k { Cp::Read { cut, .. } => cut, Cp::Landed { cut, .. } => cut, Cp::Bumped { cut, .. } => cut, Cp::Idle => false }
+}
+
+/// A copy that has nothing left to do but commit or roll back: a cut after its bump, a copy without a bump after it landed.
+pub open spec fn finishable(k: Cp) -> bool {
+    match k {
+        Cp::Bumped { .. } => true,
+        Cp::Landed { cut, .. } => !cut,
+        _ => false,
     }
 }
 
@@ -282,6 +461,27 @@ pub open spec fn unread(c: HCol, r: int) -> bool {
     c.cur == Some(class_of(is_snap(r))) && c.pend.contains(r)
 }
 
+/// The manifests a re-LIST shows that the pass must read: not read yet, or read at another version.
+pub open spec fn reread_set(s: HS, c: HCol) -> Set<int> {
+    s.roots.dom().filter(|r: int| !is_snap(r) && needs_reread_spec(c.rd.dom().contains(r), c.rd.dom().contains(r) && c.rd[r] == s.roots[r].ver))
+}
+
+/// The pass after a re-LIST: verified, reading what the re-LIST showed, or given up.
+pub open spec fn relist_col(s: HS, c: HCol) -> HCol {
+    let k = relist_next_spec(relist_clean(s, c), c.rounds);
+    if k == RelistStep::Done {
+        HCol { vm: true, ..c }
+    } else if k == RelistStep::Reread {
+        HCol { cur: Some(Root::Manifests), pend: reread_set(s, c), rounds: c.rounds + 1, ..c }
+    } else {
+        HCol { vm: true, complete: false, ..c }
+    }
+}
+
+pub open spec fn relist_clean(s: HS, c: HCol) -> bool {
+    forall|r: int| !(#[trigger] reread_set(s, c).contains(r))
+}
+
 pub open spec fn step(s: HS, e: HEv) -> HS {
     match e {
         HEv::Pub { r } => if s.exists && !any_on(s) && !is_dst(s, r) && !locked(s, r) {
@@ -301,13 +501,13 @@ pub open spec fn step(s: HS, e: HEv) -> HS {
         },
         HEv::CpRead { c, src, cut } => if cp(s, c) == Cp::Idle && rt_named(s, src) && !is_dst(s, src) && (!cut || !is_snap(src)) {
             // `mut_hop_bump_before_land`: the copy bumps the epoch here, before its root lands.
-            let ep = if cfg!(feature = "mut_hop_bump_before_land") { s.ep + 1 } else { s.ep };
+            let ep = if cfg!(feature = "mut_hop_bump_before_land") && cut { s.ep + 1 } else { s.ep };
             HS { ep, ..with_cp(s, c, Cp::Read { src, rv: s.roots[src].ver, cut }) }
         } else {
             s
         },
         HEv::CpLand { c, dst } => match cp(s, c) {
-            Cp::Read { src, rv, cut } => if dst != src && !is_dst(s, dst) && !locked(s, dst) && (!cut || unchanged(s, src, rv)) {
+            Cp::Read { src, rv, cut } => if dst != src && !is_dst(s, dst) && !locked(s, dst) && (!cut || unchanged(s, src, rv)) && (cut || !is_snap(dst)) {
                 HS {
                     roots: s.roots.insert(dst, Rt { names: true, ver: s.vc + 1 }),
                     vc: s.vc + 1,
@@ -319,26 +519,30 @@ pub open spec fn step(s: HS, e: HEv) -> HS {
             _ => s,
         },
         HEv::CpBump { c } => match cp(s, c) {
-            Cp::Landed { src, rv, dst, cut } => {
+            Cp::Landed { src, rv, dst, cut } => if cut {
                 let ep = if cfg!(feature = "mut_hop_bump_before_land") { s.ep } else { s.ep + 1 };
                 HS { ep, ..with_cp(s, c, Cp::Bumped { src, rv, dst, cut }) }
+            } else {
+                s
             },
             _ => s,
         },
-        HEv::CpFinish { c } => match cp(s, c) {
-            Cp::Bumped { src, rv, dst, cut } => {
-                let verdict = if cut {
-                    ForkVerdict::Commit
-                } else {
-                    fork_verdict_spec(s.roots.dom().contains(src), unchanged(s, src, rv))
-                };
-                if verdict == ForkVerdict::Commit {
-                    with_cp(s, c, Cp::Idle)
-                } else {
-                    HS { roots: s.roots.remove(dst), ..with_cp(s, c, Cp::Idle) }
-                }
-            },
-            _ => s,
+        // A cut or a live tag finishes after its bump (it always commits); a fork, a snapshot's tag or a promote (no bump) right after its
+        // recheck: it commits only if its source is still found at the version it read.
+        HEv::CpFinish { c } => if finishable(cp(s, c)) {
+            let k = cp(s, c);
+            let verdict = if k_cut(k) {
+                ForkVerdict::Commit
+            } else {
+                fork_verdict_spec(s.roots.dom().contains(k_src(k)), unchanged(s, k_src(k), k_rv(k)))
+            };
+            if verdict == ForkVerdict::Commit {
+                with_cp(s, c, Cp::Idle)
+            } else {
+                HS { roots: s.roots.remove(k_dst(k)), ..with_cp(s, c, Cp::Idle) }
+            }
+        } else {
+            s
         },
         HEv::HStart { w } => if col(s, w).gp == Gp::Idle && s.exists {
             with_col(s, w, HCol { gp: Gp::Scan, ep_set: !cfg!(feature = "mut_hop_epoch_late"), e0: s.ep, ..new_col() })
@@ -352,7 +556,7 @@ pub open spec fn step(s: HS, e: HEv) -> HS {
         },
         HEv::HList { w } => {
             let c = col(s, w);
-            if c.gp == Gp::Scan && c.cur == None::<Root> && (c.ep_set || cfg!(feature = "mut_hop_epoch_late")) {
+            if c.gp == Gp::Scan && c.cur == None::<Root> && !c.vm && (c.ep_set || cfg!(feature = "mut_hop_epoch_late")) {
                 match scan_after_spec(Kind::Pack, c.prev) {
                     Some(root) => with_col(s, w, HCol {
                         cur: Some(root),
@@ -373,6 +577,7 @@ pub open spec fn step(s: HS, e: HEv) -> HS {
                 let named = readable && rt_named(s, r);
                 with_col(s, w, HCol {
                     pend: c.pend.remove(r),
+                    rd: if readable && s.roots.dom().contains(r) { c.rd.insert(r, s.roots[r].ver) } else { c.rd },
                     complete: c.complete && readable,
                     found_s: c.found_s || (named && c.cur == Some(Root::Snapshots)),
                     found_m: c.found_m || (named && c.cur == Some(Root::Manifests)),
@@ -390,9 +595,17 @@ pub open spec fn step(s: HS, e: HEv) -> HS {
                 s
             }
         },
+        HEv::HRelist { w } => {
+            let c = col(s, w);
+            if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m && !c.vm {
+                with_col(s, w, relist_col(s, c))
+            } else {
+                s
+            }
+        },
         HEv::HFinal { w } => {
             let c = col(s, w);
-            if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m {
+            if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m && c.vm {
                 // The claim stands and no marker blocks (G); the scans are complete only if every read answered and no copy landed.
                 match delete_decision_spec(true, false, c.found_m, c.found_s, c.complete && c.ep_set && epoch_stable_spec(c.e0, s.ep)) {
                     FinalAction::Delete => with_col(s, w, HCol { gp: Gp::Pending, ..c }),
@@ -416,15 +629,26 @@ pub open spec fn no_live_pack_missing(s: HS) -> bool {
     live(s) ==> s.exists
 }
 
-/// What one pass guarantees (whatever the others do): while it has read the epoch and the epoch has not moved, every root that names the
-/// pack and sits in a class it has LISTed is still to be read, or is a copy's landed root (whose bump will move the epoch); and a pass that
-/// decided to delete leaves nothing live.
+/// What one pass guarantees (whatever the others do):
+/// * a root the pass read at the version it still has, and that names the pack, is a root the pass found (`rd`);
+/// * while the epoch has not moved and nothing was found, every snapshot that names the pack and sits in a class the pass has LISTed is
+///   still to be read, or is a cut's landed root (whose bump will move the epoch): a snapshot is landed by a cut only (a fork lands a manifest);
+/// * once the manifests were LISTed again and showed nothing unread (`vm`), under the same conditions nothing at all is live, and nothing
+///   can become live: the copies that land after it have a source that no longer names the pack;
+/// * a pass that decided to delete leaves nothing live.
 pub open spec fn col_inv(s: HS, c: HCol) -> bool {
     (c.gp == Gp::Scan ==> c.ep_set)
     && (c.gp == Gp::Scan && c.ep_set ==> c.e0 <= s.ep)
     && (c.gp == Gp::Scan ==> forall|r: int| #[trigger] c.pend.contains(r) ==> c.cur == Some(class_of(is_snap(r))))
+    && (c.gp == Gp::Idle ==> c == new_col())
+    && (c.cur == None::<Root> ==> c.pend == Set::<int>::empty())
+    && (forall|r: int| #[trigger] c.rd.dom().contains(r) ==> c.rd[r] <= s.vc)
+    && (forall|r: int| #[trigger] c.rd.dom().contains(r) && s.roots.dom().contains(r) && c.rd[r] == s.roots[r].ver && s.roots[r].names
+        ==> if is_snap(r) { c.found_s } else { c.found_m })
+    && (c.vm ==> c.gp != Gp::Idle && c.cur == None::<Root> && c.listed_s && c.listed_m)
     && (c.gp == Gp::Scan && c.ep_set && c.e0 == s.ep && c.complete && !c.found_s && !c.found_m ==> forall|r: int|
-        #[trigger] rt_named(s, r) && listed(c, is_snap(r)) ==> unread(c, r) || landed_dst(s, r))
+        #[trigger] rt_named(s, r) && is_snap(r) && c.listed_s ==> unread(c, r) || landed_dst(s, r))
+    && (c.vm && c.gp == Gp::Scan && c.ep_set && c.e0 == s.ep && c.complete && !c.found_s && !c.found_m ==> !live(s))
     && (c.gp == Gp::Pending ==> !live(s))
 }
 
@@ -434,9 +658,9 @@ pub open spec fn cp_inv(s: HS, k: Cp) -> bool {
         Cp::Read { src, rv, cut } => rv <= s.vc && (unchanged(s, src, rv) ==> rt_named(s, src) && !is_dst(s, src))
             && (cut ==> unchanged(s, src, rv)),
         Cp::Landed { src, rv, dst, cut } => rv <= s.vc && (unchanged(s, src, rv) ==> rt_named(s, src) && !is_dst(s, src))
-            && (cut ==> unchanged(s, src, rv)) && rt_named(s, dst),
+            && (cut ==> unchanged(s, src, rv)) && rt_named(s, dst) && (cut || !is_snap(dst)),
         Cp::Bumped { src, rv, dst, cut } => rv <= s.vc && (unchanged(s, src, rv) ==> rt_named(s, src) && !is_dst(s, src))
-            && rt_named(s, dst),
+            && rt_named(s, dst) && cut,
     }
 }
 
@@ -537,21 +761,28 @@ proof fn lemma_live_same(s: HS, s2: HS)
     }
 }
 
-/// A pass's guarantees move to a state with the same epoch, fewer named roots, no fewer landed roots and nothing more live.
+/// A pass's guarantees move to a state with the same epoch, fewer named roots, no fewer landed roots, only new versions for what changed and
+/// nothing more live.
 proof fn lemma_col_inv_transfer(s: HS, s2: HS, c: HCol)
     requires
         s2.ep == s.ep,
+        s.vc <= s2.vc,
         forall|x: int| rt_named(s2, x) ==> rt_named(s, x),
-        forall|x: int| landed_dst(s, x) ==> landed_dst(s2, x),
+        forall|x: int| s2.roots.dom().contains(x) ==> (s.roots.dom().contains(x) && s2.roots[x] == s.roots[x]) || s2.roots[x].ver > s.vc,
+        forall|x: int| is_snap(x) && landed_dst(s, x) ==> landed_dst(s2, x),
         live(s2) ==> live(s),
         col_inv(s, c),
     ensures
         col_inv(s2, c),
 {
     if c.gp == Gp::Scan && c.ep_set && c.e0 == s2.ep && c.complete && !c.found_s && !c.found_m {
-        assert forall|r: int| #[trigger] rt_named(s2, r) && listed(c, is_snap(r)) implies unread(c, r) || landed_dst(s2, r) by {
-            assert(rt_named(s, r) && listed(c, is_snap(r)));
+        assert forall|r: int| #[trigger] rt_named(s2, r) && is_snap(r) && c.listed_s implies unread(c, r) || landed_dst(s2, r) by {
+            assert(rt_named(s, r) && is_snap(r) && c.listed_s);
         }
+    }
+    assert forall|r: int| #[trigger] c.rd.dom().contains(r) && s2.roots.dom().contains(r) && c.rd[r] == s2.roots[r].ver && s2.roots[r].names
+        implies if is_snap(r) { c.found_s } else { c.found_m } by {
+        assert(c.rd[r] <= s.vc);
     }
 }
 
@@ -652,6 +883,12 @@ proof fn ev_del(s: HS, r: int)
     }
 }
 
+proof fn lemma_new_col_inv(s: HS)
+    ensures
+        col_inv(s, new_col()),
+{
+}
+
 proof fn ev_pub(s: HS, r: int)
     requires
         inv(s),
@@ -669,7 +906,9 @@ proof fn ev_pub(s: HS, r: int)
                 assert(any_on(s));
             }
             assert(c.gp == Gp::Idle);
-            assert(col_inv(s2, c));
+            assert(col_inv(s, c));
+            assert(c == new_col());
+            lemma_new_col_inv(s2);
         }
         assert forall|x: int| s2.roots.dom().contains(x) implies s2.roots[x].ver <= s2.vc by {}
     }
@@ -742,7 +981,7 @@ proof fn ev_cpland(s: HS, c: int, dst: int)
     let s2 = step(s, HEv::CpLand { c, dst });
     match cp(s, c) {
         Cp::Read { src, rv, cut } => {
-            if dst != src && !is_dst(s, dst) && !locked(s, dst) && (!cut || unchanged(s, src, rv)) {
+            if dst != src && !is_dst(s, dst) && !locked(s, dst) && (!cut || unchanged(s, src, rv)) && (cut || !is_snap(dst)) {
                 let k = Cp::Landed { src, rv, dst, cut };
                 assert(cp_inv(s, cp(s, c)));
                 assert forall|c2: int| #[trigger] cp(s2, c2) == if c2 == c { k } else { cp(s, c2) } by {}
@@ -842,11 +1081,16 @@ proof fn ev_cpland(s: HS, c: int, dst: int)
                     assert(col(s2, w) == cl);
                     assert(col_inv(s, cl));
                     if cl.gp == Gp::Scan && cl.ep_set && cl.e0 == s2.ep && cl.complete && !cl.found_s && !cl.found_m {
-                        assert forall|r: int| #[trigger] rt_named(s2, r) && listed(cl, is_snap(r)) implies unread(cl, r) || landed_dst(s2, r) by {
+                        assert forall|r: int| #[trigger] rt_named(s2, r) && is_snap(r) && cl.listed_s implies unread(cl, r) || landed_dst(s2, r) by {
                             if r != dst {
-                                assert(rt_named(s, r) && listed(cl, is_snap(r)));
+                                assert(rt_named(s, r) && is_snap(r) && cl.listed_s);
                             }
                         }
+                    }
+                    assert forall|r: int| #[trigger] cl.rd.dom().contains(r) && s2.roots.dom().contains(r) && cl.rd[r] == s2.roots[r].ver && s2.roots[r].names
+                        implies if is_snap(r) { cl.found_s } else { cl.found_m } by {
+                        assert(cl.rd[r] <= s.vc);
+                        if r == dst { assert(s2.roots[r].ver == s.vc + 1); } else { assert(s.roots.dom().contains(r)); }
                     }
                     if cl.gp == Gp::Pending {
                         assert(!live(s));
@@ -867,7 +1111,7 @@ proof fn ev_cpbump(s: HS, c: int)
 {
     let s2 = step(s, HEv::CpBump { c });
     match cp(s, c) {
-        Cp::Landed { src, rv, dst, cut } => {
+        Cp::Landed { src, rv, dst, cut } => if cut {
             let k = Cp::Bumped { src, rv, dst, cut };
             assert(cp_inv(s, cp(s, c)));
             assert forall|c2: int| #[trigger] cp(s2, c2) == if c2 == c { k } else { cp(s, c2) } by {}
@@ -914,7 +1158,13 @@ proof fn ev_cpbump(s: HS, c: int)
                 if cl.gp == Gp::Scan && cl.ep_set {
                     assert(cl.e0 <= s.ep);
                 }
+                assert forall|r: int| #[trigger] cl.rd.dom().contains(r) && s2.roots.dom().contains(r) && cl.rd[r] == s2.roots[r].ver && s2.roots[r].names
+                    implies if is_snap(r) { cl.found_s } else { cl.found_m } by {}
+                if cl.gp == Gp::Scan && cl.ep_set && cl.e0 == s2.ep && cl.complete && !cl.found_s && !cl.found_m {
+                    assert forall|r: int| #[trigger] rt_named(s2, r) && is_snap(r) && cl.listed_s implies unread(cl, r) || landed_dst(s2, r) by {}
+                }
             }
+        } else {
         },
         _ => {},
     }
@@ -927,8 +1177,12 @@ proof fn ev_cpfinish(s: HS, c: int)
         inv(step(s, HEv::CpFinish { c })),
 {
     let s2 = step(s, HEv::CpFinish { c });
-    match cp(s, c) {
-        Cp::Bumped { src, rv, dst, cut } => {
+    if finishable(cp(s, c)) {
+        {
+            let src = k_src(cp(s, c));
+            let rv = k_rv(cp(s, c));
+            let dst = k_dst(cp(s, c));
+            let cut = k_cut(cp(s, c));
             assert(cp_inv(s, cp(s, c)));
             assert(dst_of(cp(s, c), dst));
             assert forall|c2: int| #[trigger] cp(s2, c2) == if c2 == c { Cp::Idle } else { cp(s, c2) } by {}
@@ -938,14 +1192,17 @@ proof fn ev_cpfinish(s: HS, c: int)
                     assert(dst_of(cp(s, c3), r));
                 }
             }
-            assert forall|r: int| landed_dst(s, r) ==> landed_dst(s2, r) by {
-                if landed_dst(s, r) {
+            assert forall|r: int| is_snap(r) && landed_dst(s, r) ==> landed_dst(s2, r) by {
+                if is_snap(r) && landed_dst(s, r) {
                     let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s, c3), r);
+                    assert(dst_of(cp(s, c3), r));
+                    if c3 == c { assert(r == dst); assert(!cut); assert(!is_snap(dst)); }
                     assert(c3 != c);
                     assert(landed_dst_of(cp(s2, c3), r));
                 }
             }
             let verdict = if cut { ForkVerdict::Commit } else { fork_verdict_spec(s.roots.dom().contains(src), unchanged(s, src, rv)) };
+            assert(cp(s, c) == Cp::Landed { src, rv, dst, cut } || cp(s, c) == Cp::Bumped { src, rv, dst, cut });
             if verdict == ForkVerdict::Commit {
                 // A commit needs `can_commit`: a cut always commits, a fork only with its source unchanged (`fork_verdict_spec`).
                 assert(can_commit(s, cp(s, c)));
@@ -1004,8 +1261,7 @@ proof fn ev_cpfinish(s: HS, c: int)
                 assert forall|x: int| rt_named(s2, x) implies rt_named(s, x) by {}
                 lemma_col_inv_transfer(s, s2, cl);
             }
-        },
-        _ => {},
+        }
     }
 }
 
@@ -1079,7 +1335,7 @@ proof fn ev_hlist(s: HS, w: int)
 {
     let s2 = step(s, HEv::HList { w });
     let c = col(s, w);
-    if c.gp == Gp::Scan && c.cur == None::<Root> && (c.ep_set || cfg!(feature = "mut_hop_epoch_late")) {
+    if c.gp == Gp::Scan && c.cur == None::<Root> && !c.vm && (c.ep_set || cfg!(feature = "mut_hop_epoch_late")) {
         match scan_after_spec(Kind::Pack, c.prev) {
             Some(root) => {
                 let c2 = HCol {
@@ -1099,12 +1355,12 @@ proof fn ev_hlist(s: HS, w: int)
                             assert(s.roots.dom().contains(r) && is_snap(r) == (root == Root::Snapshots));
                         }
                         if c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
-                            assert forall|r: int| #[trigger] rt_named(s, r) && listed(c2, is_snap(r)) implies unread(c2, r) || landed_dst(s, r) by {
+                            assert forall|r: int| #[trigger] rt_named(s, r) && is_snap(r) && c2.listed_s implies unread(c2, r) || landed_dst(s, r) by {
                                 if is_snap(r) == (root == Root::Snapshots) {
                                     assert(s.roots.dom().contains(r));
                                     assert(c2.pend.contains(r));
                                 } else {
-                                    assert(listed(c, is_snap(r)));
+                                    assert(c.listed_s);
                                 }
                             }
                         }
@@ -1131,6 +1387,7 @@ proof fn ev_hread(s: HS, w: int, r: int, readable: bool)
         let named = readable && rt_named(s, r);
         let c2 = HCol {
             pend: c.pend.remove(r),
+            rd: if readable && s.roots.dom().contains(r) { c.rd.insert(r, s.roots[r].ver) } else { c.rd },
             complete: c.complete && readable,
             found_s: c.found_s || (named && c.cur == Some(Root::Snapshots)),
             found_m: c.found_m || (named && c.cur == Some(Root::Manifests)),
@@ -1146,8 +1403,8 @@ proof fn ev_hread(s: HS, w: int, r: int, readable: bool)
                     assert(c.pend.contains(y));
                 }
                 if c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
-                    assert forall|y: int| #[trigger] rt_named(s, y) && listed(c2, is_snap(y)) implies unread(c2, y) || landed_dst(s, y) by {
-                        assert(listed(c, is_snap(y)));
+                    assert forall|y: int| #[trigger] rt_named(s, y) && is_snap(y) && c2.listed_s implies unread(c2, y) || landed_dst(s, y) by {
+                        assert(c.listed_s);
                         if unread(c, y) && y == r {
                             assert(c.cur == Some(class_of(is_snap(r))));
                             assert(readable && rt_named(s, r));
@@ -1182,8 +1439,8 @@ proof fn ev_hend(s: HS, w: int)
                     assert(!c.pend.contains(y));
                 }
                 if c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
-                    assert forall|y: int| #[trigger] rt_named(s, y) && listed(c2, is_snap(y)) implies unread(c2, y) || landed_dst(s, y) by {
-                        assert(listed(c, is_snap(y)));
+                    assert forall|y: int| #[trigger] rt_named(s, y) && is_snap(y) && c2.listed_s implies unread(c2, y) || landed_dst(s, y) by {
+                        assert(c.listed_s);
                         assert(!c.pend.contains(y));
                     }
                 }
@@ -1195,8 +1452,9 @@ proof fn ev_hend(s: HS, w: int)
     }
 }
 
-/// The decision to delete: with the epoch unchanged and nothing found, nothing is live (the heart of the theorem).
-proof fn lemma_a_clean_epoch_stable_scan_leaves_nothing_live(s: HS, c: HCol)
+/// The verified pass leaves nothing live: every manifest the re-LIST showed was read at the version it still has (so, naming the pack, it
+/// would have been found), the snapshots are all read or are a cut's landed root (whose source then names the pack, and was found).
+proof fn lemma_a_verified_clean_scan_leaves_nothing_live(s: HS, c: HCol)
     requires
         inv(s),
         col_inv(s, c),
@@ -1209,14 +1467,25 @@ proof fn lemma_a_clean_epoch_stable_scan_leaves_nothing_live(s: HS, c: HCol)
         c.complete,
         !c.found_s,
         !c.found_m,
+        relist_clean(s, c),
     ensures
         !live(s),
 {
-    assert forall|x: int| rt_named(s, x) implies landed_dst(s, x) by {
-        assert(listed(c, is_snap(x)));
+    assert forall|x: int| rt_named(s, x) && is_snap(x) implies landed_dst(s, x) by {
+        assert(c.listed_s);
+        assert(!unread(c, x));
+    }
+    assert forall|x: int| !(rt_named(s, x) && !is_snap(x)) by {
+        if rt_named(s, x) && !is_snap(x) {
+            assert(!reread_set(s, c).contains(x));
+            assert(s.roots.dom().contains(x));
+            assert(c.rd.dom().contains(x) && c.rd[x] == s.roots[x].ver);
+            assert(c.found_m);
+        }
     }
     if live_root(s) {
         let x = choose|x: int| #[trigger] rt_named(s, x) && !is_dst(s, x);
+        assert(is_snap(x));
         assert(landed_dst(s, x));
         let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s, c3), x);
         assert(dst_of(cp(s, c3), x));
@@ -1229,26 +1498,20 @@ proof fn lemma_a_clean_epoch_stable_scan_leaves_nothing_live(s: HS, c: HCol)
             Cp::Landed { src, rv, dst, cut } => {
                 assert(unchanged(s, src, rv));
                 assert(rt_named(s, src) && !is_dst(s, src));
+                assert(is_snap(src));
                 assert(landed_dst(s, src));
                 let c4 = choose|c4: int| #[trigger] landed_dst_of(cp(s, c4), src);
                 assert(dst_of(cp(s, c4), src));
                 assert(is_dst(s, src));
             },
             Cp::Bumped { src, rv, dst, cut } => {
-                if unchanged(s, src, rv) {
-                    assert(rt_named(s, src) && !is_dst(s, src));
-                    assert(landed_dst(s, src));
-                    let c4 = choose|c4: int| #[trigger] landed_dst_of(cp(s, c4), src);
-                    assert(dst_of(cp(s, c4), src));
-                    assert(is_dst(s, src));
-                } else {
-                    assert(rt_named(s, dst));
-                    assert(dst_of(cp(s, c3), dst));
-                    assert(landed_dst(s, dst));
-                    let c4 = choose|c4: int| #[trigger] landed_dst_of(cp(s, c4), dst);
-                    assert(dst_of(cp(s, c4), dst));
-                    assert(c4 == c3);
-                }
+                assert(rt_named(s, dst));
+                assert(dst_of(cp(s, c3), dst));
+                assert(is_snap(dst));
+                assert(landed_dst(s, dst));
+                let c4 = choose|c4: int| #[trigger] landed_dst_of(cp(s, c4), dst);
+                assert(dst_of(cp(s, c4), dst));
+                assert(c4 == c3);
             },
             _ => {},
         }
@@ -1263,7 +1526,7 @@ proof fn ev_hfinal(s: HS, w: int)
 {
     let s2 = step(s, HEv::HFinal { w });
     let c = col(s, w);
-    if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m {
+    if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m && c.vm {
         assert(col_inv(s, c));
         let ok = c.complete && c.ep_set && epoch_stable_spec(c.e0, s.ep);
         match delete_decision_spec(true, false, c.found_m, c.found_s, ok) {
@@ -1271,7 +1534,7 @@ proof fn ev_hfinal(s: HS, w: int)
                 let c2 = HCol { gp: Gp::Pending, ..c };
                 assert(s2 == with_col(s, w, c2));
                 assert(ok && !c.found_m && !c.found_s);
-                lemma_a_clean_epoch_stable_scan_leaves_nothing_live(s, c);
+                assert(!live(s));
                 lemma_cols_only(s, s2);
                 assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
                     if x == w {
@@ -1338,6 +1601,50 @@ proof fn ev_hcrash(s: HS, w: int)
     }
 }
 
+proof fn ev_hrelist(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HRelist { w })),
+{
+    let s2 = step(s, HEv::HRelist { w });
+    let c = col(s, w);
+    if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m && !c.vm {
+        assert(col_inv(s, c));
+        let step_kind = relist_next_spec(relist_clean(s, c), c.rounds);
+        let c2 = relist_col(s, c);
+        assert(s2 == with_col(s, w, c2));
+        lemma_cols_only(s, s2);
+        assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+            if x == w {
+                assert(col(s2, x) == c2);
+                match step_kind {
+                    RelistStep::Done => {
+                        if c2.vm && c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
+                            assert(relist_clean(s, c));
+                            lemma_a_verified_clean_scan_leaves_nothing_live(s, c);
+                        }
+                    },
+                    RelistStep::Reread => {
+                        assert forall|r: int| #[trigger] c2.pend.contains(r) implies c2.cur == Some(class_of(is_snap(r))) by {
+                            assert(s.roots.dom().contains(r) && !is_snap(r));
+                        }
+                        if c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
+                            assert forall|r: int| #[trigger] rt_named(s, r) && is_snap(r) && c2.listed_s implies unread(c2, r) || landed_dst(s, r) by {
+                                assert(!unread(c, r));
+                            }
+                        }
+                    },
+                    RelistStep::GiveUp => {},
+                }
+            } else {
+                assert(col(s2, x) == col(s, x));
+                assert(col_inv(s, col(s, x)));
+            }
+        }
+    }
+}
+
 pub proof fn lemma_every_event_keeps_the_invariant(s: HS, e: HEv)
     requires
         inv(s),
@@ -1357,6 +1664,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: HS, e: HEv)
         HEv::HList { w } => ev_hlist(s, w),
         HEv::HRead { w, r, readable } => ev_hread(s, w, r, readable),
         HEv::HEnd { w } => ev_hend(s, w),
+        HEv::HRelist { w } => ev_hrelist(s, w),
         HEv::HFinal { w } => ev_hfinal(s, w),
         HEv::HDelete { w } => ev_hdelete(s, w),
         HEv::HCrash { w } => ev_hcrash(s, w),

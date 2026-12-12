@@ -200,6 +200,10 @@ struct GcStats {
     copy_epoch_moved: usize,
     /// Passes whose copy epoch could not be read: every pack kept.
     copy_epoch_unreadable: usize,
+    /// Manifests a pass read again because its re-LIST showed a version it had not read (a fork or tag that landed during the scan).
+    manifests_reread: usize,
+    /// Passes whose re-LIST kept finding manifests it had not read for `gc_hop::MAX_RELIST_ROUNDS` rounds, or could not be run: every pack kept.
+    relist_gave_up: usize,
     /// Lone leases that could not be listed or deleted: logged at error, retried next pass.
     leases_unreaped: usize,
     /// Own layer or blob claims whose delete failed on every try (`attempts::Site::ClaimRelease`): only the owner's token may remove a claim
@@ -249,6 +253,8 @@ impl GcStats {
         self.claims_expired += other.claims_expired;
         self.copy_epoch_moved += other.copy_epoch_moved;
         self.copy_epoch_unreadable += other.copy_epoch_unreadable;
+        self.manifests_reread += other.manifests_reread;
+        self.relist_gave_up += other.relist_gave_up;
         self.leases_unreaped += other.leases_unreaped;
         self.claims_undeleted += other.claims_undeleted;
         self.budget_denied += other.budget_denied;
@@ -366,6 +372,8 @@ pub async fn run_gc(
     println!("Claims past lease expiry:{}", stats.claims_expired);
     println!("Copy epoch moved:        {}", stats.copy_epoch_moved);
     println!("Copy epoch unreadable:   {}", stats.copy_epoch_unreadable);
+    println!("Manifests re-read:       {}", stats.manifests_reread);
+    println!("Re-LIST gave up:         {}", stats.relist_gave_up);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Claims undeleted:        {}", stats.claims_undeleted);
     println!("Budget denied:           {}", stats.budget_denied);
@@ -1415,8 +1423,10 @@ async fn reconcile_chunk_packs(
         .iter()
         .map(|&(key, _, _)| (key, ListedPack { written: pass_start, in_manifest: false, in_snapshot: false }))
         .collect();
-    // Theorem H: the epoch is read before the first LIST and again after the last read; a copy that landed in between may be a root this scan
-    // did not read while the root it copied from dropped the pack before the scan read that. Unreadable or moved: nothing is deleted.
+    // Theorem H. A snapshot a cut lands during the scan: the copy epoch is read before the first LIST and again after the last read, and a
+    // moved or unreadable epoch keeps every pack. A manifest a fork, a snapshot's tag or a promote lands during the scan: the manifests are
+    // LISTed again after the last read, and what the pass has not read at the version listed is read (again), until a LIST shows nothing
+    // new; the rounds are bounded and a pass that runs out keeps every pack.
     let (complete2, epoch_moved) = if second.is_empty() {
         (true, false)
     } else {
@@ -1426,8 +1436,15 @@ async fn reconcile_chunk_packs(
                 warn!(error = %e, "every pack kept: the copy epoch could not be read");
                 (false, false)
             }
-            Ok(before) => {
-                let (scanned, _) = scan_roots(content_store, &mut second, &mut GcStats::default()).await;
+            Ok(mut before) => {
+                let (scanned, mut reads) = scan_roots(content_store, &mut second, &mut GcStats::default()).await;
+                // Mutant `mut_hop_epoch_late`: the epoch is read after the scan's LISTs, so a cut that landed during the scan moved it before.
+                if cfg!(feature = "mut_hop_epoch_late") {
+                    if let Ok(late) = content_store.copy_epoch().await {
+                        before = late;
+                    }
+                }
+                let verified = scanned && relist_manifests(content_store, &mut second, &mut stats, &mut reads).await;
                 match content_store.copy_epoch().await {
                     Err(e) => {
                         stats.copy_epoch_unreadable += 1;
@@ -1436,7 +1453,7 @@ async fn reconcile_chunk_packs(
                     }
                     Ok(after) => {
                         let stable = glidefs_kernels::gc_hop::epoch_stable(before, after);
-                        (scanned && stable, !stable)
+                        (verified && stable, !stable)
                     }
                 }
             }
@@ -1505,23 +1522,29 @@ async fn settle_lease(
     let base = content_store.base_path().to_string();
     let lease = ObjectPath::from(format!("{base}/gc.lease"));
     let prefix = ObjectPath::from(base.clone());
+    // The pool's copy epoch (`copy.epoch`, Theorem H) is not a root: a prefix holding only it and the lease is lone, and reaping the lease
+    // deletes it with it.
+    let epoch = ObjectPath::from(format!("{base}/copy.epoch"));
     let mut list = content_store.object_store().list(Some(&prefix));
-    let first = list.next().await;
-    let second = if first.is_some() {
-        list.next().await
-    } else {
-        None
-    };
-    drop(list);
-    let expected_lone = match (first, second) {
-        (Some(Ok(m)), None) => m.location == lease,
-        (Some(Err(e)), _) | (_, Some(Err(e))) => {
-            stats.leases_unreaped += 1;
-            tracing::error!(prefix = %base, error = %e, "could not list a prefix to settle its collector lease");
-            return;
+    let mut others = Vec::new();
+    while let Some(item) = list.next().await {
+        match item {
+            Ok(m) if m.location == epoch => {}
+            Ok(m) => {
+                others.push(m.location);
+                if others.len() > 1 {
+                    break;
+                }
+            }
+            Err(e) => {
+                stats.leases_unreaped += 1;
+                tracing::error!(prefix = %base, error = %e, "could not list a prefix to settle its collector lease");
+                return;
+            }
         }
-        _ => false,
-    };
+    }
+    drop(list);
+    let expected_lone = others.len() == 1 && others[0] == lease;
     // The kernel decides even for a prefix that is not lone (the lease is then not read: its expiry cannot make it reapable).
     let expires_ms = if !expected_lone {
         0
@@ -1557,6 +1580,14 @@ async fn settle_lease(
         stats.leases_reaped += 1;
         return;
     }
+    // The epoch first: a lease that cannot be deleted is retried next pass, with the epoch gone or not.
+    if let Err(e) = content_store.object_store().delete(&epoch).await {
+        if !matches!(e, object_store::Error::NotFound { .. }) {
+            stats.leases_unreaped += 1;
+            tracing::error!(prefix = %base, error = %e, "could not delete the copy epoch of a lone collector lease's prefix");
+            return;
+        }
+    }
     match content_store.object_store().delete(&lease).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => {
             stats.leases_reaped += 1;
@@ -1569,25 +1600,137 @@ async fn settle_lease(
     }
 }
 
+/// The manifests a pass has read: name -> the ETag of the version it read (`None`: the store gave none, so the version is never the one a
+/// LIST shows and the manifest is read again until the rounds run out).
+type ManifestReads = HashMap<String, Option<String>>;
+
 /// Scan every snapshot, then every manifest, in the order the kernel gives; set the flags of the packs each names. Returns
-/// `(complete, ())`: `false` if any root could not be read (the scans then stop).
+/// `(complete, manifests read)`: `false` if any root could not be read (the scans then stop).
 async fn scan_roots(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
-) -> (bool, ()) {
+) -> (bool, ManifestReads) {
     let mut complete = true;
+    let mut reads = ManifestReads::new();
     let mut prev = None;
     while let Some(root) = gc_liveness::scan_after(gc_liveness::Kind::Pack, prev) {
         if complete {
             complete = match root {
                 gc_liveness::Root::Snapshots => scan_snapshots(content_store, packs, stats).await,
-                gc_liveness::Root::Manifests => scan_manifests(content_store, packs, stats).await,
+                gc_liveness::Root::Manifests => scan_manifests(content_store, packs, stats, &mut reads).await,
             };
         }
         prev = Some(root);
     }
-    (complete, ())
+    (complete, reads)
+}
+
+/// Read one manifest: the ETag of the version read and the packs it names. A manifest that is gone is `Ok(None)`.
+async fn read_manifest(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    location: &ObjectPath,
+    name: &str,
+) -> Result<Option<(Option<String>, Vec<(u32, PackId)>)>> {
+    let response = match store.get(location).await {
+        Ok(r) => r,
+        Err(object_store::Error::NotFound { .. }) => {
+            warn!(manifest = %name, "manifest disappeared during GC");
+            return Ok(None);
+        }
+        Err(e) => return Err(anyhow::anyhow!("failed to fetch manifest {}: {}", name, e)),
+    };
+    let etag = response.meta.e_tag.clone();
+    let data = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
+    match VolumeManifest::deserialize(&data) {
+        Ok(vm) => Ok(Some((etag, vm.all_pack_ids()))),
+        Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
+    }
+}
+
+/// The manifests under `manifests/` now, as `(name, meta)`: no sidecars (`.boot-set`, `.hot-set`).
+async fn list_manifests(content_store: &ContentStore) -> Result<Vec<(String, object_store::ObjectMeta)>> {
+    let prefix_str = format!("{}/manifests/", content_store.base_path());
+    let prefix = ObjectPath::from(prefix_str.clone());
+    let mut stream = content_store.object_store().list(Some(&prefix));
+    let mut out = Vec::new();
+    while let Some(result) = stream.next().await {
+        let meta = result.map_err(|e| anyhow::anyhow!("failed to list manifests: {}", e))?;
+        let path_str = meta.location.to_string();
+        if let Some(r) = path_str.strip_prefix(&prefix_str) {
+            if !r.is_empty() && !crate::block::content_store::is_manifest_sidecar(r) {
+                out.push((r.to_string(), meta));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Theorem H, the manifests a fork, a snapshot's tag or a promote lands during the scan: LIST them again after the last read and read what
+/// the pass has not read at the listed version (`gc_hop::needs_reread`), until a LIST shows nothing new (`gc_hop::relist_next`). A fork
+/// that lands after this LIST has a source this pass already read (it names the pack, so the pack is kept) or one that dropped the pack
+/// before, and its recheck then rolls the child back. `false`: the rounds ran out or a read failed; nothing is deleted then.
+async fn relist_manifests(
+    content_store: &ContentStore,
+    packs: &mut HashMap<(u32, PackId), ListedPack>,
+    stats: &mut GcStats,
+    reads: &mut ManifestReads,
+) -> bool {
+    let store = std::sync::Arc::clone(content_store.object_store());
+    let mut round = 0u32;
+    loop {
+        let listed = match list_manifests(content_store).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(error = %e, "every pack kept: the manifests could not be listed again");
+                stats.relist_gave_up += 1;
+                return false;
+            }
+        };
+        let todo: Vec<(String, ObjectPath)> = listed
+            .into_iter()
+            .filter(|(name, meta)| {
+                let same = matches!((reads.get(name), &meta.e_tag), (Some(Some(read)), Some(listed)) if read == listed);
+                glidefs_kernels::gc_hop::needs_reread(reads.contains_key(name), same)
+            })
+            .map(|(name, meta)| (name, meta.location))
+            .collect();
+        match glidefs_kernels::gc_hop::relist_next(todo.is_empty(), round) {
+            glidefs_kernels::gc_hop::RelistStep::Done => return true,
+            glidefs_kernels::gc_hop::RelistStep::GiveUp => {
+                stats.relist_gave_up += 1;
+                warn!(round, "every pack kept: manifests kept landing faster than they were read");
+                return false;
+            }
+            glidefs_kernels::gc_hop::RelistStep::Reread => {}
+        }
+        stats.manifests_reread += todo.len();
+        let mut results = futures::stream::iter(todo.into_iter().map(|(name, location)| {
+            let store = std::sync::Arc::clone(&store);
+            async move { read_manifest(&store, &location, &name).await.map(|r| (name, r)) }
+        }))
+        .buffer_unordered(16);
+        while let Some(result) = results.next().await {
+            match result {
+                Ok((name, Some((etag, pack_ids)))) => {
+                    for id in pack_ids {
+                        if let Some(listed) = packs.get_mut(&id) {
+                            listed.in_manifest = true;
+                        }
+                    }
+                    reads.insert(name, etag);
+                }
+                Ok((_, None)) => {}
+                Err(e) => {
+                    warn!("{}", e);
+                    stats.manifest_errors += 1;
+                    stats.relist_gave_up += 1;
+                    return false;
+                }
+            }
+        }
+        round += 1;
+    }
 }
 
 enum ChunkKey {
@@ -1700,12 +1843,13 @@ struct ListedPack {
     in_snapshot: bool,
 }
 
-/// Scan every live manifest 16-wide; mark the listed packs each names. `false`: a manifest could not be read (a manifest that vanished
-/// between the listing and its read is deleted, not unreadable).
+/// Scan every live manifest 16-wide; mark the listed packs each names; record the version of each read in `reads`. `false`: a manifest could
+/// not be read (a manifest that vanished between the listing and its read is deleted, not unreadable).
 async fn scan_manifests(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
+    reads: &mut ManifestReads,
 ) -> bool {
     let manifests_prefix_str = format!("{}/manifests/", content_store.base_path());
     let manifests_prefix = ObjectPath::from(manifests_prefix_str.clone());
@@ -1722,35 +1866,21 @@ async fn scan_manifests(
                 let name = match path_str.strip_prefix(&prefix) {
                     Some(r) if !r.is_empty() && !crate::block::content_store::is_manifest_sidecar(r) => r.to_string(),
                     // skip legacy sidecars (.boot-set, .hot-set) + non-manifest entries
-                    _ => return Ok(None),
+                    _ => return Ok::<_, anyhow::Error>(None),
                 };
-                let response = match store.get(&meta.location).await {
-                    Ok(r) => r,
-                    Err(object_store::Error::NotFound { .. }) => {
-                        warn!(manifest = %name, "manifest disappeared during GC");
-                        return Ok(None);
-                    }
-                    Err(e) => return Err(anyhow::anyhow!("failed to fetch manifest {}: {}", name, e)),
-                };
-                let data = response
-                    .bytes()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
-                match VolumeManifest::deserialize(&data) {
-                    Ok(vm) => Ok(Some(vm.all_pack_ids())),
-                    Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
-                }
+                Ok(read_manifest(&store, &meta.location, &name).await?.map(|read| (name, read)))
             }
         })
         .buffer_unordered(16);
     while let Some(result) = results.next().await {
         match result {
-            Ok(Some(pack_ids)) => {
+            Ok(Some((name, (etag, pack_ids)))) => {
                 for id in pack_ids {
                     if let Some(listed) = packs.get_mut(&id) {
                         listed.in_manifest = true;
                     }
                 }
+                reads.insert(name, etag);
                 stats.manifests_scanned += 1;
             }
             Ok(None) => {}
@@ -1925,6 +2055,14 @@ impl GcTestReport {
     }
     pub fn copy_epoch_moved(&self) -> usize {
         self.stats.copy_epoch_moved
+    }
+
+    pub fn manifests_reread(&self) -> usize {
+        self.stats.manifests_reread
+    }
+
+    pub fn relist_gave_up(&self) -> usize {
+        self.stats.relist_gave_up
     }
     pub fn leases_unreaped(&self) -> usize {
         self.stats.leases_unreaped

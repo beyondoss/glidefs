@@ -7,9 +7,12 @@
 //!   2. P is unnamed, so the pass claims it. Second scan LISTs {V, C1}; before the GET of C1: fork C1 -> C2, then C1 flushes without P.
 //!   3. GET C1: no P. A collector that trusts the scan deletes P; C2 names a deleted pack.
 //!
-//! A fork moves the pool's copy epoch after its child lands (`ContentStore::note_copy`); the collector reads the epoch before its second
-//! scan and keeps every pack if it moved. The first test is the schedule with forks that do the bump: the pack stays. The second is the
-//! hole the bump closes (a copy that lands without it): it is the loss of today's collector, and it is what `mut_hop_today` restores.
+//! Forks write nothing for the collector: the collector LISTs the manifests again after its last read and reads what it has not read at the
+//! listed version (`gc_hop::relist_next`, `needs_reread`), so C2 is read and P stays (`a_fork_chain_never_loses_a_named_pack`; red under
+//! `mut_hop_no_relist`, which restores today's collector). A manifest overwritten after it was read (`a_manifest_overwritten_after_it_was_read`;
+//! red under `mut_hop_relist_keys_only`) is read again too. A cut lands a snapshot, which the manifests' re-LIST cannot see: the cut moves the
+//! pool's copy epoch (`ContentStore::note_copy`) and a pass whose epoch moved keeps every pack (`a_cut_that_lands_during_the_second_scan_...`;
+//! red under `mut_hop_today` and `mut_hop_epoch_late`).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -119,51 +122,88 @@ fn head_key(name: &str) -> String {
     format!("{BASE}/manifests/{name}")
 }
 
-/// A fork as the router makes it: the child lands, then the epoch moves.
-fn fork(child: &str, epoch: u64) -> Vec<Hop> {
-    vec![Hop::Put(head_key(child), manifest(&[P])), Hop::Put(format!("{BASE}/copy.epoch"), epoch.to_le_bytes().to_vec())]
+fn snapshot_key(name: &str, sequence: u64) -> String {
+    format!("{BASE}/{}", crate::block::manifest::snapshot_s3_key(name, sequence))
 }
 
-/// V names P. A fork V -> C1 and V's flush land in scan 1; a fork C1 -> C2 and C1's flush land in scan 2.
-async fn run_chain(forks_bump: bool) -> (Arc<HopStore>, ContentStore, usize) {
-    let store = Arc::new(HopStore::new());
-    let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
-    cs.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
-    cs.put_manifest("V", manifest(&[P]), None).await.unwrap();
-    let hop = |child: &str, source: &str, epoch: u64| {
-        let mut hops = if forks_bump { fork(child, epoch) } else { vec![Hop::Put(head_key(child), manifest(&[P]))] };
-        hops.push(Hop::Put(head_key(source), manifest(&[])));
-        hops
-    };
-    store.before_first_get(&head_key("V"), hop("C1", "V", 7));
-    store.before_first_get(&head_key("C1"), hop("C2", "C1", 8));
+fn epoch_key() -> String {
+    format!("{BASE}/copy.epoch")
+}
+
+async fn pass(store: &Arc<HopStore>) -> (ContentStore, super::GcTestReport) {
+    let cs = ContentStore::new(Arc::clone(store) as Arc<dyn ObjectStore>, BASE);
     let mut state = new_gc_state_for_test();
     let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-    (store, cs, report.copy_epoch_moved())
+    (cs, report)
 }
 
-async fn names_p(store: &HopStore, child: &str) -> bool {
-    let bytes = store.inner.get(&ObjectPath::from(head_key(child))).await.unwrap().bytes().await.unwrap();
+async fn names_p(store: &HopStore, key: &str) -> bool {
+    let bytes = store.inner.get(&ObjectPath::from(key.to_string())).await.unwrap().bytes().await.unwrap();
     names(&bytes).contains(&(CHUNK, P))
 }
 
-/// The schedule above with forks that move the epoch: the pass sees the epoch move during its second scan and keeps P, which C2 names.
+/// V names P. A fork V -> C1 and V's flush land in scan 1; a fork C1 -> C2 and C1's flush land in scan 2. Neither fork writes anything but
+/// its child.
 #[tokio::test]
 async fn a_fork_chain_never_loses_a_named_pack() {
-    let (store, cs, moved) = run_chain(true).await;
-    assert!(names_p(&store, "C2").await, "C2 names P");
+    let store = Arc::new(HopStore::new());
+    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
+    cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
+    let hop = |child: &str, source: &str| {
+        vec![Hop::Put(head_key(child), manifest(&[P])), Hop::Put(head_key(source), manifest(&[]))]
+    };
+    store.before_first_get(&head_key("V"), hop("C1", "V"));
+    store.before_first_get(&head_key("C1"), hop("C2", "C1"));
+    let (cs, report) = pass(&store).await;
+    assert!(names_p(&store, &head_key("C2")).await, "C2 names P");
     assert!(cs.head_chunk_pack(CHUNK, P).await.unwrap(), "the pack C2 names is still there");
-    assert_eq!(moved, 1, "the pass saw the epoch move and said so");
+    assert!(report.manifests_reread() >= 1, "the re-LIST found the child the scan had not read");
+    assert_eq!(report.copy_epoch_moved(), 0, "a fork moves nothing the collector reads: it is found by the re-LIST");
+    assert_eq!(report.relist_gave_up(), 0);
 }
 
-/// THE BUG, as it stood: a copy that lands without moving the epoch. Each hop is one fork that commits and one flush that drops, each
-/// landing inside a scan; the collector deletes P while manifests/C2 names it. (Red-trace test of the first commit of this change.)
+/// A manifest read, then overwritten with a copy of a root that drops the pack: the re-LIST shows another version and the manifest is read
+/// again. Scan 1: A (a tag, read first) is empty; a fork Z lands and V drops P, so scan 1 says P is unnamed. Scan 2: A is read (empty), and
+/// before Z is read A is overwritten with a copy of Z and Z drops P.
 #[tokio::test]
-async fn gfs_gc_hop_chain_a_copy_that_skips_the_epoch_loses_the_pack_the_last_child_names() {
-    let (store, cs, moved) = run_chain(false).await;
-    assert!(names_p(&store, "C2").await, "C2 names P");
-    assert!(!cs.head_chunk_pack(CHUNK, P).await.unwrap(), "the pack C2 names is gone");
-    assert_eq!(moved, 0);
+async fn a_manifest_overwritten_after_it_was_read_is_read_again() {
+    let store = Arc::new(HopStore::new());
+    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
+    cs0.put_manifest("A", manifest(&[]), None).await.unwrap();
+    cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
+    store.before_first_get(&head_key("V"), vec![Hop::Put(head_key("Z"), manifest(&[P])), Hop::Put(head_key("V"), manifest(&[]))]);
+    store.before_first_get(&head_key("Z"), vec![Hop::Put(head_key("A"), manifest(&[P])), Hop::Put(head_key("Z"), manifest(&[]))]);
+    let (cs, report) = pass(&store).await;
+    assert!(names_p(&store, &head_key("A")).await, "A names P");
+    assert!(cs.head_chunk_pack(CHUNK, P).await.unwrap(), "the pack A names is still there");
+    assert!(report.manifests_reread() >= 1);
+}
+
+/// A cut lands a snapshot during the second scan, after the snapshots were LISTed, and the head it cut drops the pack before the scan
+/// reads it. Only the epoch shows it (`ContentStore::note_copy`, written by the cut): the pass keeps every pack. The head is a fork C1
+/// of V that lands in scan 1.
+#[tokio::test]
+async fn a_cut_that_lands_during_the_second_scan_keeps_the_pack_the_cut_names() {
+    let store = Arc::new(HopStore::new());
+    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
+    cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
+    store.before_first_get(&head_key("V"), vec![Hop::Put(head_key("C1"), manifest(&[P])), Hop::Put(head_key("V"), manifest(&[]))]);
+    // The cut: the snapshot lands, the epoch moves, then the head flushes without P.
+    store.before_first_get(
+        &head_key("C1"),
+        vec![
+            Hop::Put(snapshot_key("C1", 2), manifest(&[P])),
+            Hop::Put(epoch_key(), 8u64.to_le_bytes().to_vec()),
+            Hop::Put(head_key("C1"), manifest(&[])),
+        ],
+    );
+    let (cs, report) = pass(&store).await;
+    assert!(names_p(&store, &snapshot_key("C1", 2)).await, "the cut names P");
+    assert!(cs.head_chunk_pack(CHUNK, P).await.unwrap(), "the pack the cut names is still there");
+    assert_eq!(report.copy_epoch_moved(), 1, "the pass saw the epoch move and said so");
 }
 
 /// Liveness: a pass no copy touched reclaims the pack nobody names.
@@ -173,25 +213,53 @@ async fn a_pass_no_copy_touched_reclaims_an_unnamed_pack() {
     let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs.put_manifest("V", manifest(&[]), None).await.unwrap();
-    let mut state = new_gc_state_for_test();
-    let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+    let (cs, report) = pass(&store).await;
     assert!(!cs.head_chunk_pack(CHUNK, P).await.unwrap(), "an unnamed pack goes");
+    assert_eq!(report.copy_epoch_moved(), 0);
+    assert_eq!(report.manifests_reread(), 0);
+}
+
+/// Liveness under forks: a batch of children lands during each round of the pass, each batch half the one before; none names the pack. The
+/// pass reads them all, is verified, and reclaims the pack nobody names (the epoch never moved: forks do not move it).
+#[tokio::test]
+async fn a_pass_under_forks_that_keep_landing_is_verified_and_reclaims() {
+    let store = Arc::new(HopStore::new());
+    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
+    cs0.put_manifest("V", manifest(&[]), None).await.unwrap();
+    // Batch b has 32 >> b children `f{b}_{i}`; the first read of f{b}_0 lands batch b+1.
+    let mut sizes = vec![];
+    let mut n = 32usize;
+    while n > 0 {
+        sizes.push(n);
+        n /= 2;
+    }
+    let batch = |b: usize| -> Vec<Hop> { (0..sizes[b]).map(|i| Hop::Put(head_key(&format!("f{b}_{i:02}")), manifest(&[]))).collect() };
+    store.before_first_get(&head_key("V"), batch(0));
+    for b in 0..sizes.len() - 1 {
+        store.before_first_get(&head_key(&format!("f{b}_00")), batch(b + 1));
+    }
+    let (cs, report) = pass(&store).await;
+    assert!(!cs.head_chunk_pack(CHUNK, P).await.unwrap(), "nothing names the pack: it is reclaimed though forks kept landing");
+    assert!(report.manifests_reread() >= sizes.iter().sum::<usize>(), "every child was read");
+    assert_eq!(report.relist_gave_up(), 0);
     assert_eq!(report.copy_epoch_moved(), 0);
 }
 
-/// A copy that landed during the FIRST scan only (before the pass read the epoch) is read by the second: the pack stays and the pass is
-/// not refused.
+/// Forks that land faster than they are read exhaust the rounds: the pass gives up and keeps every pack, and says so.
 #[tokio::test]
-async fn a_copy_that_landed_before_the_second_scan_is_read_by_it() {
+async fn a_pass_that_forks_outrun_gives_up_and_keeps_every_pack() {
     let store = Arc::new(HopStore::new());
-    let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
-    cs.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
-    cs.put_manifest("V", manifest(&[P]), None).await.unwrap();
-    let mut hops = fork("C1", 7);
-    hops.push(Hop::Put(head_key("V"), manifest(&[])));
-    store.before_first_get(&head_key("V"), hops);
-    let mut state = new_gc_state_for_test();
-    let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-    assert!(cs.head_chunk_pack(CHUNK, P).await.unwrap(), "C1 names P");
-    assert_eq!(report.copy_epoch_moved(), 0);
+    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
+    cs0.put_manifest("V", manifest(&[]), None).await.unwrap();
+    let rounds = glidefs_kernels::gc_hop::MAX_RELIST_ROUNDS as usize + 2;
+    let child = |b: usize| head_key(&format!("g{b:02}"));
+    store.before_first_get(&head_key("V"), vec![Hop::Put(child(0), manifest(&[]))]);
+    for b in 0..rounds {
+        store.before_first_get(&child(b), vec![Hop::Put(child(b + 1), manifest(&[]))]);
+    }
+    let (cs, report) = pass(&store).await;
+    assert!(cs.head_chunk_pack(CHUNK, P).await.unwrap(), "the pass gave up: nothing is deleted");
+    assert_eq!(report.relist_gave_up(), 1);
 }
