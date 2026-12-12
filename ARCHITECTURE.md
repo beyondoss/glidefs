@@ -684,6 +684,12 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
      decides: present at the pack's size is a dedup hit; absent is created again, at most `attempts::Site::PackCreate` (3) times; another size,
      a HEAD that fails, or the creates running out is an error (logged at error, the marker released as for any failed upload). Mutants:
      `mut_alreadyexists_is_present`, `mut_absent_after_conflict_is_ok`. The multipart pack has no create-only mode (its `complete` replaces).
+  2b. no claim: HEAD the pack (gc_liveness::head_verdict). A collector that claimed the key before our marker was down may have
+     deleted the pack and dropped its claim between our upload and the listing, so a free listing alone does not say the pack is
+     there. Present: commit (a claim made after the listing lists our marker). Gone: upload again with the marker still down, up to
+     attempts::Site::PackReupload (3) uploads, then fail loud (ContentStoreError::PackMissing, warn per absence, marker removed).
+     Cost: one HEAD per pack upload that finds no claim (a pack is one PUT or a multipart, plus one claims LIST, plus this HEAD).
+     Red under mut_skip_post_claim_head (Verus ev_whead; test a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again).
   3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
      A marker whose upload failed (the pack PUT, the claim listing, a retired key) is deleted at once; a delete the store did not
