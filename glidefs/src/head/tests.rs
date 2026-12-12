@@ -343,11 +343,11 @@ async fn claim_at_uses_the_callers_read_and_a_moved_head_is_raced() {
 }
 
 #[tokio::test]
-async fn a_clean_head_deletes_on_its_read_and_a_promoted_one_does_not() {
+async fn a_clean_head_deletes_on_its_read_and_a_cut_one_does_not() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
-    r.promote("vol", 10).await.unwrap();
+    a.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
     assert!(matches!(r.delete_clean("vol", inc, 10).await, Err(Error::Refused(Refusal::NotClean))));
     let c = created(&r, "other", 10).await;
     let inc = c.current().await.0.inc;
@@ -398,8 +398,7 @@ fn mint_sites(src: &str) -> Vec<String> {
 /// DESIGN-v5.1 s2.1 (M8): `Owned::from_attach` is called at a short, named list of sites, so `step_owned` cannot be handed a version the writer did not write
 /// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_on` (the
 /// attach/seize and the create; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
-/// `resume_claim` is the one site the design does not list: a crashed purge's `Purging` head, which no kernel step can re-write (DESIGN s8 asks for an
-/// `Owned` it wrote). It is named here so a fifth site cannot join it unseen, and it is reported to the design owner (row 1.4).
+/// `resume_claim` is the fourth site (DESIGN v5.2 W1-ROWS 1.4): a crashed purge's `Purging` head of the purge's own incarnation, no kernel step can re-write it.
 #[test]
 fn owned_is_minted_only_at_the_designed_sites() {
     let mut elsewhere = Vec::new();
@@ -429,4 +428,24 @@ fn owned_is_minted_only_at_the_designed_sites() {
 fn the_mint_walk_sees_a_new_site() {
     let src = "async fn create() { adopt(&f).await; }\nasync fn sneaky() {\n    let o = adopt(&r.fresh).await;\n}\n#[cfg(test)]\nmod tests { fn t() { adopt(&x); } }";
     assert_eq!(mint_sites(src), ["create", "sneaky"]);
+}
+
+/// A resumed purge adopts a `Purging` head of its own incarnation only. Red under `mut_resume_claim_ignores_inc`.
+#[tokio::test]
+async fn a_resume_never_adopts_another_incarnation() {
+    let (r, _) = reg();
+    let a = created(&r, "resume-inc", 10).await;
+    let inc = a.current().await.0.inc;
+    r.claim("resume-inc", inc).await.unwrap();
+    assert!(r.resume_claim("resume-inc", inc).await.unwrap().is_some(), "the purge's own claim resumes");
+    assert!(matches!(r.resume_claim("resume-inc", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
+}
+
+/// A resumed purge never adopts a head that is not claimed. Red under `mut_resume_claim_adopts_live`.
+#[tokio::test]
+async fn a_resume_never_adopts_a_live_head() {
+    let (r, _) = reg();
+    let a = created(&r, "resume-live", 10).await;
+    let inc = a.current().await.0.inc;
+    assert!(r.resume_claim("resume-live", inc).await.unwrap().is_none());
 }

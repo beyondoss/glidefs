@@ -435,3 +435,5 @@ mut_create_retry_adopts_other	y	kernels	-
 mut_scratch_reclaim_unexpired	y	glidefs:a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused	-
 mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
 mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-
+mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	-
+mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	-
