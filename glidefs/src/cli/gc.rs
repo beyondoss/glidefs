@@ -1038,68 +1038,12 @@ fn lease_ttl_ms() -> u64 {
         .unwrap_or(gc_liveness::LEASE_TTL_MS)
 }
 
-pub(crate) fn now_ms() -> u64 {
-    u64::try_from(Utc::now().timestamp_millis())
-        .unwrap_or(0)
-        .min(0xFFFF_FFFF_FFFF)
-}
-
-/// A lease's `(token, expires_ms)`; one written by an older version (`{token}` alone) has already expired.
-fn parse_lease(body: &[u8]) -> (u64, u64) {
-    let text = String::from_utf8_lossy(body);
-    let mut words = text.split_whitespace();
-    let token = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-    let expires = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-    (token, expires)
-}
+pub(crate) use crate::block::lease::now_ms;
+use crate::block::lease::parse_lease;
 
 /// Take the lease at the clock `now_ms`: `(token, expires_ms)`.
-pub(crate) async fn acquire_lease(
-    store: &Arc<dyn object_store::ObjectStore>,
-    key: &str,
-    now_ms: u64,
-) -> Result<(u64, u64)> {
-    let path = ObjectPath::from(key.to_string());
-    let expires = now_ms + lease_ttl_ms();
-    for _ in 0..16 {
-        let (prev, opts) = match store.get(&path).await {
-            Ok(r) => {
-                let etag = r.meta.e_tag.clone();
-                let (n, _) = parse_lease(&r.bytes().await?);
-                (
-                    n.min(u64::MAX - 1),
-                    object_store::PutOptions::from(object_store::PutMode::Update(
-                        object_store::UpdateVersion {
-                            e_tag: etag,
-                            version: None,
-                        },
-                    )),
-                )
-            }
-            Err(object_store::Error::NotFound { .. }) => (
-                0,
-                object_store::PutOptions::from(object_store::PutMode::Create),
-            ),
-            Err(e) => return Err(e).context("read collector lease"),
-        };
-        let token = gc_liveness::next_token(prev, now_ms.min(0xFFFF_FFFF_FFFF));
-        match store
-            .put_opts(
-                &path,
-                object_store::PutPayload::from(format!("{token} {expires}")),
-                opts,
-            )
-            .await
-        {
-            Ok(_) => return Ok((token, expires)),
-            Err(
-                object_store::Error::Precondition { .. }
-                | object_store::Error::AlreadyExists { .. },
-            ) => continue,
-            Err(e) => return Err(e).context("take collector lease"),
-        }
-    }
-    anyhow::bail!("collector lease at {key} is contended: another collector keeps taking it")
+pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, key: &str, now_ms: u64) -> Result<(u64, u64)> {
+    crate::block::lease::acquire_lease(store, key, now_ms, lease_ttl_ms()).await
 }
 
 /// Reconcile a single S3 prefix: find and delete orphaned packs.
