@@ -2978,7 +2978,12 @@ mod tests {
 
         async fn delete(&self, location: &ObjectPath) -> ObjectStoreResult<()> {
             let flaky = self.flaky_delete.lock().unwrap().iter_mut().any(|(f, n)| {
-                let hit = *n > 0 && location.as_ref().contains(f.as_str());
+                // A pattern starting with `$` matches the end of the key (a pack object, not its claims or markers).
+                let matches = match f.strip_prefix('$') {
+                    Some(suffix) => location.as_ref().ends_with(suffix),
+                    None => location.as_ref().contains(f.as_str()),
+                };
+                let hit = *n > 0 && matches;
                 if hit {
                     *n -= 1;
                 }
@@ -3449,7 +3454,7 @@ mod tests {
         cs.stream_chunk_pack(0, a, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
         cs.stream_chunk_pack(0, b, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
         // The first matching delete is a pack's (the packs go before the claims): it fails, once.
-        faulty.flaky_delete.lock().unwrap().push((".pack".into(), 1));
+        faulty.flaky_delete.lock().unwrap().push(("$.pack".into(), 1));
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!((report.packs_deleted(), report.pack_deletes_failed(), report.claims_kept()), (1, 1, 1), "one pack went, one is counted and kept");
