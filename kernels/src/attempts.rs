@@ -44,6 +44,8 @@ pub enum Site {
     /// `cli::gc::remove_own_claim`: the collector's delete of its own layer or blob claim failed; then the claim is counted and left (only the
     /// owner's token may remove it, so a later pass cannot).
     ClaimRelease,
+    /// `ContentStore::upload_pack`'s single PUT: a create-only PUT answered `AlreadyExists` and the HEAD found the key absent (`pack_put`); then an error.
+    PackCreate,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -57,6 +59,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::PackCreate => 3,
     }
 }
 
@@ -76,6 +79,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::PackCreate => 3,
     }
 }
 
