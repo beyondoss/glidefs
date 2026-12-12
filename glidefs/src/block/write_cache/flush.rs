@@ -262,7 +262,8 @@ const PUBLISH_FLUSH_PASSES: usize = 3;
 /// cut holds the head's flush lock, and the snapshot was taken back).
 enum CutPutError {
     Put(crate::block::content_store::ContentStoreError),
-    Unfenced(crate::block::content_store::ContentStoreError),
+    /// The epoch could not be moved and the snapshot was taken back; `owed`: the store did not confirm the take-back delete.
+    Unfenced { error: crate::block::content_store::ContentStoreError, owed: bool },
 }
 
 impl WriteCache<Active> {
@@ -2435,7 +2436,13 @@ impl WriteCache<Active> {
                         acked = put.manifest;
                         break;
                     }
-                    Err(CutPutError::Unfenced(_)) => break,
+                    // A refused cut whose take-back is owed fails loudly (the snapshot is hidden from list and fork until the delete lands, and
+                    // `glidefs_take_back_failed_total` counts it); one whose take-back landed is a visible, cleaned-up failure: not persisted.
+                    Err(CutPutError::Unfenced { owed: true, error }) => {
+                        tracing::error!(sequence = seq_cutpoint, error = %error, "cut refused and its snapshot could not be taken back");
+                        return Err(CacheError::CutUnfenced { sequence: seq_cutpoint });
+                    }
+                    Err(CutPutError::Unfenced { .. }) => break,
                     Err(CutPutError::Put(e)) => {
                         warn!(
                             error = %e, sequence = seq_cutpoint, attempt = attempt + 1,
@@ -2494,7 +2501,8 @@ impl WriteCache<Active> {
         let name = &self.inner.export_name;
         let mut owned = Vec::new();
         for sequence in content_store.list_snapshots_owned(name, owner).await? {
-            owned.push((sequence, content_store.get_snapshot(name, sequence).await?.is_some()));
+            // Existence, not visibility: a refused cut whose take-back is owed has a manifest the retry must not answer (`snapshot_owed`).
+            owned.push((sequence, content_store.head_snapshot_etag(name, sequence).await? != crate::block::content_store::StoreHead::Absent));
         }
         Ok(owned)
     }
@@ -2537,7 +2545,7 @@ impl WriteCache<Active> {
         if let Err(e) = bumped {
             let owed = content_store.take_back_snapshot(&self.inner.export_name, sequence).await;
             tracing::error!(sequence, owed, error = %e, "cut not acknowledged: the copy epoch could not be moved, the snapshot is taken back");
-            return Err(CutPutError::Unfenced(e));
+            return Err(CutPutError::Unfenced { error: e, owed });
         }
         Ok(acked)
     }

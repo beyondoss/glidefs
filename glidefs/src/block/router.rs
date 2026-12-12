@@ -1634,7 +1634,7 @@ impl ExportRouter {
                             *volume_manifest.write() = vm;
                             cache.set_manifest_seen(ManifestSeen::read(true, etag));
                             // The holder this head was seized from may have died between landing a cut and moving the copy epoch.
-                            content_store.opened_on_existing_head();
+                            content_store.opened_on_head(true);
                         }
                         Ok(None) => {
                             // Manifest vanished mid-seize; hold it as absent so the next attempt creates it (create-only).
@@ -2569,7 +2569,7 @@ impl ExportRouter {
                     let volume_manifest = Arc::new(parking_lot::RwLock::new(vm));
                     cache.set_manifest_seen(ManifestSeen::read(true, etag));
                     // The process that held this head may have died between landing a cut and moving the copy epoch (`gc_hop::unfenced_on_open`).
-                    content_store.opened_on_existing_head();
+                    content_store.opened_on_head(true);
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -2597,6 +2597,7 @@ impl ExportRouter {
                 Ok(None) => {
                     // No manifest in S3 — genuinely new (blank) export.
                     info!("No existing manifest for '{}', starting fresh", name);
+                    content_store.opened_on_head(false);
                     Arc::new(parking_lot::RwLock::new(
                         VolumeManifest::new(device_size, block_size as u32),
                     ))
@@ -8208,6 +8209,36 @@ mod tests {
         let moved = store.position("/copy.epoch").expect("the publish moved the epoch");
         let published = store.position("/manifests/src").expect("the manifest was published");
         assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
+    }
+
+    /// A cut that is refused (its epoch cannot move) and whose take-back delete fails too leaves its manifest in the store, but the store
+    /// serves it to nothing: it is not listed, a fork's read and recheck find nothing, and the cut fails loudly (an error, and
+    /// `glidefs_take_back_failed_total`), never only a log line. Once the delete lands it is gone (`gc_hop::snapshot_visible`; red under
+    /// `mut_hop_refused_listed`).
+    #[tokio::test]
+    async fn a_refused_cuts_snapshot_is_invisible_to_list_and_fork_and_the_cut_fails_loudly() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        let failed_before = crate::block::content_store::take_backs_failed();
+        store.fail_epoch.store(1000, Ordering::SeqCst);
+        store.fail_delete.store(1000, Ordering::SeqCst);
+        let snap = router.snapshot_export("src", None).await;
+        assert!(snap.is_err(), "a refused cut whose take-back is owed did not fail: {snap:?}");
+        assert!(crate::block::content_store::take_backs_failed() > failed_before, "the owed take-back is not counted");
+        let key = store.keys().await.into_iter().find(|k| k.contains("/snapshots/src/")).expect("the take-back should have failed and left the manifest");
+        let seq: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
+        let cs = router.exports.get("src").unwrap().content_store.clone();
+        assert!(cs.list_snapshots("src").await.unwrap().is_empty(), "a refused snapshot is listed");
+        assert!(cs.get_snapshot_object("src", seq).await.unwrap().is_none(), "a fork reads a refused snapshot");
+        assert!(
+            cs.head_fork_source(crate::block::content_store::ForkSource::Snapshot("src", seq)).await.unwrap().is_none(),
+            "a fork's recheck finds a refused snapshot"
+        );
+        // The store recovers: the owed delete lands and the manifest is gone, not merely hidden.
+        store.fail_epoch.store(0, Ordering::SeqCst);
+        store.fail_delete.store(0, Ordering::SeqCst);
+        cs.settle_takebacks().await;
+        assert!(!store.keys().await.iter().any(|k| k.contains("/snapshots/src/")), "the owed take-back did not land");
     }
 
     /// The process died between a cut's landing and its bump: a new process opening the same head owes the epoch a bump before its first

@@ -316,6 +316,7 @@ mut_hop_no_relist = []
 mut_hop_cut_failure_forgotten = []
 # gc_hop: a store opened on an existing head trusts it to have bumped for every root it landed.
 mut_hop_open_trusted = []
+mut_hop_refused_listed = []
 # gc_hop: a head publishes whatever bump it owes.
 mut_hop_unfenced_published = []
 # gc-hop: the re-LIST compares keys only: a manifest overwritten after it was read is not read again.

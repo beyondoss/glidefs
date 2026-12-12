@@ -37,3 +37,10 @@ fn a_head_that_owes_a_bump_moves_the_epoch_before_it_publishes_and_publishes_not
     assert_eq!(publish_fence(true, Some(true)), Fence::Publish);
     assert_eq!(publish_fence(true, Some(false)), Fence::Refuse);
 }
+
+#[test]
+fn a_snapshot_whose_take_back_is_owed_is_not_visible() {
+    use glidefs_kernels::gc_hop::snapshot_visible;
+    assert!(!snapshot_visible(true), "a refused snapshot is listed or forkable while its delete is owed");
+    assert!(snapshot_visible(false));
+}

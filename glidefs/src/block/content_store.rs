@@ -1060,6 +1060,9 @@ impl ContentStore {
         sequence: u64,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
+        if !self.snapshot_visible(name, sequence) {
+            return Ok(None);
+        }
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
         let result = self.object_store.get(&path).await;
@@ -1078,6 +1081,9 @@ impl ContentStore {
     /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
     pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
         self.check_circuit()?;
+        if let ForkSource::Snapshot(name, sequence) = source && !self.snapshot_visible(name, sequence) {
+            return Ok(None);
+        }
         let key = match source {
             ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
             ForkSource::Snapshot(name, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)),
@@ -1107,7 +1113,7 @@ impl ContentStore {
                     return Err(e.into());
                 }
             };
-            if let Some(filename) = meta.location.filename() && let Ok(seq) = filename.parse::<u64>() {
+            if let Some(filename) = meta.location.filename() && let Ok(seq) = filename.parse::<u64>() && self.snapshot_visible(name, seq) {
                 sequences.push(seq);
             }
         }
@@ -2216,9 +2222,18 @@ impl ContentStore {
         self.owed_takebacks.lock().contains(&path)
     }
 
-    /// This store is opened on a head that already exists: the process that held it may have died between landing a cut and moving the epoch.
-    pub fn opened_on_existing_head(&self) {
-        if glidefs_kernels::gc_hop::unfenced_on_open(true) {
+    /// Whether the snapshot may be listed, read for a fork or restored: not while a take-back of it is owed (`gc_hop::snapshot_visible`).
+    /// Read-only and synchronous, so the listing and the fork's reads consult the same fence a cut's refusal sets.
+    fn snapshot_visible(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        let owed = self.owed_takebacks.lock().contains(&path);
+        glidefs_kernels::gc_hop::snapshot_visible(owed)
+    }
+
+    /// This store is opened on a head, `existing` when the store already held its manifest: the process that held it may have died between
+    /// landing a cut and moving the epoch, which a new head (no manifest, so no root of its own) cannot have done. The kernel decides.
+    pub fn opened_on_head(&self, existing: bool) {
+        if glidefs_kernels::gc_hop::unfenced_on_open(existing) {
             self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -3562,6 +3577,18 @@ mod tests {
         raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(store.list_claims(0, 0xdef).await.unwrap().len(), 1, "and the claim is left alone");
         assert_eq!(store.owed_takebacks(), 0);
+    }
+
+    /// A store opened on a head that has no manifest owes the epoch nothing (a new head has no root of its own); one opened on an existing head does
+    /// (`gc_hop::unfenced_on_open`; red under `mut_hop_open_trusted` for the second).
+    #[tokio::test]
+    async fn a_head_opened_new_owes_no_bump_and_one_opened_existing_does() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        store.opened_on_head(false);
+        assert!(!store.is_unfenced(), "a new head owes a bump");
+        store.opened_on_head(true);
+        assert!(store.is_unfenced(), "an existing head is trusted to have bumped");
     }
 
     /// A take-back whose DELETE fails too is owed, counted, and removed by the next call that reaches the store (mutant-free: asserts the

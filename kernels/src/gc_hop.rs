@@ -1769,6 +1769,17 @@ pub fn unfenced_on_open(existing_head: bool) -> (r: bool)
     existing_head && !cfg!(feature = "mut_hop_open_trusted")
 }
 
+/// A failed bump owes the epoch, a new head owes nothing, an existing head owes it (no `requires` on the mutants: red under
+/// `mut_hop_cut_failure_forgotten` and `mut_hop_open_trusted`).
+pub proof fn lemma_a_root_the_epoch_never_covered_is_owed()
+    ensures
+        unfenced_after_cut_spec(false),
+        !unfenced_after_cut_spec(true),
+        unfenced_on_open_spec(true),
+        !unfenced_on_open_spec(false),
+{
+}
+
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum Fence {
     /// Nothing is owed: publish.
@@ -1808,14 +1819,55 @@ pub fn publish_fence(owed: bool, bump: Option<bool>) -> (r: Fence)
     }
 }
 
-/// Liveness partner: a head that owes a bump publishes once the store takes it (the refusal is not permanent).
+/// Whether a head still owes the epoch a bump after a publish attempt that tried `bump`: only a bump the store took clears it.
+pub open spec fn owed_after_spec(owed: bool, bump: Option<bool>) -> bool {
+    if bump == Some(true) { false } else { owed }
+}
+
+/// The quantity that falls: 1 while a bump is owed, 0 once it is not.
+pub open spec fn owed_rank(owed: bool) -> nat {
+    if owed { 1nat } else { 0nat }
+}
+
+/// Liveness partner of the refusal above, a ranking under the fairness axiom FA-bump: the epoch PUT of a head that owes one is retried at
+/// every publish, and a store that is retried without end eventually takes it (`copy.epoch` is one small object in the pool's own store; a
+/// store that never answers a PUT also stops every manifest publish, which is the storage layer's own fairness axiom, not this one's). So a
+/// refusal (`Some(false)`) is not permanent: the first attempt that lands (`Some(true)`) publishes and lowers the rank of owed bumps from 1 to 0.
+/// A mutant that publishes whatever is owed (`mut_hop_unfenced_published`) fails the refusal clause, which is why the lemma has no
+/// `requires` on the feature.
 pub proof fn lemma_an_owed_bump_that_lands_lets_the_head_publish()
-    requires
-        !cfg!(feature = "mut_hop_unfenced_published"),
     ensures
         publish_fence_spec(true, Some(true)) == Fence::Publish,
         publish_fence_spec(true, None) == Fence::BumpFirst,
         publish_fence_spec(true, Some(false)) == Fence::Refuse,
+        owed_rank(owed_after_spec(true, Some(true))) < owed_rank(true),
+        owed_after_spec(true, Some(false)) == true,
+{
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// A cut the epoch never covered is invisible. Whatever became of its take-back (a delete the store did not confirm leaves the object there),
+// the snapshot is not listed and not forked while it is owed, so no head, fork or restore starts from a root a collector was not told of.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// Whether a snapshot may be listed, read for a fork or restored from: not while its take-back delete is owed.
+/// `mut_hop_refused_listed`: a refused snapshot is listed and forkable like any other.
+pub open spec fn snapshot_visible_spec(take_back_owed: bool) -> bool {
+    !take_back_owed || cfg!(feature = "mut_hop_refused_listed")
+}
+
+pub fn snapshot_visible(take_back_owed: bool) -> (r: bool)
+    ensures
+        r == snapshot_visible_spec(take_back_owed),
+{
+    !take_back_owed || cfg!(feature = "mut_hop_refused_listed")
+}
+
+/// A refused snapshot is invisible, and an ordinary one is not hidden.
+pub proof fn lemma_a_refused_snapshot_is_invisible()
+    ensures
+        !snapshot_visible_spec(true),
+        snapshot_visible_spec(false),
 {
 }
 
