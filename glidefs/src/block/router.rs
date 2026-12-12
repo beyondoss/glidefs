@@ -1754,10 +1754,13 @@ impl ExportRouter {
         // Deletes this disk's manifest, snapshots, snapshot index and, last, its definition. No pack: packs are shared by every disk
         // forked from the same pool, and only the collector reclaims one (`pack_liveness`), and only one no manifest names.
         let mut first_err: Option<RouterError> = None;
+        let t0 = std::time::Instant::now();
         if let Err(e) = cs.delete_all_snapshots(&self.db_path, name).await {
             warn!("Failed to delete snapshots from S3: {}", e);
             first_err.get_or_insert(RouterError::ContentStore(e));
         }
+        let snaps_us = t0.elapsed().as_micros() as u64;
+        let t1 = std::time::Instant::now();
         if let Err(e) = self.delete_own_image_entry(name, pool).await {
             warn!("Failed to delete the image index entry from S3: {}", e);
             first_err.get_or_insert(e);
@@ -1767,8 +1770,14 @@ impl ExportRouter {
         }
         // The head goes LAST of the volume's own state (DESIGN-v5.1 s8): while it stands, the name is claimed and its snapshots and index entries
         // can still be found by a retry. The definition after it is the retry handle for everything before.
+        let image_us = t1.elapsed().as_micros() as u64;
+        let t2 = std::time::Instant::now();
         self.purge_head(cs, name).await?;
-        self.delete_export_definition(name).await
+        let head_us = t2.elapsed().as_micros() as u64;
+        let t3 = std::time::Instant::now();
+        let r = self.delete_export_definition(name).await;
+        info!(target: "glidefs.timing", export = %name, snaps_us, image_us, head_us, def_us = t3.elapsed().as_micros() as u64, "purge_s3_state timing");
+        r
     }
 
     /// `W-delete` of the volume's head, ending its purge: the claim this process made, or one a crashed purge left (`resume_claim`), or, for a
@@ -4763,7 +4772,11 @@ impl ExportRouter {
         // The bound is the kernel's (`attempts::Site::AdmitClaim`).
         let mut claims_lost = 0u32;
         loop {
+            let t_holder = std::time::Instant::now();
             let held = self.read_holder_in(name, store.clone()).await;
+            if op == Mutation::Purge {
+                info!(target: "glidefs.timing", export = %name, holder_us = t_holder.elapsed().as_micros() as u64, "purge read_holder timing");
+            }
             // An unreadable holder is not "not ours": it falls to the gate, which answers `Unavailable` (a retry).
             if let Some(w) = writer
                 && !cfg!(feature = "mut_unwind_ignores_identity")

@@ -454,6 +454,7 @@ impl HeadRegister {
         let decided = on.is_some();
         let mut on = on;
         loop {
+            let t_read = std::time::Instant::now();
             let (f, r) = match on.take() {
                 Some(r) => (r.fresh.clone(), r),
                 None => {
@@ -463,9 +464,13 @@ impl HeadRegister {
                     (f, r)
                 }
             };
+            let read_us = t_read.elapsed().as_micros() as u64;
             let c = hk::step_fresh(&f, &event(f.head())).map_err(Error::Refused)?;
             let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
-            match hk::write(&io, &c).await? {
+            let t_cas = std::time::Instant::now();
+            let written = hk::write(&io, &c).await?;
+            tracing::info!(target: "glidefs.timing", export = %name, read_us, cas_us = t_cas.elapsed().as_micros() as u64, "head fresh_write timing");
+            match written {
                 Written::Landed(o) => {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key, why: "an applied write left no etag" })?;
                     return Ok((o, etag, r.body));
@@ -533,7 +538,10 @@ impl HeadRegister {
     async fn delete_at(&self, key: &str, etag: &str, inc: u128) -> Result<bool> {
         let mut tries = 0u32;
         loop {
-            match self.store.delete_if(key, etag).await {
+            let t_del = std::time::Instant::now();
+            let del = self.store.delete_if(key, etag).await;
+            tracing::info!(target: "glidefs.timing", key, delete_if_us = t_del.elapsed().as_micros() as u64, attempt = tries + 1, "head delete_if timing");
+            match del {
                 Ok(done) => return Ok(done),
                 Err(Failure::Ambiguous(_)) => {}
                 Err(e) => return Err(e.into()),
