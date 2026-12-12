@@ -3,7 +3,7 @@
 //! logging it. A backend that does not answer is waited out, as `storage_compatibility` waits out the object store: the failure is the
 //! network's, not the store's.
 //!
-//! The probe is the five operations on one fresh key under `dir`, each reply checked against what the contract allows:
+//! The probe is the five operations on one fresh key in a directory unique to the run under `dir`, each reply checked against what the contract allows:
 //!
 //! | step | clause |
 //! |---|---|
@@ -86,7 +86,8 @@ fn expect(ok: bool, clause: Clause, step: &str, got: &dyn std::fmt::Debug) -> Re
 
 const STALE: &str = "glidefs-probe-stale-etag";
 
-/// The probe's checks on `key`, which must be absent. On any error the key may be left standing: the caller cleans it.
+/// The probe's checks on `key`, which must be absent, listing `dir` (the probe's own directory). On any error the key may be left standing:
+/// the caller cleans it.
 async fn checks(store: &dyn MetaStore, dir: &str, key: &str) -> Result<(), ProbeError> {
     let (v1, v2) = (Bytes::from_static(b"probe-1"), Bytes::from_static(b"probe-2"));
     let at = |g: &Option<super::Versioned>| g.as_ref().map(|v| (v.value.clone(), v.etag.clone()));
@@ -94,15 +95,15 @@ async fn checks(store: &dyn MetaStore, dir: &str, key: &str) -> Result<(), Probe
     // C1: a create on an absent key lands, a second is refused and changes nothing
     let r = store.create(key, v1.clone()).await?;
     let Created::Created(e1) = r else {
-        // a racing conditional write on a key nobody else uses: the store was busy, not wrong
-        if r == Created::Conflict {
-            return Err(ProbeError::Unreachable("create answered Conflict".into()));
+        // the probe's key is its own (unique per node and run), so nothing of ours removes it: wait and probe again
+        if r == Created::DeletedConcurrently {
+            return Err(ProbeError::Unreachable("create answered DeletedConcurrently".into()));
         }
         return expect(false, Clause::CreateOnly, "create on an absent key", &r);
     };
     let r = store.create(key, Bytes::from_static(b"probe-x")).await?;
-    if r == Created::Conflict {
-        return Err(ProbeError::Unreachable("create answered Conflict".into()));
+    if r == Created::DeletedConcurrently {
+        return Err(ProbeError::Unreachable("create answered DeletedConcurrently".into()));
     }
     expect(r == Created::AlreadyExists, Clause::CreateOnly, "create on a present key", &r)?;
 
@@ -161,18 +162,13 @@ async fn remove(store: &dyn MetaStore, key: &str) {
     }
 }
 
-/// One probe: clear the probes an earlier run left under `dir`, run [`checks`] on a fresh key, remove it.
+/// One probe: a fresh run directory `{dir}/{run}` unique to this node and this run (a random 64-bit id), [`checks`] on one key in it, and
+/// removal of that key only. Two nodes probing one store at once never see each other's keys, so neither trips the other's list or delete
+/// checks. A probe key a crashed run left stays (one small object under `dir`); no run deletes a key it did not create.
 pub async fn run_once(store: &dyn MetaStore, dir: &str) -> Result<(), ProbeError> {
-    match store.list(dir).await {
-        Ok(old) => {
-            for k in old {
-                remove(store, &k).await;
-            }
-        }
-        Err(e) => crate::failloud::record(crate::failloud::Leak::ProbeObject, dir, &e),
-    }
-    let key = format!("{dir}/probe-{:016x}", rand::random::<u64>());
-    let outcome = checks(store, dir, &key).await;
+    let run = format!("{dir}/{:016x}", rand::random::<u64>());
+    let key = format!("{run}/probe");
+    let outcome = checks(store, &run, &key).await;
     remove(store, &key).await;
     outcome
 }

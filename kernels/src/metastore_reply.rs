@@ -12,11 +12,13 @@
 //! * [`thm_a_create_never_reads_absence`]: a create answered "absent" is `Ambiguous` (a 404 on a create-only write is not a reply S3
 //!   gives), and a conditional put on an absent key is `Rejected` (clause C2: stale or absent is `Precondition`).
 //!
-//! * [`thm_a_conflict_is_never_a_refusal`]: a create the store refused as "exists" while the key reads back absent is `Conflict` (a racing
-//!   conditional write, S3's 409), never `Rejected` (`AlreadyExists`).
+//! * [`thm_a_concurrent_delete_is_never_a_refusal`]: a create the store refused as "exists" while the key reads back ABSENT is
+//!   `DeletedConcurrently` (S3's create-only 409: a delete won the race), never `Rejected` (`AlreadyExists`). [`refused_create`] is the
+//!   readback decision: present is `ConditionFailed`, absent is `Deleted`, unreadable is `Other`. The trait reports the fact; the caller's kernel
+//!   decides whether to re-create (an inc tomb is; a snapshot must not be, D26 DIS-1).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_metastore_other_is_rejected` (an unknown failure is read as
-//! "not applied": red on `thm_only_a_definite_answer_is_a_reply`), `mut_metastore_conflict_is_exists` (red on `thm_a_conflict_is_never_a_refusal`).
+//! "not applied": red on `thm_only_a_definite_answer_is_a_reply`), `mut_metastore_deleted_is_exists` (red on `thm_a_concurrent_delete_is_never_a_refusal`).
 
 use vstd::prelude::*;
 
@@ -40,10 +42,9 @@ pub enum Answer {
     ConditionFailed,
     /// The store says the key is absent (404).
     Absent,
-    /// A create was refused as "exists" (a 409 ConditionalRequestConflict or a 412) and the key was then read back ABSENT: a racing
-    /// conditional write was in flight. The create did not apply; the key does not hold the caller's value, and does not (yet) hold
-    /// another. Retry.
-    Conflict,
+    /// A create was refused as "exists" (a 409 or a 412) and the key was then read back ABSENT: a delete removed the key while the create
+    /// was in flight (S3's create-only 409 means exactly that). The create did not apply and the key is absent now.
+    Deleted,
     /// No usable answer: a transport error, a timeout, a 5xx, a throttle.
     Other,
 }
@@ -56,11 +57,12 @@ pub enum Verdict {
     Rejected,
     /// The call may or may not have applied.
     Ambiguous,
-    /// A create did not apply because of a racing write, and the key is absent: not `AlreadyExists`. Retry.
-    Conflict,
+    /// A create did not apply because the key was removed while it was in flight; it is absent now. Not `AlreadyExists`. The caller's kernel
+    /// decides whether to re-create.
+    DeletedConcurrently,
 }
 
-#[cfg(not(any(feature = "mut_metastore_other_is_rejected", feature = "mut_metastore_conflict_is_exists")))]
+#[cfg(not(any(feature = "mut_metastore_other_is_rejected", feature = "mut_metastore_deleted_is_exists")))]
 pub open spec fn verdict_spec(c: Call, a: Answer) -> Verdict {
     match (c, a) {
         (_, Answer::Applied) => Verdict::Applied,
@@ -70,16 +72,16 @@ pub open spec fn verdict_spec(c: Call, a: Answer) -> Verdict {
         (Call::DeleteIf, Answer::Absent) => Verdict::Applied,
         // a create-only write is never answered "absent"
         (Call::Create, Answer::Absent) => Verdict::Ambiguous,
-        (Call::Create, Answer::Conflict) => Verdict::Conflict,
-        // a conflict is read back for a create only
-        (_, Answer::Conflict) => Verdict::Ambiguous,
+        (Call::Create, Answer::Deleted) => Verdict::DeletedConcurrently,
+        // a concurrent delete is read back for a create only
+        (_, Answer::Deleted) => Verdict::Ambiguous,
         (_, Answer::Other) => Verdict::Ambiguous,
     }
 }
 
 /// Mutations: an answer that does not say whether the call applied is read as "not applied"; a create refused with the key absent is read
 /// as "already exists".
-#[cfg(any(feature = "mut_metastore_other_is_rejected", feature = "mut_metastore_conflict_is_exists"))]
+#[cfg(any(feature = "mut_metastore_other_is_rejected", feature = "mut_metastore_deleted_is_exists"))]
 pub open spec fn verdict_spec(c: Call, a: Answer) -> Verdict {
     match (c, a) {
         (_, Answer::Applied) => Verdict::Applied,
@@ -87,8 +89,8 @@ pub open spec fn verdict_spec(c: Call, a: Answer) -> Verdict {
         (Call::PutIf, Answer::Absent) => Verdict::Rejected,
         (Call::DeleteIf, Answer::Absent) => Verdict::Applied,
         (Call::Create, Answer::Absent) => Verdict::Ambiguous,
-        (Call::Create, Answer::Conflict) => if cfg!(feature = "mut_metastore_conflict_is_exists") { Verdict::Rejected } else { Verdict::Conflict },
-        (_, Answer::Conflict) => Verdict::Ambiguous,
+        (Call::Create, Answer::Deleted) => if cfg!(feature = "mut_metastore_deleted_is_exists") { Verdict::Rejected } else { Verdict::DeletedConcurrently },
+        (_, Answer::Deleted) => Verdict::Ambiguous,
         (_, Answer::Other) => if cfg!(feature = "mut_metastore_other_is_rejected") { Verdict::Rejected } else { Verdict::Ambiguous },
     }
 }
@@ -103,19 +105,65 @@ pub fn verdict(c: Call, a: Answer) -> (v: Verdict)
         (Call::PutIf, Answer::Absent) => Verdict::Rejected,
         (Call::DeleteIf, Answer::Absent) => Verdict::Applied,
         (Call::Create, Answer::Absent) => Verdict::Ambiguous,
-        (Call::Create, Answer::Conflict) => {
-            #[cfg(not(feature = "mut_metastore_conflict_is_exists"))]
-            { Verdict::Conflict }
-            #[cfg(feature = "mut_metastore_conflict_is_exists")]
+        (Call::Create, Answer::Deleted) => {
+            #[cfg(not(feature = "mut_metastore_deleted_is_exists"))]
+            { Verdict::DeletedConcurrently }
+            #[cfg(feature = "mut_metastore_deleted_is_exists")]
             { Verdict::Rejected }
         },
-        (_, Answer::Conflict) => Verdict::Ambiguous,
+        (_, Answer::Deleted) => Verdict::Ambiguous,
         (_, Answer::Other) => {
             #[cfg(not(feature = "mut_metastore_other_is_rejected"))]
             { Verdict::Ambiguous }
             #[cfg(feature = "mut_metastore_other_is_rejected")]
             { Verdict::Rejected }
         },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readback {
+    /// The key exists.
+    Present,
+    /// The key does not exist (404).
+    Absent,
+    /// The read failed: no answer.
+    Unreadable,
+}
+
+/// What a create refused as "exists" means once the key was read back: present, it exists; absent, a delete won; unreadable, no answer.
+#[cfg(not(feature = "mut_metastore_deleted_is_exists"))]
+pub open spec fn refused_create_spec(r: Readback) -> Answer {
+    match r {
+        Readback::Present => Answer::ConditionFailed,
+        Readback::Absent => Answer::Deleted,
+        Readback::Unreadable => Answer::Other,
+    }
+}
+
+/// Mutation: an absent key after a refused create is read as "exists".
+#[cfg(feature = "mut_metastore_deleted_is_exists")]
+pub open spec fn refused_create_spec(r: Readback) -> Answer {
+    match r {
+        Readback::Present => Answer::ConditionFailed,
+        Readback::Absent => Answer::ConditionFailed,
+        Readback::Unreadable => Answer::Other,
+    }
+}
+
+pub fn refused_create(r: Readback) -> (a: Answer)
+    ensures
+        a == refused_create_spec(r),
+{
+    match r {
+        Readback::Present => Answer::ConditionFailed,
+        Readback::Absent => {
+            #[cfg(not(feature = "mut_metastore_deleted_is_exists"))]
+            { Answer::Deleted }
+            #[cfg(feature = "mut_metastore_deleted_is_exists")]
+            { Answer::ConditionFailed }
+        },
+        Readback::Unreadable => Answer::Other,
     }
 }
 
@@ -135,12 +183,14 @@ pub proof fn thm_a_condition_failure_is_never_ambiguous(c: Call)
 {
 }
 
-/// A create refused with the key read back absent is a retryable conflict, never "already exists" (red under `mut_metastore_conflict_is_exists`).
-pub proof fn thm_a_conflict_is_never_a_refusal()
+/// A create refused with the key read back absent is a concurrent delete, never "already exists" (red under `mut_metastore_deleted_is_exists`).
+pub proof fn thm_a_concurrent_delete_is_never_a_refusal()
     ensures
-        verdict_spec(Call::Create, Answer::Conflict) == Verdict::Conflict,
-        verdict_spec(Call::Create, Answer::Conflict) != Verdict::Rejected,
-        verdict_spec(Call::PutIf, Answer::Conflict) == Verdict::Ambiguous,
+        verdict_spec(Call::Create, refused_create_spec(Readback::Absent)) == Verdict::DeletedConcurrently,
+        verdict_spec(Call::Create, refused_create_spec(Readback::Absent)) != Verdict::Rejected,
+        verdict_spec(Call::Create, refused_create_spec(Readback::Present)) == Verdict::Rejected,
+        verdict_spec(Call::Create, refused_create_spec(Readback::Unreadable)) == Verdict::Ambiguous,
+        verdict_spec(Call::PutIf, Answer::Deleted) == Verdict::Ambiguous,
 {
 }
 

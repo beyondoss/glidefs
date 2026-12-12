@@ -261,8 +261,8 @@ mut_probe_unreachable_is_unsupported = []
 mut_probe_skips_conditional_delete = []
 # An answer that does not say whether a metadata-store call applied is read as "not applied": Verus red on `metastore_reply::thm_only_a_definite_answer_is_a_reply`; kernels test `an_unknown_failure_is_ambiguous`.
 mut_metastore_other_is_rejected = []
-# A create refused while its key reads back absent (S3 409 ConditionalRequestConflict) is reported as already existing: Verus red on `metastore_reply::thm_a_conflict_is_never_a_refusal`; kernels test `a_create_conflict_is_not_already_exists`.
-mut_metastore_conflict_is_exists = []
+# A create refused while its key reads back absent (S3 409 ConditionalRequestConflict) is reported as already existing: Verus red on `metastore_reply::thm_a_concurrent_delete_is_never_a_refusal`; kernels test `a_create_deleted_concurrently_is_not_already_exists`.
+mut_metastore_deleted_is_exists = []
 # Today's multipart upload ends: only a failed part aborts; a failed stream, a dropped future (cancel, panic) leaves the upload and its billed parts: Verus red on `multipart_abort::thm_an_ended_upload_is_completed_or_aborted`; glidefs `pack::tests::a_failed_stream_aborts_the_upload`, `a_cancelled_upload_is_aborted`.
 mut_mp_open_not_aborted = []
 # A failed `complete` leaves the upload (it may not have landed): same theorem; glidefs `pack::tests::a_failed_complete_aborts_the_upload`.
@@ -533,6 +533,17 @@ mut_zc4_slot_wait_ignores_deadline = []
 mut_zc5_clean_wait_ignores_deadline = []
 # The wait on a CLEAN block proceeds past it at the deadline: Verus red on `backfill_kernel::clean_wait`.
 mut_zc6_clean_wait_proceeds_at_deadline = []
+
+# compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
+mut_compaction_drops_newest = []
+# A swap forgets the packs appended since the compaction read the list: Verus red on `compaction_kernel::swap_packs`; `a_swap_keeps_the_packs_appended_since`; glidefs `volume_manifest::tests::test_v4_replace_packs_cas_preserves_concurrent_appends`.
+mut_compaction_swap_drops_tail = []
+# A swap applies only to the exact list read (the liveness partner: a flush's append aborts it): Verus red on `compaction_kernel::swap_packs`; `a_swap_survives_an_append`.
+mut_compaction_swap_needs_exact_list = []
+# No entry is ever dead, so the dead-ratio trigger never fires: Verus red on `compaction_kernel::dead_entries`; `the_dead_entries_are_counted`.
+mut_compaction_dead_entries_zero = []
+# A pack the result carries is released with the rest of the old list: Verus red on `compaction_kernel::released`; `a_result_that_reuses_an_old_pack_id_releases_nothing_of_it`.
+mut_compaction_released_keeps_result = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

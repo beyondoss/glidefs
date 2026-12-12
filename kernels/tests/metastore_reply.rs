@@ -1,6 +1,6 @@
 //! `metastore_reply`: what a store's answer to a create, conditional put or conditional delete means. Red under
 //! `mut_metastore_other_is_rejected`.
-use glidefs_kernels::metastore_reply::{Answer, Call, Verdict, verdict};
+use glidefs_kernels::metastore_reply::{Answer, Call, Readback, Verdict, refused_create, verdict};
 
 const CALLS: [Call; 3] = [Call::Create, Call::PutIf, Call::DeleteIf];
 
@@ -23,8 +23,10 @@ fn a_definite_answer_is_a_reply() {
 }
 
 #[test]
-fn a_create_conflict_is_not_already_exists() {
-    assert_eq!(verdict(Call::Create, Answer::Conflict), Verdict::Conflict);
-    assert_eq!(verdict(Call::Create, Answer::ConditionFailed), Verdict::Rejected, "a create refused with the key present is AlreadyExists");
-    assert_eq!(verdict(Call::PutIf, Answer::Conflict), Verdict::Ambiguous);
+fn a_create_deleted_concurrently_is_not_already_exists() {
+    let v = |r| verdict(Call::Create, refused_create(r));
+    assert_eq!(v(Readback::Absent), Verdict::DeletedConcurrently, "a refused create whose key reads absent: a delete won");
+    assert_eq!(v(Readback::Present), Verdict::Rejected, "a refused create with the key present is AlreadyExists");
+    assert_eq!(v(Readback::Unreadable), Verdict::Ambiguous);
+    assert_eq!(verdict(Call::PutIf, Answer::Deleted), Verdict::Ambiguous);
 }

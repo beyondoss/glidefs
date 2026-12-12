@@ -58,9 +58,10 @@ pub enum Created {
     Created(Etag),
     /// The key was present (read back after the refusal): nothing changed.
     AlreadyExists,
-    /// The create did not apply because a racing conditional write was in flight (S3's 409), and the key reads absent: not `AlreadyExists`.
-    /// Retry.
-    Conflict,
+    /// The create did not apply: the key was removed while it was in flight (S3: a create-only 409, or a refusal followed by an absent
+    /// read), and it is absent now. A fact, not an instruction: the caller's kernel decides whether to re-create (an inc tomb is
+    /// re-created; a snapshot must not be, D26 DIS-1).
+    DeletedConcurrently,
 }
 
 /// What [`MetaStore::put_if`] answered.

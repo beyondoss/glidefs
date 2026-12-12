@@ -118,6 +118,23 @@ mod probe_tests {
         assert!(m.list("").await.unwrap().is_empty(), "the probe left a key");
     }
 
+    /// Nodes that start together probe one store: each uses its own keys and removes only them, so neither trips the other's list or delete
+    /// checks, and a key some other run owns is left alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_probes_at_once_on_one_store_both_pass_and_touch_only_their_own_keys() {
+        let m = meta(FaultStore::new(9, Faults { p_503: 0.0, p_timeout_before: 0.0, p_timeout_after: 0.0, max_delay_us: 300 }, None));
+        let foreign = bytes::Bytes::from_static(b"another run's");
+        let glidefs::metastore::Created::Created(_) = m.create("dir/other-run/probe", foreign).await.unwrap() else { panic!("create") };
+        let probes = (0..8).map(|_| {
+            let m = m.clone();
+            tokio::spawn(async move { run_once(m.as_ref(), "dir").await })
+        });
+        for r in futures::future::join_all(probes).await {
+            r.unwrap().unwrap_or_else(|e| panic!("a concurrent probe failed: {e}"));
+        }
+        assert_eq!(m.list("").await.unwrap(), vec!["dir/other-run/probe".to_string()], "a probe removed a key it did not create, or left its own");
+    }
+
     /// A store that does not answer is waited out, and the probe then passes: seeded 503s and timeouts before and after the apply.
     #[tokio::test]
     async fn the_probe_waits_out_a_store_that_does_not_answer() {
@@ -315,7 +332,7 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 
 // ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart, the DynamoDB adapter ----
 
-fn get_ok(c: usize, call: u64, ret: u64, key: Key) -> Event {
+fn get_absent(c: usize, call: u64, ret: u64, key: Key) -> Event {
     ev(c, call, ret, Op::Get { key }, r(Reply::NotFound))
 }
 
@@ -349,7 +366,7 @@ fn an_etag_seen_only_by_head_cannot_name_a_later_incarnation() {
     ];
     // r1 (C15): the stale incarnation's If-Match lands on the next one
     let mut r1 = base.clone();
-    r1.extend([get_ok(1, 9, 10, 0), ev(2, 11, 12, put(0, 3, Cond::IfMatch("X".into())), ok("Y"))]);
+    r1.extend([get_absent(1, 9, 10, 0), ev(2, 11, 12, put(0, 3, Cond::IfMatch("X".into())), ok("Y"))]);
     assert!(check(&r1, NO).is_err(), "a CAS at a deleted incarnation's ETag landed");
     // r2 (C5): X names version 1 and, on a second HEAD, version 2
     let mut r2 = base.clone();
@@ -357,6 +374,55 @@ fn an_etag_seen_only_by_head_cannot_name_a_later_incarnation() {
     assert!(check(&r2, NO).is_err(), "one ETag named two versions");
     // the same HEAD twice on one version is fine
     check(&[base[0].clone(), head_x(3), head_x(5)], NO).unwrap();
+}
+
+/// Review finding 1 (8101ebb): the second door. An ETag no answer has shown is `Maybe` the current one; when a CONDITION that holds at it is
+/// accepted it names that version from then on, as a HEAD that shows it does.
+#[test]
+fn an_etag_a_condition_resolved_names_one_version_for_ever() {
+    let create = |c, t, k: Key, v| ev(c, t, t + 1, put(k, v, Cond::Create), Outcome::Ambiguous);
+    let cas = |c, t, k: Key, v| ev(c, t, t + 1, put(k, v, Cond::IfMatch("S".into())), ok(&format!("N{t}")));
+    let del_if = |c, t, k: Key| ev(c, t, t + 1, Op::DeleteIfMatch { key: k, etag: "S".into() }, r(Reply::CondDeleted(true)));
+    // (a) one ETag, the current ETag of two versions (C5)
+    let a = [create(0, 1, 0, 1), create(0, 3, 1, 2), cas(0, 5, 0, 10), cas(0, 7, 1, 11)];
+    assert!(check(&a, NO).is_err(), "S was the current ETag of two versions");
+    // (b) a CAS at a deleted incarnation's ETag lands on the next incarnation (C15)
+    let b = [create(0, 1, 0, 1), cas(0, 3, 0, 10), ev(0, 5, 6, Op::Delete { key: 0 }, r(Reply::Deleted)), create(0, 7, 0, 3), cas(0, 9, 0, 12)];
+    assert!(check(&b, NO).is_err(), "a CAS at a deleted incarnation's ETag landed");
+    // (c') the same through the conditional delete. Both creates are ambiguous but PROVEN landed (a later create answers AlreadyExists), and
+    // neither ETag is ever shown, so only the binding made by the first `CondDeleted(true)` refuses the second. (With an acknowledged create the
+    // history is refused by C7 alone and proves nothing of the binding.) The control, a LIST that still shows k1, is legal.
+    let exists = |c, t, k: Key, v| ev(c, t, t + 1, put(k, v, Cond::Create), r(Reply::AlreadyExists));
+    let c = [create(0, 1, 0, 1), create(1, 3, 1, 2), exists(1, 5, 1, 9), exists(0, 5, 0, 8), del_if(2, 7, 0), del_if(3, 9, 1), ev(3, 11, 12, Op::List { group: None }, r(Reply::Listed(vec![])))];
+    assert!(check(&c, NO).is_err(), "S was the current ETag of two versions");
+    let control = [&c[..5], &[ev(3, 11, 12, Op::List { group: None }, r(Reply::Listed(vec![1])))]].concat();
+    check(&control, NO).unwrap();
+    // the controls: ONE use of S is legal, and so is a second after the key it named is gone and S is not shown again
+    check(&a[..3], NO).unwrap();
+    let absent = [create(0, 1, 0, 1), create(0, 3, 1, 2), del_if(0, 5, 0), del_if(0, 7, 1)];
+    check(&absent, NO).unwrap(); // k1's create may not have landed: deleting an absent key is `true`
+}
+
+/// Review finding 3: C14 lets S3 answer 409 to any conditional write, so a store that always does passes the checker. The per-kind count of
+/// answered-yes writes is what a live leg adds, and it must fail such a store.
+#[tokio::test]
+async fn a_store_that_refuses_every_conditional_write_passes_the_checker_and_fails_the_landed_count() {
+    struct Always409(Arc<dyn ContractStore>);
+    #[async_trait::async_trait]
+    impl ContractStore for Always409 {
+        async fn call(&self, op: &Op) -> Outcome {
+            match op {
+                Op::Put { cond: Cond::Create | Cond::IfMatch(_), .. } => Outcome::Reply(Reply::AlreadyExists),
+                _ => self.0.call(op).await,
+            }
+        }
+    }
+    let s3 = SpecCfg { lost_retry_rejects: true, conflict_409: true };
+    let cfg = SuiteCfg { histories: 20, spec: s3, ..SuiteCfg::CI };
+    let sum = conformance(cfg, |seed| Arc::new(Always409(backend(FaultStore::new(seed, Faults::NONE, None))))).await.expect("the checker accepts it (C14)");
+    assert!(sum.landed_at_least(&["put:create", "put:if-match"], 3).is_err(), "{sum:?}");
+    let honest = conformance(cfg, |seed| backend(FaultStore::new(seed, Faults::NONE, None))).await.unwrap();
+    honest.landed_at_least(&["put:create", "put:if-match", "delete-if"], 3).unwrap();
 }
 
 #[test]
@@ -387,15 +453,15 @@ mod live_tests {
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
-    /// Low volume by rule (user 12-11): never load against S3. 25 histories are 900 calls; the cap is 25 (no environment value turns the
-    /// live leg into a load test).
-    fn histories() -> usize {
-        std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(25).min(25)
+    /// The leg's history count: the env may only LOWER it. 20 histories are 720 calls; with a create's readback and the cleanup they stay
+    /// under `live::BUDGET` requests, which the leg enforces (it panics past it).
+    fn histories(max: usize) -> usize {
+        std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(max).min(max)
     }
     /// The production client makes ONE attempt per call (`max_retries` 0): an answer is never the rejection of its own landed retry
-    /// (C10 second half does not arise); a 409 on a create is the retryable conflict the adapter reports as the spec's C11.
+    /// (C10 second half does not arise); a 409 on a create is a concurrent delete, which the adapter reports as the spec's C11.
     fn s3_cfg() -> SuiteCfg {
-        SuiteCfg { histories: histories(), spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..SuiteCfg::CI }
+        SuiteCfg { histories: histories(20), spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..SuiteCfg::CI }
     }
     /// Run `body`; then ALWAYS `cleanup`, whether `body` passed or panicked; then give `body`'s result back.
     async fn guarded<T>(body: impl std::future::Future<Output = T>, cleanup: impl std::future::Future<Output = ()>) -> T {
@@ -412,19 +478,19 @@ mod live_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_standard_conforms() {
-        let (bucket, run) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id());
+        let (bucket, run, budget) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id(), Arc::new(live::Budget::default()));
         guarded(
             async {
-                let sum = conformance(s3_cfg(), |seed| Arc::new(MetaBackend(live::s3(&bucket, &run, &format!("h{seed}")))))
+                let sum = conformance(s3_cfg(), |seed| Arc::new(MetaBackend(live::s3(&bucket, &run, &format!("h{seed}"), &budget))))
                     .await
                     .unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
-                eprintln!("S3 Standard: {sum:?}");
+                eprintln!("S3 Standard: {sum:?}; requests spent so far: {}", budget.used());
                 assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
                 sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
-                stale_incarnation_is_refused(&MetaBackend(live::s3(&bucket, &run, "inc")), 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
+                stale_incarnation_is_refused(&MetaBackend(live::s3(&bucket, &run, "inc", &budget)), 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
                 // ABA, characterized (E-s3-etag-content): an S3 ETag names content, so a re-created key with IDENTICAL bytes has the old
                 // ETag and a stale put_if lands. A layout therefore never writes the same bytes twice (its values carry an incarnation).
-                let m = live::s3(&bucket, &run, "aba");
+                let m = live::s3(&bucket, &run, "aba", &budget);
                 let same = bytes::Bytes::from_static(b"same bytes");
                 let Created::Created(e1) = m.create("k", same.clone()).await.unwrap() else { panic!("create") };
                 assert!(m.delete_if("k", &e1).await.unwrap());
@@ -441,10 +507,10 @@ mod live_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: the startup probe (BEYOND_S3_TEST_BUCKET)"]
     async fn live_startup_probe_passes() {
-        let (bucket, run) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id());
+        let (bucket, run, budget) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id(), Arc::new(live::Budget::default()));
         guarded(
             async {
-                let store = live::s3(&bucket, &run, "probe");
+                let store = live::s3(&bucket, &run, "probe", &budget);
                 let r = glidefs::metastore::probe::run_once(store.as_ref(), "dir").await;
                 eprintln!("probe S3 Standard: {r:?}");
                 r.unwrap_or_else(|e| panic!("the probe refused S3 Standard: {e}"));

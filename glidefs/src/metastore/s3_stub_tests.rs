@@ -147,12 +147,12 @@ async fn a_conditional_write_that_applied_then_answered_5xx_is_ambiguous() {
     assert!(matches!(r, Err(Failure::Ambiguous(_))), "an applied create answered {r:?}");
 }
 
-/// A 409 on a create whose key is absent is a retryable `Conflict`; a refusal with the key present is `AlreadyExists`.
+/// A 409 on a create whose key is absent is `DeletedConcurrently`; a refusal with the key present is `AlreadyExists`.
 #[tokio::test]
-async fn a_create_409_with_the_key_absent_is_a_conflict_not_already_exists() {
+async fn a_create_refused_with_the_key_absent_is_deleted_concurrently_not_already_exists() {
     let (m, _st, mode) = stub().await;
     *mode.lock().unwrap() = Mode::Create409;
-    assert_eq!(m.create("k", Bytes::from_static(b"one")).await, Ok(Created::Conflict));
+    assert_eq!(m.create("k", Bytes::from_static(b"one")).await, Ok(Created::DeletedConcurrently));
     *mode.lock().unwrap() = Mode::Ok;
     assert!(matches!(m.create("k", Bytes::from_static(b"one")).await, Ok(Created::Created(_))));
     assert_eq!(m.create("k", Bytes::from_static(b"two")).await, Ok(Created::AlreadyExists));

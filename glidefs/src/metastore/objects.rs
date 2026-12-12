@@ -2,7 +2,7 @@
 //! (`parse_object_store::S3Delete`, `If-Match` on DELETE, the same signer).
 //!
 //! A key is the object `<base>/<key>`; its ETag is the object's. Which `object_store` error says "not applied" is the whole mapping:
-//! `AlreadyExists` (412 on `If-None-Match`, or the 409 of a racing conditional write, C11), `Precondition` (412 on `If-Match`) and `NotFound`
+//! `AlreadyExists` (412 on `If-None-Match`, or a create-only 409: a delete won the race), `Precondition` (412 on `If-Match`) and `NotFound`
 //! are replies; anything else (a transport error, a timeout, a 5xx, a 503 SlowDown) is [`Failure::Ambiguous`], whatever `object_store`'s own
 //! retries did before it (C10).
 use super::{Cas, Created, Failure, MetaStore, Result, Versioned, ambiguous, check_value, parse_key, parse_prefix};
@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use object_store::path::Path;
-use glidefs_kernels::metastore_reply::{self, Answer, Call, Verdict};
+use glidefs_kernels::metastore_reply::{self, Answer, Call, Readback, Verdict};
 use object_store::{Error, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,19 +94,20 @@ impl MetaStore for ObjectMetaStore {
         let r = self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(PutMode::Create)).await;
         refused(&r)?;
         let mut answer = answer_of(&r);
-        // `object_store` reads a 412 and a 409 (a racing conditional write) alike as AlreadyExists: only the key says which. Present: it
-        // exists. Absent: a conflict, not an existing key. Unreadable: no answer.
+        // `object_store` reads a 412 and a 409 alike as AlreadyExists; the key says which, and the kernel reads it (`refused_create`):
+        // present, it exists; absent, a delete won (S3's create-only 409); unreadable, no answer.
         if answer == Answer::ConditionFailed {
-            answer = match self.store.head(&path).await {
-                Ok(_) => Answer::ConditionFailed,
-                Err(Error::NotFound { .. }) => Answer::Conflict,
-                Err(_) => Answer::Other,
+            let readback = match self.store.head(&path).await {
+                Ok(_) => Readback::Present,
+                Err(Error::NotFound { .. }) => Readback::Absent,
+                Err(_) => Readback::Unreadable,
             };
+            answer = metastore_reply::refused_create(readback);
         }
         match metastore_reply::verdict(Call::Create, answer) {
             Verdict::Applied => r.ok().and_then(|p| p.e_tag).map(Created::Created).ok_or_else(|| ambiguous("object", "create", "applied, but the store returned no ETag")),
             Verdict::Rejected => Ok(Created::AlreadyExists),
-            Verdict::Conflict => Ok(Created::Conflict),
+            Verdict::DeletedConcurrently => Ok(Created::DeletedConcurrently),
             Verdict::Ambiguous => Err(ambiguous("object", "create", why(&r))),
         }
     }
@@ -123,7 +124,7 @@ impl MetaStore for ObjectMetaStore {
             Verdict::Applied => r.ok().and_then(|p| p.e_tag).map(Cas::Put).ok_or_else(|| ambiguous("object", "put_if", "applied, but the store returned no ETag")),
             // 412 stale, 404 absent (folded in by object_store): not applied
             Verdict::Rejected => Ok(Cas::Precondition),
-            Verdict::Conflict | Verdict::Ambiguous => Err(ambiguous("object", "put_if", why(&r))),
+            Verdict::DeletedConcurrently | Verdict::Ambiguous => Err(ambiguous("object", "put_if", why(&r))),
         }
     }
 
@@ -143,7 +144,7 @@ impl MetaStore for ObjectMetaStore {
         match metastore_reply::verdict(Call::DeleteIf, answer) {
             Verdict::Applied => Ok(true),
             Verdict::Rejected => Ok(false),
-            Verdict::Conflict | Verdict::Ambiguous => Err(ambiguous("object", "delete_if", r.err().unwrap_or_default())),
+            Verdict::DeletedConcurrently | Verdict::Ambiguous => Err(ambiguous("object", "delete_if", r.err().unwrap_or_default())),
         }
     }
 
