@@ -240,7 +240,7 @@ async fn a_purged_name_is_gone_to_its_old_holder() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
-    let claim = r.claim("vol").await.unwrap();
+    let claim = r.claim("vol", inc).await.unwrap();
     assert_eq!(claim.head().tok, hk::TOK_MAX);
     assert!(r.delete_claimed(&claim, inc, 10).await.unwrap());
     assert!(matches!(a.commit(commit("m", 10)).await, Err(Error::Gone)));
@@ -249,6 +249,17 @@ async fn a_purged_name_is_gone_to_its_old_holder() {
     let b2 = created(&r, "vol", 10).await;
     assert_ne!(b2.current().await.0.inc, inc);
     assert!(matches!(a.commit(commit("m", 10)).await, Err(Error::Gone)));
+}
+
+#[tokio::test]
+async fn a_claim_of_another_incarnation_is_refused_and_writes_nothing() {
+    let (r, _) = reg();
+    let a = created(&r, "vol", 10).await;
+    let inc = a.current().await.0.inc;
+    let ver = r.read("vol").await.unwrap().unwrap().head().ver;
+    assert!(matches!(r.claim("vol", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
+    let h = r.read("vol").await.unwrap().unwrap();
+    assert_eq!((h.head().life, h.head().ver), (Life::Live, ver));
 }
 
 #[tokio::test]
@@ -269,7 +280,7 @@ async fn an_ambiguous_delete_is_read_again_and_decided() {
     let (r, m) = reg();
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
-    let claim = r.claim("vol").await.unwrap();
+    let claim = r.claim("vol", inc).await.unwrap();
     *m.apply_then_lose.lock().unwrap() = true;
     assert!(r.delete_claimed(&claim, inc, 10).await.unwrap());
     assert!(r.read("vol").await.unwrap().is_none());
