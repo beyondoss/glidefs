@@ -11,7 +11,7 @@ suite (`checker.rs`, `suite.rs`) against any backend that implements `ContractSt
   point; a new backend implements `ContractStore::call`.
 * **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`) and S3 Standard (our AWS lane, not GitHub: `scripts/store-contract-aws.sh`,
   which writes `~/.cache/tmp/pgfs/store-contract/<sha9>.pass`; `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`). A live leg fails, never skips, without its resource.
-  There is no DynamoDB leg on main: no shipping code uses DynamoDB here (the backend is #285 on layout-v51, with its own leg). The S3 leg is at most
+  There is no live DynamoDB leg on main (the backend is #285 on layout-v51, with its own leg), but the DynamoDB adapter's request builders and page loop are pure and CI runs `the_ddb_adapter_is_sound_and_each_of_its_mutants_is_caught` (no AWS: `DropsInc`, `EventualRead`, `StopsAtFirstPage` must each be caught). The S3 leg is at most
   20 histories of 4 clients x 9 calls, no ramp, and a HARD request budget in code (`live::BUDGET` 1,200; every S3 request is spent, cleanup and the
   stale-incarnation check included, and the leg panics past it; the S3 store is built with `max_retries` 0, so one call is one request). The env may
   only lower the history count. The leg also fails if too few writes of any kind were ANSWERED YES (`Summary::landed`): C14 lets S3 409 any

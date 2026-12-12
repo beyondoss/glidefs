@@ -229,7 +229,7 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 
 // ---- real S3, and any other backend, through the same entry point ----
 
-// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart ----
+// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart, the DynamoDB adapter ----
 
 fn get_absent(c: usize, call: u64, ret: u64, key: Key) -> Event {
     ev(c, call, ret, Op::Get { key }, r(Reply::NotFound))
@@ -372,6 +372,50 @@ fn a_multipart_create_only_is_a_create_only() {
     assert!(check(&[first, mp(ok("e2"))], NO).is_err(), "a multipart create-only replaced an existing key");
 }
 
+/// The DynamoDB adapter's request builders and page loop, pure: the properties the live legs cannot see without luck. Each adapter mutant breaks one.
+async fn ddb_adapter_is_sound(d: live::Dynamo) -> Result<(), String> {
+    let d = Arc::new(d);
+    let ns = d.namespace("run", "h1");
+    let consistent = |v: &serde_json::Value| v["ConsistentRead"] == true;
+    if !consistent(&ns.get_request(0)) {
+        return Err("GetItem without ConsistentRead".into());
+    }
+    if !consistent(&ns.list_request("g", None).1) {
+        return Err("LIST without ConsistentRead".into());
+    }
+    let cas = ns.put_request(0, 1, &Cond::IfMatch("inc1.4".into())).0;
+    let del = ns.delete_if_request(0, "inc1.4");
+    for (what, req) in [("put", &cas), ("delete", &del)] {
+        let c = req["ConditionExpression"].as_str().unwrap_or_default();
+        if !(c.contains("inc =") && c.contains("n =")) {
+            return Err(format!("the {what} CAS condition does not test both the version and the incarnation: {c}"));
+        }
+    }
+    // pages: three pages of two items are all returned
+    let pages = std::sync::Mutex::new(vec![(vec![serde_json::json!(5), serde_json::json!(6)], None), (vec![serde_json::json!(3), serde_json::json!(4)], Some(serde_json::json!("c"))), (vec![serde_json::json!(1), serde_json::json!(2)], Some(serde_json::json!("b")))]);
+    let got = live::all_pages(d.mutant, |_| {
+        let p = pages.lock().unwrap().pop();
+        async move { Ok(p.map(|(i, n)| (i, n.map(|k: serde_json::Value| k))).unwrap_or_default()) }
+    })
+    .await
+    .map_err(|_| "a page errored".to_string())?;
+    // the loop above pops from the back: pages come 1,2 then 3,4 then 5,6 and the last has no next key
+    let pages_flipped = got.len();
+    if pages_flipped != 6 {
+        return Err(format!("a LIST returned {pages_flipped} of 6 items: it stopped before its last page"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_ddb_adapter_is_sound_and_each_of_its_mutants_is_caught() {
+    ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await).await.unwrap();
+    ddb_adapter_is_sound(live::Dynamo::new("t").await).await.unwrap();
+    for m in [live::DdbMutant::DropsInc, live::DdbMutant::EventualRead, live::DdbMutant::StopsAtFirstPage] {
+        assert!(ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await.with_mutant(m)).await.is_err(), "{m:?} was not caught");
+    }
+}
+
 // ---- the live legs: one test per backend, each fails (never skips) when its resource is not named; `-- --ignored` ----
 
 mod live_tests {
@@ -381,7 +425,8 @@ mod live_tests {
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
-    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 20), whatever the environment says.
+    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 20, DynamoDB 25, DynamoDB
+    /// scan 20: a Scan pages), whatever the environment says.
     fn histories(max: usize) -> usize {
         std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(max).min(max)
     }
