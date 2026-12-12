@@ -136,6 +136,7 @@ impl CacheError {
             CacheError::ContentStore(ContentStoreError::ManifestGone(_)) => Failure::Gone,
             CacheError::ContentStore(ContentStoreError::PreconditionFailed(_)) => Failure::Conflict,
             CacheError::ContentStore(ContentStoreError::ManifestUnversioned(_)) => Failure::Unversioned,
+            CacheError::ContentStore(ContentStoreError::ManifestRaced(_)) => Failure::Raced,
             _ => return None,
         };
         Some(ending_of(failure))

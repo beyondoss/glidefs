@@ -1,12 +1,28 @@
-//! `manifest_publish::absent_after_refusal` (P1 gfs-create-409-manifest-gone). Red under `mut_create_conflict_is_gone`.
-use glidefs_kernels::manifest_publish::{AbsentVerdict, Mode, absent_after_refusal};
+//! `manifest_publish::absent_after_refusal` and the Gone arm of `publish_manifest`. Red under `mut_create_conflict_retries`.
+//!
+//! The S3 conditional-writes documentation: a create-only PUT gets 409 when a DELETE of the key succeeded before the PUT completed, and 412 when
+//! the key exists. On a volume manifest the deleters are the purge and a fork rollback, so an absent re-read after either refusal is a delete
+//! that happened: the writer is abandoned, never retried (a retry would re-create a purged volume).
+use glidefs_kernels::manifest_publish::{AbsentVerdict, Ending, Failure, Refusal, Resolution, absent_after_refusal, ending_of, on_conflict};
 
-/// S3 can refuse a create-only PUT with 409 while the key is absent. With no tomb that is a retryable conflict, never a purge; a real purge (a
-/// tomb, or a conditional PUT whose version was deleted) still abandons.
+/// The reviewer's schedule: X purges N (stamps token MAX, tears down, DELETEs N) while Y, holding no version, sends a create-only PUT. S3 refuses
+/// Y with 409 because the DELETE won; Y re-reads the key and finds it absent.
 #[test]
-fn a_create_only_conflict_with_an_absent_object_is_retried_not_a_purge() {
-    assert_eq!(absent_after_refusal(Mode::CreateOnly, false), AbsentVerdict::Retry);
-    assert_eq!(absent_after_refusal(Mode::CreateOnly, true), AbsentVerdict::Purged, "a tomb names the purge");
-    assert_eq!(absent_after_refusal(Mode::Conditional, false), AbsentVerdict::Purged, "a version existed and is gone");
-    assert_eq!(absent_after_refusal(Mode::Conditional, true), AbsentVerdict::Purged);
+fn a_create_only_409_with_an_absent_object_is_a_purge_not_a_retry() {
+    // The re-read is absent: `on_conflict` says Gone, and the 409 kind does not turn it into a retry.
+    assert_eq!(on_conflict(None, b"ours", 0, 0), Resolution::Gone);
+    assert_eq!(absent_after_refusal(Refusal::CreateConflict), AbsentVerdict::Purged);
+    assert_eq!(ending_of(Failure::Gone), Ending::Abandon, "Y abandons: nothing re-creates the purged volume");
+}
+
+/// The 412 variant: Y's create got 412 (the key existed), the purge then deleted it, Y re-reads None.
+#[test]
+fn a_412_with_an_absent_object_is_a_purge_too() {
+    assert_eq!(absent_after_refusal(Refusal::KeyExisted), AbsentVerdict::Purged);
+}
+
+/// A publish that lost its rebase race for the whole bound halts: terminal, dirty blocks kept, never retried by the drain.
+#[test]
+fn a_raced_publish_halts() {
+    assert_eq!(ending_of(Failure::Raced), Ending::Halt);
 }

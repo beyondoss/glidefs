@@ -428,6 +428,23 @@ pub fn take_backs_failed() -> u64 {
     TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Publishes abandoned because the manifest key was deleted under them (a purge or fork rollback), by refusal: index 0 = 412, 1 = 409
+/// (`glidefs_manifest_publish_abandoned_total{cause}`).
+static PUBLISH_DELETE_RACE: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Publishes that lost every rebase attempt (`glidefs_manifest_publish_raced_total`): terminal (`Failure::Raced` is `Halt`).
+static MANIFEST_RACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total abandoned publishes since start: `(412, 409)`.
+pub fn publish_delete_race() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PUBLISH_DELETE_RACE[0].load(Relaxed), PUBLISH_DELETE_RACE[1].load(Relaxed))
+}
+
+/// Total rebase-exhausted publishes since start.
+pub fn manifest_raced() -> u64 {
+    MANIFEST_RACED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
 /// filter every lister of manifests uses, the collector's scan included (`glidefs_kernels::manifest_names`).
 pub fn is_manifest_sidecar(relative: &str) -> bool {
@@ -515,12 +532,11 @@ impl ContentStore {
         seen: &ManifestSeen,
         held_token: u128,
     ) -> Result<ManifestSeen, ContentStoreError> {
-        use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
+        use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
-        let mut put_mode = publish_mode(seen.kind());
-        let opts = match put_mode {
+        let opts = match publish_mode(seen.kind()) {
             Mode::Refuse => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
             Mode::CreateOnly => PutOptions::from(PutMode::Create),
             Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion {
@@ -535,9 +551,6 @@ impl ContentStore {
         // A `Rebase` takes the store's version (the writer's own earlier PUT, its response lost) and publishes again. Bounded by the
         // kernel (`attempts::Site::ManifestRebase`): a store that keeps changing the manifest under this token is reported, not spun on.
         let mut rebased = 0u32;
-        // A create-only refusal whose re-read finds the key absent is S3's 409 ConditionalRequestConflict, not a purge
-        // (`manifest_publish::absent_after_refusal`): the PUT is repeated, bounded by `attempts::Site::ManifestCreateConflict`.
-        let mut create_conflicts = 0u32;
         loop {
             let result = self.object_store.put_opts(&path, PutPayload::from(data.clone()), opts.clone()).await;
             self.record_s3_result(&result);
@@ -563,7 +576,6 @@ impl ContentStore {
                             let seen = ManifestSeen::read(true, store_etag);
                             match publish_mode(seen.kind()) {
                                 Mode::Conditional => {
-                                    put_mode = Mode::Conditional;
                                     opts = PutOptions::from(PutMode::Update(UpdateVersion {
                                         e_tag: seen.etag().map(str::to_string),
                                         version: None,
@@ -573,19 +585,23 @@ impl ContentStore {
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
+                                MANIFEST_RACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 return Err(ContentStoreError::ManifestRaced(name.to_string()));
                             }
                         }
                         Resolution::Gone => {
-                            // No manifest tomb exists today (`tombed` false); the head wiring passes the tomb object / incarnation tomb it read.
-                            if store.is_none() && absent_after_refusal(put_mode, false) == AbsentVerdict::Retry {
-                                create_conflicts += 1;
-                                if next_try(Site::ManifestCreateConflict, create_conflicts, true) == Next::GiveUp {
-                                    return Err(ContentStoreError::ManifestRaced(name.to_string()));
+                            // An absent re-read after a refusal is a DELETE that won (the S3 conditional-writes documentation: a create-only 409 means a
+                            // concurrent DELETE succeeded first): a purge or a fork rollback. The writer is abandoned, never retried, because a retry
+                            // would re-create a purged volume. Counted by cause.
+                            let refusal = if matches!(e, object_store::Error::Precondition { .. }) { Refusal::KeyExisted } else { Refusal::CreateConflict };
+                            return match absent_after_refusal(refusal) {
+                                AbsentVerdict::Purged => {
+                                    PUBLISH_DELETE_RACE[refusal as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    warn!(name, ?refusal, "manifest publish abandoned: the key was deleted under it (a purge or a rollback)");
+                                    Err(ContentStoreError::ManifestGone(name.to_string()))
                                 }
-                                continue;
-                            }
-                            return Err(ContentStoreError::ManifestGone(name.to_string()));
+                                AbsentVerdict::Retry => continue,
+                            };
                         }
                         Resolution::Fenced => {
                             let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
