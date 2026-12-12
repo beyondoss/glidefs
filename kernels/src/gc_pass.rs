@@ -22,6 +22,7 @@
 //! Scope of this kernel (S3 Standard): the DynamoDB spill re-read (s9.6) and the `ETag` memo (a pass re-GETs every root) are not here; an
 //! unreadable root without an operator quarantine is [`Reason::GetErr`] for the whole pool (s5.4). The two-pass margin is the caller's.
 
+use crate::ddb_meta::{HeadNow, PairVerdict, Spill, after_404};
 use crate::key_grammar::{Fam, KeyArgs, Parsed, build, parse};
 use crate::key_map::KeyMap;
 use crate::pack_window::{HeadX, PackX, dead_exec};
@@ -42,7 +43,10 @@ pub struct HeadRec {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Dec {
     /// A head: its numbers and every pack key it names.
-    Head { rec: HeadRec, names: Vec<Vec<u8>> },
+    /// `spill`: the key of the `m/` object the head names (DynamoDB, s9.6); `None`: the manifest is inline (always, on S3).
+    Head { rec: HeadRec, names: Vec<Vec<u8>>, spill: Option<Vec<u8>> },
+    /// An `m/` spill object: every pack key it names (DynamoDB).
+    Spill { names: Vec<Vec<u8>> },
     /// A snapshot object: every pack key it names.
     Snap { names: Vec<Vec<u8>> },
     /// A `manifests/` object (a base, a bless scratch): every pack key it names.
@@ -74,6 +78,10 @@ pub struct Listed {
 pub enum Obs {
     /// Begin a pass. `quarantine`: root keys the operator declared lost (s5.4). `pool_drained`: the operator input of s9.2.
     Start { quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize },
+    /// Begin a pass on a DynamoDB pool: the pair check is `ddb_meta::pair_verdict` (the TableId, both sentinel copies, the backend), answered by `PairVerdict`.
+    StartDdb { quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize },
+    /// The verdict of the DynamoDB pair check `Next::PairCheck` asked for.
+    PairVerdict { v: PairVerdict },
     Put { key: Vec<u8>, end: PutEnd },
     /// One page of the LIST `prefix`: its keys, and the continuation token when more follow.
     Page { prefix: Vec<u8>, keys: Vec<Listed>, next: Option<Vec<u8>> },
@@ -102,8 +110,14 @@ pub enum DelKind {
 pub enum Reason {
     /// An observation that does not belong to the phase, or a key the request did not name.
     Protocol,
-    /// `P/store.pair` exists or could not be read.
+    /// `P/store.pair` exists or could not be read (S3); the DynamoDB pairing check did not say `Paired`.
     Pair,
+    /// The DynamoDB pairing check could not be completed (a read failed): no verdict this pass, retried at the next.
+    PairUnknown,
+    /// A head names an `m/` that is gone and the current head still names it (s9.6, CE-J): the volume's lineage is lost, the pass decides nothing.
+    SpillLost,
+    /// A head's `m/` could not be read after the bounded re-reads (the head kept moving, or the re-read failed): no verdict this pass.
+    SpillRetry,
     /// The own record could not be created or seen.
     RecordNotBegun,
     ListErr,
@@ -138,6 +152,8 @@ pub enum Next {
     List { prefix: Vec<u8>, continuation: Option<Vec<u8>> },
     Get { key: Vec<u8> },
     Head { key: Vec<u8> },
+    /// DynamoDB: read both sentinel copies and the table's TableId and answer with `Obs::PairVerdict`.
+    PairCheck,
     Delete { kind: DelKind, keys: Vec<Vec<u8>> },
     Done { report: Report },
     NoVerdict { reason: Reason },
@@ -149,6 +165,12 @@ pub enum Ph {
     Idle,
     /// HEAD `store.pair`.
     Pair,
+    /// DynamoDB: the pair check is out.
+    PairDdb,
+    /// Phase 1, DynamoDB: the `m/` the head at `head_keys[i - 1]` names is out.
+    Spill(usize),
+    /// Phase 1, DynamoDB: that head is read again after its `m/` answered 404 (s9.6).
+    Reread(usize),
     /// Process start: listing the own records of earlier boots.
     StaleList,
     StaleDel(usize),
@@ -192,6 +214,11 @@ pub struct Gc {
     pub boot: u128,
     pub pass: u64,
     pub stale_done: bool,
+    /// This pass is on a DynamoDB pool (set by `Obs::StartDdb`).
+    pub ddb: bool,
+    /// The `m/` key phase 1 is reading, and how many re-reads of its head it took (`ddb_meta::K_M`).
+    pub spill_key: Vec<u8>,
+    pub spill_tried: u32,
     pub ph: Ph,
     // --- this pass ---
     pub quarantine: Vec<Vec<u8>>,
@@ -518,6 +545,9 @@ impl Gc {
             boot,
             pass: 0,
             stale_done: false,
+            ddb: false,
+            spill_key: Vec::new(),
+            spill_tried: 0,
             ph: Ph::Idle,
             quarantine: Vec::new(),
             pool_drained: false,
@@ -682,13 +712,17 @@ impl Gc {
     {
         match self.ph {
             Ph::Idle | Ph::Done | Ph::Dead => match obs {
-                Obs::Start { quarantine, pool_drained, buckets } => self.start(quarantine, pool_drained, buckets),
+                Obs::Start { quarantine, pool_drained, buckets } => self.start(quarantine, pool_drained, buckets, false),
+                Obs::StartDdb { quarantine, pool_drained, buckets } => self.start(quarantine, pool_drained, buckets, true),
                 _ => {
                     self.ph = Ph::Dead;
                     Next::NoVerdict { reason: Reason::Protocol }
                 }
             },
             Ph::Pair => self.on_pair(obs),
+            Ph::PairDdb => self.on_pair_ddb(obs),
+            Ph::Spill(i) => self.on_spill(obs, i),
+            Ph::Reread(i) => self.on_reread(obs, i),
             Ph::StaleList => self.on_stale_list(obs),
             Ph::StaleDel(i) => self.on_stale_del(obs, i),
             Ph::PutRec => self.on_put_rec(obs),
@@ -711,13 +745,18 @@ impl Gc {
         }
     }
 
-    fn start(&mut self, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize) -> (n: Next)
+    fn start(&mut self, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize, ddb: bool) -> (n: Next)
         requires old(self).wf(), old(self).ph is Idle || old(self).ph is Done || old(self).ph is Dead,
         ensures final(self).wf(),
     {
         self.reset_pass(quarantine, pool_drained, buckets);
         self.pass = if self.pass == u64::MAX { self.pass } else { self.pass + 1 };
         self.own = self.own_key();
+        self.ddb = ddb;
+        if ddb {
+            self.ph = Ph::PairDdb;
+            return Next::PairCheck;
+        }
         self.ph = Ph::Pair;
         let key = self.pair_key();
         self.req = bytes(key.as_slice());
@@ -749,6 +788,21 @@ impl Gc {
         let key = bytes(self.own.as_slice());
         self.req = bytes(key.as_slice());
         Next::PutCreate { key }
+    }
+
+    /// DynamoDB: the pair check's verdict is `ddb_meta::pair_verdict`'s. Only `Paired` lets the pass begin; a failed read is no verdict this pass.
+    fn on_pair_ddb(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
+        match obs {
+            Obs::PairVerdict { v } => match v {
+                PairVerdict::Paired => self.after_pair(),
+                PairVerdict::Unpaired => self.no_verdict(Reason::Pair),
+                PairVerdict::Unknown => self.no_verdict(Reason::PairUnknown),
+            },
+            _ => self.no_verdict(Reason::Protocol),
+        }
     }
 
     fn on_pair(&mut self, obs: Obs) -> (n: Next)
@@ -1042,7 +1096,7 @@ impl Gc {
                     return self.no_verdict(Reason::Protocol);
                 }
                 match dec {
-                    Dec::Head { rec, names } => {
+                    Dec::Head { rec, names, spill } => {
                         let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), key.as_slice());
                         if r.vol.a <= r.vol.b && r.vol.b <= key.len() {
                             let vol = bytes(vstd::slice::slice_subrange(key.as_slice(), r.vol.a, r.vol.b));
@@ -1050,7 +1104,11 @@ impl Gc {
                             self.report.heads = sat(self.report.heads, 1);
                         }
                         self.add_names(names);
-                        self.next_get1(i)
+                        match spill {
+                            // a head that names an `m/` is read in the same step (s9.6); only a DynamoDB pool has spills
+                            Some(m) => if self.ddb { self.begin_spill(m, i) } else { self.no_verdict(Reason::Protocol) },
+                            None => self.next_get1(i),
+                        }
                     },
                     Dec::Undecodable => match self.unreadable(key.as_slice(), Reason::Undecodable) {
                         Some(r) => self.no_verdict(r),
@@ -1064,6 +1122,110 @@ impl Gc {
             Obs::GetErr { key } => match self.unreadable(key.as_slice(), Reason::GetErr) {
                 Some(r) => self.no_verdict(r),
                 None => self.next_get1(i),
+            },
+            _ => self.no_verdict(Reason::Protocol),
+        }
+    }
+
+    /// The `m/` the head at `head_keys[i - 1]` names is a root: named at once (whatever the reads answer, it is not deleted this pass), then read.
+    fn begin_spill(&mut self, m: Vec<u8>, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
+        self.named.insert(bytes(m.as_slice()), ());
+        self.spill_key = bytes(m.as_slice());
+        self.spill_tried = 0;
+        self.ph = Ph::Spill(i);
+        self.get(m)
+    }
+
+    /// Phase 1, DynamoDB: the answer for the `m/` a head names. Read: its names are roots. 404: read the head again (s9.6). Any other failure:
+    /// the pool has no verdict (the head names a spill nothing can read: s5.4).
+    fn on_spill(&mut self, obs: Obs, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
+        match obs {
+            Obs::Got { key, dec } => {
+                if !same(key.as_slice(), self.req.as_slice()) {
+                    return self.no_verdict(Reason::Protocol);
+                }
+                match dec {
+                    Dec::Spill { names } => {
+                        self.add_names(names);
+                        self.next_get1(i)
+                    },
+                    Dec::Undecodable => self.no_verdict(Reason::Undecodable),
+                    _ => self.no_verdict(Reason::Protocol),
+                }
+            },
+            Obs::NotFound { key } => {
+                if !same(key.as_slice(), self.req.as_slice()) || i == 0 || i > self.head_keys.len() {
+                    return self.no_verdict(Reason::Protocol);
+                }
+                self.ph = Ph::Reread(i);
+                let k = bytes(self.head_keys[i - 1].as_slice());
+                self.get(k)
+            },
+            Obs::GetErr { .. } => self.no_verdict(Reason::GetErr),
+            _ => self.no_verdict(Reason::Protocol),
+        }
+    }
+
+    /// Phase 1, DynamoDB: the head read again after its `m/` answered 404. `ddb_meta::after_404` decides: the spill is lost only if this head STILL
+    /// names it; a head that moved is followed (bounded); the rest is no verdict for this pass, never a loss.
+    fn on_reread(&mut self, obs: Obs, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
+        match obs {
+            Obs::Got { key, dec } => {
+                if !same(key.as_slice(), self.req.as_slice()) {
+                    return self.no_verdict(Reason::Protocol);
+                }
+                match dec {
+                    Dec::Head { rec, names, spill } => {
+                        let now = match &spill {
+                            Some(m) => if same(m.as_slice(), self.spill_key.as_slice()) { HeadNow::NamesSame } else { HeadNow::NamesOther },
+                            None => HeadNow::Inline,
+                        };
+                        match after_404(now, self.spill_tried) {
+                            Spill::Lost => self.no_verdict(Reason::SpillLost),
+                            Spill::Retry => self.no_verdict(Reason::SpillRetry),
+                            Spill::Purged => self.next_get1(i),
+                            Spill::Reread => {
+                                self.spill_tried = if self.spill_tried < u32::MAX { self.spill_tried + 1 } else { self.spill_tried };
+                                let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), key.as_slice());
+                                if r.vol.a <= r.vol.b && r.vol.b <= key.len() {
+                                    let vol = bytes(vstd::slice::slice_subrange(key.as_slice(), r.vol.a, r.vol.b));
+                                    self.heads.insert(vol, rec);
+                                }
+                                self.add_names(names);
+                                match spill {
+                                    Some(m) => {
+                                        let tried = self.spill_tried;
+                                        let n = self.begin_spill(m, i);
+                                        self.spill_tried = tried;
+                                        n
+                                    },
+                                    None => self.next_get1(i),
+                                }
+                            },
+                        }
+                    },
+                    Dec::Undecodable => self.no_verdict(Reason::Undecodable),
+                    _ => self.no_verdict(Reason::Protocol),
+                }
+            },
+            // the head is gone (purged): it names nothing now; what it named before stays named for this pass
+            Obs::NotFound { key } => match after_404(HeadNow::Absent, self.spill_tried) {
+                Spill::Purged => if same(key.as_slice(), self.req.as_slice()) { self.next_get1(i) } else { self.no_verdict(Reason::Protocol) },
+                Spill::Lost => self.no_verdict(Reason::SpillLost),
+                _ => self.no_verdict(Reason::SpillRetry),
+            },
+            Obs::GetErr { .. } => match after_404(HeadNow::Err, self.spill_tried) {
+                Spill::Lost => self.no_verdict(Reason::SpillLost),
+                _ => self.no_verdict(Reason::SpillRetry),
             },
             _ => self.no_verdict(Reason::Protocol),
         }

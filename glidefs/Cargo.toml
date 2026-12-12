@@ -293,8 +293,19 @@ mut_probe_skips_c1mp = ["glidefs-kernels/mut_probe_skips_c1mp"]
 mut_probe_c1mp_duplicate_unprobed = ["glidefs-kernels/mut_probe_c1mp_duplicate_unprobed"]
 mut_metastore_other_is_rejected = ["glidefs-kernels/mut_metastore_other_is_rejected"]
 mut_metastore_deleted_is_exists = ["glidefs-kernels/mut_metastore_deleted_is_exists"]
+mut_ddb_condition_drops_inc = ["glidefs-kernels/mut_ddb_condition_drops_inc"]
+mut_ddb_table_missing_is_absent = ["glidefs-kernels/mut_ddb_table_missing_is_absent"]
+mut_ddb_limit_ignores_key = ["glidefs-kernels/mut_ddb_limit_ignores_key"]
+mut_pair_ignores_table_identity = ["glidefs-kernels/mut_pair_ignores_table_identity"]
+mut_pair_ignores_backend = ["glidefs-kernels/mut_pair_ignores_backend"]
+mut_gate_reuses_stale_validation = ["glidefs-kernels/mut_gate_reuses_stale_validation"]
+mut_ddb_probe_skips_ttl = ["glidefs-kernels/mut_ddb_probe_skips_ttl"]
+mut_ddb_probe_skips_protection = ["glidefs-kernels/mut_ddb_probe_skips_protection"]
+mut_m404_is_lineage_lost = ["glidefs-kernels/mut_m404_is_lineage_lost"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
+mut_ddb_eventual_read = []
+mut_ddb_list_stops_at_first_page = []
 # The metadata store's value bound (`MetaStore::max_value_bytes`) is not enforced: an oversized head body reaches the store instead of being refused.
 mut_metastore_cap_ignored = []
 mut_probe_landed_match_rejected = ["glidefs-kernels/mut_probe_landed_match_rejected"]
@@ -511,6 +522,7 @@ anyhow = "1.0"
 url = "2.5"
 http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+base64 = "0.22"
 deku = "0.20"
 thiserror = "2.0"
 libc = "0.2"

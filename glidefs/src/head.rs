@@ -405,6 +405,8 @@ impl HeadRegister {
         let mut tries = 0u32;
         let mut first = first;
         loop {
+            // CE-D1: a grant of an existing head is made against the paired table only (DynamoDB re-validates its TableId; S3: nothing).
+            self.store.before_grant().await?;
             let (f, r) = match first.take() {
                 Some(r) => (r.fresh.clone(), r),
                 None => {

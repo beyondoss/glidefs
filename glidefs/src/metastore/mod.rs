@@ -18,10 +18,13 @@
 //! One backend, behind a config enum ([`MetaStoreConfig`], S3 Standard the default): [`objects::ObjectMetaStore`]. The trait is written to
 //! host others (DynamoDB comes after gate G4, D23; S3 Express is dropped, D17): a backend answers every call with a reply or `Ambiguous`. `tests/store_contract`
 //! runs the conformance suite on the production types; [`probe`] runs the clauses against the configured backend at startup.
+pub mod dynamo;
 pub mod objects;
 pub mod probe;
 #[cfg(test)]
 mod s3_stub_tests;
+#[cfg(test)]
+mod dynamo_tests;
 
 pub use objects::{CondDelete, CreateOnlyMultipart};
 #[cfg(any(test, feature = "test-utils"))]
@@ -110,6 +113,11 @@ pub trait MetaStore: Send + Sync {
     /// The largest value this backend takes (a larger one is [`Failure::Refused`], never truncated). A head whose body is larger than it must
     /// spill its manifest, or its commit fails visibly.
     fn max_value_bytes(&self) -> usize;
+    /// Called before a grant of an EXISTING head (attach, seize, the wake resolve): a backend whose table identity can change under a running
+    /// process (DynamoDB: a same-name restore, CE-D1) validates it here and refuses the grant when it is not the paired one. S3: nothing.
+    async fn before_grant(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A key is a non-empty `/`-separated path of non-empty segments, none `.` or `..`, with the characters an object key may carry.
@@ -136,8 +144,8 @@ fn check_value(max: usize, value: &Bytes) -> Result<()> {
     Ok(())
 }
 
-static AMBIGUOUS: [AtomicU64; 1] = [AtomicU64::new(0)];
-const BACKENDS: [&str; 1] = ["object"];
+static AMBIGUOUS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+const BACKENDS: [&str; 2] = ["object", "dynamodb"];
 
 /// An ambiguous call: counted and returned, never retried here (a retry that lands twice is the caller's to reason about).
 fn ambiguous(backend: &'static str, op: &str, why: impl std::fmt::Display) -> Failure {
@@ -163,11 +171,14 @@ pub enum MetaStoreConfig {
     /// S3 Standard: the `metastore/` prefix of the storage URL.
     #[default]
     S3,
+    /// DynamoDB (the durable fallback, DESIGN-v5.1 s10): one table made by `scripts/ddb-table/up.sh`, keys under `pool`. The S3 side of the pairing
+    /// sentinel lives in the storage URL's metastore, as for S3 Standard.
+    Dynamodb { table: String, pool: String, region: Option<String> },
 }
 
 /// Build the configured backend. `storage_url` and `options` are the storage section's (credentials, region, endpoint); S3 Standard lives
 /// under the storage URL, the others name their own place.
-pub fn open(
+pub async fn open(
     cfg: &MetaStoreConfig,
     storage_url: &url::Url,
     options: Vec<(String, String)>,
@@ -180,6 +191,16 @@ pub fn open(
             let path = format!("{}/metastore", url.path().trim_end_matches('/'));
             url.set_path(&path);
             Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
+        }
+        MetaStoreConfig::Dynamodb { table, pool, region } => {
+            let mut url = storage_url.clone();
+            let path = format!("{}/metastore", url.path().trim_end_matches('/'));
+            url.set_path(&path);
+            let s3 = Arc::new(objects::ObjectMetaStore::s3(&url, options.clone(), connect_timeout, request_timeout)?);
+            let store = dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)?;
+            // The table's clauses and the pairing hold before anything is built on it: a restored or foreign table is refused here.
+            store.connect(Duration::from_secs(1), Duration::from_secs(30)).await?;
+            Ok(Arc::new(store))
         }
     }
 }
