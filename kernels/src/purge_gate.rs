@@ -1,17 +1,18 @@
 //! The objects a disk's purge may delete, as a capability only the gate mints. A pack is a store object a collector alone deletes
 //! (`pack_liveness`, and `gc_pass` after the layout change); `ExportRouter::purge_s3_state` deletes a disk's manifest, its owner markers,
 //! its snapshot index entries, its own image index entry and its definition, and each object it deletes (each concrete key, including every
-//! object a listing under a prefix returns) first passes [`purge_gate`], which refuses a pack, a spill and a snapshot object; the deleters take
+//! object a listing under a prefix returns) first passes [`purge_gate`], which refuses every key but the ones those deleters name (an allowlist: a key the grammar does not know is never deleted); the deleters take
 //! the [`PurgeTarget`] it mints.
 //!
 //! * The decision is `key_grammar::purge_allowed`: the one key grammar reads the key, so the gate and every writer agree on what a pack is
-//!   (`key_grammar::thm_the_keys_a_purge_deletes_are_not_packs_or_snapshots`, `thm_the_legacy_purge_keys_are_not_refused`).
+//!   (`key_grammar::thm_the_keys_a_purge_deletes_today_are_allowed`, `thm_a_key_the_grammar_does_not_know_is_refused`,
+//!   `thm_the_keys_a_purge_deletes_are_not_packs_or_snapshots`). The v5.1 narrowing (head, `ix/`, name-keyed image entry) comes with the layout wiring.
 //! * [`image_entry_goes`]: the image-index entry `index/images/{name}.json` goes with the disk's purge exactly when it resolves to the
 //!   manifest the purge deletes (the disk's own detach tag: pool = the disk's pool, manifest = the disk's name). An entry naming any other
 //!   manifest (a base `bases/{name}` a promote registered) stays: its manifest stays too.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_purge_gate_admits_packs` and `mut_purge_deletes_snapshot_object`
-//! (in `key_grammar`: the gate admits every key, or a snapshot object); `mut_purge_gate_skips_image_index` (a purge leaves the disk's own
+//! (in `key_grammar`: the gate admits every key, or a snapshot object); `mut_purge_admits_foreign` (the gate admits a key the grammar does not know); `mut_purge_gate_skips_image_index` (a purge leaves the disk's own
 //! image-index entry, which then resolves `image:{name}` to a deleted manifest and keeps the disk's name in the store).
 
 use vstd::prelude::*;
@@ -79,7 +80,7 @@ impl PurgeTarget {
     }
 }
 
-/// The one mint: `Some` for a key that is no pack's, spill's or snapshot object's (`db` is the store's `db_path`, the root `{db}/exports/{pool}/chunks/` hangs from).
+/// The one mint: `Some` only for the keys today's deleters name (a manifest, snapshots and owner markers, a definition, an image-index and a snapshot-index entry; `db` is the store's `db_path`); every other key, an unknown one included, is refused.
 pub fn purge_gate(db: &str, key: &str) -> Option<PurgeTarget> {
     if crate::key_grammar::purge_allowed(db.as_bytes(), key.as_bytes()) { Some(PurgeTarget { key: key.to_string() }) } else { None }
 }
@@ -100,8 +101,7 @@ mod tests {
         assert!(purge_gate("db", "db/index/images/vol.json").is_some());
         // A volume named `chunks` has its definition at `{db}/exports/chunks/export.json`, which is no pack's key.
         assert!(purge_gate("db", "db/exports/chunks/export.json").is_some());
-        // The new layout's keys (`key_grammar`): a pack, a spill and the snapshot objects (the object, its tomb, the incarnation tomb) are refused;
-        // a head, an index entry and an owner marker are not.
+        // The new layout's keys (`key_grammar`): a pack, a spill and the snapshot objects (the object, its tomb, the incarnation tomb) are refused.
         let (h, inc, tok, seq) = ("00ab", "0123456789abcdef0123456789abcdef", "00000000000000000000000000000005", "00000000000000000007");
         for refused in [
             format!("db/exports/pool/p/{h}/vol/{inc}/{tok}/{seq}.00000000000000ab"),
@@ -113,13 +113,19 @@ mod tests {
             assert!(purge_gate("db", &refused).is_none(), "{refused}");
         }
         for allowed in [
+            "db/index/images/vol.json".to_string(),
+        ] {
+            assert!(purge_gate("db", &allowed).is_some(), "{allowed}");
+        }
+        // A head, an owner marker and an index entry of the new layout are not deleted by today's purge, and a key nothing names is refused.
+        for refused in [
             format!("db/exports/pool/h/{h}/vol"),
             format!("db/exports/pool/so/{h}/vol/{inc}/owner/{seq}"),
             format!("db/exports/pool/so/{h}/vol/{inc}/owner/closed"),
             format!("db/ix/vol/{inc}/{seq}"),
-            "db/index/images/vol.json".to_string(),
+            "db/zzz/unknown".to_string(),
         ] {
-            assert!(purge_gate("db", &allowed).is_some(), "{allowed}");
+            assert!(purge_gate("db", &refused).is_none(), "{refused}");
         }
     }
 

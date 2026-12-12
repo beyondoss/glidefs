@@ -141,9 +141,14 @@ fn the_purge_gate_refuses_what_only_gc_removes() {
         }
         let chunk = format!("{p}/chunks/0001/00000000000000ab.pack");
         assert!(purge_gate("db", &chunk).is_none(), "{chunk}");
-        for fam in [Fam::Head, Fam::Owner, Fam::OwnerClosed, Fam::Ix, Fam::Image, Fam::Manifest] {
+        for fam in [Fam::Image, Fam::Manifest] {
             let k = key(fam, p.as_bytes(), D);
             assert!(purge_gate("db", &k).is_some(), "{fam:?} {k}");
+        }
+        // The new layout's head, owner markers and index entries are not deleted by today's purge: refused until the wiring narrows the gate.
+        for fam in [Fam::Head, Fam::Owner, Fam::OwnerClosed, Fam::Ix] {
+            let k = key(fam, p.as_bytes(), D);
+            assert!(purge_gate("db", &k).is_none(), "{fam:?} {k}");
         }
     }
     // Before the new layout.
@@ -157,5 +162,39 @@ fn the_purge_gate_refuses_what_only_gc_removes() {
         "db/index/images/vol.json",
     ] {
         assert!(purge_gate("db", k).is_some(), "{k}");
+    }
+}
+
+/// A purge deletes only the shapes today's deleters name: a key the grammar does not know, outside `{db}/`, or of a near shape is refused
+/// (`mut_purge_admits_foreign`).
+#[test]
+fn the_purge_gate_refuses_a_key_it_does_not_know() {
+    for k in [
+        "db/zzz/unknown",
+        "db/unknown",
+        "other/exports/pool/manifests/vol",
+        "dbx/exports/pool/manifests/vol",
+        "db",
+        "db/",
+        "",
+        "db/exports/pool/unknown/vol",
+        "db/exports/pool/gc.lease",
+        "db/exports/pool/store.pair",
+        "db/exports/pool/gc.pass/coll/00000000000000000000000000000001/00000000000000000001",
+        "db/exports/pool/manifests/",
+        "db/exports//manifests/vol",
+        "db/exports/pool/snapshots/vol",
+        "db/exports/pool/snapshots/vol//7",
+        "db/exports/pool/snapshots/vol/a/b/c",
+        "db/exports/pool/export.json",
+        "db/exports/pool/vol/export.json/x",
+        "db/index/images/.json",
+        "db/index/images/vol",
+        "db/index/images/a/vol.json",
+        "db/index/other/vol",
+        "db/index/snapshots/",
+        "db/ix/vol/0123456789abcdef0123456789abcdef/00000000000000000007",
+    ] {
+        assert!(purge_gate("db", k).is_none(), "{k}");
     }
 }

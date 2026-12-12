@@ -543,6 +543,8 @@ mut_nonce_dropped_from_key = []
 # `key_grammar` (K2): the incarnation tomb `s/{h}/{vol}/{inc}.purged` reads as a snapshot: Verus red on `key_grammar::parse_segs`;
 # `kernels/tests/key_grammar.rs`.
 mut_inc_tomb_parses_as_snapshot = []
+# K2 key_grammar: the purge gate admits a key the grammar does not know (it is an allowlist): `thm_a_key_the_grammar_does_not_know_is_refused`; test `kernels/tests/key_grammar.rs`.
+mut_purge_admits_foreign = []
 
 # compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
 mut_compaction_drops_newest = []

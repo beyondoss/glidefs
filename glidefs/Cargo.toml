@@ -25,6 +25,7 @@ mut_purge_deletes_snapshot_object = ["glidefs-kernels/mut_purge_deletes_snapshot
 mut_classify_ignores_suffix = ["glidefs-kernels/mut_classify_ignores_suffix"]
 mut_nonce_dropped_from_key = ["glidefs-kernels/mut_nonce_dropped_from_key"]
 mut_inc_tomb_parses_as_snapshot = ["glidefs-kernels/mut_inc_tomb_parses_as_snapshot"]
+mut_purge_admits_foreign = ["glidefs-kernels/mut_purge_admits_foreign"]
 # OCI-1: `pull_image` resolves the tag again (today): the test `a_pull_uses_the_manifest_it_was_given` fails.
 mut_oci1_today = []
 mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]

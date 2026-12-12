@@ -2652,18 +2652,18 @@ proof fn lemma_pool_unique(pre: Seq<u8>, p1: Seq<u8>, r1: Seq<u8>, p2: Seq<u8>, 
     lemma_join_split(r2);
 }
 
-/// `true` exactly when a purge may delete `key`: it is no refused family's key of any pool of `db`.
+/// `true` exactly when a purge may delete `key`: it has one of the shapes today's deleters name ([`shape_segs`]) and is no refused family's key.
 #[cfg(not(feature = "mut_purge_gate_admits_packs"))]
 pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
-    ensures r == !is_refused(db@, key@),
+    ensures r == purge_allowed_spec(db@, key@),
 {
-    purge_allowed_impl(db, key)
+    shape_ok_impl(db, key) && purge_allowed_impl(db, key)
 }
 
 /// Mutation: the gate admits every key.
 #[cfg(feature = "mut_purge_gate_admits_packs")]
 pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
-    ensures r == !is_refused(db@, key@),
+    ensures r == purge_allowed_spec(db@, key@),
 {
     let _ = purge_allowed_impl(db, key);
     true
@@ -3026,6 +3026,379 @@ proof fn lemma_legacy_not_refused(db: Seq<u8>, pool: Seq<u8>, rel: Seq<u8>)
         assert(rel == r2);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The purge gate is an allowlist: a purge deletes the keys today's deleters name, and nothing else.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// `exports`
+pub open spec fn word_exports() -> Seq<u8> {
+    seq![101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 115u8]
+}
+
+/// `index`
+pub open spec fn word_index() -> Seq<u8> {
+    seq![105u8, 110u8, 100u8, 101u8, 120u8]
+}
+
+/// `images`
+pub open spec fn word_images() -> Seq<u8> {
+    seq![105u8, 109u8, 97u8, 103u8, 101u8, 115u8]
+}
+
+/// `s` is a name and `.json`.
+pub open spec fn ends_json(s: Seq<u8>) -> bool {
+    s.len() > 5 && s.subrange(s.len() - 5, s.len() as int) =~= lit_json()
+}
+
+/// Mutation `mut_purge_admits_foreign`: a key whose first segment names neither tree is admitted (the grammar does not know it).
+#[cfg(feature = "mut_purge_admits_foreign")]
+pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
+    sg.len() <= 6 && sg.len() >= 1 && !(sg[0] =~= word_exports()) && !(sg[0] =~= word_index())
+}
+
+#[cfg(not(feature = "mut_purge_admits_foreign"))]
+pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
+    false
+}
+
+/// The segments of a key under `{db}/` (`sg = split(key after "{db}/")`) that a purge deletes today, and no others:
+/// * `exports/{pool}/manifests/{name}` (`ContentStore::delete_manifest`),
+/// * `exports/{pool}/snapshots/{name}/{seq}` and `exports/{pool}/snapshot-owners/{name}/{owner}[/{closed}]` (`delete_all_snapshots`),
+/// * `exports/{name}/export.json` (`delete_export_definition`),
+/// * `index/images/{name}.json` (`delete_own_image_entry`) and `index/snapshots/{name}@{seq}.json` (`delete_snapshot_index_entries`, the gc sweep).
+/// Packs, spills, chunks, snapshot objects, heads and every key the grammar does not know are none of these.
+pub open spec fn shape_segs(sg: Seq<Seq<u8>>) -> bool {
+    let n = sg.len();
+    (n == 3 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= word_export_json())
+        || (n == 4 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && sg[3].len() > 0)
+        || ((n == 5 || n == 6) && sg[0] =~= word_exports() && sg[1].len() > 0
+            && (sg[2] =~= word_snapshots() || sg[2] =~= word_snapshot_owners())
+            && sg[3].len() > 0 && sg[4].len() > 0 && (n == 5 || sg[5].len() > 0))
+        || (n == 3 && sg[0] =~= word_index() && sg[1] =~= word_images() && ends_json(sg[2]))
+        || (n == 3 && sg[0] =~= word_index() && sg[1] =~= word_snapshots() && sg[2].len() > 0)
+        || foreign_shape(sg)
+}
+
+pub open spec fn shape_ok(db: Seq<u8>, key: Seq<u8>) -> bool {
+    starts_with(key, db + seq![47u8]) && shape_segs(split(key.skip(db.len() as int + 1)))
+}
+
+/// A purge may delete `key`: it has one of the shapes today's deleters name, and it is no refused family's key.
+pub open spec fn purge_allowed_spec(db: Seq<u8>, key: Seq<u8>) -> bool {
+    shape_ok(db, key) && !is_refused(db, key)
+}
+
+/// The `{rest}` a listing under a purge prefix returns: one segment, or two (an owner and its closed marker).
+pub open spec fn listed_rest(rest: Seq<u8>) -> bool {
+    (no_slash(rest) && rest.len() > 0)
+        || exists|a: Seq<u8>, b: Seq<u8>| no_slash(a) && a.len() > 0 && no_slash(b) && b.len() > 0 && rest == #[trigger] (a + seq![47u8] + b)
+}
+
+proof fn lemma_words_no_slash()
+    ensures
+        no_slash(word_exports()),
+        no_slash(word_index()),
+        no_slash(word_images()),
+        no_slash(word_snapshots()),
+        no_slash(word_snapshot_owners()),
+        no_slash(word_export_json()),
+        no_slash(name_manifests()),
+{
+    assert forall|i: int| 0 <= i < 7 implies word_exports()[i] != 47u8 by {}
+    assert forall|i: int| 0 <= i < 5 implies word_index()[i] != 47u8 by {}
+    assert forall|i: int| 0 <= i < 6 implies word_images()[i] != 47u8 by {}
+    assert forall|i: int| 0 <= i < 9 implies word_snapshots()[i] != 47u8 by {}
+    assert forall|i: int| 0 <= i < 15 implies word_snapshot_owners()[i] != 47u8 by {}
+    assert forall|i: int| 0 <= i < 11 implies word_export_json()[i] != 47u8 by {}
+    assert forall|i: int| 0 <= i < 9 implies name_manifests()[i] != 47u8 by {}
+}
+
+/// The keys of the trees a purge never refuses by family: `{db}/index/...` is not under `{db}/exports/`.
+proof fn lemma_index_not_refused(db: Seq<u8>, tail: Seq<u8>)
+    requires tail.len() > 0, tail[0] == 105u8,
+    ensures !is_refused(db, db + seq![47u8] + tail),
+{
+    let key = db + seq![47u8] + tail;
+    if is_refused(db, key) {
+        let (pl, rel) = choose|pl: Seq<u8>, rel: Seq<u8>| no_slash(pl) && key == pool_key(db, pl, rel) && purge_refused(key_of_p(rel).fam);
+        assert(key[db.len() as int + 1] == tail[0]);
+        assert(pool_key(db, pl, rel)[db.len() as int + 1] == lit_exports()[1]);
+        assert(lit_exports()[1] == 101u8);
+    }
+}
+
+/// `exports/{pool}/manifests/{name}` is allowed.
+#[verifier::spinoff_prover]
+proof fn lemma_allow_manifest(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>)
+    requires no_slash(pool), pool.len() > 0, no_slash(name), name.len() > 0,
+    ensures purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + name)),
+{
+    lemma_words_no_slash();
+    thm_the_legacy_purge_keys_are_not_refused(db, pool, name, Seq::empty());
+    let pre = db + seq![47u8];
+    let key = pool_key(db, pool, lit_manifests() + name);
+    let t3 = name_manifests() + seq![47u8] + name;
+    let t2 = pool + seq![47u8] + t3;
+    let t1 = word_exports() + seq![47u8] + t2;
+    assert(key.skip(db.len() as int + 1) =~= t1);
+    assert(starts_with(key, pre)) by { assert(key.subrange(0, pre.len() as int) =~= pre); }
+    lemma_split_cons(word_exports(), t2);
+    lemma_split_cons(pool, t3);
+    lemma_split_cons(name_manifests(), name);
+    lemma_split_one(name);
+    assert(split(t1) =~= seq![word_exports(), pool, name_manifests(), name]);
+}
+
+/// `exports/{name}/export.json` is allowed.
+#[verifier::spinoff_prover]
+proof fn lemma_allow_definition(db: Seq<u8>, name: Seq<u8>)
+    requires no_slash(name), name.len() > 0,
+    ensures purge_allowed_spec(db, pool_key(db, name, word_export_json())),
+{
+    lemma_words_no_slash();
+    thm_the_legacy_purge_keys_are_not_refused(db, Seq::empty(), name, Seq::empty());
+    let pre = db + seq![47u8];
+    let key = pool_key(db, name, word_export_json());
+    let t2 = name + seq![47u8] + word_export_json();
+    let t1 = word_exports() + seq![47u8] + t2;
+    assert(key.skip(db.len() as int + 1) =~= t1);
+    assert(starts_with(key, pre)) by { assert(key.subrange(0, pre.len() as int) =~= pre); }
+    lemma_split_cons(word_exports(), t2);
+    lemma_split_cons(name, word_export_json());
+    lemma_split_one(word_export_json());
+    assert(split(t1) =~= seq![word_exports(), name, word_export_json()]);
+}
+
+/// `index/images/{name}.json` is allowed.
+#[verifier::spinoff_prover]
+proof fn lemma_allow_image_entry(db: Seq<u8>, name: Seq<u8>)
+    requires no_slash(name), name.len() > 0,
+    ensures purge_allowed_spec(db, db + seq![47u8] + word_index() + seq![47u8] + word_images() + seq![47u8] + name + lit_json()),
+{
+    lemma_words_no_slash();
+    lemma_lits_no_slash();
+    let pre = db + seq![47u8];
+    let nj = name + lit_json();
+    let u2 = word_images() + seq![47u8] + nj;
+    let t1 = word_index() + seq![47u8] + u2;
+    let k1 = db + seq![47u8] + t1;
+    assert(k1 =~= db + seq![47u8] + word_index() + seq![47u8] + word_images() + seq![47u8] + name + lit_json());
+    assert(k1.skip(db.len() as int + 1) =~= t1);
+    assert(starts_with(k1, pre)) by { assert(k1.subrange(0, pre.len() as int) =~= pre); }
+    assert(no_slash(nj)) by {
+        assert forall|i: int| 0 <= i < nj.len() implies nj[i] != 47u8 by {
+            if i >= name.len() as int { assert(lit_json()[i - name.len() as int] != 47u8); }
+        }
+    }
+    lemma_split_cons(word_index(), u2);
+    lemma_split_cons(word_images(), nj);
+    lemma_split_one(nj);
+    assert(split(t1) =~= seq![word_index(), word_images(), nj]);
+    assert(nj.subrange(nj.len() - 5, nj.len() as int) =~= lit_json());
+    lemma_index_not_refused(db, t1);
+}
+
+/// `index/snapshots/{name}` is allowed.
+#[verifier::spinoff_prover]
+proof fn lemma_allow_snapshot_entry(db: Seq<u8>, name: Seq<u8>)
+    requires no_slash(name), name.len() > 0,
+    ensures purge_allowed_spec(db, db + seq![47u8] + word_index() + seq![47u8] + word_snapshots() + seq![47u8] + name),
+{
+    lemma_words_no_slash();
+    let pre = db + seq![47u8];
+    let u2 = word_snapshots() + seq![47u8] + name;
+    let t1 = word_index() + seq![47u8] + u2;
+    let k2 = db + seq![47u8] + t1;
+    assert(k2 =~= db + seq![47u8] + word_index() + seq![47u8] + word_snapshots() + seq![47u8] + name);
+    assert(k2.skip(db.len() as int + 1) =~= t1);
+    assert(starts_with(k2, pre)) by { assert(k2.subrange(0, pre.len() as int) =~= pre); }
+    lemma_split_cons(word_index(), u2);
+    lemma_split_cons(word_snapshots(), name);
+    lemma_split_one(name);
+    assert(split(t1) =~= seq![word_index(), word_snapshots(), name]);
+    lemma_index_not_refused(db, t1);
+}
+
+/// Every key today's purge deletes is allowed, for every pool: a manifest, a snapshot, an owner marker (and its closed marker), the export's
+/// definition, an image-index entry and a snapshot-index entry. The gate refuses no key the deleters call it with.
+pub proof fn thm_the_keys_a_purge_deletes_today_are_allowed(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u8>)
+    requires no_slash(pool), pool.len() > 0, no_slash(name), name.len() > 0, listed_rest(rest),
+    ensures
+        purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + name)),
+        purge_allowed_spec(db, pool_key(db, pool, word_snapshots() + seq![47u8] + name + seq![47u8] + rest)),
+        purge_allowed_spec(db, pool_key(db, pool, word_snapshot_owners() + seq![47u8] + name + seq![47u8] + rest)),
+        purge_allowed_spec(db, pool_key(db, name, word_export_json())),
+        purge_allowed_spec(db, db + seq![47u8] + word_index() + seq![47u8] + word_images() + seq![47u8] + name + lit_json()),
+        purge_allowed_spec(db, db + seq![47u8] + word_index() + seq![47u8] + word_snapshots() + seq![47u8] + name),
+{
+    lemma_words_no_slash();
+    thm_the_legacy_purge_keys_are_not_refused(db, pool, name, rest);
+    lemma_allow_manifest(db, pool, name);
+    lemma_shape_tree(db, pool, name, rest, word_snapshots());
+    lemma_shape_tree(db, pool, name, rest, word_snapshot_owners());
+    lemma_allow_definition(db, name);
+    lemma_allow_image_entry(db, name);
+    lemma_allow_snapshot_entry(db, name);
+}
+
+proof fn lemma_listed_rest_split(rest: Seq<u8>)
+    requires listed_rest(rest),
+    ensures
+        split(rest).len() == 1 || split(rest).len() == 2,
+        split(rest).len() == 1 ==> split(rest) =~= seq![rest] && rest.len() > 0,
+        split(rest).len() == 2 ==> split(rest)[0].len() > 0 && split(rest)[1].len() > 0,
+{
+    if no_slash(rest) && rest.len() > 0 {
+        lemma_split_one(rest);
+    } else {
+        let (a, b) = choose|a: Seq<u8>, b: Seq<u8>| no_slash(a) && a.len() > 0 && no_slash(b) && b.len() > 0 && rest == a + seq![47u8] + b;
+        lemma_split_cons(a, b);
+        lemma_split_one(b);
+    }
+}
+
+#[verifier::spinoff_prover]
+/// `exports/{pool}/{word}/{name}/{rest}` has the shape of a snapshot or owner key (`word` is `snapshots` or `snapshot-owners`).
+proof fn lemma_shape_tree(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u8>, word: Seq<u8>)
+    requires
+        no_slash(pool), pool.len() > 0, no_slash(name), name.len() > 0, listed_rest(rest), no_slash(word), word.len() > 0,
+        word =~= word_snapshots() || word =~= word_snapshot_owners(),
+        !is_refused(db, pool_key(db, pool, word + seq![47u8] + name + seq![47u8] + rest)),
+    ensures purge_allowed_spec(db, pool_key(db, pool, word + seq![47u8] + name + seq![47u8] + rest)),
+{
+    lemma_words_no_slash();
+    lemma_listed_rest_split(rest);
+    let key = pool_key(db, pool, word + seq![47u8] + name + seq![47u8] + rest);
+    let pre = db + seq![47u8];
+    let t4 = name + seq![47u8] + rest;
+    let t3 = word + seq![47u8] + t4;
+    let t2 = pool + seq![47u8] + t3;
+    let t1 = word_exports() + seq![47u8] + t2;
+    assert(key.skip(db.len() as int + 1) =~= t1);
+    assert(starts_with(key, pre)) by { assert(key.subrange(0, pre.len() as int) =~= pre); }
+    lemma_split_cons(word_exports(), t2);
+    lemma_split_cons(pool, t3);
+    lemma_split_cons(word, t4);
+    lemma_split_cons(name, rest);
+    let sg = split(t1);
+    assert(sg =~= seq![word_exports(), pool, word, name] + split(rest));
+    if split(rest).len() == 2 {
+        assert(sg.len() == 6);
+    } else {
+        assert(sg.len() == 5);
+    }
+}
+
+/// `shape_ok` over bytes.
+#[verifier::spinoff_prover]
+fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
+    ensures r == shape_ok(db@, key@),
+{
+    if key.len() <= db.len() {
+        proof {
+            if starts_with(key@, db@ + seq![47u8]) { assert(key@.len() >= db@.len() + 1); }
+        }
+        return false;
+    }
+    let base = db.len() + 1;
+    if !matches_at(key, 0, db) || key[db.len()] != 47u8 {
+        proof {
+            if starts_with(key@, db@ + seq![47u8]) {
+                assert(key@.subrange(0, db@.len() as int) =~= db@) by {
+                    assert(key@.subrange(0, base as int).subrange(0, db@.len() as int) =~= (db@ + seq![47u8]).subrange(0, db@.len() as int));
+                }
+                assert(key@[db@.len() as int] == (db@ + seq![47u8])[db@.len() as int]);
+            }
+        }
+        return false;
+    }
+    proof {
+        assert(key@.subrange(0, base as int) =~= db@ + seq![47u8]) by {
+            assert(key@.subrange(0, db@.len() as int) =~= db@);
+        }
+    }
+    let rest = vstd::slice::slice_subrange(key, base, key.len());
+    let g = split_exec(rest);
+    if !g.ok {
+        return false;
+    }
+    let exports: [u8; 7] = [101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 115u8];
+    let index: [u8; 5] = [105u8, 110u8, 100u8, 101u8, 120u8];
+    let images: [u8; 6] = [105u8, 109u8, 97u8, 103u8, 101u8, 115u8];
+    let snapshots: [u8; 9] = [115u8, 110u8, 97u8, 112u8, 115u8, 104u8, 111u8, 116u8, 115u8];
+    let owners: [u8; 15] = [115u8, 110u8, 97u8, 112u8, 115u8, 104u8, 111u8, 116u8, 45u8, 111u8, 119u8, 110u8, 101u8, 114u8, 115u8];
+    let export_json: [u8; 11] = [101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 46u8, 106u8, 115u8, 111u8, 110u8];
+    let manifests: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
+    let json: [u8; 5] = [46u8, 106u8, 115u8, 111u8, 110u8];
+    proof {
+        assert(exports@ =~= word_exports());
+        assert(index@ =~= word_index());
+        assert(images@ =~= word_images());
+        assert(snapshots@ =~= word_snapshots());
+        assert(owners@ =~= word_snapshot_owners());
+        assert(export_json@ =~= word_export_json());
+        assert(manifests@ =~= name_manifests());
+        assert(json@ =~= lit_json());
+        assert(rest@ =~= key@.skip(db@.len() as int + 1));
+    }
+    let n = g.n;
+    proof {
+        assert forall|i: int| 0 <= i < n implies #[trigger] g.st@[i] <= g.en@[i] <= rest.len() by {
+            assert(split(rest@)[i] == rest@.subrange(g.st@[i] as int, g.en@[i] as int));
+        }
+    }
+    let w0e = seg_is(rest, g.st[0], g.en[0], exports.as_slice());
+    let w0i = seg_is(rest, g.st[0], g.en[0], index.as_slice());
+    let clean = if n == 3 {
+        let ne1 = g.st[1] < g.en[1];
+        let ne2 = g.st[2] < g.en[2];
+        let w1i = seg_is(rest, g.st[1], g.en[1], images.as_slice());
+        let w1s = seg_is(rest, g.st[1], g.en[1], snapshots.as_slice());
+        let w2d = seg_is(rest, g.st[2], g.en[2], export_json.as_slice());
+        let ends = g.en[2] - g.st[2] > 5 && matches_at(rest, g.en[2] - 5, json.as_slice());
+        proof {
+            let sg = split(rest@);
+            if g.en[2] - g.st[2] > 5 {
+                assert(sg[2].subrange(sg[2].len() - 5, sg[2].len() as int) =~= rest@.subrange(g.en[2] as int - 5, g.en[2] as int));
+            }
+        }
+        (w0e && ne1 && w2d) || (w0i && w1i && ends) || (w0i && w1s && ne2)
+    } else if n == 4 {
+        let w2m = seg_is(rest, g.st[2], g.en[2], manifests.as_slice());
+        w0e && g.st[1] < g.en[1] && w2m && g.st[3] < g.en[3]
+    } else if n == 5 || n == 6 {
+        let w2s = seg_is(rest, g.st[2], g.en[2], snapshots.as_slice());
+        let w2o = seg_is(rest, g.st[2], g.en[2], owners.as_slice());
+        w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5])
+    } else {
+        false
+    };
+    #[cfg(feature = "mut_purge_admits_foreign")]
+    let r = clean || (!w0e && !w0i);
+    #[cfg(not(feature = "mut_purge_admits_foreign"))]
+    let r = clean;
+    proof {
+        assert(r == shape_segs(split(rest@)));
+    }
+    r
+}
+
+/// The gate admits only keys of the listed shapes. A key outside `{db}/`, or under it with a first segment that is neither `exports` nor
+/// `index` (a key the grammar does not know), is refused. (The mutant `mut_purge_admits_foreign` admits such a key.)
+pub proof fn thm_a_key_the_grammar_does_not_know_is_refused(db: Seq<u8>, key: Seq<u8>)
+    requires
+        !starts_with(key, db + seq![47u8])
+            || (split(key.skip(db.len() as int + 1)).len() >= 1
+                && !(split(key.skip(db.len() as int + 1))[0] =~= word_exports())
+                && !(split(key.skip(db.len() as int + 1))[0] =~= word_index())),
+    ensures !purge_allowed_spec(db, key),
+{
+    if starts_with(key, db + seq![47u8]) {
+        lemma_split_nonempty(key.skip(db.len() as int + 1));
+    }
+}
+
 
 } // verus!
 

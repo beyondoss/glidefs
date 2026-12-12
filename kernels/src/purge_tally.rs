@@ -253,9 +253,9 @@ pub proof fn thm_a_clean_retry_completes(items: Seq<Item>)
     assert(tally_of(Seq::<Item>::empty()) == empty_spec());
 }
 
-/// What a purge makes of a listed key after the delete: the gate refuses a pack's, spill's or snapshot object's key (`key_grammar::purge_allowed`), else the delete's result.
+/// What a purge makes of a listed key after the delete: the gate refuses every key but the shapes today's deleters name (`key_grammar::purge_allowed`), else the delete's result.
 pub open spec fn item_spec(db: Seq<u8>, key: Seq<u8>, deleted_ok: bool) -> Item {
-    if crate::key_grammar::is_refused(db, key) {
+    if !crate::key_grammar::purge_allowed_spec(db, key) {
         Item::Refused
     } else if deleted_ok {
         Item::Gone
@@ -440,16 +440,19 @@ pub fn purge_prefix(db: &[u8], base: &[u8], name: &[u8], owners: bool) -> (r: Op
 
 /// `Refused` has no exit by retry, so it must be unreachable for the keys a purge lists. Every key under a prefix [`purge_prefix`] built
 /// is `prefix + rest`, a `snapshots_key` or `owner_marker_key` of a one-segment pool, which is no pack's key
-/// (`key_grammar::thm_the_legacy_purge_keys_are_not_refused`). So a pass over such keys whose listing and deletes all succeed is `Done`,
+/// (`key_grammar::thm_the_keys_a_purge_deletes_today_are_allowed`; a listed rest is one or two non-empty segments). So a pass over such keys whose listing and deletes all succeed is `Done`,
 /// with no axiom beyond `E-s3-available` (the faults clear).
 pub proof fn thm_a_listed_key_is_never_refused(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, owners: bool, rest: Seq<u8>)
     requires
         no_slash(pool),
+        pool.len() > 0,
         no_slash(name),
+        name.len() > 0,
+        crate::key_grammar::listed_rest(rest),
     ensures
-        !crate::key_grammar::is_refused(db, prefix_spec(db, pool, name, owners) + rest),
+        crate::key_grammar::purge_allowed_spec(db, prefix_spec(db, pool, name, owners) + rest),
 {
-    crate::key_grammar::thm_the_legacy_purge_keys_are_not_refused(db, pool, name, rest);
+    crate::key_grammar::thm_the_keys_a_purge_deletes_today_are_allowed(db, pool, name, rest);
     let word = if owners { crate::key_grammar::word_snapshot_owners() } else { crate::key_grammar::word_snapshots() };
     assert(prefix_spec(db, pool, name, owners) + rest =~= crate::key_grammar::pool_key(db, pool, word + seq![47u8] + name + seq![47u8] + rest)) by {
         assert((if owners { owners_word() } else { snapshots_word() }) =~= seq![47u8] + word + seq![47u8]);
@@ -460,7 +463,10 @@ pub proof fn thm_a_listed_key_is_never_refused(db: Seq<u8>, pool: Seq<u8>, name:
 pub proof fn thm_a_retry_over_listed_keys_completes(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, keys: Seq<Seq<u8>>, owners: Seq<bool>, rests: Seq<Seq<u8>>)
     requires
         no_slash(pool),
+        pool.len() > 0,
         no_slash(name),
+        name.len() > 0,
+        forall|i: int| 0 <= i < rests.len() ==> crate::key_grammar::listed_rest(#[trigger] rests[i]),
         keys.len() == owners.len(),
         keys.len() == rests.len(),
         forall|i: int| 0 <= i < keys.len() ==> #[trigger] keys[i] == prefix_spec(db, pool, name, owners[i]) + rests[i],
