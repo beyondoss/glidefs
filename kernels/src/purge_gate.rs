@@ -25,7 +25,7 @@ pub open spec fn own_image_entry(entry_pool: Seq<u8>, entry_manifest: Seq<u8>, p
     entry_pool == pool && entry_manifest == name
 }
 
-fn slices_eq(a: &[u8], b: &[u8]) -> (r: bool)
+pub(crate) fn slices_eq(a: &[u8], b: &[u8]) -> (r: bool)
     ensures
         r == (a@ == b@),
 {
