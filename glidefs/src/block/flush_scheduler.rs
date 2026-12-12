@@ -550,7 +550,7 @@ mod tests {
             // fail_single_puts: only fail head (volume manifest) paths, not pack uploads.
             // Pack uploads now use single PUT for small packs (content-addressed).
             if self.fail_single_puts.load(Ordering::SeqCst)
-                && location.as_ref().contains("/h/")
+                && location.parts().any(|p| p.as_ref() == "h")
             {
                 return Err(object_store::Error::Generic {
                     store: "FailingObjectStore",
