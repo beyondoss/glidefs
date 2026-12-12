@@ -4012,11 +4012,14 @@ impl ExportRouter {
             let running = ublk.pending_count();
             let woken = self.ublk_settled.notified();
             drop(ublk);
-            if tokio::time::timeout_at(deadline, woken).await.is_err() {
-                return Err(RouterError::Io(std::io::Error::other(format!(
-                    "ublk server not swapped: {running} register(s) still running after {}s",
-                    within.as_secs()
-                ))));
+            match tokio::time::timeout_at(deadline, woken).await {
+                Ok(()) => {}
+                Err(elapsed) => {
+                    return Err(RouterError::Io(std::io::Error::other(format!(
+                        "ublk server not swapped: {running} register(s) still running after {}s ({elapsed})",
+                        within.as_secs()
+                    ))));
+                }
             }
         }
     }
