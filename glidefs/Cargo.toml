@@ -246,7 +246,7 @@ mut_scan_ignores_ownership = ["glidefs-kernels/mut_scan_ignores_ownership"]
 mut_scan_skips_dead = ["glidefs-kernels/mut_scan_skips_dead"]
 mut_scan_unmarked_is_owned = ["glidefs-kernels/mut_scan_unmarked_is_owned"]
 mut_reclaim_skips_recheck = ["glidefs-kernels/mut_reclaim_skips_recheck"]
-# The sweep and a register act on one kernel device id without holding its claim: `ublk::id_claim_tests::test_a_sweep_never_stops_a_device_a_register_holds` red.
+# The sweep and a register act on one kernel device id without holding its claim: `ublk_id_claim::id_claim_tests::test_a_sweep_never_stops_a_device_a_register_holds` red.
 mut_reclaim_without_id_claim = []
 mut_dv10_today = ["glidefs-kernels/mut_dv10_today"]
 mut_dv12_today = ["glidefs-kernels/mut_dv12_today"]
