@@ -835,6 +835,57 @@ pub proof fn lemma_an_unchanged_entry_is_served(w: World)
 {
 }
 
+
+// ---- An absent object after a refused PUT: a purge, or an S3 create-only 409 ----
+
+/// What a re-read that finds the object ABSENT after a refused PUT means. S3 can refuse a create-only PUT with 409 ConditionalRequestConflict
+/// while the key does not exist ("retry"); `object_store` maps it to `AlreadyExists`. A purge leaves its tomb (the tomb object or the
+/// incarnation tomb, design v5.1 s8, D26): an absent object with no tomb after a CREATE-ONLY refusal is that conflict, not a purge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsentVerdict {
+    /// A purge: the writer's work is abandoned (`Resolution::Gone`).
+    Purged,
+    /// A create-only conflict, not a purge: PUT again (counted by `attempts::Site::ManifestCreateConflict`).
+    Retry,
+}
+
+/// `mode`: how the refused PUT was made. `tombed`: a tomb object or incarnation tomb names this object's purge (read before this decision).
+pub open spec fn absent_spec(mode: Mode, tombed: bool) -> AbsentVerdict {
+    if mode is CreateOnly && !tombed && !cfg!(feature = "mut_create_conflict_is_gone") {
+        AbsentVerdict::Retry
+    } else {
+        AbsentVerdict::Purged
+    }
+}
+
+pub fn absent_after_refusal(mode: Mode, tombed: bool) -> (r: AbsentVerdict)
+    ensures
+        r == absent_spec(mode, tombed),
+{
+    if matches!(mode, Mode::CreateOnly) && !tombed && !cfg!(feature = "mut_create_conflict_is_gone") {
+        AbsentVerdict::Retry
+    } else {
+        AbsentVerdict::Purged
+    }
+}
+
+/// A create-only refusal with an absent re-read and no tomb is never a purge: it never abandons the writer's dirty data as purged.
+pub proof fn thm_a_create_only_conflict_without_a_tomb_is_not_a_purge()
+    ensures
+        absent_spec(Mode::CreateOnly, false) == AbsentVerdict::Retry,
+{
+}
+
+/// Liveness partner: a real purge still abandons. A conditional PUT's absent re-read (a version existed and was deleted), and any absent re-read
+/// with a tomb, is `Purged`; the retry is bounded (`attempts::Site::ManifestCreateConflict`, then `ManifestRaced`: loud, work kept).
+pub proof fn lemma_a_real_purge_still_abandons(mode: Mode, tombed: bool)
+    requires
+        !(mode is CreateOnly) || tombed,
+    ensures
+        absent_spec(mode, tombed) == AbsentVerdict::Purged,
+{
+}
+
 } // verus!
 
 #[cfg(test)]
