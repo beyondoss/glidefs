@@ -11,7 +11,7 @@ on and demands a failure). scripts/gates/mutants.tsv is the registry: `mutant<TA
          -                  no Rust test with teeth: tracked (ref), never a new row
 Checks: the registry is exactly the declared mutants; every kernels mutant is forwarded by glidefs/Cargo.toml; every mutant has a cfg site
 in the code (a mutant that changes nothing is vacuous) and every cfg'd feature is declared (a typo is silently off); a glidefs filter
-names a real test; CI holds no hand-written mutant list; no kernel module is unused by production code; vs <base-ref> the tracked set
+names a real test; CI holds no hand-written mutant list; no kernel module is unused by production code unless listed in kernels/AHEAD.toml (a listed one that gains a caller, or names nothing, is red); vs <base-ref> the tracked set
 (rust `-`, verus `claimed`) only shrinks and a new mutant arrives with a red Rust test."""
 import sys, os, re, subprocess
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -71,8 +71,24 @@ for wf in ("rust.yml",):
 mods = sorted(f[:-3] for f in os.listdir(os.path.join(tree, "kernels/src")) if f.endswith(".rs") and f != "lib.rs")
 prod = "\n".join(t for f, t in srcs.items() if f.startswith("glidefs/src/") and not re.search(r"/tests?(\.rs|/)|_test\.rs$", f))
 inner = {m: "\n".join(t for f, t in srcs.items() if f.startswith("kernels/src/") and not f.endswith(f"/{m}.rs")) for m in mods}
+# kernels/AHEAD.toml: [[ahead]] fn = "module" | "module::fn", tracker, wired_by, since. A kernel built before its wiring lands; the only way
+# past KERNEL-UNUSED. Listed while it has a production caller is AHEAD-WIRED (the wiring PR deletes the entry); an entry naming nothing is AHEAD-MISSING.
+import tomllib, datetime
+try: ahead = tomllib.loads(rd("kernels/AHEAD.toml")).get("ahead", [])
+except (FileNotFoundError, tomllib.TOMLDecodeError) as e: ahead = []; bad.append(f"AHEAD-BAD kernels/AHEAD.toml: {e}")
+listed = set()
+called = lambda m, f: bool(re.search(rf"\b{m}::{f}\b", prod) or re.search(rf"\b{m}::{f}\b", inner.get(m, "")))
+for e in ahead:
+    n = e.get("fn", "")
+    if not all(isinstance(e.get(k), str) and e[k] for k in ("fn", "tracker", "wired_by", "since")) or not isinstance(e.get("since"), str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", e["since"]):
+        bad.append(f"AHEAD-BAD {n or e}: needs fn, tracker, wired_by, since (YYYY-MM-DD), all strings"); continue
+    if n in listed: bad.append(f"AHEAD-BAD {n}: listed twice"); continue
+    listed.add(n); m, _, f = n.partition("::")
+    if m not in mods or (f and not re.search(rf"\bfn\s+{f}\b", srcs.get(f"kernels/src/{m}.rs", ""))): bad.append(f"AHEAD-MISSING {n}: no such kernel {'fn' if f else 'module'}; delete the entry"); continue
+    if called(m, f if f else r"[\w{]"): bad.append(f"AHEAD-WIRED {n}: has a production caller; delete its entry from kernels/AHEAD.toml")
+exempt = {n.split("::")[0] for n in listed}
 for m in mods:
-    if not re.search(rf"\b{m}::[\w{{]", prod) and not re.search(rf"\b{m}::[\w{{]", inner[m]): bad.append(f"KERNEL-UNUSED {m}: no production call (glidefs/src or another kernel names {m}::)")
+    if not re.search(rf"\b{m}::[\w{{]", prod) and not re.search(rf"\b{m}::[\w{{]", inner[m]) and m not in exempt: bad.append(f"KERNEL-UNUSED {m}: no production call (glidefs/src or another kernel names {m}::); if the wiring lands later, list it in kernels/AHEAD.toml")
 tracked = lambda rs: {m for m, r in rs.items() if r[2] == "-" or r[1] == "claimed"}
 if not base: bad.append("NO-BASE: pass the base ref (origin/<base>); the ratchet cannot run without it")
 else:
