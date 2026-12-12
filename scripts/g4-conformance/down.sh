@@ -7,7 +7,7 @@ aws iam remove-role-from-instance-profile --instance-profile-name $R --role-name
 aws iam delete-instance-profile --instance-profile-name $R
 aws iam delete-role-policy --role-name $R --policy-name p
 aws iam delete-role --role-name $R
-aws dynamodb delete-table --table-name $TBL >/dev/null
+[ -n "${STANDING:-}" ] || bash "$(dirname "${BASH_SOURCE[0]}")/../ddb-table/down.sh" $TBL --force-unprotect
 aws s3 rm s3://$STD --recursive >/dev/null; aws s3api delete-bucket --bucket $STD
 [ -z "${EXP:-}" ] || { aws s3 rm s3://$EXP --recursive >/dev/null 2>&1; aws s3api delete-bucket --bucket $EXP; }
 echo teardown done

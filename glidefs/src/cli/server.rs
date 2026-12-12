@@ -115,7 +115,8 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             settings.cloud_provider_env_vars(),
             Some(settings.storage.connect_timeout()),
             Some(settings.storage.request_timeout()),
-        )?;
+        )
+        .await?;
         crate::metastore::probe::startup(
             metastore.as_ref(),
             ".glidefs_probe",

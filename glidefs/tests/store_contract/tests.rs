@@ -1,7 +1,7 @@
 use super::checker::{Event, check};
 use super::live;
 use super::backend::{ContractStore, ObjectBackend};
-use super::fault_store::{FaultStore, Faults, Mutant};
+use crate::fault_store::{FaultStore, Faults, Mutant};
 use super::spec::*;
 use super::suite::{SuiteCfg, conformance, conformance_each, stale_incarnation_is_refused};
 use object_store::ObjectStore;
@@ -28,7 +28,7 @@ async fn the_in_memory_store_conforms_under_faults() {
     })
     .await
     .unwrap_or_else(|v| panic!("the in-memory store broke the contract:\n{}", v.0));
-    let n = |f: fn(&super::fault_store::Stats) -> &std::sync::atomic::AtomicU64| -> u64 {
+    let n = |f: fn(&crate::fault_store::Stats) -> &std::sync::atomic::AtomicU64| -> u64 {
         stores.lock().unwrap().iter().map(|s| f(s.stats()).load(std::sync::atomic::Ordering::Relaxed)).sum()
     };
     assert!(n(|s| &s.rejected_503) > 0 && n(|s| &s.timeout_before) > 0 && n(|s| &s.timeout_after) > 0, "a fault kind never fired");
@@ -372,50 +372,6 @@ fn a_multipart_create_only_is_a_create_only() {
     assert!(check(&[first, mp(ok("e2"))], NO).is_err(), "a multipart create-only replaced an existing key");
 }
 
-/// The DynamoDB adapter's request builders and page loop, pure: the properties the live legs cannot see without luck. Each adapter mutant breaks one.
-async fn ddb_adapter_is_sound(d: live::Dynamo) -> Result<(), String> {
-    let d = Arc::new(d);
-    let ns = d.namespace("run", "h1");
-    let consistent = |v: &serde_json::Value| v["ConsistentRead"] == true;
-    if !consistent(&ns.get_request(0)) {
-        return Err("GetItem without ConsistentRead".into());
-    }
-    if !consistent(&ns.list_request("g", None).1) {
-        return Err("LIST without ConsistentRead".into());
-    }
-    let cas = ns.put_request(0, 1, &Cond::IfMatch("inc1.4".into())).0;
-    let del = ns.delete_if_request(0, "inc1.4");
-    for (what, req) in [("put", &cas), ("delete", &del)] {
-        let c = req["ConditionExpression"].as_str().unwrap_or_default();
-        if !(c.contains("inc =") && c.contains("n =")) {
-            return Err(format!("the {what} CAS condition does not test both the version and the incarnation: {c}"));
-        }
-    }
-    // pages: three pages of two items are all returned
-    let pages = std::sync::Mutex::new(vec![(vec![serde_json::json!(5), serde_json::json!(6)], None), (vec![serde_json::json!(3), serde_json::json!(4)], Some(serde_json::json!("c"))), (vec![serde_json::json!(1), serde_json::json!(2)], Some(serde_json::json!("b")))]);
-    let got = live::all_pages(d.mutant, |_| {
-        let p = pages.lock().unwrap().pop();
-        async move { Ok(p.map(|(i, n)| (i, n.map(|k: serde_json::Value| k))).unwrap_or_default()) }
-    })
-    .await
-    .map_err(|_| "a page errored".to_string())?;
-    // the loop above pops from the back: pages come 1,2 then 3,4 then 5,6 and the last has no next key
-    let pages_flipped = got.len();
-    if pages_flipped != 6 {
-        return Err(format!("a LIST returned {pages_flipped} of 6 items: it stopped before its last page"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_ddb_adapter_is_sound_and_each_of_its_mutants_is_caught() {
-    ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await).await.unwrap();
-    ddb_adapter_is_sound(live::Dynamo::new("t").await).await.unwrap();
-    for m in [live::DdbMutant::DropsInc, live::DdbMutant::EventualRead, live::DdbMutant::StopsAtFirstPage] {
-        assert!(ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await.with_mutant(m)).await.is_err(), "{m:?} was not caught");
-    }
-}
-
 // ---- the live legs: one test per backend, each fails (never skips) when its resource is not named; `-- --ignored` ----
 
 mod live_tests {
@@ -495,51 +451,76 @@ mod live_tests {
         .await;
     }
 
-    /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version for the
-    /// ETag, a 400 KB item limit. LIST is a Query.
+    /// The production DynamoDB store (`DdbMetaStore`) on the standing table `scripts/ddb-table/up.sh` makes (`BEYOND_DDB_TEST_TABLE`, hash key `pk`
+    /// only): the contract suite, the stale incarnation, the item limit, then pairing, the table clauses and a grant. At most `live::BUDGET`
+    /// requests (a panic past it); cleanup included. Never load.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
     async fn live_dynamodb_conforms() {
-        let ddb = Arc::new(live::Dynamo::new(&env("BEYOND_DDB_TEST_TABLE")).await);
-        ddb_leg(ddb, true, 25).await;
-    }
-
-    /// DESIGN D18: a version COUNTER guarded by an incarnation (`ver = :v AND inc = :i`), listed by a consistent, paginated Scan (page of
-    /// 2, so every LIST paginates): the same contract, and a stale incarnation is refused.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
-    async fn live_dynamodb_counter_scan_conforms() {
-        let ddb = Arc::new(live::Dynamo::counter_scan(&env("BEYOND_DDB_TEST_TABLE")).await);
-        ddb_leg(ddb, false, 20).await;
-    }
-
-    async fn ddb_leg(ddb: Arc<live::Dynamo>, oversized: bool, max: usize) {
-        ddb.assert_empty().await.unwrap_or_else(|e| panic!("{e}"));
+        use glidefs::metastore::MetaStore;
+        use glidefs::metastore::dynamo::{DdbApi, DdbMetaStore, HttpApi};
+        let table = env("BEYOND_DDB_TEST_TABLE");
+        let http: Arc<dyn DdbApi> = Arc::new(live::CountedApi { inner: HttpApi::new(vec![], None, None, None).unwrap(), budget: live::Budget::default().into() });
+        let counted = http.clone();
         let run = live::run_id();
-        let d = ddb.clone();
+        // the table is dedicated: one consistent Scan page must find it empty, or a LIST's cost would grow with what is left in it
+        let (st, v) = http.call("Scan", serde_json::json!({ "TableName": table, "Limit": 1, "ConsistentRead": true })).await.unwrap();
+        assert!(st == 200 && v["Items"].as_array().is_some_and(|a| a.is_empty()), "table {table} is not empty or not readable: {st} {v}");
+        let s3: Arc<dyn MetaStore> = {
+            let s = crate::fault_store::FaultStore::new(1, crate::fault_store::Faults::NONE, None);
+            Arc::new(glidefs::metastore::objects::ObjectMetaStore::new(Arc::new(s.clone()), Arc::new(s), Path::from("p")))
+        };
+        let store = Arc::new(DdbMetaStore::with_api(http.clone(), &table, &run, s3));
         guarded(
             async {
-                let cfg = SuiteCfg { histories: histories(max), ..SuiteCfg::CI };
+                let cfg = SuiteCfg { histories: histories(20), metastore: true, ..SuiteCfg::CI };
                 // each history's items are removed as soon as it has run, so the table never holds more than one history's keys
-                let sum = conformance_each(cfg, |seed| Arc::new(d.namespace(&run, &format!("h{seed}"))), |_| d.clean_run(&run).map(|r| r.map(|_| ()))).await.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
-                eprintln!("DynamoDB: {sum:?} (requests: {} of {})", d.calls.used(), live::BUDGET);
+                let sum = conformance_each(cfg, |_| Arc::new(crate::backend::MetaBackend(store.clone())), |_| clean(&counted, &table, &run)).await.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
+                eprintln!("DynamoDB: {sum:?}");
                 assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
-                sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
-                sum.landed_at_least(&LANDED, 3).unwrap_or_else(|e| panic!("{e}"));
-                stale_incarnation_is_refused(&d.namespace(&run, "inc"), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
-                if oversized {
-                    // C13: an item over the 400 KB limit is refused visibly, never truncated
-                    assert!(d.namespace(&run, "big").put_oversized().await.is_err(), "an item over 400 KB was accepted");
-                }
+                let kinds = ["put:create", "put:if-match", "get", "head", "delete-if", "list"];
+                sum.at_least(&kinds, 3).unwrap_or_else(|e| panic!("{e}"));
+                sum.landed_at_least(&["put:create", "put:if-match", "delete-if"], 3).unwrap_or_else(|e| panic!("{e}"));
+                stale_incarnation_is_refused(&crate::backend::MetaBackend(store.clone()), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
+                // C13: an item over the limit is refused visibly, never truncated
+                assert!(matches!(store.create("big", bytes::Bytes::from(vec![1u8; 401 * 1024])).await, Err(glidefs::metastore::Failure::Refused(_))));
+                // the table clauses, the pairing (both copies; the S3 copy is in memory here) and a grant, against the real table
+                clean(&counted, &table, &run).await.unwrap_or_else(|e| panic!("{e}")); // the first pairing needs an empty head store
+                store.check_table().await.unwrap_or_else(|e| panic!("{e}"));
+                store.pair().await.unwrap_or_else(|e| panic!("{e}"));
+                store.before_grant().await.unwrap();
             },
             async {
-                match ddb.clean_run(&run).await {
-                    Ok(n) => eprintln!("cleanup: removed {n} items of run {run}"),
-                    Err(e) => panic!("cleanup of run {run} failed: {e}"),
-                }
+                // the sentinel too: it is this run's
+                clean(&counted, &table, &run).await.unwrap_or_else(|e| panic!("cleanup of run {run} failed: {e}"));
             },
         )
         .await;
+    }
+
+    /// Delete every item of this run's pool (a consistent Scan to the end, then DeleteItem each). Errors are returned, not swallowed.
+    async fn clean(api: &Arc<dyn glidefs::metastore::dynamo::DdbApi>, table: &str, run: &str) -> Result<(), String> {
+        let mut start: Option<serde_json::Value> = None;
+        loop {
+            let mut req = serde_json::json!({ "TableName": table, "ConsistentRead": true, "ProjectionExpression": "pk", "FilterExpression": "begins_with(pk, :p)", "ExpressionAttributeValues": { ":p": { "S": format!("{run}/") } } });
+            if let Some(k) = &start {
+                req["ExclusiveStartKey"] = k.clone();
+            }
+            let (st, v) = api.call("Scan", req).await?;
+            if st != 200 {
+                return Err(format!("clean Scan {st} {v}"));
+            }
+            for it in v["Items"].as_array().into_iter().flatten() {
+                let (st, v) = api.call("DeleteItem", serde_json::json!({ "TableName": table, "Key": { "pk": it["pk"] } })).await?;
+                if st != 200 {
+                    return Err(format!("clean DeleteItem {st} {v}"));
+                }
+            }
+            match v.get("LastEvaluatedKey").filter(|k| k.is_object()) {
+                Some(k) => start = Some(k.clone()),
+                None => return Ok(()),
+            }
+        }
     }
 
     /// C1-mp on S3 Standard (DESIGN D14/D22): `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key and a key

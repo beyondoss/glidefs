@@ -93,7 +93,7 @@ fn pass(gc: &mut Gc, st: &mut Store, quarantine: Vec<Vec<u8>>, pool_drained: boo
                     match st.m.get(key) {
                         None => Obs::NotFound { key: key.clone() },
                         Some(Obj::Head { published, names }) => {
-                            Obs::Got { key: key.clone(), dec: Dec::Head { rec: HeadRec { inc: 1, tok: 1, published: *published }, names: names.clone() } }
+                            Obs::Got { key: key.clone(), dec: Dec::Head { rec: HeadRec { inc: 1, tok: 1, published: *published }, names: names.clone(), spill: None } }
                         }
                         Some(Obj::Snap { names }) => Obs::Got { key: key.clone(), dec: Dec::Snap { names: names.clone() } },
                         Some(Obj::Plain) => Obs::Got { key: key.clone(), dec: if is_rec { Dec::Record } else { Dec::Undecodable } },
@@ -107,6 +107,7 @@ fn pass(gc: &mut Gc, st: &mut Store, quarantine: Vec<Vec<u8>>, pool_drained: boo
                 }
                 Obs::Deleted { failed: vec![] }
             }
+            Next::PairCheck => unreachable!("an S3 pass"),
             Next::Done { .. } | Next::NoVerdict { .. } => return n,
         };
         n = gc.step(obs);
@@ -296,7 +297,7 @@ fn answer(n: &Next, mut st: Store) -> (Obs, Store) {
         Next::Get { key } | Next::Head { key } => match st.m.get(key) {
             None => Obs::NotFound { key: key.clone() },
             Some(Obj::Head { published, names }) => {
-                Obs::Got { key: key.clone(), dec: Dec::Head { rec: HeadRec { inc: 1, tok: 1, published: *published }, names: names.clone() } }
+                Obs::Got { key: key.clone(), dec: Dec::Head { rec: HeadRec { inc: 1, tok: 1, published: *published }, names: names.clone(), spill: None } }
             }
             Some(Obj::Snap { names }) => Obs::Got { key: key.clone(), dec: Dec::Snap { names: names.clone() } },
             Some(Obj::Plain) => Obs::Got { key: key.clone(), dec: Dec::Record },

@@ -17,6 +17,10 @@ struct Mem {
     outage: Mutex<bool>,
     /// GETs served.
     gets: Mutex<u64>,
+    /// `before_grant` refuses (a same-name table restore, CE-D1).
+    restored: Mutex<bool>,
+    /// Writes (create, put_if, delete_if) that reached the store.
+    writes: Mutex<u64>,
 }
 
 impl Mem {
@@ -36,6 +40,7 @@ impl Mem {
 #[async_trait]
 impl MetaStore for Mem {
     async fn create(&self, key: &str, value: Bytes) -> metastore::Result<MCreated> {
+        *self.writes.lock().unwrap() += 1;
         if let Some(f) = self.faulted(false) {
             return Err(f);
         }
@@ -51,6 +56,7 @@ impl MetaStore for Mem {
         Ok(MCreated::Created(e.to_string()))
     }
     async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> metastore::Result<MCas> {
+        *self.writes.lock().unwrap() += 1;
         if let Some(f) = self.faulted(false) {
             return Err(f);
         }
@@ -67,6 +73,7 @@ impl MetaStore for Mem {
         Ok(MCas::Put(e.to_string()))
     }
     async fn delete_if(&self, key: &str, etag: &str) -> metastore::Result<bool> {
+        *self.writes.lock().unwrap() += 1;
         if let Some(f) = self.faulted(false) {
             return Err(f);
         }
@@ -90,6 +97,12 @@ impl MetaStore for Mem {
     }
     async fn list(&self, prefix: &str) -> metastore::Result<Vec<String>> {
         Ok(self.objs.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+    }
+    async fn before_grant(&self) -> metastore::Result<()> {
+        if *self.restored.lock().unwrap() {
+            return Err(Failure::Refused("table restored under the same name".into()));
+        }
+        Ok(())
     }
     fn backend(&self) -> &'static str {
         "mem"
@@ -180,6 +193,26 @@ async fn an_equal_token_attach_writes_nothing() {
     let s = r.attach("vol", 10).await.unwrap();
     assert_eq!(*m.n.lock().unwrap(), before);
     assert_eq!(s.current().await.0.ver, a.current().await.0.ver);
+}
+
+/// CE-D1: a create against a restored table is refused and nothing is written. Red under `mut_create_ungated`.
+#[tokio::test]
+async fn a_create_on_a_restored_table_is_refused_with_no_write() {
+    let (r, m) = reg();
+    *m.restored.lock().unwrap() = true;
+    assert!(matches!(r.create("vol", 10, Life::Live, b("def0"), b("m0")).await, Err(Error::Store(Failure::Refused(_)))));
+    assert_eq!(*m.writes.lock().unwrap(), 0, "no PutItem reached the store");
+}
+
+/// CE-D1: the wake resolve against a restored table is refused and nothing is written. Red under `mut_resolve_ungated`.
+#[tokio::test]
+async fn a_resolve_on_a_restored_table_is_refused_with_no_write() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    let before = *m.writes.lock().unwrap();
+    *m.restored.lock().unwrap() = true;
+    assert!(matches!(h.resolve(10).await, Err(Error::Store(Failure::Refused(_)))));
+    assert_eq!(*m.writes.lock().unwrap(), before, "no write reached the store");
 }
 
 #[tokio::test]

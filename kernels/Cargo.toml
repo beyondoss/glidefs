@@ -353,6 +353,24 @@ mut_probe_c1mp_duplicate_unprobed = []
 mut_metastore_other_is_rejected = []
 # A create refused while its key reads back absent (S3 409 ConditionalRequestConflict) is reported as already existing: Verus red on `metastore_reply::thm_a_concurrent_delete_is_never_a_refusal`; kernels test `a_create_deleted_concurrently_is_not_already_exists`.
 mut_metastore_deleted_is_exists = []
+# D18: a conditional write drops the incarnation: Verus red on `ddb_meta::thm_a_conditional_write_names_version_and_incarnation`; kernels test `a_conditional_write_names_the_incarnation`.
+mut_ddb_condition_drops_inc = []
+# A missing table read as an absent key: Verus red on `ddb_meta::thm_a_missing_table_is_never_a_reply`; kernels test `a_missing_table_is_ambiguous`.
+mut_ddb_table_missing_is_absent = []
+# The item limit ignores the key's bytes: Verus red on `ddb_meta::thm_a_fitting_value_makes_an_item_within_the_limit`; kernels test `the_limit_counts_the_key`.
+mut_ddb_limit_ignores_key = []
+# The pairing check ignores the TableId (CE-H): Verus red on `ddb_meta::thm_paired_means_this_table_and_this_backend`; kernels test `a_restored_table_is_unpaired`.
+mut_pair_ignores_table_identity = []
+# The pairing check ignores the head backend (CE-I): same theorem; kernels test `an_s3_sentinel_is_unpaired`.
+mut_pair_ignores_backend = []
+# CE-D1: a grant reuses a validation begun before it was asked for: Verus red on `ddb_meta::thm_a_grant_follows_a_validation_begun_after_the_ask`; kernels test `a_grant_needs_a_validation_begun_after_the_ask`.
+mut_gate_reuses_stale_validation = []
+# The DynamoDB probe skips the TTL clause: Verus red on `ddb_meta::thm_a_passing_table_has_no_ttl_and_is_protected`; kernels test `a_table_with_ttl_is_refused`.
+mut_ddb_probe_skips_ttl = []
+# The DynamoDB probe skips deletion protection: same theorem; kernels test `an_unprotected_table_is_refused`.
+mut_ddb_probe_skips_protection = []
+# An m/ 404 is LineageLost without the head re-read (CE-J): Verus red on `ddb_meta::thm_a_missing_spill_is_lost_only_if_the_current_head_names_it`; kernels test `a_moving_head_is_not_lineage_lost`.
+mut_m404_is_lineage_lost = []
 # A matching update that landed (its re-send was rejected) reads as a rejection: Verus red on `store_probe::thm_a_landed_update_whose_response_was_lost_passes`; kernels test `a_landed_matching_update_passes`; glidefs `a_matching_update_that_landed_and_was_resent_passes`.
 mut_probe_landed_match_rejected = []
 # A create-only or stale write the store applied reads as a rejection (a store that applies every write and answers 412 passes): Verus red on `store_probe::thm_an_applied_create_or_stale_write_is_unsupported`; kernels test `a_store_that_applies_a_rejected_write_is_unsupported`; glidefs `a_store_that_applies_every_write_and_answers_412_is_unsupported`.
