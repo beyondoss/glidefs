@@ -273,7 +273,7 @@ async fn merged_stored_bytes(
         &format!("{db_path}/exports/{name}"),
     ));
     let (_vm, stats) =
-        store_ext4_stream(&cs, Cursor::new(ext4), device_size, glidefs::block::block_map::COMPRESSION_BLESS, &glidefs::block::write_cache::compact::test_namer("test"))
+        store_ext4_stream(&cs, Cursor::new(ext4), device_size, glidefs::block::block_map::COMPRESSION_BLESS, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
             .await
             .unwrap();
     stats.bytes_uploaded
