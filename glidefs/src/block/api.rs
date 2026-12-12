@@ -744,6 +744,8 @@ async fn create_or_attach_volume(
         Err(e @ RouterError::LineageLost { .. }) => {
             error_response(StatusCode::GONE, &format!("lineage_lost: {e}"))
         }
+        // 409: restore in place is refused (D29); the caller forks the snapshot to a new name.
+        Err(e @ RouterError::RestoreInPlace(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 404: the volume's manifest is not in the store. Typed, so a client never reads the text of a 500.
         Err(e @ RouterError::ManifestMissing(_)) => {
             error_response(StatusCode::NOT_FOUND, &format!("{MANIFEST_MISSING_PREFIX} {e}"))
