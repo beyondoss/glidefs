@@ -251,6 +251,8 @@ struct GcStats {
     /// Stale `Creating` heads deleted (a failed fork's child whose rollback was lost), and those that could not be read or deleted (retried next pass).
     creating_heads_reaped: usize,
     creating_heads_failed: usize,
+    /// Prefixes the total-wipe guard refused (no head, yet packs or snapshots): nothing in them was judged or deleted, and the run exits non-zero.
+    total_wipe_refused: usize,
 }
 
 impl GcStats {
@@ -259,6 +261,7 @@ impl GcStats {
         self.manifests_scanned += other.manifests_scanned;
         self.creating_heads_reaped += other.creating_heads_reaped;
         self.creating_heads_failed += other.creating_heads_failed;
+        self.total_wipe_refused += other.total_wipe_refused;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
         self.markers_held_unpublished += other.markers_held_unpublished;
@@ -315,6 +318,7 @@ pub async fn run_gc(
     max_deletes: usize,
     state_file: PathBuf,
     abandon_bless: Option<String>,
+    pool_drained: Vec<String>,
 ) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -355,6 +359,15 @@ pub async fn run_gc(
         Some(settings.storage.request_timeout()),
     )?;
     let db_path = path_from_url.to_string();
+    // The head register's store: the daemon's `[metastore]`, opened (and, on DynamoDB, paired) before anything is judged against it.
+    let metastore = crate::metastore::open(
+        &settings.metastore.clone().unwrap_or_default(),
+        &url.parse()?,
+        settings.cloud_provider_env_vars(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )
+    .await?;
 
     if let Some(base) = abandon_bless {
         let removed = abandon_bless_markers(&object_store, &db_path, &base).await?;
@@ -373,6 +386,8 @@ pub async fn run_gc(
         max_deletes,
         dry_run,
         index_delete.as_ref(),
+        Some(&metastore),
+        &pool_drained,
     )
     .await?;
 
@@ -387,6 +402,7 @@ pub async fn run_gc(
     println!("Prefixes scanned:        {}", stats.prefixes_scanned);
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
+    println!("Total-wipe refusals:     {}", stats.total_wipe_refused);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
@@ -425,6 +441,9 @@ pub async fn run_gc(
     println!("Index entries unreadable:{}", stats.index_unreadable);
     println!("Index deletes failed:    {}", stats.index_deletes_failed);
 
+    if stats.total_wipe_refused > 0 {
+        anyhow::bail!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused);
+    }
     Ok(())
 }
 
@@ -448,6 +467,8 @@ async fn gc_orchestrate(
     max_deletes: usize,
     dry_run: bool,
     index_delete: Option<&crate::parse_object_store::S3Delete>,
+    metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
+    pool_drained: &[String],
 ) -> Result<GcStats> {
     let prefixes = discover_s3_prefixes(&**object_store, db_path).await?;
     info!(count = prefixes.len(), "discovered S3 prefixes");
@@ -460,9 +481,11 @@ async fn gc_orchestrate(
             let store = Arc::clone(object_store);
             let budget = Arc::clone(&budget);
             let state_ref = &*state;
+            let meta = metastore.cloned();
+            let drained = prefix.rsplit_once("/exports/").is_some_and(|(_, pool)| pool_drained.iter().any(|d| d == pool));
             async move {
-                let content_store = ContentStore::new(store, prefix);
-                reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run).await
+                let content_store = ContentStore::new(store, prefix).with_metastore(meta);
+                reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run, drained).await
             }
         })
         .buffer_unordered(16)
@@ -473,6 +496,12 @@ async fn gc_orchestrate(
         let (delta, prefix_stats) = result?;
         state.apply_delta(delta);
         stats.merge(prefix_stats);
+    }
+
+    // A refused pool stops every phase of the run that could delete for it: the db-wide layer and snapshot-index sweeps wait for the operator.
+    if stats.total_wipe_refused > 0 {
+        error!(refused = stats.total_wipe_refused, "REFUSED: a pool failed the total-wipe guard: the layer pool and the snapshot index are not swept this run");
+        return Ok(stats);
     }
 
     // Reconcile the shared layer pool (layered OCI bless). Layers live outside
@@ -1088,6 +1117,65 @@ pub(crate) async fn acquire_lease(store: &Arc<dyn object_store::ObjectStore>, ke
     crate::block::lease::acquire_lease(store, key, now_ms, lease_ttl_ms()).await
 }
 
+/// The total-wipe guard of one pool (D24, DESIGN-v5.1 s9.2 "Liveness partner of the total-wipe guard (CE-10b)"; `gc_pass::total_wipe`): the pool's
+/// register lists no head (`HeadRegister::names`, the `h/` listing), yet its prefix holds a pack or a snapshot, and the pool is not drained. An
+/// empty register over such a pool (a mis-scoped `[metastore]`, a pool written before the register moved) would read every pack as unreferenced,
+/// so the pool has no verdict: `Some(stats)` with the refusal counted and logged, and the caller runs no phase of it. A register or a listing that
+/// cannot be read is no verdict either (counted as a refusal). `pool_drained` is the operator's `PoolDrained{pool}` (`--pool-drained`), honoured
+/// only when the register listing is empty (s9.2: "which the step accepts only when h/ is empty in this pass's own listing"): the guard releases
+/// by itself at the pool's first head.
+async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool) -> Option<GcStats> {
+    let base = content_store.base_path();
+    // What the guard reads: the register's listing, then (only if it is empty) whether a pack or a snapshot is listed. Any read that fails is a
+    // refusal (no verdict), never a fall-through to the phases.
+    let read: Result<(usize, usize, usize), String> = async {
+        let heads = content_store.heads().map_err(|e| format!("the head register is unavailable: {e}"))?;
+        let head_count = heads.names().await.map_err(|e| format!("the head register could not be listed: {e}"))?.len();
+        if head_count > 0 {
+            return Ok((head_count, 0, 0));
+        }
+        let chunks = format!("{base}/chunks/");
+        let mut listing = content_store.object_store().list(Some(&ObjectPath::from(chunks.clone())));
+        let mut packs = 0usize;
+        while let Some(item) = listing.next().await {
+            let meta = item.map_err(|e| format!("the pool's packs could not be listed: {e}"))?;
+            if let Some(ChunkKey::Pack(_)) = meta.location.to_string().strip_prefix(&chunks).and_then(classify_chunk_key) {
+                packs = 1;
+                break;
+            }
+        }
+        drop(listing);
+        let snapshots = match content_store.object_store().list(Some(&ObjectPath::from(format!("{base}/snapshots/")))).next().await {
+            None => 0,
+            Some(Ok(_)) => 1,
+            Some(Err(e)) => return Err(format!("the pool's snapshots could not be listed: {e}")),
+        };
+        Ok((head_count, packs, snapshots))
+    }
+    .await;
+    let mut stats = GcStats::default();
+    match read {
+        Err(why) => {
+            error!(prefix = %base, "REFUSED: {why}: no phase of this pool runs");
+            stats.total_wipe_refused += 1;
+            stats.prefixes_scanned += 1;
+            Some(stats)
+        }
+        Ok((heads, packs, snapshots)) => {
+            if !cfg!(feature = "mut_gc_total_wipe_unguarded") && glidefs_kernels::gc_pass::total_wipe(heads, packs, snapshots, pool_drained) {
+                error!(
+                    prefix = %base,
+                    "REFUSED: the head register lists no head, yet this pool holds packs or snapshots: nothing is judged or deleted (wrong [metastore] scope, or a pool written before the register moved; `--pool-drained` releases a drained pool)"
+                );
+                stats.total_wipe_refused += 1;
+                stats.prefixes_scanned += 1;
+                return Some(stats);
+            }
+            None
+        }
+    }
+}
+
 /// Reconcile a single S3 prefix: find and delete orphaned packs.
 ///
 /// Two-pass algorithm with memory independent of snapshot count:
@@ -1109,7 +1197,12 @@ async fn reconcile_prefix(
     grace_period: Duration,
     budget: &AtomicUsize,
     dry_run: bool,
+    pool_drained: bool,
 ) -> Result<(GcStateDelta, GcStats)> {
+    // The guard runs before every phase of the pool (the Creating reaper, the packs, the oci blobs): a refusal stops them all.
+    if let Some(stats) = total_wipe_refusal(content_store, pool_drained).await {
+        return Ok((GcStateDelta::default(), stats));
+    }
     let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run).await?;
     let (blob_delta, blob_stats) = reconcile_oci_blobs(content_store.object_store(), content_store.base_path(), state, grace_period, budget, dry_run).await?;
     delta.merge(blob_delta);
@@ -1980,20 +2073,26 @@ async fn scan_manifests(
 pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, now: DateTime<Utc>) -> (usize, usize) {
     let (mut reaped, mut failed) = (0, 0);
     let Ok(heads) = content_store.heads() else { return (0, 0) };
-    let store = std::sync::Arc::clone(content_store.object_store());
-    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
-    let mut list = store.list(Some(&prefix));
-    while let Some(entry) = list.next().await {
-        let Ok(meta) = entry else { return (reaped, failed + 1) };
-        let age_ms = (now - meta.last_modified).num_milliseconds().max(0) as u64;
-        // Only a head old enough could be reaped: the others are not read.
-        if !gc_liveness::creating_head_reapable(true, age_ms) {
-            continue;
+    let names = match heads.names().await {
+        Ok(n) => n,
+        Err(e) => {
+            warn!(error = %e, "the heads could not be listed to find stale Creating ones: retried next pass");
+            return (reaped, failed + 1);
         }
-        let Some(name) = meta.location.filename().map(str::to_string) else { continue };
+    };
+    // The metadata store keeps no write time (DynamoDB has none), so a head's age is the time since this process first read it `Creating` at this
+    // (inc, ver): never younger than the truth, so a head is reaped late and never early.
+    static FIRST_SEEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<(String, u128, u64), DateTime<Utc>>>> = std::sync::LazyLock::new(Default::default);
+    for name in names {
         match heads.read(&name).await {
-            Ok(Some(r)) if gc_liveness::creating_head_reapable(r.head().life == crate::head::HeadLife::Creating, age_ms) => {
-                match heads.reap_creating(&name, r.head().inc, r.head().ver).await {
+            Ok(Some(r)) if r.head().life == crate::head::HeadLife::Creating => {
+                let (inc, ver) = (r.head().inc, r.head().ver);
+                let first = *FIRST_SEEN.lock().entry((format!("{}/{name}", content_store.base_path()), inc, ver)).or_insert(now);
+                let age_ms = (now - first).num_milliseconds().max(0) as u64;
+                if !gc_liveness::creating_head_reapable(true, age_ms) {
+                    continue;
+                }
+                match heads.reap_creating(&name, inc, ver).await {
                     Ok(true) => {
                         warn!(volume = %name, age_ms, "deleted a stale Creating head (its create died or its rollback was lost)");
                         reaped += 1;
@@ -2016,26 +2115,33 @@ pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, n
 }
 
 /// Every volume's manifest is its head's (`h/{h}/{vol}`, DESIGN-v5.1 s2): each head is a root, and the `chunks/` packs its manifest names are live.
+/// The heads are listed and read through the head register (the daemon's metadata store, S3 Standard or DynamoDB), never from the object store.
 /// `false`: a head could not be listed, read or decoded (the pass is incomplete and keeps every pack).
 async fn scan_heads(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
 ) -> bool {
-    let store = std::sync::Arc::clone(content_store.object_store());
-    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
-    let mut list = store.list(Some(&prefix));
-    while let Some(entry) = list.next().await {
+    let heads = match content_store.heads() {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("the head register is unavailable: {e}");
+            stats.manifest_errors += 1;
+            return false;
+        }
+    };
+    let names = match heads.names().await {
+        Ok(n) => n,
+        Err(e) => {
+            warn!("failed to list heads: {e}");
+            stats.manifest_errors += 1;
+            return false;
+        }
+    };
+    for name in names {
         let outcome: Result<Option<Vec<(u32, PackId)>>> = async {
-            let meta = entry.map_err(|e| anyhow::anyhow!("failed to list heads: {}", e))?;
-            let response = match store.get(&meta.location).await {
-                Ok(r) => r,
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(anyhow::anyhow!("failed to fetch head {}: {}", meta.location, e)),
-            };
-            let bytes = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read head {} bytes: {}", meta.location, e))?;
-            let (_, body) = crate::head::decode(meta.location.as_ref(), &bytes).map_err(|e| anyhow::anyhow!("corrupt head {}: {}", meta.location, e))?;
-            let vm = VolumeManifest::deserialize(&body.manifest).map_err(|e| anyhow::anyhow!("failed to parse the manifest of head {}: {}", meta.location, e))?;
+            let Some(read) = heads.read(&name).await.map_err(|e| anyhow::anyhow!("failed to read head {name}: {e}"))? else { return Ok(None) };
+            let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| anyhow::anyhow!("failed to parse the manifest of head {name}: {e}"))?;
             Ok(Some(vm.chunk_packs()))
         }
         .await;
@@ -2136,6 +2242,15 @@ fn parse_duration(s: &str) -> Result<Duration> {
 // Public API for testing
 // ---------------------------------------------------------------------------
 
+/// The root scan of the heads alone: whether it completed, and how many heads it read.
+#[cfg(test)]
+pub(crate) async fn scan_heads_for_test(content_store: &ContentStore) -> (bool, usize) {
+    let mut packs = HashMap::new();
+    let mut stats = GcStats::default();
+    let complete = scan_heads(content_store, &mut packs, &mut stats).await;
+    (complete, stats.manifests_scanned)
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 #[allow(dead_code)]
 /// Run GC reconciliation on a single content store prefix.
@@ -2147,6 +2262,40 @@ pub async fn reconcile_prefix_for_test(
     max_deletes: usize,
     dry_run: bool,
 ) -> Result<GcTestReport> {
+    // The total-wipe guard refuses a pool that holds packs or snapshots and whose register lists no head: a test that arranges roots as
+    // `manifests/` objects (bases, scratches) gets one empty-manifest head, so the guard is not what it exercises (`reconcile_prefix_bare_for_test` is).
+    let holds_data = {
+        let base = content_store.base_path();
+        let mut any = false;
+        for dir in ["chunks", "snapshots"] {
+            let prefix = ObjectPath::from(format!("{base}/{dir}"));
+            any |= content_store.object_store().list(Some(&prefix)).next().await.is_some();
+        }
+        any
+    };
+    if let (true, Ok(heads)) = (holds_data, content_store.heads()) {
+        if heads.names().await.map(|n| n.is_empty()).unwrap_or(false) {
+            let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
+            heads
+                .create("anchor-head", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into())
+                .await
+                .unwrap();
+        }
+    }
+    reconcile_prefix_bare_for_test(content_store, state, grace_period, max_deletes, dry_run, false).await
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(dead_code)]
+/// `reconcile_prefix_for_test` with the register as it stands (the total-wipe guard sees what production sees).
+pub async fn reconcile_prefix_bare_for_test(
+    content_store: &ContentStore,
+    state: &mut GcState,
+    grace_period: Duration,
+    max_deletes: usize,
+    dry_run: bool,
+    pool_drained: bool,
+) -> Result<GcTestReport> {
     let budget = AtomicUsize::new(max_deletes);
     let (delta, stats) = reconcile_prefix(
         content_store,
@@ -2154,6 +2303,7 @@ pub async fn reconcile_prefix_for_test(
         grace_period,
         &budget,
         dry_run,
+        pool_drained,
     )
     .await?;
     state.apply_delta(delta);
@@ -2190,6 +2340,9 @@ pub struct GcTestReport {
 #[cfg(any(test, feature = "test-utils"))]
 #[allow(dead_code)]
 impl GcTestReport {
+    pub fn total_wipe_refused(&self) -> usize {
+        self.stats.total_wipe_refused
+    }
     pub fn manifests_scanned(&self) -> usize {
         self.stats.manifests_scanned
     }
@@ -2473,7 +2626,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.manifests_scanned(), 1);
+        assert_eq!(report.manifests_scanned(), 2, "the manifest and the anchor head");
         assert_eq!(report.live_packs(), 1, "only pack_a is live");
         assert_eq!(report.known_packs(), 3, "all 3 chunk packs known");
         assert_eq!(report.dead_found(), 2, "pack_b and pack_c are dead");
@@ -2487,6 +2640,179 @@ mod tests {
         assert!(!state
             .dead_packs
             .contains_key(&pack_key(chunk_idx, pack_c)));
+    }
+
+    /// An empty head register over a pool that holds packs (a mis-scoped `[metastore]`, a pool written before the register moved) is refused: no
+    /// verdict, nothing marked or deleted, the refusal counted (and `run_gc` exits non-zero on it). The guard is `gc_pass::total_wipe`. Red under
+    /// `mut_gc_total_wipe_unguarded` (the guard is dropped and the packs, past their grace, are deleted).
+    #[tokio::test]
+    async fn test_gc_refuses_a_pool_with_packs_and_an_empty_head_register() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let written = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let (live, dead): (PackId, PackId) = (0xAAAAAAAAAAAAAAAA, 0xBBBBBBBBBBBBBBBB);
+        for pid in [live, dead] {
+            written.put_chunk_pack(0, pid, vec![0u8; 100]).await.unwrap();
+        }
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.append_pack(0, PackRef::Chunk(live), None);
+        let made = written
+            .heads()
+            .unwrap()
+            .create("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
+            .await
+            .unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
+
+        // The collector's register is a different (empty) one: it reads no head for this pool.
+        let other: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("elsewhere"),
+        ));
+        let blind = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_metastore(Some(other));
+
+        let mut state = new_gc_state_for_test();
+        let old_ts = Utc::now() - chrono::Duration::hours(25);
+        inject_dead_pack_for_test(&mut state, 0, live, old_ts);
+        inject_dead_pack_for_test(&mut state, 0, dead, old_ts);
+        let report = reconcile_prefix_bare_for_test(&blind, &mut state, Duration::from_secs(3600), 100, false, false).await.unwrap();
+        assert_eq!(report.total_wipe_refused(), 1, "the pool is refused");
+        assert_eq!(report.packs_deleted(), 0, "nothing is deleted");
+        for pid in [live, dead] {
+            let key = ObjectPath::from(format!("test/exports/vm1/chunks/{:04}/{:016x}.pack", 0, pid));
+            assert!(s3.head(&key).await.is_ok(), "pack {pid:x} is still stored");
+        }
+
+        // The register that holds the head still collects: the guard refuses only the empty one.
+        let report = reconcile_prefix_bare_for_test(&written, &mut state, Duration::from_secs(3600), 100, false, false).await.unwrap();
+        assert_eq!((report.total_wipe_refused(), report.packs_deleted()), (0, 1), "the dead pack goes under the real register");
+    }
+
+    /// The refusal stops every phase for the pool, and the layer and index sweeps of the run: with an empty register over a pool that holds a pack,
+    /// an unnamed oci blob, an orphan layer and an index entry, a run deletes none of them (`mut_gc_total_wipe_unguarded` is red). `--pool-drained`
+    /// for that pool (its register still empty) is the exit: the same run then reclaims the pack and the blob. A drained pool that has a head is
+    /// not drained (the listing decides): see the next test.
+    #[tokio::test]
+    async fn test_gc_refusal_stops_every_phase_and_pool_drained_releases_it() {
+        use crate::oci::blob_pool::blob_key;
+        use crate::oci::layer_store::{ensure_layer_stored, put_image_descriptor, ImageDescriptor};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let pool = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        pool.put_chunk_pack(0, 0xAAAAAAAAAAAAAAAA, vec![0u8; 100]).await.unwrap();
+        let oci = "test/exports/vm1/oci";
+        s3.put(&ObjectPath::from(blob_key(oci, "orphan")), vec![1u8].into()).await.unwrap();
+        s3.put(&ObjectPath::from(blob_key(oci, "cfg")), vec![1u8].into()).await.unwrap();
+        s3.put(&ObjectPath::from(format!("{oci}/manifests/latest")), br#"{"schemaVersion":2,"config":{"digest":"sha256:cfg","size":1},"layers":[]}"#.to_vec().into())
+            .await
+            .unwrap();
+        let orphan = format!("sha256:{}", "cc".repeat(32));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("f").unwrap();
+        h.set_size(4);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_cksum();
+        b.append(&h, &b"abcd"[..]).unwrap();
+        ensure_layer_stored(&s3, "test", &orphan, std::io::Cursor::new(b.into_inner().unwrap())).await.unwrap();
+        put_image_descriptor(&s3, "test", "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "sha256:c".into(), layers: vec![], layer_sizes: vec![] })
+            .await
+            .unwrap();
+        s3.put(&ObjectPath::from("test/index/snapshots/vm9@1.json"), vec![1u8].into()).await.unwrap();
+        let before = all_keys(&s3).await;
+
+        let empty: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("register"),
+        ));
+        let mut state = GcState::default();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&empty), &[]).await.unwrap();
+        assert_eq!(stats.total_wipe_refused, 1);
+        assert_eq!(
+            (stats.packs_deleted, stats.oci_blobs_deleted, stats.layers_deleted, stats.index_entries_checked, stats.creating_heads_reaped),
+            (0, 0, 0, 0, 0),
+            "no phase deleted or swept anything"
+        );
+        assert_eq!(all_keys(&s3).await, before, "the store is untouched");
+
+        // A pool named drained, whose register is empty: released.
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&empty), &["vm1".to_string()]).await.unwrap();
+        assert_eq!(stats.total_wipe_refused, 0);
+        assert_eq!((stats.packs_deleted, stats.oci_blobs_deleted), (1, 1), "the drained pool's pack and unnamed blob are reclaimed");
+    }
+
+    /// A register that cannot be listed is a refusal, not a fall-through: no layer or index sweep, and the refusal is counted (`run_gc` exits non-zero
+    /// on it). Red under no mutant of its own: the early return is what is asserted.
+    #[tokio::test]
+    async fn test_gc_refuses_a_pool_whose_register_cannot_be_listed() {
+        struct Down;
+        #[async_trait::async_trait]
+        impl crate::metastore::MetaStore for Down {
+            async fn create(&self, _: &str, _: bytes::Bytes) -> crate::metastore::Result<crate::metastore::Created> {
+                Err(crate::metastore::Failure::Ambiguous("down".into()))
+            }
+            async fn put_if(&self, _: &str, _: &str, _: bytes::Bytes) -> crate::metastore::Result<crate::metastore::Cas> {
+                Err(crate::metastore::Failure::Ambiguous("down".into()))
+            }
+            async fn delete_if(&self, _: &str, _: &str) -> crate::metastore::Result<bool> {
+                Err(crate::metastore::Failure::Ambiguous("down".into()))
+            }
+            async fn get(&self, _: &str) -> crate::metastore::Result<Option<crate::metastore::Versioned>> {
+                Err(crate::metastore::Failure::Ambiguous("down".into()))
+            }
+            async fn list(&self, _: &str) -> crate::metastore::Result<Vec<String>> {
+                Err(crate::metastore::Failure::Ambiguous("down".into()))
+            }
+            fn backend(&self) -> &'static str {
+                "down"
+            }
+            fn max_value_bytes(&self) -> usize {
+                1024
+            }
+        }
+        use crate::oci::layer_store::{ensure_layer_stored, put_image_descriptor, ImageDescriptor};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        ContentStore::new(Arc::clone(&s3), "test/exports/vm1").put_chunk_pack(0, 0xAAAAAAAAAAAAAAAA, vec![0u8; 100]).await.unwrap();
+        let orphan = format!("sha256:{}", "cc".repeat(32));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("f").unwrap();
+        h.set_size(4);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_cksum();
+        b.append(&h, &b"abcd"[..]).unwrap();
+        ensure_layer_stored(&s3, "test", &orphan, std::io::Cursor::new(b.into_inner().unwrap())).await.unwrap();
+        put_image_descriptor(&s3, "test", "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "sha256:c".into(), layers: vec![], layer_sizes: vec![] })
+            .await
+            .unwrap();
+        s3.put(&ObjectPath::from("test/index/snapshots/vm9@1.json"), vec![1u8].into()).await.unwrap();
+        let down: Arc<dyn crate::metastore::MetaStore> = Arc::new(Down);
+        let mut state = GcState::default();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&down), &[]).await.unwrap();
+        assert_eq!(stats.total_wipe_refused, 1, "counted as a refusal (run_gc bails on it: non-zero exit)");
+        assert_eq!((stats.packs_deleted, stats.layers_deleted, stats.index_entries_checked), (0, 0, 0), "no phase ran");
+    }
+
+    /// `PoolDrained` is accepted only while the register listing is empty: a pool that has a head is judged by its roots whatever is named
+    /// drained (the pack the head names stays).
+    #[tokio::test]
+    async fn test_gc_pool_drained_is_ignored_while_the_register_lists_a_head() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let live: PackId = 0xAAAAAAAAAAAAAAAA;
+        cs.put_chunk_pack(0, live, vec![0u8; 100]).await.unwrap();
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.append_pack(0, PackRef::Chunk(live), None);
+        cs.heads()
+            .unwrap()
+            .create("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
+            .await
+            .unwrap();
+        let mut state = GcState::default();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, None, &["vm1".to_string()]).await.unwrap();
+        assert_eq!((stats.total_wipe_refused, stats.packs_deleted, stats.live_packs), (0, 0, 1));
     }
 
     /// A disk forked from a snapshot disk keeps every pack it names after the snapshot disk is deleted and the collector runs
@@ -4296,7 +4622,13 @@ mod tests {
     #[tokio::test]
     async fn test_a_lease_a_pass_took_is_left_to_expire() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        // The register is the daemon's metadata store, outside the pool's prefix (production), so the prefix holds only what the object store does.
+        let register: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("register"),
+        ));
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_metastore(Some(register));
         cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1))
             .await
             .unwrap();
@@ -4316,7 +4648,8 @@ mod tests {
             (0, 1),
             "its own live lease is counted, not deleted, at grace 0"
         );
-        assert_eq!(all_keys(&s3).await, ["test/exports/vm1/gc.lease"]);
+        let pool: Vec<String> = all_keys(&s3).await.into_iter().filter(|k| k.starts_with("test/")).collect();
+        assert_eq!(pool, ["test/exports/vm1/gc.lease"], "the pool's prefix holds the lease alone (the head is in the register)");
     }
 
     /// Review B1 and B2 with two collectors: A takes the lease; B takes it after (moving it) and the lease is then deleted (the reaper's
@@ -4533,7 +4866,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.manifests_scanned(), 2);
+        assert_eq!(report.manifests_scanned(), 3, "two manifests and the anchor head");
         assert_eq!(report.live_packs(), 4);
         assert_eq!(report.dead_found(), 0);
         assert_eq!(report.packs_deleted(), 0);
@@ -4553,7 +4886,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report2.manifests_scanned(), 1, "only base manifest");
+        assert_eq!(report2.manifests_scanned(), 2, "only base manifest and the anchor head");
         assert_eq!(report2.live_packs(), 3, "A, B, C still live");
         assert_eq!(report2.dead_found(), 1, "only pack_d is dead");
         assert_eq!(report2.packs_deleted(), 1, "pack_d deleted");
@@ -4662,7 +4995,9 @@ mod tests {
                 .await
                 .unwrap();
             let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-            cs.put_manifest("vm", vm.serialize().unwrap(), None)
+            cs.heads()
+                .unwrap()
+                .create("vm", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
                 .await
                 .unwrap();
         }
@@ -4676,6 +5011,8 @@ mod tests {
             2,              // global budget across all 3 prefixes
             false,
             None,
+            None,
+            &[],
         )
         .await
         .unwrap();

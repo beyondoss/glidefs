@@ -263,6 +263,13 @@ pub struct Gc {
     pub a_gens: Vec<Vec<Vec<u8>>>,
 }
 
+/// The total-wipe guard (D24): no head listed, yet packs or snapshots, and the pool not drained. A pass over such a pool has no verdict: an empty head
+/// register (a mis-scoped store, a pool written before the register moved) would otherwise read every pack as unreferenced.
+pub fn total_wipe(heads: usize, packs: usize, snapshots: usize, pool_drained: bool) -> (r: bool)
+    ensures r == (heads == 0 && (packs > 0 || snapshots > 0) && !pool_drained),
+{
+    heads == 0 && (packs > 0 || snapshots > 0) && !pool_drained
+}
 
 /// `gc.pass`.
 fn l_gcpass() -> (r: Vec<u8>) {
@@ -1501,7 +1508,7 @@ impl Gc {
         ensures final(self).wf(), final(self).licensed(&n),
     {
         // Total-wipe guard (D24): no head listed, yet packs or snapshots.
-        if self.head_keys.len() == 0 && (self.cands.len() > 0 || self.s_listed > 0) && !self.pool_drained {
+        if total_wipe(self.head_keys.len(), self.cands.len(), self.s_listed, self.pool_drained) {
             return self.no_verdict(Reason::TotalWipe);
         }
         self.decide_packs();
