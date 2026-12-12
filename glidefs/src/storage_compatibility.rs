@@ -109,7 +109,8 @@ async fn check_once(
 
     let mp_path = multipart_path(&test_path);
     let (outcome, at) = run_probes(object_store, cond_delete, multipart, &test_path, &mp_path, initial.e_tag).await;
-    for path in [&test_path, &mp_path] {
+    // the multipart probe's object exists only for a store with multipart packs
+    for path in std::iter::once(&test_path).chain(multipart.is_some().then_some(&mp_path)) {
         if let Err(e) = crate::failloud::gone(object_store.delete(path).await) {
             leak(path.as_ref(), &e);
         }
