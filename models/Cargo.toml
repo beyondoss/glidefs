@@ -1,0 +1,14 @@
+[package]
+name = "glidefs-models"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Stateright models of GlideFS's storage protocols. Every decision is a call into glidefs-kernels, never a copy."
+publish = false
+
+[dependencies]
+glidefs-kernels = { path = "../kernels" }
+stateright = "0.31.0"
+
+[lints]
+workspace = true
