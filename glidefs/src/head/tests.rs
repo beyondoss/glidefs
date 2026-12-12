@@ -172,6 +172,67 @@ async fn create_attach_and_commit_chain_published() {
     assert_eq!((read.body.manifest, read.body.def), (b("m2"), b("def0")));
 }
 
+/// T7.2: a commit of the manifest the head already stores, under the token it holds, writes nothing and answers the handle's own version. Red under
+/// nothing here (`a_detach_after_a_write_lands_it` and `a_cut_commit_is_never_elided` are the mutants' tests); this one pins the saving.
+#[tokio::test]
+async fn a_commit_that_changes_nothing_writes_nothing() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    let c1 = h.commit(commit("m1", 10)).await.unwrap();
+    let before = *m.writes.lock().unwrap();
+    let again = h.commit(commit("m1", 10)).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), before, "the same manifest under the same token is not written");
+    assert_eq!((again.published, again.ver, again.tok), (c1.published, c1.ver, c1.tok), "it answers the version the handle holds");
+    // The creating manifest counts too: a volume that never wrote anything commits nothing.
+    let (r2, m2) = reg();
+    let h2 = created(&r2, "idle", 10).await;
+    let w = *m2.writes.lock().unwrap();
+    assert_eq!(h2.commit(commit("m0", 10)).await.unwrap().published, 0);
+    assert_eq!(*m2.writes.lock().unwrap(), w);
+}
+
+/// T7.2: the elision never hides a write. A manifest that moved since the head's own version is committed (a detach after a write lands it), and the
+/// next unchanged commit is then the elided one. Red under `mut_commit_elided_when_manifest_moved`.
+#[tokio::test]
+async fn a_detach_after_a_write_lands_it() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    let c = h.commit(commit("m1", 10)).await.unwrap();
+    assert_eq!(c.published, 1, "a changed manifest is a commit");
+    assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, b("m1"), "the store holds what the writer committed");
+    let w = *m.writes.lock().unwrap();
+    h.commit(commit("m1", 10)).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), w, "and the repeat is not");
+    h.commit(commit("m2", 10)).await.unwrap();
+    assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, b("m2"));
+}
+
+/// T7.2, CE-11: a cut owns its commit even when the manifest did not move. Red under `mut_cut_commit_elided`.
+#[tokio::test]
+async fn a_cut_commit_is_never_elided() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    h.commit(commit("m1", 10)).await.unwrap();
+    let w = *m.writes.lock().unwrap();
+    let c = h.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), w + 1, "a cut commits");
+    assert_eq!(c.published, 2);
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().cut_hw, 2, "its own slot is its cut high-water");
+}
+
+/// T7.2: only an unchanged token is elided. A lower held token is the refusal the writer must hear; a higher one is a write (it moves the token).
+#[tokio::test]
+async fn a_commit_under_another_token_is_not_elided() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    h.commit(commit("m1", 10)).await.unwrap();
+    assert!(matches!(h.commit(commit("m1", 9)).await, Err(Error::Refused(Refusal::Fenced))), "a lower token is refused, never answered from the handle");
+    let w = *m.writes.lock().unwrap();
+    let c = h.commit(commit("m1", 11)).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), w + 1, "a higher token is written");
+    assert_eq!(c.tok, 11);
+}
+
 #[tokio::test]
 async fn a_higher_attach_seizes_and_fences_the_old_holder() {
     let (r, _) = reg();

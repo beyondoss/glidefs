@@ -2410,6 +2410,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
+        // A DIRTY writer owes its blocks, so its drain must hear that it was fenced (a clean one owes nothing and is answered 200:
+        // `test_clean_drain_of_superseded_export_is_ok_and_writes_nothing`, T7.2).
+        node_a.get_handler("vol1").await.unwrap().write(0, &[0xEE; 4096], false).await.unwrap();
 
         // Node B (the new owner) takes the volume at generation 6.
         let temp_b = TempDir::new().unwrap();
@@ -2440,20 +2443,45 @@ mod tests {
             );
         }
 
-        // The retained delete drops the export without looping on the drain.
-        let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            request(&node_a, Method::DELETE, "/api/exports/vol1", None),
-        )
-        .await
-        .expect("a superseded export must be released promptly, not retried");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
+        // (A dirty fenced export is not released by the retained delete: it owes its blocks, `detach_kernel::remaining_after_drain(Fenced, dirty, ..)`.
+        // The release of a CLEAN one is `test_clean_drain_of_superseded_export_is_ok_and_writes_nothing`.)
 
         // The old owner never wrote: the new owner's manifest is byte-identical
         // and it still serves the volume.
         let owner_after = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
         assert_eq!(owner_after, owner_before);
+        let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
+    }
+
+    /// T7.2 (L6): a CLEAN superseded export owes nothing, so its drain commits nothing and cannot learn it was fenced: 200, twice, writing nothing
+    /// (the new owner's head is byte-identical), and the retained delete releases it. The next attach on that node meets the fence (409).
+    #[tokio::test]
+    async fn test_clean_drain_of_superseded_export_is_ok_and_writes_nothing() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let cs = crate::block::content_store::ContentStore::new(Arc::clone(&shared), "test/exports/vol1");
+        let owner_before = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
+
+        for _ in 0..2 {
+            let resp = request(&node_a, Method::POST, "/api/exports/vol1/drain", None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "a clean drain owes nothing and writes nothing");
+        }
+        let resp = request(&node_a, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
+        assert_eq!(cs.heads().unwrap().read("vol1").await.unwrap().unwrap(), owner_before, "the old owner never wrote");
+
+        // The next attach on the old owner's node meets the fence.
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "the attach is fenced");
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
     }
@@ -4611,26 +4639,26 @@ mod tests {
     const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
 
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
-    /// Measured on layout-v51 e538b334 (n = 1: the in-memory store is deterministic). Against T-COUNTS "today": a clean detach is 7 PUTs here (drain 1, tag
-    /// 2, retaining delete 4: the four head writes of T7.1 are the delete's), create from a base is R4 H1 W3 (the head twice and `export.json`), and the
-    /// held purge is R2 H1 W1 L2 D5. The cold node reads the same objects as the warm one: this store has no latency to hide a cache behind, so a cache
-    /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
-    /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
+    /// Measured on layout-v51 e538b334 + T7 (n = 1: the in-memory store is deterministic). A clean detach was 7 PUTs (drain 1, tag 2, retaining delete 4:
+    /// the four head writes of T7.1 are the delete's, plus the drain's and the tag's); it is now 1 PUT, the tag's image-index entry (T7.5: the entry goes with
+    /// T4.4). The rest is unchanged from e538b334: create from a base is R4 H1 W3 (the head twice and `export.json`), the held purge R2 H1 W1 L2 D5. The cold node
+    /// reads the same objects as the warm one: this store has no latency to hide a cache behind, so a cache change (T5) moves a COUNT only where a request
+    /// disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
-        ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("detach clean: drain", (0, 0, 0, 0, 0)),
+        ("detach clean: tag", (1, 0, 1, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 5)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
-        ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("detach clean: drain", (0, 0, 0, 0, 0)),
+        ("detach clean: tag", (1, 0, 1, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 5)),
     ];

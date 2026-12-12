@@ -358,6 +358,16 @@ pub open spec fn step_owned_spec(pred: Head, ev: OwnedEvent) -> Result<Checked, 
     }
 }
 
+/// T7.2: must a commit be WRITTEN? False iff it is not a cut, the manifest it would write is the one `pred` (this writer's own version) already stores, and
+/// the sync would stamp the token `pred` already holds (`fence_kernel::sync_spec(pred.tok, held) == Some(pred.tok)`: `held == pred.tok`; a lower held token
+/// is a refusal the writer must hear, a higher one moves the token). Then the write would change nothing but `ver` and `published`
+/// ([`thm_an_elided_commit_changes_nothing_but_counters`]); a cut always commits (CE-11, `mut_cut_commit_elided`).
+pub open spec fn commit_needed_spec(pred: Head, manifest_cid: u128, cut: bool, held: u128) -> bool {
+    (cut && !cfg!(feature = "mut_cut_commit_elided"))
+        || (pred.manifest != Manifest::Inline(manifest_cid) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
+        || fence_kernel::sync_spec(pred.tok as int, held as int) != Some(pred.tok as int)
+}
+
 /// One write on any read: seize, claim, resize, promote. None owns the manifest or `published`.
 pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, Refusal> {
     match gate_spec(pred, ev_inc_f(ev)) {
@@ -826,6 +836,17 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
             cond: pred.ver,
         })
     }
+}
+
+/// T7.2: whether a commit must be written (`commit_needed_spec`). `HeadHandle::commit` writes nothing and answers the handle's own version when this is false.
+pub fn commit_needed(v_own: &Owned, manifest_cid: u128, cut: bool, held: u128) -> (r: bool)
+    ensures
+        r == commit_needed_spec(ow_head(*v_own), manifest_cid, cut, held),
+{
+    let h = v_own.head();
+    (cut && !cfg!(feature = "mut_cut_commit_elided"))
+        || (!manifest_eq(&h.manifest, &Manifest::Inline(manifest_cid)) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
+        || held != h.tok
 }
 
 fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>)
@@ -1305,6 +1326,24 @@ pub proof fn thm_every_cut_has_its_own_commit(pred: Head, ev: OwnedEvent)
         made_o(pred, ev).published == pred.published + 1,
         made_o(pred, ev).published >= 1,
         made_o(pred, ev).cut_hw >= made_o(pred, ev).published,
+{
+}
+
+/// T7.2, why eliding is safe: a commit that is not needed is no cut, and the commit the kernel would admit changes no field of the head but `ver` and
+/// `published`: the same manifest (so every block the manifest names is already named by `V_own`, the premise of eviction), the same token, definition,
+/// `cut_hw`, `indexed` and life.
+pub proof fn thm_an_elided_commit_changes_nothing_but_counters(pred: Head, held: u128, manifest_cid: u128, stored: bool, cut: bool, keys: Seq<PackKey>)
+    requires
+        !commit_needed_spec(pred, manifest_cid, cut, held),
+        commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys) is Ok,
+    ensures
+        !cut,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).manifest == pred.manifest,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).tok == pred.tok,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).def == pred.def,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).cut_hw == pred.cut_hw,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).indexed == pred.indexed,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).life == pred.life,
 {
 }
 
