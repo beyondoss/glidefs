@@ -1,0 +1,5 @@
+error[E0599]: no function or associated item named `from_attach` found for struct `glidefs_kernels::head_kernel::Owned` in the current scope
+ --> tests/ui/forge_owned_from_a_read.rs:5:12
+  |
+5 |     Owned::from_attach(f)
+  |            ^^^^^^^^^^^ function or associated item not found in `glidefs_kernels::head_kernel::Owned`

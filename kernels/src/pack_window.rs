@@ -28,8 +28,8 @@
 //! `put_create` puts the head before any `p/` or `m/` key of the incarnation. K1 states `may_name`/`pending` over its own types; the wiring lane
 //! makes one of the two the definition and the other a call (tracked in the same row).
 //!
-//! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_higher_tok_reads_dead` (a key above the head's token is not pending),
-//! `mut_pending_ignores_inc` (a head of another incarnation still holds the key), `mut_delete_pending` (dead ignores pending),
+//! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_pw_higher_tok_reads_dead` (a key above the head's token is not pending),
+//! `mut_pw_pending_ignores_inc` (a head of another incarnation still holds the key), `mut_delete_pending` (dead ignores pending),
 //! `mut_absent_head_reads_pending` (no head keeps every key forever: the liveness partner), `mut_pending_gt` (the slot at `published` is released:
 //! `thm_the_slot_at_published_is_pending`), `mut_may_name_any_tok` (a holder above the head's token names too:
 //! `thm_may_name_is_the_next_slot_of_the_held_token`).
@@ -78,7 +78,7 @@ pub open spec fn held_is_head_tok(held: int, head_tok: int) -> bool {
 }
 
 /// `pending(P, H)`: the writer of `P`'s volume may still name `P`.
-#[cfg(not(any(feature = "mut_higher_tok_reads_dead", feature = "mut_pending_ignores_inc", feature = "mut_absent_head_reads_pending")))]
+#[cfg(not(any(feature = "mut_pw_higher_tok_reads_dead", feature = "mut_pw_pending_ignores_inc", feature = "mut_absent_head_reads_pending")))]
 pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     match h {
         None => false,
@@ -86,8 +86,8 @@ pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     }
 }
 
-/// Mutation `mut_higher_tok_reads_dead`: a key above the head's token is not pending (its holder's head may be behind a restore).
-#[cfg(feature = "mut_higher_tok_reads_dead")]
+/// Mutation `mut_pw_higher_tok_reads_dead`: a key above the head's token is not pending (its holder's head may be behind a restore).
+#[cfg(feature = "mut_pw_higher_tok_reads_dead")]
 pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     match h {
         None => false,
@@ -95,8 +95,8 @@ pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     }
 }
 
-/// Mutation `mut_pending_ignores_inc`: a head of another incarnation still holds the key.
-#[cfg(feature = "mut_pending_ignores_inc")]
+/// Mutation `mut_pw_pending_ignores_inc`: a head of another incarnation still holds the key.
+#[cfg(feature = "mut_pw_pending_ignores_inc")]
 pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     match h {
         None => false,
@@ -424,11 +424,11 @@ pub fn pending_exec(k: PackX, h: Option<HeadX>) -> (r: bool)
             if !crate::purge_gate::slices_eq(k.vol, h.vol) {
                 return true;
             }
-            #[cfg(not(feature = "mut_pending_ignores_inc"))]
+            #[cfg(not(feature = "mut_pw_pending_ignores_inc"))]
             if h.inc != k.inc {
                 return false;
             }
-            #[cfg(not(feature = "mut_higher_tok_reads_dead"))]
+            #[cfg(not(feature = "mut_pw_higher_tok_reads_dead"))]
             if k.tok > h.tok {
                 return true;
             }

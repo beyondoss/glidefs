@@ -22,3 +22,9 @@ fn = "key_grammar::parse"
 tracker = "gfs-key-grammar-wiring"
 wired_by = "G3 key grammar wiring lane"
 since = "2026-12-11"
+
+[[ahead]]
+fn = "head_kernel"
+tracker = "gfs-head-register-wiring"
+wired_by = "#236"
+since = "2026-12-12"

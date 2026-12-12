@@ -14,7 +14,7 @@ use tracing::{debug, instrument, warn};
 
 use glidefs_kernels::attempts::{next_try, Next, Site};
 use glidefs_kernels::marker_release;
-use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
+use glidefs_kernels::gc_liveness::{head_verdict, upload_verdict, HeadVerdict, Slot, UploadVerdict};
 use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
 use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
 use super::volume_manifest::VolumeManifest;
@@ -60,6 +60,11 @@ pub enum ContentStoreError {
 
     #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
     PackClaimed { chunk_idx: u32, pack_id: u64 },
+
+    /// The pack was gone at the HEAD after its claims listing, every time it was uploaded (`gc_liveness::head_verdict`): a collector deleted it
+    /// each time. Nothing names it; the marker is removed.
+    #[error("pack {chunk_idx:04}/{pack_id:016x} was deleted by a collector after each of its uploads: retry the flush")]
+    PackMissing { chunk_idx: u32, pack_id: u64 },
 
     /// A claim already stands under the collector's token (two passes hold one token): nothing was written or deleted at the key.
     #[error("pack {chunk_idx:04}/{pack_id:016x} already has a claim under token {token}: two collector passes hold one token")]
@@ -368,6 +373,22 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
     }
 }
 
+impl ContentStoreError {
+    /// How a refused manifest publish failed (`manifest_publish::Failure`), or `None` for any other error (a transient store error: retry). The
+    /// one mapping the ending (`ending_of`) and the fence latch (`latches_fence`) both read.
+    pub fn publish_failure(&self) -> Option<glidefs_kernels::manifest_publish::Failure> {
+        use glidefs_kernels::manifest_publish::Failure;
+        match self {
+            ContentStoreError::ManifestFenced { .. } => Some(Failure::Fenced),
+            ContentStoreError::ManifestGone(_) => Some(Failure::Gone),
+            ContentStoreError::PreconditionFailed(_) => Some(Failure::Conflict),
+            ContentStoreError::ManifestUnversioned(_) => Some(Failure::Unversioned),
+            ContentStoreError::ManifestRaced(_) => Some(Failure::Raced),
+            _ => None,
+        }
+    }
+}
+
 impl From<object_store::Error> for ContentStoreError {
     fn from(e: object_store::Error) -> Self {
         match e {
@@ -426,6 +447,42 @@ static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Total failed take-back DELETEs since start.
 pub fn take_backs_failed() -> u64 {
     TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The refusal a conditional manifest PUT got, from the store's HTTP status. `object_store` reports a 412 as `Precondition`, and on a create-only
+/// PUT re-wraps that 412 (or a 304) as `AlreadyExists` with the `Precondition` / `NotModified` as its source (`aws/mod.rs`, `PutMode::Create`):
+/// both are `KeyExisted`. An `AlreadyExists` whose source is anything else is the 409 (`client/retry.rs`: `StatusCode::CONFLICT`).
+fn refusal_of(e: &object_store::Error) -> glidefs_kernels::manifest_publish::Refusal {
+    use glidefs_kernels::manifest_publish::Refusal;
+    match e {
+        object_store::Error::Precondition { .. } => Refusal::KeyExisted,
+        object_store::Error::AlreadyExists { source, .. }
+            if matches!(
+                source.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. })
+            ) =>
+        {
+            Refusal::KeyExisted
+        }
+        _ => Refusal::CreateConflict,
+    }
+}
+
+/// Publishes abandoned because the manifest key was deleted under them (a purge or fork rollback), by refusal: index 0 = 412, 1 = 409
+/// (`glidefs_manifest_publish_abandoned_total{cause}`).
+static PUBLISH_DELETE_RACE: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Publishes that lost every rebase attempt (`glidefs_manifest_publish_raced_total`): terminal (`Failure::Raced` is `Halt`).
+static MANIFEST_RACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total abandoned publishes since start: `(412, 409)`.
+pub fn publish_delete_race() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PUBLISH_DELETE_RACE[0].load(Relaxed), PUBLISH_DELETE_RACE[1].load(Relaxed))
+}
+
+/// Total rebase-exhausted publishes since start.
+pub fn manifest_raced() -> u64 {
+    MANIFEST_RACED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
@@ -515,7 +572,7 @@ impl ContentStore {
         seen: &ManifestSeen,
         held_token: u128,
     ) -> Result<ManifestSeen, ContentStoreError> {
-        use glidefs_kernels::manifest_publish::{Landing, Mode, Resolution, on_ambiguous, on_conflict, publish_mode};
+        use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
@@ -568,10 +625,24 @@ impl ContentStore {
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
+                                MANIFEST_RACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 return Err(ContentStoreError::ManifestRaced(name.to_string()));
                             }
                         }
-                        Resolution::Gone => return Err(ContentStoreError::ManifestGone(name.to_string())),
+                        Resolution::Gone => {
+                            // An absent re-read after a refusal is a DELETE that won (the S3 conditional-writes documentation: a create-only 409 means a
+                            // concurrent DELETE succeeded first): a purge or a fork rollback. The writer is abandoned, never retried, because a retry
+                            // would re-create a purged volume. Counted by cause.
+                            let refusal = refusal_of(&e);
+                            return match absent_after_refusal(refusal) {
+                                AbsentVerdict::Purged => {
+                                    PUBLISH_DELETE_RACE[refusal as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    warn!(name, ?refusal, "manifest publish abandoned: the key was deleted under it (a purge or a rollback)");
+                                    Err(ContentStoreError::ManifestGone(name.to_string()))
+                                }
+                                AbsentVerdict::Retry => continue,
+                            };
+                        }
                         Resolution::Fenced => {
                             let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
                             return Err(ContentStoreError::ManifestFenced {
@@ -1622,23 +1693,52 @@ impl ContentStore {
             // The marker goes down BEFORE the first byte of the pack: from here until the manifest naming the pack is published, no
             // collector deletes it (`gc_liveness`). Whatever happens next, a failed upload removes it.
             let marker = self.put_marker(chunk_idx, id, owner).await?;
-            let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
-                Ok(entries) => entries,
-                Err(e) => {
-                    self.release_marker(marker).await;
-                    return Err(e);
+            // A collector that claimed the key before the marker was down may delete the pack and drop its claim between our upload and the
+            // claims listing below; the listing then reads free. So after a free listing the pack is looked at once more
+            // (`gc_liveness::head_verdict`): present, it is safe (a claim made after the listing lists our marker); gone, it is uploaded again.
+            let mut absent = 0u32;
+            let (entries, verdict) = loop {
+                let entries = match self.upload_pack(&blocks, chunk_size, &path).await {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        self.release_marker(marker).await;
+                        return Err(e);
+                    }
+                };
+                // The marker is down and the pack is stored: the claims on the key tell whether a collector may delete it
+                // (`gc_liveness::upload_verdict`: a claim made after this listing lists our marker and leaves the pack).
+                let claim = match self.claims_standing(chunk_idx, id).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.release_marker(marker).await;
+                        return Err(e);
+                    }
+                };
+                let verdict = upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS);
+                if verdict != UploadVerdict::Proceed {
+                    break (entries, verdict);
+                }
+                let present = match self.pack_present(&path).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.release_marker(marker).await;
+                        return Err(e);
+                    }
+                };
+                absent += u32::from(!present);
+                match head_verdict(present, absent) {
+                    HeadVerdict::Commit => break (entries, verdict),
+                    HeadVerdict::Reupload => {
+                        warn!(chunk_idx, pack_id = id, absent, "pack deleted between its upload and its claims listing: uploading again");
+                    }
+                    HeadVerdict::GiveUp => {
+                        warn!(chunk_idx, pack_id = id, absent, "pack deleted after every upload: giving up");
+                        self.release_marker(marker).await;
+                        return Err(ContentStoreError::PackMissing { chunk_idx, pack_id: id });
+                    }
                 }
             };
-            // The marker is down and the pack is stored: the claims on the key tell whether a collector may delete it
-            // (`gc_liveness::upload_verdict`: a claim made after this listing lists our marker and leaves the pack).
-            let claim = match self.claims_standing(chunk_idx, id).await {
-                Ok(c) => c,
-                Err(e) => {
-                    self.release_marker(marker).await;
-                    return Err(e);
-                }
-            };
-            match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {
+            match verdict {
                 UploadVerdict::Proceed => {
                     self.pending_markers.lock().push((marker, chunk_idx, id));
                     return Ok((id, entries));
@@ -1653,6 +1753,17 @@ impl ContentStore {
                     return Err(ContentStoreError::PackClaimed { chunk_idx, pack_id: id });
                 }
             }
+        }
+    }
+
+    /// Whether the pack is stored: a HEAD. An answer that is not a 404 is an error, never "absent".
+    async fn pack_present(&self, path: &ObjectPath) -> Result<bool, ContentStoreError> {
+        let r = self.object_store.head(path).await;
+        self.record_s3_result(&r);
+        match r {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -2241,6 +2352,19 @@ mod tests {
         assert!(matches!(err, ContentStoreError::ManifestRaced(_)), "{err:?}");
         assert_eq!(store.updates.load(Ordering::SeqCst), glidefs_kernels::attempts::bound(Site::ManifestRebase), "PUTs before it gave up");
         assert_eq!(store.updates.load(Ordering::SeqCst), 3, "the bound the loop had as a literal");
+    }
+
+    /// The metric's `cause` is the store's real refusal: a create-only 412 (re-wrapped by `object_store` as `AlreadyExists` over a `Precondition`) is
+    /// 412 like an If-Match 412; only an `AlreadyExists` with no such source is the 409.
+    #[test]
+    fn a_refusal_is_classified_by_its_status() {
+        use glidefs_kernels::manifest_publish::Refusal;
+        let pre = || object_store::Error::Precondition { path: "m".into(), source: "412".into() };
+        let wrapped = |inner: object_store::Error| object_store::Error::AlreadyExists { path: "m".into(), source: Box::new(inner) };
+        assert_eq!(refusal_of(&pre()), Refusal::KeyExisted);
+        assert_eq!(refusal_of(&wrapped(pre())), Refusal::KeyExisted, "a create-only 412");
+        assert_eq!(refusal_of(&wrapped(object_store::Error::NotModified { path: "m".into(), source: "304".into() })), Refusal::KeyExisted);
+        assert_eq!(refusal_of(&object_store::Error::AlreadyExists { path: "m".into(), source: "409".into() }), Refusal::CreateConflict);
     }
 
     /// `marker_release`: a publish deletes only the markers of packs its manifest names, and a marker whose delete the store did not confirm
@@ -3380,5 +3504,104 @@ mod tests {
         assert_eq!(markers(&fault).await, 0, "the owed marker is gone after the next publish: nothing is left to pin the pack");
         assert_eq!(store.stranded_marker_count(), 0);
         assert_eq!(owed_markers(), 0, "and the gauge drains with it");
+    }
+
+    /// A store that runs a collector's delete the instant after a pack's PUT lands: the pack is deleted and the collector's claim (made before
+    /// the writer's marker) dropped, so the writer's claims listing, which comes next, reads free.
+    struct CollectorBetweenPutAndList {
+        inner: InMemory,
+        /// How many pack PUTs are followed by the collector's delete.
+        deletes: std::sync::atomic::AtomicU32,
+        /// The collector's claim, dropped with the first delete.
+        claim: parking_lot::Mutex<Option<ObjectPath>>,
+    }
+
+    impl std::fmt::Display for CollectorBetweenPutAndList {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CollectorBetweenPutAndList")
+        }
+    }
+
+    impl std::fmt::Debug for CollectorBetweenPutAndList {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CollectorBetweenPutAndList")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CollectorBetweenPutAndList {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            let r = self.inner.put_opts(location, payload, opts).await;
+            if r.is_ok() && location.as_ref().ends_with(".pack") && MarkerFaultStore::take(&self.deletes) {
+                self.inner.delete(location).await?;
+                let claim = self.claim.lock().take();
+                if let Some(claim) = claim {
+                    self.inner.delete(&claim).await?;
+                }
+            }
+            r
+        }
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &ObjectPath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    fn collector_store(deletes: u32) -> (Arc<CollectorBetweenPutAndList>, ContentStore) {
+        let fault = Arc::new(CollectorBetweenPutAndList { inner: InMemory::new(), deletes: deletes.into(), claim: parking_lot::Mutex::new(None) });
+        let store = ContentStore::new(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        (fault, store)
+    }
+
+    fn one_chunk() -> (u32, Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)>) {
+        let chunk_size: u32 = 128 * 1024;
+        let data = vec![9u8; chunk_size as usize];
+        (chunk_size, vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))])
+    }
+
+    /// The exact schedule (gc_liveness `WUp`, a collector's delete and claim drop, `WCheck` free, `WHead`): the writer uploads, a collector that
+    /// claimed the key before the writer's marker deletes the pack and drops its claim, then the writer lists the claims and finds none. The
+    /// writer's HEAD (`head_verdict`) finds the pack gone and uploads it again: the pack the returned entries name is in the store. Red under
+    /// `mut_skip_post_claim_head`: the writer returns entries naming a pack that is not there.
+    #[tokio::test]
+    async fn a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again() {
+        let (fault, store) = collector_store(1);
+        let (chunk_size, blocks) = one_chunk();
+        store.claim_pack(0, 0xabc, 7).await.unwrap();
+        *fault.claim.lock() = Some(store.list_claims(0, 0xabc).await.unwrap().remove(0).0);
+        let (id, entries) = store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &PublishOwner::new("vol", 1, 1)).await.unwrap();
+        assert_eq!(id, 0xabc, "no claim stood at the listing: the content id");
+        assert!(!entries.is_empty());
+        assert!(fault.inner.head(&ObjectPath::from(format!("db/exports/vol/chunks/0000/{id:016x}.pack"))).await.is_ok(), "the pack the entries name is stored");
+        assert_eq!(store.list_markers(0, id).await.unwrap().len(), 1, "the writer's marker stands until its manifest is published");
+    }
+
+    /// A collector that deletes the pack after every upload: the writer uploads `attempts::Site::PackReupload` times, then fails loud
+    /// (`PackMissing`) and its marker is gone.
+    #[tokio::test]
+    async fn a_pack_deleted_after_every_upload_fails_loud_and_leaves_no_marker() {
+        let (fault, store) = collector_store(u32::MAX);
+        let (chunk_size, blocks) = one_chunk();
+        let err = store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &PublishOwner::new("vol", 1, 1)).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PackMissing { chunk_idx: 0, pack_id: 0xabc }), "{err:?}");
+        assert!(store.list_markers(0, 0xabc).await.unwrap().is_empty(), "the marker is removed");
+        assert_eq!(u32::MAX - fault.deletes.load(std::sync::atomic::Ordering::SeqCst), glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::PackReupload), "one upload per try");
     }
 }

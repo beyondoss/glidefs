@@ -591,7 +591,7 @@ impl WriteCache<Active> {
 
     /// A manifest publish that was fenced is the terminal [`CacheError::Fenced`] (latching `fenced`: the write path rejects further guest
     /// writes); any other error passes through.
-    fn publish_error(&self, e: crate::block::content_store::ContentStoreError) -> CacheError {
+    pub(super) fn publish_error(&self, e: crate::block::content_store::ContentStoreError) -> CacheError {
         match e {
             crate::block::content_store::ContentStoreError::ManifestFenced { generation, lease_revision } => {
                 let held = *self.inner.current_generation.lock();
@@ -607,12 +607,11 @@ impl WriteCache<Active> {
                 );
                 CacheError::Fenced { held, superseded_by: generation }
             }
-            // Another writer's version stands, the manifest was purged, or the backend names no version: this writer's writes can never commit
-            // (`manifest_publish::on_conflict`: Conflict, Gone; `publish_mode`: Refuse). Latch `fenced` so the write path stops acking them
-            // (NEW-5: they were acked and never flushed while the scheduler had stopped); re-attaching reads the current version.
-            e @ (crate::block::content_store::ContentStoreError::PreconditionFailed(_)
-            | crate::block::content_store::ContentStoreError::ManifestGone(_)
-            | crate::block::content_store::ContentStoreError::ManifestUnversioned(_)) => {
+            // Another writer's version stands, the manifest was purged, the backend names no version, or every rebase was refused: this writer's
+            // writes can never commit (`manifest_publish::on_conflict`: Conflict, Gone; `publish_mode`: Refuse; `Failure::Raced`). Each ends the
+            // scheduler, so the kernel (`latches_fence`) latches `fenced` and the write path stops acking them (NEW-5: they were acked and never
+            // flushed while the scheduler had stopped); re-attaching reads the current version.
+            e if e.publish_failure().is_some_and(glidefs_kernels::manifest_publish::latches_fence) => {
                 self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
                 warn!(export = %self.inner.export_name, error = %e, "manifest publish refused: writes fenced");
                 e.into()
@@ -2054,7 +2053,8 @@ impl WriteCache<Active> {
                         | CacheError::ContentStore(
                             crate::block::content_store::ContentStoreError::PreconditionFailed(_)
                             | crate::block::content_store::ContentStoreError::ManifestGone(_)
-                            | crate::block::content_store::ContentStoreError::ManifestUnversioned(_),
+                            | crate::block::content_store::ContentStoreError::ManifestUnversioned(_)
+                            | crate::block::content_store::ContentStoreError::ManifestRaced(_),
                         )),
                     ) => return Err(e),
                     Err(e) => {
