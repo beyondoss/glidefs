@@ -3,7 +3,7 @@ use super::live;
 use super::backend::{ContractStore, ObjectBackend};
 use super::fault_store::{FaultStore, Faults, Mutant};
 use super::spec::*;
-use super::suite::{SuiteCfg, conformance, conformance_each, stale_incarnation_is_refused};
+use super::suite::{SuiteCfg, conformance, stale_incarnation_is_refused};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use std::sync::Arc;
@@ -229,7 +229,7 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 
 // ---- real S3, and any other backend, through the same entry point ----
 
-// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart, the DynamoDB adapter ----
+// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart ----
 
 fn get_absent(c: usize, call: u64, ret: u64, key: Key) -> Event {
     ev(c, call, ret, Op::Get { key }, r(Reply::NotFound))
@@ -372,50 +372,6 @@ fn a_multipart_create_only_is_a_create_only() {
     assert!(check(&[first, mp(ok("e2"))], NO).is_err(), "a multipart create-only replaced an existing key");
 }
 
-/// The DynamoDB adapter's request builders and page loop, pure: the properties the live legs cannot see without luck. Each adapter mutant breaks one.
-async fn ddb_adapter_is_sound(d: live::Dynamo) -> Result<(), String> {
-    let d = Arc::new(d);
-    let ns = d.namespace("run", "h1");
-    let consistent = |v: &serde_json::Value| v["ConsistentRead"] == true;
-    if !consistent(&ns.get_request(0)) {
-        return Err("GetItem without ConsistentRead".into());
-    }
-    if !consistent(&ns.list_request("g", None).1) {
-        return Err("LIST without ConsistentRead".into());
-    }
-    let cas = ns.put_request(0, 1, &Cond::IfMatch("inc1.4".into())).0;
-    let del = ns.delete_if_request(0, "inc1.4");
-    for (what, req) in [("put", &cas), ("delete", &del)] {
-        let c = req["ConditionExpression"].as_str().unwrap_or_default();
-        if !(c.contains("inc =") && c.contains("n =")) {
-            return Err(format!("the {what} CAS condition does not test both the version and the incarnation: {c}"));
-        }
-    }
-    // pages: three pages of two items are all returned
-    let pages = std::sync::Mutex::new(vec![(vec![serde_json::json!(5), serde_json::json!(6)], None), (vec![serde_json::json!(3), serde_json::json!(4)], Some(serde_json::json!("c"))), (vec![serde_json::json!(1), serde_json::json!(2)], Some(serde_json::json!("b")))]);
-    let got = live::all_pages(d.mutant, |_| {
-        let p = pages.lock().unwrap().pop();
-        async move { Ok(p.map(|(i, n)| (i, n.map(|k: serde_json::Value| k))).unwrap_or_default()) }
-    })
-    .await
-    .map_err(|_| "a page errored".to_string())?;
-    // the loop above pops from the back: pages come 1,2 then 3,4 then 5,6 and the last has no next key
-    let pages_flipped = got.len();
-    if pages_flipped != 6 {
-        return Err(format!("a LIST returned {pages_flipped} of 6 items: it stopped before its last page"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_ddb_adapter_is_sound_and_each_of_its_mutants_is_caught() {
-    ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await).await.unwrap();
-    ddb_adapter_is_sound(live::Dynamo::new("t").await).await.unwrap();
-    for m in [live::DdbMutant::DropsInc, live::DdbMutant::EventualRead, live::DdbMutant::StopsAtFirstPage] {
-        assert!(ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await.with_mutant(m)).await.is_err(), "{m:?} was not caught");
-    }
-}
-
 // ---- the live legs: one test per backend, each fails (never skips) when its resource is not named; `-- --ignored` ----
 
 mod live_tests {
@@ -425,8 +381,7 @@ mod live_tests {
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
-    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 20, DynamoDB 25, DynamoDB
-    /// scan 20: a Scan pages), whatever the environment says.
+    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 20), whatever the environment says.
     fn histories(max: usize) -> usize {
         std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(max).min(max)
     }
@@ -490,53 +445,6 @@ mod live_tests {
                 cleanup_budget.spend();
                 let left: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_else(|e| panic!("cleanup: the final LIST failed ({e}): objects may remain"));
                 assert!(left.is_empty() && undeleted == 0, "cleanup left {} objects ({undeleted} deletes failed) under glidefs-store-contract/{run}", left.len());
-            },
-        )
-        .await;
-    }
-
-    /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version for the
-    /// ETag, a 400 KB item limit. LIST is a Query.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
-    async fn live_dynamodb_conforms() {
-        let ddb = Arc::new(live::Dynamo::new(&env("BEYOND_DDB_TEST_TABLE")).await);
-        ddb_leg(ddb, true, 25).await;
-    }
-
-    /// DESIGN D18: a version COUNTER guarded by an incarnation (`ver = :v AND inc = :i`), listed by a consistent, paginated Scan (page of
-    /// 2, so every LIST paginates): the same contract, and a stale incarnation is refused.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
-    async fn live_dynamodb_counter_scan_conforms() {
-        let ddb = Arc::new(live::Dynamo::counter_scan(&env("BEYOND_DDB_TEST_TABLE")).await);
-        ddb_leg(ddb, false, 20).await;
-    }
-
-    async fn ddb_leg(ddb: Arc<live::Dynamo>, oversized: bool, max: usize) {
-        ddb.assert_empty().await.unwrap_or_else(|e| panic!("{e}"));
-        let run = live::run_id();
-        let d = ddb.clone();
-        guarded(
-            async {
-                let cfg = SuiteCfg { histories: histories(max), ..SuiteCfg::CI };
-                // each history's items are removed as soon as it has run, so the table never holds more than one history's keys
-                let sum = conformance_each(cfg, |seed| Arc::new(d.namespace(&run, &format!("h{seed}"))), |_| d.clean_run(&run).map(|r| r.map(|_| ()))).await.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
-                eprintln!("DynamoDB: {sum:?} (requests: {} of {})", d.calls.used(), live::BUDGET);
-                assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
-                sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
-                sum.landed_at_least(&LANDED, 3).unwrap_or_else(|e| panic!("{e}"));
-                stale_incarnation_is_refused(&d.namespace(&run, "inc"), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
-                if oversized {
-                    // C13: an item over the 400 KB limit is refused visibly, never truncated
-                    assert!(d.namespace(&run, "big").put_oversized().await.is_err(), "an item over 400 KB was accepted");
-                }
-            },
-            async {
-                match ddb.clean_run(&run).await {
-                    Ok(n) => eprintln!("cleanup: removed {n} items of run {run}"),
-                    Err(e) => panic!("cleanup of run {run} failed: {e}"),
-                }
             },
         )
         .await;
