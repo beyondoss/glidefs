@@ -94,6 +94,16 @@ pub fn purge_gate(db: &str, key: &str) -> Option<PurgeTarget> {
     if allowed { Some(PurgeTarget { key: key.to_string() }) } else { None }
 }
 
+/// Why [`purge_gate`] refused `key`: a refused family's key names its family first (a pack, spill, chunk or snapshot object), else the key is
+/// outside every shape a purge deletes.
+pub fn purge_refusal(db: &str, key: &str) -> &'static str {
+    if crate::key_grammar::purge_family_refused(db.as_bytes(), key.as_bytes()) {
+        "it is a key of a refused family (a pack, spill, chunk or snapshot object)"
+    } else {
+        "not a shape a purge deletes"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +118,16 @@ mod tests {
         assert!(purge_gate("db", "db/exports/vol/export.json").is_some());
         assert!(purge_gate("db", "db/index/snapshots/vol@1").is_some());
         assert!(purge_gate("db", "db/index/images/vol.json").is_some());
+        // A promote's base (`manifests/bases/{name}`) is the one two-segment manifest a purge deletes; no deeper or shallower key is.
+        assert!(purge_gate("db", "db/exports/vol/manifests/bases/x").is_some());
+        // (`manifests/bases` is a manifest NAMED `bases`: the one-segment shape, admitted as on main.)
+        assert!(purge_gate("db", "db/exports/vol/manifests/bases").is_some());
+        for refused in ["db/exports/vol/manifests/bases/", "db/exports/vol/manifests/bases/x/y", "db/exports/vol/manifests/other/x"] {
+            assert!(purge_gate("db", refused).is_none(), "{refused}");
+        }
+        assert_eq!(purge_refusal("db", "db/exports/vol/manifests/bases/x/y"), "not a shape a purge deletes");
+        assert_ne!(purge_refusal("db", "db/exports/vol/chunks/0001/00000000000000ab.pack"), "not a shape a purge deletes", "a pack names its family");
+        assert_ne!(purge_refusal("db", "db/exports/pool/s/00ab/vol/0123456789abcdef0123456789abcdef/00000000000000000007"), "not a shape a purge deletes");
         // A volume named `chunks` has its definition at `{db}/exports/chunks/export.json`, which is no pack's key.
         assert!(purge_gate("db", "db/exports/chunks/export.json").is_some());
         // A store at a bucket's root has an empty `db`: its keys carry no leading slash, and the gate reads them the same way.

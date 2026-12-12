@@ -34,8 +34,8 @@ pub enum ContentStoreError {
     #[error("S3 concurrency semaphore closed")]
     SemaphoreClosed,
 
-    #[error("purge refused to delete {0}: it is a pack's key")]
-    PurgeRefused(String),
+    #[error("purge refused to delete {0}: {1}")]
+    PurgeRefused(String, &'static str),
 
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
@@ -848,7 +848,7 @@ impl ContentStore {
     pub async fn delete_manifest(&self, db: &str, name: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or(ContentStoreError::PurgeRefused(key))?;
+        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or_else(|| ContentStoreError::PurgeRefused(key.clone(), glidefs_kernels::purge_gate::purge_refusal(db, &key)))?;
         let path = ObjectPath::from(target.key());
         let result = self.object_store.delete(&path).await;
         self.record_s3_result(&result);
