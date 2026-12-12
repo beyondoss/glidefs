@@ -576,6 +576,14 @@ mut_absent_head_refuses_fork = []
 mut_cut_reports_without_recheck = []
 mut_cut_recheck_on_ver = []
 
+# create_kernel (K4): `kernels/tests/create_kernel.rs` and Verus red under each.
+# A snapshot create goes Live as soon as its Creating head is put, without the recheck.
+mut_child_live_before_recheck = []
+# A refused create deletes any Creating head at the name, not only its own incarnation's.
+mut_rollback_ignores_inc = []
+# A reader of a Creating head serves it.
+mut_attach_serves_creating = []
+
 # compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
 mut_compaction_drops_newest = []
 # A swap forgets the packs appended since the compaction read the list: Verus red on `compaction_kernel::swap_packs`; `a_swap_keeps_the_packs_appended_since`; glidefs `volume_manifest::tests::test_v4_replace_packs_cas_preserves_concurrent_appends`.
