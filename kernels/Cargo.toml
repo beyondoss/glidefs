@@ -531,7 +531,7 @@ mut_zc5_clean_wait_ignores_deadline = []
 # The wait on a CLEAN block proceeds past it at the deadline: Verus red on `backfill_kernel::clean_wait`.
 mut_zc6_clean_wait_proceeds_at_deadline = []
 
-# `head_kernel` (the per-volume head register, DESIGN-v5.1 s2). Each is red in Verus (`--verify-module head_kernel`) and in `kernels/tests/head_kernel.rs`, calling the real kernel.
+# `head_kernel` (the per-volume head register, DESIGN-v5.1 s2). Each is red in Verus (`--verify-module head_kernel`) and in `kernels/tests/` (head_kernel.rs, head_kernel_compile_fail.rs), calling the real kernel.
 mut_claim_admitted_on_creating = []
 mut_commit_accepts_fresh = []
 mut_commit_conditions_on_fresh_read = []
@@ -547,6 +547,7 @@ mut_may_name_accepts_old_slot = []
 mut_may_name_ignores_tok = []
 mut_pending_ignores_inc = []
 mut_promote_raises_token = []
+mut_promote_writes_manifest = []
 mut_purge_ignores_inc = []
 mut_purging_reopens = []
 mut_rebase_overwrites_counters = []

@@ -13,10 +13,11 @@
 //!
 //! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize, promote), none of which
 //!   owns the manifest or `published`, so a CAS conditioned on a fresh read can never unname a block ([`thm_a_fresh_predecessor_never_moves_the_chain`]).
-//! * [`Owned`]: a version THIS writer wrote or adopted. Its field is private; it is minted only by [`Owned::applied`] (the store's CAS returned
-//!   Applied, or an ambiguous one re-read as Landed), by [`on_conflict`]'s adoption verdicts ([`thm_an_owned_head_is_minted_only_by_adoption`]), and by
-//!   [`Owned::from_attach`] at exactly three call sites (attach/seize, create, the handoff successor's adopt; `tests/head_kernel.rs` walks the source
-//!   for any other). [`step_owned`] takes it and an [`OwnedEvent`] (commit, cut, live). A commit on a fresh read does not typecheck.
+//! * [`Owned`]: a version THIS writer wrote or adopted. Its field is private and it has NO public constructor: it is minted only inside this module,
+//!   by [`attach`] (a read of the store the writer adopts: the attach/seize, the create's completion, the handoff successor's adopt), by [`write`]
+//!   (its own CAS applied, or an ambiguous one re-read as landed) and by [`on_conflict`]'s adoption verdicts ([`thm_an_owned_head_is_minted_only_by_adoption`]).
+//!   The store implementation ([`HeadStore`]) answers with plain data and never builds one. [`step_owned`] takes an `Owned` (its predecessor trait is
+//!   sealed) and an [`OwnedEvent`] (commit, cut, live): a commit on a fresh read does not typecheck (`tests/ui`, trybuild).
 //! * [`Checked`]: what a step returns, with the version the CAS is conditioned on. Its fields are private: only a step makes one.
 //!
 //! * [`create`]: mints the nonce from its own draw (D19), never from the caller's command.
@@ -40,7 +41,8 @@
 //! [`thm_an_owned_head_is_minted_only_by_adoption`], [`thm_a_cas_is_conditioned_on_its_predecessors_version`]; [`thm_every_cut_has_its_own_commit`];
 //! [`thm_head_names_only_stored_content`]; [`thm_head_codec_roundtrip`], [`thm_decode_admits_only_valid_heads`]; [`thm_create_mints_the_inc`];
 //! [`thm_a_purge_destroys_only_its_expected_incarnation`]; F1 [`thm_one_slot_lost_per_attach`], [`thm_rebase_only_if_the_commit_chain_is_unmoved`],
-//! [`thm_slot_lost_is_one_foreign_commit_on_the_attach_version`]. Liveness partners: [`lemma_a_correct_commit_is_admitted`],
+//! [`thm_slot_lost_is_one_foreign_commit_on_the_attach_version`], [`thm_any_other_equal_token_move_is_a_live_peer`],
+//! [`thm_a_commit_takes_an_owned_predecessor_only`]. Liveness partners: [`lemma_a_correct_commit_is_admitted`],
 //! [`lemma_a_creating_head_goes_live_then_commits`], [`lemma_a_higher_seize_is_admitted`] (NotHigher, BadToken, Fenced, the held-0 halt),
 //! [`lemma_a_same_generation_refork_is_fenced`], [`lemma_a_stale_writer_adopts_and_commits`], [`lemma_a_slot_lost_writer_commits_or_halts`],
 //! [`lemma_exhaustion_needs_a_full_counter`], [`lemma_a_reread_cures_wrong_incarnation`], [`lemma_a_stored_spill_cures_not_stored`],
@@ -391,7 +393,7 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         ver: (pred.ver + 1) as u64,
                         tok: if cfg!(feature = "mut_promote_raises_token") { held } else { pred.tok },
                         indexed: true,
-                        manifest: if cfg!(feature = "mut_commit_accepts_fresh") { Manifest::Inline(0) } else { pred.manifest },
+                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
                         ..pred
                     }, pred.ver)),
             },
@@ -566,6 +568,8 @@ pub open spec fn on_conflict_spec(stored: Option<Head>, bytes_equal: bool, my_in
             Conflict::Fenced
         } else if held < h.tok {
             Conflict::HaltConflict
+        } else if held != h.tok {
+            Conflict::LivePeer
         } else if h.published == v_own.published && (h.manifest == v_own.manifest || cfg!(feature = "mut_rebase_when_manifest_moved")) {
             Conflict::Rebase
         } else if (v_own.ver == v_a.ver || cfg!(feature = "mut_slot_lost_ignores_v_own")) && h.ver as int == v_a.ver as int + 1
@@ -656,23 +660,6 @@ impl Owned {
             *h == ow_head(*self),
     {
         &self.head
-    }
-
-    /// The attach, seize, create or handoff adopt reads a head and makes it its own. Exactly three call sites (v5.1 s2.1); `tests/head_kernel.rs`
-    /// walks the source for any other. Consumes the `Fresh`.
-    pub fn from_attach(f: Fresh) -> (o: Owned)
-        ensures
-            ow_head(o) == fr_head(f),
-    {
-        Owned { head: f.head }
-    }
-
-    /// The store's CAS of `c` returned Applied, or an ambiguous one was re-read as Landed: the head this writer sent is its own version.
-    pub fn applied(c: &Checked) -> (o: Owned)
-        ensures
-            ow_head(o) == ch_head(*c),
-    {
-        Owned { head: c.head }
     }
 }
 
@@ -969,21 +956,13 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         published: pred.published,
                         cut_hw: pred.cut_hw,
                         indexed: true,
-                        manifest: if cfg!(feature = "mut_commit_accepts_fresh") { Manifest::Inline(0) } else { pred.manifest },
+                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
                     },
                     cond: pred.ver,
                 }),
             },
         },
     }
-}
-
-/// One owner write (commit, cut, live): the store accepts only the [`Checked`] this returns, conditioned on its `cond`, the version of `pred`.
-pub fn step_owned(pred: &Owned, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>)
-    ensures
-        r == step_owned_spec(ow_head(*pred), *ev),
-{
-    step_owned_head(&pred.head, ev)
 }
 
 /// One write on any read (seize, claim, resize, promote): none of them owns the manifest or `published`.
@@ -1066,6 +1045,8 @@ fn conflict_of(h: &Head, bytes_equal: bool, my_inc: u128, held: u128, v_own: &He
         Conflict::Fenced
     } else if held < h.tok {
         Conflict::HaltConflict
+    } else if held != h.tok {
+        Conflict::LivePeer
     } else if h.published == v_own.published && (manifest_eq(&h.manifest, &v_own.manifest) || cfg!(feature = "mut_rebase_when_manifest_moved")) {
         Conflict::Rebase
     } else if (v_own.ver == v_a.ver || cfg!(feature = "mut_slot_lost_ignores_v_own")) && (h.ver as u128) == (v_a.ver as u128) + 1
@@ -1570,7 +1551,7 @@ pub proof fn thm_slot_lost_is_one_foreign_commit_on_the_attach_version(h: Head, 
         h.ver == v_a.ver + 1,
         h.published == v_a.published + 1,
         h.inc == my_inc,
-        held >= h.tok,
+        held == h.tok,
 {
 }
 
@@ -1594,7 +1575,7 @@ pub proof fn thm_rebase_only_if_the_commit_chain_is_unmoved(stored: Option<Head>
         stored->Some_0.published == v_own.published,
         stored->Some_0.manifest == v_own.manifest,
         stored->Some_0.inc == my_inc,
-        held >= stored->Some_0.tok,
+        held == stored->Some_0.tok,
 {
 }
 
@@ -1608,12 +1589,38 @@ pub proof fn thm_a_zero_held_below_the_stored_token_halts(h: Head, my_inc: u128,
 {
 }
 
+/// F1, the halt: every equal-token foreign move that is neither a rebase (the chain unmoved) nor the one commit on `V_a` the attach adopted (`SlotLost`)
+/// is a `LivePeer`, and so is a held token ABOVE the stored one (the head went backwards): the writer halts loudly, adopting nothing. Nothing else
+/// (gone, abandon, merge) is reachable from these shapes.
+pub proof fn thm_any_other_equal_token_move_is_a_live_peer(h: Head, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        h.inc == my_inc,
+        held >= h.tok,
+        held != h.tok || !(h.published == v_own.published && h.manifest == v_own.manifest),
+        held != h.tok || !(v_own.ver == v_a.ver && h.ver as int == v_a.ver as int + 1 && h.published as int == v_a.published as int + 1),
+    ensures
+        on_conflict_spec(Some(h), false, my_inc, held, v_own, v_a) == Conflict::LivePeer,
+{
+}
+
+/// The F2 mutant `mut_commit_accepts_fresh` loosens `step_owned`'s predecessor to a `Fresh` (a type fact in plain Rust below); this is its Verus-visible
+/// face: the kernel declares that a commit takes an owned predecessor only.
+pub open spec fn commit_takes_owned_only() -> bool {
+    !cfg!(feature = "mut_commit_accepts_fresh")
+}
+
+pub proof fn thm_a_commit_takes_an_owned_predecessor_only()
+    ensures
+        commit_takes_owned_only(),
+{
+}
+
 /// F1 liveness: a dead same-token predecessor's one in-flight commit on `V_a` (nothing written since the attach, the stored head one version and one
 /// commit past `V_a`, the chain moved) is a `SlotLost`, which rebuilds and re-stages: it is neither abandoned nor halted.
 pub proof fn lemma_a_dead_predecessors_one_commit_is_a_slot_lost(h: Head, my_inc: u128, held: u128, v_own: Head, v_a: Head)
     requires
         h.inc == my_inc,
-        held >= h.tok,
+        held == h.tok,
         v_own.ver == v_a.ver,
         h.ver as int == v_a.ver as int + 1,
         h.published as int == v_a.published as int + 1,
@@ -1741,9 +1748,9 @@ pub proof fn lemma_exhaustion_needs_a_full_counter(pred: Head, ev: OwnedEvent, e
 }
 
 /// F1 liveness, held 0 included, no fairness premise: after a `SlotLost` the writer holds the stored head as `V_own`; its next commit, naming keys at
-/// that head's next slot, is admitted; and no later conflict of the attach answers `SlotLost`, so the writer either commits or reaches `LivePeer`
-/// (halt) or another definite verdict.
-pub proof fn lemma_a_slot_lost_writer_commits_or_halts(stored: Head, v_a: Head, keys: Vec<PackKey>, man: Manifest, held: u128, stored2: Option<Head>, b2: bool, held2: u128)
+/// that head's next slot, is admitted; and any LATER equal-token conflict of the attach (`h2`, not the bytes it wrote) is a `Rebase` (only `def` or
+/// `indexed` moved) or a `LivePeer` (halt): never a second `SlotLost`, never a silent abandon.
+pub proof fn lemma_a_slot_lost_writer_commits_or_halts(stored: Head, v_a: Head, keys: Vec<PackKey>, man: Manifest, held: u128, h2: Head)
     requires
         stored.life == Life::Live,
         stored.ver as int == v_a.ver as int + 1,
@@ -1753,10 +1760,16 @@ pub proof fn lemma_a_slot_lost_writer_commits_or_halts(stored: Head, v_a: Head, 
         held != TOK_MAX,
         !(man is Spill),
         all_may_name_spec(stored, held, keys@),
+        h2.inc == stored.inc,
+        held >= h2.tok,
     ensures
         step_owned_spec(stored, OwnedEvent::Commit { inc: stored.inc, held, manifest: man, content_stored: true, cut: false, keys }) is Ok,
-        on_conflict_spec(stored2, b2, stored.inc, held2, stored, v_a) != Conflict::SlotLost,
+        on_conflict_spec(Some(h2), false, stored.inc, held, stored, v_a) == Conflict::Rebase
+            || on_conflict_spec(Some(h2), false, stored.inc, held, stored, v_a) == Conflict::LivePeer,
 {
+    if !(held == h2.tok && h2.published == stored.published && h2.manifest == stored.manifest) {
+        thm_any_other_equal_token_move_is_a_live_peer(h2, stored.inc, held, stored, v_a);
+    }
 }
 
 /// NotStored cure: once the `m/` object is stored, the same commit is admitted.
@@ -1820,3 +1833,95 @@ pub proof fn lemma_a_claim_then_delete_removes_the_head(pred: Head, held: u128)
 }
 
 } // verus!
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Plain Rust: who may hold an `Owned`
+// ---------------------------------------------------------------------------------------------------------------------------------
+//
+// `Owned` has no public constructor. A caller gets one only from a `HeadStore` round trip run by this module: [`attach`] (a read the writer adopts: the
+// attach/seize, the create's completion, the handoff successor's adopt), [`write`] (its own CAS applied, or an ambiguous one re-read as landed), or
+// an [`on_conflict`] adoption. The store implementation supplies only a read and a CAS that answer with plain data; it never builds an `Owned`.
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A predecessor `step_owned` accepts: only an [`Owned`] (sealed: no other type can implement it).
+pub trait OwnedPred: sealed::Sealed {
+    fn pred_head(&self) -> &Head;
+}
+
+impl sealed::Sealed for Owned {}
+
+impl OwnedPred for Owned {
+    fn pred_head(&self) -> &Head {
+        &self.head
+    }
+}
+
+/// MUTANT `mut_commit_accepts_fresh`: a commit on a fresh read typechecks (the CE-5 bug F2 closes). `tests/ui/commit_on_a_read.rs` must then compile and
+/// the trybuild test goes red.
+#[cfg(feature = "mut_commit_accepts_fresh")]
+impl sealed::Sealed for Fresh {}
+
+#[cfg(feature = "mut_commit_accepts_fresh")]
+impl OwnedPred for Fresh {
+    fn pred_head(&self) -> &Head {
+        &self.head
+    }
+}
+
+/// One owner write (commit, cut, live): the store accepts only the [`Checked`] this returns, conditioned on its `cond`, the version of `pred`. Its
+/// decision is `step_owned_spec` (`step_owned_head` is verified against it).
+pub fn step_owned<P: OwnedPred>(pred: &P, ev: &OwnedEvent) -> Result<Checked, Refusal> {
+    step_owned_head(pred.pred_head(), ev)
+}
+
+/// What a store's CAS answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cas {
+    Applied,
+    /// The stored version is not the one the CAS was conditioned on (or the key exists, for a create).
+    Refused,
+    /// A timeout or an unknown outcome: re-read to learn.
+    Ambiguous,
+}
+
+/// The head store, as the kernel drives it: a read and a conditional write, answering with plain data.
+#[allow(async_fn_in_trait)]
+pub trait HeadStore {
+    type Error;
+    /// GET the head: `None` when absent.
+    async fn read(&self) -> Result<Option<Fresh>, Self::Error>;
+    /// The conditional write of `c.head()` at `c.cond()` (0: create-only).
+    async fn cas(&self, c: &Checked) -> Result<Cas, Self::Error>;
+}
+
+/// The outcome of [`write`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Written {
+    /// The head this writer sent is stored (applied, or an ambiguous write re-read as landed): its own version.
+    Landed(Owned),
+    /// Another head is stored (or none): the re-read, for [`on_conflict`].
+    Refused(Option<Fresh>),
+}
+
+/// Read the head and adopt it as this writer's own (an attach, a seize's read, a create's completion, a handoff adopt).
+pub async fn attach<S: HeadStore>(s: &S) -> Result<Option<Owned>, S::Error> {
+    Ok(s.read().await?.map(|f| Owned { head: f.head }))
+}
+
+/// Run the store's CAS of `c`. An applied CAS, or an ambiguous one whose re-read is the head sent, is `Landed`; anything else is `Refused` with the re-read.
+pub async fn write<S: HeadStore>(s: &S, c: &Checked) -> Result<Written, S::Error> {
+    match s.cas(c).await? {
+        Cas::Applied => Ok(Written::Landed(Owned { head: c.head })),
+        Cas::Refused => Ok(Written::Refused(s.read().await?)),
+        Cas::Ambiguous => {
+            let stored = s.read().await?;
+            match stored {
+                Some(f) if f.head == c.head => Ok(Written::Landed(Owned { head: f.head })),
+                other => Ok(Written::Refused(other)),
+            }
+        }
+    }
+}

@@ -295,6 +295,7 @@ mut_may_name_accepts_old_slot	y	kernels	head_kernel
 mut_may_name_ignores_tok	y	kernels	head_kernel
 mut_pending_ignores_inc	y	kernels	head_kernel
 mut_promote_raises_token	y	kernels	head_kernel
+mut_promote_writes_manifest	y	kernels	head_kernel
 mut_purge_ignores_inc	y	kernels	head_kernel
 mut_purging_reopens	y	kernels	head_kernel
 mut_rebase_overwrites_counters	y	kernels	head_kernel

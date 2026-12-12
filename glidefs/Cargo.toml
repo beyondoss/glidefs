@@ -349,6 +349,7 @@ mut_may_name_accepts_old_slot = ["glidefs-kernels/mut_may_name_accepts_old_slot"
 mut_may_name_ignores_tok = ["glidefs-kernels/mut_may_name_ignores_tok"]
 mut_pending_ignores_inc = ["glidefs-kernels/mut_pending_ignores_inc"]
 mut_promote_raises_token = ["glidefs-kernels/mut_promote_raises_token"]
+mut_promote_writes_manifest = ["glidefs-kernels/mut_promote_writes_manifest"]
 mut_purge_ignores_inc = ["glidefs-kernels/mut_purge_ignores_inc"]
 mut_purging_reopens = ["glidefs-kernels/mut_purging_reopens"]
 mut_rebase_overwrites_counters = ["glidefs-kernels/mut_rebase_overwrites_counters"]

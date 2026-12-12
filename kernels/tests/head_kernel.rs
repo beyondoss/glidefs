@@ -5,9 +5,14 @@
 //! A test cannot forge a predecessor any more than production can: a `Fresh` is made by `decode`, an `Owned` by `Owned::from_attach` (the attach path),
 //! `Owned::applied` (a CAS this test applied) or an `on_conflict` adoption.
 
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use glidefs_kernels::head_kernel::{
-    Checked, Conflict, FMT, FreshEvent, Fresh, Head, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, create, decode, delete_fresh,
-    delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned,
+    Cas, Checked, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
+    attach as adopt_read, create, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, write,
 };
 
 const VOL: u128 = 1;
@@ -34,9 +39,69 @@ fn fresh(h: &Head) -> Fresh {
     decode(&encode(h), WIRE_LEN, true).expect("a valid head decodes")
 }
 
-/// The attach path: a read this writer adopts as its own.
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+/// A one-key head store.
+struct Mock {
+    head: RefCell<Option<Head>>,
+    /// The next CAS answers `Ambiguous`.
+    ambiguous: Cell<bool>,
+    /// ... and it did not land.
+    lost: Cell<bool>,
+}
+
+impl Mock {
+    fn new(h: Option<Head>) -> Mock {
+        Mock { head: RefCell::new(h), ambiguous: Cell::new(false), lost: Cell::new(false) }
+    }
+}
+
+impl HeadStore for Mock {
+    type Error = ();
+    async fn read(&self) -> Result<Option<Fresh>, ()> {
+        Ok(self.head.borrow().as_ref().map(fresh))
+    }
+    async fn cas(&self, c: &Checked) -> Result<Cas, ()> {
+        let cur = *self.head.borrow();
+        let ok = match cur {
+            None => c.cond() == 0,
+            Some(h) => h.ver == c.cond(),
+        };
+        if self.ambiguous.get() && self.lost.get() {
+            return Ok(Cas::Ambiguous);
+        }
+        if ok {
+            *self.head.borrow_mut() = Some(*c.head());
+        }
+        Ok(if !ok {
+            Cas::Refused
+        } else if self.ambiguous.get() {
+            Cas::Ambiguous
+        } else {
+            Cas::Applied
+        })
+    }
+}
+
+/// The attach path: a read of the store this writer adopts as its own (the only way to an `Owned` but a CAS it applied or a conflict it adopted).
 fn attach(h: &Head) -> Owned {
-    Owned::from_attach(fresh(h))
+    block_on(adopt_read(&Mock::new(Some(*h)))).unwrap().expect("a head is stored")
+}
+
+/// This writer's CAS of `c` over a store holding `pred` applied: its own version.
+fn landed(pred: &Head, c: &Checked) -> Owned {
+    match block_on(write(&Mock::new(Some(*pred)), c)).unwrap() {
+        Written::Landed(o) => o,
+        Written::Refused(r) => panic!("refused, stored {r:?}"),
+    }
 }
 
 fn key(h: &Head, tok: u128, seq: u64) -> PackKey {
@@ -60,7 +125,7 @@ fn a_commit_names_the_next_slot_and_bumps_everything_once() {
     assert_eq!((g.ver, g.published, g.inc, g.tok), (6, 4, INC, 10));
     assert_eq!(g.manifest, Manifest::Inline(2));
     // The writer's next commit is conditioned on the version its own CAS wrote.
-    let mine = Owned::applied(&c);
+    let mine = landed(&h, &c);
     let c2 = ok(step_owned(&mine, &commit(g, 10, vec![key(g, 10, 5)])));
     assert_eq!((c2.cond(), c2.head().ver, c2.head().published), (6, 7, 5));
 }
@@ -126,7 +191,7 @@ fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating(
     let p = *claim.head();
     assert_eq!((p.life, p.tok, p.ver), (Life::Purging, TOK_MAX, 6));
     assert_eq!(claim.cond(), 5);
-    let mine = Owned::applied(&claim);
+    let mine = landed(&h, &claim);
     for e in [commit(&p, 10, vec![]), OwnedEvent::Live { inc: INC }] {
         assert_eq!(step_owned(&mine, &e), Err(Refusal::Purging), "{e:?}");
     }
@@ -394,29 +459,40 @@ fn every_admitted_write_keeps_the_invariants() {
     assert!(n > 100, "{n}");
 }
 
-/// M8: `Owned::from_attach` is the one constructor that makes a version this writer owns out of a read. It has exactly the three call sites of
-/// DESIGN-v5.1 s2.1 (the attach/seize path, the create, the handoff successor's adopt). Nothing calls it yet: wiring (#236) adds them here, by path.
 #[test]
-fn owned_from_attach_has_only_the_listed_call_sites() {
-    const ALLOWED: &[&str] = &[];
-    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
-        for e in std::fs::read_dir(dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.is_dir() {
-                walk(&p, hits);
-            } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("kernels/src/head_kernel.rs") {
-                let text = std::fs::read_to_string(&p).unwrap();
-                if text.contains("Owned::from_attach(") {
-                    hits.push(p.display().to_string());
-                }
-            }
-        }
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut hits = vec![];
-    for d in ["glidefs/src", "kernels/src"] {
-        walk(&root.join(d), &mut hits);
-    }
-    hits.retain(|h| !ALLOWED.iter().any(|a| h.ends_with(a)));
-    assert!(hits.is_empty(), "Owned::from_attach called outside the listed sites: {hits:?}");
+fn a_write_is_owned_only_when_it_landed() {
+    let h = head();
+    let c = ok(step_owned(&attach(&h), &commit(&h, 10, vec![key(&h, 10, 4)])));
+    // Applied.
+    let m = Mock::new(Some(h));
+    let Written::Landed(o) = block_on(write(&m, &c)).unwrap() else { panic!("not landed") };
+    assert_eq!(o.head(), c.head());
+    // Applied but the answer was lost: the re-read is the head sent, so it landed.
+    let m = Mock::new(Some(h));
+    m.ambiguous.set(true);
+    let Written::Landed(o) = block_on(write(&m, &c)).unwrap() else { panic!("not landed") };
+    assert_eq!(o.head(), c.head());
+    // Ambiguous and lost: the re-read is the old head, not ours.
+    let m = Mock::new(Some(h));
+    m.ambiguous.set(true);
+    m.lost.set(true);
+    let Written::Refused(Some(f)) = block_on(write(&m, &c)).unwrap() else { panic!("landed") };
+    assert_eq!(f.head(), &h);
+    // Refused: a foreign version is stored.
+    let foreign = Head { ver: 6, ..h };
+    let Written::Refused(Some(f)) = block_on(write(&Mock::new(Some(foreign)), &c)).unwrap() else { panic!("landed") };
+    assert_eq!(f.head(), &foreign);
+    // Create-only.
+    let cr = create(VOL, 9, 4, 10, Life::Live, 100, Manifest::Inline(1)).unwrap();
+    assert!(matches!(block_on(write(&Mock::new(None), &cr)).unwrap(), Written::Landed(_)));
+    assert!(matches!(block_on(write(&Mock::new(Some(h)), &cr)).unwrap(), Written::Refused(_)));
+}
+
+#[test]
+fn a_held_token_above_the_stored_one_is_a_live_peer_not_a_slot_lost_or_a_rebase() {
+    let a = head();
+    let one = Head { published: 4, ver: 6, manifest: Manifest::Inline(2), ..a };
+    assert_eq!(verdict(Some(one), false, 11, &a, &a), (Conflict::LivePeer, None));
+    let moved = Head { def: 9, ver: 6, ..a };
+    assert_eq!(verdict(Some(moved), false, 11, &a, &a), (Conflict::LivePeer, None));
 }
