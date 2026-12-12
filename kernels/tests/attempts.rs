@@ -5,7 +5,7 @@
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, zc_refused_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 
 const SITES: [Site; 9] =
-    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease];
+    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease, Site::ManifestCreateConflict];
 
 /// The loop every site runs: try, on a retryable failure ask the kernel, stop on `GiveUp`. A loop whose every try fails makes exactly `bound`
 /// tries (the liveness lemma, run). Capped at `bound + 2` so a mutant that never gives up fails the test instead of hanging it.
