@@ -30,6 +30,21 @@ impl CondDelete for S3Delete {
     }
 }
 
+/// The create-only multipart completion of an object store (clause C1-mp, DESIGN-v5.1 s3.4), which `object_store` has no call for: upload
+/// `body` as a one-part multipart upload and complete it with `If-None-Match: *`. `Ok(true)` the object was created, `Ok(false)` the key
+/// already holds an object (412) and the upload was aborted; `Err` ambiguous, or a refusal of the request itself (`returned 501` and the like).
+#[async_trait]
+pub trait CreateOnlyMultipart: Send + Sync {
+    async fn complete_create_only(&self, key: &Path, body: Bytes) -> std::result::Result<bool, String>;
+}
+
+#[async_trait]
+impl CreateOnlyMultipart for S3Delete {
+    async fn complete_create_only(&self, key: &Path, body: Bytes) -> std::result::Result<bool, String> {
+        S3Delete::complete_create_only(self, key, body).await
+    }
+}
+
 pub struct ObjectMetaStore {
     store: Arc<dyn ObjectStore>,
     cd: Arc<dyn CondDelete>,

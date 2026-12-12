@@ -23,7 +23,7 @@ pub mod probe;
 #[cfg(test)]
 mod s3_stub_tests;
 
-pub use objects::CondDelete;
+pub use objects::{CondDelete, CreateOnlyMultipart};
 
 use async_trait::async_trait;
 use bytes::Bytes;

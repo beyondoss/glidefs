@@ -192,7 +192,7 @@ fn the_startup_probe_reads_the_replies_the_spec_allows() {
     assert!(allowed(&stale, &Reply::Precondition) && !allowed(&stale, &Reply::PutOk { etag: "x".into() }));
     assert!(allowed(&cur, &Reply::PutOk { etag: "x".into() }) && !allowed(&cur, &Reply::Precondition));
     let mut s = ProbeState::NeedCreate;
-    let step = |s: &mut ProbeState, rep| match probe_step(*s, rep, false) {
+    let step = |s: &mut ProbeState, rep| match probe_step(*s, rep, false, false) {
         Step::Continue(n) => {
             *s = n;
             None
