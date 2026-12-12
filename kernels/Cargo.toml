@@ -162,6 +162,8 @@ mut_purge_refuses_d_keys = []
 mut_purge_gate_family_set_drifts = []
 # key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
 mut_family_name_forgets_ix = []
+# key_grammar::shape_segs leaves out the owner markers' directory (`snapshot-owners`): a purge refuses a key it deletes today, no refusal changes; Verus red on `lemma_shape_tree` as called by `thm_the_keys_a_purge_deletes_today_are_allowed`; `kernels/tests/key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_shape_omits_owners = []
 
 # The purge keeps the disk's own image-index entry: Verus red on `purge_gate::image_entry_goes`; glidefs
 # `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` and `purge_gate::tests::only_the_disks_own_image_entry_goes`.
@@ -622,6 +624,7 @@ mut_fork_ignores_tomb = []
 mut_fork_ignores_inc_tomb = []
 mut_fork_recheck_ignores_source_head = []
 mut_absent_head_refuses_fork = []
+mut_unknown_version_is_same = []
 mut_cut_reports_without_recheck = []
 mut_cut_recheck_on_ver = []
 # `key_grammar` (K2): a purge deletes a snapshot object (the gate admits `s/{h}/{vol}/{inc}/{seq}`): Verus red on `key_grammar::purge_allowed`;

@@ -155,7 +155,7 @@ pub open spec fn step_spec(req: Req, ph: Ph, ev: Ev) -> (Ph, Act) {
             (Ph::Created { w: Witness::NotNeeded }, Act::GoLive)
         },
         (Ph::Start, Ev::Put(Put::Exists)) => if cfg!(feature = "mut_exists_retries_put") { (Ph::Start, Act::PutCreate) } else { (Ph::Start, Act::Adopt) },
-        (Ph::Created { w }, Ev::Recheck(r)) => if !needs_recheck(req) {
+        (Ph::Created { .. }, Ev::Recheck(r)) => if !needs_recheck(req) {
             (ph, Act::Stay)
         } else {
             match copy_spec(via_spec(req), Phase::Recheck, r) {
@@ -193,7 +193,7 @@ pub fn step(req: Req, ph: Ph, ev: Ev) -> (r: (Ph, Act))
             (Ph::Created { w: Witness::NotNeeded }, Act::GoLive)
         },
         (Ph::Start, Ev::Put(Put::Exists)) => if cfg!(feature = "mut_exists_retries_put") { (Ph::Start, Act::PutCreate) } else { (Ph::Start, Act::Adopt) },
-        (Ph::Created { w }, Ev::Recheck(r)) => if !need {
+        (Ph::Created { .. }, Ev::Recheck(r)) => if !need {
             (ph, Act::Stay)
         } else {
             match copy_verdict(via, Phase::Recheck, r) {

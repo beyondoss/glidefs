@@ -311,17 +311,7 @@ pub enum ForkSource<'a> {
     Snapshot(&'a str, u64),
 }
 
-/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
-/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
-/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed.
-pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> glidefs_kernels::copy_verdict::SourceRead {
-    use glidefs_kernels::copy_verdict::{Head, SObs, SourceRead, sameness};
-    let s = match now {
-        None => SObs::Absent,
-        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
-    };
-    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
-}
+pub use glidefs_kernels::copy_verdict::fork_source_read;
 
 /// The recheck of a fork of a manifest (a base or a volume): `copy_verdict::copy_verdict` over [`fork_source_read`].
 pub fn fork_source_verdict(
