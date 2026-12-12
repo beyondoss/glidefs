@@ -371,3 +371,62 @@ async fn an_ambiguous_delete_is_read_again_and_decided() {
     assert!(r.delete_clean("other", inc, 10).await.unwrap());
     assert!(r.read("other").await.unwrap().is_none());
 }
+
+/// The sites in `src` (the production half of a source file: everything before its `#[cfg(test)]` module) whose enclosing `fn` mints an `Owned` from a read:
+/// a call of `adopt(` (the one wrapper over `head_kernel::attach`, `Owned::from_attach`), or of the kernel's `attach` / `from_attach` itself.
+fn mint_sites(src: &str) -> Vec<String> {
+    let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+    let mut sites = Vec::new();
+    let mut current = String::new();
+    for line in prod.lines() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = t.split("fn ").nth(1).filter(|_| t.contains("fn ") && !t.contains("\"")) {
+            current = rest.split(['(', '<']).next().unwrap_or("").to_string();
+        }
+        let calls = t.contains("adopt(") || t.contains("from_attach(") || t.contains("hk::attach(");
+        let defines = t.contains("fn adopt(") || t.contains("pub async fn attach<") || t.contains("fn from_attach(");
+        if calls && !defines && current != "adopt" && !sites.contains(&current) {
+            sites.push(current.clone());
+        }
+    }
+    sites
+}
+
+/// DESIGN-v5.1 s2.1 (M8): `Owned::from_attach` is called at a short, named list of sites, so `step_owned` cannot be handed a version the writer did not write
+/// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_on` (the
+/// attach/seize and the create; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
+/// `resume_claim` is the one site the design does not list: a crashed purge's `Purging` head, which no kernel step can re-write (DESIGN s8 asks for an
+/// `Owned` it wrote). It is named here so a fifth site cannot join it unseen, and it is reported to the design owner (row 1.4).
+#[test]
+fn owned_is_minted_only_at_the_designed_sites() {
+    let mut elsewhere = Vec::new();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "head.rs") && !p.ends_with("tests.rs") {
+                let src = std::fs::read_to_string(&p).unwrap();
+                if !mint_sites(&src).is_empty() {
+                    elsewhere.push(p.strip_prefix(&root).unwrap().display().to_string());
+                }
+            }
+        }
+    }
+    assert!(elsewhere.is_empty(), "a mint site outside head.rs: {elsewhere:?}");
+    let mut here = mint_sites(include_str!("../head.rs"));
+    here.sort();
+    assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
+}
+
+/// The walker has teeth: a fourth function that adopts a read is a site.
+#[test]
+fn the_mint_walk_sees_a_new_site() {
+    let src = "async fn create() { adopt(&f).await; }\nasync fn sneaky() {\n    let o = adopt(&r.fresh).await;\n}\n#[cfg(test)]\nmod tests { fn t() { adopt(&x); } }";
+    assert_eq!(mint_sites(src), ["create", "sneaky"]);
+}

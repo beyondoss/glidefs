@@ -5783,3 +5783,69 @@ async fn a_base_writing_cache_stores_chunks_packs() {
     assert_eq!(key, format!("test-bucket/chunks/0000/{id:016x}.pack"));
     assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
 }
+
+/// An object store that counts its PUTs and DELETEs by key, over an in-memory one: the requests of one flush, as the bill sees them.
+#[derive(Debug, Default)]
+struct PutCounter {
+    inner: InMemory,
+    puts: parking_lot::Mutex<Vec<String>>,
+    deletes: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Display for PutCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PutCounter")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for PutCounter {
+    async fn put_opts(&self, l: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        self.puts.lock().push(l.to_string());
+        self.inner.put_opts(l, p, o).await
+    }
+    async fn put_multipart_opts(&self, l: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.puts.lock().push(l.to_string());
+        self.inner.put_multipart_opts(l, o).await
+    }
+    async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(l, o).await
+    }
+    async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
+        self.deletes.fetch_add(1, Ordering::Relaxed);
+        self.inner.delete(l).await
+    }
+    fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.copy(a, b).await
+    }
+    async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(a, b).await
+    }
+}
+
+/// DESIGN-v5.1 s11: a flush of N dirty chunks is N pack PUTs and one head CAS, W(N+1): no pending-publish marker, no claim, no manifest object. The
+/// requests are counted at the store, by key family.
+#[tokio::test]
+async fn a_flush_of_n_chunks_is_n_pack_puts_and_one_head_cas() {
+    const N: usize = 3;
+    let chunk = crate::block::volume_manifest::DEFAULT_CHUNK_SIZE;
+    let store = Arc::new(PutCounter::default());
+    let h = V2Harness::with_store(chunk * N as u64, 4096, store.clone()).await;
+    for c in 0..N as u64 {
+        h.cache.write(c * chunk, &[0xD0 + c as u8; 4096]).unwrap();
+    }
+    let (puts_before, deletes_before) = (store.puts.lock().len(), store.deletes.load(Ordering::Relaxed));
+    h.flush().await;
+    let puts: Vec<String> = store.puts.lock()[puts_before..].to_vec();
+    let packs = puts.iter().filter(|k| k.contains("/p/")).count();
+    let heads = puts.iter().filter(|k| k.contains("/h/")).count();
+    assert_eq!((packs, heads, puts.len()), (N, 1, N + 1), "N pack PUTs and one head CAS, nothing else: {puts:?}");
+    assert_eq!(store.deletes.load(Ordering::Relaxed), deletes_before, "no marker or claim to delete: {puts:?}");
+    assert_eq!(h.stored_head().await.head().published, 1);
+}
