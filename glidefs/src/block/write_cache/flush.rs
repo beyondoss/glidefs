@@ -2507,7 +2507,12 @@ impl WriteCache<Active> {
         sequence: u64,
         manifest_bytes: Vec<u8>,
     ) -> Result<crate::block::content_store::PutAcked, crate::block::content_store::ContentStoreError> {
-        content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await
+        let acked = content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await?;
+        // A cut is a copy of the head into a new root, made under the head's flush lock: the epoch moves before the lock is released, so
+        // the head cannot drop a pack its cut names before a collector that did not read the cut has seen the epoch move (`gc_hop`,
+        // Theorem H). A failure fails the cut; the retry re-puts the same bytes (idempotent) and moves the epoch again.
+        content_store.note_copy().await?;
+        Ok(acked)
     }
 
     /// The sequence `owner` already cut of this export, if any: the highest owner marker that has a manifest. Only the

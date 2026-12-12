@@ -68,17 +68,28 @@ fn base_manifest_cache_key(s3_prefix: &str, manifest_name: &str) -> String {
 /// interleave with another PUT of this key. It publishes the CURRENT in-memory
 /// manifest rather than `bytes` (captured earlier, possibly before a flush
 /// that moved the manifest forward), so the tag can never roll the live
-/// manifest back. Any other tag is a separate object nobody CASes.
+/// manifest back.
+///
+/// Any other tag is a separate object nobody CASes: a COPY, and it moves the copy epoch once it has landed (`gc_hop`, Theorem H).
+/// `bytes: Some(..)` is a snapshot's manifest, just cut and not yet named to anyone (the snapshot outlives the tag). `None` is the live
+/// manifest: it is read and published under the export's `flush_lock`, as a cut is, so the head cannot drop a pack between the read and the
+/// landing (a stale copy would name a pack a collector had already deleted) and the epoch moves before the lock is released.
 async fn publish_tag(
     cache: &WriteCache<Active>,
     content_store: &crate::block::content_store::ContentStore,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     name: &str,
     tag: &str,
-    bytes: Vec<u8>,
+    bytes: Option<Vec<u8>>,
 ) -> Result<(), RouterError> {
     if tag != name {
+        let _flush_guard = if bytes.is_none() { Some(cache.flush_lock().lock().await) } else { None };
+        let bytes = match bytes {
+            Some(b) => b,
+            None => volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(e.to_string()))?,
+        };
         content_store.replace_manifest(tag, bytes).await?;
+        content_store.note_copy().await?;
         return Ok(());
     }
     let _flush_guard = cache.flush_lock().lock().await;
@@ -2413,6 +2424,12 @@ impl ExportRouter {
             // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the source in place with a copy that
             // names the same packs: there is no second object to race, and the "child" must never be rolled back (it is the volume).
             if let Some(sent) = &sent {
+                // The child is in the store: move the copy epoch BEFORE the source is re-read (`gc_hop`, Theorem H). A collector that LISTed
+                // the manifests before this PUT did not read the child, and the source may drop the pack after the recheck below; its
+                // second scan then sees the epoch move and keeps every pack.
+                if let Err(e) = content_store.note_copy().await {
+                    return Err(self.rollback_fork_child(&content_store, &name, sent, e.into()).await);
+                }
                 let fork_source = match snapshot_sequence {
                     Some(seq) => ForkSource::Snapshot(manifest_name, seq),
                     None => ForkSource::Manifest(manifest_name),
@@ -2961,7 +2978,7 @@ impl ExportRouter {
         // to ensure the tag is a consistent point-in-time snapshot.
         if let Some(tag) = tag {
             self.refuse_tag_of_export(name, tag).await?;
-            publish_tag(&cache, &content_store, &volume_manifest, name, tag, result.manifest_bytes.clone()).await?;
+            publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some(result.manifest_bytes.clone())).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
             self.index_image(tag, &pool, tag).await?;
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
@@ -3043,22 +3060,17 @@ impl ExportRouter {
         validate_export_name(tag)?;
         // Clone the Arc'd content_store + serialize manifest under the
         // shard guard; drop the guard before the .await on put_manifest.
-        let (manifest_bytes, content_store, cache, volume_manifest, pool) = {
+        let (content_store, cache, volume_manifest, pool) = {
             let entry = self
                 .exports
                 .get(name)
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            let manifest_bytes = s
-                .volume_manifest
-                .read()
-                .serialize()
-                .map_err(|e| RouterError::Manifest(e.to_string()))?;
             let pool = s.s3_prefix.clone().unwrap_or_else(|| name.to_string());
-            (manifest_bytes, Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
+            (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
         self.refuse_tag_of_export(name, tag).await?;
-        publish_tag(&cache, &content_store, &volume_manifest, name, tag, manifest_bytes).await?;
+        publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
         // A tag is a named, forkable manifest — register it in the image index
         // so it resolves via `from: "image:<tag>"`.
         self.index_image(tag, &pool, tag).await?;
@@ -3120,12 +3132,26 @@ impl ExportRouter {
         }
         // Create-only: no base was there at the read above, and one another writer created since is not replaced (`manifest_publish::publish_mode`
         // for an absent object); losing that race is a conflict, never an overwrite.
-        match content_store.publish_manifest(&manifest_name, snapshot_bytes, &ManifestSeen::Absent, 0).await {
+        match content_store.publish_manifest(&manifest_name, snapshot_bytes.clone(), &ManifestSeen::Absent, 0).await {
             Ok(_) => {}
             Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
                 return Err(RouterError::BaseConflict(base_name.to_string()));
             }
             Err(e) => return Err(RouterError::ContentStore(e)),
+        }
+        // A copy like a fork (`gc_hop`, Theorem H): the base is in the store, so the epoch moves, and then the snapshot it was copied from
+        // is read again; a snapshot deleted in between takes the base back (a collector that did not read the base would delete its packs).
+        if let Err(e) = content_store.note_copy().await {
+            return Err(self.rollback_fork_child(&content_store, &manifest_name, &snapshot_bytes, e.into()).await);
+        }
+        let recheck = match content_store.head_fork_source(crate::block::content_store::ForkSource::Snapshot(name, sequence)).await {
+            Ok(head) => head,
+            Err(e) => return Err(self.rollback_fork_child(&content_store, &manifest_name, &snapshot_bytes, e.into()).await),
+        };
+        // A snapshot is create-only and never rewritten: found is the version it read.
+        if glidefs_kernels::gc_liveness::fork_verdict(recheck.is_some(), true) == glidefs_kernels::gc_liveness::ForkVerdict::Rollback {
+            let gone = RouterError::Manifest(format!("snapshot {sequence} of '{name}' was deleted while it was being promoted"));
+            return Err(self.rollback_fork_child(&content_store, &manifest_name, &snapshot_bytes, gone).await);
         }
         // Register the blessed base in the logical image index so it is forkable
         // by `from: "image:<base_name>"` from any node.
@@ -7640,6 +7666,39 @@ mod tests {
         let mut resized = a.clone();
         resized.size_gb = a.size_gb + 1.0;
         router.save_export(&resized).await.unwrap();
+    }
+
+    /// Every copy that lands a new root moves the pool's copy epoch (`gc_hop`, Theorem H): a cut, a tag of the live manifest, a promote, a
+    /// fork. A collector's second scan is trusted only if the epoch stood still, so a copy that skipped it would be the hole.
+    #[tokio::test]
+    async fn test_every_copy_moves_the_copy_epoch() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        let handler = router.get_handler("src").await.unwrap();
+        handler.write(0, &vec![0xAB; 128 * 1024], false).await.unwrap();
+        let cs = ContentStore::new(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
+        let mut last = cs.copy_epoch().await.unwrap();
+        assert_eq!(last, 0, "no copy has landed in the pool");
+        let mut moved = |what: &str, now: u64| {
+            assert_ne!(now, last, "{what} left the copy epoch where it was");
+            last = now;
+        };
+
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        moved("a cut", cs.copy_epoch().await.unwrap());
+        router.tag_export("src", "release-1").await.unwrap();
+        moved("a tag of the live manifest", cs.copy_epoch().await.unwrap());
+        router.promote_snapshot_to_base("src", snap.sequence, "base-1").await.unwrap();
+        moved("a promote", cs.copy_epoch().await.unwrap());
+        let mut fork = test_export_config("child");
+        fork.s3_prefix = Some("src".to_string());
+        router.create_export(fork, false, Some("bases/base-1"), None).await.unwrap();
+        moved("a fork", cs.copy_epoch().await.unwrap());
+        // A promote that finds the base already there copies nothing.
+        let before = cs.copy_epoch().await.unwrap();
+        assert!(!router.promote_snapshot_to_base("src", snap.sequence, "base-1").await.unwrap());
+        assert_eq!(cs.copy_epoch().await.unwrap(), before, "a promote that published nothing moved the epoch");
     }
 
     #[tokio::test]

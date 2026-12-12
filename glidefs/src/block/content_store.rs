@@ -1959,6 +1959,41 @@ impl ContentStore {
         }
     }
 
+    /// The pool's copy epoch (`{base}/copy.epoch`): 8 bytes, a fresh random nonzero value per copy, absent until the first copy.
+    fn copy_epoch_path(&self) -> ObjectPath {
+        ObjectPath::from(format!("{}/copy.epoch", self.base_path))
+    }
+
+    /// A copy that landed a new root (a fork child, a cut, a tag, a promoted base) moves the epoch: after the root is in the store and before
+    /// the copy commits. A collector pass reads the epoch before it LISTs a root class and trusts its scan only if it is unchanged after the
+    /// last read ([`glidefs_kernels::gc_liveness::epoch_stable`], Theorem H): a root that landed after the LIST is not read, and the root it
+    /// copied from may drop the pack before the collector reads that. Unconditional (last writer wins): any write moves it, and the value is
+    /// fresh (axiom `E-fresh`, 2^-64 repeat). An error fails the copy; a PUT that errored but landed only moves the epoch once more.
+    pub async fn note_copy(&self) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        let token = rand::random::<u64>().max(1);
+        let result = self.object_store.put(&self.copy_epoch_path(), PutPayload::from(token.to_le_bytes().to_vec())).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(())
+    }
+
+    /// The copy epoch now: `0` when no copy has ever landed in the pool.
+    pub async fn copy_epoch(&self) -> Result<u64, ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.get(&self.copy_epoch_path()).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(response) => {
+                let bytes = response.bytes().await?;
+                let raw: [u8; 8] = bytes.as_ref().try_into().map_err(|_| ContentStoreError::Undecodable(format!("copy.epoch is {} bytes, not 8", bytes.len())))?;
+                Ok(u64::from_le_bytes(raw))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The claim key of a pass, for tests that arrange a standing claim.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn claim_path_for_test(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {

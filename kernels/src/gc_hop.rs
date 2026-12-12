@@ -1,0 +1,1363 @@
+//! Theorem H: the collector's second scan cannot miss a pack that a chain of copies names. `gc_liveness` (Theorem G) reads each root class
+//! in ONE event; production LISTs a class and then GETs each object over time, and a fork, a cut or a tag that lands after the LIST is not
+//! read while the object it copied from may drop the pack before the GET. This module models what G abstracts away, one root at a time:
+//!
+//! * roots are a map of objects (heads and tags in `manifests/`, cuts in `snapshots/`) that name the pack or do not, each at a version;
+//! * a pass LISTs a class (`HList`) and then reads each listed object separately (`HRead`), the classes in [`scan_after_spec`]'s order;
+//! * a copy (`CpRead`, `CpLand`, `CpBump`, `CpFinish`) reads a root that names the pack, lands a new root naming it (a fork child, a cut,
+//!   a tag, a promoted base: the destination may be a name that exists), bumps the copy epoch, and re-reads its source;
+//! * any root is a source, a child as well as a head, and any root may drop the pack (`Drop`) or go (`Del`: a snapshot delete, a purge).
+//!
+//! The rules (`mut_hop_*` in Cargo.toml turns each red):
+//!
+//! * **The copy epoch.** Every copy bumps a prefix-wide epoch AFTER its new root lands and BEFORE it commits ([`CpBump`]); a pass reads the
+//!   epoch BEFORE it LISTs any class and trusts its second scan only if the epoch is unchanged at the end ([`epoch_stable_spec`], passed
+//!   to [`delete_decision_spec`] as part of `complete`). A copy that lands after a LIST is therefore a copy whose bump falls inside the
+//!   scan; the pass keeps the pack. `mut_hop_today`: a pass trusts its scan whatever landed (today's collector).
+//!   `mut_hop_epoch_late`: the epoch is read after the first LIST. `mut_hop_bump_before_land`: the copy bumps before its root lands.
+//! * **The recheck.** A fork commits only if its source is still found at the version it read ([`fork_verdict_spec`]: `mut_g3_no_recheck`).
+//!   A cut holds its head's flush lock from its read to its bump, so the head cannot change in between (`mut_hop_cut_unlocked`).
+//!
+//! * [`thm_h_no_live_pack_is_deleted`]: along every sequence of events of any number of passes and any number of copies in flight, no
+//!   committed root, and no copy that can still commit, names a pack that is not in the store.
+//!
+//! Scope, exactly. H is about ROOTS: it does not model writers (a root gains a pack from a writer only by `Pub`, and a writer publishes only
+//! while no pass stands on the pack: Theorem G's marker and claim, [`crate::gc_liveness`], proves a pass with a writer in flight never
+//! deletes), the claim itself and the marker listing (G), or the time the pass takes. The pass here is the one G allows to delete: its claim
+//! stands, no marker blocks. An uncommitted child is not a source and is not dropped by anyone (its export is not defined yet). It does not
+//! model a fork into the source's own name from a snapshot (a restore in place): that path has no recheck today and is not covered.
+//!
+//! The epoch values are distinct per bump (axiom `E-fresh`: production writes a fresh random 64-bit token; a repeat has probability 2^-64).
+
+#[cfg(verus_only)]
+use crate::gc_liveness::{delete_decision_spec, epoch_stable_spec, fork_verdict_spec, scan_after_spec, FinalAction, ForkVerdict, Kind};
+use crate::gc_liveness::Root;
+use vstd::prelude::*;
+
+verus! {
+
+/// A root object: does it name the pack, at which version (every write takes a new one). Its class is its key's ([`is_snap`]).
+pub struct Rt {
+    pub names: bool,
+    pub ver: int,
+}
+
+/// One copy. `src` is the root it read, at version `rv`; `dst` the root it lands. `cut`: a cut or a tag, which holds the source's flush
+/// lock from its read until it bumps, and does not roll back.
+pub enum Cp {
+    Idle,
+    Read { src: int, rv: int, cut: bool },
+    Landed { src: int, rv: int, dst: int, cut: bool },
+    Bumped { src: int, rv: int, dst: int, cut: bool },
+}
+
+#[derive(PartialEq, Eq)]
+pub enum Gp {
+    Idle,
+    Scan,
+    Pending,
+}
+
+/// One pass over the pack: the epoch it read, the classes it has LISTed, the listed objects it has not read yet.
+pub struct HCol {
+    pub gp: Gp,
+    pub ep_set: bool,
+    pub e0: int,
+    pub prev: Option<Root>,
+    pub cur: Option<Root>,
+    pub pend: Set<int>,
+    pub listed_s: bool,
+    pub listed_m: bool,
+    pub found_s: bool,
+    pub found_m: bool,
+    pub complete: bool,
+}
+
+pub struct HS {
+    pub roots: Map<int, Rt>,
+    pub vc: int,
+    pub ep: int,
+    pub cps: Map<int, Cp>,
+    pub exists: bool,
+    pub cols: Map<int, HCol>,
+}
+
+pub enum HEv {
+    /// A writer's publish of a root naming the pack (Theorem G: only while no pass stands on the pack).
+    Pub { r: int },
+    /// A root stops naming the pack (its writer flushed, an overwrite).
+    Drop { r: int },
+    /// A root goes: a snapshot delete, a purge, a head delete.
+    Del { r: int },
+    CpRead { c: int, src: int, cut: bool },
+    CpLand { c: int, dst: int },
+    CpBump { c: int },
+    CpFinish { c: int },
+    HStart { w: int },
+    HEp { w: int },
+    HList { w: int },
+    HRead { w: int, r: int, readable: bool },
+    HEnd { w: int },
+    HFinal { w: int },
+    HDelete { w: int },
+    HCrash { w: int },
+}
+
+pub open spec fn new_col() -> HCol {
+    HCol {
+        gp: Gp::Idle,
+        ep_set: false,
+        e0: 0,
+        prev: None,
+        cur: None,
+        pend: Set::empty(),
+        listed_s: false,
+        listed_m: false,
+        found_s: false,
+        found_m: false,
+        complete: true,
+    }
+}
+
+pub open spec fn col(s: HS, w: int) -> HCol {
+    if s.cols.dom().contains(w) {
+        s.cols[w]
+    } else {
+        new_col()
+    }
+}
+
+pub open spec fn with_col(s: HS, w: int, c: HCol) -> HS {
+    HS { cols: s.cols.insert(w, c), ..s }
+}
+
+pub open spec fn cp(s: HS, c: int) -> Cp {
+    if s.cps.dom().contains(c) {
+        s.cps[c]
+    } else {
+        Cp::Idle
+    }
+}
+
+pub open spec fn with_cp(s: HS, c: int, k: Cp) -> HS {
+    HS { cps: s.cps.insert(c, k), ..s }
+}
+
+pub open spec fn rt_named(s: HS, r: int) -> bool {
+    s.roots.dom().contains(r) && s.roots[r].names
+}
+
+/// The class of a root is a function of its key: `snapshots/` or `manifests/`.
+pub open spec fn is_snap(r: int) -> bool {
+    r % 2 == 0
+}
+
+pub open spec fn class_of(snap: bool) -> Root {
+    if snap {
+        Root::Snapshots
+    } else {
+        Root::Manifests
+    }
+}
+
+/// The copy `k` has landed (or bumped) and its destination is `r`: `r` is not committed yet.
+pub open spec fn dst_of(k: Cp, r: int) -> bool {
+    match k {
+        Cp::Landed { dst, .. } => dst == r,
+        Cp::Bumped { dst, .. } => dst == r,
+        _ => false,
+    }
+}
+
+pub open spec fn landed_dst_of(k: Cp, r: int) -> bool {
+    match k {
+        Cp::Landed { dst, .. } => dst == r,
+        _ => false,
+    }
+}
+
+pub open spec fn is_dst(s: HS, r: int) -> bool {
+    exists|c: int| #[trigger] dst_of(cp(s, c), r)
+}
+
+pub open spec fn landed_dst(s: HS, r: int) -> bool {
+    exists|c: int| #[trigger] landed_dst_of(cp(s, c), r)
+}
+
+/// A cut or tag holds `r`'s flush lock from its read to its bump (`mut_hop_cut_unlocked`: it does not).
+pub open spec fn locked_cp(k: Cp, r: int) -> bool {
+    !cfg!(feature = "mut_hop_cut_unlocked") && match k {
+        Cp::Read { src, cut, .. } => cut && src == r,
+        Cp::Landed { src, cut, .. } => cut && src == r,
+        _ => false,
+    }
+}
+
+pub open spec fn locked(s: HS, r: int) -> bool {
+    exists|c: int| #[trigger] locked_cp(cp(s, c), r)
+}
+
+pub open spec fn unchanged(s: HS, src: int, rv: int) -> bool {
+    s.roots.dom().contains(src) && s.roots[src].ver == rv
+}
+
+/// The copy `k` can still commit: a cut always does once it has landed; a fork only if its source is still at the version it read.
+pub open spec fn can_commit(s: HS, k: Cp) -> bool {
+    match k {
+        Cp::Landed { src, rv, cut, .. } => cut || unchanged(s, src, rv),
+        Cp::Bumped { src, rv, cut, .. } => cut || unchanged(s, src, rv),
+        _ => false,
+    }
+}
+
+pub open spec fn live_root(s: HS) -> bool {
+    exists|r: int| #[trigger] rt_named(s, r) && !is_dst(s, r)
+}
+
+pub open spec fn live_copy(s: HS) -> bool {
+    exists|c: int| #[trigger] can_commit(s, cp(s, c))
+}
+
+/// Something names the pack and counts: a committed root, or a copy that can still commit.
+pub open spec fn live(s: HS) -> bool {
+    live_root(s) || live_copy(s)
+}
+
+pub open spec fn any_on(s: HS) -> bool {
+    exists|w: int| #[trigger] col(s, w).gp != Gp::Idle
+}
+
+pub open spec fn listed(c: HCol, snap: bool) -> bool {
+    if snap {
+        c.listed_s
+    } else {
+        c.listed_m
+    }
+}
+
+pub open spec fn unread(c: HCol, r: int) -> bool {
+    c.cur == Some(class_of(is_snap(r))) && c.pend.contains(r)
+}
+
+pub open spec fn step(s: HS, e: HEv) -> HS {
+    match e {
+        HEv::Pub { r } => if s.exists && !any_on(s) && !is_dst(s, r) && !locked(s, r) {
+            HS { roots: s.roots.insert(r, Rt { names: true, ver: s.vc + 1 }), vc: s.vc + 1, ..s }
+        } else {
+            s
+        },
+        HEv::Drop { r } => if rt_named(s, r) && !is_dst(s, r) && !locked(s, r) {
+            HS { roots: s.roots.insert(r, Rt { names: false, ver: s.vc + 1 }), vc: s.vc + 1, ..s }
+        } else {
+            s
+        },
+        HEv::Del { r } => if s.roots.dom().contains(r) && !is_dst(s, r) && !locked(s, r) {
+            HS { roots: s.roots.remove(r), ..s }
+        } else {
+            s
+        },
+        HEv::CpRead { c, src, cut } => if cp(s, c) == Cp::Idle && rt_named(s, src) && !is_dst(s, src) && (!cut || !is_snap(src)) {
+            // `mut_hop_bump_before_land`: the copy bumps the epoch here, before its root lands.
+            let ep = if cfg!(feature = "mut_hop_bump_before_land") { s.ep + 1 } else { s.ep };
+            HS { ep, ..with_cp(s, c, Cp::Read { src, rv: s.roots[src].ver, cut }) }
+        } else {
+            s
+        },
+        HEv::CpLand { c, dst } => match cp(s, c) {
+            Cp::Read { src, rv, cut } => if dst != src && !is_dst(s, dst) && !locked(s, dst) && (!cut || unchanged(s, src, rv)) {
+                HS {
+                    roots: s.roots.insert(dst, Rt { names: true, ver: s.vc + 1 }),
+                    vc: s.vc + 1,
+                    ..with_cp(s, c, Cp::Landed { src, rv, dst, cut })
+                }
+            } else {
+                s
+            },
+            _ => s,
+        },
+        HEv::CpBump { c } => match cp(s, c) {
+            Cp::Landed { src, rv, dst, cut } => {
+                let ep = if cfg!(feature = "mut_hop_bump_before_land") { s.ep } else { s.ep + 1 };
+                HS { ep, ..with_cp(s, c, Cp::Bumped { src, rv, dst, cut }) }
+            },
+            _ => s,
+        },
+        HEv::CpFinish { c } => match cp(s, c) {
+            Cp::Bumped { src, rv, dst, cut } => {
+                let verdict = if cut {
+                    ForkVerdict::Commit
+                } else {
+                    fork_verdict_spec(s.roots.dom().contains(src), unchanged(s, src, rv))
+                };
+                if verdict == ForkVerdict::Commit {
+                    with_cp(s, c, Cp::Idle)
+                } else {
+                    HS { roots: s.roots.remove(dst), ..with_cp(s, c, Cp::Idle) }
+                }
+            },
+            _ => s,
+        },
+        HEv::HStart { w } => if col(s, w).gp == Gp::Idle && s.exists {
+            with_col(s, w, HCol { gp: Gp::Scan, ep_set: !cfg!(feature = "mut_hop_epoch_late"), e0: s.ep, ..new_col() })
+        } else {
+            s
+        },
+        HEv::HEp { w } => if col(s, w).gp == Gp::Scan && !col(s, w).ep_set {
+            with_col(s, w, HCol { ep_set: true, e0: s.ep, ..col(s, w) })
+        } else {
+            s
+        },
+        HEv::HList { w } => {
+            let c = col(s, w);
+            if c.gp == Gp::Scan && c.cur == None::<Root> && (c.ep_set || cfg!(feature = "mut_hop_epoch_late")) {
+                match scan_after_spec(Kind::Pack, c.prev) {
+                    Some(root) => with_col(s, w, HCol {
+                        cur: Some(root),
+                        pend: s.roots.dom().filter(|r: int| is_snap(r) == (root == Root::Snapshots)),
+                        listed_s: c.listed_s || root == Root::Snapshots,
+                        listed_m: c.listed_m || root == Root::Manifests,
+                        ..c
+                    }),
+                    None => s,
+                }
+            } else {
+                s
+            }
+        },
+        HEv::HRead { w, r, readable } => {
+            let c = col(s, w);
+            if c.gp == Gp::Scan && c.cur != None::<Root> && c.pend.contains(r) {
+                let named = readable && rt_named(s, r);
+                with_col(s, w, HCol {
+                    pend: c.pend.remove(r),
+                    complete: c.complete && readable,
+                    found_s: c.found_s || (named && c.cur == Some(Root::Snapshots)),
+                    found_m: c.found_m || (named && c.cur == Some(Root::Manifests)),
+                    ..c
+                })
+            } else {
+                s
+            }
+        },
+        HEv::HEnd { w } => {
+            let c = col(s, w);
+            if c.gp == Gp::Scan && c.cur != None::<Root> && c.pend == Set::<int>::empty() {
+                with_col(s, w, HCol { prev: c.cur, cur: None, ..c })
+            } else {
+                s
+            }
+        },
+        HEv::HFinal { w } => {
+            let c = col(s, w);
+            if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m {
+                // The claim stands and no marker blocks (G); the scans are complete only if every read answered and no copy landed.
+                match delete_decision_spec(true, false, c.found_m, c.found_s, c.complete && c.ep_set && epoch_stable_spec(c.e0, s.ep)) {
+                    FinalAction::Delete => with_col(s, w, HCol { gp: Gp::Pending, ..c }),
+                    FinalAction::Release => with_col(s, w, new_col()),
+                }
+            } else {
+                s
+            }
+        },
+        HEv::HDelete { w } => if col(s, w).gp == Gp::Pending {
+            HS { exists: false, ..with_col(s, w, new_col()) }
+        } else {
+            s
+        },
+        HEv::HCrash { w } => with_col(s, w, new_col()),
+    }
+}
+
+/// The theorem's statement: nothing live names a pack that is not in the store.
+pub open spec fn no_live_pack_missing(s: HS) -> bool {
+    live(s) ==> s.exists
+}
+
+/// What one pass guarantees (whatever the others do): while it has read the epoch and the epoch has not moved, every root that names the
+/// pack and sits in a class it has LISTed is still to be read, or is a copy's landed root (whose bump will move the epoch); and a pass that
+/// decided to delete leaves nothing live.
+pub open spec fn col_inv(s: HS, c: HCol) -> bool {
+    (c.gp == Gp::Scan ==> c.ep_set)
+    && (c.gp == Gp::Scan && c.ep_set ==> c.e0 <= s.ep)
+    && (c.gp == Gp::Scan ==> forall|r: int| #[trigger] c.pend.contains(r) ==> c.cur == Some(class_of(is_snap(r))))
+    && (c.gp == Gp::Scan && c.ep_set && c.e0 == s.ep && c.complete && !c.found_s && !c.found_m ==> forall|r: int|
+        #[trigger] rt_named(s, r) && listed(c, is_snap(r)) ==> unread(c, r) || landed_dst(s, r))
+    && (c.gp == Gp::Pending ==> !live(s))
+}
+
+pub open spec fn cp_inv(s: HS, k: Cp) -> bool {
+    match k {
+        Cp::Idle => true,
+        Cp::Read { src, rv, cut } => rv <= s.vc && (unchanged(s, src, rv) ==> rt_named(s, src) && !is_dst(s, src))
+            && (cut ==> unchanged(s, src, rv)),
+        Cp::Landed { src, rv, dst, cut } => rv <= s.vc && (unchanged(s, src, rv) ==> rt_named(s, src) && !is_dst(s, src))
+            && (cut ==> unchanged(s, src, rv)) && rt_named(s, dst),
+        Cp::Bumped { src, rv, dst, cut } => rv <= s.vc && (unchanged(s, src, rv) ==> rt_named(s, src) && !is_dst(s, src))
+            && rt_named(s, dst),
+    }
+}
+
+pub open spec fn inv(s: HS) -> bool {
+    no_live_pack_missing(s)
+    && s.vc >= 0
+    && s.ep >= 0
+    && (forall|r: int| #[trigger] s.roots.dom().contains(r) ==> s.roots[r].ver <= s.vc)
+    && (forall|c: int| #[trigger] cp_inv(s, cp(s, c)))
+    // one copy per destination
+    && (forall|c1: int, c2: int, r: int| #[trigger] dst_of(cp(s, c1), r) && #[trigger] dst_of(cp(s, c2), r) ==> c1 == c2)
+    && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
+}
+
+pub open spec fn run(s: HS, t: Seq<HEv>) -> HS
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        s
+    } else {
+        run(step(s, t[0]), t.subrange(1, t.len() as int))
+    }
+}
+
+pub open spec fn init_state() -> HS {
+    HS { roots: Map::empty(), vc: 0, ep: 0, cps: Map::empty(), exists: true, cols: Map::empty() }
+}
+
+// ---- The proof ----
+
+/// With the copies unchanged, the questions asked of them have the same answers.
+proof fn lemma_same_cps(s: HS, s2: HS)
+    requires
+        s2.cps == s.cps,
+    ensures
+        forall|c: int| #[trigger] cp(s2, c) == cp(s, c),
+        forall|r: int| is_dst(s2, r) == is_dst(s, r),
+        forall|r: int| landed_dst(s2, r) == landed_dst(s, r),
+        forall|r: int| locked(s2, r) == locked(s, r),
+{
+    assert forall|c: int| #[trigger] cp(s2, c) == cp(s, c) by {}
+    assert forall|r: int| is_dst(s2, r) == is_dst(s, r) by {
+        if is_dst(s, r) {
+            let c = choose|c: int| #[trigger] dst_of(cp(s, c), r);
+            assert(dst_of(cp(s2, c), r));
+        }
+        if is_dst(s2, r) {
+            let c = choose|c: int| #[trigger] dst_of(cp(s2, c), r);
+            assert(dst_of(cp(s, c), r));
+        }
+    }
+    assert forall|r: int| landed_dst(s2, r) == landed_dst(s, r) by {
+        if landed_dst(s, r) {
+            let c = choose|c: int| #[trigger] landed_dst_of(cp(s, c), r);
+            assert(landed_dst_of(cp(s2, c), r));
+        }
+        if landed_dst(s2, r) {
+            let c = choose|c: int| #[trigger] landed_dst_of(cp(s2, c), r);
+            assert(landed_dst_of(cp(s, c), r));
+        }
+    }
+    assert forall|r: int| locked(s2, r) == locked(s, r) by {
+        if locked(s, r) {
+            let c = choose|c: int| #[trigger] locked_cp(cp(s, c), r);
+            assert(locked_cp(cp(s2, c), r));
+        }
+        if locked(s2, r) {
+            let c = choose|c: int| #[trigger] locked_cp(cp(s2, c), r);
+            assert(locked_cp(cp(s, c), r));
+        }
+    }
+}
+
+/// Same roots, same copies: the same things are live.
+proof fn lemma_live_same(s: HS, s2: HS)
+    requires
+        s2.roots == s.roots,
+        s2.cps == s.cps,
+    ensures
+        live(s2) == live(s),
+{
+    lemma_same_cps(s, s2);
+    if live_root(s) {
+        let x = choose|x: int| #[trigger] rt_named(s, x) && !is_dst(s, x);
+        assert(rt_named(s2, x) && !is_dst(s2, x));
+    }
+    if live_root(s2) {
+        let x = choose|x: int| #[trigger] rt_named(s2, x) && !is_dst(s2, x);
+        assert(rt_named(s, x) && !is_dst(s, x));
+    }
+    if live_copy(s) {
+        let c = choose|c: int| #[trigger] can_commit(s, cp(s, c));
+        assert(can_commit(s2, cp(s2, c)));
+    }
+    if live_copy(s2) {
+        let c = choose|c: int| #[trigger] can_commit(s2, cp(s2, c));
+        assert(can_commit(s, cp(s, c)));
+    }
+}
+
+/// A pass's guarantees move to a state with the same epoch, fewer named roots, no fewer landed roots and nothing more live.
+proof fn lemma_col_inv_transfer(s: HS, s2: HS, c: HCol)
+    requires
+        s2.ep == s.ep,
+        forall|x: int| rt_named(s2, x) ==> rt_named(s, x),
+        forall|x: int| landed_dst(s, x) ==> landed_dst(s2, x),
+        live(s2) ==> live(s),
+        col_inv(s, c),
+    ensures
+        col_inv(s2, c),
+{
+    if c.gp == Gp::Scan && c.ep_set && c.e0 == s2.ep && c.complete && !c.found_s && !c.found_m {
+        assert forall|r: int| #[trigger] rt_named(s2, r) && listed(c, is_snap(r)) implies unread(c, r) || landed_dst(s2, r) by {
+            assert(rt_named(s, r) && listed(c, is_snap(r)));
+        }
+    }
+}
+
+/// A write to one key (a drop, a delete, a publish) that no cut holds and no uncommitted child is: the copies' own guarantees stay.
+proof fn lemma_cp_inv_one_key(s: HS, s2: HS, r: int)
+    requires
+        s2.cps == s.cps,
+        s.vc <= s2.vc,
+        forall|x: int| x != r ==> (s2.roots.dom().contains(x) == s.roots.dom().contains(x)),
+        forall|x: int| x != r && s2.roots.dom().contains(x) ==> s2.roots[x] == s.roots[x],
+        s2.roots.dom().contains(r) ==> s2.roots[r].ver > s.vc,
+        !is_dst(s, r),
+        !locked(s, r),
+        forall|c: int| #[trigger] cp_inv(s, cp(s, c)),
+    ensures
+        forall|c: int| #[trigger] cp_inv(s2, cp(s2, c)),
+{
+    lemma_same_cps(s, s2);
+    assert forall|c: int| #[trigger] cp_inv(s2, cp(s2, c)) by {
+        assert(cp_inv(s, cp(s, c)));
+        let k = cp(s, c);
+        match k {
+            Cp::Read { src, rv, cut } => {
+                assert(rv <= s.vc);
+                assert(locked_cp(k, src) || !cut) by { if cut { assert(locked_cp(cp(s, c), src)); } }
+                if cut { assert(src != r) by { if src == r { assert(locked(s, r)); } } }
+            },
+            Cp::Landed { src, rv, dst, cut } => {
+                assert(rv <= s.vc);
+                assert(dst_of(cp(s, c), dst));
+                assert(dst != r) by { if dst == r { assert(is_dst(s, r)); } }
+                if cut { assert(src != r) by { if src == r { assert(locked_cp(cp(s, c), r)); assert(locked(s, r)); } } }
+            },
+            Cp::Bumped { src, rv, dst, cut } => {
+                assert(rv <= s.vc);
+                assert(dst_of(cp(s, c), dst));
+                assert(dst != r) by { if dst == r { assert(is_dst(s, r)); } }
+            },
+            _ => {},
+        }
+    }
+}
+
+proof fn ev_drop(s: HS, r: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::Drop { r })),
+{
+    let s2 = step(s, HEv::Drop { r });
+    if rt_named(s, r) && !is_dst(s, r) && !locked(s, r) {
+        lemma_cp_inv_one_key(s, s2, r);
+        lemma_same_cps(s, s2);
+        assert(live(s2) ==> live(s)) by {
+            if live_root(s2) {
+                let x = choose|x: int| #[trigger] rt_named(s2, x) && !is_dst(s2, x);
+                assert(rt_named(s, x) && !is_dst(s, x));
+            }
+            if live_copy(s2) {
+                let c = choose|c: int| #[trigger] can_commit(s2, cp(s2, c));
+                assert(cp_inv(s, cp(s, c)));
+                assert(can_commit(s, cp(s, c)));
+            }
+        }
+        assert forall|w: int| #[trigger] col_inv(s2, col(s2, w)) by {
+            assert(col_inv(s, col(s, w)));
+            lemma_col_inv_transfer(s, s2, col(s, w));
+        }
+        assert forall|x: int| s2.roots.dom().contains(x) implies s2.roots[x].ver <= s2.vc by {}
+    }
+}
+
+proof fn ev_del(s: HS, r: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::Del { r })),
+{
+    let s2 = step(s, HEv::Del { r });
+    if s.roots.dom().contains(r) && !is_dst(s, r) && !locked(s, r) {
+        lemma_cp_inv_one_key(s, s2, r);
+        lemma_same_cps(s, s2);
+        assert(live(s2) ==> live(s)) by {
+            if live_root(s2) {
+                let x = choose|x: int| #[trigger] rt_named(s2, x) && !is_dst(s2, x);
+                assert(rt_named(s, x) && !is_dst(s, x));
+            }
+            if live_copy(s2) {
+                let c = choose|c: int| #[trigger] can_commit(s2, cp(s2, c));
+                assert(cp_inv(s, cp(s, c)));
+                assert(can_commit(s, cp(s, c)));
+            }
+        }
+        assert forall|w: int| #[trigger] col_inv(s2, col(s2, w)) by {
+            assert(col_inv(s, col(s, w)));
+            lemma_col_inv_transfer(s, s2, col(s, w));
+        }
+    }
+}
+
+proof fn ev_pub(s: HS, r: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::Pub { r })),
+{
+    let s2 = step(s, HEv::Pub { r });
+    if s.exists && !any_on(s) && !is_dst(s, r) && !locked(s, r) {
+        lemma_cp_inv_one_key(s, s2, r);
+        lemma_same_cps(s, s2);
+        assert forall|w: int| #[trigger] col_inv(s2, col(s2, w)) by {
+            let c = col(s, w);
+            assert(col(s2, w) == c);
+            if c.gp != Gp::Idle {
+                assert(any_on(s));
+            }
+            assert(c.gp == Gp::Idle);
+            assert(col_inv(s2, c));
+        }
+        assert forall|x: int| s2.roots.dom().contains(x) implies s2.roots[x].ver <= s2.vc by {}
+    }
+}
+
+proof fn ev_cpread(s: HS, c: int, src: int, cut: bool)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::CpRead { c, src, cut })),
+{
+    let s2 = step(s, HEv::CpRead { c, src, cut });
+    if cp(s, c) == Cp::Idle && rt_named(s, src) && !is_dst(s, src) && (!cut || !is_snap(src)) {
+        let k = Cp::Read { src, rv: s.roots[src].ver, cut };
+        assert forall|c2: int| #[trigger] cp(s2, c2) == if c2 == c { k } else { cp(s, c2) } by {}
+        assert forall|r: int| is_dst(s2, r) == is_dst(s, r) by {
+            if is_dst(s, r) {
+                let c3 = choose|c3: int| #[trigger] dst_of(cp(s, c3), r);
+                assert(c3 != c);
+                assert(dst_of(cp(s2, c3), r));
+            }
+            if is_dst(s2, r) {
+                let c3 = choose|c3: int| #[trigger] dst_of(cp(s2, c3), r);
+                assert(dst_of(cp(s, c3), r));
+            }
+        }
+        assert forall|r: int| landed_dst(s2, r) == landed_dst(s, r) by {
+            if landed_dst(s, r) {
+                let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s, c3), r);
+                assert(c3 != c);
+                assert(landed_dst_of(cp(s2, c3), r));
+            }
+            if landed_dst(s2, r) {
+                let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s2, c3), r);
+                assert(landed_dst_of(cp(s, c3), r));
+            }
+        }
+        assert(live(s2) ==> live(s)) by {
+            if live_root(s2) {
+                let x = choose|x: int| #[trigger] rt_named(s2, x) && !is_dst(s2, x);
+                assert(rt_named(s, x) && !is_dst(s, x));
+            }
+            if live_copy(s2) {
+                let c3 = choose|c3: int| #[trigger] can_commit(s2, cp(s2, c3));
+                assert(c3 != c);
+                assert(can_commit(s, cp(s, c3)));
+            }
+        }
+        assert forall|c2: int| #[trigger] cp_inv(s2, cp(s2, c2)) by {
+            assert(cp_inv(s, cp(s, c2)));
+        }
+        assert forall|w: int| #[trigger] col_inv(s2, col(s2, w)) by {
+            let cl = col(s, w);
+            assert(col(s2, w) == cl);
+            assert(col_inv(s, cl));
+            lemma_col_inv_transfer(s, s2, cl);
+        }
+        assert forall|c1: int, c2: int, r: int| #[trigger] dst_of(cp(s2, c1), r) && #[trigger] dst_of(cp(s2, c2), r) implies c1 == c2 by {
+            assert(dst_of(cp(s, c1), r) && dst_of(cp(s, c2), r));
+        }
+    }
+}
+
+proof fn ev_cpland(s: HS, c: int, dst: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::CpLand { c, dst })),
+{
+    let s2 = step(s, HEv::CpLand { c, dst });
+    match cp(s, c) {
+        Cp::Read { src, rv, cut } => {
+            if dst != src && !is_dst(s, dst) && !locked(s, dst) && (!cut || unchanged(s, src, rv)) {
+                let k = Cp::Landed { src, rv, dst, cut };
+                assert(cp_inv(s, cp(s, c)));
+                assert forall|c2: int| #[trigger] cp(s2, c2) == if c2 == c { k } else { cp(s, c2) } by {}
+                assert forall|x: int| s2.roots.dom().contains(x) && x != dst implies s2.roots[x] == s.roots[x] by {}
+                assert forall|r: int| is_dst(s2, r) == (r == dst || is_dst(s, r)) by {
+                    if is_dst(s, r) {
+                        let c3 = choose|c3: int| #[trigger] dst_of(cp(s, c3), r);
+                        assert(c3 != c);
+                        assert(dst_of(cp(s2, c3), r));
+                    }
+                    if r == dst {
+                        assert(dst_of(cp(s2, c), r));
+                    }
+                    if is_dst(s2, r) {
+                        let c3 = choose|c3: int| #[trigger] dst_of(cp(s2, c3), r);
+                        if c3 != c {
+                            assert(dst_of(cp(s, c3), r));
+                        }
+                    }
+                }
+                assert forall|r: int| landed_dst(s2, r) == (r == dst || landed_dst(s, r)) by {
+                    if landed_dst(s, r) {
+                        let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s, c3), r);
+                        assert(c3 != c);
+                        assert(landed_dst_of(cp(s2, c3), r));
+                    }
+                    if r == dst {
+                        assert(landed_dst_of(cp(s2, c), r));
+                    }
+                    if landed_dst(s2, r) {
+                        let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s2, c3), r);
+                        if c3 != c {
+                            assert(landed_dst_of(cp(s, c3), r));
+                        }
+                    }
+                }
+                assert forall|r: int| locked(s2, r) == locked(s, r) by {
+                    if locked(s, r) {
+                        let c3 = choose|c3: int| #[trigger] locked_cp(cp(s, c3), r);
+                        assert(locked_cp(cp(s2, c3), r));
+                    }
+                    if locked(s2, r) {
+                        let c3 = choose|c3: int| #[trigger] locked_cp(cp(s2, c3), r);
+                        assert(locked_cp(cp(s, c3), r));
+                    }
+                }
+                // Nothing newly live: a copy that can commit has a source that names the pack.
+                assert(live(s2) ==> live(s)) by {
+                    if live_root(s2) {
+                        let x = choose|x: int| #[trigger] rt_named(s2, x) && !is_dst(s2, x);
+                        assert(x != dst);
+                        assert(rt_named(s, x) && !is_dst(s, x));
+                    }
+                    if live_copy(s2) {
+                        let c3 = choose|c3: int| #[trigger] can_commit(s2, cp(s2, c3));
+                        if c3 == c {
+                            assert(unchanged(s, src, rv));
+                            assert(rt_named(s, src) && !is_dst(s, src));
+                        } else {
+                            assert(cp_inv(s, cp(s, c3)));
+                            assert(can_commit(s, cp(s, c3)));
+                        }
+                    }
+                }
+                assert forall|c2: int| #[trigger] cp_inv(s2, cp(s2, c2)) by {
+                    assert(cp_inv(s, cp(s, c2)));
+                    if c2 != c {
+                        match cp(s, c2) {
+                            Cp::Read { src: s3, rv: r3, cut: cut3 } => {
+                                if cut3 { assert(s3 != dst) by { if s3 == dst { assert(locked_cp(cp(s, c2), dst)); assert(locked(s, dst)); } } }
+                            },
+                            Cp::Landed { src: s3, rv: r3, dst: d3, cut: cut3 } => {
+                                assert(dst_of(cp(s, c2), d3));
+                                assert(d3 != dst) by { if d3 == dst { assert(is_dst(s, dst)); } }
+                                if cut3 { assert(s3 != dst) by { if s3 == dst { assert(locked_cp(cp(s, c2), dst)); assert(locked(s, dst)); } } }
+                            },
+                            Cp::Bumped { src: s3, rv: r3, dst: d3, cut: cut3 } => {
+                                assert(dst_of(cp(s, c2), d3));
+                                assert(d3 != dst) by { if d3 == dst { assert(is_dst(s, dst)); } }
+                            },
+                            _ => {},
+                        }
+                    } else {
+                        assert(rv <= s.vc);
+                    }
+                }
+                assert forall|c1: int, c2: int, r: int| #[trigger] dst_of(cp(s2, c1), r) && #[trigger] dst_of(cp(s2, c2), r) implies c1 == c2 by {
+                    if r == dst {
+                        if c1 != c { assert(dst_of(cp(s, c1), r)); assert(is_dst(s, dst)); }
+                        if c2 != c { assert(dst_of(cp(s, c2), r)); assert(is_dst(s, dst)); }
+                    } else {
+                        if c1 != c && c2 != c { assert(dst_of(cp(s, c1), r) && dst_of(cp(s, c2), r)); }
+                    }
+                }
+                assert forall|w: int| #[trigger] col_inv(s2, col(s2, w)) by {
+                    let cl = col(s, w);
+                    assert(col(s2, w) == cl);
+                    assert(col_inv(s, cl));
+                    if cl.gp == Gp::Scan && cl.ep_set && cl.e0 == s2.ep && cl.complete && !cl.found_s && !cl.found_m {
+                        assert forall|r: int| #[trigger] rt_named(s2, r) && listed(cl, is_snap(r)) implies unread(cl, r) || landed_dst(s2, r) by {
+                            if r != dst {
+                                assert(rt_named(s, r) && listed(cl, is_snap(r)));
+                            }
+                        }
+                    }
+                    if cl.gp == Gp::Pending {
+                        assert(!live(s));
+                    }
+                }
+                assert forall|x: int| s2.roots.dom().contains(x) implies s2.roots[x].ver <= s2.vc by {}
+            }
+        },
+        _ => {},
+    }
+}
+
+proof fn ev_cpbump(s: HS, c: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::CpBump { c })),
+{
+    let s2 = step(s, HEv::CpBump { c });
+    match cp(s, c) {
+        Cp::Landed { src, rv, dst, cut } => {
+            let k = Cp::Bumped { src, rv, dst, cut };
+            assert(cp_inv(s, cp(s, c)));
+            assert forall|c2: int| #[trigger] cp(s2, c2) == if c2 == c { k } else { cp(s, c2) } by {}
+            assert forall|r: int| is_dst(s2, r) == is_dst(s, r) by {
+                if is_dst(s, r) {
+                    let c3 = choose|c3: int| #[trigger] dst_of(cp(s, c3), r);
+                    if c3 == c { assert(dst_of(cp(s2, c), r)); } else { assert(dst_of(cp(s2, c3), r)); }
+                }
+                if is_dst(s2, r) {
+                    let c3 = choose|c3: int| #[trigger] dst_of(cp(s2, c3), r);
+                    if c3 == c { assert(dst_of(cp(s, c), r)); } else { assert(dst_of(cp(s, c3), r)); }
+                }
+            }
+            assert(live(s2) ==> live(s)) by {
+                if live_root(s2) {
+                    let x = choose|x: int| #[trigger] rt_named(s2, x) && !is_dst(s2, x);
+                    assert(rt_named(s, x) && !is_dst(s, x));
+                }
+                if live_copy(s2) {
+                    let c3 = choose|c3: int| #[trigger] can_commit(s2, cp(s2, c3));
+                    if c3 == c { assert(can_commit(s, cp(s, c))); } else { assert(can_commit(s, cp(s, c3))); }
+                }
+            }
+            assert(live(s) ==> live(s2)) by {
+                if live_root(s) {
+                    let x = choose|x: int| #[trigger] rt_named(s, x) && !is_dst(s, x);
+                    assert(rt_named(s2, x) && !is_dst(s2, x));
+                }
+                if live_copy(s) {
+                    let c3 = choose|c3: int| #[trigger] can_commit(s, cp(s, c3));
+                    if c3 == c { assert(can_commit(s2, cp(s2, c))); } else { assert(can_commit(s2, cp(s2, c3))); }
+                }
+            }
+            assert forall|c2: int| #[trigger] cp_inv(s2, cp(s2, c2)) by {
+                assert(cp_inv(s, cp(s, c2)));
+            }
+            assert forall|c1: int, c2: int, r: int| #[trigger] dst_of(cp(s2, c1), r) && #[trigger] dst_of(cp(s2, c2), r) implies c1 == c2 by {
+                assert(dst_of(cp(s, c1), r) && dst_of(cp(s, c2), r));
+            }
+            assert forall|w: int| #[trigger] col_inv(s2, col(s2, w)) by {
+                let cl = col(s, w);
+                assert(col(s2, w) == cl);
+                assert(col_inv(s, cl));
+                if cl.gp == Gp::Scan && cl.ep_set {
+                    assert(cl.e0 <= s.ep);
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+proof fn ev_cpfinish(s: HS, c: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::CpFinish { c })),
+{
+    let s2 = step(s, HEv::CpFinish { c });
+    match cp(s, c) {
+        Cp::Bumped { src, rv, dst, cut } => {
+            assert(cp_inv(s, cp(s, c)));
+            assert(dst_of(cp(s, c), dst));
+            assert forall|c2: int| #[trigger] cp(s2, c2) == if c2 == c { Cp::Idle } else { cp(s, c2) } by {}
+            assert forall|r: int| is_dst(s2, r) ==> is_dst(s, r) by {
+                if is_dst(s2, r) {
+                    let c3 = choose|c3: int| #[trigger] dst_of(cp(s2, c3), r);
+                    assert(dst_of(cp(s, c3), r));
+                }
+            }
+            assert forall|r: int| landed_dst(s, r) ==> landed_dst(s2, r) by {
+                if landed_dst(s, r) {
+                    let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s, c3), r);
+                    assert(c3 != c);
+                    assert(landed_dst_of(cp(s2, c3), r));
+                }
+            }
+            let verdict = if cut { ForkVerdict::Commit } else { fork_verdict_spec(s.roots.dom().contains(src), unchanged(s, src, rv)) };
+            if verdict == ForkVerdict::Commit {
+                // A commit needs `can_commit`: a cut always commits, a fork only with its source unchanged (`fork_verdict_spec`).
+                assert(can_commit(s, cp(s, c)));
+                assert(live_copy(s));
+            }
+            assert(live(s2) ==> live(s)) by {
+                if live_root(s2) {
+                    let x = choose|x: int| #[trigger] rt_named(s2, x) && !is_dst(s2, x);
+                    assert(rt_named(s, x));
+                    if x != dst {
+                        assert(!is_dst(s, x)) by {
+                            if is_dst(s, x) {
+                                let c3 = choose|c3: int| #[trigger] dst_of(cp(s, c3), x);
+                                if c3 == c { assert(x == dst); } else { assert(dst_of(cp(s2, c3), x)); }
+                            }
+                        }
+                    } else {
+                        assert(verdict == ForkVerdict::Commit);
+                    }
+                }
+                if live_copy(s2) {
+                    let c3 = choose|c3: int| #[trigger] can_commit(s2, cp(s2, c3));
+                    assert(c3 != c);
+                    assert(cp_inv(s, cp(s, c3)));
+                    assert(can_commit(s, cp(s, c3)));
+                }
+            }
+            assert forall|c1: int, c2: int, r: int| #[trigger] dst_of(cp(s2, c1), r) && #[trigger] dst_of(cp(s2, c2), r) implies c1 == c2 by {
+                assert(dst_of(cp(s, c1), r) && dst_of(cp(s, c2), r));
+            }
+            assert forall|x: int| s2.roots.dom().contains(x) implies s2.roots[x].ver <= s2.vc by {}
+            assert forall|c2: int| #[trigger] cp_inv(s2, cp(s2, c2)) by {
+                assert(cp_inv(s, cp(s, c2)));
+                if c2 != c {
+                    match cp(s, c2) {
+                        Cp::Read { src: s3, rv: r3, cut: cut3 } => {
+                            if cut3 { assert(unchanged(s, s3, r3)); assert(is_dst(s, dst)); assert(s3 != dst); }
+                        },
+                        Cp::Landed { src: s3, rv: r3, dst: d3, cut: cut3 } => {
+                            assert(dst_of(cp(s, c2), d3));
+                            assert(d3 != dst) by { if d3 == dst { assert(c2 == c); } }
+                            if cut3 { assert(unchanged(s, s3, r3)); assert(is_dst(s, dst)); assert(s3 != dst); }
+                        },
+                        Cp::Bumped { src: s3, rv: r3, dst: d3, cut: cut3 } => {
+                            assert(dst_of(cp(s, c2), d3));
+                            assert(d3 != dst) by { if d3 == dst { assert(c2 == c); } }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            assert forall|w: int| #[trigger] col_inv(s2, col(s2, w)) by {
+                let cl = col(s, w);
+                assert(col(s2, w) == cl);
+                assert(col_inv(s, cl));
+                assert forall|x: int| rt_named(s2, x) implies rt_named(s, x) by {}
+                lemma_col_inv_transfer(s, s2, cl);
+            }
+        },
+        _ => {},
+    }
+}
+
+
+/// An event that changes only the passes (and the store's existence of the pack): the roots, the copies and the epoch stand.
+proof fn lemma_cols_only(s: HS, s2: HS)
+    requires
+        inv(s),
+        s2.roots == s.roots,
+        s2.cps == s.cps,
+        s2.vc == s.vc,
+        s2.ep == s.ep,
+    ensures
+        live(s2) == live(s),
+        s2.vc >= 0,
+        s2.ep >= 0,
+        forall|r: int| #[trigger] s2.roots.dom().contains(r) ==> s2.roots[r].ver <= s2.vc,
+        forall|c: int| #[trigger] cp_inv(s2, cp(s2, c)),
+        forall|c1: int, c2: int, r: int| #[trigger] dst_of(cp(s2, c1), r) && #[trigger] dst_of(cp(s2, c2), r) ==> c1 == c2,
+        forall|cl: HCol| col_inv(s, cl) ==> col_inv(s2, cl),
+{
+    lemma_live_same(s, s2);
+    lemma_same_cps(s, s2);
+    assert forall|c: int| #[trigger] cp_inv(s2, cp(s2, c)) by {
+        assert(cp_inv(s, cp(s, c)));
+    }
+    assert forall|cl: HCol| col_inv(s, cl) implies col_inv(s2, cl) by {
+        assert forall|x: int| rt_named(s2, x) implies rt_named(s, x) by {}
+        assert forall|x: int| landed_dst(s, x) implies landed_dst(s2, x) by {}
+        lemma_col_inv_transfer(s, s2, cl);
+    }
+    assert forall|c1: int, c2: int, r: int| #[trigger] dst_of(cp(s2, c1), r) && #[trigger] dst_of(cp(s2, c2), r) implies c1 == c2 by {
+        assert(dst_of(cp(s, c1), r) && dst_of(cp(s, c2), r));
+    }
+}
+
+proof fn ev_hstart(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HStart { w })),
+{
+    let s2 = step(s, HEv::HStart { w });
+    if col(s, w).gp == Gp::Idle && s.exists {
+        lemma_cols_only(s, s2);
+        assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+            if x == w {
+                assert(col(s2, x) == s2.cols[w]);
+            } else {
+                assert(col(s2, x) == col(s, x));
+                assert(col_inv(s, col(s, x)));
+            }
+        }
+    }
+}
+
+proof fn ev_hep(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HEp { w })),
+{
+    assert(col_inv(s, col(s, w)));
+}
+
+proof fn ev_hlist(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HList { w })),
+{
+    let s2 = step(s, HEv::HList { w });
+    let c = col(s, w);
+    if c.gp == Gp::Scan && c.cur == None::<Root> && (c.ep_set || cfg!(feature = "mut_hop_epoch_late")) {
+        match scan_after_spec(Kind::Pack, c.prev) {
+            Some(root) => {
+                let c2 = HCol {
+                    cur: Some(root),
+                    pend: s.roots.dom().filter(|r: int| is_snap(r) == (root == Root::Snapshots)),
+                    listed_s: c.listed_s || root == Root::Snapshots,
+                    listed_m: c.listed_m || root == Root::Manifests,
+                    ..c
+                };
+                assert(s2 == with_col(s, w, c2));
+                lemma_cols_only(s, s2);
+                assert(col_inv(s, c));
+                assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+                    if x == w {
+                        assert(col(s2, x) == c2);
+                        assert forall|r: int| #[trigger] c2.pend.contains(r) implies c2.cur == Some(class_of(is_snap(r))) by {
+                            assert(s.roots.dom().contains(r) && is_snap(r) == (root == Root::Snapshots));
+                        }
+                        if c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
+                            assert forall|r: int| #[trigger] rt_named(s, r) && listed(c2, is_snap(r)) implies unread(c2, r) || landed_dst(s, r) by {
+                                if is_snap(r) == (root == Root::Snapshots) {
+                                    assert(s.roots.dom().contains(r));
+                                    assert(c2.pend.contains(r));
+                                } else {
+                                    assert(listed(c, is_snap(r)));
+                                }
+                            }
+                        }
+                    } else {
+                        assert(col(s2, x) == col(s, x));
+                        assert(col_inv(s, col(s, x)));
+                    }
+                }
+            },
+            None => {},
+        }
+    }
+}
+
+proof fn ev_hread(s: HS, w: int, r: int, readable: bool)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HRead { w, r, readable })),
+{
+    let s2 = step(s, HEv::HRead { w, r, readable });
+    let c = col(s, w);
+    if c.gp == Gp::Scan && c.cur != None::<Root> && c.pend.contains(r) {
+        let named = readable && rt_named(s, r);
+        let c2 = HCol {
+            pend: c.pend.remove(r),
+            complete: c.complete && readable,
+            found_s: c.found_s || (named && c.cur == Some(Root::Snapshots)),
+            found_m: c.found_m || (named && c.cur == Some(Root::Manifests)),
+            ..c
+        };
+        assert(s2 == with_col(s, w, c2));
+        lemma_cols_only(s, s2);
+        assert(col_inv(s, c));
+        assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+            if x == w {
+                assert(col(s2, x) == c2);
+                assert forall|y: int| #[trigger] c2.pend.contains(y) implies c2.cur == Some(class_of(is_snap(y))) by {
+                    assert(c.pend.contains(y));
+                }
+                if c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
+                    assert forall|y: int| #[trigger] rt_named(s, y) && listed(c2, is_snap(y)) implies unread(c2, y) || landed_dst(s, y) by {
+                        assert(listed(c, is_snap(y)));
+                        if unread(c, y) && y == r {
+                            assert(c.cur == Some(class_of(is_snap(r))));
+                            assert(readable && rt_named(s, r));
+                        }
+                    }
+                }
+            } else {
+                assert(col(s2, x) == col(s, x));
+                assert(col_inv(s, col(s, x)));
+            }
+        }
+    }
+}
+
+proof fn ev_hend(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HEnd { w })),
+{
+    let s2 = step(s, HEv::HEnd { w });
+    let c = col(s, w);
+    if c.gp == Gp::Scan && c.cur != None::<Root> && c.pend == Set::<int>::empty() {
+        let c2 = HCol { prev: c.cur, cur: None, ..c };
+        assert(s2 == with_col(s, w, c2));
+        lemma_cols_only(s, s2);
+        assert(col_inv(s, c));
+        assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+            if x == w {
+                assert(col(s2, x) == c2);
+                assert forall|y: int| #[trigger] c2.pend.contains(y) implies c2.cur == Some(class_of(is_snap(y))) by {
+                    assert(!c.pend.contains(y));
+                }
+                if c2.gp == Gp::Scan && c2.ep_set && c2.e0 == s.ep && c2.complete && !c2.found_s && !c2.found_m {
+                    assert forall|y: int| #[trigger] rt_named(s, y) && listed(c2, is_snap(y)) implies unread(c2, y) || landed_dst(s, y) by {
+                        assert(listed(c, is_snap(y)));
+                        assert(!c.pend.contains(y));
+                    }
+                }
+            } else {
+                assert(col(s2, x) == col(s, x));
+                assert(col_inv(s, col(s, x)));
+            }
+        }
+    }
+}
+
+/// The decision to delete: with the epoch unchanged and nothing found, nothing is live (the heart of the theorem).
+proof fn lemma_a_clean_epoch_stable_scan_leaves_nothing_live(s: HS, c: HCol)
+    requires
+        inv(s),
+        col_inv(s, c),
+        c.gp == Gp::Scan,
+        c.cur == None::<Root>,
+        c.listed_s,
+        c.listed_m,
+        c.ep_set,
+        c.e0 == s.ep,
+        c.complete,
+        !c.found_s,
+        !c.found_m,
+    ensures
+        !live(s),
+{
+    assert forall|x: int| rt_named(s, x) implies landed_dst(s, x) by {
+        assert(listed(c, is_snap(x)));
+    }
+    if live_root(s) {
+        let x = choose|x: int| #[trigger] rt_named(s, x) && !is_dst(s, x);
+        assert(landed_dst(s, x));
+        let c3 = choose|c3: int| #[trigger] landed_dst_of(cp(s, c3), x);
+        assert(dst_of(cp(s, c3), x));
+        assert(is_dst(s, x));
+    }
+    if live_copy(s) {
+        let c3 = choose|c3: int| #[trigger] can_commit(s, cp(s, c3));
+        assert(cp_inv(s, cp(s, c3)));
+        match cp(s, c3) {
+            Cp::Landed { src, rv, dst, cut } => {
+                assert(unchanged(s, src, rv));
+                assert(rt_named(s, src) && !is_dst(s, src));
+                assert(landed_dst(s, src));
+                let c4 = choose|c4: int| #[trigger] landed_dst_of(cp(s, c4), src);
+                assert(dst_of(cp(s, c4), src));
+                assert(is_dst(s, src));
+            },
+            Cp::Bumped { src, rv, dst, cut } => {
+                if unchanged(s, src, rv) {
+                    assert(rt_named(s, src) && !is_dst(s, src));
+                    assert(landed_dst(s, src));
+                    let c4 = choose|c4: int| #[trigger] landed_dst_of(cp(s, c4), src);
+                    assert(dst_of(cp(s, c4), src));
+                    assert(is_dst(s, src));
+                } else {
+                    assert(rt_named(s, dst));
+                    assert(dst_of(cp(s, c3), dst));
+                    assert(landed_dst(s, dst));
+                    let c4 = choose|c4: int| #[trigger] landed_dst_of(cp(s, c4), dst);
+                    assert(dst_of(cp(s, c4), dst));
+                    assert(c4 == c3);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+proof fn ev_hfinal(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HFinal { w })),
+{
+    let s2 = step(s, HEv::HFinal { w });
+    let c = col(s, w);
+    if c.gp == Gp::Scan && c.cur == None::<Root> && c.listed_s && c.listed_m {
+        assert(col_inv(s, c));
+        let ok = c.complete && c.ep_set && epoch_stable_spec(c.e0, s.ep);
+        match delete_decision_spec(true, false, c.found_m, c.found_s, ok) {
+            FinalAction::Delete => {
+                let c2 = HCol { gp: Gp::Pending, ..c };
+                assert(s2 == with_col(s, w, c2));
+                assert(ok && !c.found_m && !c.found_s);
+                lemma_a_clean_epoch_stable_scan_leaves_nothing_live(s, c);
+                lemma_cols_only(s, s2);
+                assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+                    if x == w {
+                        assert(col(s2, x) == c2);
+                    } else {
+                        assert(col(s2, x) == col(s, x));
+                        assert(col_inv(s, col(s, x)));
+                    }
+                }
+            },
+            FinalAction::Release => {
+                assert(s2 == with_col(s, w, new_col()));
+                lemma_cols_only(s, s2);
+                assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+                    if x == w {
+                        assert(col(s2, x) == new_col());
+                    } else {
+                        assert(col(s2, x) == col(s, x));
+                        assert(col_inv(s, col(s, x)));
+                    }
+                }
+            },
+        }
+    }
+}
+
+proof fn ev_hdelete(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HDelete { w })),
+{
+    let s2 = step(s, HEv::HDelete { w });
+    if col(s, w).gp == Gp::Pending {
+        assert(col_inv(s, col(s, w)));
+        lemma_cols_only(s, s2);
+        assert(!live(s));
+        assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+            if x == w {
+                assert(col(s2, x) == new_col());
+            } else {
+                assert(col(s2, x) == col(s, x));
+                assert(col_inv(s, col(s, x)));
+            }
+        }
+    }
+}
+
+proof fn ev_hcrash(s: HS, w: int)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, HEv::HCrash { w })),
+{
+    let s2 = step(s, HEv::HCrash { w });
+    lemma_cols_only(s, s2);
+    assert forall|x: int| #[trigger] col_inv(s2, col(s2, x)) by {
+        if x == w {
+            assert(col(s2, x) == new_col());
+        } else {
+            assert(col(s2, x) == col(s, x));
+            assert(col_inv(s, col(s, x)));
+        }
+    }
+}
+
+pub proof fn lemma_every_event_keeps_the_invariant(s: HS, e: HEv)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, e)),
+{
+    match e {
+        HEv::Pub { r } => ev_pub(s, r),
+        HEv::Drop { r } => ev_drop(s, r),
+        HEv::Del { r } => ev_del(s, r),
+        HEv::CpRead { c, src, cut } => ev_cpread(s, c, src, cut),
+        HEv::CpLand { c, dst } => ev_cpland(s, c, dst),
+        HEv::CpBump { c } => ev_cpbump(s, c),
+        HEv::CpFinish { c } => ev_cpfinish(s, c),
+        HEv::HStart { w } => ev_hstart(s, w),
+        HEv::HEp { w } => ev_hep(s, w),
+        HEv::HList { w } => ev_hlist(s, w),
+        HEv::HRead { w, r, readable } => ev_hread(s, w, r, readable),
+        HEv::HEnd { w } => ev_hend(s, w),
+        HEv::HFinal { w } => ev_hfinal(s, w),
+        HEv::HDelete { w } => ev_hdelete(s, w),
+        HEv::HCrash { w } => ev_hcrash(s, w),
+    }
+}
+
+pub proof fn lemma_the_initial_state_is_in_the_invariant()
+    ensures
+        inv(init_state()),
+{
+    let s = init_state();
+    assert(!live(s)) by {
+        if live_root(s) {
+            let x = choose|x: int| #[trigger] rt_named(s, x) && !is_dst(s, x);
+        }
+        if live_copy(s) {
+            let c = choose|c: int| #[trigger] can_commit(s, cp(s, c));
+        }
+    }
+    assert forall|c: int| #[trigger] cp_inv(s, cp(s, c)) by {}
+    assert forall|w: int| #[trigger] col_inv(s, col(s, w)) by {}
+}
+
+/// Theorem H: along every sequence of events, of any number of passes and copies in flight, no committed root and no copy that can still
+/// commit names a pack that is not in the store.
+pub proof fn thm_h_no_live_pack_is_deleted(s: HS, t: Seq<HEv>)
+    requires
+        inv(s),
+    ensures
+        no_live_pack_missing(run(s, t)),
+    decreases t.len(),
+{
+    if t.len() > 0 {
+        lemma_every_event_keeps_the_invariant(s, t[0]);
+        thm_h_no_live_pack_is_deleted(step(s, t[0]), t.subrange(1, t.len() as int));
+    }
+}
+
+pub proof fn thm_h_from_the_empty_store(t: Seq<HEv>)
+    ensures
+        no_live_pack_missing(run(init_state(), t)),
+{
+    lemma_the_initial_state_is_in_the_invariant();
+    thm_h_no_live_pack_is_deleted(init_state(), t);
+}
+
+} // verus!

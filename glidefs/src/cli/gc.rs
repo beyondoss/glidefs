@@ -195,6 +195,11 @@ struct GcStats {
     leases_waiting: usize,
     /// Claims or deletes a pass did not start because its lease would expire first (left to the next pass).
     claims_expired: usize,
+    /// Passes whose second scan was not trusted because a copy (a fork, a cut, a tag, a promote) landed during it: every pack kept
+    /// (`gc_liveness::epoch_stable`).
+    copy_epoch_moved: usize,
+    /// Passes whose copy epoch could not be read: every pack kept.
+    copy_epoch_unreadable: usize,
     /// Lone leases that could not be listed or deleted: logged at error, retried next pass.
     leases_unreaped: usize,
     /// Own layer or blob claims whose delete failed on every try (`attempts::Site::ClaimRelease`): only the owner's token may remove a claim
@@ -242,6 +247,8 @@ impl GcStats {
         self.leases_reaped += other.leases_reaped;
         self.leases_waiting += other.leases_waiting;
         self.claims_expired += other.claims_expired;
+        self.copy_epoch_moved += other.copy_epoch_moved;
+        self.copy_epoch_unreadable += other.copy_epoch_unreadable;
         self.leases_unreaped += other.leases_unreaped;
         self.claims_undeleted += other.claims_undeleted;
         self.budget_denied += other.budget_denied;
@@ -357,6 +364,8 @@ pub async fn run_gc(
     println!("Leases waiting:          {}", stats.leases_waiting);
     println!("Leases unreaped:         {}", stats.leases_unreaped);
     println!("Claims past lease expiry:{}", stats.claims_expired);
+    println!("Copy epoch moved:        {}", stats.copy_epoch_moved);
+    println!("Copy epoch unreadable:   {}", stats.copy_epoch_unreadable);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Claims undeleted:        {}", stats.claims_undeleted);
     println!("Budget denied:           {}", stats.budget_denied);
@@ -1406,11 +1415,37 @@ async fn reconcile_chunk_packs(
         .iter()
         .map(|&(key, _, _)| (key, ListedPack { written: pass_start, in_manifest: false, in_snapshot: false }))
         .collect();
-    let (complete2, _) = if second.is_empty() {
-        (true, ())
+    // Theorem H: the epoch is read before the first LIST and again after the last read; a copy that landed in between may be a root this scan
+    // did not read while the root it copied from dropped the pack before the scan read that. Unreadable or moved: nothing is deleted.
+    let (complete2, epoch_moved) = if second.is_empty() {
+        (true, false)
     } else {
-        scan_roots(content_store, &mut second, &mut GcStats::default()).await
+        match content_store.copy_epoch().await {
+            Err(e) => {
+                stats.copy_epoch_unreadable += 1;
+                warn!(error = %e, "every pack kept: the copy epoch could not be read");
+                (false, false)
+            }
+            Ok(before) => {
+                let (scanned, _) = scan_roots(content_store, &mut second, &mut GcStats::default()).await;
+                match content_store.copy_epoch().await {
+                    Err(e) => {
+                        stats.copy_epoch_unreadable += 1;
+                        warn!(error = %e, "every pack kept: the copy epoch could not be read");
+                        (false, false)
+                    }
+                    Ok(after) => {
+                        let stable = gc_liveness::epoch_stable(before, after);
+                        (scanned && stable, !stable)
+                    }
+                }
+            }
+        }
     };
+    if epoch_moved {
+        stats.copy_epoch_moved += 1;
+        warn!("every pack kept: a copy landed during the second scan");
+    }
     for ((chunk_idx, pack_id), own_claim, blocking) in claimed {
         let listed = &second[&(chunk_idx, pack_id)];
         let mut decision = gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2);
@@ -1887,6 +1922,9 @@ impl GcTestReport {
     }
     pub fn claims_expired(&self) -> usize {
         self.stats.claims_expired
+    }
+    pub fn copy_epoch_moved(&self) -> usize {
+        self.stats.copy_epoch_moved
     }
     pub fn leases_unreaped(&self) -> usize {
         self.stats.leases_unreaped

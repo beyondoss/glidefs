@@ -244,6 +244,14 @@ mut_g2_today = []
 mut_g3_no_recheck = []
 # A pass scans the manifests before the snapshots.
 mut_g3_manifests_first = []
+# gc_hop: a pass trusts its second scan whatever copy landed during it (today): Verus red in `gc_hop::thm_h_no_live_pack_is_deleted`; glidefs `gfs_gc_hop_chain` and kernels `gc_hop::epoch`.
+mut_hop_today = []
+# gc_hop: a pass reads the copy epoch after its first LIST (Verus red).
+mut_hop_epoch_late = []
+# gc_hop: a copy bumps the epoch before its root lands (Verus red).
+mut_hop_bump_before_land = []
+# gc_hop: a cut does not hold its source head's flush lock until it bumps (Verus red).
+mut_hop_cut_unlocked = []
 # An unreadable root names nothing: the pass decides on an incomplete scan.
 mut_g4_skip_unreadable = []
 

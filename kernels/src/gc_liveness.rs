@@ -93,6 +93,29 @@ pub enum ForkVerdict {
     Rollback,
 }
 
+/// The copy epoch: every fork, cut, tag and promote bumps a prefix-wide epoch after its new root lands and before it commits; a pass reads
+/// it before it LISTs any root class and trusts its second scan only if it is unchanged after the last read ([`crate::gc_hop`], Theorem H).
+/// A copy that landed after the LIST is not read, and the root it copied from may drop the pack before the pass reads that: its bump falls
+/// inside the scan. `mut_hop_today`: today's collector, which trusts its scan whatever landed. Axiom `E-fresh`: each bump writes a value no
+/// earlier bump wrote.
+pub open spec fn epoch_stable_spec(before: int, after: int) -> bool {
+    before == after || cfg!(feature = "mut_hop_today")
+}
+
+pub fn epoch_stable(before: u64, after: u64) -> (r: bool)
+    ensures
+        r == epoch_stable_spec(before as int, after as int),
+{
+    before == after || cfg!(feature = "mut_hop_today")
+}
+
+/// Liveness partner: a pass over a store no copy touched is trusted (no refusal without a copy).
+pub proof fn lemma_a_pass_no_copy_touched_is_trusted(e: int)
+    ensures
+        epoch_stable_spec(e, e),
+{
+}
+
 /// The second look, after the claim and the marker listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalAction {
