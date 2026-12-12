@@ -2,6 +2,7 @@
 # rust `-` and verus `claimed` are tracked gaps (ref = GAPS:C2 audit row, GATES-1 = promote claimed Verus mutants to the sweep); the tracked set only shrinks. Row order = mutant name.
 mut_a_taken_id_is_fatal	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
+mut_absent_head_reads_pending	y	kernels	-
 mut_admit_ignores_need	-	kernels	-
 mut_adopt_foreign	-	kernels	-
 mut_ambiguous_not_landed	y	kernels	-
@@ -67,6 +68,7 @@ mut_delete_ignores_marker	-	kernels	-
 mut_delete_ignores_snapshots	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_delete_keeps_markers	-	kernels	-
 mut_delete_one_owner	-	kernels	-
+mut_delete_pending	y	kernels	-
 mut_delete_without_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_detach_forgives_failed_close	claimed	kernels	GATES-1
 mut_detach_forgives_held_cache	claimed	kernels	GATES-1
@@ -129,6 +131,7 @@ mut_h_opens_before_revive	-	kernels	-
 mut_h_partial_revival_ok	-	kernels	-
 mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
+mut_higher_tok_reads_dead	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
 mut_index_skips_listed	claimed	kernels	GATES-1
@@ -158,6 +161,7 @@ mut_named_block_reads_zero	-	kernels	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_nonce_dropped_from_key	y	kernels	-
+mut_pending_ignores_inc	y	kernels	-
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
