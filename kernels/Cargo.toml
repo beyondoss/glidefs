@@ -41,6 +41,9 @@ mut_ambiguous_not_landed = []
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
 mut_cache_serves_unchecked = []
+# A create-only 409 with an absent re-read is retried: it re-creates a volume a purge just deleted (`a_create_only_409_with_an_absent_object_is_a_purge_not_a_retry`).
+mut_create_conflict_retries = []
+mut_halt_without_fence = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
 # manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.
@@ -188,6 +191,8 @@ mut_w1_today = []
 # Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
 # A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
 mut_g1_today = []
+# A pack writer commits without the HEAD after its claims listing (a collector's delete between its upload and the listing loses the pack).
+mut_skip_post_claim_head = []
 # The delete ignores the markers listed after its claim.
 mut_delete_ignores_marker = []
 # The delete proceeds whether or not the collector's claim was won.
@@ -547,6 +552,36 @@ mut_zc5_clean_wait_ignores_deadline = []
 # The wait on a CLEAN block proceeds past it at the deadline: Verus red on `backfill_kernel::clean_wait`.
 mut_zc6_clean_wait_proceeds_at_deadline = []
 
+# `head_kernel` (the per-volume head register, DESIGN-v5.1 s2). Each is red in Verus (`--verify-module head_kernel`) and in `kernels/tests/` (head_kernel.rs, head_kernel_compile_fail.rs), calling the real kernel.
+mut_claim_admitted_on_creating = []
+mut_commit_accepts_fresh = []
+mut_commit_conditions_on_fresh_read = []
+mut_create_takes_caller_inc = []
+mut_delete_ignores_fence = []
+mut_empty_cut_skips_commit = []
+mut_fence_admits_older_tok = []
+mut_head_before_content = []
+mut_head_token_gen_only = []
+mut_head_trailing_bytes_accepted = []
+mut_higher_tok_reads_dead = []
+mut_may_name_accepts_old_slot = []
+mut_may_name_ignores_tok = []
+mut_pending_ignores_inc = []
+mut_promote_raises_token = []
+mut_promote_writes_manifest = []
+mut_purge_ignores_inc = []
+mut_purging_reopens = []
+mut_rebase_overwrites_counters = []
+mut_rebase_when_manifest_moved = []
+mut_resize_raises_token = []
+mut_second_slot_lost_merges = []
+mut_seize_admits_lower = []
+mut_slot_lost_abandons = []
+mut_slot_lost_ignores_v_own = []
+mut_step_changes_inc = []
+mut_step_takes_unowned_field_from_writer = []
+mut_ver_not_bumped = []
+mut_zero_held_below_is_fenced = []
 # compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
 mut_compaction_drops_newest = []
 # A swap forgets the packs appended since the compaction read the list: Verus red on `compaction_kernel::swap_packs`; `a_swap_keeps_the_packs_appended_since`; glidefs `volume_manifest::tests::test_v4_replace_packs_cas_preserves_concurrent_appends`.
@@ -567,3 +602,6 @@ verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
+[dev-dependencies]
+trybuild = "1"
