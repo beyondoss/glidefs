@@ -54,12 +54,25 @@ fn bug_repro_two_evacuations_through_snapshots_delete_a_pack_instd_names_expecte
 }
 
 #[test]
-fn bug_repro_a_cut_still_in_flight_when_the_volume_drops_the_pack_expected_red_today() {
-    // V4-REVIEW CE-C: a cut (`put_snapshot`) checks no claim and no fence. Its PUT lands after the collector's scans looked, and the
-    // volume has already overwritten the blocks: the pack is named by the snapshot alone and the collector deletes it.
+fn a_cut_in_flight_when_the_volume_drops_the_pack_loses_nothing_the_flush_lock_holds_the_head() {
+    // V4-REVIEW CE-C: a cut (`put_snapshot`) checks no claim and no fence, and its PUT lands after the collector's scans looked. But the cut
+    // holds its head's flush lock from its read to its landing (`snapshot_owned`), so the volume cannot drop the pack before the snapshot is
+    // there: the pass's second LIST of the snapshots (it starts after the first scan has read the head) finds it. The harness once ran the
+    // cut without the lock and "found" a loss (869 states); the lock is production's, and the schedule is not reachable.
     let c = gc::cut_in_flight(true).checker().threads(8).spawn_bfs().join();
-    println!("cut in flight: {} unique states, {} generated", c.unique_state_count(), c.state_count());
-    let found = c.discovery(P1).expect("a cut in flight loses the pack");
+    println!("cut in flight: {} unique states", c.unique_state_count());
+    for (name, p) in c.discoveries() {
+        panic!("{name} is violated: {:?}", trace(p));
+    }
+}
+
+#[test]
+fn bug_repro_a_cut_of_a_clone_the_scan_did_not_see_deletes_a_pack_expected_red_today() {
+    // The cut that is reachable: a fork lands after the pass's LIST of the manifests, the clone is cut into a snapshot after its LIST of the
+    // snapshots and then drops the pack. A re-LIST of the manifests cannot find a snapshot: only a mark the cut leaves can.
+    let c = gc::fork_then_cut(true).checker().threads(8).spawn_bfs().join();
+    println!("fork then cut: {} unique states, {} generated", c.unique_state_count(), c.state_count());
+    let found = c.discovery(P1).expect("a cut of a fresh clone loses the pack");
     let steps = trace(found);
     println!("COUNTEREXAMPLE ({} steps) of `{P1}`:", steps.len());
     for l in &steps {
