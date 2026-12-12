@@ -247,14 +247,15 @@ pub proof fn thm_foreign_is_never_dead(k: Key, named: bool, h: Option<HeadV>)
 
 /// Liveness: a pack or spill that no root names is reclaimed once its head cannot name it: there is no head, or the head (of the key's
 /// volume) is of another incarnation, or has a higher token, or the same token and a `published` past the key's slot.
-pub proof fn lemma_a_dead_pack_is_reclaimed(k: Key, h: Option<HeadV>)
+pub proof fn lemma_a_dead_pack_is_reclaimed(k: Key, listed: bool, h: Option<HeadV>)
     requires
+        listed, // FA-collector-runs: a pass lists the key
         is_pack_key(k),
         h is None
             || (h.unwrap().vol == k.vol
                 && (h.unwrap().inc != k.inc || k.tok < h.unwrap().tok || (k.tok == h.unwrap().tok && k.seq < h.unwrap().published))),
     ensures
-        dead(k, false, h),
+        listed && dead(k, false, h),
 {
 }
 
@@ -293,18 +294,82 @@ pub proof fn lemma_a_released_slot_is_not_pending(k: Key, b: HeadV)
 {
 }
 
-/// Every pending key has an exit: a seize that raises the token, enough commits, or a purge each leave a head that does not hold it. (FA-writer-
-/// commits or FA-supervisor-retry: the volume's holder or its successor acts.)
-pub proof fn lemma_every_pending_pack_has_an_exit(k: Key, h: HeadV)
-    requires h.vol == k.vol, pending(k, Some(h)),
+/// FA-writer-commits, for a key above the head's token: the holder of the key's token (or its successor) eventually seizes, so the head's token
+/// reaches the key's, or the head is purged or re-created. Over the chain of head versions the collector reads.
+pub open spec fn fa_seize(k: Key, chain: Seq<Option<HeadV>>) -> bool {
+    forall|i: int| #![trigger chain[i]]
+        0 <= i < chain.len() && chain[i] is Some && chain[i].unwrap().inc == k.inc && chain[i].unwrap().tok < k.tok
+            ==> exists|j: int| i < j < chain.len()
+                && (chain[j] is None || chain[j].unwrap().inc != k.inc || chain[j].unwrap().tok >= k.tok)
+}
+
+/// FA-writer-commits, for a key at the head's token: the live holder commits again (`published` rises), or is seized (the token rises), or the head
+/// is purged or re-created.
+pub open spec fn fa_commit(k: Key, chain: Seq<Option<HeadV>>) -> bool {
+    forall|i: int| #![trigger chain[i]]
+        0 <= i < chain.len() && chain[i] is Some && chain[i].unwrap().inc == k.inc && chain[i].unwrap().tok == k.tok
+            && pending(k, chain[i])
+            ==> exists|j: int| i < j < chain.len()
+                && (chain[j] is None || chain[j].unwrap().inc != k.inc || chain[j].unwrap().tok > k.tok
+                    || (chain[j].unwrap().tok == k.tok && chain[j].unwrap().published > chain[i].unwrap().published))
+}
+
+/// A key at the head's token leaves pending: each commit lifts `published` past the last, so the slot of the key is passed (rank
+/// `k.seq + 1 - published`).
+proof fn lemma_exit_at_token(k: Key, chain: Seq<Option<HeadV>>, i: int)
+    requires
+        forall|n: int| 0 <= n < chain.len() && chain[n] is Some ==> (#[trigger] chain[n]).unwrap().vol == k.vol,
+        forall|n: int| 0 <= n < chain.len() - 1 ==> #[trigger] head_step(k, chain[n], chain[n + 1]),
+        fa_commit(k, chain),
+        0 <= i < chain.len(),
+        chain[i] is Some,
+        chain[i].unwrap().inc == k.inc,
+        chain[i].unwrap().tok == k.tok,
+        pending(k, chain[i]),
     ensures
-        head_step(k, Some(h), None) && !pending(k, None),
-        h.inc == k.inc ==> exists|b: HeadV| head_step(k, Some(h), Some(b)) && !pending(k, Some(b)),
+        exists|j: int| i <= j < chain.len() && !pending(k, chain[j]),
+    decreases k.seq + 1 - chain[i].unwrap().published,
 {
-    if h.inc == k.inc {
-        let b = HeadV { vol: h.vol, inc: h.inc, tok: if k.tok >= h.tok { k.tok + 1 } else { h.tok }, published: h.published };
-        assert(head_step(k, Some(h), Some(b)));
-        assert(!pending(k, Some(b)));
+    assert(chain[i].unwrap().vol == k.vol);
+    let j = choose|j: int| i < j < chain.len()
+        && (chain[j] is None || chain[j].unwrap().inc != k.inc || chain[j].unwrap().tok > k.tok
+            || (chain[j].unwrap().tok == k.tok && chain[j].unwrap().published > chain[i].unwrap().published));
+    if chain[j] is Some && chain[j].unwrap().inc == k.inc && chain[j].unwrap().tok == k.tok && pending(k, chain[j]) {
+        assert(chain[j].unwrap().published > chain[i].unwrap().published);
+        assert(chain[j].unwrap().vol == k.vol);
+        assert(chain[j].unwrap().published <= k.seq);
+        lemma_exit_at_token(k, chain, j);
+    }
+}
+
+/// Every pending key has an exit, under FA-writer-commits ([`fa_commit`], [`fa_seize`]): along the head versions the collector reads there is a
+/// version at which the key is not pending. (A purge, a re-create, a seize past the key's token, or enough commits.)
+#[verifier::spinoff_prover]
+pub proof fn lemma_every_pending_pack_has_an_exit(k: Key, chain: Seq<Option<HeadV>>, i: int)
+    requires
+        forall|n: int| 0 <= n < chain.len() && chain[n] is Some ==> (#[trigger] chain[n]).unwrap().vol == k.vol,
+        forall|n: int| 0 <= n < chain.len() - 1 ==> #[trigger] head_step(k, chain[n], chain[n + 1]),
+        fa_commit(k, chain),
+        fa_seize(k, chain),
+        0 <= i < chain.len(),
+        pending(k, chain[i]),
+    ensures
+        exists|j: int| i <= j < chain.len() && !pending(k, chain[j]),
+{
+    if chain[i] is Some && chain[i].unwrap().inc == k.inc {
+        let h = chain[i].unwrap();
+        assert(h.vol == k.vol);
+        if h.tok == k.tok {
+            lemma_exit_at_token(k, chain, i);
+        } else if h.tok < k.tok {
+            assert(chain[i] is Some && chain[i].unwrap().inc == k.inc && chain[i].unwrap().tok < k.tok);
+            let j = choose|j: int| i < j < chain.len()
+                && (chain[j] is None || chain[j].unwrap().inc != k.inc || chain[j].unwrap().tok >= k.tok);
+            if chain[j] is Some && chain[j].unwrap().inc == k.inc && chain[j].unwrap().tok == k.tok && pending(k, chain[j]) {
+                assert(chain[j].unwrap().vol == k.vol);
+                lemma_exit_at_token(k, chain, j);
+            }
+        }
     }
 }
 
