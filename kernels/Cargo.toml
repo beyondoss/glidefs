@@ -156,9 +156,8 @@ mut_keep_omits_clock_skew = []
 
 # The purge gate admits every key, a pack's included: Verus red on `purge_gate::not_a_pack`.
 mut_purge_gate_admits_packs = []
-# key_grammar::purge_allowed: a key under `{db}/` but not under `{db}/exports/` (an index entry, an image) is refused (mut_purge_refuses_d_keys) / a manifest is refused like a pack (mut_purge_refuses_manifest): Verus red on `purge_allowed_impl` / `is_refused_fam`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+# key_grammar::purge_allowed: a key under `{db}/` but not under `{db}/exports/` (an index entry, an image) is refused (mut_purge_refuses_d_keys): Verus red on `purge_allowed_impl`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
 mut_purge_refuses_d_keys = []
-mut_purge_refuses_manifest = []
 # key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
 mut_family_name_forgets_ix = []
 
@@ -633,6 +632,8 @@ mut_nonce_dropped_from_key = []
 mut_inc_tomb_parses_as_snapshot = []
 # K2 key_grammar: the purge gate admits a key the grammar does not know (it is an allowlist): `thm_a_key_the_grammar_does_not_know_is_refused`; test `kernels/tests/key_grammar.rs`.
 mut_purge_admits_foreign = []
+# K2 key_grammar: the purge gate refuses a manifest, a key today's purge deletes (the liveness partner of the refusals): Verus red on `thm_the_legacy_purge_keys_are_not_refused`, `thm_the_keys_a_purge_deletes_today_are_allowed`; test `kernels/tests/key_grammar.rs`.
+mut_purge_refuses_manifest = []
 # K3 pack_window: a key above the head's token is not pending: `thm_pending_fails_closed_above_head`, `thm_a_commit_names_only_pending_keys`; test `kernels/tests/pack_window.rs`.
 mut_pw_higher_tok_reads_dead = []
 # K3 pack_window: a head of another incarnation still holds the key: `lemma_a_pack_of_another_incarnation_is_dead`; test `kernels/tests/pack_window.rs`.
