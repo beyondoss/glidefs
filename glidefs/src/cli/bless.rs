@@ -139,9 +139,9 @@ async fn record_profile_sidecars(
 
 /// Publish a blessed base through `ContentStore::publish_base`: a base another writer published under the name is never replaced (a bless
 /// of other content under a taken name fails; the same content is already there). Returns the base's version in the store.
-async fn publish_base(content_store: &ContentStore, name: &str, manifest_key: &str, data: Vec<u8>) -> Result<Option<String>> {
+async fn publish_base(content_store: &ContentStore, name: &str, manifest_key: &str, data: Vec<u8>, scratch_token: Option<u64>) -> Result<Option<String>> {
     use glidefs_kernels::promote_base::Promote;
-    match content_store.publish_base(manifest_key, data).await.context("failed to upload manifest")? {
+    match content_store.publish_base_as(manifest_key, data, scratch_token).await.context("failed to upload manifest")? {
         (Promote::Conflict, _) => anyhow::bail!("base '{name}' already exists with different content: bless under a new name or delete it first"),
         (_, etag) => Ok(etag),
     }
@@ -227,7 +227,7 @@ pub async fn run_bless(
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
-    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?).await?;
+    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?, None).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     let elapsed = start.elapsed();
@@ -453,7 +453,7 @@ pub async fn run_bless_oci(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -713,7 +713,7 @@ pub async fn run_bless_oci_erofs(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
