@@ -4566,10 +4566,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
+        // Pin: a fork PUT is 4 GETs (the name's `export.json`, the source's index entry, the base's boot-set, and the source volume's head: a snapshot is read only through an acknowledged head, `SourceNotLive`), 1 HEAD (the recheck of the
         // snapshot's manifest after the child head is created: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
         // head `Creating`, the child head `Live`, the definition), 0 LISTs. v5.1 s6: one more PUT than the manifest-object fork it replaces (see the PR).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 3, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -4816,6 +4816,8 @@ mod tests {
             ublk_queues: None,
         };
         let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        // The definition the create saves beside its `Live` PUT, so the source resolves by name and the request reaches the source read.
+        save_definition(&router, &crate::config::ExportConfig { name: "vol1".to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None }, false).await.unwrap();
         let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
         let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
