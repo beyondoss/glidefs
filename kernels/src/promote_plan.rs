@@ -18,7 +18,14 @@
 //! [`thm_the_nonce_is_a_function_of_the_request`]. Liveness partners: [`lemma_a_promote_of_a_live_source_is_indexed`],
 //! [`lemma_a_retry_with_the_same_request_resumes`], [`lemma_a_refused_promote_leaves_no_base`], [`lemma_an_absent_entry_is_created`].
 //!
-//! Mutations (Verus red and `kernels/tests/promote_plan.rs` red): `mut_promote_indexes_before_recheck`, `mut_promote_rollback_ignores_etag`,
+//! Retry loops: a refused or ambiguous PUT (`ReadBase`), an absent base (`PutBase`), an ambiguous index write (`ReadIndex`) and an entry read as absent
+//! (`IndexCas`) each spend one of [`TRIES`] rounds; with none left the attempt ends `Done(Exhausted)` and the caller fails visibly
+//! ([`thm_a_every_retry_spends_a_try`], [`lemma_a_every_retry_loop_ends_in_the_next_round_or_exhausted`]). The bound is the kernel's: no fairness axiom.
+//!
+//! Typestate: [`step`] `requires inv(ph)`; a phase is legal only as [`start`] or as a phase [`step`] returned (all satisfy `inv`), so no caller starts at a
+//! `Based` phase whose witness no recheck committed.
+//!
+//! Mutations (Verus red and `kernels/tests/promote_plan.rs` red): `mut_promote_retries_forever` (liveness), `mut_promote_indexes_before_recheck`, `mut_promote_rollback_ignores_etag`,
 //! `mut_existing_base_indexed_unchecked` (today's AlreadyThere-then-index on an unindexed base), `mut_index_refusal_keeps_base`,
 //! `mut_tag_replaces_base_entry`, `mut_promote_nonce_random` (a retry after a crash is refused for ever: liveness).
 
@@ -84,14 +91,29 @@ pub enum Outcome {
     IndexHeld,
     /// The source refused (before the base, or at the recheck, in which case the base is deleted).
     SourceRefused(Why),
+    /// The store answered ambiguously or with nothing for [`TRIES`] rounds of one loop: the attempt gives up and reports (never a silent retry).
+    Exhausted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ph {
-    Start,
-    /// Our base is in the store, unindexed (CREATING).
-    Based { w: Witness },
+    /// `left`: the tries the put/read loop has left.
+    Start { left: u32 },
+    /// Our base is in the store, unindexed (CREATING). `left`: the tries the index loop has left.
+    Based { w: Witness, left: u32 },
     Finished,
+}
+
+/// The rounds each retry loop may spend before the attempt gives up with [`Outcome::Exhausted`]: the put/read loop (`Start`) and the index loop (`Based`) have
+/// one budget each, and every retrying event spends one ([`thm_a_every_retry_spends_a_try`]).
+pub const TRIES: u32 = 5;
+
+/// The phase an attempt starts in.
+pub fn start() -> (p: Ph)
+    ensures
+        p == (Ph::Start { left: TRIES }),
+{
+    Ph::Start { left: TRIES }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,8 +164,67 @@ pub open spec fn witness_ok(w: Witness) -> bool {
 
 pub open spec fn inv(ph: Ph) -> bool {
     match ph {
-        Ph::Based { w } => witness_ok(w),
-        _ => true,
+        Ph::Start { left } => left <= TRIES,
+        Ph::Based { w, left } => witness_ok(w) && left <= TRIES,
+        Ph::Finished => true,
+    }
+}
+
+/// Whether the loops never give up (mutation only: the liveness mutant).
+pub open spec fn retries_forever() -> bool {
+    cfg!(feature = "mut_promote_retries_forever")
+}
+
+/// A retrying event spends one try of the phase's loop; with none left the attempt gives up and reports.
+pub open spec fn retry_spec(ph: Ph, act: Act) -> (Ph, Act) {
+    match ph {
+        Ph::Start { left } => if left == 0 && !retries_forever() {
+            (Ph::Finished, Act::Done(Outcome::Exhausted))
+        } else if left == 0 {
+            (ph, act)
+        } else {
+            (Ph::Start { left: (left - 1) as u32 }, act)
+        },
+        Ph::Based { w, left } => if left == 0 && !retries_forever() {
+            (Ph::Finished, Act::Done(Outcome::Exhausted))
+        } else if left == 0 {
+            (ph, act)
+        } else {
+            (Ph::Based { w, left: (left - 1) as u32 }, act)
+        },
+        Ph::Finished => (ph, Act::Stay),
+    }
+}
+
+fn retry(ph: Ph, act: Act) -> (r: (Ph, Act))
+    ensures
+        r == retry_spec(ph, act),
+{
+    match ph {
+        Ph::Start { left } => if left == 0 && !cfg!(feature = "mut_promote_retries_forever") {
+            (Ph::Finished, Act::Done(Outcome::Exhausted))
+        } else if left == 0 {
+            (ph, act)
+        } else {
+            (Ph::Start { left: left - 1 }, act)
+        },
+        Ph::Based { w, left } => if left == 0 && !cfg!(feature = "mut_promote_retries_forever") {
+            (Ph::Finished, Act::Done(Outcome::Exhausted))
+        } else if left == 0 {
+            (ph, act)
+        } else {
+            (Ph::Based { w, left: left - 1 }, act)
+        },
+        Ph::Finished => (ph, Act::Stay),
+    }
+}
+
+/// The rank of a phase: no event raises it, every retrying event lowers it.
+pub open spec fn rank(ph: Ph) -> int {
+    match ph {
+        Ph::Start { left } => TRIES + 2 + left,
+        Ph::Based { left, .. } => left + 1,
+        Ph::Finished => 0,
     }
 }
 
@@ -155,12 +236,12 @@ pub open spec fn committed(w: Witness) -> bool {
     w is Committed
 }
 
-/// The index outcome at a committed base: written, or held (as read).
+/// The index outcome at a committed base: written, or held (as read). An entry read as absent is a retry of the index write.
 pub open spec fn held_spec(ph: Ph, i: Idx) -> (Ph, Act) {
     if i == Idx::Base {
         (Ph::Finished, Act::Done(Outcome::Promoted))
     } else if i == Idx::Absent {
-        (ph, Act::ReadIndex)
+        retry_spec(ph, Act::ReadIndex)
     } else if cfg!(feature = "mut_index_refusal_keeps_base") {
         (Ph::Finished, Act::Done(Outcome::IndexHeld))
     } else {
@@ -175,9 +256,9 @@ pub open spec fn found_spec(f: Found) -> (Ph, Act) {
         (Ph::Finished, Act::Done(Outcome::AlreadyThere))
     } else if f.nonce == Nonce::Ours {
         if cfg!(feature = "mut_existing_base_indexed_unchecked") {
-            (Ph::Based { w: Witness::None }, Act::IndexCas)
+            (Ph::Based { w: Witness::None, left: TRIES }, Act::IndexCas)
         } else {
-            (Ph::Based { w: Witness::None }, Act::ReadSource)
+            (Ph::Based { w: Witness::None, left: TRIES }, Act::ReadSource)
         }
     } else {
         (Ph::Finished, Act::Done(Outcome::Held))
@@ -186,27 +267,27 @@ pub open spec fn found_spec(f: Found) -> (Ph, Act) {
 
 pub open spec fn step_spec(ph: Ph, ev: Ev) -> (Ph, Act) {
     match ph {
-        Ph::Start => match ev {
+        Ph::Start { .. } => match ev {
             Ev::Source(r) => match copy_spec(Via::Promote, Phase::First, r) {
-                Verdict::Commit => (Ph::Start, Act::PutBase),
+                Verdict::Commit => (ph, Act::PutBase),
                 Verdict::Refuse(w) => (Ph::Finished, Act::Done(Outcome::SourceRefused(w))),
             },
             Ev::Put(p) => if p == PutOut::Landed {
                 if cfg!(feature = "mut_promote_indexes_before_recheck") {
-                    (Ph::Based { w: Witness::None }, Act::IndexCas)
+                    (Ph::Based { w: Witness::None, left: TRIES }, Act::IndexCas)
                 } else {
-                    (Ph::Based { w: Witness::None }, Act::ReadSource)
+                    (Ph::Based { w: Witness::None, left: TRIES }, Act::ReadSource)
                 }
             } else {
-                (Ph::Start, Act::ReadBase)
+                retry_spec(ph, Act::ReadBase)
             },
-            Ev::Read(None) => (Ph::Start, Act::PutBase),
+            Ev::Read(None) => retry_spec(ph, Act::PutBase),
             Ev::Read(Some(f)) => found_spec(f),
             _ => (ph, Act::Stay),
         },
-        Ph::Based { w } => match ev {
+        Ph::Based { w, left } => match ev {
             Ev::Recheck(r) => match copy_spec(Via::Promote, Phase::Recheck, r) {
-                Verdict::Commit => (Ph::Based { w: Witness::Committed(r) }, Act::IndexCas),
+                Verdict::Commit => (Ph::Based { w: Witness::Committed(r), left }, Act::IndexCas),
                 Verdict::Refuse(why) => (Ph::Finished, Act::Delete(Outcome::SourceRefused(why), guard())),
             },
             Ev::Ix(o) => if !committed(w) {
@@ -215,13 +296,13 @@ pub open spec fn step_spec(ph: Ph, ev: Ev) -> (Ph, Act) {
                 match o {
                     IxOut::Created => (Ph::Finished, Act::Done(Outcome::Promoted)),
                     IxOut::Held(i) => held_spec(ph, i),
-                    IxOut::Ambiguous => (ph, Act::ReadIndex),
+                    IxOut::Ambiguous => retry_spec(ph, Act::ReadIndex),
                 }
             },
             Ev::IxRead(i) => if !committed(w) {
                 (ph, Act::Stay)
             } else if i == Idx::Absent {
-                (ph, Act::IndexCas)
+                retry_spec(ph, Act::IndexCas)
             } else {
                 held_spec(ph, i)
             },
@@ -238,7 +319,7 @@ fn held(ph: Ph, i: Idx) -> (r: (Ph, Act))
     let g = if cfg!(feature = "mut_promote_rollback_ignores_etag") { Guard::Unguarded } else { Guard::IfEtag };
     match i {
         Idx::Base => (Ph::Finished, Act::Done(Outcome::Promoted)),
-        Idx::Absent => (ph, Act::ReadIndex),
+        Idx::Absent => retry(ph, Act::ReadIndex),
         Idx::Other => if cfg!(feature = "mut_index_refusal_keeps_base") {
             (Ph::Finished, Act::Done(Outcome::IndexHeld))
         } else {
@@ -257,41 +338,45 @@ fn found(f: Found) -> (r: (Ph, Act))
         (Ph::Finished, Act::Done(Outcome::AlreadyThere))
     } else if matches!(f.nonce, Nonce::Ours) {
         if cfg!(feature = "mut_existing_base_indexed_unchecked") {
-            (Ph::Based { w: Witness::None }, Act::IndexCas)
+            (Ph::Based { w: Witness::None, left: TRIES }, Act::IndexCas)
         } else {
-            (Ph::Based { w: Witness::None }, Act::ReadSource)
+            (Ph::Based { w: Witness::None, left: TRIES }, Act::ReadSource)
         }
     } else {
         (Ph::Finished, Act::Done(Outcome::Held))
     }
 }
 
+/// One attempt's transition. `requires inv(ph)`: a phase is legal only as [`start`] or as a phase this function returned (every one satisfies `inv`,
+/// [`thm_a_base_is_indexed_only_after_its_recheck`]), so no caller starts at a `Based` phase with a witness that no recheck committed.
 pub fn step(ph: Ph, ev: Ev) -> (r: (Ph, Act))
+    requires
+        inv(ph),
     ensures
         r == step_spec(ph, ev),
 {
     match ph {
-        Ph::Start => match ev {
+        Ph::Start { .. } => match ev {
             Ev::Source(r) => match copy_verdict(Via::Promote, Phase::First, r) {
-                Verdict::Commit => (Ph::Start, Act::PutBase),
+                Verdict::Commit => (ph, Act::PutBase),
                 Verdict::Refuse(w) => (Ph::Finished, Act::Done(Outcome::SourceRefused(w))),
             },
             Ev::Put(p) => if matches!(p, PutOut::Landed) {
                 if cfg!(feature = "mut_promote_indexes_before_recheck") {
-                    (Ph::Based { w: Witness::None }, Act::IndexCas)
+                    (Ph::Based { w: Witness::None, left: TRIES }, Act::IndexCas)
                 } else {
-                    (Ph::Based { w: Witness::None }, Act::ReadSource)
+                    (Ph::Based { w: Witness::None, left: TRIES }, Act::ReadSource)
                 }
             } else {
-                (Ph::Start, Act::ReadBase)
+                retry(ph, Act::ReadBase)
             },
-            Ev::Read(None) => (Ph::Start, Act::PutBase),
+            Ev::Read(None) => retry(ph, Act::PutBase),
             Ev::Read(Some(f)) => found(f),
             _ => (ph, Act::Stay),
         },
-        Ph::Based { w } => match ev {
+        Ph::Based { w, left } => match ev {
             Ev::Recheck(r) => match copy_verdict(Via::Promote, Phase::Recheck, r) {
-                Verdict::Commit => (Ph::Based { w: Witness::Committed(r) }, Act::IndexCas),
+                Verdict::Commit => (Ph::Based { w: Witness::Committed(r), left }, Act::IndexCas),
                 Verdict::Refuse(why) => {
                     let g = if cfg!(feature = "mut_promote_rollback_ignores_etag") { Guard::Unguarded } else { Guard::IfEtag };
                     (Ph::Finished, Act::Delete(Outcome::SourceRefused(why), g))
@@ -303,13 +388,13 @@ pub fn step(ph: Ph, ev: Ev) -> (r: (Ph, Act))
                 match o {
                     IxOut::Created => (Ph::Finished, Act::Done(Outcome::Promoted)),
                     IxOut::Held(i) => held(ph, i),
-                    IxOut::Ambiguous => (ph, Act::ReadIndex),
+                    IxOut::Ambiguous => retry(ph, Act::ReadIndex),
                 }
             },
             Ev::IxRead(i) => if !matches!(w, Witness::Committed(_)) {
                 (ph, Act::Stay)
             } else if matches!(i, Idx::Absent) {
-                (ph, Act::IndexCas)
+                retry(ph, Act::IndexCas)
             } else {
                 held(ph, i)
             },
@@ -474,11 +559,11 @@ pub proof fn lemma_a_promote_of_a_live_source_is_indexed(r1: SourceRead, r2: Sou
         copy_spec(Via::Promote, Phase::First, r1) == Verdict::Commit,
         copy_spec(Via::Promote, Phase::Recheck, r2) == Verdict::Commit,
     ensures
-        step_spec(Ph::Start, Ev::Source(r1)).1 == Act::PutBase,
-        step_spec(Ph::Start, Ev::Put(PutOut::Landed)).1 == Act::ReadSource,
-        step_spec(step_spec(Ph::Start, Ev::Put(PutOut::Landed)).0, Ev::Recheck(r2)).1 == Act::IndexCas,
-        step_spec(step_spec(Ph::Start, Ev::Put(PutOut::Landed)).0, Ev::Recheck(r2)).0 is Based,
-        step_spec(step_spec(step_spec(Ph::Start, Ev::Put(PutOut::Landed)).0, Ev::Recheck(r2)).0, Ev::Ix(IxOut::Created)).1 == Act::Done(Outcome::Promoted),
+        step_spec(Ph::Start { left: TRIES }, Ev::Source(r1)).1 == Act::PutBase,
+        step_spec(Ph::Start { left: TRIES }, Ev::Put(PutOut::Landed)).1 == Act::ReadSource,
+        step_spec(step_spec(Ph::Start { left: TRIES }, Ev::Put(PutOut::Landed)).0, Ev::Recheck(r2)).1 == Act::IndexCas,
+        step_spec(step_spec(Ph::Start { left: TRIES }, Ev::Put(PutOut::Landed)).0, Ev::Recheck(r2)).0 is Based,
+        step_spec(step_spec(step_spec(Ph::Start { left: TRIES }, Ev::Put(PutOut::Landed)).0, Ev::Recheck(r2)).0, Ev::Ix(IxOut::Created)).1 == Act::Done(Outcome::Promoted),
 {
 }
 
@@ -488,16 +573,16 @@ pub proof fn lemma_a_retry_with_the_same_request_resumes(id: u128, derived: u128
         idx != Idx::Base,
     ensures
         pick_spec(Some(id), derived, f1) == pick_spec(Some(id), derived, f2),
-        step_spec(Ph::Start, Ev::Read(Some(Found { same_manifest: true, nonce: Nonce::Ours, idx }))).1 == Act::ReadSource,
+        step_spec(Ph::Start { left: TRIES }, Ev::Read(Some(Found { same_manifest: true, nonce: Nonce::Ours, idx }))).1 == Act::ReadSource,
 {
 }
 
 /// The refused recheck's base is deleted: nothing unindexed outlives a refused promote of ours.
-pub proof fn lemma_a_refused_promote_leaves_no_base(r: SourceRead, w: Witness)
+pub proof fn lemma_a_refused_promote_leaves_no_base(r: SourceRead, w: Witness, left: u32)
     requires
         copy_spec(Via::Promote, Phase::Recheck, r) != Verdict::Commit,
     ensures
-        step_spec(Ph::Based { w }, Ev::Recheck(r)).1 is Delete,
+        step_spec(Ph::Based { w, left }, Ev::Recheck(r)).1 is Delete,
 {
 }
 
@@ -505,6 +590,46 @@ pub proof fn lemma_a_refused_promote_leaves_no_base(r: SourceRead, w: Witness)
 pub proof fn lemma_an_absent_entry_is_created(new: Kind, same_target: bool)
     ensures
         index_plan_spec(new, same_target, None) == IxPlan::Create,
+{
+}
+
+/// The retry loops end. Four events send an attempt round a loop: a refused or ambiguous base PUT (`Put` then `ReadBase`), an absent base (`Read(None)` then
+/// `PutBase`), an ambiguous index write or a held entry read as absent (`Ix` then `ReadIndex`) and an absent index entry (`IxRead(Absent)` then `IndexCas`).
+/// Each one spends one try of its phase's budget and, with none left, ends the attempt with `Done(Exhausted)` (the caller reports it: the attempt fails
+/// visibly and no loop is silent). No event raises the rank of a phase, every retrying event lowers it, so no run of events around any loop is longer than
+/// [`TRIES`] rounds. No fairness axiom is needed: the bound is the kernel's.
+pub proof fn thm_a_every_retry_spends_a_try(ph: Ph, ev: Ev)
+    requires
+        inv(ph),
+    ensures
+        rank(step_spec(ph, ev).0) <= rank(ph),
+        (ph is Start && (ev == Ev::Put(PutOut::Refused) || ev == Ev::Put(PutOut::Ambiguous) || ev == Ev::Read(None::<Found>))) ==> (step_spec(ph, ev).1
+            == Act::Done(Outcome::Exhausted) || rank(step_spec(ph, ev).0) < rank(ph)),
+        (ph is Based && committed(ph->Based_w) && (ev == Ev::Ix(IxOut::Ambiguous) || ev == Ev::Ix(IxOut::Held(Idx::Absent)) || ev == Ev::IxRead(Idx::Absent)))
+            ==> (step_spec(ph, ev).1 == Act::Done(Outcome::Exhausted) || rank(step_spec(ph, ev).0) < rank(ph)),
+        inv(step_spec(ph, ev).0),
+{
+}
+
+/// A loop with no tries left gives up and reports; with tries left it takes the next round of its loop with one fewer.
+pub proof fn lemma_a_every_retry_loop_ends_in_the_next_round_or_exhausted(w: Witness, left: u32, p: PutOut)
+    requires
+        p != PutOut::Landed,
+        left <= TRIES,
+    ensures
+        step_spec(Ph::Start { left }, Ev::Put(p)) == (if left == 0 { (Ph::Finished, Act::Done(Outcome::Exhausted)) } else { (Ph::Start { left: (left - 1) as u32 }, Act::ReadBase) }),
+        step_spec(Ph::Start { left }, Ev::Read(None)) == (if left == 0 { (Ph::Finished, Act::Done(Outcome::Exhausted)) } else { (Ph::Start { left: (left - 1) as u32 }, Act::PutBase) }),
+        committed(w) ==> step_spec(Ph::Based { w, left }, Ev::Ix(IxOut::Ambiguous)) == (if left == 0 { (Ph::Finished, Act::Done(Outcome::Exhausted)) } else { (Ph::Based { w, left: (left - 1) as u32 }, Act::ReadIndex) }),
+        committed(w) ==> step_spec(Ph::Based { w, left }, Ev::IxRead(Idx::Absent)) == (if left == 0 { (Ph::Finished, Act::Done(Outcome::Exhausted)) } else { (Ph::Based { w, left: (left - 1) as u32 }, Act::IndexCas) }),
+{
+}
+
+/// The loops are worth entering: the put/read loop is left by a landed PUT or a base found, the index loop by a created entry or one read as held. A
+/// run of refusals that ends (a landed PUT after one ambiguous answer) is not cut short by the bound.
+pub proof fn lemma_a_one_ambiguous_answer_does_not_end_the_attempt()
+    ensures
+        step_spec(Ph::Start { left: TRIES }, Ev::Put(PutOut::Ambiguous)).1 == Act::ReadBase,
+        step_spec(step_spec(Ph::Start { left: TRIES }, Ev::Put(PutOut::Ambiguous)).0, Ev::Put(PutOut::Landed)).1 == Act::ReadSource,
 {
 }
 

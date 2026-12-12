@@ -11,6 +11,7 @@ pub mod fence;
 pub mod flush_scheduler;
 pub mod foyer_engine;
 pub mod handler;
+pub mod lease;
 pub mod content_store;
 pub mod manifest;
 pub mod pack;
@@ -24,6 +25,8 @@ pub mod metrics;
 pub mod owed;
 pub mod protocol;
 pub mod router;
+#[cfg(any(test, feature = "test-utils"))]
+mod router_test_utils;
 pub mod server;
 pub mod state;
 pub mod sync;

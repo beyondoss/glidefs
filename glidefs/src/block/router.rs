@@ -129,6 +129,11 @@ pub enum RouterError {
     #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
     ForkSourceChanged { name: String, source_name: String, cached: bool },
 
+    /// A fork of a snapshot into the name of the volume the snapshot was cut from (restore in place) would rewrite the live head with an older
+    /// state. Refused (D29): no production state does it, and allowing it widens the hop-chain proof. A restore forks to a new name.
+    #[error("restore in place refused: '{0}' cannot be forked from its own snapshot; fork it to a new name")]
+    RestoreInPlace(String),
+
     /// A resize holds the export (`export_lifecycle::lifecycle_gate`): create, attach, detach, purge and promote of it wait for the resize to end.
     #[error("Export '{0}' is being resized")]
     Resizing(String),
@@ -999,27 +1004,6 @@ async fn run_flush_supervisor(
     .await;
 }
 
-/// Test-only conditional DELETE over any `ObjectStore`: HEAD, compare the ETag, DELETE. It is not atomic (a writer between the HEAD and the DELETE is
-/// lost), which is why production never builds it: the server passes S3's `If-Match` DELETE.
-#[cfg(any(test, feature = "test-utils"))]
-struct StoreCondDelete(Arc<dyn ObjectStore>);
-
-#[cfg(any(test, feature = "test-utils"))]
-#[async_trait::async_trait]
-impl crate::metastore::CondDelete for StoreCondDelete {
-    async fn delete_if_match(&self, key: &object_store::path::Path, etag: &str) -> Result<bool, String> {
-        match self.0.head(key).await {
-            Err(object_store::Error::NotFound { .. }) => Ok(true),
-            Err(e) => Err(e.to_string()),
-            Ok(meta) if meta.e_tag.as_deref() == Some(etag) => match self.0.delete(key).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
-                Err(e) => Err(e.to_string()),
-            },
-            Ok(_) => Ok(false),
-        }
-    }
-}
-
 fn promote_gave_up(name: &str, sequence: u64, base_name: &str, why: &str) -> RouterError {
     RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: {why}"))
 }
@@ -1099,7 +1083,7 @@ impl ExportRouter {
         }
         // Tests run on stores with no conditional DELETE: they get the test-only stand-in. A production router gets the store's from the server.
         #[cfg(any(test, feature = "test-utils"))]
-        let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = Some(Arc::new(StoreCondDelete(Arc::clone(&config.object_store))));
+        let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = Some(Arc::new(super::router_test_utils::StoreCondDelete(Arc::clone(&config.object_store))));
         #[cfg(not(any(test, feature = "test-utils")))]
         let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = None;
         Ok(Self {
@@ -2199,6 +2183,10 @@ impl ExportRouter {
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
+        // D29: refused before anything is read or written, whether or not the export is attached here.
+        if snapshot_sequence.is_some() && manifest_name == Some(name.as_str()) {
+            return Err(RouterError::RestoreInPlace(name));
+        }
         // A pool is one path segment: `purge_gate`'s proofs (a purge's keys are never a pack's) take `{db}/exports/{pool}` with a slash-free pool.
         if let Some(pool) = &config.s3_prefix
             && (pool.is_empty() || pool.contains('/'))
@@ -3159,7 +3147,7 @@ impl ExportRouter {
                 ))
             })?;
         // The decisions are `promote_plan::step` (read, PUT, recheck, index, rollback); this loop performs the action it names and feeds back the reply.
-        use glidefs_kernels::promote_plan::{Act, Ev, Found, Guard, Idx, IxOut, Nonce, Outcome, Ph, PutOut, step};
+        use glidefs_kernels::promote_plan::{Act, Ev, Found, Idx, IxOut, Nonce, Outcome, PutOut, owner_of, pick_nonce, start, step};
         let idx_of = |entry: Option<ImageEntry>| match entry {
             None => Idx::Absent,
             Some(e) if e.pool == pool && e.manifest == manifest_name => Idx::Base,
@@ -3168,27 +3156,22 @@ impl ExportRouter {
         let present = Some(version.clone());
         // This attempt's nonce: derived from the caller's request id, so a retry after a crash finds its own base (`promote_plan::pick_nonce`); a
         // caller with no stable id gets a fresh one and the base is held (409) to a retry after a crash until its operator removes it.
-        let request_id = request_id.map(str::to_string).unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
-        let nonce = crate::block::base_trailer::attempt_nonce(&pool, base_name, &request_id);
+        let derived = request_id.map_or(0, |r| crate::block::base_trailer::derived_nonce(&pool, base_name, r));
+        let nonce = pick_nonce(request_id.map(|_| derived), derived, rand::random::<u128>());
         let snapshot_manifest = {
             let (m, _) = crate::block::base_trailer::split(&snapshot_bytes);
             m.to_vec()
         };
         // The version of the base this attempt wrote (the PUT's ETag, or the one read back with our nonce): the only version the rollback deletes.
         let mut base_etag: Option<String> = None;
-        let (mut puts, mut indexes) = (0u32, 0u32);
         let mut pre_existing = false;
-        let (mut ph, mut act) = step(Ph::Start, Ev::Source(fork_source_read(version.as_deref(), &present)));
+        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present)));
         let outcome = loop {
             let ev = match act {
                 Act::Done(o) => break o,
                 Act::PutBase => {
                     // Create-only: a base another writer created since is not replaced. A refused or ambiguous PUT reads the base at the name
-                    // (`ReadBase`), and the round is bounded (`attempts::Site::PromoteRound`): a base that keeps appearing and vanishing is an error.
-                    if puts > 0 && next_try(Site::PromoteRound, puts, true) == Next::GiveUp {
-                        return Err(promote_gave_up(name, sequence, base_name, "the base at the name kept appearing and vanishing"));
-                    }
-                    puts += 1;
+                    // (`ReadBase`); the kernel spends one of its `TRIES` per round and ends `Exhausted` when none is left.
                     match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce).await.map_err(RouterError::ContentStore)? {
                         BaseCreate::Landed(etag) => {
                             base_etag = etag;
@@ -3210,11 +3193,11 @@ impl ExportRouter {
                             let same = glidefs_kernels::promote_base::promote_verdict(Some(manifest), &snapshot_manifest) == glidefs_kernels::promote_base::Promote::AlreadyThere;
                             let idx = idx_of(self.load_image_entry(base_name).await?);
                             // A base with no trailer (a bless, or one written before the trailer) is no attempt's: foreign.
-                            let ours = found_nonce == Some(nonce);
-                            if ours {
+                            let owner = found_nonce.map_or(Nonce::Foreign, |t| owner_of(t, nonce));
+                            if owner == Nonce::Ours {
                                 base_etag = etag;
                             }
-                            Ev::Read(Some(Found { same_manifest: same, nonce: if ours { Nonce::Ours } else { Nonce::Foreign }, idx }))
+                            Ev::Read(Some(Found { same_manifest: same, nonce: owner, idx }))
                         }
                     }
                 }
@@ -3223,12 +3206,6 @@ impl ExportRouter {
                     Ev::Recheck(fork_source_read(version.as_deref(), &now))
                 }
                 Act::IndexCas => {
-                    if indexes > 0 && next_try(Site::PromoteRound, indexes, true) == Next::GiveUp {
-                        // The base is this attempt's and unindexed: counted, and a retry with the same request id resumes at the recheck.
-                        self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
-                        return Err(promote_gave_up(name, sequence, base_name, "the index entry could not be written or read back"));
-                    }
-                    indexes += 1;
                     match self.index_image(base_name, &pool, &manifest_name).await {
                         Ok(()) => Ev::Ix(IxOut::Created),
                         Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
@@ -3246,9 +3223,9 @@ impl ExportRouter {
                     // Roll back: delete the base this attempt wrote, at the version of its PUT (`promote_plan`'s `Delete`, `Guard::IfEtag`). A
                     // failed delete leaves the base unindexed and counted: it pins the packs it names until a retry with the same request id
                     // indexes it or deletes it, or an operator removes it.
-                    debug_assert!(guard == Guard::IfEtag);
+                    // `delete_base_if` executes only the kernel's `IfEtag` guard and refuses any other (fail closed).
                     let deleted = match (&base_etag, &self.cond_delete) {
-                        (Some(etag), Some(cd)) => content_store.delete_base_if(cd.as_ref(), &manifest_name, etag).await.map_err(|e| e.to_string()),
+                        (Some(etag), Some(cd)) => content_store.delete_base_if(cd.as_ref(), &manifest_name, guard, etag).await.map_err(|e| e.to_string()),
                         (None, _) => Err("the base's PUT returned no ETag to delete at".to_string()),
                         (_, None) => Err("the store has no conditional DELETE".to_string()),
                     };
@@ -3277,6 +3254,14 @@ impl ExportRouter {
                 Ok(false)
             }
             Outcome::Conflict | Outcome::Held | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
+            Outcome::Exhausted => {
+                // The store kept answering ambiguously or with nothing: fail visibly. A base this attempt wrote stays, unindexed and counted; a retry
+                // with the same request id resumes at the recheck.
+                if base_etag.is_some() {
+                    self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(promote_gave_up(name, sequence, base_name, "the store kept answering ambiguously or with nothing"))
+            }
             Outcome::SourceRefused(why) => Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' refused: {why:?}"))),
         }
     }
@@ -3610,11 +3595,19 @@ impl ExportRouter {
         credentials: oci_registry::Credentials,
         insecure: bool,
     ) -> Result<(), RouterError> {
-        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure).await;
+        // The bless's own store: the scratch's pending markers live in it, so its end releases them (`ContentStore::end_scratch`).
+        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        if let Some(sem) = &self.upload_semaphore {
+            cs = cs.with_upload_semaphore(Arc::clone(sem));
+        }
+        if let Some(sem) = &self.download_semaphore {
+            cs = cs.with_download_semaphore(Arc::clone(sem));
+        }
+        let cs = Arc::new(cs);
+        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure, Arc::clone(&cs)).await;
         // The scratch cache's manifest `manifests/bless-oci-{name}` is no root once the base is published, and a failed bless must not pin
         // the packs it uploaded: removed on every exit (idempotent).
-        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if cfg!(feature = "mut_oci3_today") {
             // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
             return outcome;
@@ -3622,9 +3615,9 @@ impl ExportRouter {
         // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
         // (`failloud::settle`). The base is published by then, so a rerun answers `BaseConflict` (a bless draws a fresh uuid); its own
         // cleanup still runs on that exit and removes the scratch manifest: the error says so.
-        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
+        let cleanup = cs.end_scratch(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
             RouterError::Manifest(format!(
-                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} (it pins the bless's packs): {e}; \
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} or release its markers (they pin the bless's packs): {e}; \
                  a second bless of '{name}' answers BaseConflict and removes it"
             ))
         });
@@ -3638,6 +3631,7 @@ impl ExportRouter {
         oci_image: &str,
         credentials: oci_registry::Credentials,
         insecure: bool,
+        content_store: Arc<ContentStore>,
     ) -> Result<(), RouterError> {
         use crate::block::handler::BlockHandler;
         use crate::block::metrics::ExportMetrics;
@@ -3692,6 +3686,7 @@ impl ExportRouter {
             device_size,
             block_size: self.block_size,
         })?);
+        crate::block::lease::install_scratch_token(&self.object_store, &self.db_path, name, &cache).await.map_err(|e| RouterError::Manifest(e.to_string()))?;
         // Bless is offline + write-once/read-many: use the highest zstd level.
         cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -3702,17 +3697,6 @@ impl ExportRouter {
             block_size_u32,
         )));
 
-        // Build ContentStore reusing router's shared infra.
-        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base)
-            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-        if let Some(sem) = &self.upload_semaphore {
-            cs = cs.with_upload_semaphore(Arc::clone(sem));
-        }
-        if let Some(sem) = &self.download_semaphore {
-            cs = cs.with_download_semaphore(Arc::clone(sem));
-        }
-        let content_store = Arc::new(cs);
 
         let metrics = Arc::new(ExportMetrics::new());
         let flush_notify = Arc::new(Notify::const_new());
@@ -7704,6 +7688,22 @@ mod tests {
         }
     }
 
+    /// D29: a fork of a snapshot into the volume's own name is refused, attached or not, and nothing is written; a fork to a new name works.
+    #[tokio::test]
+    async fn test_restore_in_place_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let snap = router.snapshot_export("vol1", None).await.unwrap();
+        let before = router.get_export_info("vol1").await.unwrap().size;
+        let r = router.create_export(test_export_config("vol1"), false, Some("vol1"), Some(snap.sequence)).await;
+        assert!(matches!(r, Err(RouterError::RestoreInPlace(ref n)) if n == "vol1"), "{r:?}");
+        assert_eq!(router.get_export_info("vol1").await.unwrap().size, before, "the volume is untouched");
+        let mut fork = test_export_config("vol2");
+        fork.s3_prefix = Some("vol1".to_string()); // the source's pool, as the API gives a fork
+        router.create_export(fork, false, Some("vol1"), Some(snap.sequence)).await.expect("a restore to a new name");
+    }
+
     #[tokio::test]
     async fn test_fork_from_snapshot() {
         let temp_dir = TempDir::new().unwrap();
@@ -7842,7 +7842,7 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/composed");
         let bytes = cs.get_snapshot("composed", snap.sequence).await.unwrap().unwrap();
         // Another attempt's base: same manifest, its own nonce, no index entry.
-        let theirs = crate::block::base_trailer::attempt_nonce("composed", "held", "their-request");
+        let theirs = crate::block::base_trailer::derived_nonce("composed", "held", "their-request");
         assert!(matches!(cs.create_base("bases/held", &bytes, &theirs).await.unwrap(), BaseCreate::Landed(_)));
 
         let held = router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("my-request")).await;

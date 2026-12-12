@@ -48,6 +48,7 @@ pub mod promote_base;
 pub mod promote_plan;
 pub mod purge_gate;
 pub mod purge_index;
+pub mod purge_plan;
 pub mod purge_tally;
 pub mod read_locate;
 pub mod seq_counter;
