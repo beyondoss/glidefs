@@ -22,8 +22,8 @@
 use crate::metastore::{self, Failure, MetaStore};
 use bytes::{BufMut, Bytes, BytesMut};
 use glidefs_kernels::attempts::{Next, Site, next_try};
-use glidefs_kernels::fence_kernel::{Fence, attach_fence};
-use glidefs_kernels::head_kernel::{self as hk, Cas, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, WIRE_LEN, Written};
+use glidefs_kernels::fence_kernel::{Fence, attach_seize};
+use glidefs_kernels::head_kernel::{self as hk, Cas, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Reread, WIRE_LEN, Written};
 use std::sync::{Arc, Mutex};
 
 pub use glidefs_kernels::head_kernel::{Head as KernelHead, Life as HeadLife, PackKey as HeadPackKey, Refusal};
@@ -378,10 +378,12 @@ impl HeadRegister {
             let Some(f) = io.read().await? else { return Err(Error::NotFound) };
             let r = io.last_read(&f)?;
             let stored = *f.head();
-            if attach_fence(stored.tok, held) == Fence::Reject {
+            // The whole decision is the fence kernel's: reject, grant without a stamp (an equal token writes nothing), or grant and seize.
+            let a = attach_seize((stored.tok >> 64) as u64, stored.tok as u64, (held >> 64) as u64, held as u64, true);
+            if a.fence == Fence::Reject {
                 return Err(Error::Fenced);
             }
-            if held == stored.tok {
+            if !a.seize {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
             }
             let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held }).map_err(Error::Refused)?;
@@ -444,7 +446,7 @@ impl HeadRegister {
     /// `W-delete` of the purge's claim, last. `Ok(false)`: another version stands (left).
     pub async fn delete_claimed(&self, claim: &Claim, expected_inc: u128, held: u128) -> Result<bool> {
         hk::delete_owned(&claim.owned, expected_inc, held).map_err(Error::Refused)?;
-        Ok(self.store.delete_if(&claim.key, &claim.etag).await?)
+        self.delete_at(&claim.key, &claim.etag, expected_inc).await
     }
 
     /// `W-delete` of a head with nothing to clean (`cut_hw == 0`, not indexed), on the read's version. `Ok(false)`: the head moved (left).
@@ -452,7 +454,36 @@ impl HeadRegister {
         check_name(name)?;
         let r = self.read(name).await?.ok_or(Error::NotFound)?;
         hk::delete_fresh(&r.fresh, expected_inc, held).map_err(Error::Refused)?;
-        Ok(self.store.delete_if(&key_of(name), &r.etag).await?)
+        self.delete_at(&key_of(name), &r.etag, expected_inc).await
+    }
+
+    /// `delete_if` at `etag`. An ambiguous answer is read again and decided by `head_kernel::reread`: absent is deleted; another incarnation stands
+    /// (`false`, left); the same incarnation at the same etag means the delete did not apply, so it is tried again (bounded); at another etag, left.
+    async fn delete_at(&self, key: &str, etag: &str, inc: u128) -> Result<bool> {
+        let mut tries = 0u32;
+        loop {
+            match self.store.delete_if(key, etag).await {
+                Ok(done) => return Ok(done),
+                Err(Failure::Ambiguous(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            tries += 1;
+            if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                return Err(Error::Raced);
+            }
+            let io = Io::new(&*self.store, key, vec![], Body::default());
+            let stored = io.read().await?;
+            match hk::reread(&stored, inc) {
+                Reread::NotFound => return Ok(true),
+                Reread::LineageLost => return Ok(false),
+                Reread::Proceed => {
+                    let Some(f) = stored else { return Ok(true) };
+                    if io.last_read(&f)?.etag != etag {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
     }
 }
 

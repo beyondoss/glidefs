@@ -63,15 +63,22 @@ impl MetaStore for Mem {
         Ok(MCas::Put(e.to_string()))
     }
     async fn delete_if(&self, key: &str, etag: &str) -> metastore::Result<bool> {
+        if let Some(f) = self.faulted(false) {
+            return Err(f);
+        }
         let mut o = self.objs.lock().unwrap();
-        match o.get(key) {
-            None => Ok(true),
+        let r = match o.get(key) {
+            None => true,
             Some((_, cur)) if cur.to_string() == etag => {
                 o.remove(key);
-                Ok(true)
+                true
             }
-            _ => Ok(false),
+            _ => false,
+        };
+        if std::mem::take(&mut *self.apply_then_lose.lock().unwrap()) {
+            return Err(Failure::Ambiguous("applied, reply lost".into()));
         }
+        Ok(r)
     }
     async fn get(&self, key: &str) -> metastore::Result<Option<Versioned>> {
         Ok(self.objs.lock().unwrap().get(key).map(|(v, e)| Versioned { value: v.clone(), etag: e.to_string() }))
@@ -176,7 +183,11 @@ async fn a_commit_whose_reply_is_lost_landed() {
     assert_eq!(c.published, 1);
     h.commit(commit("m2", 10)).await.unwrap();
     *m.lose.lock().unwrap() = true;
-    assert!(h.commit(commit("m3", 10)).await.is_err() || r.read("vol").await.unwrap().unwrap().head().published >= 2);
+    // The write was lost (it did not apply): the re-read shows the head unmoved, the kernel rebases, and the commit lands once.
+    let c = h.commit(commit("m3", 10)).await.unwrap();
+    assert_eq!(c.published, 3);
+    let stored = r.read("vol").await.unwrap().unwrap();
+    assert_eq!((stored.head().published, stored.body.manifest), (3, b("m3")));
 }
 
 #[tokio::test]
@@ -250,4 +261,22 @@ async fn a_clean_head_deletes_on_its_read_and_a_promoted_one_does_not() {
     let c = created(&r, "other", 10).await;
     let inc = c.current().await.0.inc;
     assert!(r.delete_clean("other", inc, 10).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_ambiguous_delete_is_read_again_and_decided() {
+    // The delete applied and the reply was lost: the head is absent, so it is deleted.
+    let (r, m) = reg();
+    let a = created(&r, "vol", 10).await;
+    let inc = a.current().await.0.inc;
+    let claim = r.claim("vol").await.unwrap();
+    *m.apply_then_lose.lock().unwrap() = true;
+    assert!(r.delete_claimed(&claim, inc, 10).await.unwrap());
+    assert!(r.read("vol").await.unwrap().is_none());
+    // The delete was lost (it did not apply): the same version stands, so it is tried again and lands.
+    let c = created(&r, "other", 10).await;
+    let inc = c.current().await.0.inc;
+    *m.lose.lock().unwrap() = true;
+    assert!(r.delete_clean("other", inc, 10).await.unwrap());
+    assert!(r.read("other").await.unwrap().is_none());
 }
