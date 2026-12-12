@@ -76,7 +76,6 @@ mut_drained_ignores_syncing	y	kernels	-
 mut_drop_counts_inflight_registration	y	kernels	-
 mut_drops_older_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_dv10_today	claimed	kernels	GATES-1
-mut_dv11_today	claimed	kernels	GATES-1
 mut_dv12_today	claimed	kernels	GATES-1
 mut_dv13_today	claimed	kernels	GATES-1
 mut_dv14_today	claimed	kernels	GATES-1
@@ -266,6 +265,8 @@ mut_zc4_slot_wait_ignores_deadline	y	kernels	-
 mut_wal_header_read_error_is_v1	-	glidefs:a_wal_header_that_cannot_be_read_is_an_error_not_v1	-
 mut_unlink_dir_sync_forgiven	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
 mut_checkpoint_failure_uncounted	-	glidefs:a_failed_scheduler_checkpoint_is_counted	-
+mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
+mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_nbd_shutdown_forgives_map_removal	-	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
 mut_pressure_timeout_uncounted	-	glidefs:a_pressure_flush_that_times_out_is_counted	-
 mut_commit_conditions_on_fresh_read	y	kernels	head_kernel
@@ -290,3 +291,7 @@ mut_step_takes_unowned_field_from_writer	y	kernels	head_kernel
 mut_ver_not_bumped	y	kernels	head_kernel
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	head_kernel
+mut_worker_panic_forgiven	-	glidefs:a_worker_that_panicked_fails_the_shutdown	-
+mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
+mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-
+mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-

@@ -515,14 +515,26 @@ impl WorkerPool {
             .flat_map(|n| n.iter_mut())
             .filter_map(|w| w.join.take().map(|j| (w.idx, j)))
             .map(|(idx, join)| {
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = join.join() {
+                tokio::task::spawn_blocking(move || match join.join() {
+                    Ok(()) => None,
+                    Err(e) => {
+                        crate::task::record_panic();
                         tracing::error!(worker = idx, ?e, "worker thread panicked");
+                        Some(idx)
                     }
                 })
             })
             .collect();
-        futures::future::join_all(join_futs).await;
+        let mut panicked: Vec<usize> = Vec::new();
+        let mut join_failed = 0usize;
+        for r in futures::future::join_all(join_futs).await {
+            match r {
+                Ok(Some(idx)) => panicked.push(idx),
+                Ok(None) => {}
+                // The blocking task that joins the thread failed (cancelled or panicked itself): the thread's outcome is unknown.
+                Err(_) => join_failed += 1,
+            }
+        }
 
         // The workers' executors are gone, so every ZC queue has been told
         // to stop. Close the ZC rings too: the kernel moves a device to
@@ -530,7 +542,7 @@ impl WorkerPool {
         self.zc.shutdown().await;
 
         tracing::info!(count = total, "ublk worker pool shut down");
-        Ok(())
+        crate::task::worker_stop_result(&panicked, join_failed)
     }
 }
 

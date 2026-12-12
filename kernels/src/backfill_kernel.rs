@@ -6,10 +6,10 @@
 //!   observation the read path's walk makes). The prior image is needed unless every pack's index is cached and none names the block; so
 //!   a block a read would take from the store is never zero-filled by a partial write ([`thm_a_block_a_pack_names_is_backfilled_before_a_partial_write`]).
 //! * [`clean_wait`]: a block in the `CLEAN` state (claimed by a backfill whose pre-image pwrite has not landed) is waited on until the claim
-//!   resolves, with no deadline; the write never proceeds past a `CLEAN` block ([`thm_a_write_never_proceeds_past_a_clean_block`]).
+//!   resolves or the deadline passes (then the write fails); the write never proceeds past a `CLEAN` block ([`thm_a_write_never_proceeds_past_a_clean_block`]).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv12_today` (a pack that names the block counts as lacking it
-//! when the pack index's lookup raced its insertion), `mut_dv11_today` (a wait of 5 s proceeds).
+//! when the pack index's lookup raced its insertion), `mut_zc5_clean_wait_ignores_deadline` (the CLEAN wait never times out), `mut_zc6_clean_wait_proceeds_at_deadline` (it goes on past a CLEAN block at the deadline).
 
 #[cfg(verus_only)]
 use crate::read_locate::{cold_location_spec, Cold};
@@ -193,49 +193,7 @@ pub proof fn thm_a_block_a_pack_names_is_backfilled_before_a_partial_write(probe
     lemma_names_witness(probes, i);
 }
 
-// ---- the wait for a CLEAN block ----
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wait {
-    /// The block is not `CLEAN`: go on.
-    Proceed,
-    /// The block is `CLEAN`: its claimant has not committed or released it yet; look again.
-    Again,
-}
-
-pub open spec fn clean_wait_spec(is_clean: bool) -> Wait {
-    if is_clean { Wait::Again } else { Wait::Proceed }
-}
-
-/// A write waits for a block another writer holds (`CLEAN`) until the claim resolves, with no timeout of its own: going on without the claim
-/// could land the claimant's stale pre-image over the guest's bytes, and failing the write would give the guest an EIO for a slow store.
-#[cfg(not(feature = "mut_dv11_today"))]
-pub fn clean_wait(is_clean: bool) -> (r: Wait)
-    ensures
-        r == clean_wait_spec(is_clean),
-        r is Proceed ==> !is_clean,
-{
-    if is_clean { Wait::Again } else { Wait::Proceed }
-}
-
-/// Mutant clock: today's wait gives up after 5 s of 50 us polls (100 000 looks); the mutant counts its own looks.
-#[cfg(feature = "mut_dv11_today")]
-#[verifier::external_body]
-fn expired() -> (b: bool) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static LOOKS: AtomicU64 = AtomicU64::new(0);
-    LOOKS.fetch_add(1, Ordering::Relaxed) >= 100_000
-}
-
-/// Mutation (today's `handler.rs:464-473`): after 5 s the wait warns and proceeds.
-#[cfg(feature = "mut_dv11_today")]
-pub fn clean_wait(is_clean: bool) -> (r: Wait)
-    ensures
-        r == clean_wait_spec(is_clean),
-        r is Proceed ==> !is_clean,
-{
-    if is_clean && !expired() { Wait::Again } else { Wait::Proceed }
-}
+// ---- the waits of a zero-copy write ----
 
 /// How long a zero-copy write waits for a sibling's promote slot before it fails: a third of the guest block layer's request timeout. The guest's
 /// disks (virtio-blk, and NVMe) keep the Linux blk-mq default `rq_timeout` of 30 s (nothing in this repo overrides it: `nvme_core.io_timeout`,
@@ -293,6 +251,39 @@ pub fn slot_wait(held: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
     if !held { SlotWait::Go } else { SlotWait::Again }
 }
 
+/// A write waits for a block another writer holds (`CLEAN`: a backfill whose pre-image pwrite has not landed) until the claim resolves, and no
+/// longer than the deadline, the same `slot_wait` verdict over `is_clean`. Going on without the claim could land the claimant's stale pre-image
+/// over the guest's bytes, so past the deadline the write fails (`TimedOut`: EIO, counted) and never proceeds past a `CLEAN` block. Without the
+/// deadline the wait lasted as long as the claimant's store fetch, up to the store's request timeout (300 s), ten times the guest's own.
+#[cfg(not(any(feature = "mut_zc5_clean_wait_ignores_deadline", feature = "mut_zc6_clean_wait_proceeds_at_deadline")))]
+pub fn clean_wait(is_clean: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
+    ensures
+        r == slot_wait_spec(is_clean, waited_ms, deadline_ms),
+        r is Go ==> !is_clean,
+{
+    slot_wait(is_clean, waited_ms, deadline_ms)
+}
+
+/// Mutation: the CLEAN wait never times out (the deadline is ignored).
+#[cfg(feature = "mut_zc5_clean_wait_ignores_deadline")]
+pub fn clean_wait(is_clean: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
+    ensures
+        r == slot_wait_spec(is_clean, waited_ms, deadline_ms),
+        r is Go ==> !is_clean,
+{
+    if !is_clean { SlotWait::Go } else { SlotWait::Again }
+}
+
+/// Mutation (safety): at the deadline the write goes on past the block's `CLEAN` claim (the old `mut_dv11_today`).
+#[cfg(feature = "mut_zc6_clean_wait_proceeds_at_deadline")]
+pub fn clean_wait(is_clean: bool, waited_ms: u64, deadline_ms: u64) -> (r: SlotWait)
+    ensures
+        r == slot_wait_spec(is_clean, waited_ms, deadline_ms),
+        r is Go ==> !is_clean,
+{
+    if !is_clean || waited_ms >= deadline_ms { SlotWait::Go } else { SlotWait::Again }
+}
+
 /// The wait's ranking: the deadline that remains. `Again` only while it is positive.
 pub open spec fn slot_wait_rank(waited_ms: u64, deadline_ms: u64) -> int {
     if waited_ms < deadline_ms { deadline_ms as int - waited_ms as int } else { 0 }
@@ -312,19 +303,19 @@ pub proof fn lemma_a_slot_wait_ends(held: bool, w0: u64, w1: u64, deadline_ms: u
 {
 }
 
-pub proof fn thm_a_write_never_proceeds_past_a_clean_block(is_clean: bool)
+pub proof fn thm_a_write_never_proceeds_past_a_clean_block(is_clean: bool, waited_ms: u64, deadline_ms: u64)
     ensures
-        clean_wait_spec(is_clean) == Wait::Proceed <==> !is_clean,
+        slot_wait_spec(is_clean, waited_ms, deadline_ms) is Go <==> !is_clean,
 {
 }
 
-/// The refusal's partner: the wait ends the moment the block is no longer `CLEAN`. That the claim on a block does resolve (a materialization
-/// claim's guard drops and its fetch has a bounded timeout; a zero-ZC write's claim is committed or released when its I/O completes) is NOT
-/// proved here: it is the open item recorded in the PR, not an axiom of this theorem.
-pub proof fn thm_a_wait_on_a_clean_block_ends_when_the_block_stops_being_clean()
+/// The refusal's partner: the wait ends the moment the block is no longer `CLEAN`, and at the deadline whatever the block is. That the claim on a
+/// block does resolve (a materialization claim's guard drops and its fetch has a bounded timeout; a zero-ZC write's claim is committed or released
+/// when its I/O completes) is NOT proved here: the deadline is what bounds the wait when it does not.
+pub proof fn thm_a_wait_on_a_clean_block_ends(waited_ms: u64, deadline_ms: u64)
     ensures
-        clean_wait_spec(false) == Wait::Proceed,
-        clean_wait_spec(true) == Wait::Again,
+        slot_wait_spec(false, waited_ms, deadline_ms) is Go,
+        waited_ms >= deadline_ms ==> slot_wait_spec(true, waited_ms, deadline_ms) is TimedOut,
 {
 }
 
