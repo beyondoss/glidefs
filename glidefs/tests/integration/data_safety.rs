@@ -93,7 +93,7 @@ impl ObjectStore for CorruptingObjectStore {
         let result = self.inner.get_opts(location, options).await?;
 
         if self.corrupt_gets.load(Ordering::SeqCst)
-            && location.to_string().contains("/chunks/")
+            && (location.to_string().contains("/chunks/") || location.to_string().contains("/p/"))
         {
             // Corrupt chunk pack data: read the full response, flip a byte, return new response.
             let meta = result.meta.clone();
@@ -205,7 +205,7 @@ impl ObjectStore for FinishFailingObjectStore {
         // Small packs (< 5 MB) go through put_opts instead of
         // put_multipart_opts. Fail chunk pack uploads when fail_finish
         // is set so failure injection works for both paths.
-        if self.fail_finish.load(Ordering::SeqCst) && location.as_ref().contains("chunks/") {
+        if self.fail_finish.load(Ordering::SeqCst) && (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/")) {
             return Err(object_store::Error::Generic {
                 store: "FinishFailingObjectStore",
                 source: Box::new(std::io::Error::new(
@@ -665,7 +665,7 @@ async fn test_pack_index_corruption_returns_error() {
     cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
 
     // Find the pack file in S3 and corrupt the GLIX trailer
-    let pack_ids: Vec<u64> = {
+    let pack_ids: Vec<glidefs::block::pack_ref::PackRef> = {
         let vm_guard = vm.read();
         vm_guard
             .chunk_pack_ids(0)
@@ -676,8 +676,8 @@ async fn test_pack_index_corruption_returns_error() {
 
     // Corrupt the pack: overwrite with garbage that has bad trailer
     let pack_path = object_store::path::Path::from(format!(
-        "test/chunks/0000/{:016x}.pack",
-        pack_ids[0]
+        "{}",
+        pack_ids[0].key("test", 0)
     ));
     let garbage = PutPayload::from(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00]);
     s3.put(&pack_path, garbage).await.unwrap();
@@ -794,7 +794,7 @@ async fn test_concurrent_compaction_and_flush() {
     let vm_clone = Arc::clone(&vm);
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
     let no_cooldown = std::collections::HashMap::new();
-    let test_owner = glidefs::block::content_store::PublishOwner::new("test", 0, 0);
+    let test_owner = glidefs::block::write_cache::compact::test_namer("test");
     let (compact_result, flush_result) = tokio::join!(
         compact_if_needed(16, 0.5, 0, &no_cooldown, &cs, &pic, &vm, &compact_cc, &test_owner),
         async {
@@ -1043,7 +1043,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     }
 
     // Snapshot pack list — both "compactions" start from this same stale view
-    let pack_ids: Vec<u64> = {
+    let pack_ids: Vec<glidefs::block::pack_ref::PackRef> = {
         let vm_guard = vm.read();
         vm_guard
             .chunk_pack_ids(0)
@@ -1062,7 +1062,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
 
     // First compaction succeeds — replaces [A,B,C,D] with [base_1]
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let result1 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
+    let result1 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
     assert!(
         result1.is_ok(),
         "first compaction should succeed: {:?}",
@@ -1079,7 +1079,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     // the manifest now has [base_1], not [A,B,C,D].
     // compact_chunk uploads a new pack to S3 BEFORE the CAS check,
     // so the uploaded pack becomes an orphan when CAS fails.
-    let result2 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
+    let result2 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
     assert!(
         result2.is_err(),
         "second compaction should fail: pack list prefix diverged"
@@ -1655,7 +1655,7 @@ async fn test_compaction_during_active_writes() {
 
     // Run compaction concurrently
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let compact_result = compact_if_needed(16, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
+    let compact_result = compact_if_needed(16, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
 
     write_handle.await.unwrap();
 
@@ -1726,13 +1726,13 @@ async fn test_compaction_crash_midway() {
     cache.sync_manifest(&cs, &vm).await.unwrap();
 
     // Snapshot the pack list before compaction
-    let packs_before: Vec<u64> = vm.read().chunk_pack_ids(0).unwrap().to_vec();
+    let packs_before: Vec<glidefs::block::pack_ref::PackRef> = vm.read().chunk_pack_ids(0).unwrap().to_vec();
     assert_eq!(packs_before.len(), 3);
 
     // Run compaction — this uploads a new base pack and updates the manifest
     let blocks_per_chunk = vm.read().blocks_per_chunk();
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let result = compact_chunk(0, &packs_before, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    let result = compact_chunk(0, &packs_before, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
         .await
         .unwrap();
 
@@ -1758,10 +1758,10 @@ async fn test_compaction_crash_midway() {
     );
 
     // Also verify: the NEW base pack uploaded by compaction is on S3
-    let new_pack_id = result.new_pack_id;
-    let chunk_packs = cs.list_chunk_packs(0).await.unwrap();
+    let new_pack = result.new_pack.expect("a compacted chunk has a new pack");
+    let stored = s3.head(&object_store::path::Path::from(new_pack.key("test", 0))).await.is_ok();
     assert!(
-        chunk_packs.iter().any(|p| p.contains(&format!("{new_pack_id:016x}"))),
+        stored,
         "new base pack from compaction should exist on S3 (orphaned but not lost)"
     );
 
@@ -1831,7 +1831,7 @@ async fn test_compaction_dedup_correctness() {
 
     // Compact
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let results = compact_if_needed(1, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    let results = compact_if_needed(1, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(
         !results.is_empty(),
         "compaction should have run (threshold=1, have {} packs)",
@@ -1934,7 +1934,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
     let no_cooldown = std::collections::HashMap::new();
 
-    let test_owner = glidefs::block::content_store::PublishOwner::new("test", 0, 0);
+    let test_owner = glidefs::block::write_cache::compact::test_namer("test");
     let (compact_result, flush_result) = tokio::join!(
         compact_if_needed(16, 0.5, 0, &no_cooldown, &cs, &pic, &vm, &compact_cc, &test_owner),
         async {
@@ -1970,7 +1970,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
 
     // === Assertion 2: No duplicate chunk_offset entries within any pack ===
     {
-        let chunks_snapshot: Vec<(u32, Vec<glidefs::block::pack::PackId>)> = {
+        let chunks_snapshot: Vec<(u32, Vec<glidefs::block::pack_ref::PackRef>)> = {
             let guard = vm.read();
             guard.chunks.iter().map(|(&k, v)| (k, v.packs.clone())).collect()
         };
@@ -2785,7 +2785,7 @@ async fn test_cooldown_compaction_defers_hot_chunk() {
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &HashMap::new(),
         &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(r.is_empty(), "unknown chunk (age 0) must defer under cooldown");
     assert_eq!(vm.read().chunk_pack_ids(0).unwrap().len(), packs);
 
@@ -2794,7 +2794,7 @@ async fn test_cooldown_compaction_defers_hot_chunk() {
     age.insert(0, 7);
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &age, &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(r.is_empty(), "age 7 < cooldown 8 must defer");
     assert_eq!(vm.read().chunk_pack_ids(0).unwrap().len(), packs);
 
@@ -2802,7 +2802,7 @@ async fn test_cooldown_compaction_defers_hot_chunk() {
     age.insert(0, 8);
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &age, &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(!r.is_empty(), "age 8 >= cooldown 8 must compact");
     let after = vm.read().chunk_pack_ids(0).unwrap().len();
     assert!(after < packs, "compaction should reduce packs {packs} -> {after}");
@@ -2848,7 +2848,7 @@ async fn test_cooldown_pack_cap_overrides_hot_chunk() {
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &HashMap::new(),
         &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(!r.is_empty(), "pack-count cap must override cooldown for a hot chunk");
     assert!(vm.read().chunk_pack_ids(0).unwrap().len() <= DEFAULT_COMPACTION_THRESHOLD);
 

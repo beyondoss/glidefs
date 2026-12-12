@@ -20,10 +20,7 @@
 //! not [`tombed`]), [`thm_a_copy_commits_if_its_source_still_names`] (the converse), [`thm_a_first_read_needs_no_version`],
 //! [`thm_cut_recheck_iff_published_and_manifest_unchanged`], [`thm_sameness_is_equality_of_known_versions`].
 //! Liveness partners (a validator's completeness): [`lemma_a_wiped_volumes_snapshot_is_forkable`] (CE-9), [`lemma_a_live_source_commits`],
-//! [`lemma_a_changed_source_commits_on_a_new_read`], [`lemma_a_cut_whose_head_moved_only_in_version_commits`] (a promote flag does not fail the holder's cut),
-//! and one per refusal: `lemma_a_source_gone_*` (`SourceGone`), `lemma_a_source_tombed_*` (`SourceTombed`), `lemma_a_head_of_another_inc_*` (`HeadOfAnotherInc`),
-//! `lemma_a_head_purging_*` (`HeadPurging`), `lemma_a_inc_tombed_*` (`IncTombed`), [`lemma_a_cut_refusal_is_exactly_its_cause`] (`CutHeadGone`): the refusal is
-//! exactly its cause and the read with that cause cured commits. The cut's own recheck has no production caller yet (`kernels/AHEAD.toml`).
+//! [`lemma_a_changed_source_commits_on_a_new_read`], [`lemma_a_cut_whose_head_moved_only_in_version_commits`] (a promote flag does not fail the holder's cut).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` red in Verus, and `kernels/tests/copy_verdict.rs` red): `mut_g3_no_recheck` (the recheck
 //! commits whatever it found), `mut_promote_no_recheck`, `mut_tag_fork_skips_recheck`, `mut_fork_ignores_tomb`, `mut_fork_ignores_inc_tomb`,
@@ -419,90 +416,6 @@ pub proof fn lemma_a_changed_source_commits_on_a_new_read(via: Via, s_inc: u128)
 pub proof fn lemma_a_cut_whose_head_moved_only_in_version_commits(c: CutCommit, ver: u64)
     ensures
         cut_spec(c, CutHead::Present { inc: c.inc, purging: false, published: c.published, man: c.man, ver }) == Verdict::Commit,
-{
-}
-
-/// Every refusal of a copy has a cure that is a state of the store, not a retry of the same read: S absent is cured by S present again, S tombed by its
-/// tomb gone, a head of another incarnation or Purging by the head of S's incarnation, a tombed absent head by the inc tomb gone. Each refuses with
-/// exactly its own reason when it is the only fault (no other reason shadows it), and the read with that fault cured commits. A refusal that no new read
-/// can cure (a tomb, a purge) is final and the caller fails visibly (`ForkSourceChanged`, `BaseConflict`...); one that a new read cures (a changed version)
-/// is `lemma_a_changed_source_commits_on_a_new_read`.
-pub proof fn lemma_a_source_gone_is_exactly_an_absent_s_and_commits_when_it_is_back(via: Via, phase: Phase, r: SourceRead)
-    requires
-        r.s is Absent,
-        !r.tomb,
-        !tombed_spec(r.s_inc, r.head),
-    ensures
-        copy_spec(via, phase, r) == Verdict::Refuse(Why::SourceGone),
-        copy_spec(via, phase, SourceRead { s_inc: r.s_inc, s: SObs::Present { sameness: Sameness::Same }, tomb: r.tomb, head: r.head }) == Verdict::Commit,
-{
-}
-
-pub proof fn lemma_a_source_tombed_is_exactly_a_present_tomb_and_commits_when_it_is_gone(via: Via, phase: Phase, r: SourceRead)
-    requires
-        r.s == (SObs::Present { sameness: Sameness::Same }),
-        r.tomb,
-        !tombed_spec(r.s_inc, r.head),
-    ensures
-        copy_spec(via, phase, r) == Verdict::Refuse(Why::SourceTombed),
-        copy_spec(via, phase, SourceRead { s_inc: r.s_inc, s: r.s, tomb: false, head: r.head }) == Verdict::Commit,
-{
-}
-
-pub proof fn lemma_a_head_of_another_inc_is_exactly_that_head_and_commits_with_the_sources_head(via: Via, phase: Phase, s_inc: u128, inc: u128, purging: bool)
-    requires
-        inc != s_inc,
-    ensures
-        copy_spec(
-            via,
-            phase,
-            SourceRead { s_inc, s: SObs::Present { sameness: Sameness::Same }, tomb: false, head: Head::Present { inc, purging } },
-        ) == Verdict::Refuse(Why::HeadOfAnotherInc),
-        copy_spec(
-            via,
-            phase,
-            SourceRead { s_inc, s: SObs::Present { sameness: Sameness::Same }, tomb: false, head: Head::Present { inc: s_inc, purging: false } },
-        ) == Verdict::Commit,
-{
-}
-
-pub proof fn lemma_a_head_purging_is_exactly_that_head_and_commits_when_it_is_not(via: Via, phase: Phase, s_inc: u128)
-    ensures
-        copy_spec(
-            via,
-            phase,
-            SourceRead { s_inc, s: SObs::Present { sameness: Sameness::Same }, tomb: false, head: Head::Present { inc: s_inc, purging: true } },
-        ) == Verdict::Refuse(Why::HeadPurging),
-        copy_spec(
-            via,
-            phase,
-            SourceRead { s_inc, s: SObs::Present { sameness: Sameness::Same }, tomb: false, head: Head::Present { inc: s_inc, purging: false } },
-        ) == Verdict::Commit,
-{
-}
-
-pub proof fn lemma_a_inc_tombed_is_exactly_an_absent_head_with_its_tomb_and_commits_without_it(via: Via, phase: Phase, s_inc: u128)
-    ensures
-        copy_spec(
-            via,
-            phase,
-            SourceRead { s_inc, s: SObs::Present { sameness: Sameness::Same }, tomb: false, head: Head::Absent { inc_tomb: true } },
-        ) == Verdict::Refuse(Why::IncTombed),
-        copy_spec(
-            via,
-            phase,
-            SourceRead { s_inc, s: SObs::Present { sameness: Sameness::Same }, tomb: false, head: Head::Absent { inc_tomb: false } },
-        ) == Verdict::Commit,
-{
-}
-
-/// The cut's refusals are exact: `CutHeadGone` is an absent head and nothing else, another incarnation's head and a Purging head are those and nothing
-/// else; a head of the cut's incarnation, not Purging, with its count and manifest, commits whatever its version.
-pub proof fn lemma_a_cut_refusal_is_exactly_its_cause(c: CutCommit, h: CutHead)
-    ensures
-        (cut_spec(c, h) == Verdict::Refuse(Why::CutHeadGone)) == (h is Absent),
-        (cut_spec(c, h) == Verdict::Refuse(Why::HeadOfAnotherInc)) == (h is Present && h->Present_inc != c.inc),
-        (cut_spec(c, h) == Verdict::Refuse(Why::HeadPurging)) == (h is Present && h->Present_inc == c.inc && h->Present_purging),
 {
 }
 

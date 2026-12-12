@@ -80,7 +80,6 @@ effect	glidefs/src/oci/sandbox/namespaces.rs	drop	fs_remove	1	ok	-	Drop of a pro
 effect	glidefs/src/oci/sandbox/namespaces.rs	run	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/storage_compatibility.rs	check_once	store_delete	2	ok	-	startup probe on the store's own probe key; the probe object holds nothing a volume owns
 effect	glidefs/src/storage_compatibility.rs	check_once	store_put	1	ok	-	startup probe on the store's own probe key; the probe object holds nothing a volume owns
-effect	glidefs/src/storage_compatibility.rs	run_probes	store_put	3	ok	-	startup probe on the store's own probe key; the probe object holds nothing a volume owns
 effect	glidefs/ublk-core/src/ctrl.rs	flush_json#1	fs_rename	1	ok	-	tmp+rename replace of a process-owned file with the error returned to the caller (atomic: readers see the old or the new file)
 effect	glidefs/ublk-core/src/ctrl.rs	remove_file_if_present	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: match fs::remove_file(path) {
 failloud	glidefs/src/block/api.rs	start	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = http1::Builder::new()

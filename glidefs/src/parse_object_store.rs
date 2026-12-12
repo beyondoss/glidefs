@@ -198,6 +198,24 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
+    parse_url_opts_retry(url, options, connect_timeout, request_timeout, None)
+}
+
+/// [`parse_url_opts`] with the S3 client's retry policy named: `Some(config)` replaces `object_store`'s default (10 retries of any 5xx,
+/// 429 and 408, whatever the request's idempotency). The metadata store passes `max_retries: 0`: a conditional write that landed and
+/// then answered 5xx must not be retried into a 412 that reads as "not applied".
+pub fn parse_url_opts_retry<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+    retry: Option<object_store::RetryConfig>,
+) -> Result<(Box<dyn ObjectStore>, Path), object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
     let (scheme, path) = ObjectStoreScheme::parse(url)?;
     let path = Path::parse(path)?;
 
@@ -217,7 +235,14 @@ where
     let store: Box<dyn ObjectStore> = match scheme {
         ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()),
         ObjectStoreScheme::Memory => Box::new(InMemory::new()),
-        ObjectStoreScheme::AmazonS3 => Box::new(aws_builder(url, options, client_options).build()?),
+        ObjectStoreScheme::AmazonS3 => {
+            let builder = aws_builder(url, options, client_options);
+            Box::new(match retry {
+                Some(r) => builder.with_retry(r),
+                None => builder,
+            }
+            .build()?)
+        }
         ObjectStoreScheme::GoogleCloudStorage => {
             let builder = options.into_iter().fold(
                 object_store::gcp::GoogleCloudStorageBuilder::new()

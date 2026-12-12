@@ -184,7 +184,7 @@ async fn run_scenario(scenario: &Scenario) -> Result {
             cs.put_chunk_pack(chunk_idx, pack_id, vec![42u8; 64])
                 .await
                 .unwrap();
-            vm.append_pack(chunk_idx, pack_id, None);
+            vm.append_pack(chunk_idx, glidefs::block::pack_ref::PackRef::Chunk(pack_id), None);
         }
         cs.seed_manifest(&export_name, vm.serialize().unwrap())
             .await

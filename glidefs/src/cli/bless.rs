@@ -947,9 +947,9 @@ mod tests {
         store: &Arc<InMemory>,
         base_path: &str,
         chunk_idx: u32,
-        pack_id: PackId,
+        pack_id: crate::block::pack_ref::PackRef,
     ) -> Vec<crate::block::pack::PackIndexEntry> {
-        let key = format!("{}/chunks/{:04}/{:016x}.pack", base_path, chunk_idx, pack_id);
+        let key = pack_id.key(base_path, chunk_idx);
         let path = ObjectPath::from(key);
         let response = store.get(&path).await.unwrap();
         let bytes = response.bytes().await.unwrap();
@@ -962,9 +962,9 @@ mod tests {
         store: &Arc<InMemory>,
         base_path: &str,
         chunk_idx: u32,
-        pack_id: PackId,
+        pack_id: crate::block::pack_ref::PackRef,
     ) -> Vec<u8> {
-        let key = format!("{}/chunks/{:04}/{:016x}.pack", base_path, chunk_idx, pack_id);
+        let key = pack_id.key(base_path, chunk_idx);
         let path = ObjectPath::from(key);
         let response = store.get(&path).await.unwrap();
         response.bytes().await.unwrap().to_vec()

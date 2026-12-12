@@ -410,3 +410,11 @@ impl MultipartCreate for FaultStore {
         }
     }
 }
+
+/// The production `ObjectMetaStore` takes the same conditional DELETE through its own trait.
+#[async_trait]
+impl glidefs::metastore::CondDelete for FaultStore {
+    async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
+        ConditionalDelete::delete_if_match(self, key, etag).await
+    }
+}
