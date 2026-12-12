@@ -26,6 +26,7 @@ use crate::key_grammar::{Fam, KeyArgs, Parsed, build, parse};
 use crate::key_map::KeyMap;
 use crate::pack_window::{HeadX, PackX, dead_exec};
 use vstd::prelude::*;
+use vstd::slice::slice_to_vec;
 
 verus! {
 
@@ -198,6 +199,8 @@ pub struct Gc {
     pub buckets: usize,
     pub own: Vec<u8>,
     pub rec_attempted: bool,
+    /// Phase 4 read the own record and found it (set nowhere else, reset at `Start`): every data delete needs it.
+    pub rec_checked: bool,
     pub req: Vec<u8>,
     pub cont_prefix: Vec<u8>,
     pub stale: Vec<Vec<u8>>,
@@ -221,8 +224,12 @@ pub struct Gc {
     pub del_snaps: Vec<Vec<u8>>,
     pub del_tombs: Vec<Vec<u8>>,
     pub del_incs: Vec<Vec<u8>>,
-    pub snaps_gone: Vec<Vec<u8>>,
+    /// Indexes into `del_snaps` of the snapshots the store confirmed removed this pass.
+    pub snaps_gone: Vec<usize>,
     pub last_sent: usize,
+    /// The last snapshot delete was `del_snaps[chunk_at .. chunk_at + snap_sent]`.
+    pub chunk_at: usize,
+    pub snap_sent: usize,
     pub report: Report,
     // --- across passes of this process (lost at restart: A(S) is then recomputed, later, never earlier) ---
     pub a_gen: KeyMap<usize>,
@@ -230,10 +237,66 @@ pub struct Gc {
 }
 
 
+/// `gc.pass`.
+fn l_gcpass() -> (r: Vec<u8>) {
+    let a: [u8; 7] = [103u8, 99u8, 46u8, 112u8, 97u8, 115u8, 115u8];
+    slice_to_vec(a.as_slice())
+}
+
+/// `p`.
+fn l_p() -> (r: Vec<u8>) {
+    let a: [u8; 1] = [112u8];
+    slice_to_vec(a.as_slice())
+}
+
+/// `m`.
+fn l_m() -> (r: Vec<u8>) {
+    let a: [u8; 1] = [109u8];
+    slice_to_vec(a.as_slice())
+}
+
+/// `h`.
+fn l_h() -> (r: Vec<u8>) {
+    let a: [u8; 1] = [104u8];
+    slice_to_vec(a.as_slice())
+}
+
+/// `s`.
+fn l_s() -> (r: Vec<u8>) {
+    let a: [u8; 1] = [115u8];
+    slice_to_vec(a.as_slice())
+}
+
+/// `manifests`.
+fn l_manifests() -> (r: Vec<u8>) {
+    let a: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
+    slice_to_vec(a.as_slice())
+}
+
+/// The bytes of `.tomb`.
+pub open spec fn tomb_lit() -> Seq<u8> {
+    seq![46u8, 116u8, 111u8, 109u8, 98u8]
+}
+
+/// `.tomb`.
+fn l_tomb() -> (r: Vec<u8>)
+    ensures r@ == tomb_lit(),
+{
+    let a: [u8; 5] = [46u8, 116u8, 111u8, 109u8, 98u8];
+    slice_to_vec(a.as_slice())
+}
+
+/// `a + b`, saturating (a counter in a report never wraps and never panics).
+fn sat(a: usize, b: usize) -> (r: usize)
+    ensures r >= a || r == usize::MAX,
+{
+    if a > usize::MAX - b { usize::MAX } else { a + b }
+}
+
 fn bytes(s: &[u8]) -> (r: Vec<u8>)
     ensures r@ == s@,
 {
-    s.to_vec()
+    slice_to_vec(s)
 }
 
 fn same(a: &[u8], b: &[u8]) -> (r: bool)
@@ -246,7 +309,7 @@ fn same(a: &[u8], b: &[u8]) -> (r: bool)
 fn cat(a: &[u8], b: &[u8]) -> (r: Vec<u8>)
     ensures r@ == a@ + b@,
 {
-    let mut r = a.to_vec();
+    let mut r = slice_to_vec(a);
     r.extend_from_slice(b);
     r
 }
@@ -255,7 +318,7 @@ fn cat(a: &[u8], b: &[u8]) -> (r: Vec<u8>)
 fn pre(p: &[u8], seg: &[u8]) -> (r: Vec<u8>)
     ensures r@ == p@ + seq![47u8] + seg@ + seq![47u8],
 {
-    let mut r = p.to_vec();
+    let mut r = slice_to_vec(p);
     r.push(47u8);
     r.extend_from_slice(seg);
     r.push(47u8);
@@ -265,7 +328,11 @@ fn pre(p: &[u8], seg: &[u8]) -> (r: Vec<u8>)
 /// `v[i..min(i + 1000, len)]`, cloned.
 fn chunk(v: &Vec<Vec<u8>>, i: usize) -> (r: Vec<Vec<u8>>)
     requires i < v.len(),
-    ensures r.len() <= 1000, r.len() >= 1, forall|a: int| 0 <= a < r.len() ==> exists|b: int| 0 <= b < v.len() && r@[a]@ == v@[b]@,
+    ensures
+        r.len() <= 1000,
+        r.len() >= 1,
+        i + r.len() <= v.len(),
+        forall|a: int| 0 <= a < r.len() ==> #[trigger] r@[a]@ == v@[i as int + a]@,
 {
     let n = if v.len() - i > 1000 { 1000 } else { v.len() - i };
     let mut r: Vec<Vec<u8>> = Vec::new();
@@ -280,18 +347,169 @@ fn chunk(v: &Vec<Vec<u8>>, i: usize) -> (r: Vec<Vec<u8>>)
         r.push(bytes(v[i + k].as_slice()));
         k += 1;
     }
-    proof {
-        assert forall|a: int| 0 <= a < r.len() implies exists|b: int| 0 <= b < v.len() && r@[a]@ == v@[b]@ by {
-            assert(r@[a]@ == v@[i as int + a]@);
-        }
-    }
     r
 }
 
+
+
+/// The head of a volume as a pass read it (`None`: no head).
+pub open spec fn head_f(heads: KeyMap<HeadRec>, vol: Seq<u8>) -> Option<crate::pack_window::HeadV> {
+    if heads.has(vol) {
+        let h = heads.val(vol);
+        Some(crate::pack_window::HeadV { vol, inc: h.inc as int, tok: h.tok as int, published: h.published as int })
+    } else {
+        None
+    }
+}
+
+/// `pack_window::dead` over the names and heads a pass read. Over fields, not the whole `Gc`, so a write to an unrelated field keeps every quantified fact about it.
+pub open spec fn dead_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, k: Seq<u8>) -> bool {
+    let kk = crate::key_grammar::key_of(p, d, k);
+    crate::pack_window::dead(kk, named.has(k), head_f(heads, kk.vol))
+}
+
+pub open spec fn persistent_f(tomb_set: KeyMap<()>, inc_set: KeyMap<()>, k: Seq<u8>) -> bool {
+    tomb_set.has(k + tomb_lit()) || (k.len() >= 21 && inc_set.has(k.subrange(0, k.len() - 21)))
+}
+
+pub open spec fn snap_f(tomb_set: KeyMap<()>, inc_set: KeyMap<()>, a_gen: KeyMap<usize>, a_gens: Vec<Vec<Vec<u8>>>, rec_now: KeyMap<()>, k: Seq<u8>) -> bool {
+    &&& persistent_f(tomb_set, inc_set, k)
+    &&& a_gen.has(k)
+    &&& a_gen.val(k) < a_gens.len()
+    &&& forall|j: int| 0 <= j < a_gens[a_gen.val(k) as int]@.len() ==> !rec_now.has(#[trigger] a_gens[a_gen.val(k) as int]@[j]@)
+}
+
+pub open spec fn tomb_f(snap_set: KeyMap<()>, snaps_gone: Seq<usize>, del_snaps: Seq<Vec<u8>>, k: Seq<u8>) -> bool {
+    &&& k.len() >= 5
+    &&& (!snap_set.has(k.subrange(0, k.len() - 5)) || exists|j: int| 0 <= j < snaps_gone.len() && snaps_gone[j] < del_snaps.len() && #[trigger] del_snaps[snaps_gone[j] as int]@ + tomb_lit() == k)
+}
+
+pub open spec fn inc_f(inc_groups: KeyMap<()>, k: Seq<u8>) -> bool {
+    k.len() >= 7 && !inc_groups.has(k.subrange(0, k.len() - 7))
+}
+
+
+/// `del_inv` reads only these fields: a state equal in them keeps it.
+proof fn del_inv_frame(a: Gc, b: Gc)
+    requires
+        a.del_inv(),
+        a.rec_checked == b.rec_checked, a.p == b.p, a.d == b.d, a.named == b.named, a.heads == b.heads,
+        a.tomb_set == b.tomb_set, a.inc_set == b.inc_set, a.a_gen == b.a_gen, a.a_gens == b.a_gens,
+        a.rec_now == b.rec_now, a.snap_set == b.snap_set, a.inc_groups == b.inc_groups,
+        a.snaps_gone == b.snaps_gone, a.chunk_at == b.chunk_at, a.snap_sent == b.snap_sent,
+        a.del_packs == b.del_packs, a.del_snaps == b.del_snaps, a.del_tombs == b.del_tombs, a.del_incs == b.del_incs,
+    ensures b.del_inv(),
+{
+    assert(a.p@ == b.p@ && a.d@ == b.d@ && a.snaps_gone@ == b.snaps_gone@);
+    assert(a.del_packs@ == b.del_packs@ && a.del_snaps@ == b.del_snaps@ && a.del_tombs@ == b.del_tombs@ && a.del_incs@ == b.del_incs@);
+    assert forall|i: int| 0 <= i < b.del_packs@.len() implies dead_f(b.p@, b.d@, b.named, b.heads, #[trigger] b.del_packs@[i]@) by {
+        assert(a.del_packs@[i]@ == b.del_packs@[i]@);
+    }
+    assert forall|i: int| 0 <= i < b.del_snaps@.len() implies snap_f(b.tomb_set, b.inc_set, b.a_gen, b.a_gens, b.rec_now, #[trigger] b.del_snaps@[i]@) by {
+        assert(a.del_snaps@[i]@ == b.del_snaps@[i]@);
+    }
+    assert forall|i: int| 0 <= i < b.del_tombs@.len() implies tomb_f(b.snap_set, b.snaps_gone@, b.del_snaps@, #[trigger] b.del_tombs@[i]@) by {
+        assert(a.del_tombs@[i]@ == b.del_tombs@[i]@);
+    }
+    assert forall|i: int| 0 <= i < b.del_incs@.len() implies inc_f(b.inc_groups, #[trigger] b.del_incs@[i]@) by {
+        assert(a.del_incs@[i]@ == b.del_incs@[i]@);
+    }
+    assert forall|j: int| 0 <= j < b.snaps_gone@.len() implies #[trigger] b.snaps_gone@[j] < b.del_snaps@.len() by {
+        assert(a.snaps_gone@[j] == b.snaps_gone@[j]);
+    }
+}
+
+/// The sets a pass reads its decisions from are the same in both states.
+pub open spec fn sets_eq(a: Gc, b: Gc) -> bool {
+    &&& a.p == b.p
+    &&& a.d == b.d
+    &&& a.collector == b.collector
+    &&& a.named == b.named
+    &&& a.heads == b.heads
+    &&& a.snap_set == b.snap_set
+    &&& a.tomb_set == b.tomb_set
+    &&& a.inc_set == b.inc_set
+    &&& a.inc_groups == b.inc_groups
+    &&& a.rec_now == b.rec_now
+}
+
 impl Gc {
+    /// Every set is a well-formed map, and the collector id is a key segment.
+    pub open spec fn wf(&self) -> bool {
+        &&& crate::key_grammar::no_slash(self.collector@)
+        &&& self.collector@.len() > 0
+        &&& self.named.wf()
+        &&& self.heads.wf()
+        &&& self.snap_set.wf()
+        &&& self.tomb_set.wf()
+        &&& self.inc_set.wf()
+        &&& self.inc_groups.wf()
+        &&& self.rec_now.wf()
+        &&& self.a_gen.wf()
+        &&& (self.ph is ListRec ==> self.rec_checked)
+        &&& (self.ph is Gc ==> self.del_inv())
+    }
+
+    /// The head of volume `vol` as this pass read it (`None`: no head).
+    pub open spec fn head_of(&self, vol: Seq<u8>) -> Option<crate::pack_window::HeadV> {
+        head_f(self.heads, vol)
+    }
+
+    /// `pack_window::dead` over the names and heads this pass read: what a pack delete is licensed by.
+    pub open spec fn dead_ok(&self, k: Seq<u8>) -> bool {
+        dead_f(self.p@, self.d@, self.named, self.heads, k)
+    }
+
+    /// S is persistently tombed in this pass's `s/` listing: its tomb object, or its incarnation's tomb (s9.4).
+    pub open spec fn persistent(&self, k: Seq<u8>) -> bool {
+        persistent_f(self.tomb_set, self.inc_set, k)
+    }
+
+    /// A snapshot object may go: persistent, first seen so in an earlier pass, and none of the records open then is open now (s9.4).
+    pub open spec fn snap_ok(&self, k: Seq<u8>) -> bool {
+        snap_f(self.tomb_set, self.inc_set, self.a_gen, self.a_gens, self.rec_now, k)
+    }
+
+    /// A tomb may go: its snapshot object is not in this pass's listing, or this pass removed it.
+    pub open spec fn tomb_ok(&self, k: Seq<u8>) -> bool {
+        tomb_f(self.snap_set, self.snaps_gone@, self.del_snaps@, k)
+    }
+
+    /// An incarnation tomb may go: no snapshot or tomb of its incarnation is in this pass's listing.
+    pub open spec fn inc_ok(&self, k: Seq<u8>) -> bool {
+        inc_f(self.inc_groups, k)
+    }
+
+
+    /// What a request the pass emits is licensed by: a data delete needs the own-record recheck, and each key is licensed by what this pass read.
+    pub open spec fn licensed(&self, n: &Next) -> bool {
+        match n {
+            Next::Delete { kind, keys } => match kind {
+                DelKind::Pack => self.rec_checked && keys@.len() <= 1000 && forall|i: int| 0 <= i < keys@.len() ==> dead_f(self.p@, self.d@, self.named, self.heads, #[trigger] keys@[i]@),
+                DelKind::Snapshot => self.rec_checked && keys@.len() <= 1000 && forall|i: int| 0 <= i < keys@.len() ==> snap_f(self.tomb_set, self.inc_set, self.a_gen, self.a_gens, self.rec_now, #[trigger] keys@[i]@),
+                DelKind::Tomb => self.rec_checked && keys@.len() <= 1000 && forall|i: int| 0 <= i < keys@.len() ==> tomb_f(self.snap_set, self.snaps_gone@, self.del_snaps@, #[trigger] keys@[i]@),
+                DelKind::IncTomb => self.rec_checked && keys@.len() <= 1000 && forall|i: int| 0 <= i < keys@.len() ==> inc_f(self.inc_groups, #[trigger] keys@[i]@),
+                DelKind::Stale | DelKind::Record => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// What the delete stages hold while the pass is in phase 4: every key to delete is licensed by this pass's reads.
+    pub open spec fn del_inv(&self) -> bool {
+        &&& self.rec_checked
+        &&& forall|i: int| 0 <= i < self.del_packs@.len() ==> dead_f(self.p@, self.d@, self.named, self.heads, #[trigger] self.del_packs@[i]@)
+        &&& forall|i: int| 0 <= i < self.del_snaps@.len() ==> snap_f(self.tomb_set, self.inc_set, self.a_gen, self.a_gens, self.rec_now, #[trigger] self.del_snaps@[i]@)
+        &&& forall|i: int| 0 <= i < self.del_tombs@.len() ==> tomb_f(self.snap_set, self.snaps_gone@, self.del_snaps@, #[trigger] self.del_tombs@[i]@)
+        &&& forall|i: int| 0 <= i < self.del_incs@.len() ==> inc_f(self.inc_groups, #[trigger] self.del_incs@[i]@)
+        &&& forall|j: int| 0 <= j < self.snaps_gone@.len() ==> #[trigger] self.snaps_gone@[j] < self.del_snaps@.len()
+        &&& self.chunk_at + self.snap_sent <= self.del_snaps@.len()
+    }
+
     /// A collector process: `collector` is its configured id (a key segment), `boot` a fresh 128-bit nonce.
     pub fn new(p: &[u8], d: &[u8], collector: &[u8], boot: u128) -> (r: Gc)
         requires collector@.len() > 0, crate::key_grammar::no_slash(collector@),
+        ensures r.wf(),
     {
         Gc {
             p: bytes(p),
@@ -306,6 +524,7 @@ impl Gc {
             buckets: 1,
             own: Vec::new(),
             rec_attempted: false,
+            rec_checked: false,
             req: Vec::new(),
             cont_prefix: Vec::new(),
             stale: Vec::new(),
@@ -331,6 +550,8 @@ impl Gc {
             del_incs: Vec::new(),
             snaps_gone: Vec::new(),
             last_sent: 0,
+            chunk_at: 0,
+            snap_sent: 0,
             report: Report {
                 candidates: 0,
                 heads: 0,
@@ -347,7 +568,10 @@ impl Gc {
     }
 
     /// The pass has no verdict: the own record goes (if one may exist), then `NoVerdict`. Never a delete of data.
-    fn no_verdict(&mut self, r: Reason) -> (n: Next) {
+    fn no_verdict(&mut self, r: Reason) -> (n: Next)
+        requires old(self).wf(),
+        ensures final(self).wf(), final(self).licensed(&n),
+    {
         if self.rec_attempted {
             self.rec_attempted = false;
             self.ph = Ph::Abort(r);
@@ -375,12 +599,18 @@ impl Gc {
         false
     }
 
-    fn list_first(&mut self, prefix: Vec<u8>) -> (n: Next) {
+    fn list_first(&mut self, prefix: Vec<u8>) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
         self.cont_prefix = bytes(prefix.as_slice());
         Next::List { prefix, continuation: None }
     }
 
-    fn get(&mut self, key: Vec<u8>) -> (n: Next) {
+    fn get(&mut self, key: Vec<u8>) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
         self.req = bytes(key.as_slice());
         Next::Get { key }
     }
@@ -398,12 +628,16 @@ impl Gc {
         build(self.p.as_slice(), self.d.as_slice(), &a)
     }
 
-    fn reset_pass(&mut self, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize) {
+    fn reset_pass(&mut self, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize)
+        requires old(self).wf(), old(self).ph is Idle || old(self).ph is Done || old(self).ph is Dead,
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
         let n = if buckets == 0 { 1 } else { buckets };
         self.quarantine = quarantine;
         self.pool_drained = pool_drained;
         self.buckets = n;
         self.rec_attempted = false;
+        self.rec_checked = false;
         self.stale = Vec::new();
         self.cands = Vec::new();
         self.head_keys = Vec::new();
@@ -427,6 +661,8 @@ impl Gc {
         self.del_incs = Vec::new();
         self.snaps_gone = Vec::new();
         self.last_sent = 0;
+        self.chunk_at = 0;
+        self.snap_sent = 0;
         self.report = Report {
             candidates: 0,
             heads: 0,
@@ -441,7 +677,8 @@ impl Gc {
 
     /// The one entry point: feed the store's answer (or `Start`), get the next request.
     pub fn step(&mut self, obs: Obs) -> (n: Next)
-        requires crate::key_grammar::no_slash(old(self).collector@), old(self).collector@.len() > 0,
+        requires old(self).wf(),
+        ensures final(self).wf(),
     {
         match self.ph {
             Ph::Idle | Ph::Done | Ph::Dead => match obs {
@@ -475,7 +712,8 @@ impl Gc {
     }
 
     fn start(&mut self, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize) -> (n: Next)
-        requires crate::key_grammar::no_slash(old(self).collector@), old(self).collector@.len() > 0,
+        requires old(self).wf(), old(self).ph is Idle || old(self).ph is Done || old(self).ph is Dead,
+        ensures final(self).wf(),
     {
         self.reset_pass(quarantine, pool_drained, buckets);
         self.pass = if self.pass == u64::MAX { self.pass } else { self.pass + 1 };
@@ -487,13 +725,14 @@ impl Gc {
     }
 
     fn after_pair(&mut self) -> (n: Next)
-        requires crate::key_grammar::no_slash(old(self).collector@), old(self).collector@.len() > 0,
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
     {
         if self.stale_done {
             self.put_rec()
         } else {
             self.ph = Ph::StaleList;
-            let prefix = pre(self.p.as_slice(), b"gc.pass");
+            let prefix = pre(self.p.as_slice(), l_gcpass().as_slice());
             let prefix = cat(prefix.as_slice(), self.collector.as_slice());
             let mut prefix = prefix;
             prefix.push(47u8);
@@ -501,7 +740,10 @@ impl Gc {
         }
     }
 
-    fn put_rec(&mut self) -> (n: Next) {
+    fn put_rec(&mut self) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         self.ph = Ph::PutRec;
         self.rec_attempted = true;
         let key = bytes(self.own.as_slice());
@@ -510,7 +752,8 @@ impl Gc {
     }
 
     fn on_pair(&mut self, obs: Obs) -> (n: Next)
-        requires crate::key_grammar::no_slash(old(self).collector@), old(self).collector@.len() > 0,
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
     {
         match obs {
             // The pair record must be absent on an S3 pool: it names a DynamoDB table.
@@ -523,14 +766,17 @@ impl Gc {
 
     /// Accepts a page of the LIST in flight: the keys of family `fam` are returned (others are none of this phase's business); `None` on a page
     /// that is not the answer to the request.
-    fn page_keys(&mut self, prefix: &[u8], keys: Vec<Listed>) -> (r: Option<Vec<Vec<u8>>>) {
+    fn page_keys(&mut self, prefix: &[u8], keys: Vec<Listed>) -> (r: Option<Vec<Vec<u8>>>)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
         if !same(prefix, self.cont_prefix.as_slice()) {
             return None;
         }
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut i: usize = 0;
         while i < keys.len()
-            invariant i <= keys.len(),
+            invariant i <= keys.len(), self.wf(), !(self.ph is Gc),
             decreases keys.len() - i,
         {
             out.push(bytes(keys[i].key.as_slice()));
@@ -540,14 +786,15 @@ impl Gc {
     }
 
     fn on_stale_list(&mut self, obs: Obs) -> (n: Next)
-        requires crate::key_grammar::no_slash(old(self).collector@), old(self).collector@.len() > 0,
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
     {
         match obs {
             Obs::Page { prefix, keys, next } => {
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(),
+                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
                     decreases ks.len() - i,
                 {
                     let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), ks[i].as_slice());
@@ -575,7 +822,10 @@ impl Gc {
     }
 
     /// The next delete of earlier boots' records from index `i`, or on to the pass record.
-    fn stale_next(&mut self, i: usize) -> (n: Next) {
+    fn stale_next(&mut self, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         if i < self.stale.len() {
             let keys = chunk(&self.stale, i);
             let j = i + keys.len();
@@ -587,7 +837,10 @@ impl Gc {
         }
     }
 
-    fn on_stale_del(&mut self, obs: Obs, i: usize) -> (n: Next) {
+    fn on_stale_del(&mut self, obs: Obs, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Deleted { failed } => {
                 if failed.len() > 0 {
@@ -600,7 +853,10 @@ impl Gc {
         }
     }
 
-    fn on_put_rec(&mut self, obs: Obs) -> (n: Next) {
+    fn on_put_rec(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Put { key, end } => {
                 if !same(key.as_slice(), self.own.as_slice()) {
@@ -620,7 +876,10 @@ impl Gc {
         }
     }
 
-    fn on_amb_rec(&mut self, obs: Obs) -> (n: Next) {
+    fn on_amb_rec(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Got { key, dec } => match dec {
                 Dec::Record => if same(key.as_slice(), self.own.as_slice()) { self.begin_pass() } else { self.no_verdict(Reason::Protocol) },
@@ -633,19 +892,25 @@ impl Gc {
     }
 
     /// The record is in the store: phase 0.
-    fn begin_pass(&mut self) -> (n: Next) {
+    fn begin_pass(&mut self) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         self.ph = Ph::List0(0);
-        let prefix = pre(self.p.as_slice(), b"p");
+        let prefix = pre(self.p.as_slice(), l_p().as_slice());
         self.list_first(prefix)
     }
 
-    fn on_list0(&mut self, obs: Obs, which: u8) -> (n: Next) {
+    fn on_list0(&mut self, obs: Obs, which: u8) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Page { prefix, keys, next } => {
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(),
+                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
                     decreases ks.len() - i,
                 {
                     let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), ks[i].as_slice());
@@ -666,12 +931,12 @@ impl Gc {
                     },
                     None => if which == 0 {
                         self.ph = Ph::List0(1);
-                        let prefix = pre(self.p.as_slice(), b"m");
+                        let prefix = pre(self.p.as_slice(), l_m().as_slice());
                         self.list_first(prefix)
                     } else {
                         self.report.candidates = self.cands.len();
                         self.ph = Ph::List1;
-                        let prefix = pre(self.p.as_slice(), b"h");
+                        let prefix = pre(self.p.as_slice(), l_h().as_slice());
                         self.list_first(prefix)
                     },
                 }
@@ -681,13 +946,16 @@ impl Gc {
         }
     }
 
-    fn on_list1(&mut self, obs: Obs) -> (n: Next) {
+    fn on_list1(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Page { prefix, keys, next } => {
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(),
+                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
                     decreases ks.len() - i,
                 {
                     let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), ks[i].as_slice());
@@ -714,23 +982,29 @@ impl Gc {
     }
 
     /// Every head is read before the `s/` LIST is issued.
-    fn next_get1(&mut self, i: usize) -> (n: Next) {
+    fn next_get1(&mut self, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         if i < self.head_keys.len() {
             self.ph = Ph::Get1(i + 1);
             let k = bytes(self.head_keys[i].as_slice());
             self.get(k)
         } else {
             self.ph = Ph::List2;
-            let prefix = pre(self.p.as_slice(), b"s");
+            let prefix = pre(self.p.as_slice(), l_s().as_slice());
             self.list_first(prefix)
         }
     }
 
     /// Adds every name to the set the pass read.
-    fn add_names(&mut self, names: Vec<Vec<u8>>) {
+    fn add_names(&mut self, names: Vec<Vec<u8>>)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
         let mut i: usize = 0;
         while i < names.len()
-            invariant i <= names.len(), self.named.wf(),
+            invariant i <= names.len(), self.wf(), !(self.ph is Gc),
             decreases names.len() - i,
         {
             self.named.insert(bytes(names[i].as_slice()), ());
@@ -739,7 +1013,10 @@ impl Gc {
     }
 
     /// A root that cannot be read: held when the operator quarantined it, else the pass decides nothing.
-    fn unreadable(&mut self, key: &[u8], why: Reason) -> Option<Reason> {
+    fn unreadable(&mut self, key: &[u8], why: Reason) -> Option<Reason>
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
         if !self.quarantined(key) {
             return Some(why);
         }
@@ -755,7 +1032,10 @@ impl Gc {
         None
     }
 
-    fn on_get1(&mut self, obs: Obs, i: usize) -> (n: Next) {
+    fn on_get1(&mut self, obs: Obs, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Got { key, dec } => {
                 if !same(key.as_slice(), self.req.as_slice()) {
@@ -767,7 +1047,7 @@ impl Gc {
                         if r.vol.a <= r.vol.b && r.vol.b <= key.len() {
                             let vol = bytes(vstd::slice::slice_subrange(key.as_slice(), r.vol.a, r.vol.b));
                             self.heads.insert(vol, rec);
-                            self.report.heads += 1;
+                            self.report.heads = sat(self.report.heads, 1);
                         }
                         self.add_names(names);
                         self.next_get1(i)
@@ -789,13 +1069,16 @@ impl Gc {
         }
     }
 
-    fn on_list2(&mut self, obs: Obs) -> (n: Next) {
+    fn on_list2(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Page { prefix, keys, next } => {
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(), self.snap_set.wf(), self.tomb_set.wf(), self.inc_set.wf(), self.inc_groups.wf(),
+                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
                     decreases ks.len() - i,
                 {
                     let k = ks[i].as_slice();
@@ -808,7 +1091,7 @@ impl Gc {
                             if k.len() >= 21 {
                                 self.inc_groups.insert(bytes(vstd::slice::slice_subrange(k, 0, k.len() - 21)), ());
                             }
-                            self.s_listed += 1;
+                            self.s_listed = sat(self.s_listed, 1);
                         },
                         Fam::Tomb => {
                             // `.../{seq}.tomb`: the group is the key without `/{seq}.tomb` (26 bytes), the snapshot's key without `.tomb`.
@@ -817,7 +1100,7 @@ impl Gc {
                             if k.len() >= 26 {
                                 self.inc_groups.insert(bytes(vstd::slice::slice_subrange(k, 0, k.len() - 26)), ());
                             }
-                            self.s_listed += 1;
+                            self.s_listed = sat(self.s_listed, 1);
                         },
                         Fam::IncTomb => {
                             // `.../{inc}.purged`: the group is the key without `.purged` (7 bytes).
@@ -825,7 +1108,7 @@ impl Gc {
                             if k.len() >= 7 {
                                 self.inc_set.insert(bytes(vstd::slice::slice_subrange(k, 0, k.len() - 7)), ());
                             }
-                            self.s_listed += 1;
+                            self.s_listed = sat(self.s_listed, 1);
                         },
                         _ => {},
                     }
@@ -844,19 +1127,25 @@ impl Gc {
         }
     }
 
-    fn next_get2(&mut self, i: usize) -> (n: Next) {
+    fn next_get2(&mut self, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         if i < self.snap_keys.len() {
             self.ph = Ph::Get2(i + 1);
             let k = bytes(self.snap_keys[i].as_slice());
             self.get(k)
         } else {
             self.ph = Ph::List3;
-            let prefix = pre(self.p.as_slice(), b"manifests");
+            let prefix = pre(self.p.as_slice(), l_manifests().as_slice());
             self.list_first(prefix)
         }
     }
 
-    fn on_get2(&mut self, obs: Obs, i: usize) -> (n: Next) {
+    fn on_get2(&mut self, obs: Obs, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Got { key, dec } => {
                 if !same(key.as_slice(), self.req.as_slice()) {
@@ -884,13 +1173,16 @@ impl Gc {
         }
     }
 
-    fn on_list3(&mut self, obs: Obs) -> (n: Next) {
+    fn on_list3(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Page { prefix, keys, next } => {
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(),
+                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
                     decreases ks.len() - i,
                 {
                     let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), ks[i].as_slice());
@@ -916,7 +1208,10 @@ impl Gc {
         }
     }
 
-    fn next_get3(&mut self, i: usize) -> (n: Next) {
+    fn next_get3(&mut self, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         if i < self.base_keys.len() {
             self.ph = Ph::Get3(i + 1);
             let k = bytes(self.base_keys[i].as_slice());
@@ -928,7 +1223,10 @@ impl Gc {
         }
     }
 
-    fn on_get3(&mut self, obs: Obs, i: usize) -> (n: Next) {
+    fn on_get3(&mut self, obs: Obs, i: usize) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Got { key, dec } => {
                 if !same(key.as_slice(), self.req.as_slice()) {
@@ -956,12 +1254,16 @@ impl Gc {
     }
 
     /// Phase 4: the own record stands (F5), then the open records are listed.
-    fn on_own_get(&mut self, obs: Obs) -> (n: Next) {
+    fn on_own_get(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Got { key, dec } => match dec {
                 Dec::Record => if same(key.as_slice(), self.req.as_slice()) {
+                    self.rec_checked = true;
                     self.ph = Ph::ListRec;
-                    let prefix = pre(self.p.as_slice(), b"gc.pass");
+                    let prefix = pre(self.p.as_slice(), l_gcpass().as_slice());
                     self.list_first(prefix)
                 } else {
                     self.no_verdict(Reason::Protocol)
@@ -974,13 +1276,16 @@ impl Gc {
         }
     }
 
-    fn on_list_rec(&mut self, obs: Obs) -> (n: Next) {
+    fn on_list_rec(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), old(self).ph is ListRec,
+        ensures final(self).wf(), final(self).licensed(&n),
+    {
         match obs {
             Obs::Page { prefix, keys, next } => {
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(), self.rec_now.wf(),
+                    invariant i <= ks.len(), self.wf(), self.ph is ListRec,
                     decreases ks.len() - i,
                 {
                     self.rec_keys.push(bytes(ks[i].as_slice()));
@@ -1020,15 +1325,40 @@ impl Gc {
     }
 
     /// Phase 4, the decision: the deletes of every stage are chosen here, over the sets this pass read.
-    fn decide(&mut self) -> (n: Next) {
+    fn decide(&mut self) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc), old(self).rec_checked,
+        ensures final(self).wf(), final(self).licensed(&n),
+    {
         // Total-wipe guard (D24): no head listed, yet packs or snapshots.
         if self.head_keys.len() == 0 && (self.cands.len() > 0 || self.s_listed > 0) && !self.pool_drained {
             return self.no_verdict(Reason::TotalWipe);
         }
-        // Packs and spills: dead over the names this pass read and the heads it read.
+        self.decide_packs();
+        self.decide_snapshots()
+    }
+
+    /// Packs and spills: dead over the names this pass read and the heads it read, and not held by an operator quarantine.
+    fn decide_packs(&mut self)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures
+            final(self).wf(),
+            sets_eq(*old(self), *final(self)),
+            final(self).ph == old(self).ph,
+            final(self).rec_checked == old(self).rec_checked,
+            forall|i: int| 0 <= i < final(self).del_packs@.len() ==> final(self).dead_ok(#[trigger] final(self).del_packs@[i]@),
+    {
+        let ghost g0 = *self;
+        self.del_packs = Vec::new();
         let mut i: usize = 0;
         while i < self.cands.len()
-            invariant i <= self.cands.len(), self.named.wf(), self.heads.wf(),
+            invariant
+                i <= self.cands.len(),
+                self.wf(),
+                sets_eq(g0, *self),
+                self.ph == g0.ph,
+                self.rec_checked == g0.rec_checked,
+                !(g0.ph is Gc),
+                forall|a: int| 0 <= a < self.del_packs@.len() ==> self.dead_ok(#[trigger] self.del_packs@[a]@),
             decreases self.cands.len() - i,
         {
             let k = self.cands[i].as_slice();
@@ -1041,29 +1371,89 @@ impl Gc {
                     Some(h) => Some(HeadX { vol, inc: h.inc, tok: h.tok, published: h.published }),
                     None => None,
                 };
-                if dead_exec(px, named, hx) && !self.held(vol, r.inc) {
-                    self.del_packs.push(bytes(k));
+                let dead = dead_exec(px, named, hx);
+                if dead && !self.held(vol, r.inc) {
+                    proof {
+                        let kk = crate::key_grammar::key_of(self.p@, self.d@, k@);
+                        assert(kk.vol =~= vol@);
+                        assert(kk.fam == r.fam && kk.inc == r.inc as int && kk.tok == r.tok as int && kk.seq == r.seq as int);
+                        assert(self.dead_ok(k@));
+                    }
+                    let kb = bytes(k);
+                    self.del_packs.push(kb);
                 }
             }
             i += 1;
         }
-        self.decide_snapshots()
     }
 
-    /// Snapshots (s9.4), orphan tombs and incarnation tombs.
-    fn decide_snapshots(&mut self) -> (n: Next) {
+    /// Snapshots (s9.4), orphan tombs and incarnation tombs; the delete stages begin.
+    fn decide_snapshots(&mut self) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc), old(self).rec_checked,
+            forall|i: int| 0 <= i < old(self).del_packs@.len() ==> old(self).dead_ok(#[trigger] old(self).del_packs@[i]@),
+        ensures final(self).wf(), final(self).licensed(&n),
+    {
+        self.del_snaps = Vec::new();
+        self.del_tombs = Vec::new();
+        self.del_incs = Vec::new();
+        self.snaps_gone = Vec::new();
+        self.chunk_at = 0;
+        self.snap_sent = 0;
+        self.snap_pass();
+        self.tomb_pass();
+        self.inc_pass();
+        self.ph = Ph::Gc(0, 0);
+        self.gc_next()
+    }
+
+    /// The snapshots to remove now (persistent, and no record open when first seen so is open still) and the ones to watch.
+    fn snap_pass(&mut self)
+        requires old(self).wf(), !(old(self).ph is Gc), old(self).del_snaps@.len() == 0,
+        ensures
+            final(self).wf(),
+            sets_eq(*old(self), *final(self)),
+            final(self).ph == old(self).ph,
+            final(self).rec_checked == old(self).rec_checked,
+            final(self).del_packs == old(self).del_packs,
+            final(self).del_tombs == old(self).del_tombs,
+            final(self).del_incs == old(self).del_incs,
+            final(self).snaps_gone == old(self).snaps_gone,
+            final(self).chunk_at == old(self).chunk_at,
+            final(self).snap_sent == old(self).snap_sent,
+            forall|i: int| 0 <= i < final(self).del_snaps@.len() ==> final(self).snap_ok(#[trigger] final(self).del_snaps@[i]@),
+    {
+        let ghost g0 = *self;
         let mut agen: Option<usize> = None;
         let mut i: usize = 0;
         while i < self.snap_keys.len()
-            invariant i <= self.snap_keys.len(), self.tomb_set.wf(), self.inc_set.wf(), self.rec_now.wf(), self.a_gen.wf(),
+            invariant
+                i <= self.snap_keys.len(),
+                self.wf(),
+                sets_eq(g0, *self),
+                self.ph == g0.ph,
+                self.rec_checked == g0.rec_checked,
+                !(g0.ph is Gc),
+                self.del_packs == g0.del_packs,
+                self.del_tombs == g0.del_tombs,
+                self.del_incs == g0.del_incs,
+                self.snaps_gone == g0.snaps_gone,
+                self.chunk_at == g0.chunk_at,
+                self.snap_sent == g0.snap_sent,
+                self.rec_keys == g0.rec_keys,
+                forall|a: int| 0 <= a < self.del_snaps@.len() ==> self.snap_ok(#[trigger] self.del_snaps@[a]@),
+                match agen { Some(g) => g < self.a_gens@.len(), None => true },
             decreases self.snap_keys.len() - i,
         {
             let k = self.snap_keys[i].as_slice();
             let mut tomb = bytes(k);
-            tomb.extend_from_slice(b".tomb");
+            tomb.extend_from_slice(l_tomb().as_slice());
             let by_tomb = self.tomb_set.contains(tomb.as_slice());
             let by_inc = k.len() >= 21 && self.inc_set.contains(vstd::slice::slice_subrange(k, 0, k.len() - 21));
             if by_tomb || by_inc {
+                proof {
+                    assert(tomb@ == k@ + tomb_lit());
+                    assert(self.persistent(k@));
+                }
                 let known: Option<usize> = match self.a_gen.get(k) {
                     Some(g) => Some(*g),
                     None => None,
@@ -1073,13 +1463,17 @@ impl Gc {
                         // Removable only if none of the records open when S was first seen persistent is open now.
                         let mut open = false;
                         if g < self.a_gens.len() {
-                            let a = &self.a_gens[g];
                             let mut j: usize = 0;
-                            while j < a.len()
-                                invariant j <= a.len(), self.rec_now.wf(),
-                                decreases a.len() - j,
+                            while j < self.a_gens[g].len()
+                                invariant
+                                    j <= self.a_gens@[g as int]@.len(),
+                                    g < self.a_gens@.len(),
+                                    self.wf(),
+                                    self.a_gen.has(k@) && self.a_gen.val(k@) == g,
+                                    !open ==> forall|c: int| 0 <= c < j ==> !self.rec_now.has(#[trigger] self.a_gens@[g as int]@[c]@),
+                                decreases self.a_gens@[g as int]@.len() - j,
                             {
-                                if self.rec_now.contains(a[j].as_slice()) {
+                                if self.rec_now.contains(self.a_gens[g][j].as_slice()) {
                                     open = true;
                                 }
                                 j += 1;
@@ -1088,7 +1482,7 @@ impl Gc {
                             open = true;
                         }
                         if open {
-                            self.report.snapshots_waiting += 1;
+                            self.report.snapshots_waiting = sat(self.report.snapshots_waiting, 1);
                         } else {
                             self.del_snaps.push(bytes(k));
                         }
@@ -1105,16 +1499,51 @@ impl Gc {
                             },
                         };
                         self.a_gen.insert(bytes(k), g);
-                        self.report.snapshots_waiting += 1;
+                        self.report.snapshots_waiting = sat(self.report.snapshots_waiting, 1);
                     },
                 }
             }
             i += 1;
         }
-        // A tomb whose snapshot is not in this listing is an orphan.
+    }
+
+    /// A tomb whose snapshot is not in this listing is an orphan.
+    fn tomb_pass(&mut self)
+        requires old(self).wf(), !(old(self).ph is Gc), old(self).del_tombs@.len() == 0,
+        ensures
+            final(self).wf(),
+            sets_eq(*old(self), *final(self)),
+            final(self).ph == old(self).ph,
+            final(self).rec_checked == old(self).rec_checked,
+            final(self).del_packs == old(self).del_packs,
+            final(self).del_snaps == old(self).del_snaps,
+            final(self).del_incs == old(self).del_incs,
+            final(self).snaps_gone == old(self).snaps_gone,
+            final(self).chunk_at == old(self).chunk_at,
+            final(self).snap_sent == old(self).snap_sent,
+            final(self).a_gen == old(self).a_gen,
+            final(self).a_gens == old(self).a_gens,
+            forall|i: int| 0 <= i < final(self).del_tombs@.len() ==> final(self).tomb_ok(#[trigger] final(self).del_tombs@[i]@),
+    {
+        let ghost g0 = *self;
         let mut t: usize = 0;
         while t < self.tomb_keys.len()
-            invariant t <= self.tomb_keys.len(), self.snap_set.wf(),
+            invariant
+                t <= self.tomb_keys.len(),
+                self.wf(),
+                sets_eq(g0, *self),
+                self.ph == g0.ph,
+                self.rec_checked == g0.rec_checked,
+                !(g0.ph is Gc),
+                self.del_packs == g0.del_packs,
+                self.del_snaps == g0.del_snaps,
+                self.del_incs == g0.del_incs,
+                self.snaps_gone == g0.snaps_gone,
+                self.chunk_at == g0.chunk_at,
+                self.snap_sent == g0.snap_sent,
+                self.a_gen == g0.a_gen,
+                self.a_gens == g0.a_gens,
+                forall|a: int| 0 <= a < self.del_tombs@.len() ==> self.tomb_ok(#[trigger] self.del_tombs@[a]@),
             decreases self.tomb_keys.len() - t,
         {
             let k = self.tomb_keys[t].as_slice();
@@ -1126,10 +1555,45 @@ impl Gc {
             }
             t += 1;
         }
-        // An incarnation tomb with no key of its incarnation in this listing.
+    }
+
+    /// An incarnation tomb with no key of its incarnation in this listing.
+    fn inc_pass(&mut self)
+        requires old(self).wf(), !(old(self).ph is Gc), old(self).del_incs@.len() == 0,
+        ensures
+            final(self).wf(),
+            sets_eq(*old(self), *final(self)),
+            final(self).ph == old(self).ph,
+            final(self).rec_checked == old(self).rec_checked,
+            final(self).del_packs == old(self).del_packs,
+            final(self).del_snaps == old(self).del_snaps,
+            final(self).del_tombs == old(self).del_tombs,
+            final(self).snaps_gone == old(self).snaps_gone,
+            final(self).chunk_at == old(self).chunk_at,
+            final(self).snap_sent == old(self).snap_sent,
+            final(self).a_gen == old(self).a_gen,
+            final(self).a_gens == old(self).a_gens,
+            forall|i: int| 0 <= i < final(self).del_incs@.len() ==> final(self).inc_ok(#[trigger] final(self).del_incs@[i]@),
+    {
+        let ghost g0 = *self;
         let mut u: usize = 0;
         while u < self.inc_keys.len()
-            invariant u <= self.inc_keys.len(), self.inc_groups.wf(),
+            invariant
+                u <= self.inc_keys.len(),
+                self.wf(),
+                sets_eq(g0, *self),
+                self.ph == g0.ph,
+                self.rec_checked == g0.rec_checked,
+                !(g0.ph is Gc),
+                self.del_packs == g0.del_packs,
+                self.del_snaps == g0.del_snaps,
+                self.del_tombs == g0.del_tombs,
+                self.snaps_gone == g0.snaps_gone,
+                self.chunk_at == g0.chunk_at,
+                self.snap_sent == g0.snap_sent,
+                self.a_gen == g0.a_gen,
+                self.a_gens == g0.a_gens,
+                forall|a: int| 0 <= a < self.del_incs@.len() ==> self.inc_ok(#[trigger] self.del_incs@[a]@),
             decreases self.inc_keys.len() - u,
         {
             let k = self.inc_keys[u].as_slice();
@@ -1138,13 +1602,106 @@ impl Gc {
             }
             u += 1;
         }
-        self.ph = Ph::Gc(0, 0);
-        self.gc_next()
+    }
+
+    /// The tombs of the snapshots the store confirmed removed: only after their objects are gone (object first, then tomb).
+    fn add_gone_tombs(&mut self)
+        requires old(self).wf(), old(self).ph is Gc,
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
+        let mut k: usize = 0;
+        while k < self.snaps_gone.len()
+            invariant k <= self.snaps_gone.len(), self.wf(), self.ph is Gc,
+            decreases self.snaps_gone.len() - k,
+        {
+            proof { assert(self.snaps_gone@[k as int] < self.del_snaps@.len()); }
+            let at = self.snaps_gone[k];
+            let mut tomb = bytes(self.del_snaps[at].as_slice());
+            tomb.extend_from_slice(l_tomb().as_slice());
+            if self.tomb_set.contains(tomb.as_slice()) {
+                let ghost tm = tomb@;
+                let ghost dt = self.del_tombs@;
+                let ghost g0 = *self;
+                self.del_tombs.push(tomb);
+                proof {
+                    assert(self.del_tombs@.len() == dt.len() + 1);
+                    assert(self.del_tombs@[dt.len() as int]@ == tm);
+                    assert(tm == self.del_snaps@[at as int]@ + tomb_lit());
+                    assert(tm.len() >= 5);
+                    assert(tomb_f(self.snap_set, self.snaps_gone@, self.del_snaps@, tm)) by {
+                        assert(0 <= k as int && (k as int) < self.snaps_gone@.len());
+                        assert(self.snaps_gone@[k as int] == at);
+                        assert(self.del_snaps@[self.snaps_gone@[k as int] as int]@ + tomb_lit() == tm);
+                    }
+                    assert forall|a: int| 0 <= a < self.del_tombs@.len() implies tomb_f(self.snap_set, self.snaps_gone@, self.del_snaps@, #[trigger] self.del_tombs@[a]@) by {
+                        if a < dt.len() { assert(self.del_tombs@[a] == dt[a]); assert(g0.del_tombs@[a]@ == self.del_tombs@[a]@); }
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+
+    /// The snapshots whose object the store confirmed gone (their tombs may follow).
+    fn note_gone(&mut self, failed: &Vec<Vec<u8>>)
+        requires old(self).wf(), old(self).ph is Gc,
+        ensures final(self).wf(), final(self).ph == old(self).ph,
+    {
+        let ghost ss = self.snap_sent;
+        let ghost ca = self.chunk_at;
+        let mut k: usize = 0;
+        while k < self.snap_sent
+            invariant k <= self.snap_sent, self.wf(), self.ph is Gc, self.snap_sent == ss, self.chunk_at == ca,
+            decreases self.snap_sent - k,
+        {
+            let dl = self.del_snaps.len();
+            proof { assert(self.del_inv()); assert(dl == self.del_snaps@.len()); assert(self.chunk_at + k < dl); }
+            let at = self.chunk_at + k;
+            let mut bad = false;
+            let mut f: usize = 0;
+            while f < failed.len()
+                invariant f <= failed.len(), at < self.del_snaps.len(),
+                decreases failed.len() - f,
+            {
+                if same(failed[f].as_slice(), self.del_snaps[at].as_slice()) {
+                    bad = true;
+                }
+                f += 1;
+            }
+            if !bad {
+                let ghost g0 = *self;
+                let ghost sg = self.snaps_gone@;
+                self.snaps_gone.push(at);
+                proof {
+                    assert(self.snaps_gone@.len() == sg.len() + 1);
+                    assert forall|j: int| 0 <= j < self.snaps_gone@.len() implies #[trigger] self.snaps_gone@[j] < self.del_snaps@.len() by {
+                        if j < sg.len() { assert(self.snaps_gone@[j] == sg[j]); assert(g0.snaps_gone@[j] < g0.del_snaps@.len()); }
+                    }
+                    assert forall|i: int| 0 <= i < self.del_tombs@.len() implies tomb_f(self.snap_set, self.snaps_gone@, self.del_snaps@, #[trigger] self.del_tombs@[i]@) by {
+                        let t = self.del_tombs@[i]@;
+                        assert(g0.del_tombs@[i]@ == t);
+                        if exists|j: int| 0 <= j < sg.len() && sg[j] < self.del_snaps@.len() && #[trigger] self.del_snaps@[sg[j] as int]@ + tomb_lit() == t {
+                            let j = choose|j: int| 0 <= j < sg.len() && sg[j] < self.del_snaps@.len() && #[trigger] self.del_snaps@[sg[j] as int]@ + tomb_lit() == t;
+                            assert(self.snaps_gone@[j] == sg[j]);
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
     }
 
     /// The next bulk delete of the current stage, or the next stage, or the end of the pass.
-    fn gc_next(&mut self) -> (n: Next) {
-        loop {
+    fn gc_next(&mut self) -> (n: Next)
+        requires old(self).wf(), old(self).ph is Gc,
+        ensures final(self).wf(), final(self).licensed(&n),
+    {
+        let mut fuel: usize = 6;
+        while fuel > 0
+            invariant fuel <= 6, self.wf(), self.ph is Gc,
+            decreases fuel,
+        {
+            fuel -= 1;
             let (st, i) = match self.ph {
                 Ph::Gc(st, i) => (st, i),
                 _ => return self.no_verdict(Reason::Protocol),
@@ -1154,6 +1711,11 @@ impl Gc {
                     let keys = chunk(&self.del_packs, i);
                     self.ph = Ph::Gc(0, i + keys.len());
                     self.last_sent = keys.len();
+                    proof {
+                        assert forall|a: int| 0 <= a < keys@.len() implies self.dead_ok(#[trigger] keys@[a]@) by {
+                            assert(keys@[a]@ == self.del_packs@[i as int + a]@);
+                        }
+                    }
                     return Next::Delete { kind: DelKind::Pack, keys };
                 }
                 self.ph = Ph::Gc(1, 0);
@@ -1162,35 +1724,27 @@ impl Gc {
                     let keys = chunk(&self.del_snaps, i);
                     self.ph = Ph::Gc(1, i + keys.len());
                     self.last_sent = keys.len();
-                    let mut k: usize = 0;
-                    while k < keys.len()
-                        invariant k <= keys.len(),
-                        decreases keys.len() - k,
-                    {
-                        self.snaps_gone.push(bytes(keys[k].as_slice()));
-                        k += 1;
+                    self.chunk_at = i;
+                    self.snap_sent = keys.len();
+                    proof {
+                        assert forall|a: int| 0 <= a < keys@.len() implies self.snap_ok(#[trigger] keys@[a]@) by {
+                            assert(keys@[a]@ == self.del_snaps@[i as int + a]@);
+                        }
                     }
                     return Next::Delete { kind: DelKind::Snapshot, keys };
                 }
-                // Tombs of the snapshots just removed: only after their objects are gone.
-                let mut k: usize = 0;
-                while k < self.snaps_gone.len()
-                    invariant k <= self.snaps_gone.len(), self.tomb_set.wf(),
-                    decreases self.snaps_gone.len() - k,
-                {
-                    let mut tomb = bytes(self.snaps_gone[k].as_slice());
-                    tomb.extend_from_slice(b".tomb");
-                    if self.tomb_set.contains(tomb.as_slice()) {
-                        self.del_tombs.push(tomb);
-                    }
-                    k += 1;
-                }
+                self.add_gone_tombs();
                 self.ph = Ph::Gc(2, 0);
             } else if st == 2 {
                 if i < self.del_tombs.len() {
                     let keys = chunk(&self.del_tombs, i);
                     self.ph = Ph::Gc(2, i + keys.len());
                     self.last_sent = keys.len();
+                    proof {
+                        assert forall|a: int| 0 <= a < keys@.len() implies self.tomb_ok(#[trigger] keys@[a]@) by {
+                            assert(keys@[a]@ == self.del_tombs@[i as int + a]@);
+                        }
+                    }
                     return Next::Delete { kind: DelKind::Tomb, keys };
                 }
                 self.ph = Ph::Gc(3, 0);
@@ -1199,6 +1753,11 @@ impl Gc {
                     let keys = chunk(&self.del_incs, i);
                     self.ph = Ph::Gc(3, i + keys.len());
                     self.last_sent = keys.len();
+                    proof {
+                        assert forall|a: int| 0 <= a < keys@.len() implies self.inc_ok(#[trigger] keys@[a]@) by {
+                            assert(keys@[a]@ == self.del_incs@[i as int + a]@);
+                        }
+                    }
                     return Next::Delete { kind: DelKind::IncTomb, keys };
                 }
                 self.ph = Ph::DelRec;
@@ -1210,48 +1769,38 @@ impl Gc {
                 return self.no_verdict(Reason::Protocol);
             }
         }
+        self.no_verdict(Reason::Protocol)
     }
 
-    fn on_deleted(&mut self, obs: Obs, st: u8) -> (n: Next) {
+    fn on_deleted(&mut self, obs: Obs, st: u8) -> (n: Next)
+        requires old(self).wf(), old(self).ph is Gc,
+        ensures final(self).wf(), final(self).licensed(&n),
+    {
+        proof { assert(self.del_inv()); }
         match obs {
             Obs::Deleted { failed } => {
                 let n_failed = failed.len();
-                self.report.delete_failed += n_failed;
-                // How many keys the delete that just answered held: the stage's cursor moved by its length.
+                proof { assert(self.del_inv()); }
+                let ghost g0 = *self;
+                let mut r0 = self.report;
+                r0.delete_failed = sat(r0.delete_failed, n_failed);
+                self.report = r0;
+                proof {
+                    del_inv_frame(g0, *self);
+                    assert(self.wf());
+                }
+                // How many keys the delete that just answered held.
                 let sent = self.last_sent;
                 let ok = if sent >= n_failed { sent - n_failed } else { 0 };
                 if st == 0 {
-                    self.report.packs_deleted += ok;
+                    self.report.packs_deleted = sat(self.report.packs_deleted, ok);
                 } else if st == 1 {
-                    self.report.snapshots_removed += ok;
-                    // A snapshot whose object delete failed keeps its tomb.
-                    let mut keep: Vec<Vec<u8>> = Vec::new();
-                    let mut k: usize = 0;
-                    while k < self.snaps_gone.len()
-                        invariant k <= self.snaps_gone.len(),
-                        decreases self.snaps_gone.len() - k,
-                    {
-                        let mut bad = false;
-                        let mut f: usize = 0;
-                        while f < failed.len()
-                            invariant f <= failed.len(),
-                            decreases failed.len() - f,
-                        {
-                            if same(failed[f].as_slice(), self.snaps_gone[k].as_slice()) {
-                                bad = true;
-                            }
-                            f += 1;
-                        }
-                        if !bad {
-                            keep.push(bytes(self.snaps_gone[k].as_slice()));
-                        }
-                        k += 1;
-                    }
-                    self.snaps_gone = keep;
+                    self.report.snapshots_removed = sat(self.report.snapshots_removed, ok);
+                    self.note_gone(&failed);
                 } else if st == 2 {
-                    self.report.tombs_removed += ok;
+                    self.report.tombs_removed = sat(self.report.tombs_removed, ok);
                 } else {
-                    self.report.inc_tombs_removed += ok;
+                    self.report.inc_tombs_removed = sat(self.report.inc_tombs_removed, ok);
                 }
                 self.gc_next()
             },
@@ -1259,10 +1808,13 @@ impl Gc {
         }
     }
 
-    fn on_del_rec(&mut self, obs: Obs) -> (n: Next) {
+    fn on_del_rec(&mut self, obs: Obs) -> (n: Next)
+        requires old(self).wf(), !(old(self).ph is Gc),
+        ensures final(self).wf(),
+    {
         match obs {
             Obs::Deleted { failed } => {
-                self.report.delete_failed += failed.len();
+                self.report.delete_failed = sat(self.report.delete_failed, failed.len());
                 self.rec_attempted = false;
                 self.ph = Ph::Done;
                 Next::Done { report: self.report }
@@ -1274,12 +1826,12 @@ impl Gc {
 
 /// A copy of a list of keys.
 fn bytes_vec(v: &Vec<Vec<u8>>) -> (r: Vec<Vec<u8>>)
-    ensures r.len() == v.len(),
+    ensures r.len() == v.len(), forall|a: int| 0 <= a < r.len() ==> #[trigger] r@[a]@ == v@[a]@,
 {
     let mut r: Vec<Vec<u8>> = Vec::new();
     let mut i: usize = 0;
     while i < v.len()
-        invariant i <= v.len(), r.len() == i,
+        invariant i <= v.len(), r.len() == i, forall|a: int| 0 <= a < i ==> r@[a]@ == v@[a]@,
         decreases v.len() - i,
     {
         r.push(bytes(v[i].as_slice()));
