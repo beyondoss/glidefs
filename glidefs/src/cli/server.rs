@@ -107,24 +107,23 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     )
     .await?;
 
-    // The configured metadata store must keep the contract before anything is built on it (not wired into the data path yet).
-    if let Some(cfg) = &settings.metastore {
-        let metastore = crate::metastore::open(
-            cfg,
-            &url.parse()?,
-            settings.cloud_provider_env_vars(),
-            Some(settings.storage.connect_timeout()),
-            Some(settings.storage.request_timeout()),
-        )
-        .await?;
-        crate::metastore::probe::startup(
-            metastore.as_ref(),
-            ".glidefs_probe",
-            std::time::Duration::from_secs(1),
-            std::time::Duration::from_secs(30),
-        )
-        .await?;
-    }
+    // The one metadata store the data path uses: `[metastore]`, S3 Standard when absent. It must keep the contract (and, on DynamoDB, the table's
+    // pairing and the before_grant gate) before anything is built on it; every pool's head register lives in it (`ContentStore::heads`).
+    let metastore = crate::metastore::open(
+        &settings.metastore.clone().unwrap_or_default(),
+        &url.parse()?,
+        settings.cloud_provider_env_vars(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )
+    .await?;
+    crate::metastore::probe::startup(
+        metastore.as_ref(),
+        ".glidefs_probe",
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
 
     let nbd_config = settings
         .servers
@@ -191,7 +190,8 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         })
         .await
         .context("Failed to initialize export router")?
-        .with_cond_delete(cond_delete.clone().map(|c| Arc::new(c) as Arc<dyn crate::metastore::CondDelete>)),
+        .with_cond_delete(cond_delete.clone().map(|c| Arc::new(c) as Arc<dyn crate::metastore::CondDelete>))
+        .with_metastore(Arc::clone(&metastore)),
     );
 
     let nbd_connection_limiter = Arc::new(Semaphore::new(nbd_config.max_connections()));

@@ -15,6 +15,8 @@ categories = ["filesystem", "network-programming"]
 default = []
 # The pack name takes the held token as the head's: `block::pack_ref::tests::a_writer_whose_token_is_not_the_heads_names_nothing` must fail.
 mut_pack_name_passes_held = []
+# The head register ignores the daemon's metadata store and writes the object store: `block::router::tests::heads_land_in_the_metastore_and_never_in_the_object_store` must fail.
+mut_heads_in_object_store = ["test-utils"]
 # The bless scratch's publish does not ask `scratch_marker_expired` again before its PUT: `block::content_store::tests::a_bless_scratch_past_its_ttl_does_not_publish` must fail.
 mut_bless_publish_ungated = []
 # The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.
@@ -167,6 +169,8 @@ mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
 mut_gc_unparsed_manifest_reclaims = []
 mut_gc_index_failure_uncounted = []
+# The total-wipe guard (`gc_pass::total_wipe`) is dropped: a pool with packs and an empty head register is judged and its packs deleted.
+mut_gc_total_wipe_unguarded = []
 mut_delete_ignores_snapshots = ["glidefs-kernels/mut_delete_ignores_snapshots"]
 mut_index_skips_listed = ["glidefs-kernels/mut_index_skips_listed"]
 mut_index_off_by_one = ["glidefs-kernels/mut_index_off_by_one"]
