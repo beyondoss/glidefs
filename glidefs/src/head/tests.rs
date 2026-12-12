@@ -89,6 +89,9 @@ impl MetaStore for Mem {
     fn backend(&self) -> &'static str {
         "mem"
     }
+    fn max_value_bytes(&self) -> usize {
+        crate::metastore::OBJECT_MAX_VALUE_BYTES
+    }
 }
 
 fn reg() -> (HeadRegister, Arc<Mem>) {
@@ -156,10 +159,10 @@ async fn a_higher_attach_seizes_and_fences_the_old_holder() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     a.commit(commit("m1", 10)).await.unwrap();
-    assert!(matches!(r.attach("vol", 9).await, Err(Error::Fenced)));
+    assert!(matches!(r.attach("vol", 9).await, Err(Error::Fenced { .. })));
     let s = r.attach("vol", 11).await.unwrap();
     assert_eq!(s.current().await.0.tok, 11);
-    assert!(matches!(a.commit(commit("m2", 10)).await, Err(Error::Fenced)));
+    assert!(matches!(a.commit(commit("m2", 10)).await, Err(Error::Fenced { .. })));
     s.commit(commit("m2", 11)).await.unwrap();
     assert!(matches!(r.attach("nope", 1).await, Err(Error::NotFound)));
 }

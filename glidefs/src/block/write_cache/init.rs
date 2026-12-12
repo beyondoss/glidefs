@@ -413,12 +413,11 @@ impl WriteCache<Initializing> {
             ),
 
             flush_lock: tokio::sync::Mutex::new(()),
-            manifest_seen: parking_lot::Mutex::new(crate::block::content_store::ManifestSeen::Absent),
+            head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(held_token.0),
             current_lease_revision: parking_lot::Mutex::new(held_token.1),
-            // Tests flush without a head: V_own is incarnation 1 at slot 0. Production sets it with `set_pack_slot` (never defaulted).
-            pack_slot: parking_lot::Mutex::new(if cfg!(any(test, feature = "test-utils")) { Some(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(held_token.0, held_token.1) }) } else { None }),
+            pack_slot: parking_lot::Mutex::new(None),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
@@ -625,12 +624,11 @@ impl WriteCache<Initializing> {
             ),
 
             flush_lock: tokio::sync::Mutex::new(()),
-            manifest_seen: parking_lot::Mutex::new(crate::block::content_store::ManifestSeen::Absent),
+            head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
-            // Tests flush without a head: V_own is incarnation 1 at slot 0. Production sets it with `set_pack_slot` (never defaulted).
-            pack_slot: parking_lot::Mutex::new(if cfg!(any(test, feature = "test-utils")) { Some(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: 0 }) } else { None }),
+            pack_slot: parking_lot::Mutex::new(None),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {

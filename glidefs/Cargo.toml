@@ -245,6 +245,8 @@ mut_metastore_other_is_rejected = ["glidefs-kernels/mut_metastore_other_is_rejec
 mut_metastore_deleted_is_exists = ["glidefs-kernels/mut_metastore_deleted_is_exists"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
+# The metadata store's value bound (`MetaStore::max_value_bytes`) is not enforced: an oversized head body reaches the store instead of being refused.
+mut_metastore_cap_ignored = []
 mut_mp_open_not_aborted = ["glidefs-kernels/mut_mp_open_not_aborted"]
 mut_mp_completing_not_aborted = ["glidefs-kernels/mut_mp_completing_not_aborted"]
 mut_mp_failed_abort_is_done = ["glidefs-kernels/mut_mp_failed_abort_is_done"]
@@ -411,6 +413,7 @@ mut_zero_held_below_is_fenced = ["glidefs-kernels/mut_zero_held_below_is_fenced"
 mut_child_live_before_recheck = ["glidefs-kernels/mut_child_live_before_recheck"]
 mut_rollback_ignores_inc = ["glidefs-kernels/mut_rollback_ignores_inc"]
 mut_attach_serves_creating = ["glidefs-kernels/mut_attach_serves_creating"]
+mut_create_retry_adopts_other = ["glidefs-kernels/mut_create_retry_adopts_other"]
 # `promote_plan` mutants (kernels/Cargo.toml).
 mut_promote_indexes_before_recheck = ["glidefs-kernels/mut_promote_indexes_before_recheck"]
 mut_promote_rollback_ignores_etag = ["glidefs-kernels/mut_promote_rollback_ignores_etag"]

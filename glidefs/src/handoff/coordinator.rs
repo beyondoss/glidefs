@@ -470,26 +470,41 @@ impl HandoffCoordinator {
 
             // The manifest loaded at WARMING predates the predecessor's freeze: it may have synced packs since. Reload it, and read the verdict
             // from what the reload found.
-            let (fetch, fetched) = match cs.get_manifest(&snap.name).await {
-                Ok(Some((data, etag))) => match crate::block::volume_manifest::VolumeManifest::deserialize(&data) {
-                    Ok(new_vm) => (Fetch::Fetched, Some((new_vm, etag))),
+            // The successor holds the head the predecessor's last commit left: attached again at the token it took over (equal to the head's:
+            // nothing is written), so V_own and V_a are that commit's and the next commit is conditioned on it (`HeadRegister::attach`).
+            let held = {
+                let (g, l) = cache.held_token();
+                crate::block::fence::compose_token(g, l)
+            };
+            let (fetch, fetched) = match cs.heads() {
+                Ok(heads) => match heads.attach(&snap.name, held).await {
+                    Ok(handle) => {
+                        let (_, body) = handle.current().await;
+                        match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
+                            Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
+                            Err(e) => {
+                                tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                                (Fetch::Failed, None)
+                            }
+                        }
+                    }
+                    Err(crate::head::Error::NotFound) => (Fetch::Absent, None),
                     Err(e) => {
-                        tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                        tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
                         (Fetch::Failed, None)
                     }
                 },
-                Ok(None) => (Fetch::Absent, None),
                 Err(e) => {
-                    tracing::warn!(export = %snap.name, error = %e, "handoff: the manifest fetch failed");
+                    tracing::warn!(export = %snap.name, error = %e, "handoff: no head register");
                     (Fetch::Failed, None)
                 }
             };
             let local_manifest_empty = vm.read().all_pack_ids().is_empty();
             match takeover_verdict(cache.last_persisted_seq(), snap.last_wal_seq, fetch, local_manifest_empty) {
                 Takeover::Adopt => {
-                    if let Some((new_vm, etag)) = fetched {
+                    if let Some((new_vm, handle)) = fetched {
                         *vm.write() = new_vm;
-                        cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
+                        cache.set_head(Arc::new(handle)).await;
                         info!(export = %snap.name, "handoff: reloaded volume manifest from the store");
                     }
                 }

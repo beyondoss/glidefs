@@ -13,13 +13,15 @@
 //! * [`creating_on_attach`]: what a reader of the head does (s6.3, s6.3b): `Serve` a Live head, answer `Gone` to a Purging one, `Complete` or
 //!   `Rollback` a Creating one (needing the fresh source read first: `NeedSource`).
 //! * [`rollback_plan`]: the conditional delete of a refused child: only a `Creating` head of the incarnation this attempt minted.
+//! * [`retry_of`]: a create-only put refused because a head stands: the head is this create's own (a retry, a redelivery, a crash after the put) only when it records
+//!   the same definition and is not being purged; anything else is another writer's volume and is refused.
 //!
 //! Theorems (no bound on events): [`thm_a_child_is_live_only_after_its_recheck`] (an inductive invariant over [`step`]: a `GoLive` carries a witness that
 //! the request needs no recheck or that its recheck committed), [`thm_a_creating_head_is_never_served`], [`thm_attach_completes_only_after_the_recheck`],
 //! [`thm_a_rollback_deletes_only_its_own_incarnation`]. Liveness partners: [`lemma_a_snapshot_create_goes_live`] (a source that still names reaches `GoLive`),
 //! [`lemma_a_creating_head_is_completed_or_rolled_back`] (with the fresh read, never `NeedSource`), [`lemma_a_refused_child_is_deleted`].
 //!
-//! Mutations (Verus red and `kernels/tests/create_kernel.rs` red): `mut_child_live_before_recheck`, `mut_rollback_ignores_inc`, `mut_attach_serves_creating`.
+//! Mutations (Verus red and `kernels/tests/create_kernel.rs` red): `mut_child_live_before_recheck`, `mut_rollback_ignores_inc`, `mut_attach_serves_creating`, `mut_create_retry_adopts_other`.
 
 #[cfg(verus_only)]
 use crate::copy_verdict::copy_spec;
@@ -295,6 +297,37 @@ pub fn rollback_plan(found: Option<HeadView>, ours: u128) -> (r: Rb)
     }
 }
 
+// ---- Retry identity ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// The head is this create's own: complete it (recheck, then `Live`) or serve it.
+    Own,
+    /// Another writer's volume, or one being purged: the create is refused.
+    Other,
+}
+
+/// A create whose create-only put found a head at the name. The create's identity is its definition (the request): the head that records the same one
+/// is the create's own, whichever process wrote it. A head with another definition is another writer's, and a `Purging` head is going away.
+pub open spec fn retry_spec(life: HLife, same_def: bool) -> Retry {
+    if (same_def || cfg!(feature = "mut_create_retry_adopts_other")) && life != HLife::Purging {
+        Retry::Own
+    } else {
+        Retry::Other
+    }
+}
+
+pub fn retry_of(life: HLife, same_def: bool) -> (r: Retry)
+    ensures
+        r == retry_spec(life, same_def),
+{
+    if (same_def || cfg!(feature = "mut_create_retry_adopts_other")) && !matches!(life, HLife::Purging) {
+        Retry::Own
+    } else {
+        Retry::Other
+    }
+}
+
 // ---- Theorems ----
 
 /// The invariant holds from the start, is kept by every event, and a `GoLive` is only ever given with a witness that the request needs no recheck
@@ -337,7 +370,23 @@ pub proof fn thm_a_rollback_deletes_only_its_own_incarnation(found: Option<HeadV
 {
 }
 
+/// A head is adopted as the create's own only if it records the create's definition and is not being purged.
+pub proof fn thm_a_retry_adopts_only_its_own_definition(life: HLife, same_def: bool)
+    ensures
+        retry_spec(life, same_def) == Retry::Own ==> (same_def && life != HLife::Purging),
+{
+}
+
 // ---- Liveness partners ----
+
+/// The same definition at a head that is not being purged is adopted: a retry completes.
+pub proof fn lemma_a_retry_of_its_own_head_is_adopted(life: HLife)
+    requires
+        life != HLife::Purging,
+    ensures
+        retry_spec(life, true) == Retry::Own,
+{
+}
 
 /// A snapshot create whose source still names, run through every step, reaches `GoLive`.
 pub proof fn lemma_a_snapshot_create_goes_live(r: SourceRead, r2: SourceRead)

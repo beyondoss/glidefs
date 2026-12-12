@@ -997,6 +997,7 @@ mod tests {
             })
             .unwrap(),
         );
+        cache.write_base_packs(); // a bless writes a base: `chunks/` packs, no head
         let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK_SIZE)));
         let pic = Arc::new(PackIndexCache::open(temp.path()).await.unwrap());
         let clean: Arc<dyn BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));

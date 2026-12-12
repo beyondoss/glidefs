@@ -24,6 +24,8 @@ pub mod probe;
 mod s3_stub_tests;
 
 pub use objects::{CondDelete, CreateOnlyMultipart};
+#[cfg(any(test, feature = "test-utils"))]
+pub use objects::StoreCondDelete;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -40,9 +42,10 @@ use std::time::Duration;
 /// version only when its bytes are unique: every value a layout writes carries an incarnation or a generation that makes it so.
 pub type Etag = String;
 
-/// The largest value any backend takes. DynamoDB's item limit is 400 KB; every backend enforces the same bound, so a layout never depends on
-/// which store it runs on.
-pub const MAX_VALUE_BYTES: usize = 256 * 1024;
+/// The largest value the object backend takes: a head with its manifest inline is one S3 object, about 1.1 MB for the volumes the layout is
+/// sized for (DESIGN-v5.1 s2: "S3: always Inline"). The bound is each backend's own ([`MetaStore::max_value_bytes`]): DynamoDB's item limit is
+/// 400 KB, and a head larger than it spills its manifest to an `m/` object, so a layout asks the store, never a constant.
+pub const OBJECT_MAX_VALUE_BYTES: usize = 11 * 1024 * 1024 / 10;
 
 /// A key's current value and the version that names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +105,9 @@ pub trait MetaStore: Send + Sync {
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     /// The backend's name, for logs and metrics.
     fn backend(&self) -> &'static str;
+    /// The largest value this backend takes (a larger one is [`Failure::Refused`], never truncated). A head whose body is larger than it must
+    /// spill its manifest, or its commit fails visibly.
+    fn max_value_bytes(&self) -> usize;
 }
 
 /// A key is a non-empty `/`-separated path of non-empty segments, none `.` or `..`, with the characters an object key may carry.
@@ -120,9 +126,10 @@ fn parse_prefix(prefix: &str) -> Result<Path> {
     if prefix.is_empty() { Ok(Path::default()) } else { parse_key(prefix) }
 }
 
-fn check_value(value: &Bytes) -> Result<()> {
-    if value.len() > MAX_VALUE_BYTES {
-        return Err(Failure::Refused(format!("value of {} bytes exceeds {MAX_VALUE_BYTES}", value.len())));
+/// The bound check every backend runs before a write. Mutation `mut_metastore_cap_ignored`: no bound, so an oversized value reaches the store.
+fn check_value(max: usize, value: &Bytes) -> Result<()> {
+    if value.len() > max && !cfg!(feature = "mut_metastore_cap_ignored") {
+        return Err(Failure::Refused(format!("value of {} bytes exceeds {max}", value.len())));
     }
     Ok(())
 }

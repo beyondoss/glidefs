@@ -82,7 +82,7 @@ async fn a_stale_incarnation_cas_is_refused() {
 /// backend can hold.
 #[tokio::test]
 async fn an_oversized_value_and_an_invalid_key_are_refused_not_ambiguous() {
-    use glidefs::metastore::{Failure, MAX_VALUE_BYTES};
+    use glidefs::metastore::{Failure, OBJECT_MAX_VALUE_BYTES as MAX_VALUE_BYTES};
     let m = meta(FaultStore::new(1, Faults::NONE, None));
     let big = bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES + 1]);
     assert!(matches!(m.create("k", big.clone()).await, Err(Failure::Refused(_))));
@@ -167,6 +167,9 @@ mod probe_tests {
             }
             fn backend(&self) -> &'static str {
                 "collides"
+            }
+            fn max_value_bytes(&self) -> usize {
+                self.0.max_value_bytes()
             }
         }
         let m = meta(FaultStore::new(4, Faults::NONE, None));
@@ -331,6 +334,9 @@ mod live {
         }
         fn backend(&self) -> &'static str {
             self.inner.backend()
+        }
+        fn max_value_bytes(&self) -> usize {
+            self.inner.max_value_bytes()
         }
     }
 

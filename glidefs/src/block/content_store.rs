@@ -76,6 +76,14 @@ pub enum ContentStoreError {
 
     #[error("purge incomplete: {0}")]
     PurgeIncomplete(&'static str),
+
+    /// The metadata store failed a head call (an ambiguous answer, or a refused value): the head is as it was, or the caller reads it again.
+    #[error("head store: {0}")]
+    HeadStore(String),
+
+    /// The head kernel refused the step (a pack name outside the slot window, a bad life, a stale incarnation).
+    #[error("the head kernel refused: {0}")]
+    HeadRefused(String),
 }
 
 /// What [`ContentStore::create_base`] answered.
@@ -255,6 +263,11 @@ pub struct StoreObject<T> {
 }
 
 impl<T> StoreObject<T> {
+    /// An object as a store returned it: `version` is its ETag.
+    pub fn new(inner: T, version: Option<String>) -> Self {
+        Self { inner, version }
+    }
+
     pub fn get(&self) -> &T {
         &self.inner
     }
@@ -296,7 +309,10 @@ pub struct PutAcked {
 /// What a fork copied its child manifest from.
 #[derive(Clone, Copy, Debug)]
 pub enum ForkSource<'a> {
+    /// A base's manifest object (`manifests/bases/{n}`).
     Manifest(&'a str),
+    /// A volume's head (`h/{h}/{vol}`): its version is the head's ETag.
+    Head(&'a str),
     Snapshot(&'a str, u64),
 }
 
@@ -411,6 +427,24 @@ impl ContentStoreError {
     }
 }
 
+/// A head register refusal as the manifest publish's failure (`manifest_publish::Failure`), the one taxonomy the flush ending and the fence latch
+/// read: a newer holder or a lost slot is a conflict the writer cannot commit through, a purged head is gone, a lost rebase race is `Raced`.
+impl From<crate::head::Error> for ContentStoreError {
+    fn from(e: crate::head::Error) -> Self {
+        use crate::head::Error as H;
+        match e {
+            H::Fenced { stored } => Self::ManifestFenced { generation: (stored >> 64) as u64, lease_revision: stored as u64 },
+            H::HaltConflict | H::Refused(crate::head::Refusal::Fenced) => Self::ManifestFenced { generation: 0, lease_revision: 0 },
+            H::Gone | H::NotFound => Self::ManifestGone("head".to_string()),
+            H::Raced => Self::ManifestRaced("head".to_string()),
+            H::LivePeer | H::SlotLost(_) | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
+            H::Store(f) => Self::HeadStore(f.to_string()),
+            H::Corrupt { key, why } => Self::Undecodable(format!("head {key}: {why}")),
+            H::Refused(r) => Self::HeadRefused(format!("{r:?}")),
+        }
+    }
+}
+
 impl From<object_store::Error> for ContentStoreError {
     fn from(e: object_store::Error) -> Self {
         match e {
@@ -461,6 +495,8 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// The store's conditional DELETE, which the pool's head register needs (`heads`). Tests get the stand-in; production passes S3's.
+    cond_delete: Option<Arc<dyn crate::metastore::CondDelete>>,
 }
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
@@ -516,7 +552,7 @@ pub fn is_manifest_sidecar(relative: &str) -> bool {
 impl ContentStore {
     pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str) -> Self {
         Self {
-            object_store,
+            object_store: Arc::clone(&object_store),
             base_path: base_path.trim_end_matches('/').to_string(),
             circuit_breaker: None,
             upload_semaphore: None,
@@ -524,7 +560,24 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            #[cfg(any(test, feature = "test-utils"))]
+            cond_delete: Some(Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&object_store)))),
+            #[cfg(not(any(test, feature = "test-utils")))]
+            cond_delete: None,
         }
+    }
+
+    /// The conditional DELETE this pool's heads use (`ExportRouter::with_cond_delete`).
+    pub fn with_cond_delete(mut self, cd: Option<Arc<dyn crate::metastore::CondDelete>>) -> Self {
+        self.cond_delete = cd.or(self.cond_delete);
+        self
+    }
+
+    /// The head register of this pool: `h/{h}/{vol}` under the pool prefix (DESIGN-v5.1 s1). A store with no conditional DELETE has none.
+    pub fn heads(&self) -> Result<crate::head::HeadRegister, ContentStoreError> {
+        let cd = self.cond_delete.clone().ok_or_else(|| ContentStoreError::PurgeIncomplete("no conditional DELETE: the head register needs S3's"))?;
+        let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
+        Ok(crate::head::HeadRegister::new(Arc::new(meta)))
     }
 
     /// Attach a shared circuit breaker for S3 calls.
@@ -1062,6 +1115,12 @@ impl ContentStore {
     pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
         self.check_circuit()?;
         let key = match source {
+            ForkSource::Head(name) => {
+                return match self.heads()?.read(name).await? {
+                    Some(read) => Ok(Some(Some(read.etag))),
+                    None => Ok(None),
+                };
+            }
             ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
             ForkSource::Snapshot(name, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)),
         };
@@ -2713,13 +2772,12 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".delete_manifest(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
+        for call in [".purge_head(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
         let store = include_str!("content_store.rs");
         let deleters = [
-            body(store, "pub async fn delete_manifest("),
             body(store, "pub async fn delete_all_snapshots("),
             body(router, "async fn delete_own_image_entry("),
             body(router, "async fn delete_export_definition("),
@@ -2905,6 +2963,7 @@ mod tests {
             let read = match source {
                 ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
                 ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
+                ForkSource::Head(_) => unreachable!("this loop forks objects; a head source is the head register's"),
             };
             let head = cs.head_fork_source(source).await.unwrap();
             assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Commit, "{source:?} unchanged");

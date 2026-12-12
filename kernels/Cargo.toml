@@ -624,6 +624,8 @@ mut_child_live_before_recheck = []
 mut_rollback_ignores_inc = []
 # A reader of a Creating head serves it.
 mut_attach_serves_creating = []
+# A create adopts whatever head stands at its name, whatever definition it records.
+mut_create_retry_adopts_other = []
 # promote_plan (K5): `kernels/tests/promote_plan.rs` and Verus red under each.
 mut_promote_indexes_before_recheck = []
 mut_promote_rollback_ignores_etag = []

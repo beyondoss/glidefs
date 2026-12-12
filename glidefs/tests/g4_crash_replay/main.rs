@@ -126,13 +126,19 @@ enum Op {
     Cut,
     /// A tag: a cut plus its index entry (create-only).
     Tag,
-    /// Fork of a promoted base: the child's manifest. NOT in `OPS`: red today (W3 create wiring, see `w3_fork_of_base_replays_at_every_prefix`).
+    /// Fork of a promoted base: the child's Creating head (create_kernel), its source recheck, then the promotion to Live. A retry finds its own head.
     ForkOfBase,
+    /// W1 attach/seize: a newer token (2,0) takes the volume's head (`HeadRegister::attach`, `fence_kernel::attach_seize`).
+    Attach,
+    /// W1 flush commit: the volume's packs, then the head commit through `head_kernel::step_owned`.
+    FlushCommit,
+    /// W1 resize: the head's `def` and manifest size change in one commit.
+    Resize,
     /// Delete of a snapshot (its object, then its index entry).
     DeleteSnapshot,
 }
 
-pub const OPS: [Op; 5] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::DeleteSnapshot];
+pub const OPS: [Op; 9] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::ForkOfBase, Op::DeleteSnapshot, Op::Attach, Op::FlushCommit, Op::Resize];
 
 struct Fixture {
     snap: u64,
@@ -177,6 +183,15 @@ async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
             .await
             .map_err(|e| format!("first fork: {e}")),
         Op::DeleteSnapshot => a.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("first delete: {e}")),
+        Op::Attach => {
+            let f = a.enforce_attach_fence(VOL, 2, 0).await.map_err(|e| format!("first attach: {e}"))?;
+            ensure(f == glidefs::block::fence::Fence::Grant, || format!("first attach at (2,0): {f:?}"))
+        }
+        Op::FlushCommit => {
+            fill(a, VOL, NEW).await;
+            a.drain_export(VOL).await.map_err(|e| format!("first flush: {e}"))
+        }
+        Op::Resize => a.resize_export(VOL, 0.02).await.map_err(|e| format!("first resize: {e}")),
     }
 }
 
@@ -237,6 +252,31 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
             let got = reads(b, "child").await?;
             ensure(got.iter().all(|x| *x == OLD), || "the fork reads other bytes than the base".into())
         }
+        Op::Attach => {
+            // The retry finds the head either untouched (it seizes) or already at (2,0) (it adopts): both grant, and the old holder is fenced.
+            for round in 0..2 {
+                let f = b.enforce_attach_fence(VOL, 2, 0).await.map_err(|e| format!("retry attach {round}: {e}"))?;
+                ensure(f == glidefs::block::fence::Fence::Grant, || format!("retry attach {round} at (2,0): {f:?}"))?;
+            }
+            let old = b.enforce_attach_fence(VOL, 1, 0).await.map_err(|e| format!("stale attach: {e}"))?;
+            ensure(old == glidefs::block::fence::Fence::Reject, || format!("the stale holder (1,0) after a seize: {old:?}"))
+        }
+        Op::FlushCommit => {
+            // A flush whose commit landed or not: the volume reads a whole write, and the retry commits it (idempotent on the head).
+            fill(b, VOL, NEW).await;
+            b.drain_export(VOL).await.map_err(|e| format!("retry flush: {e}"))?;
+            let got = reads(b, VOL).await?;
+            ensure(got.iter().all(|x| *x == NEW), || "the retried write does not read back".into())?;
+            b.drain_export(VOL).await.map_err(|e| format!("second retry flush: {e}"))
+        }
+        Op::Resize => {
+            b.resize_export(VOL, 0.02).await.map_err(|e| format!("retry resize: {e}"))?;
+            let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let r = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("the resized volume has no head")?;
+            let vm = glidefs::block::volume_manifest::VolumeManifest::deserialize(&r.body.manifest).map_err(|e| e.to_string())?;
+            ensure(vm.size == (0.02 * 1_073_741_824.0) as u64, || format!("the head's manifest is {} bytes after the retried resize", vm.size))?;
+            b.resize_export(VOL, 0.02).await.map_err(|e| format!("second retry resize: {e}"))
+        }
         Op::DeleteSnapshot => {
             b.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("retry delete: {e}"))?;
             let left = b.list_export_snapshots(VOL).await.map_err(|e| e.to_string())?;
@@ -286,21 +326,15 @@ replays! {
     refused_promote_replays_at_every_prefix: Op::PromoteRefused,
     cut_replays_at_every_prefix: Op::Cut,
     tag_replays_at_every_prefix: Op::Tag,
+    fork_of_base_replays_at_every_prefix: Op::ForkOfBase,
     delete_snapshot_replays_at_every_prefix: Op::DeleteSnapshot,
-}
-
-/// W3 create/fork: today a create whose manifest PUT landed answers 409 to its own retry ("already exists"), where DESIGN-v5.1 s13 row
-/// "put_create landed, reply lost" has the retry find its own nonce and complete. Observed on layout-v51 (prefix 1/1 of the fork);
-/// this runs the real replay, so it is red now (a finding, not a skip) and goes green when W3's create wiring lands. Move it to
-/// `OPS`/`replays!` then.
-#[cfg(feature = "g4-gate")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn w3_fork_of_base_replays_at_every_prefix() {
-    replay(Op::ForkOfBase).await;
+    attach_replays_at_every_prefix: Op::Attach,
+    flush_commit_replays_at_every_prefix: Op::FlushCommit,
+    resize_replays_at_every_prefix: Op::Resize,
 }
 
 /// The table covers every op: adding an `Op` without a replay is a compile error in `drive`/`recover`; this keeps the count honest.
 #[test]
 fn every_wired_op_has_a_replay() {
-    assert_eq!(OPS.len(), 5);
+    assert_eq!(OPS.len(), 9);
 }

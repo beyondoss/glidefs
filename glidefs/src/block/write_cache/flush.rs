@@ -435,10 +435,62 @@ impl WriteCache<Active> {
         (*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock())
     }
 
-    /// V_own's incarnation and last slot: the flush names its packs at `published + 1` (layout v5.1, s3.1). The owner of V_own sets it at
-    /// attach and create; a commit through this cache's own manifest publish advances it.
-    pub fn set_pack_slot(&self, slot: crate::block::pack_ref::PackSlot) {
-        *self.inner.pack_slot.lock() = Some(slot);
+    /// Hold `handle` as this writer's head: V_own and V_a (DESIGN-v5.1 s2.3). The flush names its packs at the slot after the head's `published`
+    /// (s3.1), under the token the head holds. The owner of V_own calls this (the attach, the create, the handoff successor's adopt); every
+    /// publish through this cache then commits through the handle and advances the slot.
+    pub async fn set_head(&self, handle: Arc<crate::head::HeadHandle>) {
+        let (h, _) = handle.current().await;
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: h.inc, published: h.published, tok: h.tok });
+        *self.inner.head.lock() = Some(handle);
+    }
+
+    /// Settle a commit that may have landed unanswered, and name the next packs after it (`HeadHandle::resolve`). Called under `flush_lock` before
+    /// any pack is named: a pack is named at the slot after the head's `published`, and that is only known once the question is closed.
+    pub(crate) async fn resolve_head(&self) -> Result<(), CacheError> {
+        let Some(handle) = self.head_handle() else { return Ok(()) };
+        let held = crate::block::fence::compose_token(*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock());
+        let h = handle.resolve(held).await.map_err(|e| CacheError::ContentStore(e.into()))?;
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: h.inc, published: h.published, tok: h.tok });
+        Ok(())
+    }
+
+    /// Attach to the volume's head at the token this cache holds (`HeadRegister::attach`) and hold it ([`Self::set_head`]): a process (re)starting on
+    /// an existing volume, or a successor taking over. A token below the stored one means a newer holder owns the volume: the cache latches
+    /// fenced (reads still serve, every guest write is refused) and holds no head, so it commits nothing.
+    pub async fn attach_head(&self, heads: &crate::head::HeadRegister) -> Result<(), crate::head::Error> {
+        let (g, l) = self.held_token();
+        let held = crate::block::fence::compose_token(g, l);
+        match heads.attach(&self.inner.export_name, held).await {
+            Ok(handle) => {
+                self.set_head(Arc::new(handle)).await;
+                Ok(())
+            }
+            Err(crate::head::Error::Fenced { stored }) => {
+                warn!(export = %self.inner.export_name, held, stored, "the head is held by a newer token: this writer is fenced");
+                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Test fixture: create the volume's head blank and Live at this cache's held token, and hold it (what a router's first attach of a new
+    /// volume does). Idempotent: a head that exists is attached instead.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn hold_blank_head(&self, content_store: &crate::block::content_store::ContentStore, vm: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>) {
+        let heads = content_store.heads().expect("test content store has a conditional DELETE");
+        let (g, l) = self.held_token();
+        let held = crate::block::fence::compose_token(g, l);
+        let blank = vm.read().serialize().expect("blank manifest serializes");
+        match heads.create(&self.inner.export_name, held, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.expect("create the test head") {
+            crate::head::Created::Created(handle) => self.set_head(Arc::new(handle)).await,
+            _ => self.attach_head(&heads).await.expect("attach the test head"),
+        }
+    }
+
+    /// The head this writer holds, if any.
+    pub fn head_handle(&self) -> Option<Arc<crate::head::HeadHandle>> {
+        self.inner.head.lock().clone()
     }
 
     /// This cache writes a base image: every pack it uploads is a `chunks/` pack (a bless or OCI import; layout v5.1 s1).
@@ -479,12 +531,6 @@ impl WriteCache<Active> {
         std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         *self.inner.current_generation.lock() = generation;
         *self.inner.current_lease_revision.lock() = lease_revision;
-        // Without a head register (tests), the grant is the seize: the head holds the token the writer was just granted. Production's owner of
-        // V_own sets the slot from the head it wrote (`set_pack_slot`), never from this.
-        #[cfg(any(test, feature = "test-utils"))]
-        if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
-            slot.tok = crate::block::fence::compose_token(generation, lease_revision);
-        }
         Ok(())
     }
 
@@ -521,96 +567,66 @@ impl WriteCache<Active> {
         let _g = self.inner.flush_lock.lock().await;
     }
 
-    /// Set what the cache holds of the manifest object: the version the handoff successor read when it reloaded the volume manifest from S3
-    /// in `recover_handoff_devices`, so its next publish replaces that version. The `pub(crate)` visibility lets the handoff coordinator set
-    /// this from a sibling module without exposing `inner`.
-    pub(crate) fn set_manifest_seen(&self, seen: crate::block::content_store::ManifestSeen) {
-        *self.inner.manifest_seen.lock() = seen;
-    }
-
-    /// What the cache holds of the manifest object.
-    pub(crate) fn manifest_seen(&self) -> crate::block::content_store::ManifestSeen {
-        self.inner.manifest_seen.lock().clone()
-    }
-
-    /// Publish the live manifest as the export's manifest, replacing the version this writer holds and no other
-    /// (`ContentStore::publish_manifest`), and hold the version the store then has. The writer's composite fence token rides along so a
+    /// Publish the live manifest as the volume's head commit (`HeadHandle::commit`, `W-commit`): the head's CAS is conditioned on this writer's own
+    /// version (V_own) and no other, and the kernel decides the token the head then holds. The writer's composite fence token rides along so a
     /// strictly newer owner is told apart from a plain conflict. The manifest is serialized and its `pack_epoch` read under one read guard, and
-    /// that epoch is what the store holds once the PUT lands. Callers hold `flush_lock`: the held version is read and written under it.
+    /// that epoch is what the store holds once the commit lands. The new pack keys the manifest names (this writer's, at slots after the head's
+    /// `published`) go to the kernel's slot rule with the commit. Callers hold `flush_lock`: V_own is advanced under it.
     pub(crate) async fn publish_live(
         &self,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        match self.publish_live_unlatched(content_store, volume_manifest).await {
+        match self.commit_head(content_store, volume_manifest).await {
             Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
             other => other,
         }
     }
 
-    /// [`Self::publish_live`] that also hands back the exact bytes it PUT, set before the PUT is made (one serialization): a caller that must
-    /// later tell whether the object in the store is its own (a failed fork's rollback, `object_owner::child_rollback`) compares with these.
-    /// `sent` stays empty when the manifest could not be serialized (nothing was PUT).
-    pub(crate) async fn publish_live_capturing(
-        &self,
-        content_store: &ContentStore,
-        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-        sent: &mut Vec<u8>,
-    ) -> Result<(), CacheError> {
-        match self.publish_live_as(content_store, volume_manifest, self.manifest_seen(), Some(sent)).await {
-            Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
-            other => other,
-        }
-    }
-
-    /// [`Self::publish_live`] without the fence latch: a refusal comes back as the store's error and nothing is latched. The attach fence's
-    /// seize uses it: a conflict there is answered by a reload and another try, not by fencing the writer.
-    pub(crate) async fn publish_live_unlatched(
+    async fn commit_head(
         &self,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        self.publish_live_as(content_store, volume_manifest, self.manifest_seen(), None).await
-    }
-
-    /// [`Self::publish_live_unlatched`] replacing the version `seen` names rather than the one the cache holds: the attach fence's seize stamps
-    /// with the mode its verdict names (`Create` when it read no manifest).
-    pub(crate) async fn publish_live_as(
-        &self,
-        content_store: &ContentStore,
-        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-        seen: crate::block::content_store::ManifestSeen,
-        capture: Option<&mut Vec<u8>>,
-    ) -> Result<(), CacheError> {
+        let Some(handle) = self.head_handle() else {
+            // A cache that writes a base image (bless, OCI import) holds no head: its packs are `chunks/` packs and its manifest is published once,
+            // by the caller, as the base (create-only). Nothing to commit; the in-memory manifest is the truth the caller reads.
+            if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
+                let epoch = volume_manifest.read().pack_epoch.0;
+                self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
+                return Ok(());
+            }
+            // A writer fenced at its attach holds no head: it is refused as a fenced writer is, not as one that forgot to attach.
+            return Err(if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
+                CacheError::Fenced { held: *self.inner.current_generation.lock(), superseded_by: 0 }
+            } else {
+                CacheError::NoHead
+            });
+        };
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
         // stay (`ContentStore::begin_publish`, theorem G).
         let ticket = content_store.begin_publish();
-        let (bytes, epoch, named) = {
+        let (bytes, epoch, named, refs) = {
             let vm = volume_manifest.read();
-            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids())
+            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids(), vm.all_pack_ids())
         };
-        if let Some(out) = capture {
-            out.clone_from(&bytes);
-        }
         let held = crate::block::fence::compose_token(
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),
         );
-        match content_store.publish_manifest(&self.inner.export_name, bytes, &seen, held).await {
-            Ok(now) => {
-                *self.inner.manifest_seen.lock() = now;
+        let (head, _) = handle.current().await;
+        let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, refs.iter().map(|(_, r)| r));
+        match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut: false, keys }).await {
+            Ok(done) => {
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
-                // Every commit is one slot (`published' = published + 1`): the next pack is named after it.
-                // The commit's sync stamped the held token (it was at least the stored one), so the head holds it now.
-                if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
-                    slot.published += 1;
-                    slot.tok = held;
-                }
+                // Every commit is one slot (`published' = published + 1`): the next pack is named after it, under the token the head holds.
+                *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: done.published, tok: done.tok });
+                let named: Vec<_> = named;
                 content_store.end_publish(ticket, &named).await;
                 Ok(())
             }
-            Err(e) => Err(CacheError::ContentStore(e)),
+            Err(e) => Err(CacheError::ContentStore(e.into())),
         }
     }
 
@@ -1382,6 +1398,7 @@ impl WriteCache<Active> {
         // The one gate every flush path takes (the background `flush_packs`, and the snapshot / drain passes `flush_until_no_skips`): while a
         // handoff has the flush gate frozen or cut, no rotation runs and nothing is PUT.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
+        self.resolve_head().await?;
         let seq_cutpoint = self.inner.sequence.current();
 
         // Guard: if a flushing file exists on disk from a previous flush whose
@@ -2014,36 +2031,12 @@ impl WriteCache<Active> {
         let need_sync = !staged_appends.is_empty();
         if need_sync {
             let mut vm = volume_manifest.write();
-            // The token the manifest carries after this sync is the proven kernel's (`fence_kernel::sync_stamp`): our composite fencing token
-            // (generation + lease_revision) when it is at least the stored one, so a strictly-older incumbent's sync is rejected and a fresh
-            // node learns the owner token; a refusal when the stored token is higher (a restarted writer holding `0/0`, or one a newer holder
-            // fenced) latches fenced and syncs nothing: it never lowers the stored token. 0/0 against 0/0 = un-fenced (zero churn: the
-            // manifest stays v5/v6); a generation-only token (lease_revision 0) stays v7/v8.
-            let (held_gen, held_lease) = self.held_token();
-            match crate::block::fence::sync_stamp(vm.generation, vm.lease_revision, held_gen, held_lease) {
-                crate::block::fence::SyncStamp::Stamp { generation, lease_revision } => {
-                    for (chunk_idx, pack_id, live) in staged_appends {
-                        total_stats.touched_chunks.insert(chunk_idx);
-                        vm.append_pack(chunk_idx, pack_id, live);
-                    }
-                    vm.generation = generation;
-                    vm.lease_revision = lease_revision;
-                }
-                crate::block::fence::SyncStamp::Fenced => {
-                    let superseded_by = vm.generation;
-                    drop(vm);
-                    self.inner
-                        .fenced
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    warn!(
-                        export = %self.inner.export_name,
-                        held = held_gen,
-                        held_lease,
-                        superseded_by,
-                        "manifest sync FENCED: the stored token is above the one this writer holds"
-                    );
-                    return Err(CacheError::Fenced { held: held_gen, superseded_by });
-                }
+            // The token the head carries after this sync is the kernel's (`head_kernel::step_owned` `W-commit`, `fence_kernel::sync_spec`): the
+            // writer's held token when it is at least the stored one, a refusal (the writer latches fenced and nothing is replaced) when the
+            // stored one is higher. The manifest names the packs; the token is the head's, never the manifest's.
+            for (chunk_idx, pack_id, live) in staged_appends {
+                total_stats.touched_chunks.insert(chunk_idx);
+                vm.append_pack(chunk_idx, pack_id, live);
             }
         }
 
@@ -2419,7 +2412,10 @@ impl WriteCache<Active> {
             .await?;
 
         let manifest_bytes = volume_manifest.read().serialize()?;
-        let manifest_etag = self.manifest_seen().etag().map(str::to_string);
+        let manifest_etag = match self.head_handle() {
+            Some(h) => Some(h.etag().await),
+            None => None,
+        };
 
         // An owned cut writes only while its request is younger than the bound, checked here under the lock before each write: a closed
         // tag's marker is removed once older than the bound plus a store write's slack, so no cut that began before the close can still write

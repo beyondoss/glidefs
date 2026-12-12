@@ -109,9 +109,13 @@ mod tests {
         // No other function builds a manifest key and PUTs it.
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         let writers = prod.matches("manifest_s3_key(name)").count();
-        let reads_or_head = ["get_manifest(", "head_manifest(", "head_manifest_seen(", "head_fork_source(", "delete_manifest(", "publish_manifest(", "seed_manifest("];
+        let reads_or_head = ["get_manifest(", "head_manifest(", "head_manifest_seen(", "head_fork_source(", "delete_manifest(", "publish_manifest(", "seed_manifest(", "get_base_object(", "delete_base_if("];
         let accounted: usize = reads_or_head.iter().map(|f| usize::from(body(&format!("pub async fn {f}")).contains("manifest_s3_key(name)"))).sum();
-        assert_eq!(writers, accounted, "a function builds a manifest key outside the accounted readers and the publish path");
+        // The one create-if-absent writer of a manifest-shaped key is a BASE's (`create_base`, `PutMode::Create`: a base is written once and never
+        // replaced, so there is no version to guard, and an ambiguous answer is settled by reading it back). It accounts for the remaining key build.
+        let create_base = body("pub async fn create_base(");
+        assert!(create_base.contains("manifest_s3_key(name)") && create_base.contains("PutMode::Create") && !create_base.contains("PutMode::Update"));
+        assert_eq!(writers, accounted + 1, "a function builds a manifest key outside the accounted readers, the publish path and `create_base`");
         let seed = body("pub async fn seed_manifest(");
         assert!(src[..src.find("pub async fn seed_manifest(").unwrap()].trim_end().ends_with("#[cfg(any(test, feature = \"test-utils\"))]"), "seed_manifest is test-only: {seed}");
     }

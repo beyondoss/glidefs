@@ -1593,16 +1593,31 @@ async fn markers_block(
                 // A manifest that exists but does not parse is unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One
                 // read decides both. A base or layer name has no definition: absent manifest there
                 // means "not published yet", never "gone".
-                let (stamp, unparsed) = match content_store.get_manifest(&volume).await? {
-                    Some((data, _)) => match VolumeManifest::deserialize(&data) {
-                        Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
-                        Err(e) => {
-                            warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's manifest does not parse");
-                            // Mutant: an unparsable holder manifest reads as "no manifest", so the definition decides.
+                let (stamp, unparsed) = if volume.contains('/') {
+                    match content_store.get_manifest(&volume).await? {
+                        Some((data, _)) => match VolumeManifest::deserialize(&data) {
+                            Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
+                            Err(e) => {
+                                warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's manifest does not parse");
+                                // Mutant: an unparsable holder manifest reads as "no manifest", so the definition decides.
+                                (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
+                            }
+                        },
+                        None => (None, false),
+                    }
+                } else {
+                    // A volume's holder record is its head (DESIGN-v5.1 s2): the token it holds.
+                    match content_store.heads()?.read(&volume).await {
+                        Ok(Some(r)) => (Some(((r.head().tok >> 64) as u64, r.head().tok as u64)), false),
+                        Ok(None) => (None, false),
+                        // A head that does not decode is unreadable like an unparsable manifest: it blocks and the pass counts it.
+                        Err(e @ crate::head::Error::Corrupt { .. }) => {
+                            warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's head does not decode");
                             (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
                         }
-                    },
-                    None => (None, false),
+                        // A head that cannot be read now says nothing about the volume: the marker cannot be judged (the caller keeps the pack and counts it).
+                        Err(e) => return Err(crate::block::content_store::ContentStoreError::from(e).into()),
+                    }
                 };
                 let definition = if unparsed || volume.contains('/') {
                     Def::Found
@@ -1712,6 +1727,50 @@ async fn scan_manifests(
         match result {
             Ok(Some(pack_ids)) => {
                 for id in pack_ids {
+                    if let Some(listed) = packs.get_mut(&id) {
+                        listed.in_manifest = true;
+                    }
+                }
+                stats.manifests_scanned += 1;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!("{}", e);
+                stats.manifest_errors += 1;
+                return false;
+            }
+        }
+    }
+    scan_heads(content_store, packs, stats).await
+}
+
+/// Every volume's manifest is its head's (`h/{h}/{vol}`, DESIGN-v5.1 s2): each head is a root, and the `chunks/` packs its manifest names are live.
+/// `false`: a head could not be listed, read or decoded (the pass is incomplete and keeps every pack).
+async fn scan_heads(
+    content_store: &ContentStore,
+    packs: &mut HashMap<(u32, PackId), ListedPack>,
+    stats: &mut GcStats,
+) -> bool {
+    let store = std::sync::Arc::clone(content_store.object_store());
+    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
+    let mut list = store.list(Some(&prefix));
+    while let Some(entry) = list.next().await {
+        let outcome: Result<Option<Vec<(u32, PackId)>>> = async {
+            let meta = entry.map_err(|e| anyhow::anyhow!("failed to list heads: {}", e))?;
+            let response = match store.get(&meta.location).await {
+                Ok(r) => r,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(anyhow::anyhow!("failed to fetch head {}: {}", meta.location, e)),
+            };
+            let bytes = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read head {} bytes: {}", meta.location, e))?;
+            let (_, body) = crate::head::decode(meta.location.as_ref(), &bytes).map_err(|e| anyhow::anyhow!("corrupt head {}: {}", meta.location, e))?;
+            let vm = VolumeManifest::deserialize(&body.manifest).map_err(|e| anyhow::anyhow!("failed to parse the manifest of head {}: {}", meta.location, e))?;
+            Ok(Some(vm.chunk_packs()))
+        }
+        .await;
+        match outcome {
+            Ok(Some(ids)) => {
+                for id in ids {
                     if let Some(listed) = packs.get_mut(&id) {
                         listed.in_manifest = true;
                     }
@@ -3109,23 +3168,29 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x2020202020202020;
         cs.stream_chunk_pack(0, pack, one_block_pack(2), 4096, &owner("vm1", 1)).await.unwrap();
-        // The volume's manifest (token 1) exists and names nothing yet.
+        // The volume's head (token 1) exists and its manifest names nothing yet.
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.generation = 1;
-        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        let tok1 = crate::block::fence::compose_token(1, 0);
+        let handle = match cs.heads().unwrap().create("vm1", tok1, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap() {
+            crate::head::Created::Created(h) => h,
+            _ => panic!("fresh volume"),
+        };
+        let commit = |vm: &VolumeManifest| crate::head::Commit { manifest: vm.serialize().unwrap().into(), held: tok1, cut: false, keys: vec![] };
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "a pack with a live holder's marker is not deleted, at any grace");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
         // The manifest naming it is published: the marker goes with it, the manifest keeps the pack.
         vm.append_pack(0, PackRef::Chunk(pack), None);
-        cs.put_manifest_published("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        let ticket = cs.begin_publish();
+        handle.commit(commit(&vm)).await.unwrap();
+        cs.end_publish(ticket, &vm.all_pack_ids()).await;
         assert!(cs.list_markers(0, pack).await.unwrap().is_empty());
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "named by the manifest");
         // Nothing names it and no marker stands: it goes, at grace zero.
         let vm2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        cs.put_manifest("vm1", vm2.serialize().unwrap(), None).await.unwrap();
+        handle.commit(commit(&vm2)).await.unwrap();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 1);
         assert!(cs.list_claims(0, pack).await.unwrap().is_empty(), "the delete leaves no claim behind");
@@ -3141,10 +3206,10 @@ mod tests {
         // Superseded: marker under token 1, the manifest carries token 2.
         let p1: PackId = 0x3131313131313131;
         cs.stream_chunk_pack(0, p1, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
-        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.generation = 2;
-        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        // Gone: no manifest, no definition.
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let made = cs.heads().unwrap().create("vm1", crate::block::fence::compose_token(2, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
+        // Gone: no head, no definition.
         let p2: PackId = 0x3232323232323232;
         cs.stream_chunk_pack(0, p2, one_block_pack(4), 4096, &owner("vmgone", 1)).await.unwrap();
         // First manifest in flight: the definition exists, the manifest does not.
@@ -3203,7 +3268,7 @@ mod tests {
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3838383838383838;
         cs.stream_chunk_pack(0, pack, one_block_pack(8), 4096, &owner("vmbad", 1)).await.unwrap();
-        cs.put_manifest("vmbad", b"garbage".to_vec(), None).await.unwrap();
+        s3.put(&ObjectPath::from(format!("test/exports/vm1/{}", crate::head::key_of("vmbad"))), object_store::PutPayload::from_static(b"garbage")).await.unwrap();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "an unparsable holder manifest is not 'the volume is gone'");
         assert!(report.manifest_errors() >= 1, "and the pass counts it");
@@ -3290,7 +3355,7 @@ mod tests {
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3737373737373737;
         cs.stream_chunk_pack(0, pack, one_block_pack(7), 4096, &owner("vmnew", 1)).await.unwrap();
-        faulty.fail_on_get(&format!("test/exports/vm1/{}", crate::block::manifest::manifest_s3_key("vmnew")));
+        faulty.fail_on_get(&format!("test/exports/vm1/{}", crate::head::key_of("vmnew")));
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "an unjudgeable marker blocks the delete");
         assert!(report.markers_unreadable() >= 1, "the pass counts the pack it kept for that");

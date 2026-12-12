@@ -5,7 +5,7 @@
 //! `AlreadyExists` (412 on `If-None-Match`, or a create-only 409: a delete won the race), `Precondition` (412 on `If-Match`) and `NotFound`
 //! are replies; anything else (a transport error, a timeout, a 5xx, a 503 SlowDown) is [`Failure::Ambiguous`], whatever `object_store`'s own
 //! retries did before it (C10).
-use super::{Cas, Created, Failure, MetaStore, Result, Versioned, ambiguous, check_value, parse_key, parse_prefix};
+use super::{Cas, Created, Failure, MetaStore, OBJECT_MAX_VALUE_BYTES, Result, Versioned, ambiguous, check_value, parse_key, parse_prefix};
 use crate::parse_object_store::{S3Delete, parse_url_opts_retry, s3_conditional_delete};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -27,6 +27,27 @@ pub trait CondDelete: Send + Sync {
 impl CondDelete for S3Delete {
     async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
         S3Delete::delete_if_match(self, key, etag).await
+    }
+}
+
+/// Test-only conditional DELETE over any `ObjectStore`: HEAD, compare the ETag, DELETE. It is not atomic (a writer between the HEAD and the DELETE is
+/// lost), which is why production never builds it: the server passes S3's `If-Match` DELETE.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct StoreCondDelete(pub Arc<dyn ObjectStore>);
+
+#[cfg(any(test, feature = "test-utils"))]
+#[async_trait]
+impl CondDelete for StoreCondDelete {
+    async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
+        match self.0.head(key).await {
+            Err(Error::NotFound { .. }) => Ok(true),
+            Err(e) => Err(e.to_string()),
+            Ok(meta) if meta.e_tag.as_deref() == Some(etag) => match self.0.delete(key).await {
+                Ok(()) | Err(Error::NotFound { .. }) => Ok(true),
+                Err(e) => Err(e.to_string()),
+            },
+            Ok(_) => Ok(false),
+        }
     }
 }
 
@@ -104,7 +125,7 @@ fn why<T>(r: &std::result::Result<T, Error>) -> String {
 #[async_trait]
 impl MetaStore for ObjectMetaStore {
     async fn create(&self, key: &str, value: Bytes) -> Result<Created> {
-        check_value(&value)?;
+        check_value(OBJECT_MAX_VALUE_BYTES, &value)?;
         let path = self.path(key)?;
         let r = self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(PutMode::Create)).await;
         refused(&r)?;
@@ -128,7 +149,7 @@ impl MetaStore for ObjectMetaStore {
     }
 
     async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> Result<Cas> {
-        check_value(&value)?;
+        check_value(OBJECT_MAX_VALUE_BYTES, &value)?;
         let path = self.path(key)?;
         let mode = PutMode::Update(UpdateVersion { e_tag: Some(etag.to_string()), version: None });
         let r = self.store.put_opts(&path, PutPayload::from(value), PutOptions::from(mode)).await;
@@ -196,5 +217,30 @@ impl MetaStore for ObjectMetaStore {
     fn backend(&self) -> &'static str {
         "object"
     }
+
+    fn max_value_bytes(&self) -> usize {
+        OBJECT_MAX_VALUE_BYTES
+    }
 }
 
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    /// The object backend's value limit is the backend's own (DESIGN-v5.1 s2): a value over it is `Refused` before any request is made, one at it
+    /// is stored. Red under `mut_metastore_cap_ignored` (no bound: the oversized value reaches the store).
+    #[tokio::test]
+    async fn a_value_over_the_backends_cap_is_refused_before_the_store_sees_it() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let ms = ObjectMetaStore::new(Arc::clone(&inner), Arc::new(StoreCondDelete(Arc::clone(&inner))), Path::from("base"));
+        assert_eq!(ms.max_value_bytes(), OBJECT_MAX_VALUE_BYTES);
+        let over = Bytes::from(vec![7u8; OBJECT_MAX_VALUE_BYTES + 1]);
+        assert!(matches!(ms.create("h/0000/over", over.clone()).await, Err(Failure::Refused(_))), "an oversized create is refused");
+        assert!(ms.get("h/0000/over").await.unwrap().is_none(), "nothing was stored");
+        let at = Bytes::from(vec![7u8; OBJECT_MAX_VALUE_BYTES]);
+        assert!(matches!(ms.create("h/0000/at", at).await.unwrap(), Created::Created(_)), "a value at the cap is stored");
+        let v = ms.get("h/0000/at").await.unwrap().unwrap();
+        assert!(matches!(ms.put_if("h/0000/at", &v.etag, over).await, Err(Failure::Refused(_))), "an oversized conditional write is refused");
+    }
+}

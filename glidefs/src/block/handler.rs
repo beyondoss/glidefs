@@ -2275,6 +2275,7 @@ pub(crate) mod tests {
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
         let handler = Arc::new(
             BlockHandler::new(
                 Arc::clone(&cache),
@@ -2967,6 +2968,7 @@ pub(crate) mod tests {
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
         let cache = Arc::new(cache);
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let handler = BlockHandler::new(
             Arc::clone(&cache),
@@ -3046,6 +3048,7 @@ pub(crate) mod tests {
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
         let cache = Arc::new(cache);
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let handler = BlockHandler::new(
             Arc::clone(&cache),
