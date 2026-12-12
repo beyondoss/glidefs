@@ -4830,9 +4830,10 @@ mod tests {
         let e = router.create_export(child("direct-snap"), false, Some("vol1"), Some(1)).await.unwrap_err();
         assert!(matches!(e, RouterError::SourceNotLive(_)), "snapshot of the volume: {e}");
         assert!(router.get_export_info("direct").await.is_none() && router.get_export_info("direct-snap").await.is_none());
+        // Released with the head still `Creating`: the source is still refused (no hold needed). Acknowledged `Live`: the fork is answered.
         drop(pending);
         let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
-        assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "released: the fork is answered");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a Creating head is refused even with no hold");
     }
 
     /// The gate reads the one segment that carries a volume name: a snapshot sequence or a manifest prefix equal to a held name is not that volume.
