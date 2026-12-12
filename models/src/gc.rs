@@ -17,6 +17,7 @@ use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Class, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store};
+use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
 use glidefs_kernels::gc_liveness::{
     self as gcl, Def, FinalAction, ForkVerdict, GcAction, Kind, Root, Slot as ClaimSlot, UploadVerdict,
 };
@@ -53,6 +54,8 @@ enum Wpc {
     Start,
     Marker,
     Upload,
+    /// The create-only PUT answered "already exists": look at the key (`pack_put::after_exists`).
+    Probe,
     Complete(u8),
     Claims { tok: Option<ListToken>, claimed: bool },
     Release(After),
@@ -69,12 +72,14 @@ pub struct Writer {
     pub jobs: Vec<Job>,
     idx: u8,
     attempt: u8,
+    /// Create-only pack PUTs of this upload that answered "already exists".
+    failed: u8,
     pc: Wpc,
 }
 
 impl Writer {
     pub fn new(vol: u8, token: u8, jobs: Vec<Job>) -> Role {
-        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, pc: Wpc::Start })
+        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, pc: Wpc::Start })
     }
     fn job(&self) -> Option<&Job> {
         self.jobs.get(self.idx as usize)
@@ -89,7 +94,7 @@ impl Writer {
         Key::marker(self.pack(), self.vol, self.token)
     }
     fn next_job(&self) -> Writer {
-        Writer { idx: self.idx + 1, attempt: 0, pc: Wpc::Start, ..self.clone() }
+        Writer { idx: self.idx + 1, attempt: 0, failed: 0, pc: Wpc::Start, ..self.clone() }
     }
     fn at(&self, pc: Wpc) -> Writer {
         Writer { pc, ..self.clone() }
@@ -109,6 +114,7 @@ impl Writer {
                     Move::call(Site::WrMultipartStart, Op::MpuStart { key, body: Body::Pack }, self.clone()),
                 ]
             }
+            (Wpc::Probe, _) => vec![Move::call(Site::WrPackProbe, Op::Get { key: Key::chunk(self.pack()) }, self.clone())],
             (Wpc::Complete(id), _) => vec![Move::call(Site::WrMultipartComplete, Op::MpuComplete { id: *id }, self.clone())],
             (Wpc::Claims { tok, .. }, _) => vec![Move::call(
                 Site::WrClaimsList,
@@ -132,10 +138,24 @@ impl Writer {
         let to = match (&self.pc, reply) {
             (Wpc::Marker, Reply::PutOk { .. }) => self.at(Wpc::Upload),
             (Wpc::Marker, _) => abort(),
-            // A refused create-only PUT is a dedup hit: the pack is there.
-            (Wpc::Upload, Reply::PutOk { .. } | Reply::Refused) => self.at(Wpc::Claims { tok: None, claimed: false }),
+            (Wpc::Upload, Reply::PutOk { .. }) => self.at(Wpc::Claims { tok: None, claimed: false }),
+            // "Already exists": the key is looked at before the pack is called stored.
+            (Wpc::Upload, Reply::Refused) => Writer { failed: self.failed + 1, pc: Wpc::Probe, ..self.clone() },
             (Wpc::Upload, Reply::Mpu(id)) => self.at(Wpc::Complete(*id)),
             (Wpc::Upload, _) => abort(),
+            (Wpc::Probe, r) => {
+                let probe = match r {
+                    // The model's packs are all one size.
+                    Reply::Got { .. } => Probe::Present { size_matches: true },
+                    Reply::NotFound => Probe::Absent,
+                    _ => Probe::Unknown,
+                };
+                match pack_put::after_exists(probe, u32::from(self.failed)) {
+                    PutVerdict::Stored => self.at(Wpc::Claims { tok: None, claimed: false }),
+                    PutVerdict::Create => self.at(Wpc::Upload),
+                    PutVerdict::Fail => abort(),
+                }
+            }
             (Wpc::Complete(_), Reply::PutOk { .. }) => self.at(Wpc::Claims { tok: None, claimed: false }),
             (Wpc::Complete(_), _) => abort(),
             (Wpc::Claims { claimed, .. }, Reply::Listed { keys, next: Some(t) }) => {
@@ -154,7 +174,7 @@ impl Writer {
                 }
             }
             (Wpc::Claims { .. }, _) => abort(),
-            (Wpc::Release(After::Fresh), _) => Writer { attempt: self.attempt + 1, pc: Wpc::Marker, ..self.clone() },
+            (Wpc::Release(After::Fresh), _) => Writer { attempt: self.attempt + 1, failed: 0, pc: Wpc::Marker, ..self.clone() },
             (Wpc::Release(After::Abort), _) => self.next_job(),
             (Wpc::CommitGet, Reply::Got { etag, body: Body::Manifest { packs, fence } }) => {
                 if *fence > self.token {
@@ -192,10 +212,16 @@ impl Writer {
 
     fn on_ambiguous(&self, _op: &Op) -> Writer {
         match &self.pc {
+            // A probe that answers nothing usable is `Probe::Unknown`.
+            Wpc::Probe => match pack_put::after_exists(Probe::Unknown, u32::from(self.failed)) {
+                PutVerdict::Stored => self.at(Wpc::Claims { tok: None, claimed: false }),
+                PutVerdict::Create => self.at(Wpc::Upload),
+                PutVerdict::Fail => self.at(Wpc::Release(After::Abort)),
+            },
             Wpc::Marker | Wpc::Upload | Wpc::Complete(_) | Wpc::Claims { .. } => self.at(Wpc::Release(After::Abort)),
             // The answer is lost: read the head again; if the commit landed it is there, else it is retried.
             Wpc::CommitGet | Wpc::CommitPut { .. } => self.at(Wpc::CommitGet),
-            Wpc::Release(After::Fresh) => Writer { attempt: self.attempt + 1, pc: Wpc::Marker, ..self.clone() },
+            Wpc::Release(After::Fresh) => Writer { attempt: self.attempt + 1, failed: 0, pc: Wpc::Marker, ..self.clone() },
             Wpc::Release(After::Abort) | Wpc::Finish => self.next_job(),
             Wpc::Start => self.clone(),
         }
@@ -203,7 +229,7 @@ impl Writer {
 
     fn restart(&self) -> Writer {
         // The flush in flight is abandoned: an upload's pack id is never reused; a drop is retried.
-        let base = if matches!(self.job(), Some(Job::Add(_))) { self.next_job() } else { Writer { attempt: 0, pc: Wpc::Start, ..self.clone() } };
+        let base = if matches!(self.job(), Some(Job::Add(_))) { self.next_job() } else { Writer { attempt: 0, failed: 0, pc: Wpc::Start, ..self.clone() } };
         Writer { token: self.token + 1, ..base }
     }
 

@@ -29,6 +29,7 @@ pub enum Site {
     // writer
     WrMarkerPut,
     WrPackPut,
+    WrPackProbe,
     WrMultipartStart,
     WrMultipartComplete,
     WrClaimsList,
@@ -96,7 +97,8 @@ pub fn info(s: Site) -> SiteInfo {
         GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claim(chunk_idx, pack_id, token).await {"),
         GcPassFails => s!("collector: an I/O error ends the pass (`?`)", GC, "let (token, expires_ms) = if leased { acquire_lease(content_store.object_store(), &lease_key, now_ms()).await? }"),
         WrMarkerPut => s!("writer: PUT the pending-publish marker before the first byte of the pack", CS, "let marker = self.put_marker(chunk_idx, id, owner).await?;"),
-        WrPackPut => s!("writer: PUT the pack, create-only (an existing pack is a dedup hit)", CS, "let result = self.object_store.put_opts(path, payload, opts).await;"),
+        WrPackPut => s!("writer: PUT the pack, create-only", CS, "let result = self.object_store.put_opts(path, payload.clone(), opts.clone()).await;"),
+        WrPackProbe => s!("writer: \"already exists\": HEAD the key, then pack_put::after_exists decides (stored, create again, fail)", CS, "match after_exists(probe, failed) {"),
         WrMultipartStart => s!("writer: a large pack starts a multipart upload (nothing visible)", CS, ".put_multipart_opts(path, PutMultipartOptions::default())"),
         WrMultipartComplete => s!("writer: the multipart completion is the step that makes the pack appear", CS, "let finish_result = writer.finish().await;"),
         WrClaimsList => s!("writer: LIST the claims standing on the pack key", CS, "let claim = match self.claims_standing(chunk_idx, id).await {"),
@@ -131,7 +133,7 @@ pub const ALL: &[Site] = &{
     [
         GcListChunks, GcScanAfter, GcListSnapshots, GcGetSnapshot, GcListManifests, GcGetManifest, GcScanIncomplete,
         GcAction, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
-        GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, WrMarkerPut, WrPackPut, WrMultipartStart,
+        GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
         WrMultipartComplete, WrClaimsList, WrUploadVerdict, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm, WrFenced,
         WrJobDone, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, PurgeManifest,
         PurgeSnapshot, PurgeDef,
