@@ -8337,14 +8337,14 @@ mod tests {
         handler.write(0, &[0xBB; 4096], false).await.unwrap();
         store.log.lock().clear();
         assert!(router.drain_export("src").await.is_err(), "a head with an unfenced snapshot published a manifest");
-        assert!(!store.puts().iter().any(|p| p.contains("/manifests/src")), "a manifest was written: {:?}", store.puts());
+        assert!(!store.puts().iter().any(|p| p.ends_with(&format!("/{}", crate::head::key_of("src")))), "a head was written: {:?}", store.puts());
         // The store recovers: the next publish moves the epoch first, then publishes.
         store.fail_epoch.store(0, Ordering::SeqCst);
         store.fail_delete.store(0, Ordering::SeqCst);
         store.log.lock().clear();
         router.drain_export("src").await.unwrap();
         let moved = store.position("/copy.epoch").expect("the publish moved the epoch");
-        let published = store.position("/manifests/src").expect("the manifest was published");
+        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
         assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
     }
 
@@ -8398,7 +8398,7 @@ mod tests {
         store.log.lock().clear();
         restarted.drain_export("src").await.unwrap();
         let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
-        let published = store.position("/manifests/src").expect("the manifest was published");
+        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
         assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
     }
 
