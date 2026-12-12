@@ -70,12 +70,34 @@ pub open spec fn reserve_spec(entry: Entry, held: u64, need: u64, capacity: u64)
 }
 
 /// `held`: slots of live devices, of reservations, and of devices still being torn down; `capacity`: the pool's slots (`u64::MAX` when nothing bounds it).
+#[cfg(not(any(feature = "mut_reserve_grants_a_taken_name", feature = "mut_reserve_overcommits")))]
 pub fn reserve(entry: Entry, held: u64, need: u64, capacity: u64) -> (r: Reserve)
     ensures
         r == reserve_spec(entry, held, need, capacity),
 {
     match entry {
         Entry::Absent => if need <= capacity && held <= capacity - need { Reserve::Granted } else { Reserve::Full },
+        _ => Reserve::Taken,
+    }
+}
+
+/// Mutation: a name that has a device or a reservation is granted again when the slots fit (one device per name is lost).
+#[cfg(feature = "mut_reserve_grants_a_taken_name")]
+pub fn reserve(entry: Entry, held: u64, need: u64, capacity: u64) -> (r: Reserve)
+    ensures
+        r == reserve_spec(entry, held, need, capacity),
+{
+    if need <= capacity && held <= capacity - need { Reserve::Granted } else { Reserve::Full }
+}
+
+/// Mutation: the room check admits a grant that overruns the pool by up to `need` slots (`held <= capacity` instead of `held + need <= capacity`).
+#[cfg(all(feature = "mut_reserve_overcommits", not(feature = "mut_reserve_grants_a_taken_name")))]
+pub fn reserve(entry: Entry, held: u64, need: u64, capacity: u64) -> (r: Reserve)
+    ensures
+        r == reserve_spec(entry, held, need, capacity),
+{
+    match entry {
+        Entry::Absent => if held <= capacity { Reserve::Granted } else { Reserve::Full },
         _ => Reserve::Taken,
     }
 }

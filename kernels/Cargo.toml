@@ -156,6 +156,12 @@ mut_keep_omits_clock_skew = []
 
 # The purge gate admits every key, a pack's included: Verus red on `purge_gate::not_a_pack`.
 mut_purge_gate_admits_packs = []
+# key_grammar::purge_allowed: a key under `{db}/` but not under `{db}/exports/` (an index entry, an image) is refused (mut_purge_refuses_d_keys): Verus red on `purge_allowed_impl`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_refuses_d_keys = []
+# key_grammar::is_refused_fam (exec only): the gate refuses a manifest the spec set does not; Verus red on its `ensures r == purge_refused(f)`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_gate_family_set_drifts = []
+# key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
+mut_family_name_forgets_ix = []
 
 # The purge keeps the disk's own image-index entry: Verus red on `purge_gate::image_entry_goes`; glidefs
 # `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` and `purge_gate::tests::only_the_disks_own_image_entry_goes`.
@@ -413,6 +419,9 @@ mut_delete_ignores_pending = []
 mut_publish_under_other_reservation = []
 mut_recover_ignores_reservation = []
 mut_wait_never_gives_up = []
+# ublk_reserve_kernel::reserve: a taken name is granted again (mut_reserve_grants_a_taken_name) / a grant overruns the pool (mut_reserve_overcommits): Verus red on `reserve`, `ublk_reserve.rs` ur1.
+mut_reserve_grants_a_taken_name = []
+mut_reserve_overcommits = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 mut_legacy_retries_any_error = []
