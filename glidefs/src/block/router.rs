@@ -4079,18 +4079,13 @@ impl ExportRouter {
                     (Late::Deliver, Some(built)) => built,
                     (step, _) => {
                         crate::block::ublk::ADD_DEADLINES_EXPIRED.fetch_add(1, Ordering::Relaxed);
-                        error!(export = %name, deadline_ms, "ublk register hit its deadline");
-                        // A register still running is `Hold`: its name stays reserved and the register's task releases it. Any other step would release the name
-                        // under a running register (the mutant `mut_release_before_late_register_returns`); the code does what the kernel says.
-                        let held = step == Late::Hold;
-                        if !held {
-                            let _ = self.ublk_server.lock().await.commit_device(&reservation, Err(anyhow::anyhow!("ublk register abandoned at its deadline")));
-                            self.ublk_settled.notify_waiters();
-                        }
+                        // A register still running is `Hold`: its name stays reserved and the register's task releases it. Nothing else is possible for a result
+                        // that did not arrive; an answer other than `Hold` is a kernel bug and fails loud without touching the name.
+                        let note = if step == Late::Hold { String::new() } else { format!("; late_step answered {step:?} for a running register") };
+                        error!(export = %name, deadline_ms, ?step, "ublk register hit its deadline");
                         return Err(RouterError::Io(std::io::Error::other(format!(
-                            "ublk register for '{name}' did not finish in {}s{}",
-                            deadline_ms / 1000,
-                            if held { "; the name stays reserved until it returns" } else { "" }
+                            "ublk register for '{name}' did not finish in {}s; the name stays reserved until it returns{note}",
+                            deadline_ms / 1000
                         ))));
                     }
                 }
@@ -4164,9 +4159,9 @@ impl ExportRouter {
     /// released (the commit of an error under its own reservation) and the waiters woken.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     async fn finish_late_register(&self, reservation: &crate::block::ublk::Reservation, built: anyhow::Result<crate::block::ublk::device::UblkDevice>) {
-        use glidefs_kernels::ublk_reserve_kernel::{late_step, Late};
+        use glidefs_kernels::ublk_reserve_kernel::{late_return, Late};
         let name = reservation.name();
-        let outcome = match (late_step(true, built.is_ok(), false), built) {
+        let outcome = match (late_return(built.is_ok()), built) {
             (Late::TearDownRelease, Ok(device)) => match crate::block::ublk::unregister_device(name, device).await {
                 Ok(()) => anyhow::anyhow!("late register torn down"),
                 Err(u) => {
@@ -10326,6 +10321,7 @@ mod tests {
                 .expect("the add is bounded by its deadline")
                 .unwrap_err();
             assert!(err.to_string().contains("did not finish"), "{err}");
+            assert!(!err.to_string().contains("late_step answered"), "a running register is held: {err}");
             assert!(crate::block::ublk::ADD_DEADLINES_EXPIRED.load(Relaxed) > expired, "the expiry is counted");
             assert_eq!(pending(&router).await, 1, "the name stays reserved while the register runs");
             assert_eq!(router.ublk_server.lock().await.queues_held(), 1, "and so do its slots");

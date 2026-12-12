@@ -24,8 +24,9 @@
 //!   `WAIT_DEADLINE_MS`, and fails loudly at it: no wait is unbounded and none gives up early.
 //! * [`thm_a_register_and_a_flush_are_bounded`]: the caller of a register and of the device-map write after it waits at most [`deadline_step`] of one deadline
 //!   (`WAIT_DEADLINE_MS`) and then fails loudly. It proves the time bound only, not what becomes of the device (that is the next theorem).
-//! * [`thm_a_late_register_never_publishes_and_holds_its_name`]: a register whose caller gave up keeps its name reserved until the register returns
-//!   ([`late_step`] is `Hold`); when it returns, a built device is torn down (never published) and the name is then released, whatever the register built.
+//! * [`thm_a_late_register_never_publishes_and_holds_its_name`]: while a register has not returned, [`late_step`] is `Hold` (its name stays reserved); `Release`
+//!   and `TearDownRelease` need a returned register whose caller gave up; no step for a caller that gave up is `Deliver`, so a device returned to nobody is
+//!   torn down, never published; a returned register is never held (liveness).
 //! * [`thm_held_slots_never_exceed_capacity`]: from `held <= capacity`, a grant, a publish and a release each leave `held <= capacity`.
 //! * [`thm_a_delete_never_passes_a_pending_name`]: `delete_action` is `Wait` exactly for `Pending`, `Take` exactly for `Live`; liveness: `settle` always
 //!   leaves the entry non-`Pending`, so the wait ends.
@@ -476,6 +477,38 @@ pub proof fn thm_a_register_and_a_flush_are_bounded(elapsed_ms: u64, deadline_ms
         elapsed_ms < deadline_ms ==> deadline_step_spec(elapsed_ms, deadline_ms) == Deadline::Within((deadline_ms - elapsed_ms) as u64),
         elapsed_ms < deadline_ms ==> (deadline_ms - elapsed_ms) as int > 0 && (deadline_ms - elapsed_ms) as int <= deadline_ms as int,
         (deadline_step_spec(elapsed_ms, deadline_ms) != Deadline::Expired) == (wait_step_spec(1, elapsed_ms, deadline_ms) == WaitStep::Wait),
+{
+}
+
+/// What a register does when it returns after its caller gave up: it is the case `returned && !waiting` of [`late_step`], and structurally so at its one call
+/// site (the register's task found the caller's channel closed), so neither fact is an input here. A built device is torn down, a failure releases the name.
+pub open spec fn late_return_spec(built: bool) -> Late {
+    late_step_spec(true, built, false)
+}
+
+pub fn late_return(built: bool) -> (r: Late)
+    ensures
+        r == late_return_spec(built),
+{
+    if built { Late::TearDownRelease } else { Late::Release }
+}
+
+/// A register nobody waits for never publishes and holds its name until it returns. Exactly: while it has not returned the step is `Hold` (the name stays
+/// reserved, whether or not its caller still waits); `Release` and `TearDownRelease` need `returned && !waiting`; a device returned to nobody waiting is
+/// torn down (`TearDownRelease`), and no step for a caller that gave up is `Deliver`, so a late device is never delivered to a commit, hence never published;
+/// a failure returned to nobody is `Release`; a caller that still waits for a returned register is `Deliver`ed. Liveness partner: a returned register is never
+/// held, so its name is released (ranking: registers still running; fairness axiom: a blocking kernel call eventually returns).
+pub proof fn thm_a_late_register_never_publishes_and_holds_its_name(returned: bool, built: bool, waiting: bool)
+    ensures
+        !returned ==> late_step_spec(returned, built, waiting) == Late::Hold,
+        late_step_spec(returned, built, waiting) == Late::TearDownRelease || late_step_spec(returned, built, waiting) == Late::Release ==> returned && !waiting,
+        !waiting ==> late_step_spec(returned, built, waiting) != Late::Deliver,
+        !waiting && returned && built ==> late_step_spec(returned, built, waiting) == Late::TearDownRelease,
+        !waiting && returned && !built ==> late_step_spec(returned, built, waiting) == Late::Release,
+        waiting && returned ==> late_step_spec(returned, built, waiting) == Late::Deliver,
+        late_return_spec(built) == (if built { Late::TearDownRelease } else { Late::Release }),
+        // Liveness partner: a returned register is never held.
+        returned ==> late_step_spec(returned, built, waiting) != Late::Hold,
 {
 }
 

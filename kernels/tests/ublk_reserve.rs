@@ -5,7 +5,7 @@
 //! register. A plain exhaustive search (this repo has no Stateright). Every transition is a call to the production kernel; the model owns only the
 //! scheduling and the reservation tokens, never a decision.
 
-use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, late_step, deadline_step, Deadline, Late, wait_step, WaitStep, WAIT_DEADLINE_MS};
+use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, late_return, late_step, deadline_step, Deadline, Late, wait_step, WaitStep, WAIT_DEADLINE_MS};
 use std::collections::HashSet;
 
 const NEED: u64 = 1;
@@ -92,6 +92,11 @@ fn ur8_a_late_register_never_publishes_and_holds_its_name() {
     assert_eq!(late_step(true, false, false), Late::Release);
     assert_eq!(late_step(true, true, true), Late::Deliver);
     assert_eq!(late_step(false, false, true), Late::Hold);
+    assert_eq!(late_return(true), Late::TearDownRelease);
+    assert_eq!(late_return(false), Late::Release);
+    for (r, b, w) in [(false, false, false), (false, true, false), (true, true, false), (true, false, false), (true, true, true)] {
+        assert_ne!(late_step(r, b, w) == Late::Deliver, !w, "never delivered to a caller that gave up");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
