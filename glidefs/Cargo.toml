@@ -411,6 +411,14 @@ mut_step_takes_unowned_field_from_writer = ["glidefs-kernels/mut_step_takes_unow
 mut_ver_not_bumped = ["glidefs-kernels/mut_ver_not_bumped"]
 mut_zero_held_below_is_fenced = ["glidefs-kernels/mut_zero_held_below_is_fenced"]
 
+# `promote_plan` mutants (kernels/Cargo.toml).
+mut_promote_indexes_before_recheck = ["glidefs-kernels/mut_promote_indexes_before_recheck"]
+mut_promote_rollback_ignores_etag = ["glidefs-kernels/mut_promote_rollback_ignores_etag"]
+mut_existing_base_indexed_unchecked = ["glidefs-kernels/mut_existing_base_indexed_unchecked"]
+mut_index_refusal_keeps_base = ["glidefs-kernels/mut_index_refusal_keeps_base"]
+mut_tag_replaces_base_entry = ["glidefs-kernels/mut_tag_replaces_base_entry"]
+mut_promote_nonce_random = ["glidefs-kernels/mut_promote_nonce_random"]
+mut_promote_retries_forever = ["glidefs-kernels/mut_promote_retries_forever"]
 # `create_kernel` mutants (kernels/Cargo.toml).
 mut_child_live_before_recheck = ["glidefs-kernels/mut_child_live_before_recheck"]
 mut_rollback_ignores_inc = ["glidefs-kernels/mut_rollback_ignores_inc"]

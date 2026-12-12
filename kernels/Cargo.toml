@@ -623,6 +623,15 @@ mut_pending_gt = []
 # K3 pack_window: a holder above the head's token may name: `thm_may_name_is_the_next_slot_of_the_held_token`; test `kernels/tests/pack_window.rs`.
 mut_may_name_any_tok = []
 
+# promote_plan (K5): `kernels/tests/promote_plan.rs` and Verus red under each.
+mut_promote_indexes_before_recheck = []
+mut_promote_rollback_ignores_etag = []
+mut_existing_base_indexed_unchecked = []
+mut_index_refusal_keeps_base = []
+mut_tag_replaces_base_entry = []
+mut_promote_nonce_random = []
+# An attempt's retry loops never give up (liveness: a store that keeps answering ambiguously keeps the promote looping for ever).
+mut_promote_retries_forever = []
 # create_kernel (K4): `kernels/tests/create_kernel.rs` and Verus red under each.
 # A snapshot create goes Live as soon as its Creating head is put, without the recheck.
 mut_child_live_before_recheck = []
