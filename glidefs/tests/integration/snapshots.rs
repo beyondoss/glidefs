@@ -243,7 +243,7 @@ async fn test_gc_respects_snapshot_packs() {
         let packs = cs.list_chunk_packs(chunk_idx).await.unwrap();
         for &pack_id in &entry.packs {
             assert!(
-                packs.iter().any(|p| p.contains(&format!("{pack_id:016x}"))),
+                packs.iter().any(|p| p.contains(&format!("{:016x}", pack_id.cid()))),
                 "pack referenced by snapshot should not be deleted"
             );
         }
@@ -280,7 +280,7 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
 
     // Build a snapshot manifest that includes the orphan pack along with live packs
     let mut snap_vm = volume_manifest.read().clone();
-    snap_vm.append_pack(0, orphan_pack_id, None);
+    snap_vm.append_pack(0, glidefs::block::pack_ref::PackRef::Chunk(orphan_pack_id), None);
     let snap_seq = 1u64;
     cs.put_snapshot("vm1", snap_seq, snap_vm.serialize().unwrap())
         .await
@@ -821,7 +821,7 @@ async fn test_standalone_tag() {
 /// 7. Delete the snapshot → GC should find A and B as dead
 #[tokio::test]
 async fn test_compaction_old_packs_gc_respects_snapshots() {
-    use glidefs::block::pack::PackId;
+    use glidefs::block::pack_ref::PackRef;
     use glidefs::block::write_cache::compact;
     use glidefs::cli::gc::{new_gc_state_for_test, reconcile_prefix_for_test};
 
@@ -837,7 +837,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
 
-    let packs_after_flush1: Vec<PackId> = volume_manifest
+    let packs_after_flush1: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -851,7 +851,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
 
-    let packs_after_flush2: Vec<PackId> = volume_manifest
+    let packs_after_flush2: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -876,7 +876,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await
     .unwrap();
 
@@ -965,7 +965,7 @@ async fn test_snapshot_idempotent_when_no_writes() {
 /// correct data.
 #[tokio::test]
 async fn test_fork_during_compaction_sees_consistent_data() {
-    use glidefs::block::pack::PackId;
+    use glidefs::block::pack_ref::PackRef;
     use glidefs::block::write_cache::compact;
     use glidefs::block::metrics::ExportMetrics;
 
@@ -988,7 +988,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         .await
         .unwrap();
 
-    let packs_before: Vec<PackId> = volume_manifest
+    let packs_before: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -1009,7 +1009,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
         tokio::spawn(async move {
             let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
-            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
                 .await
                 .unwrap();
             // Sync the compacted manifest to S3
@@ -1375,7 +1375,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
 /// GC finds A, B, D as dead and deletes them. Data stays intact via pack C.
 #[tokio::test]
 async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
-    use glidefs::block::pack::PackId;
+    use glidefs::block::pack_ref::PackRef;
     use glidefs::block::write_cache::compact;
     use glidefs::cli::gc::{new_gc_state_for_test, reconcile_prefix_for_test};
 
@@ -1398,7 +1398,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         .await
         .unwrap();
 
-    let stale_packs: Vec<PackId> = volume_manifest
+    let stale_packs: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -1416,12 +1416,12 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await
     .unwrap();
 
     // Manifest now has [C]
-    let packs_after_compact: Vec<PackId> = volume_manifest
+    let packs_after_compact: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -1440,7 +1440,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await;
     assert!(
         result.is_err(),

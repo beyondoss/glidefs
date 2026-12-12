@@ -17,7 +17,8 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::content_store::{ContentStore, ContentStoreError};
-use super::pack::{PackId, PackIndexEntry};
+use super::pack::PackIndexEntry;
+use super::pack_ref::PackRef;
 use super::pack_index_cache::{ExistingBlocks, PackIndexCache, live_blocks_after};
 use super::volume_manifest::VolumeManifest;
 
@@ -41,7 +42,7 @@ pub async fn load_existing(
     pack_index_cache: &PackIndexCache,
     content_store: &ContentStore,
     chunk_idx: u32,
-    pack_ids: &[PackId],
+    pack_ids: &[PackRef],
 ) -> Result<ExistingBlocks, ContentStoreError> {
     let mut map = ExistingBlocks::new();
     for &pid in pack_ids {

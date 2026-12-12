@@ -94,7 +94,7 @@ impl ObjectStore for CrashingObjectStore {
         // Count pack uploads (single PUT path) toward the crash counter,
         // same as multipart. Small packs now use put_opts instead of
         // multipart — the crash simulation must cover both paths.
-        if location.as_ref().contains("chunks/") {
+        if (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/")) {
             let count = self.put_count.fetch_add(1, Ordering::SeqCst);
             if count >= self.puts_before_crash.load(Ordering::SeqCst) {
                 self.crashed.store(true, Ordering::SeqCst);

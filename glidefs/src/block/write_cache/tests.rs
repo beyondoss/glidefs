@@ -501,6 +501,7 @@ async fn test_sync_fence_supersedes_incumbent() {
 
     // Incumbent owns generation 5.
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
 
     // First flush commits at generation 5; the S3 manifest now carries gen 5.
     h.cache.write(0, b"first").unwrap();
@@ -607,6 +608,7 @@ async fn test_a_torn_token_file_fails_the_open() {
 async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     let h = V2Harness::new().await;
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
 
@@ -721,6 +723,7 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     });
     let h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store) as Arc<dyn object_store::ObjectStore>).await;
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
 
     h.cache.write(0, &[0xA1; 4096]).unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
@@ -754,6 +757,7 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
 async fn test_idle_drain_of_superseded_writer_is_fenced() {
     let h = V2Harness::new().await;
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
 
@@ -5661,4 +5665,80 @@ async fn a_materialization_takes_its_steps_in_the_kernels_order() {
     claim.set_phase_for_test(Aph::Fetched);
     assert!(matches!(claim.advance(MEv::Claim), Err(CacheError::MaterializationOrder)), "a claim after the fetch pins a stale pre-image");
     claim.advance(MEv::Land).unwrap();
+}
+
+/// A volume's flush names its pack `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` (layout v5.1, s3.1): the key parses back through `key_grammar`, the
+/// manifest it publishes names that ref, and the next flush is the next slot.
+#[tokio::test]
+async fn a_flush_names_its_pack_at_the_next_slot_of_the_held_token() {
+    use crate::block::pack_ref::{PackRef, PackSlot};
+    use glidefs_kernels::key_grammar::{Fam, parse};
+    let h = V2Harness::new().await;
+    h.cache.install_held_token(3, 2).unwrap();
+    let tok = crate::block::fence::compose_token(3, 2);
+    h.cache.set_pack_slot(PackSlot { inc: 7, published: 4, tok });
+    h.cache.write(0, b"first").unwrap();
+    h.flush().await;
+    h.cache.write(4096, b"second").unwrap();
+    h.flush().await;
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 2);
+    for (pack, seq) in packs.iter().zip([5u64, 6]) {
+        let PackRef::Vol { src, seq: s, .. } = pack else { panic!("a volume pack is a p/ ref: {pack}") };
+        assert_eq!((&*src.vol, src.inc, src.tok, *s), ("test", 7, tok, seq));
+        let key = pack.key("test-bucket", 0);
+        let parsed = parse(b"test-bucket", b"db", key.as_bytes());
+        assert!(matches!(parsed.fam, Fam::Pack), "{key}");
+        assert!(h.content_store.head_chunk_pack(0, *pack).await.unwrap(), "the pack is stored at {key}");
+    }
+}
+
+/// With no V_own to name a pack under, a flush uploads nothing and says so.
+#[tokio::test]
+async fn a_flush_without_a_pack_slot_fails_loudly_and_uploads_nothing() {
+    let store = Arc::new(InMemory::new());
+    let h = V2Harness::with_store(1024 * 1024, 4096, store.clone()).await;
+    *h.cache.inner.pack_slot.lock() = None;
+    h.cache.write(0, b"x").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::NoPackSlot) => {}
+        other => panic!("expected NoPackSlot, got {other:?}"),
+    }
+    use futures::TryStreamExt;
+    use object_store::ObjectStore as _;
+    let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
+}
+
+/// A writer whose held token is not the head's names nothing, whatever the slot: the flush fails and uploads nothing.
+#[tokio::test]
+async fn a_flush_whose_token_is_not_the_heads_uploads_nothing() {
+    use crate::block::pack_ref::PackSlot;
+    let store = Arc::new(InMemory::new());
+    let h = V2Harness::with_store(1024 * 1024, 4096, store.clone()).await;
+    h.cache.install_held_token(3, 2).unwrap();
+    h.cache.set_pack_slot(PackSlot { inc: 7, published: 0, tok: crate::block::fence::compose_token(2, 0) });
+    h.cache.write(0, b"x").unwrap();
+    assert!(matches!(h.try_flush().await, Err(CacheError::NoPackSlot)));
+    use futures::TryStreamExt;
+    use object_store::ObjectStore as _;
+    let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
+}
+
+/// A cache that writes a base image (bless, OCI import) names its packs `chunks/{idx:04}/{id:016x}.pack`, never `p/` (layout v5.1 s1), and
+/// they are stored there.
+#[tokio::test]
+async fn a_base_writing_cache_stores_chunks_packs() {
+    use crate::block::pack_ref::PackRef;
+    let h = V2Harness::new().await;
+    h.cache.write_base_packs();
+    h.cache.write(0, b"base block").unwrap();
+    h.flush().await;
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 1);
+    let PackRef::Chunk(id) = packs[0] else { panic!("a base's pack is a chunks/ ref: {}", packs[0]) };
+    let key = packs[0].key("test-bucket", 0);
+    assert_eq!(key, format!("test-bucket/chunks/0000/{id:016x}.pack"));
+    assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
 }

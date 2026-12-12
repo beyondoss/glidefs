@@ -87,6 +87,11 @@ pub enum CacheError {
     #[error("cache directory holds an earlier export's {what} ({path}); not opening a fresh cache over it")]
     StaleCacheState { what: &'static str, path: std::path::PathBuf },
 
+    /// The writer holds no head to name its packs under (`WriteCache::set_pack_slot` was never called) or the kernel refused the slot
+    /// (`pack_window::may_name`). Nothing was uploaded.
+    #[error("no pack slot: the writer cannot name a pack (no V_own, or the slot is exhausted)")]
+    NoPackSlot,
+
     #[error("Volume manifest error: {0}")]
     VolumeManifest(#[from] crate::block::volume_manifest::VolumeManifestError),
 
