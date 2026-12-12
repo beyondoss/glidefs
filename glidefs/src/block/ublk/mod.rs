@@ -43,6 +43,10 @@ pub static RESERVATION_RELEASES: AtomicU64 = AtomicU64::new(0);
 /// Reservations dropped without a settle: a register whose future was cancelled. The next operation on the table releases the name.
 pub static RESERVATIONS_ABANDONED: AtomicU64 = AtomicU64::new(0);
 
+/// Adds that hit their deadline (`ublk_reserve_kernel::remaining_ms`): a register or a device-map write that did not end in time. Every one is also a visible
+/// error to the creator, and the name has left `Pending` (the placed kernel device was deleted, the reservation settled).
+pub static ADD_DEADLINES_EXPIRED: AtomicU64 = AtomicU64::new(0);
+
 /// Default number of I/O queues per device.
 const DEFAULT_NR_QUEUES: u16 = 1;
 
@@ -684,6 +688,35 @@ impl Reservation {
             kill_dev_by_id(dev_id).await?;
         }
         device::UblkDevice::register_placed(handler, self.need, name, &self.features, self.preferred_id, self.preferred_node, &self.pool, placed).await
+    }
+
+    /// [`Self::register_caught`] given at most [`reserve_kernel::remaining_ms`] of `deadline_ms`. A register that does not end in time (a kernel call that never
+    /// returns) fails loudly: it is counted, the kernel device it placed is deleted, and the error settles the reservation, so the name leaves `Pending`.
+    pub async fn register_within(&self, deadline_ms: u64) -> anyhow::Result<device::UblkDevice> {
+        let budget = std::time::Duration::from_millis(reserve_kernel::remaining_ms(0, deadline_ms));
+        match tokio::time::timeout(budget, self.register_caught()).await {
+            Ok(built) => built,
+            Err(_) => {
+                ADD_DEADLINES_EXPIRED.fetch_add(1, Ordering::Relaxed);
+                let dev_id = self.placed.load(Ordering::Acquire);
+                let mut msg = format!("ublk register for '{}' did not finish in {}s", self.name, deadline_ms / 1000);
+                #[cfg(any(test, feature = "test-utils"))]
+                let real = dev_id != INJECTED_PLACED;
+                #[cfg(not(any(test, feature = "test-utils")))]
+                let real = true;
+                if dev_id >= 0 && real {
+                    match kill_dev_by_id(dev_id).await {
+                        Ok(()) => msg.push_str(&format!("; its kernel device {dev_id} was taken down")),
+                        Err(k) => {
+                            device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                            msg.push_str(&format!("; deleting its kernel device {dev_id} failed: {k}"));
+                        }
+                    }
+                }
+                tracing::error!(export = %self.name, deadline_ms, dev_id, "ublk register hit its deadline");
+                Err(anyhow::anyhow!(msg))
+            }
+        }
     }
 
     /// [`Self::register`] where a panic is not a plain failure: the kernel device it left up (`placed`) is deleted before the error is

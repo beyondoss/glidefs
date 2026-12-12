@@ -5,7 +5,7 @@
 //! register. A plain exhaustive search (this repo has no Stateright). Every transition is a call to the production kernel; the model owns only the
 //! scheduling and the reservation tokens, never a decision.
 
-use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, wait_step, WaitStep, WAIT_DEADLINE_MS};
+use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, remaining_ms, wait_step, WaitStep, WAIT_DEADLINE_MS};
 use std::collections::HashSet;
 
 const NEED: u64 = 1;
@@ -68,6 +68,18 @@ fn ur6_a_wait_is_bounded() {
     assert_eq!(wait_step(3, WAIT_DEADLINE_MS - 1, WAIT_DEADLINE_MS), WaitStep::Wait);
     assert_eq!(wait_step(1, WAIT_DEADLINE_MS, WAIT_DEADLINE_MS), WaitStep::GiveUp);
     assert_eq!(wait_step(1, WAIT_DEADLINE_MS * 9, WAIT_DEADLINE_MS), WaitStep::GiveUp);
+}
+
+/// `mut_wait_ignores_deadline`: a register or a device-map write is given the time left, and none from the deadline on.
+#[test]
+fn ur7_a_register_and_a_flush_are_bounded() {
+    assert_eq!(remaining_ms(0, WAIT_DEADLINE_MS), WAIT_DEADLINE_MS);
+    assert_eq!(remaining_ms(WAIT_DEADLINE_MS - 1, WAIT_DEADLINE_MS), 1);
+    assert_eq!(remaining_ms(WAIT_DEADLINE_MS, WAIT_DEADLINE_MS), 0);
+    assert_eq!(remaining_ms(WAIT_DEADLINE_MS * 9, WAIT_DEADLINE_MS), 0);
+    for e in [0, 1, 59_999, 60_000, 1 << 40] {
+        assert_eq!(remaining_ms(e, WAIT_DEADLINE_MS) > 0, wait_step(1, e, WAIT_DEADLINE_MS) == WaitStep::Wait, "agrees with wait_step at {e}");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
