@@ -895,7 +895,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 })
             },
         },
-        FreshEvent::Claim { inc } => match gate(pred, *inc) {
+        FreshEvent::Claim { inc } => match gate(pred, if cfg!(feature = "mut_claim_ignores_inc") { pred.inc } else { *inc }) {
             Some(x) => Err(x),
             None => if !life_eq(pred.life, Life::Live) && !cfg!(feature = "mut_claim_admitted_on_creating") {
                 Err(Refusal::BadLife)
