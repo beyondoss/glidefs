@@ -133,7 +133,9 @@ impl DdbApi for MemDdb {
                     (400, v)
                 } else {
                     let it = &body["Item"];
-                    assert!(it.to_string().len() < 420_000, "the request is over the item limit");
+                    // DynamoDB sizes the item by its attribute names and decoded values, not by the JSON
+                    let size = pk.len() + it["v"]["B"].as_str().unwrap().len() / 4 * 3 + 40;
+                    assert!(size <= 409_600, "the request is over the item limit: {size}");
                     let prev = cur.cloned().map(Box::new);
                     s.items.insert(pk, Item { v: it["v"]["B"].as_str().unwrap().into(), inc: it["inc"]["B"].as_str().unwrap().into(), ver: it["ver"]["N"].as_str().unwrap().parse().unwrap(), prev });
                     (200, json!({}))
