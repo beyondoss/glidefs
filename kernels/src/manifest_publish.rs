@@ -42,6 +42,11 @@
 //!   [`lemma_a_refused_writer_exits_by_re_attaching`] (the Conflict, Fenced, Gone and Refuse verdicts: a writer that re-attaches reads the
 //!   current version and its next publish lands, under FA-no-interleave), [`lemma_an_unchanged_entry_is_served`] (cache).
 //!
+//! * [`json_fate`] / [`reread_after`]: a small JSON object's PUT (`put_json_guarded`) that failed is followed by a re-read unless the error is definite;
+//!   the key holds the bytes sent -> `Done`; a refusal over other bytes -> `Conflict`; a refusal with the key gone -> `Deleted` (a concurrent DELETE
+//!   won: not re-created); an error with nothing proving it landed -> `Failed`. Mutants `mut_json_foreign_refusal_done`, `mut_json_deleted_is_conflict`,
+//!   `mut_json_definite_rereads`.
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_m1_today` (an absent object is overwritten, as `put_manifest(None)`
 //! was), `mut_m5_today` (an unversioned object is overwritten), `mut_m2_today` (the writer never adopts its own landed PUT: the retry wedges),
 //! `mut_adopt_foreign` (a conflict adopts another writer's version), `mut_ambiguous_not_landed` (an errored PUT that landed is reported failed), `mut_cache_serves_unchecked` (a cached manifest is served without
@@ -271,6 +276,121 @@ pub proof fn lemma_an_errored_put_that_landed_is_owned(w: World, id: int, conten
 {
 }
 
+// ---- A small JSON object's PUT (an export definition, an index entry) ----
+
+/// How a conditional PUT of a small JSON object failed (`put_json_guarded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutErr {
+    /// The store refused on the condition (`AlreadyExists`, `Precondition`): its own earlier attempt may have landed (the client re-sends after a
+    /// 5xx), another writer may hold the key, or a delete may have won (S3 answers an `If-None-Match` PUT with a 409 when a concurrent DELETE
+    /// succeeded first).
+    Refused,
+    /// Neither success nor a refusal (a 5xx that outlasted the client's retries, a timeout, a reset): the PUT may have landed.
+    Ambiguous,
+    /// A definite error no landed write could have produced (403, a malformed request): nothing to read.
+    Definite,
+}
+
+/// Whether a failed PUT is followed by a re-read of the key.
+pub open spec fn reread_after_spec(e: PutErr) -> bool {
+    match e {
+        PutErr::Refused | PutErr::Ambiguous => true,
+        PutErr::Definite => cfg!(feature = "mut_json_definite_rereads"),
+    }
+}
+
+pub fn reread_after(e: PutErr) -> (b: bool)
+    ensures
+        b == reread_after_spec(e),
+{
+    match e {
+        PutErr::Refused | PutErr::Ambiguous => true,
+        PutErr::Definite => cfg!(feature = "mut_json_definite_rereads"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonFate {
+    /// The key holds the bytes sent: the PUT took effect, the caller's write stands.
+    Done,
+    /// The key holds another writer's bytes (a refusal): nothing was replaced.
+    Conflict,
+    /// The key is not there after a refusal: a concurrent DELETE won. Nothing is written and the key is not re-created.
+    Deleted,
+    /// Nothing proves the PUT landed: the original error stands.
+    Failed,
+}
+
+pub open spec fn json_fate_spec(e: PutErr, store: Option<Seq<u8>>, ours: Seq<u8>) -> JsonFate {
+    match e {
+        PutErr::Definite => JsonFate::Failed,
+        _ => match landing_spec(store, ours) {
+            Landing::Landed => JsonFate::Done,
+            Landing::NotLanded => match e {
+                PutErr::Refused => match store {
+                    None => if cfg!(feature = "mut_json_deleted_is_conflict") { JsonFate::Conflict } else { JsonFate::Deleted },
+                    Some(_) => if cfg!(feature = "mut_json_foreign_refusal_done") { JsonFate::Done } else { JsonFate::Conflict },
+                },
+                _ => JsonFate::Failed,
+            },
+        },
+    }
+}
+
+/// The re-read of a failed JSON PUT decides, by the bytes (`on_ambiguous`'s rule): `store` is what the key holds now (None: not there).
+pub fn json_fate(e: PutErr, store: Option<&[u8]>, ours: &[u8]) -> (r: JsonFate)
+    ensures
+        r == json_fate_spec(e, opt_view(store), ours@),
+{
+    match e {
+        PutErr::Definite => JsonFate::Failed,
+        _ => match on_ambiguous(store, ours) {
+            Landing::Landed => JsonFate::Done,
+            Landing::NotLanded => match e {
+                PutErr::Refused => match store {
+                    None => if cfg!(feature = "mut_json_deleted_is_conflict") { JsonFate::Conflict } else { JsonFate::Deleted },
+                    Some(_) => if cfg!(feature = "mut_json_foreign_refusal_done") { JsonFate::Done } else { JsonFate::Conflict },
+                },
+                _ => JsonFate::Failed,
+            },
+        },
+    }
+}
+
+/// A failed JSON PUT is reported done only when the key holds exactly the bytes sent.
+pub proof fn thm_a_json_put_is_done_only_when_the_key_holds_its_bytes(e: PutErr, store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        json_fate_spec(e, store, ours) is Done ==> store == Some(ours) && !(e is Definite),
+{
+}
+
+/// Another writer's bytes under a refusal are a conflict, and a key that is gone is a concurrent delete: never a retry, never a recreate.
+pub proof fn thm_a_refusal_is_a_conflict_over_other_bytes_and_a_delete_over_none(store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        store is None ==> json_fate_spec(PutErr::Refused, store, ours) is Deleted,
+        store is Some && store != Some(ours) ==> json_fate_spec(PutErr::Refused, store, ours) is Conflict,
+{
+}
+
+/// A definite error is never re-read and never reported landed.
+pub proof fn thm_a_definite_error_is_not_read_back(store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        !reread_after_spec(PutErr::Definite),
+        json_fate_spec(PutErr::Definite, store, ours) is Failed,
+{
+}
+
+/// Liveness partner: a PUT that landed (the key holds the bytes sent) is the caller's, whether the client reported a refusal (its re-send met
+/// its own write) or an error; the caller is not left with a conflict for its own write.
+pub proof fn lemma_a_landed_json_put_is_done(e: PutErr, ours: Seq<u8>)
+    requires
+        !(e is Definite),
+    ensures
+        reread_after_spec(e),
+        json_fate_spec(e, Some(ours), ours) is Done,
+{
+}
+
 // ---- A failed publish ----
 
 /// How a publish failed, as far as the writer's work is concerned (a `Rebase` or `Adopt` is not a failure: the publish goes on).
@@ -281,6 +401,8 @@ pub enum Failure {
     Conflict,
     /// The backend gave no ETag to name the version read: the PUT was refused (`Mode::Refuse`).
     Unversioned,
+    /// Every attempt to rebase onto the writer's own newer version was refused again (`attempts::Site::ManifestRebase`): terminal, not retried.
+    Raced,
 }
 
 /// What a failed publish does to the writer's work.
@@ -296,7 +418,7 @@ pub open spec fn ending_spec(f: Failure) -> Ending {
     match f {
         Failure::Fenced | Failure::Gone => Ending::Abandon,
         Failure::Conflict => if cfg!(feature = "mut_own_conflict_ends_the_drain") { Ending::Abandon } else { Ending::Halt },
-        Failure::Unversioned => Ending::Halt,
+        Failure::Unversioned | Failure::Raced => Ending::Halt,
     }
 }
 
@@ -308,8 +430,36 @@ pub fn ending_of(f: Failure) -> (e: Ending)
     match f {
         Failure::Fenced | Failure::Gone => Ending::Abandon,
         Failure::Conflict => if cfg!(feature = "mut_own_conflict_ends_the_drain") { Ending::Abandon } else { Ending::Halt },
-        Failure::Unversioned => Ending::Halt,
+        Failure::Unversioned | Failure::Raced => Ending::Halt,
     }
+}
+
+/// Whether a failed publish latches the writer's `fenced` flag, so the write path stops acking writes that can never commit. Every failure does:
+/// each ends the scheduler (`Abandon` or `Halt`), and a stopped scheduler with the write path still acking is the NEW-5 bug (writes acked and never
+/// flushed until a re-attach). `publish_error` asks this, so a new failure kind cannot stop the scheduler and leave the latch off.
+pub open spec fn latches_spec(f: Failure) -> bool {
+    match f {
+        Failure::Raced => !cfg!(feature = "mut_halt_without_fence"),
+        Failure::Fenced | Failure::Gone | Failure::Conflict | Failure::Unversioned => true,
+    }
+}
+
+pub fn latches_fence(f: Failure) -> (b: bool)
+    ensures
+        b == latches_spec(f),
+{
+    match f {
+        Failure::Raced => !cfg!(feature = "mut_halt_without_fence"),
+        Failure::Fenced | Failure::Gone | Failure::Conflict | Failure::Unversioned => true,
+    }
+}
+
+/// A writer whose scheduler stops always stops acking: every failure's ending (`Abandon` or `Halt`) latches the fence, `Raced` included.
+pub proof fn thm_every_failure_that_stops_the_scheduler_latches_the_fence(f: Failure)
+    ensures
+        ending_spec(f) == Ending::Abandon || ending_spec(f) == Ending::Halt,
+        latches_spec(f),
+{
 }
 
 /// The failure a resolution is, if it is one.
@@ -320,6 +470,14 @@ pub open spec fn failure_of(r: Resolution) -> Option<Failure> {
         Resolution::Conflict => Some(Failure::Conflict),
         Resolution::Gone => Some(Failure::Gone),
     }
+}
+
+/// A publish that lost its rebase race for the bound's tries is terminal: the dirty blocks stay on the SSD and the failure is surfaced and
+/// counted; the drain does not retry it (a retry re-sends the same PUTs against the same churn, and against a purge it would re-arm a create).
+pub proof fn lemma_a_raced_publish_halts()
+    ensures
+        ending_spec(Failure::Raced) == Ending::Halt,
+{
 }
 
 /// Only a foreign newer token or a purge abandons a writer's work: never its own lineage's version, a lower token's, or an unversioned object.
@@ -450,6 +608,8 @@ pub enum Event {
     Purge,
     /// A fork reads the node's cache.
     ForkRead,
+    /// Writer `w`'s create-only PUT races a DELETE of the key (a purge, a fork rollback): the DELETE wins, S3 refuses the PUT with 409.
+    DeleteDuringPut { w: int, content: Seq<u8> },
 }
 
 pub open spec fn fresh(w: World, etag: Seq<u8>, content: Seq<u8>) -> bool {
@@ -468,10 +628,13 @@ pub open spec fn commit(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, lost
 }
 
 /// The store refused the PUT: the writer re-reads and decides.
-pub open spec fn conflict(w: World, id: int, content: Seq<u8>) -> World {
+pub open spec fn conflict(w: World, id: int, content: Seq<u8>, refusal: Refusal) -> World {
     let me = w.ws[id];
     match w.head {
-        None => World { ws: w.ws.insert(id, Wr { gone: true, ..me }), ..w },
+        None => match absent_spec(refusal) {
+            AbsentVerdict::Purged => World { ws: w.ws.insert(id, Wr { gone: true, ..me }), ..w },
+            AbsentVerdict::Retry => w,
+        },
         Some(h) => match conflict_spec(Some(h.content), content, h.token, me.held) {
             Resolution::Adopt => World {
                 ws: w.ws.insert(id, Wr { view: seen_spec(true, w.etags), view_etag: h.etag, known: content, ..me }),
@@ -494,10 +657,10 @@ pub open spec fn publish(w: World, id: int, content: Seq<u8>, etag: Seq<u8>, los
     } else {
         match publish_spec(me.view) {
             Mode::Refuse => w,
-            Mode::CreateOnly => if w.head is None { commit(w, id, content, etag, lost) } else { conflict(w, id, content) },
+            Mode::CreateOnly => if w.head is None { commit(w, id, content, etag, lost) } else { conflict(w, id, content, Refusal::CreateConflict) },
             Mode::Conditional => match w.head {
-                Some(h) => if h.etag == me.view_etag { commit(w, id, content, etag, lost) } else { conflict(w, id, content) },
-                None => conflict(w, id, content),
+                Some(h) => if h.etag == me.view_etag { commit(w, id, content, etag, lost) } else { conflict(w, id, content, Refusal::KeyExisted) },
+                None => conflict(w, id, content, Refusal::KeyExisted),
             },
             Mode::Overwrite => commit(w, id, content, etag, lost),
         }
@@ -550,6 +713,14 @@ pub open spec fn step(w: World, e: Event) -> World {
         Event::LostResponse { w: id, content, etag } => publish(w, id, content, etag, true),
         Event::Purge => World { head: None, ..w },
         Event::ForkRead => fork_read(w).0,
+        Event::DeleteDuringPut { w: id, content } => {
+            let me = w.ws[id];
+            if me.view is Absent && !me.fenced && !me.gone {
+                conflict(World { head: None, ..w }, id, content, Refusal::CreateConflict)
+            } else {
+                w
+            }
+        },
     }
 }
 
@@ -607,6 +778,14 @@ pub proof fn lemma_every_event_keeps_the_invariant(w: World, e: Event)
         },
         Event::Purge => {},
         Event::ForkRead => {},
+        Event::DeleteDuringPut { w: id, content } => {
+            let me = w.ws[id];
+            if me.view is Absent && !me.fenced && !me.gone {
+                let d = World { head: None, ..w };
+                assert(inv(d));
+                lemma_conflict_keeps_the_invariant(d, id, content, Refusal::CreateConflict);
+            }
+        },
     }
 }
 
@@ -653,7 +832,7 @@ proof fn lemma_publish_keeps_the_invariant(w: World, id: int, content: Seq<u8>, 
                 if w.head is None {
                     lemma_commit_keeps_the_invariant(w, id, content, etag, lost);
                 } else {
-                    lemma_conflict_keeps_the_invariant(w, id, content);
+                    lemma_conflict_keeps_the_invariant(w, id, content, Refusal::CreateConflict);
                 }
             },
             Mode::Conditional => match w.head {
@@ -661,10 +840,10 @@ proof fn lemma_publish_keeps_the_invariant(w: World, id: int, content: Seq<u8>, 
                     if h.etag == me.view_etag {
                         lemma_commit_keeps_the_invariant(w, id, content, etag, lost);
                     } else {
-                        lemma_conflict_keeps_the_invariant(w, id, content);
+                        lemma_conflict_keeps_the_invariant(w, id, content, Refusal::KeyExisted);
                     }
                 },
-                None => lemma_conflict_keeps_the_invariant(w, id, content),
+                None => lemma_conflict_keeps_the_invariant(w, id, content, Refusal::KeyExisted),
             },
             Mode::Overwrite => {
                 lemma_commit_keeps_the_invariant(w, id, content, etag, lost);
@@ -673,13 +852,13 @@ proof fn lemma_publish_keeps_the_invariant(w: World, id: int, content: Seq<u8>, 
     }
 }
 
-proof fn lemma_conflict_keeps_the_invariant(w: World, id: int, content: Seq<u8>)
+proof fn lemma_conflict_keeps_the_invariant(w: World, id: int, content: Seq<u8>, refusal: Refusal)
     requires
         inv(w),
     ensures
-        inv(conflict(w, id, content)),
+        inv(conflict(w, id, content, refusal)),
 {
-    let n = conflict(w, id, content);
+    let n = conflict(w, id, content, refusal);
     assert forall|i: int| #[trigger] n.ws.dom().contains(i) by {}
     assert forall|i: int| (#[trigger] n.ws[i]).view is Versioned implies n.etags && n.issued.contains_key(n.ws[i].view_etag)
         && n.issued[n.ws[i].view_etag] == n.ws[i].known by {
@@ -831,6 +1010,92 @@ pub proof fn lemma_an_unchanged_entry_is_served(w: World)
             let (w1, _) = fork_read(w);
             let (_, served) = fork_read(w1);
             served == Some(w.head->0.content)
+        }),
+{
+}
+
+
+// ---- An absent object after a refused PUT: a delete won ----
+
+/// How the store refused the PUT. S3 refuses a create-only PUT with 412 when the key exists, and with 409 ConditionalRequestConflict when a
+/// DELETE of the key succeeded before the conditional write completed (the S3 conditional-writes documentation); `object_store` maps the 409 to
+/// `AlreadyExists`. A conditional (If-Match) PUT is refused with 412 when the version changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// 412: the key existed (and now is not the version read).
+    KeyExisted,
+    /// 409 on a create-only PUT: a concurrent DELETE won.
+    CreateConflict,
+}
+
+/// What a re-read that finds the object ABSENT after a refused PUT means. On a volume manifest the only deleters are the purge
+/// (`purge_s3_state`) and a fork rollback, so an absent re-read after either refusal is a delete that happened: `Purged`, and the writer is
+/// abandoned. `Retry` is never returned; the model has it so a mutant can (a retry re-creates a purged volume).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbsentVerdict {
+    /// A purge (or rollback) deleted the object: abandon (`Resolution::Gone`, `ManifestGone`).
+    Purged,
+    /// Re-send the create-only PUT. No decision returns it.
+    Retry,
+}
+
+pub open spec fn absent_spec(refusal: Refusal) -> AbsentVerdict {
+    if refusal is CreateConflict && cfg!(feature = "mut_create_conflict_retries") {
+        AbsentVerdict::Retry
+    } else {
+        AbsentVerdict::Purged
+    }
+}
+
+pub fn absent_after_refusal(refusal: Refusal) -> (r: AbsentVerdict)
+    ensures
+        r == absent_spec(refusal),
+{
+    if matches!(refusal, Refusal::CreateConflict) && cfg!(feature = "mut_create_conflict_retries") {
+        AbsentVerdict::Retry
+    } else {
+        AbsentVerdict::Purged
+    }
+}
+
+/// Both refusals, 409-then-absent and 412-then-absent, give Gone: an absent re-read is a delete, never a retry.
+pub proof fn thm_an_absent_reread_after_any_refusal_is_a_purge(refusal: Refusal)
+    ensures
+        absent_spec(refusal) == AbsentVerdict::Purged,
+        absent_spec(Refusal::CreateConflict) == AbsentVerdict::Purged,
+        absent_spec(Refusal::KeyExisted) == AbsentVerdict::Purged,
+{
+}
+
+/// The model's schedule (purge DELETE racing a create-only first PUT): the writer is abandoned and the purged key is not re-created.
+pub proof fn thm_a_delete_during_a_create_only_put_abandons_and_never_recreates(w: World, id: int, content: Seq<u8>)
+    requires
+        inv(w),
+        w.ws[id].view is Absent,
+        !w.ws[id].fenced && !w.ws[id].gone,
+    ensures
+        ({
+            let n = step(w, Event::DeleteDuringPut { w: id, content });
+            n.head is None && n.ws[id].gone
+        }),
+{
+}
+
+/// Liveness partner: an abandoned writer that re-attaches reads the (absent) object and its next publish is a create-only PUT that lands:
+/// the volume is re-created by an explicit attach, never by a retry inside the refused publish.
+///
+/// Scope: liveness only. It is not a guarantee that a purged name stays gone: an attach that runs after a purge re-creates the key (the
+/// pre-existing cross-node residual, `router.rs` `Ok(None)` sets `Seen::Absent` then a create-only stamp); the tomb wiring closes that.
+pub proof fn lemma_an_abandoned_writer_exits_by_re_attaching(w: World, id: int, content: Seq<u8>, etag: Seq<u8>)
+    requires
+        inv(w),
+        w.head is None,
+        fresh(w, etag, content),
+    ensures
+        ({
+            let read = step(w, Event::Attach { w: id });
+            let after = publish(read, id, content, etag, false);
+            !read.ws[id].gone && after.head is Some && after.head->0.content == content
         }),
 {
 }

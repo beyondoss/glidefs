@@ -1,9 +1,14 @@
 use futures::StreamExt;
-use glidefs_kernels::store_probe::{ProbeState, Reply, Step, probe_step};
+use glidefs_kernels::attempts::Next;
+use glidefs_kernels::store_probe::{ProbeState, Reply, Scratch, Step, after_rejection, probe_step, reread_verdict};
 use object_store::{Error, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
 use std::sync::Arc;
 use std::time::Duration;
 const TEST_FILE_PREFIX: &str = ".glidefs_compatibility_test_";
+/// The scratch key's bytes before any probe write, after a create-only or stale write took effect, and after the matching update did.
+const INITIAL: &str = "initial";
+const SHOULD_FAIL: &str = "should_fail";
+const MATCH_BODY: &str = "updated";
 
 /// Why the compatibility check did not pass.
 #[derive(Debug)]
@@ -11,6 +16,9 @@ pub enum CheckFailure {
     /// The provider answered, and it lacks conditional writes: a misconfiguration
     /// no retry fixes.
     Unsupported(anyhow::Error),
+    /// The provider answered, and the probe cannot check it (its scratch key is unreadable for good): no retry fixes it, and it is not
+    /// known to lack conditional writes.
+    Unverifiable(anyhow::Error),
     /// The provider couldn't be reached or didn't answer usably — the network isn't
     /// up yet, DNS, a transport error: worth waiting out.
     Unreachable(anyhow::Error),
@@ -33,7 +41,7 @@ pub async fn wait_for_if_match_support(
     loop {
         match check_once(object_store, db_path).await {
             Ok(()) => return Ok(()),
-            Err(CheckFailure::Unsupported(e)) => return Err(e),
+            Err(CheckFailure::Unsupported(e) | CheckFailure::Unverifiable(e)) => return Err(e),
             Err(CheckFailure::Unreachable(e)) => {
                 tracing::warn!(error = %e, retry_in = ?delay, "object storage unreachable at startup; waiting for it");
                 tokio::time::sleep(delay).await;
@@ -89,11 +97,11 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
     tracing::info!("Checking storage provider compatibility (conditional writes for fencing)...");
 
     let initial = object_store
-        .put(&test_path, "initial".into())
+        .put(&test_path, INITIAL.into())
         .await
         .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
 
-    let outcome = run_probes(object_store, &test_path, initial.e_tag).await;
+    let (outcome, cause) = run_probes(object_store, &test_path, initial.e_tag).await;
     if let Err(e) = crate::failloud::gone(object_store.delete(&test_path).await) {
         leak(test_path.as_ref(), &e);
     }
@@ -106,24 +114,32 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, db_path: &str) -> Resul
             "Storage provider does not enforce conditional writes (create-only and If-Match update). \
             This feature is required for fencing in GlideFS."
         ))),
+        Step::Unverifiable => Err(CheckFailure::Unverifiable(anyhow::anyhow!(
+            "Storage provider conditional-write probe cannot read back its scratch key after a rejected write, so it cannot tell a store that \
+            enforces conditional writes from one that applies them and answers 412: {}",
+            cause.unwrap_or_default()
+        ))),
         Step::Retry | Step::Continue(_) => {
             Err(CheckFailure::Unreachable(anyhow::anyhow!("Storage provider conditional-write probe got no usable answer")))
         }
     }
 }
 
-/// Drive `store_probe` to a terminal step against the scratch object holding `etag`.
-async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Option<String>) -> Step {
+/// Drive `store_probe` to a terminal step against the scratch object holding `etag`. Every rejected write is checked against the key
+/// (`read_scratch`, then `store_probe::after_rejection`): a store that applied a write and answered 412 is not believed. The second value is
+/// the cause of an `Unverifiable` step.
+async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Option<String>) -> (Step, Option<String>) {
     let mut state = ProbeState::NeedCreate;
+    let mut cause = None;
     loop {
         let reply = match state {
             ProbeState::NeedCreate => {
-                let r = object_store.put_opts(path, "should_fail".into(), PutOptions::from(PutMode::Create)).await;
+                let r = object_store.put_opts(path, SHOULD_FAIL.into(), PutOptions::from(PutMode::Create)).await;
                 reply_of(&r, |e| matches!(e, Error::AlreadyExists { .. }))
             }
             ProbeState::NeedStale => {
                 let update = PutMode::Update(UpdateVersion { e_tag: Some("glidefs-probe-stale-etag".into()), version: None });
-                let r = object_store.put_opts(path, "should_fail".into(), PutOptions::from(update)).await;
+                let r = object_store.put_opts(path, SHOULD_FAIL.into(), PutOptions::from(update)).await;
                 reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
             }
             ProbeState::NeedMatch => match &etag {
@@ -131,14 +147,74 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, path: &Path, etag: Opti
                 None => Reply::NotImplemented,
                 Some(tag) => {
                     let update = PutMode::Update(UpdateVersion { e_tag: Some(tag.clone()), version: None });
-                    let r = object_store.put_opts(path, "updated".into(), PutOptions::from(update)).await;
+                    let r = object_store.put_opts(path, MATCH_BODY.into(), PutOptions::from(update)).await;
                     reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
                 }
             },
         };
+        // The client re-sends after a 5xx: a first attempt that landed makes the re-send refused. The key decides.
+        let reply = if reply == Reply::Rejected {
+            let (scratch, why) = read_scratch(object_store, path).await;
+            if scratch == Scratch::Unreadable {
+                cause = why;
+            }
+            after_rejection(state, scratch)
+        } else {
+            reply
+        };
         match probe_step(state, reply) {
             Step::Continue(next) => state = next,
-            terminal => return terminal,
+            terminal => return (terminal, cause),
+        }
+    }
+}
+
+/// Read the scratch key back. A key that is not there (another node's cleanup removed it) or a definite refusal (403) is answered at once;
+/// any other failure is read again at most `store_probe::reread_verdict` times, then reported unreadable with the last error.
+async fn read_scratch(object_store: &Arc<dyn ObjectStore>, path: &Path) -> (Scratch, Option<String>) {
+    let mut failed = 0u32;
+    loop {
+        let err = match object_store.get(path).await {
+            Ok(got) => match got.bytes().await {
+                Ok(b) => {
+                    let kind = match b.as_ref() {
+                        x if x == INITIAL.as_bytes() => Scratch::Initial,
+                        x if x == SHOULD_FAIL.as_bytes() => Scratch::ShouldFail,
+                        x if x == MATCH_BODY.as_bytes() => Scratch::Updated,
+                        _ => Scratch::Foreign,
+                    };
+                    return (kind, None);
+                }
+                Err(e) => e,
+            },
+            Err(e) => e,
+        };
+        if matches!(err, Error::NotFound { .. }) {
+            return (Scratch::Gone, None);
+        }
+        if definite_refusal(&err) {
+            return (Scratch::Unreadable, Some(format!("{err:#?}")));
+        }
+        failed += 1;
+        match reread_verdict(failed) {
+            Next::Again => tracing::warn!(error = %err, failed, "probe scratch key read failed; reading again"),
+            Next::GiveUp => return (Scratch::Unreadable, Some(format!("{err:#?}"))),
+        }
+    }
+}
+
+/// An error no retry cures: the store answered and refused (403, an authentication or request error).
+fn definite_refusal(e: &Error) -> bool {
+    match e {
+        Error::PermissionDenied { .. }
+        | Error::Unauthenticated { .. }
+        | Error::NotSupported { .. }
+        | Error::NotImplemented
+        | Error::InvalidPath { .. }
+        | Error::UnknownConfigurationKey { .. } => true,
+        e => {
+            let s = e.to_string().to_lowercase();
+            s.contains("403") || s.contains("accessdenied") || s.contains("access denied")
         }
     }
 }
@@ -159,15 +235,38 @@ mod tests {
         conditional_writes: bool,
         /// Enforces `PutMode::Create` but ignores `If-Match` updates (the update then overwrites).
         ignores_if_match: bool,
+        /// The matching update lands and the client's re-send after a 5xx meets its own write: the answer is `Precondition`.
+        match_landed_then_resent: bool,
+        /// Reads fail (the re-read after a rejection cannot answer): `Some(true)` with a 403, `Some(false)` with a 503.
+        reads_fail: Option<bool>,
+        /// A conditional write is applied and answered with the refusal anyway (a broken store: the 412 is a lie).
+        applies_and_refuses: bool,
+        /// The matching update is refused and not applied.
+        refuses_match: bool,
     }
 
     impl Flaky {
         fn store(unreachable_puts: u32, conditional_writes: bool) -> Arc<dyn ObjectStore> {
-            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(unreachable_puts), conditional_writes, ignores_if_match: false })
+            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(unreachable_puts), conditional_writes, ignores_if_match: false, match_landed_then_resent: false, reads_fail: None, applies_and_refuses: false, refuses_match: false })
+        }
+
+        fn custom(f: impl FnOnce(&mut Flaky)) -> Arc<dyn ObjectStore> {
+            let mut s = Self {
+                inner: InMemory::new(),
+                unreachable_puts: AtomicU32::new(0),
+                conditional_writes: true,
+                ignores_if_match: false,
+                match_landed_then_resent: false,
+                reads_fail: None,
+                applies_and_refuses: false,
+                refuses_match: false,
+            };
+            f(&mut s);
+            Arc::new(s)
         }
 
         fn create_only() -> Arc<dyn ObjectStore> {
-            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(0), conditional_writes: true, ignores_if_match: true })
+            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(0), conditional_writes: true, ignores_if_match: true, match_landed_then_resent: false, reads_fail: None, applies_and_refuses: false, refuses_match: false })
         }
     }
 
@@ -190,12 +289,33 @@ mod tests {
                 _ if !self.conditional_writes => PutOptions::default(),
                 _ => opts,
             };
+            let is_match = matches!(&opts.mode, PutMode::Update(v) if v.e_tag.as_deref() != Some("glidefs-probe-stale-etag"));
+            if self.refuses_match && is_match {
+                return Err(Error::Precondition { path: location.to_string(), source: "412".into() });
+            }
+            if self.applies_and_refuses && !matches!(opts.mode, PutMode::Overwrite) {
+                let refusal = match &opts.mode {
+                    PutMode::Create => Error::AlreadyExists { path: location.to_string(), source: "412".into() },
+                    _ => Error::Precondition { path: location.to_string(), source: "412".into() },
+                };
+                self.inner.put_opts(location, payload, PutOptions::default()).await?;
+                return Err(refusal);
+            }
+            if self.match_landed_then_resent && matches!(&opts.mode, PutMode::Update(v) if v.e_tag.as_deref() != Some("glidefs-probe-stale-etag")) {
+                self.inner.put_opts(location, payload.clone(), opts.clone()).await?;
+                return self.inner.put_opts(location, payload, opts).await;
+            }
             self.inner.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+            match self.reads_fail {
+                Some(true) => return Err(Error::PermissionDenied { path: location.to_string(), source: "403 AccessDenied".into() }),
+                Some(false) => return Err(Error::Generic { store: "Flaky", source: "503 SlowDown".into() }),
+                None => {}
+            }
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
@@ -278,6 +398,51 @@ mod tests {
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match must fail startup at once: {result:?}"
         );
+    }
+
+    async fn probed(store: &Arc<dyn ObjectStore>, db: &str) -> Result<Result<(), CheckFailure>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(Duration::from_secs(5), check_once(store, db)).await
+    }
+
+    /// `store_probe::after_rejection`: the matching update landed, its response was a 5xx, and the client's re-send met its own write
+    /// (`Precondition`). The store is fine: the probe passes (red under `mut_probe_landed_match_rejected`). Before the fix this was
+    /// "does not enforce conditional writes" and the daemon refused to start.
+    #[tokio::test]
+    async fn a_matching_update_that_landed_and_was_resent_passes() {
+        let store = Flaky::custom(|f| f.match_landed_then_resent = true);
+        check_once(&store, "landed").await.expect("the store applied the update once");
+    }
+
+    /// A store that applies every conditional write and answers 412 is not enforcing them: unsupported at the create step (red under
+    /// `mut_probe_applied_write_rejected`).
+    #[tokio::test]
+    async fn a_store_that_applies_every_write_and_answers_412_is_unsupported() {
+        let store = Flaky::custom(|f| f.applies_and_refuses = true);
+        assert!(matches!(probed(&store, "lies").await, Ok(Err(CheckFailure::Unsupported(_)))));
+    }
+
+    /// A store that refuses the matching update and leaves the key unchanged is unsupported (red under `mut_probe_foreign_match_accepted`).
+    #[tokio::test]
+    async fn a_refused_matching_update_over_other_bytes_is_unsupported() {
+        let store = Flaky::custom(|f| f.refuses_match = true);
+        assert!(matches!(probed(&store, "refuses").await, Ok(Err(CheckFailure::Unsupported(_)))));
+    }
+
+    /// A 403 on the scratch re-read ends the probe at once with the read's cause, not a wait (red under `mut_probe_unreadable_retries`).
+    #[tokio::test]
+    async fn a_403_on_the_scratch_reread_fails_at_once() {
+        let store = Flaky::custom(|f| f.reads_fail = Some(true));
+        let waited = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, "denied", QUICK, QUICK)).await;
+        assert!(matches!(&waited, Ok(Err(e)) if e.to_string().contains("AccessDenied")), "{waited:?}");
+    }
+
+    /// A scratch key whose read keeps failing is read `Site::ProbeReread` times, then refused with the error (red under
+    /// `mut_probe_reread_unbounded`).
+    #[tokio::test]
+    async fn a_scratch_key_that_keeps_failing_is_refused_after_its_bound() {
+        let store = Flaky::custom(|f| f.reads_fail = Some(false));
+        let r = probed(&store, "flaky-read").await;
+        assert!(matches!(&r, Ok(Err(CheckFailure::Unverifiable(e))) if e.to_string().contains("503")), "{r:?}");
     }
 
     /// Each cleanup site of the probe counts: a stale object that cannot be removed, a listing that fails, the check's own object.
