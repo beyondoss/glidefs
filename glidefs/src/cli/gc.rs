@@ -2181,6 +2181,7 @@ impl GcTestReport {
 
 #[cfg(test)]
 mod hop_tests;
+#[cfg(test)]
 #[path = "gc_cost_test.rs"]
 mod gc_cost;
 
