@@ -449,6 +449,8 @@ impl UblkDevice {
                 let build = |id: i32| {
                     UblkCtrlBuilder::default()
                         .name("glidefs")
+                        // The ownership mark the restart scan and `add_verdict` read back (`ublk_ctrl_kernel::OWNER_MARK`): the kernel keeps it from this ADD_DEV.
+                        .ctrl_target_flags(glidefs_kernels::ublk_ctrl_kernel::OWNER_MARK)
                         .id(id)
                         .nr_queues(nr_queues_max)
                         .depth(QUEUE_DEPTH)

@@ -51,6 +51,21 @@ pub static ADD_DEADLINES_EXPIRED: AtomicU64 = AtomicU64::new(0);
 /// or `Late::Release`. Each one follows an `ADD_DEADLINES_EXPIRED`.
 pub static LATE_REGISTER_CLEANUPS: AtomicU64 = AtomicU64::new(0);
 
+/// Leftover glidefs ublk devices the startup scan reclaimed (stopped and deleted: a `DEAD` one, or a `QUIESCED` one with no export to recover onto, or one whose
+/// recovery failed). Each is logged at `warn` with its id and state.
+pub static SCAN_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+
+/// Leftover glidefs ublk devices the startup scan chose to reclaim and could not delete (`STOP_DEV` or `DEL_DEV` failed, or the control device could
+/// not be opened). Each is an `error` log; the device is still there.
+pub static SCAN_RECLAIM_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Devices the startup scan found without glidefs's ownership mark and left alone (never stopped or deleted). Each is a `warn` log.
+pub static SCAN_SKIPPED_UNOWNED: AtomicU64 = AtomicU64::new(0);
+
+/// Reclaims the sweep dropped because the device at the id was no longer the one the scan chose (reused by another program, now serving, or being built by
+/// this process): `reclaim_verdict` refused it. Each is a `warn` log; nothing was stopped or deleted.
+pub static SCAN_RECLAIM_CHANGED: AtomicU64 = AtomicU64::new(0);
+
 /// Default number of I/O queues per device.
 const DEFAULT_NR_QUEUES: u16 = 1;
 
@@ -81,7 +96,8 @@ const ORPHAN_SWEEP_CONCURRENCY: usize = 16;
 /// thread_local) and consumed by the async parallel `recover()` step.
 struct ProbedDev {
     dev_id: i32,
-    name: String,
+    /// `dev_info.ublksrv_flags`: glidefs's ownership mark, or whatever another consumer wrote.
+    mark: u64,
     state: u32,
     export_name: Option<String>,
     nr_queues: u16,
@@ -679,7 +695,10 @@ impl Reservation {
         let placed = Some(Arc::clone(&self.placed));
         // A device the previous run parked for this export is recovered in place when it has the queues asked for; one with another count is
         // deleted (it is ours, QUIESCED and recorded for this export: nothing serves it) and the device added fresh.
-        let parked = match self.preferred_id {
+        // The preferred id is claimed from the probe to the end of the register: the startup sweep never acts on an id a register holds. An id the sweep
+        // holds is taken: nothing is probed or recovered there and the device is added at any id.
+        let _claim = self.preferred_id.and_then(crate::block::ublk_id_claim::try_claim_id);
+        let parked = match self.preferred_id.filter(|_| _claim.is_some()) {
             Some(dev_id) => probe_quiesced_glidefs(dev_id, &name).await.map(|q| (dev_id, q)),
             None => None,
         };
@@ -743,7 +762,7 @@ pub async fn kill_dev_by_id(dev_id: i32) -> anyhow::Result<()> {
 
 /// Probe a kernel ublk device by id. Returns `Some(nr_hw_queues)` iff
 /// `ublk_ctrl_kernel::add_verdict` takes it over for `export_name`: the device is ours
-/// (name `"glidefs"` or `"none"`), is `UBLK_S_DEV_QUIESCED`, and its run-dir JSON records
+/// (it carries `OWNER_MARK`), is `UBLK_S_DEV_QUIESCED`, and its run-dir JSON records
 /// this export (a device recorded for another export, or none, is never recovered onto this one). Returns `None` for anything else (missing, LIVE, STOPPED, or
 /// owned by a different ublk consumer).
 ///
@@ -755,12 +774,11 @@ async fn probe_quiesced_glidefs(dev_id: i32, export_name: &str) -> Option<u16> {
     tokio::task::spawn_blocking(move || -> Option<u16> {
         use glidefs_kernels::ublk_ctrl_kernel::{add_verdict, Add};
         let ctrl = ublk_core::ctrl::UblkCtrl::new_simple(dev_id).ok()?;
-        let name = ctrl.get_name();
         let recorded = ctrl
             .get_target_data_from_json()
             .and_then(|v| v.get("export_name")?.as_str().map(String::from));
         match add_verdict(
-            name.as_bytes(),
+            ctrl.dev_info().ublksrv_flags,
             u32::from(ctrl.dev_info().state),
             recorded.as_deref().map(str::as_bytes),
             wanted.as_bytes(),
@@ -804,9 +822,9 @@ pub async fn unregister_device(
 
 impl UblkServer {
 
-    /// Scan for QUIESCED ublk devices left behind by a previous crash and
+    /// Scan for ublk devices left behind by a previous crash and
     /// recover them. After the scan, any **unrecoverable** glidefs-owned
-    /// device (name=`glidefs` or `none` — orphan from a mid-startup crash
+    /// device (`DEAD` or `QUIESCED`, carrying `OWNER_MARK` — orphan from a mid-startup crash
     /// where JSON wasn't persisted, no matching export handler, etc.)
     /// is killed. This prevents kernel-state-damage loops where a
     /// crash-restarting daemon accumulates orphans across iterations.
@@ -858,13 +876,13 @@ impl UblkServer {
 
                 // Ownership and state are judged by `ublk_ctrl_kernel::scan_verdict` below, with the
                 // export the run-dir JSON records.
-                let name = ctrl.get_name();
+                let mark = ctrl.dev_info().ublksrv_flags;
                 let state = u32::from(ctrl.dev_info().state);
                 let export_name = ctrl
                     .get_target_data_from_json()
                     .and_then(|v| v.get("export_name")?.as_str().map(String::from));
                 let nr_queues = ctrl.dev_info().nr_hw_queues;
-                probed.push(ProbedDev { dev_id, name, state, export_name, nr_queues });
+                probed.push(ProbedDev { dev_id, mark, state, export_name, nr_queues });
             }
             probed
         })
@@ -882,7 +900,8 @@ impl UblkServer {
         // the calling task anyway (`get_handler` isn't required to be
         // Send/Sync).
         let mut to_recover: Vec<(i32, String, Arc<BlockHandler>, u16)> = Vec::new();
-        let mut orphans_to_kill: Vec<i32> = Vec::new();
+        // (dev id, whether this process's recovery of it failed)
+        let mut orphans_to_kill: Vec<(i32, bool)> = Vec::new();
         for p in probed {
             use glidefs_kernels::ublk_ctrl_kernel::{scan_verdict, Scan};
             // A device is placed when its JSON records an export that has a handler.
@@ -895,19 +914,24 @@ impl UblkServer {
                 .export_name
                 .as_deref()
                 .is_some_and(|e| !reserve_kernel::recover_may_insert(self.entry(e)));
-            match scan_verdict(p.name.as_bytes(), p.state, placed.is_some(), registered) {
+            match scan_verdict(p.mark, p.state, placed.is_some(), registered) {
+                Scan::Foreign => {
+                    // No glidefs mark: another consumer's device, or one whose owner cannot be proven. Never stopped or deleted.
+                    SCAN_SKIPPED_UNOWNED.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(dev_id = p.dev_id, state = p.state, mark = p.mark, "ublk device does not carry glidefs's ownership mark; left alone");
+                }
                 Scan::Skip => {
-                    tracing::debug!(dev_id = p.dev_id, name = %p.name, state = p.state, "skipping ublk device");
+                    tracing::debug!(dev_id = p.dev_id, state = p.state, "skipping ublk device (LIVE, or its export already has a device)");
                 }
                 Scan::Kill => {
                     tracing::warn!(
-                        dev_id = p.dev_id, name = %p.name, export = ?p.export_name,
-                        "QUIESCED glidefs device has no export or handler; queuing for kill"
+                        dev_id = p.dev_id, state = p.state, export = ?p.export_name,
+                        "leftover glidefs device is DEAD or has no export or handler to recover onto; queuing for reclaim"
                     );
-                    orphans_to_kill.push(p.dev_id);
+                    orphans_to_kill.push((p.dev_id, false));
                 }
                 Scan::Recover => {
-                    // `scan_verdict` answers Recover only for a placed device (thm_a_scan_kills_only_an_owned_quiesced_device_and_recovers_only_a_placeable_one).
+                    // `scan_verdict` answers Recover only for a placed device (thm_a_scan_reclaims_every_unheld_glidefs_device_and_touches_no_other).
                     let (handler, export_name) = placed.expect("Recover implies placed");
                     to_recover.push((p.dev_id, export_name, handler, p.nr_queues));
                 }
@@ -972,7 +996,7 @@ impl UblkServer {
                     self.devices.insert(name, dev);
                     recovered += 1;
                 }
-                Err(dev_id) => orphans_to_kill.push(dev_id),
+                Err(dev_id) => orphans_to_kill.push((dev_id, true)),
             }
         }
 
@@ -1007,27 +1031,55 @@ impl UblkServer {
             tokio::task::spawn(async move {
                 use futures::stream::{self, StreamExt};
                 let deleted = stream::iter(orphans_to_kill)
-                    .map(|dev_id| async move {
+                    .map(|(dev_id, failed_recover)| async move {
                         tokio::task::spawn_blocking(move || {
-                            let Ok(ctrl) = ublk_core::ctrl::UblkCtrl::new_simple(dev_id)
-                            else {
+                            // Held to the end of the STOP and DEL: a register that wants this id leaves it (and adds at another) while it is held, and
+                            // one that holds it first makes the sweep leave it.
+                            let Some(_claim) = crate::block::ublk_id_claim::try_claim_id(dev_id) else {
+                                SCAN_RECLAIM_CHANGED.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(dev_id, "a register holds the ublk device id of a reclaim; left alone");
                                 return 0usize;
                             };
-                            // STOP first (no-op if already STOPPED), then DEL.
-                            let _ = ctrl.kill_dev();
-                            match ctrl.del_dev() {
-                                Ok(_) => 1,
+                            let ctrl = match ublk_core::ctrl::UblkCtrl::new_simple(dev_id) {
+                                Ok(c) => c,
                                 Err(e) => {
-                                    tracing::error!(
-                                        dev_id, error = ?e,
-                                        "del_dev on orphan failed"
-                                    );
+                                    SCAN_RECLAIM_FAILURES.fetch_add(1, Ordering::Relaxed);
+                                    tracing::error!(dev_id, error = ?e, "cannot open a leftover ublk device to reclaim it: the device is leaked");
+                                    return 0usize;
+                                }
+                            };
+                            // The id was chosen at probe time and may have been freed and reused since: `new_simple` has just read the device at
+                            // that id afresh, and `reclaim_verdict` judges that device, not the probed one.
+                            let ours_now = ctrl.dev_info().ublksrv_pid == std::process::id() as i32;
+                            if !glidefs_kernels::ublk_ctrl_kernel::reclaim_verdict(ctrl.dev_info().ublksrv_flags, u32::from(ctrl.dev_info().state), ours_now, failed_recover) {
+                                SCAN_RECLAIM_CHANGED.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(dev_id, state = ctrl.dev_info().state, mark = ctrl.dev_info().ublksrv_flags, ours_now, "the ublk device at a reclaim id changed since the scan; left alone");
+                                return 0usize;
+                            }
+                            // STOP first (a DEAD or already stopped device has nothing to stop: a failure here is not the end, the
+                            // delete below says whether the device went), then DEL.
+                            if let Err(e) = ctrl.kill_dev() {
+                                tracing::warn!(dev_id, error = ?e, "stop of a leftover ublk device failed; deleting it anyway");
+                            }
+                            match ctrl.del_dev() {
+                                Ok(_) => {
+                                    SCAN_RECLAIMED.fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!(dev_id, "reclaimed a leftover glidefs ublk device");
+                                    1
+                                }
+                                Err(e) => {
+                                    SCAN_RECLAIM_FAILURES.fetch_add(1, Ordering::Relaxed);
+                                    tracing::error!(dev_id, error = ?e, "del_dev on a leftover ublk device failed: the device is leaked");
                                     0
                                 }
                             }
                         })
                         .await
-                        .unwrap_or(0)
+                        .unwrap_or_else(|e| {
+                            SCAN_RECLAIM_FAILURES.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(dev_id, error = %e, "the reclaim of a leftover ublk device panicked: the device may be leaked");
+                            0
+                        })
                     })
                     .buffer_unordered(ORPHAN_SWEEP_CONCURRENCY)
                     .fold(0usize, |acc, n| async move { acc + n })

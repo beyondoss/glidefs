@@ -294,6 +294,8 @@ mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_an
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_rebase_overwrites_counters	y	kernels	head_kernel
 mut_rebase_when_manifest_moved	y	kernels	head_kernel
+mut_reclaim_skips_recheck	y	kernels	-
+mut_reclaim_without_id_claim	-	glidefs:test_a_sweep_never_stops_a_device_a_register_holds	-
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
 mut_reissue_delete_on_retry	y	kernels	-
@@ -317,7 +319,9 @@ mut_s11_probe_create_only	claimed	glidefs:a_store_that_ignores_if_match_is_refus
 mut_s2_snapshot_overwrites	claimed	glidefs:a_published_snapshot_is_never_replaced	GATES-1
 mut_s4_purge_swallows	claimed	kernels	GATES-1
 mut_s9_live_by_delta	claimed	glidefs:a_block_zeroed_twice_is_counted_once	GATES-1
-mut_scan_ignores_ownership	claimed	kernels	GATES-1
+mut_scan_ignores_ownership	y	kernels	-
+mut_scan_skips_dead	y	kernels	-
+mut_scan_unmarked_is_owned	y	kernels	-
 mut_scratch_marker_reclaimable	y	glidefs:test_a_bless_scratchs_marker_blocks_the_delete_of_a_pack_marked_dead_before_it	-
 mut_scratch_markers_kept_after_drop	y	glidefs:test_a_scratchs_end_releases_the_markers_its_store_holds	-
 mut_scratch_token_shared	y	glidefs:test_two_blesses_of_a_name_write_different_scratch_markers	-
