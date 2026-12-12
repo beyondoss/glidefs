@@ -435,6 +435,20 @@ impl WriteCache<Active> {
         (*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock())
     }
 
+    /// V_own's incarnation and last slot: the flush names its packs at `published + 1` (layout v5.1, s3.1). The owner of V_own sets it at
+    /// attach and create; a commit through this cache's own manifest publish advances it.
+    pub fn set_pack_slot(&self, slot: crate::block::pack_ref::PackSlot) {
+        *self.inner.pack_slot.lock() = Some(slot);
+    }
+
+    /// The ref a pack of these blocks is named by, or `NoPackSlot`.
+    pub(crate) fn name_pack(&self, cid: crate::block::pack::PackId) -> Result<crate::block::pack_ref::PackRef, CacheError> {
+        let (gen_, lease) = self.held_token();
+        let held = crate::block::fence::compose_token(gen_, lease);
+        let slot = (*self.inner.pack_slot.lock()).ok_or(CacheError::NoPackSlot)?;
+        slot.name(&self.inner.export_name, held, cid).ok_or(CacheError::NoPackSlot)
+    }
+
     /// A handoff successor adopts the token the predecessor held (carried by `ExportSnapshot`).
     pub fn seed_held_token(&self, generation: u64, lease_revision: u64) -> Result<(), CacheError> {
         self.install_held_token(generation, lease_revision)
@@ -573,6 +587,10 @@ impl WriteCache<Active> {
             Ok(now) => {
                 *self.inner.manifest_seen.lock() = now;
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
+                // Every commit is one slot (`published' = published + 1`): the next pack is named after it.
+                if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
+                    slot.published += 1;
+                }
                 content_store.end_publish(ticket, &named).await;
                 Ok(())
             }
@@ -1664,7 +1682,7 @@ impl WriteCache<Active> {
         {
             use futures::stream::{self, StreamExt};
 
-            let packs_to_warm: Vec<(u32, crate::block::pack::PackId)> = {
+            let packs_to_warm: Vec<(u32, crate::block::pack_ref::PackRef)> = {
                 let vm = volume_manifest.read();
                 per_chunk
                     .keys()
@@ -1689,7 +1707,7 @@ impl WriteCache<Active> {
                         }
                         Err(e) => {
                             warn!(
-                                chunk_idx, pack_id = pid,
+                                chunk_idx, pack = %pid,
                                 error = %e,
                                 "failed to warm pack index cache from S3"
                             );
@@ -1706,7 +1724,7 @@ impl WriteCache<Active> {
 
         let mut total_stats = FlushStats::default();
         let mut flushed_blocks: Vec<usize> = Vec::new();
-        let mut staged_appends: Vec<(u32, crate::block::pack::PackId, Option<u32>)> = Vec::new();
+        let mut staged_appends: Vec<(u32, crate::block::pack_ref::PackRef, Option<u32>)> = Vec::new();
         let crcs = Arc::new(crcs);
 
         // Pipelined flush: compute batches sequentially (needs flushing file),
@@ -1717,7 +1735,7 @@ impl WriteCache<Active> {
         use futures::FutureExt;
 
         type UploadResult = Result<
-            (u32, crate::block::pack::PackId, Option<u32>, Vec<crate::block::pack::PackIndexEntry>),
+            (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>),
             CacheError,
         >;
         let mut in_flight: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = UploadResult> + Send + '_>>> =
@@ -1914,15 +1932,15 @@ impl WriteCache<Active> {
                 )
             });
 
-            // Content-addressed pack ID: deterministic from block content.
-            let pack_id = crate::block::pack::content_pack_id(&blocks_for_pack);
+            // The pack's name: the volume's next slot and the content id of its blocks (`PackSlot::name`, `pack_window::may_name`).
+            let pack_ref = self.name_pack(crate::block::pack::content_pack_id(&blocks_for_pack))?;
 
             // Per-export dedup: if this exact pack is already in the manifest
             // (same content → same pack_id), skip upload entirely.
             {
                 let vm = volume_manifest.read();
                 if let Some(pack_ids) = vm.chunk_pack_ids(chunk_idx)
-                    && pack_ids.contains(&pack_id) {
+                    && pack_ids.contains(&pack_ref) {
                         total_stats.packs_skipped += 1;
                         continue;
                     }
@@ -1936,18 +1954,14 @@ impl WriteCache<Active> {
 
             // Push upload future — runs concurrently with next chunk's compute.
             let cs = &content_store;
-            let owner = self.publish_owner();
             in_flight.push(Box::pin(async move {
-                // The id the store used: the content id, or a fresh one if a collector had claimed that key.
-                let (pack_id, entries) = cs
-                    .stream_chunk_pack(chunk_idx, pack_id, blocks_for_pack, blocks_per_chunk, &owner)
-                    .await?;
-                Ok((chunk_idx, pack_id, live_blocks, entries))
+                let entries = cs.put_volume_pack(pack_ref, &blocks_for_pack, blocks_per_chunk).await?;
+                Ok((chunk_idx, pack_ref, live_blocks, entries))
             }));
 
             // Drain completed uploads to bound memory (don't block compute).
             while let Some(result) = in_flight.next().now_or_never().flatten() {
-                let (ci, pid, live, index_entries): (u32, crate::block::pack::PackId, Option<u32>, Vec<crate::block::pack::PackIndexEntry>) = result?;
+                let (ci, pid, live, index_entries): (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>) = result?;
                 total_stats.packs_uploaded += 1;
                 total_stats.bytes_uploaded += index_entries
                     .iter()

@@ -7,7 +7,7 @@ use tracing::{debug, instrument, warn};
 
 use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
-use crate::block::pack::PackId;
+use crate::block::pack_ref::PackRef;
 use crate::block::state::Active;
 use glidefs_kernels::read_locate;
 
@@ -23,7 +23,7 @@ enum BlockLocation {
     Zero,
     /// Block needs to be fetched from S3.
     NeedsFetch {
-        pack_id: PackId,
+        pack_id: PackRef,
         chunk_idx: u32,
         expected_hash: crate::block::block_map::Blake3Hash,
         pack_offset: u32,
@@ -678,7 +678,7 @@ impl WriteCache<Active> {
         // the block. We stop the first-pass search and fall through to the fetch
         // path which will load all uncached packs and re-resolve in order.
         let mut resolved = None;
-        let mut uncached_packs: Vec<PackId> = Vec::new();
+        let mut uncached_packs: Vec<PackRef> = Vec::new();
 
         for &pack_id in pack_ids.iter().rev() {
             if !uncached_packs.is_empty() {
@@ -730,7 +730,7 @@ impl WriteCache<Active> {
 
             let results = futures::future::join_all(fetch_futures).await;
             let mut last_fetch_error = None;
-            let mut failed_pack_ids: Vec<PackId> = Vec::new();
+            let mut failed_pack_ids: Vec<PackRef> = Vec::new();
             for (pid, result) in results {
                 match result {
                     Ok(entries) => {
@@ -738,7 +738,7 @@ impl WriteCache<Active> {
                     }
                     Err(e) => {
                         warn!(
-                            chunk_idx, pack_id = pid,
+                            chunk_idx, pack_id = %pid,
                             error = %e,
                             "failed to fetch pack index from S3"
                         );
@@ -947,7 +947,7 @@ impl WriteCache<Active> {
     ///
     /// `entries`: `(caller_index, pack_id, chunk_idx, expected_hash, pack_offset, comp_length)`.
     async fn fetch_with_window(
-        entries: &[(usize, PackId, u32, crate::block::block_map::Blake3Hash, u32, u32)],
+        entries: &[(usize, PackRef, u32, crate::block::block_map::Blake3Hash, u32, u32)],
         content_store: &ContentStore,
         clean_cache: &dyn BlockCache,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
@@ -963,10 +963,10 @@ impl WriteCache<Active> {
 
         let mut out: HashMap<usize, Bytes> = HashMap::new();
         // (index, pack_id, chunk_idx, hash, offset, comp_len) for per-block fallback.
-        let mut leftover: Vec<(usize, PackId, u32, Blake3Hash, u32, u32)> = Vec::new();
+        let mut leftover: Vec<(usize, PackRef, u32, Blake3Hash, u32, u32)> = Vec::new();
 
         // Group misses by pack.
-        let mut by_pack: HashMap<(u32, PackId), Vec<(usize, Blake3Hash, u32, u32)>> = HashMap::new();
+        let mut by_pack: HashMap<(u32, PackRef), Vec<(usize, Blake3Hash, u32, u32)>> = HashMap::new();
         for &(i, pack_id, chunk_idx, hash, pack_offset, comp_length) in entries {
             by_pack
                 .entry((chunk_idx, pack_id))
@@ -1064,7 +1064,7 @@ impl WriteCache<Active> {
         clean_cache: &dyn BlockCache,
         metrics: Option<&super::super::metrics::ExportMetrics>,
         chunk_idx: u32,
-        pack_id: PackId,
+        pack_id: PackRef,
         expected_hash: crate::block::block_map::Blake3Hash,
         pack_offset: u32,
         comp_length: u32,
@@ -1114,7 +1114,7 @@ impl WriteCache<Active> {
     ///
     /// `entries`: Vec of (original_index, NeedsFetch fields)
     async fn fetch_coalesced(
-        entries: &[(usize, PackId, u32, crate::block::block_map::Blake3Hash, u32, u32)],
+        entries: &[(usize, PackRef, u32, crate::block::block_map::Blake3Hash, u32, u32)],
         content_store: &ContentStore,
         clean_cache: &dyn BlockCache,
         metrics: Option<&super::super::metrics::ExportMetrics>,
@@ -1127,7 +1127,7 @@ impl WriteCache<Active> {
 
         // Group by (chunk_idx, pack_id)
         type FetchGroup = Vec<(usize, crate::block::block_map::Blake3Hash, u32, u32)>;
-        let mut groups: HashMap<(u32, PackId), FetchGroup> = HashMap::new();
+        let mut groups: HashMap<(u32, PackRef), FetchGroup> = HashMap::new();
         for &(idx, pack_id, chunk_idx, hash, offset, comp_len) in entries {
             groups
                 .entry((chunk_idx, pack_id))
@@ -1264,7 +1264,7 @@ impl WriteCache<Active> {
         volume_manifest: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
         content_store: &ContentStore,
     ) -> Result<(), CacheError> {
-        let pack_ids: Vec<crate::block::pack::PackId> = {
+        let pack_ids: Vec<crate::block::pack_ref::PackRef> = {
             let vm = volume_manifest.read();
             vm.chunk_pack_ids(chunk_idx)
                 .map(|ids| ids.to_vec())
@@ -1283,7 +1283,7 @@ impl WriteCache<Active> {
                 }
                 match content_store.get_pack_index(chunk_idx, pack_id).await {
                     Ok(entries) => pack_index_cache.insert_entries(pack_id, &entries),
-                    Err(e) => warn!(chunk_idx, pack_id, error = %e, "prefetch pack index failed"),
+                    Err(e) => warn!(chunk_idx, %pack_id, error = %e, "prefetch pack index failed"),
                 }
             })
             .collect();

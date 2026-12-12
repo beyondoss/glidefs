@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
 use crate::block::pack::{PackId, PackIndexEntry};
+use crate::block::pack_ref::PackRef;
 use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::block::block_map::Blake3Hash;
@@ -38,15 +39,22 @@ pub const DEFAULT_DEAD_RATIO_THRESHOLD: f32 = 0.5;
 pub struct CompactionResult {
     /// Chunk index that was compacted.
     pub chunk_idx: u32,
-    /// New base pack ID.
-    pub new_pack_id: PackId,
+    /// The new base pack; `None` when the chunk has no live block and its list is now empty.
+    pub new_pack: Option<PackRef>,
     /// The packs of the old list that the swapped manifest list no longer names (`compaction_kernel::released`). The result can carry the
     /// content id of an old pack: that one stays named and is not listed. Compaction deletes nothing; the collector decides from every root.
-    pub old_pack_ids: Vec<PackId>,
+    pub old_pack_ids: Vec<PackRef>,
     /// Number of live blocks in the new base pack.
     pub live_blocks: usize,
     /// Size of the new base pack in bytes.
     pub new_pack_size: u64,
+}
+
+/// The packs of `old` that `kept` no longer names (`compaction_kernel::released`).
+fn released(old: &[PackRef], kept: &[PackRef]) -> Vec<PackRef> {
+    let mut ids = crate::block::pack_ref::Ids::default();
+    let (o, k) = (ids.ids(old), ids.ids(kept));
+    ids.refs(&kernel::released(&o, &k))
 }
 
 /// Count the dead (superseded) entries across all packs for a chunk: `(dead, total)`.
@@ -55,7 +63,7 @@ pub struct CompactionResult {
 /// (`compaction_kernel::dead_entries`). The caller compares it with the threshold
 /// (`compaction_kernel::dead_exceeds`).
 async fn dead_block_counts(
-    pack_ids: &[PackId],
+    pack_ids: &[PackRef],
     pack_index_cache: &Arc<PackIndexCache>,
     content_store: &ContentStore,
     chunk_idx: u32,
@@ -108,13 +116,13 @@ async fn dead_block_counts(
 #[allow(clippy::too_many_arguments)]
 pub async fn compact_chunk(
     chunk_idx: u32,
-    pack_ids: &[PackId],
+    pack_ids: &[PackRef],
     blocks_per_chunk: u32,
     content_store: &ContentStore,
     pack_index_cache: &Arc<PackIndexCache>,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     _clean_cache: &Arc<dyn BlockCache>,
-    owner: &crate::block::content_store::PublishOwner,
+    name_pack: &(dyn Fn(PackId) -> Result<PackRef, CacheError> + Sync),
 ) -> Result<CompactionResult, CacheError> {
     info!(
         chunk_idx,
@@ -123,8 +131,8 @@ pub async fn compact_chunk(
     );
 
     // 1. Load all pack indices in parallel (from cache, or fetch from S3 on miss)
-    let all_entries: Vec<(PackId, std::sync::Arc<[PackIndexEntry]>)> = {
-        let results: Vec<Result<(PackId, std::sync::Arc<[PackIndexEntry]>), CacheError>> =
+    let all_entries: Vec<(PackRef, std::sync::Arc<[PackIndexEntry]>)> = {
+        let results: Vec<Result<(PackRef, std::sync::Arc<[PackIndexEntry]>), CacheError>> =
             stream::iter(pack_ids.iter().copied())
                 .map(|pid| async move {
                     let entries: std::sync::Arc<[PackIndexEntry]> = match pack_index_cache.get_entries(pid).await {
@@ -148,7 +156,7 @@ pub async fn compact_chunk(
         }
         // Restore original oldest-to-newest ordering (buffer_unordered
         // completes out of order). Needed for "newest wins" merge below.
-        let id_order: HashMap<PackId, usize> = pack_ids
+        let id_order: HashMap<PackRef, usize> = pack_ids
             .iter()
             .enumerate()
             .map(|(i, &pid)| (pid, i))
@@ -159,7 +167,7 @@ pub async fn compact_chunk(
 
     // 2. Merge: newest entry wins per chunk_offset (`compaction_kernel::plan`).
     // pack_ids are ordered oldest-to-newest, so a later entry is a newer one.
-    let mut flat: Vec<(PackId, &PackIndexEntry)> = Vec::new();
+    let mut flat: Vec<(PackRef, &PackIndexEntry)> = Vec::new();
     for (pid, entries) in &all_entries {
         flat.extend(entries.iter().map(|e| (*pid, e)));
     }
@@ -185,8 +193,8 @@ pub async fn compact_chunk(
 
         return Ok(CompactionResult {
             chunk_idx,
-            new_pack_id: 0,
-            old_pack_ids: kernel::released(pack_ids, &swapped),
+            new_pack: None,
+            old_pack_ids: released(pack_ids, &swapped),
             live_blocks: 0,
             new_pack_size: 0,
         });
@@ -200,7 +208,7 @@ pub async fn compact_chunk(
         .iter()
         .map(|&i| (flat[i].1.hash, flat[i].1.chunk_offset, Bytes::new()))
         .collect();
-    let blocks_to_fetch: Vec<(u32, PackId, Blake3Hash, u32, u32)> = merge_plan
+    let blocks_to_fetch: Vec<(u32, PackRef, Blake3Hash, u32, u32)> = merge_plan
         .fetches
         .iter()
         .map(|&i| {
@@ -233,7 +241,7 @@ pub async fn compact_chunk(
                     // since compaction is not latency-sensitive.
                     let decompressed = crate::block::block_map::decompress_block(&compressed)
                         .map_err(|e| CacheError::DecompressFailed(format!(
-                            "compaction: chunk {} pack {:016x} offset {}: {}",
+                            "compaction: chunk {} pack {} offset {}: {}",
                             chunk_idx, pid, pack_offset, e
                         )))?;
                     let actual_hash = crate::block::block_map::blake3_128(&decompressed);
@@ -267,10 +275,8 @@ pub async fn compact_chunk(
     // pack-writer change that decouples data order from index order. For
     // writable/non-EROFS volumes, the runtime precise warm is the cold-read lever.
     blocks_for_pack.sort_by_key(|&(_, co, _)| co);
-    let base_pack_id = crate::block::pack::content_pack_id(&blocks_for_pack);
-    let (base_pack_id, index_entries) = content_store
-        .stream_chunk_pack(chunk_idx, base_pack_id, blocks_for_pack, blocks_per_chunk, owner)
-        .await?;
+    let base_pack = name_pack(crate::block::pack::content_pack_id(&blocks_for_pack))?;
+    let index_entries = content_store.put_volume_pack(base_pack, &blocks_for_pack, blocks_per_chunk).await?;
 
     // Derive pack size from index entries (for logging/stats only).
     let pack_size: u64 = index_entries
@@ -285,7 +291,7 @@ pub async fn compact_chunk(
     // The result is named in memory only; the stored manifest names it once the caller syncs it, and names the old packs until then.
     let Some(swapped) = volume_manifest
         .write()
-        .replace_packs_cas_listing(chunk_idx, pack_ids, vec![base_pack_id])
+        .replace_packs_cas_listing(chunk_idx, pack_ids, vec![base_pack])
     else {
         warn!(
             chunk_idx,
@@ -297,7 +303,7 @@ pub async fn compact_chunk(
     };
 
     // 6. Update PackIndexCache
-    pack_index_cache.insert_entries(base_pack_id, &index_entries);
+    pack_index_cache.insert_entries(base_pack, &index_entries);
 
     info!(
         chunk_idx,
@@ -309,8 +315,8 @@ pub async fn compact_chunk(
 
     Ok(CompactionResult {
         chunk_idx,
-        new_pack_id: base_pack_id,
-        old_pack_ids: kernel::released(pack_ids, &swapped),
+        new_pack: Some(base_pack),
+        old_pack_ids: released(pack_ids, &swapped),
         live_blocks: live_block_count,
         new_pack_size: pack_size,
     })
@@ -330,14 +336,14 @@ pub async fn compact_if_needed(
     pack_index_cache: &Arc<PackIndexCache>,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     clean_cache: &Arc<dyn BlockCache>,
-    owner: &crate::block::content_store::PublishOwner,
+    name_pack: &(dyn Fn(PackId) -> Result<PackRef, CacheError> + Sync),
 ) -> Result<Vec<CompactionResult>, CacheError> {
     // Pass 1: collect chunks exceeding pack-count threshold (existing behavior)
     // Pass 2: collect chunks with 2+ packs for dead-ratio evaluation
     #[allow(clippy::type_complexity)]
     let (mut chunks_to_compact, ratio_candidates): (
-        Vec<(u32, Vec<PackId>)>,
-        Vec<(u32, Vec<PackId>)>,
+        Vec<(u32, Vec<PackRef>)>,
+        Vec<(u32, Vec<PackRef>)>,
     ) = {
         let vm = volume_manifest.read();
         let mut compact = Vec::new();
@@ -373,7 +379,7 @@ pub async fn compact_if_needed(
     {
         use futures::stream::{self, StreamExt};
 
-        let ratio_results: Vec<(u32, Vec<PackId>, Result<(usize, usize), CacheError>)> =
+        let ratio_results: Vec<(u32, Vec<PackRef>, Result<(usize, usize), CacheError>)> =
             stream::iter(ratio_candidates)
                 .map(|(chunk_idx, pack_ids)| {
                     let cs = &content_store;
@@ -445,7 +451,7 @@ pub async fn compact_if_needed(
                         pic,
                         vm,
                         cc,
-                        owner,
+                        name_pack,
                     )
                     .await;
                     (chunk_idx, result)

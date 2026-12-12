@@ -13,6 +13,7 @@ pub mod handler;
 pub mod content_store;
 pub mod manifest;
 pub mod pack;
+pub mod pack_ref;
 pub mod pack_index_cache;
 pub mod readahead;
 pub mod registry;

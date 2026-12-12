@@ -730,6 +730,10 @@ pub(crate) struct CacheInner {
     /// this half.
     pub(crate) current_lease_revision: Mutex<u64>,
 
+    /// V_own's incarnation and last slot: where this flush's packs are named (`PackSlot`). `None` until the owner of V_own sets it
+    /// (`WriteCache::set_pack_slot`): a flush with no slot fails loudly and uploads nothing.
+    pub(crate) pack_slot: Mutex<Option<crate::block::pack_ref::PackSlot>>,
+
     /// Set once this writer is FENCED — a strictly-newer generation took the
     /// volume (detected at manifest sync). Latches forever: once fenced, the
     /// write path rejects further guest writes so the guest stops receiving

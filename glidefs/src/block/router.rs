@@ -1195,8 +1195,8 @@ impl ExportRouter {
 
         // Group (chunk_idx → pack_ids) directly under the manifest lock,
         // avoiding an intermediate Vec of all pairs.
-        let packs_by_chunk: HashMap<u32, Vec<crate::block::pack::PackId>> = {
-            let mut map: HashMap<u32, Vec<crate::block::pack::PackId>> = HashMap::new();
+        let packs_by_chunk: HashMap<u32, Vec<crate::block::pack_ref::PackRef>> = {
+            let mut map: HashMap<u32, Vec<crate::block::pack_ref::PackRef>> = HashMap::new();
             for entry in self.exports.iter() {
                 let vm = entry.value().volume_manifest.read();
                 for (chunk_idx, pack_id) in vm.all_pack_ids() {
@@ -1226,7 +1226,7 @@ impl ExportRouter {
         use futures::stream::StreamExt;
 
         // Collect all (chunk_idx, pack_id, content_store) triples under lock.
-        let to_fetch: Vec<(u32, crate::block::pack::PackId, Arc<ContentStore>)> = {
+        let to_fetch: Vec<(u32, crate::block::pack_ref::PackRef, Arc<ContentStore>)> = {
             let mut triples = Vec::new();
             for entry in self.exports.iter() {
                 let cs = Arc::clone(&entry.value().content_store);
@@ -1261,7 +1261,7 @@ impl ExportRouter {
                             1usize
                         }
                         Err(e) => {
-                            warn!(chunk_idx, pack_id, error = %e, "pack index prefetch failed");
+                            warn!(chunk_idx, %pack_id, error = %e, "pack index prefetch failed");
                             0
                         }
                     }

@@ -417,6 +417,7 @@ impl WriteCache<Initializing> {
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(held_token.0),
             current_lease_revision: parking_lot::Mutex::new(held_token.1),
+            pack_slot: parking_lot::Mutex::new(None),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();
@@ -626,6 +627,7 @@ impl WriteCache<Initializing> {
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
+            pack_slot: parking_lot::Mutex::new(None),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();
