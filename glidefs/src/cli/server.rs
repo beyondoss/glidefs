@@ -188,7 +188,8 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             profile: settings.profile.clone(),
         })
         .await
-        .context("Failed to initialize export router")?,
+        .context("Failed to initialize export router")?
+        .with_cond_delete(cond_delete.clone().map(|c| Arc::new(c) as Arc<dyn crate::metastore::CondDelete>)),
     );
 
     let nbd_connection_limiter = Arc::new(Semaphore::new(nbd_config.max_connections()));

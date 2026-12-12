@@ -77,6 +77,17 @@ pub enum ContentStoreError {
     PurgeIncomplete(&'static str),
 }
 
+/// What [`ContentStore::create_base`] answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseCreate {
+    /// The base is at the name, at this version (`None`: the backend named none).
+    Landed(Option<String>),
+    /// An object is at the name.
+    Refused,
+    /// No answer: the PUT may or may not have landed.
+    Ambiguous,
+}
+
 /// What a writer last read of a manifest object: absent, at an ETag, or present with no ETag. Built only by [`ManifestSeen::read`], through
 /// `manifest_publish::seen_of`; [`ContentStore::publish_manifest`] decides its PUT from it (`manifest_publish::publish_mode`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -820,12 +831,28 @@ impl ContentStore {
     }
 
     /// Download a manifest from S3. Returns `(data, etag)` or None if not found.
+    /// A promoted base's attempt trailer (`base_trailer`) is taken off: every decoder sees the manifest alone.
     #[allow(clippy::type_complexity)]
     #[instrument(skip(self), fields(name = %name))]
     pub async fn get_manifest(
         &self,
         name: &str,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
+        Ok(self.get_base_object(name).await?.map(|(mut bytes, _, etag)| {
+            let (manifest, _) = super::base_trailer::split(&bytes);
+            let len = manifest.len();
+            bytes.truncate(len);
+            (bytes, etag)
+        }))
+    }
+
+    /// The object at a manifest name as stored: its bytes (a promoted base's trailer included), the nonce of the attempt that wrote it (`None`: a
+    /// manifest without a trailer) and its ETag.
+    #[allow(clippy::type_complexity)]
+    pub async fn get_base_object(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Vec<u8>, Option<super::base_trailer::Nonce>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
@@ -834,12 +861,41 @@ impl ContentStore {
         match result {
             Ok(response) => {
                 let etag = response.meta.e_tag.clone();
-                let bytes = response.bytes().await?;
-                Ok(Some((bytes.to_vec(), etag)))
+                let bytes = response.bytes().await?.to_vec();
+                let nonce = super::base_trailer::split(&bytes).1;
+                Ok(Some((bytes, nonce, etag)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// PUT a promoted base create-only: `manifest` and the attempt's trailer. `Landed` carries the ETag of this PUT (the version only this attempt may
+    /// delete); `Refused` is the store's answer that an object is at the name; any other failure is `Ambiguous` (the PUT may have landed).
+    pub async fn create_base(&self, name: &str, manifest: &[u8], nonce: &super::base_trailer::Nonce) -> Result<BaseCreate, ContentStoreError> {
+        self.check_circuit()?;
+        let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        let data = bytes::Bytes::from(super::base_trailer::attach(manifest, nonce));
+        let result = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), PutOptions::from(PutMode::Create)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(put) => Ok(BaseCreate::Landed(put.e_tag)),
+            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(BaseCreate::Refused),
+            Err(e) => {
+                warn!(name, error = %e, "base PUT ended without an answer: it may have landed");
+                Ok(BaseCreate::Ambiguous)
+            }
+        }
+    }
+
+    /// DELETE-if the base at `name` is the version `etag` names (the PUT this attempt made): `true` removed or already gone, `false` another
+    /// version stands and is left. An error is ambiguous: the caller reads the base back.
+    pub async fn delete_base_if(&self, cd: &dyn crate::metastore::CondDelete, name: &str, etag: &str) -> Result<bool, ContentStoreError> {
+        self.check_circuit()?;
+        let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        cd.delete_if_match(&ObjectPath::from(key), etag)
+            .await
+            .map_err(|e| ContentStoreError::ObjectStore(object_store::Error::Generic { store: "conditional delete", source: e.into() }))
     }
 
     // ==================================================================    }
@@ -3380,6 +3436,41 @@ mod tests {
     }
 
     /// The store's ETag moves when a base is blessed again, so a fork that copied a cached entry finds its source changed (`fork_source_verdict`).
+    /// A promoted base carries its attempt's nonce: every decoder reads the manifest alone (`get_manifest` takes the trailer off), `get_base_object`
+    /// names the nonce, the create-only PUT answers `Refused` for a second writer, and the delete-if removes only the version it names.
+    #[tokio::test]
+    async fn a_promoted_base_carries_its_attempts_nonce_and_is_deleted_only_at_its_version() {
+        use crate::block::base_trailer::attempt_nonce;
+        use crate::metastore::CondDelete;
+        struct Cd(Arc<dyn ObjectStore>);
+        #[async_trait::async_trait]
+        impl CondDelete for Cd {
+            async fn delete_if_match(&self, key: &ObjectPath, etag: &str) -> Result<bool, String> {
+                match self.0.head(key).await {
+                    Err(object_store::Error::NotFound { .. }) => Ok(true),
+                    Err(e) => Err(e.to_string()),
+                    Ok(m) if m.e_tag.as_deref() == Some(etag) => self.0.delete(key).await.map(|()| true).map_err(|e| e.to_string()),
+                    Ok(_) => Ok(false),
+                }
+            }
+        }
+        let store = test_store("db");
+        let cd = Cd(Arc::clone(&store.object_store));
+        let manifest = manifest_at(1, 0);
+        let (mine, theirs) = (attempt_nonce("p", "img", "a"), attempt_nonce("p", "img", "b"));
+        let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &manifest, &mine).await.unwrap() else { panic!("the PUT lands") };
+        assert_eq!(store.create_base("bases/img", &manifest, &theirs).await.unwrap(), BaseCreate::Refused, "create-only");
+        assert_eq!(store.get_manifest("bases/img").await.unwrap().unwrap().0, manifest, "decoders see no trailer");
+        VolumeManifest::deserialize(&store.get_manifest("bases/img").await.unwrap().unwrap().0).unwrap();
+        let (raw, nonce, got) = store.get_base_object("bases/img").await.unwrap().unwrap();
+        assert_eq!((nonce, got.as_deref(), raw.len() > manifest.len()), (Some(mine), Some(etag.as_str()), true));
+        assert!(!store.delete_base_if(&cd, "bases/img", "\"not-the-version\"").await.unwrap(), "another version: left");
+        assert!(store.head_manifest("bases/img").await.unwrap());
+        assert!(store.delete_base_if(&cd, "bases/img", &etag).await.unwrap(), "its own version: removed");
+        assert!(!store.head_manifest("bases/img").await.unwrap());
+        assert!(store.delete_base_if(&cd, "bases/img", &etag).await.unwrap(), "already gone: Ok");
+    }
+
     #[tokio::test]
     async fn a_reblessed_base_changes_its_etag() {
         let store = test_store("db");

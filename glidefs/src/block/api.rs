@@ -234,6 +234,10 @@ pub struct PromoteBaseRequest {
     pub base_name: String,
     /// Snapshot sequence to promote (must already exist — snapshot first).
     pub sequence: u64,
+    /// A stable id of this promote: a caller that retries after a crash passes the same one and finds its own half-finished base. Absent: the
+    /// attempt is anonymous, and a crash leaves a base only an operator removes.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// Request to profile a base's boot set (POST /api/profile/{s3_prefix}/{name}).
@@ -1292,7 +1296,7 @@ where
                 }
             };
             match router
-                .promote_snapshot_to_base(name, promote_req.sequence, &promote_req.base_name)
+                .promote_snapshot_to_base(name, promote_req.sequence, &promote_req.base_name, promote_req.request_id.as_deref())
                 .await
             {
                 Ok(promoted) => json_response(

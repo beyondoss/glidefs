@@ -8,6 +8,7 @@ use crate::block::cache::BlockCache;
 use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
+use crate::block::content_store::BaseCreate;
 use glidefs_kernels::create_kernel;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
@@ -715,6 +716,9 @@ pub struct ExportRouter {
     fork_rollback_failures: AtomicU64,
     /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
     unindexed_bases: AtomicU64,
+    /// The store's conditional DELETE (S3 `If-Match`): a refused promote removes the base its own PUT wrote with it, and with nothing else. `None`
+    /// on a store without one: the rollback then fails loud and the base stays counted (`unindexed_bases`).
+    cond_delete: Option<Arc<dyn crate::metastore::CondDelete>>,
     /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
     #[cfg(any(test, feature = "test-utils"))]
     create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
@@ -995,7 +999,38 @@ async fn run_flush_supervisor(
     .await;
 }
 
+/// Test-only conditional DELETE over any `ObjectStore`: HEAD, compare the ETag, DELETE. It is not atomic (a writer between the HEAD and the DELETE is
+/// lost), which is why production never builds it: the server passes S3's `If-Match` DELETE.
+#[cfg(any(test, feature = "test-utils"))]
+struct StoreCondDelete(Arc<dyn ObjectStore>);
+
+#[cfg(any(test, feature = "test-utils"))]
+#[async_trait::async_trait]
+impl crate::metastore::CondDelete for StoreCondDelete {
+    async fn delete_if_match(&self, key: &object_store::path::Path, etag: &str) -> Result<bool, String> {
+        match self.0.head(key).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            Err(e) => Err(e.to_string()),
+            Ok(meta) if meta.e_tag.as_deref() == Some(etag) => match self.0.delete(key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
+                Err(e) => Err(e.to_string()),
+            },
+            Ok(_) => Ok(false),
+        }
+    }
+}
+
+fn promote_gave_up(name: &str, sequence: u64, base_name: &str, why: &str) -> RouterError {
+    RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: {why}"))
+}
+
 impl ExportRouter {
+    /// The store's conditional DELETE (`parse_object_store::s3_conditional_delete`), which the promote rollback needs.
+    pub fn with_cond_delete(mut self, cd: Option<Arc<dyn crate::metastore::CondDelete>>) -> Self {
+        self.cond_delete = cd;
+        self
+    }
+
     /// Create a new export router.
     pub async fn new(config: RouterConfig) -> Result<Self, RouterError> {
         let s3_circuit_breaker = Arc::new(CircuitBreaker::new(
@@ -1062,6 +1097,11 @@ impl ExportRouter {
         if !owed.is_empty() {
             warn!(owed = owed.len(), "resuming cleanups the last process still owed");
         }
+        // Tests run on stores with no conditional DELETE: they get the test-only stand-in. A production router gets the store's from the server.
+        #[cfg(any(test, feature = "test-utils"))]
+        let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = Some(Arc::new(StoreCondDelete(Arc::clone(&config.object_store))));
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = None;
         Ok(Self {
             listener_registry: crate::handoff::listener_registry::ListenerRegistry::new(),
             exports: DashMap::new(),
@@ -1087,6 +1127,7 @@ impl ExportRouter {
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
             unindexed_bases: AtomicU64::new(0),
+            cond_delete,
             #[cfg(any(test, feature = "test-utils"))]
             create_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
@@ -3087,11 +3128,13 @@ impl ExportRouter {
     ///
     /// Idempotent for the same content: `Ok(false)` without writing when `bases/{base_name}` already holds this snapshot's manifest.
     /// `Ok(true)` when newly promoted. A base holding any other manifest is `RouterError::BaseConflict` (the API answers 409).
+    /// `request_id` makes the attempt's nonce: a caller that retries after a crash passes the same id and finds its own base.
     pub async fn promote_snapshot_to_base(
         &self,
         name: &str,
         sequence: u64,
         base_name: &str,
+        request_id: Option<&str>,
     ) -> Result<bool, RouterError> {
         validate_export_name(name)?;
         validate_export_name(base_name)?;
@@ -3123,40 +3166,55 @@ impl ExportRouter {
             Some(_) => Idx::Other,
         };
         let present = Some(version.clone());
+        // This attempt's nonce: derived from the caller's request id, so a retry after a crash finds its own base (`promote_plan::pick_nonce`); a
+        // caller with no stable id gets a fresh one and the base is held (409) to a retry after a crash until its operator removes it.
+        let request_id = request_id.map(str::to_string).unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+        let nonce = crate::block::base_trailer::attempt_nonce(&pool, base_name, &request_id);
+        let snapshot_manifest = {
+            let (m, _) = crate::block::base_trailer::split(&snapshot_bytes);
+            m.to_vec()
+        };
+        // The version of the base this attempt wrote (the PUT's ETag, or the one read back with our nonce): the only version the rollback deletes.
+        let mut base_etag: Option<String> = None;
+        let (mut puts, mut indexes) = (0u32, 0u32);
         let mut pre_existing = false;
         let (mut ph, mut act) = step(Ph::Start, Ev::Source(fork_source_read(version.as_deref(), &present)));
         let outcome = loop {
             let ev = match act {
                 Act::Done(o) => break o,
                 Act::PutBase => {
-                    // Create-only: no base was there at the last read, and one another writer created since is not replaced
-                    // (`manifest_publish::publish_mode` for an absent object).
-                    // A base already at the name is the create-only PUT's refusal: `publish_manifest` would read byte-identical bytes as its
-                    // own landed PUT (`on_conflict` `Adopt`), and today's base has no nonce to tell a retry from another promoter.
-                    if content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?.is_some() {
-                        pre_existing = true;
-                        Ev::Put(PutOut::Refused)
-                    } else {
-                        match content_store.publish_manifest(&manifest_name, snapshot_bytes.clone(), &ManifestSeen::Absent, 0).await {
-                            Ok(_) => Ev::Put(PutOut::Landed),
-                            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                                pre_existing = true;
-                                Ev::Put(PutOut::Refused)
-                            }
-                            Err(e) => return Err(RouterError::ContentStore(e)),
+                    // Create-only: a base another writer created since is not replaced. A refused or ambiguous PUT reads the base at the name
+                    // (`ReadBase`), and the round is bounded (`attempts::Site::PromoteRound`): a base that keeps appearing and vanishing is an error.
+                    if puts > 0 && next_try(Site::PromoteRound, puts, true) == Next::GiveUp {
+                        return Err(promote_gave_up(name, sequence, base_name, "the base at the name kept appearing and vanishing"));
+                    }
+                    puts += 1;
+                    match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce).await.map_err(RouterError::ContentStore)? {
+                        BaseCreate::Landed(etag) => {
+                            base_etag = etag;
+                            Ev::Put(PutOut::Landed)
                         }
+                        BaseCreate::Refused => {
+                            pre_existing = true;
+                            Ev::Put(PutOut::Refused)
+                        }
+                        BaseCreate::Ambiguous => Ev::Put(PutOut::Ambiguous),
                     }
                 }
                 Act::ReadBase => {
-                    let existing = content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?;
+                    let existing = content_store.get_base_object(&manifest_name).await.map_err(RouterError::ContentStore)?;
                     match existing {
                         None => Ev::Read(None),
-                        Some((bytes, _)) => {
-                            let same = glidefs_kernels::promote_base::promote_verdict(Some(bytes.as_slice()), &snapshot_bytes) == glidefs_kernels::promote_base::Promote::AlreadyThere;
+                        Some((bytes, found_nonce, etag)) => {
+                            let (manifest, _) = crate::block::base_trailer::split(&bytes);
+                            let same = glidefs_kernels::promote_base::promote_verdict(Some(manifest), &snapshot_manifest) == glidefs_kernels::promote_base::Promote::AlreadyThere;
                             let idx = idx_of(self.load_image_entry(base_name).await?);
-                            // Today's base carries no attempt nonce (the trailer arrives with the metastore wiring): a base with the snapshot's
-                            // bytes is read as ours, as `promote_verdict`'s `AlreadyThere` always did.
-                            Ev::Read(Some(Found { same_manifest: same, nonce: Nonce::Ours, idx }))
+                            // A base with no trailer (a bless, or one written before the trailer) is no attempt's: foreign.
+                            let ours = found_nonce == Some(nonce);
+                            if ours {
+                                base_etag = etag;
+                            }
+                            Ev::Read(Some(Found { same_manifest: same, nonce: if ours { Nonce::Ours } else { Nonce::Foreign }, idx }))
                         }
                     }
                 }
@@ -3164,19 +3222,44 @@ impl ExportRouter {
                     let now = content_store.head_fork_source(ForkSource::Snapshot(name, sequence)).await.map_err(RouterError::ContentStore)?;
                     Ev::Recheck(fork_source_read(version.as_deref(), &now))
                 }
-                Act::IndexCas => match self.index_image(base_name, &pool, &manifest_name).await {
-                    Ok(()) => Ev::Ix(IxOut::Created),
-                    Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
-                    Err(e) => return Err(e),
-                },
+                Act::IndexCas => {
+                    if indexes > 0 && next_try(Site::PromoteRound, indexes, true) == Next::GiveUp {
+                        // The base is this attempt's and unindexed: counted, and a retry with the same request id resumes at the recheck.
+                        self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
+                        return Err(promote_gave_up(name, sequence, base_name, "the index entry could not be written or read back"));
+                    }
+                    indexes += 1;
+                    match self.index_image(base_name, &pool, &manifest_name).await {
+                        Ok(()) => Ev::Ix(IxOut::Created),
+                        Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
+                        Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::ObjectStore(
+                            object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. },
+                        ))) => Ev::Ix(IxOut::Held(idx_of(self.load_image_entry(base_name).await?))),
+                        Err(e) => {
+                            warn!(export = %name, base = %base_name, error = %e, "the index entry write ended without an answer: reading it back");
+                            Ev::Ix(IxOut::Ambiguous)
+                        }
+                    }
+                }
                 Act::ReadIndex => Ev::IxRead(idx_of(self.load_image_entry(base_name).await?)),
                 Act::Delete(o, guard) => {
-                    // The kernel deletes the base this attempt wrote, at the ETag of its PUT. Today's store has no delete-if and today's base has no
-                    // nonce, so a delete could remove an identical base another promote of the snapshot just wrote: the base stays, unindexed and
-                    // unreachable by any fork, and is counted (`glidefs_unindexed_bases_total`). A retry finds the same bytes and resumes.
+                    // Roll back: delete the base this attempt wrote, at the version of its PUT (`promote_plan`'s `Delete`, `Guard::IfEtag`). A
+                    // failed delete leaves the base unindexed and counted: it pins the packs it names until a retry with the same request id
+                    // indexes it or deletes it, or an operator removes it.
                     debug_assert!(guard == Guard::IfEtag);
-                    self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
-                    error!(export = %name, base = %base_name, outcome = ?o, "a refused promote left its base unindexed: it pins the packs it names until a retry indexes it or an operator removes it");
+                    let deleted = match (&base_etag, &self.cond_delete) {
+                        (Some(etag), Some(cd)) => content_store.delete_base_if(cd.as_ref(), &manifest_name, etag).await.map_err(|e| e.to_string()),
+                        (None, _) => Err("the base's PUT returned no ETag to delete at".to_string()),
+                        (_, None) => Err("the store has no conditional DELETE".to_string()),
+                    };
+                    match deleted {
+                        Ok(true) => debug!(export = %name, base = %base_name, outcome = ?o, "a refused promote removed its base"),
+                        Ok(false) => warn!(export = %name, base = %base_name, outcome = ?o, "a refused promote's base is no longer the version it wrote: left to its writer"),
+                        Err(why) => {
+                            self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
+                            error!(export = %name, base = %base_name, outcome = ?o, %why, "a refused promote could not remove its base: it stays unindexed and pins the packs it names until a retry or an operator removes it");
+                        }
+                    }
                     break o;
                 }
                 Act::Stay => return Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}': the plan took an event it does not expect in {ph:?}"))),
@@ -7499,7 +7582,7 @@ mod tests {
         let snap = node_a.snapshot_export("source", None).await.unwrap();
 
         store.fail_images.store(true, Ordering::SeqCst);
-        let failed = node_a.promote_snapshot_to_base("source", snap.sequence, "img").await;
+        let failed = node_a.promote_snapshot_to_base("source", snap.sequence, "img", Some("req-1")).await;
         assert!(failed.is_err(), "an index write that failed must fail the promote, got {failed:?}");
         assert!(node_a.head_manifest("source", "bases/img").await.unwrap(), "the base's bytes are durable");
         assert!(
@@ -7508,7 +7591,7 @@ mod tests {
         );
 
         store.fail_images.store(false, Ordering::SeqCst);
-        assert!(!node_a.promote_snapshot_to_base("source", snap.sequence, "img").await.unwrap(), "the retry finds the same bytes already there");
+        assert!(!node_a.promote_snapshot_to_base("source", snap.sequence, "img", Some("req-1")).await.unwrap(), "the retry (same request id) finds its own base and indexes it");
         node_b.resolve_source(&FromRef::Image("img".into())).await.unwrap();
     }
 
@@ -7738,16 +7821,59 @@ mod tests {
         let before = router.load_image_entry("img").await.unwrap().unwrap();
         assert_eq!(before.manifest, "img", "the tag's entry names the tag");
 
-        let promoted = router.promote_snapshot_to_base("composed", snap.sequence, "img").await;
+        let promoted = router.promote_snapshot_to_base("composed", snap.sequence, "img", None).await;
         assert!(matches!(promoted, Err(RouterError::BaseConflict(_))), "the promote is refused: {promoted:?}");
         let after = router.load_image_entry("img").await.unwrap().unwrap();
         assert_eq!((after.pool, after.manifest), (before.pool, before.manifest), "the tag's entry was replaced by the base's");
     }
 
-    /// A promote whose index write is refused leaves its base unindexed and counted (today's store has no delete-if), and a promote of the same
-    /// snapshot under a free name, or a retry once the name is free, is indexed.
+    /// An unindexed base with another attempt's nonce (or none: a bless) is held: the promote answers 409, never indexes it (its writer may be about
+    /// to roll it back) and never deletes it (its writer may be about to index it). A retry under the request id that wrote the base resumes.
     #[tokio::test]
-    async fn a_refused_promote_leaves_an_unindexed_base_that_a_retry_indexes() {
+    async fn a_promote_never_indexes_or_deletes_another_attempts_base() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/composed");
+        let bytes = cs.get_snapshot("composed", snap.sequence).await.unwrap().unwrap();
+        // Another attempt's base: same manifest, its own nonce, no index entry.
+        let theirs = crate::block::base_trailer::attempt_nonce("composed", "held", "their-request");
+        assert!(matches!(cs.create_base("bases/held", &bytes, &theirs).await.unwrap(), BaseCreate::Landed(_)));
+
+        let held = router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("my-request")).await;
+        assert!(matches!(held, Err(RouterError::BaseConflict(_))), "{held:?}");
+        assert!(router.load_image_entry("held").await.unwrap().is_none(), "never indexed");
+        let (_, nonce, _) = cs.get_base_object("bases/held").await.unwrap().expect("never deleted");
+        assert_eq!(nonce, Some(theirs), "the other attempt's base is untouched");
+        assert_eq!(router.unindexed_bases(), 0);
+
+        // The attempt that wrote it resumes and indexes it.
+        assert!(!router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("their-request")).await.unwrap());
+        assert_eq!(router.load_image_entry("held").await.unwrap().unwrap().manifest, "bases/held");
+    }
+
+    /// A refused promote whose store has no conditional DELETE cannot remove its base: it fails loud (the refusal) and counts the base.
+    #[tokio::test]
+    async fn a_refused_promote_without_a_conditional_delete_counts_its_base() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await.with_cond_delete(None);
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        router.tag_export("composed", "img").await.unwrap();
+        assert!(matches!(router.promote_snapshot_to_base("composed", snap.sequence, "img", Some("r")).await, Err(RouterError::BaseConflict(_))));
+        assert_eq!(router.unindexed_bases(), 1);
+        assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays, counted");
+    }
+
+    /// A promote whose index write is refused deletes the base its own PUT wrote (`promote_plan`'s `Delete`, at the ETag of that PUT): nothing is left
+    /// unindexed, and a promote of the same snapshot under a free name is indexed.
+    #[tokio::test]
+    async fn a_refused_promote_deletes_its_own_base() {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
@@ -7755,12 +7881,12 @@ mod tests {
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
         router.tag_export("composed", "img").await.unwrap();
-        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img").await.is_err());
-        assert_eq!(router.unindexed_bases(), 1, "the refused promote's base is counted");
-        assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays: today's store cannot delete it safely");
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img", None).await.is_err());
+        assert_eq!(router.unindexed_bases(), 0, "the rollback removed the base");
+        assert!(!router.head_manifest("composed", "bases/img").await.unwrap(), "the refused promote's base was deleted");
         assert!(router.load_image_entry("img").await.unwrap().unwrap().manifest == "img");
         // Another snapshot name is free: it is promoted and indexed as a base.
-        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img2").await.unwrap());
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img2", None).await.unwrap());
         let entry = router.load_image_entry("img2").await.unwrap().unwrap();
         assert_eq!(entry.manifest, "bases/img2");
     }
@@ -7782,7 +7908,7 @@ mod tests {
 
         // Promote the snapshot to a base manifest.
         let promoted = router
-            .promote_snapshot_to_base("composed", snap.sequence, "rootfs-abc123")
+            .promote_snapshot_to_base("composed", snap.sequence, "rootfs-abc123", None)
             .await
             .unwrap();
         assert!(promoted, "first promote should publish the base");
@@ -7796,7 +7922,7 @@ mod tests {
 
         // Idempotent: a second promote is a no-op.
         let again = router
-            .promote_snapshot_to_base("composed", snap.sequence, "rootfs-abc123")
+            .promote_snapshot_to_base("composed", snap.sequence, "rootfs-abc123", None)
             .await
             .unwrap();
         assert!(!again, "second promote should skip");
@@ -7805,7 +7931,7 @@ mod tests {
         handler.write(0, &vec![0xEE; 128 * 1024], false).await.unwrap();
         let snap2 = router.snapshot_export("composed", None).await.unwrap();
         assert!(snap2.sequence != snap.sequence);
-        let clash = router.promote_snapshot_to_base("composed", snap2.sequence, "rootfs-abc123").await;
+        let clash = router.promote_snapshot_to_base("composed", snap2.sequence, "rootfs-abc123", None).await;
         assert!(matches!(clash, Err(RouterError::BaseConflict(_))), "got {clash:?}");
 
         // The promoted base forks like a blessed one and serves the data.
@@ -7846,7 +7972,7 @@ mod tests {
             .unwrap();
         // No snapshot taken — promote must refuse rather than publish garbage.
         let err = router
-            .promote_snapshot_to_base("composed2", 1, "rootfs-missing")
+            .promote_snapshot_to_base("composed2", 1, "rootfs-missing", None)
             .await
             .unwrap_err();
         assert!(
@@ -7862,7 +7988,7 @@ mod tests {
 
         // Unknown export.
         let err = router
-            .promote_snapshot_to_base("no-such-export", 1, "rootfs-x")
+            .promote_snapshot_to_base("no-such-export", 1, "rootfs-x", None)
             .await
             .unwrap_err();
         assert!(matches!(err, RouterError::ExportNotFound(_)));
