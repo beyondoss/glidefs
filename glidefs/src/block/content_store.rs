@@ -2548,7 +2548,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_manifest_idempotent() {
-        let store = test_store("test-bucket");
+        // The purge gate admits `{db}/exports/{pool}/manifests/{name}`: the store's base is that shape in production.
+        let store = test_store("test/exports/pool");
         let name = "vm-to-delete";
         let data = b"manifest data".to_vec();
 
@@ -2918,7 +2919,7 @@ mod tests {
     /// Another writer's version is a conflict, never adopted and never replaced (`mut_adopt_foreign`).
     #[tokio::test]
     async fn a_foreign_version_is_a_conflict_not_adopted() {
-        let store = test_store("db");
+        let store = test_store("db/exports/pool");
         let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         let theirs = manifest_at(1, 7);
         store.publish_manifest("vol", theirs.clone(), &seen, 0).await.unwrap();
