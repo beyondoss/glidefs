@@ -4065,7 +4065,7 @@ impl ExportRouter {
         }
         use glidefs_kernels::ublk_reserve_kernel::{deadline_step, late_step, Deadline, Late};
         let waited = match deadline_step(t_add.elapsed().as_millis() as u64, deadline_ms) {
-            Deadline::Within(left) => tokio::time::timeout(std::time::Duration::from_millis(left), &mut rx).await.ok(),
+            Deadline::Within(left) => tokio::time::timeout(std::time::Duration::from_millis(left), &mut rx).await.map_or(None, Some),
             Deadline::Expired => None,
         };
         let built = match waited {
@@ -4161,26 +4161,25 @@ impl ExportRouter {
     async fn finish_late_register(&self, reservation: &crate::block::ublk::Reservation, built: anyhow::Result<crate::block::ublk::device::UblkDevice>) {
         use glidefs_kernels::ublk_reserve_kernel::{late_return, Late};
         let name = reservation.name();
-        let outcome = match (late_return(built.is_ok()), built) {
-            (Late::TearDownRelease, Ok(device)) => match crate::block::ublk::unregister_device(name, device).await {
-                Ok(()) => anyhow::anyhow!("late register torn down"),
-                Err(u) => {
-                    crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
-                    error!(export = %name, error = %u, "a ublk register returned after its deadline and its device could not be taken down: the device is leaked");
-                    anyhow::anyhow!("late register: taking its device down failed: {u}")
+        // A device a late register built is torn down whatever else is said (`late_return` is `TearDownRelease` for it); a failure releases the name.
+        let step = late_return(built.is_ok());
+        let outcome = match built {
+            Ok(device) => {
+                debug_assert_eq!(step, Late::TearDownRelease);
+                match crate::block::ublk::unregister_device(name, device).await {
+                    Ok(()) => anyhow::anyhow!("late register torn down"),
+                    Err(u) => {
+                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        error!(export = %name, error = %u, "a ublk register returned after its deadline and its device could not be taken down: the device is leaked");
+                        anyhow::anyhow!("late register: taking its device down failed: {u}")
+                    }
                 }
-            },
-            (_, Err(e)) => e,
-            // `late_step` is `TearDownRelease` exactly for a built device and `Release` for a failure; nothing else is possible for an abandoned, returned register.
-            (_, Ok(device)) => {
-                error!(export = %name, "late_step did not tear down a late device: taking it down");
-                let _ = crate::block::ublk::unregister_device(name, device).await;
-                anyhow::anyhow!("late register torn down")
             }
+            Err(e) => e,
         };
         {
             let mut ublk = self.ublk_server.lock().await;
-            let _ = ublk.commit_device(reservation, Err(outcome));
+            drop(ublk.commit_device(reservation, Err(outcome)));
         }
         self.ublk_settled.notify_waiters();
         crate::block::ublk::LATE_REGISTER_CLEANUPS.fetch_add(1, Ordering::Relaxed);
