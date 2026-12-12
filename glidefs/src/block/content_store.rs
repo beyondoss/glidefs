@@ -643,6 +643,14 @@ impl ContentStore {
         Ok(crate::head::HeadRegister::new(Arc::new(meta)))
     }
 
+    /// Attach an existing head at `held`. The process that held it may have died between landing a cut and moving the copy epoch, so the
+    /// store is opened on an existing head (`opened_on_head`) by the same call: no attach path can forget it.
+    pub async fn attach_head(&self, name: &str, held: u128) -> Result<crate::head::HeadHandle, crate::head::Error> {
+        let handle = self.heads().map_err(|e| crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string())))?.attach(name, held).await?;
+        self.opened_on_head(true);
+        Ok(handle)
+    }
+
     /// Attach a shared circuit breaker for S3 calls.
     pub fn with_circuit_breaker(mut self, cb: Arc<CircuitBreaker>) -> Self {
         self.circuit_breaker = Some(cb);

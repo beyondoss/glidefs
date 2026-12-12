@@ -475,7 +475,7 @@ impl HandoffCoordinator {
                 crate::block::fence::compose_token(g, l)
             };
             let (fetch, fetched) = match cs.heads() {
-                Ok(heads) => match heads.attach(&snap.name, held).await {
+                Ok(_) => match cs.attach_head(&snap.name, held).await {
                     Ok(handle) => {
                         let (_, body) = handle.current().await;
                         match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {

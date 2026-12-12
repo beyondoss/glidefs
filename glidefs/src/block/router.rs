@@ -1578,13 +1578,11 @@ impl ExportRouter {
                 return Ok(Fence::Grant);
             }
         }
-        match content_store.heads()?.attach(name, held).await {
+        match content_store.attach_head(name, held).await {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
                 cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
-                // The holder this head was seized from may have died between landing a cut and moving the copy epoch.
-                content_store.opened_on_head(true);
                 cache.set_head(Arc::new(handle)).await;
                 info!(export = %name, generation = my_gen, lease_revision = my_lease, "attach fence: attached to the head");
                 Ok(Fence::Grant)
@@ -2470,7 +2468,7 @@ impl ExportRouter {
                         // The stored manifest is the create's (or what the volume has become since): never the fresh copy.
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
-                        heads.attach(&name, tok).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                        content_store.attach_head(&name, tok).await.map_err(|e| RouterError::ContentStore(e.into()))?
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
@@ -2519,7 +2517,7 @@ impl ExportRouter {
                 // same packs: the writer attaches at its own token and commits the copy (the size it grew to) as its next commit.
                 let (g, l) = cache.held_token();
                 let held = crate::block::fence::compose_token(g, l);
-                let handle = heads.attach(&name, held).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                let handle = content_store.attach_head(&name, held).await.map_err(|e| RouterError::ContentStore(e.into()))?;
                 cache.set_head(Arc::new(handle)).await;
                 cache.publish_live(&content_store, &volume_manifest).await?;
                 // `W-resize`: the head's definition names the size the volume now has, after the commit that grew its manifest.
@@ -8400,6 +8398,37 @@ mod tests {
         let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
         let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
         assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
+    }
+
+    /// The same crash, reopened through the fork retry (`create_export` of a fork whose head already stands, `ContentStore::attach_head`): the
+    /// reopened head owes the epoch a bump before its first publish, whichever path attached it.
+    #[tokio::test]
+    async fn a_fork_retry_reopening_a_head_after_a_crash_moves_the_epoch_before_it_publishes() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        router.promote_snapshot_to_base("src", snap.sequence, "base-1", None).await.unwrap();
+        let fork = || {
+            let mut f = test_export_config("child");
+            f.s3_prefix = Some("src".to_string());
+            f
+        };
+        router.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
+        // The crash: a snapshot landed, the process died before `note_copy`.
+        let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
+        let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
+        cs.put_snapshot("src", 99, bytes).await.unwrap();
+        // A new process retries the fork: its head stands, so it is attached, not created.
+        let temp2 = TempDir::new().unwrap();
+        let restarted = create_test_router_on(&temp2, store.clone()).await;
+        restarted.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
+        assert!(restarted.exports.get("child").unwrap().content_store.is_unfenced(), "a head attached by the fork retry trusted its predecessor to have bumped");
+        restarted.get_handler("child").await.unwrap().write(0, &[0xCC; 4096], false).await.unwrap();
+        store.log.lock().clear();
+        restarted.drain_export("child").await.unwrap();
+        let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
+        let published = store.position(&format!("/{}", crate::head::key_of("child"))).expect("the head was published");
+        assert!(moved < published, "the epoch moved after the head: {:?}", store.puts());
     }
 
     /// A tag of the live manifest whose epoch cannot move is taken back: the call fails and no tag is left for a fork to name.
