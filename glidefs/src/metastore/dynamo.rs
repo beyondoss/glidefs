@@ -191,6 +191,14 @@ pub enum PairError {
     Refused(String),
 }
 
+/// A sentinel write that did not create the key lost a race with another pairing (or a removal): nothing is assumed, the operator re-runs.
+fn created(c: Created) -> std::result::Result<(), PairError> {
+    match c {
+        Created::Created(_) => Ok(()),
+        other => Err(PairError::Unknown(format!("a sentinel write did not apply ({other:?}): another pairing is running; re-run"))),
+    }
+}
+
 impl DdbMetaStore {
     pub fn with_api(api: Arc<dyn DdbApi>, table: &str, pool: &str, s3: Arc<dyn MetaStore>) -> Self {
         Self { api, table: table.into(), pool: pool.into(), s3, gate: Mutex::new(GateState { gate: km::gate_new(), running: false, table_id: 0 }), done: Notify::new() }
@@ -421,24 +429,30 @@ impl DdbMetaStore {
         }
     }
 
-    /// The explicit first pairing (an operator act): both sentinels, create-only, over an EMPTY head store. Idempotent: a retry after a crash
-    /// between the two writes finds its own sentinel and completes the other.
+    /// The explicit first pairing (an operator act, DESIGN-v5.1 s10: "operator tool, once"): both sentinels, create-only, over an EMPTY head store.
+    /// Idempotent and crash-safe (the kernel's `pair_plan` decides): both absent, write the S3 copy then the item; a crash between the two leaves
+    /// the S3 copy for the live table, and a re-run copies its bytes (same `E`) into the item; both present, nothing is written and the check says
+    /// whether they match this table (a different table or backend is refused). An item with no S3 copy is a table paired to ANOTHER store: refused.
+    /// Nothing is ever overwritten (`repair` is that act).
     pub async fn pair(&self) -> std::result::Result<(), PairError> {
         let (live, _) = self.describe().await;
         let Live::Id(table_id) = live else { return Err(PairError::Unknown(format!("DescribeTable: {live:?}"))) };
         let (s3, item) = self.read_pair().await;
         let h_empty = self.scan("").await.map_err(|e| PairError::Unknown(e.to_string()))?.iter().all(|k| *k == self.pair_pk());
-        let ours = Pair { e: rand::random(), table_id, backend: Backend::Ddb };
-        match km::pair_plan(s3, item, h_empty) {
+        let w = |e: Failure| PairError::Unknown(e.to_string());
+        match km::pair_plan(s3, item, table_id, h_empty) {
             km::PairAct::Create => {
-                let bytes = encode_pair(&ours);
-                self.create_pk(&self.pair_pk(), bytes.clone()).await.map_err(|e| PairError::Unknown(e.to_string()))?;
-                self.s3.create(PAIR_S3_KEY, bytes).await.map_err(|e| PairError::Unknown(e.to_string()))?;
+                let bytes = encode_pair(&Pair { e: rand::random(), table_id, backend: Backend::Ddb });
+                created(self.s3.create(PAIR_S3_KEY, bytes.clone()).await.map_err(w)?)?;
+                created(self.create_pk(&self.pair_pk(), bytes).await.map_err(w)?)?;
             }
-            // Not both absent over an empty head store: a sentinel exists (check_pair says which), or heads exist (an S3 pool's heads, CE-I). Never
-            // silently: the operator reads this, and `repair` is the act for a restored table.
+            km::PairAct::CompleteItem => {
+                let Rec::Is(p) = s3 else { unreachable!("pair_plan: CompleteItem only over a readable S3 sentinel") };
+                created(self.create_pk(&self.pair_pk(), encode_pair(&p)).await.map_err(w)?)?;
+            }
+            // Both present: the check below says whether they are this table's (a re-run is then a no-op). Otherwise refused, with the reason.
             km::PairAct::Refuse if matches!((s3, item), (Rec::Is(_), Rec::Is(_))) => {}
-            km::PairAct::Refuse => return Err(PairError::Refused(format!("first pairing refused: sentinels {s3:?} / {item:?}, head store empty: {h_empty}"))),
+            km::PairAct::Refuse => return Err(PairError::Refused(format!("first pairing refused: sentinels {s3:?} / {item:?}, live table {table_id:032x}, head store empty: {h_empty}"))),
         }
         self.check_pair().await
     }

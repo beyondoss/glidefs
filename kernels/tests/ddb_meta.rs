@@ -71,9 +71,29 @@ fn an_unreadable_check_is_waited_out() {
 
 #[test]
 fn the_first_pairing_needs_an_empty_head_store() {
-    assert_eq!(pair_plan(Rec::Absent, Rec::Absent, true), PairAct::Create);
-    assert_eq!(pair_plan(Rec::Absent, Rec::Absent, false), PairAct::Refuse);
-    assert_eq!(pair_plan(Rec::Is(pair(ID, Backend::Ddb)), Rec::Absent, true), PairAct::Refuse);
+    assert_eq!(pair_plan(Rec::Absent, Rec::Absent, ID, true), PairAct::Create);
+    assert_eq!(pair_plan(Rec::Absent, Rec::Absent, ID, false), PairAct::Refuse);
+}
+
+#[test]
+fn a_half_pairing_is_completed_only_for_the_live_table() {
+    let ours = Rec::Is(pair(ID, Backend::Ddb));
+    // a crash between the two writes: the present copy names the live table, the other is absent, heads are empty
+    assert_eq!(pair_plan(ours, Rec::Absent, ID, true), PairAct::CompleteItem);
+    // the item alone is a table paired to ANOTHER S3 store as far as this store can tell: refused, never completed
+    assert_eq!(pair_plan(Rec::Absent, ours, ID, true), PairAct::Refuse);
+    // ... never over heads
+    assert_eq!(pair_plan(ours, Rec::Absent, ID, false), PairAct::Refuse);
+    // another table's sentinel (a restore) or another backend's is never completed
+    let other = Rec::Is(pair(ID + 1, Backend::Ddb));
+    let s3 = Rec::Is(pair(ID, Backend::S3));
+    for r in [other, s3, Rec::Unreadable] {
+        assert_eq!(pair_plan(Rec::Absent, r, ID, true), PairAct::Refuse);
+        assert_eq!(pair_plan(r, Rec::Absent, ID, true), PairAct::Refuse);
+    }
+    // both present (matching or not) or an unreadable partner: the check decides, this refuses
+    assert_eq!(pair_plan(ours, ours, ID, true), PairAct::Refuse);
+    assert_eq!(pair_plan(Rec::Unreadable, ours, ID, true), PairAct::Refuse);
 }
 
 #[test]

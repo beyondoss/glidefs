@@ -246,15 +246,43 @@ pub async fn open(
             url.set_path(&path);
             Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
         }
-        MetaStoreConfig::Dynamodb { table, pool, region } => {
-            let mut url = storage_url.clone();
-            let path = format!("{}/metastore", url.path().trim_end_matches('/'));
-            url.set_path(&path);
-            let s3 = Arc::new(objects::ObjectMetaStore::s3(&url, options.clone(), connect_timeout, request_timeout)?);
-            let store = dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)?;
+        MetaStoreConfig::Dynamodb { .. } => {
+            let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
             // The table's clauses and the pairing hold before anything is built on it: a restored or foreign table is refused here.
             store.connect(Duration::from_secs(1), Duration::from_secs(30)).await?;
             Ok(Arc::new(store))
         }
     }
+}
+
+/// The DynamoDB store, not yet checked: `open` connects it; `pair` pairs it.
+fn ddb_store(
+    cfg: &MetaStoreConfig,
+    storage_url: &url::Url,
+    options: Vec<(String, String)>,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+) -> anyhow::Result<dynamo::DdbMetaStore> {
+    let MetaStoreConfig::Dynamodb { table, pool, region } = cfg else {
+        anyhow::bail!("pairing is for `[metastore] backend = \"dynamodb\"`; this config uses S3 Standard, which has no pairing");
+    };
+    let mut url = storage_url.clone();
+    let path = format!("{}/metastore", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    let s3 = Arc::new(objects::ObjectMetaStore::s3(&url, options.clone(), connect_timeout, request_timeout)?);
+    dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)
+}
+
+/// `glidefs metastore pair`: the explicit, idempotent first pairing of the configured DynamoDB table with the storage URL's S3 metastore
+/// (DESIGN-v5.1 s10). Refuses a table already paired to another store, a non-empty head store and a non-DynamoDB config.
+pub async fn pair(
+    cfg: &MetaStoreConfig,
+    storage_url: &url::Url,
+    options: Vec<(String, String)>,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+) -> anyhow::Result<()> {
+    let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
+    store.pair().await?;
+    Ok(())
 }

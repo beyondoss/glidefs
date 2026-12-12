@@ -4,6 +4,7 @@ use std::path::PathBuf;
 pub mod bless;
 pub mod gc;
 pub mod handoff_cmd;
+pub mod metastore;
 pub mod profile;
 pub mod push;
 pub mod server;
@@ -134,6 +135,11 @@ pub enum Commands {
         #[arg(long)]
         abandon_bless: Option<String>,
     },
+    /// Metadata store operator acts.
+    Metastore {
+        #[command(subcommand)]
+        command: MetastoreCommand,
+    },
     /// Profile a blessed base's boot working set (off the bless critical path).
     ///
     /// Runs the base's entrypoint once inside an isolation sandbox over a
@@ -180,6 +186,20 @@ pub enum Commands {
         /// Cap on captured blocks.
         #[arg(long, default_value = "200000")]
         max_blocks: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MetastoreCommand {
+    /// Pair the configured DynamoDB table with this pool's S3 metastore (run once, before the first `glidefs run`).
+    ///
+    /// Writes the pairing sentinel to the table and to the storage URL's `metastore/store.pair`. Idempotent: a re-run on the same pair changes
+    /// nothing, and a re-run after a crash between the two writes completes the missing one. Refuses (non-zero, reason on stderr) a table or pool
+    /// already paired to something else, a pool whose head store is not empty, and a config that is not `backend = "dynamodb"`.
+    Pair {
+        /// Config file (storage URL, credentials and `[metastore]`)
+        #[arg(short, long)]
+        config: PathBuf,
     },
 }
 

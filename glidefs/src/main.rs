@@ -171,6 +171,9 @@ async fn async_main() -> Result<()> {
         } => {
             cli::push::run_push(manifest, image, s3_prefix, config, base_manifest).await?;
         }
+        cli::Commands::Metastore { command: cli::MetastoreCommand::Pair { config } } => {
+            cli::metastore::run_pair(config).await?;
+        }
         cli::Commands::Gc {
             config,
             dry_run,

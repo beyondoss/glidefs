@@ -6,7 +6,7 @@ use super::fault_store::{FaultStore, Faults};
 use super::mem_ddb::MemDdb;
 use super::suite::{SuiteCfg, conformance, stale_incarnation_is_refused};
 use bytes::Bytes;
-use glidefs::metastore::dynamo::DdbMetaStore;
+use glidefs::metastore::dynamo::{DdbApi, DdbMetaStore, PAIR_S3_KEY};
 use glidefs::metastore::objects::ObjectMetaStore;
 use glidefs::metastore::{Created, Failure, MetaStore};
 use object_store::path::Path;
@@ -20,6 +20,23 @@ fn s3() -> Arc<dyn MetaStore> {
 
 fn store(api: Arc<MemDdb>) -> Arc<DdbMetaStore> {
     Arc::new(DdbMetaStore::with_api(api, "t", "pool", s3()))
+}
+
+fn store_on(api: Arc<dyn DdbApi>, s3: Arc<dyn MetaStore>) -> Arc<DdbMetaStore> {
+    Arc::new(DdbMetaStore::with_api(api, "t", "pool", s3))
+}
+
+/// A transport that loses every PutItem while armed: the process dies between the two sentinel writes.
+struct CrashOnPut(Arc<MemDdb>, std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl DdbApi for CrashOnPut {
+    async fn call(&self, target: &str, body: serde_json::Value) -> Result<(u16, serde_json::Value), String> {
+        if target == "PutItem" && self.1.load(Relaxed) {
+            return Err("crash".into());
+        }
+        self.0.call(target, body).await
+    }
 }
 
 fn contract(api: Arc<MemDdb>) -> Arc<dyn ContractStore> {
@@ -177,4 +194,78 @@ async fn the_startup_probe_passes() {
     let api = Arc::new(MemDdb::clean(12));
     let st = store(api);
     glidefs::metastore::probe::run_once(st.as_ref(), ".probe").await.unwrap();
+}
+
+// ---- `glidefs metastore pair` (DESIGN-v5.1 s10: an explicit operator act; the S3 copy first, then the item) ----
+
+#[tokio::test]
+async fn a_fresh_pair_writes_both_sentinels_and_serves() {
+    let api = Arc::new(MemDdb::clean(21));
+    let s3 = s3();
+    let st = store_on(api.clone(), s3.clone());
+    assert!(st.check_pair().await.is_err(), "unpaired before the operator act");
+    st.pair().await.unwrap();
+    assert!(s3.get(PAIR_S3_KEY).await.unwrap().is_some());
+    assert_eq!(api.len(), 1, "the item sentinel");
+    store_on(api, s3).check_pair().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_repeated_pair_is_a_no_op() {
+    let api = Arc::new(MemDdb::clean(22));
+    let s3 = s3();
+    let st = store_on(api.clone(), s3.clone());
+    st.pair().await.unwrap();
+    let before = (s3.get(PAIR_S3_KEY).await.unwrap().unwrap(), api.len());
+    st.pair().await.unwrap();
+    store_on(api.clone(), s3.clone()).pair().await.unwrap();
+    let after = (s3.get(PAIR_S3_KEY).await.unwrap().unwrap(), api.len());
+    assert_eq!((before.0.value, before.0.etag, before.1), (after.0.value, after.0.etag, after.1), "E and both copies unchanged");
+}
+
+#[tokio::test]
+async fn a_pair_is_refused_for_a_table_or_store_paired_to_another() {
+    // table paired to store A: a second S3 store B is refused and stays unwritten (the item alone looks the same as another store's pairing)
+    let api = Arc::new(MemDdb::clean(23));
+    store_on(api.clone(), s3()).pair().await.unwrap();
+    let b = s3();
+    let e = store_on(api.clone(), b.clone()).pair().await.unwrap_err();
+    assert!(e.to_string().contains("first pairing refused"), "{e}");
+    assert!(b.get(PAIR_S3_KEY).await.unwrap().is_none(), "nothing written to the other store");
+
+    // store paired to table T1 (item present too): the table is restored under a new TableId, a re-run refuses and rewrites nothing
+    let api = Arc::new(MemDdb::clean(24));
+    let s3 = s3();
+    store_on(api.clone(), s3.clone()).pair().await.unwrap();
+    let kept = s3.get(PAIR_S3_KEY).await.unwrap().unwrap().value;
+    api.restore_same_name("22222222-2222-4222-8222-222222222222");
+    assert!(store_on(api.clone(), s3.clone()).pair().await.is_err());
+    assert_eq!(s3.get(PAIR_S3_KEY).await.unwrap().unwrap().value, kept);
+
+    // store paired to T1, a different table T2 with no item: the S3 sentinel names another table, so it is not completed
+    let t2 = Arc::new(MemDdb::clean(25));
+    t2.restore_same_name("33333333-3333-4333-8333-333333333333");
+    let e = store_on(t2.clone(), s3.clone()).pair().await.unwrap_err();
+    assert!(e.to_string().contains("first pairing refused"), "{e}");
+    assert_eq!(t2.len(), 0, "no item written for a table the store is not paired with");
+}
+
+#[tokio::test]
+async fn a_crash_between_the_two_sentinels_is_completed_by_a_re_run() {
+    let api = Arc::new(MemDdb::clean(26));
+    let s3 = s3();
+    let crash = Arc::new(CrashOnPut(api.clone(), std::sync::atomic::AtomicBool::new(true)));
+    // the S3 copy lands, the item write is lost: the pairing fails visibly and the check stays unpaired
+    assert!(store_on(crash.clone(), s3.clone()).pair().await.is_err());
+    let half = s3.get(PAIR_S3_KEY).await.unwrap().expect("the S3 copy was written first").value;
+    assert_eq!(api.len(), 0);
+    assert!(store_on(api.clone(), s3.clone()).check_pair().await.is_err());
+    // the re-run keeps the S3 copy's E, writes the item, and the pair holds
+    crash.1.store(false, Relaxed);
+    let st = store_on(api.clone(), s3.clone());
+    st.pair().await.unwrap();
+    assert_eq!(s3.get(PAIR_S3_KEY).await.unwrap().unwrap().value, half, "the same E");
+    st.check_pair().await.unwrap();
+    // and a further re-run changes nothing
+    st.pair().await.unwrap();
 }
