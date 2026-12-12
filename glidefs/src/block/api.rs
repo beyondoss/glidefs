@@ -4786,16 +4786,16 @@ mod tests {
         store.stall_live.store(true, std::sync::atomic::Ordering::SeqCst);
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
         {
-            let req = request(&router, Method::PUT, "/api/exports/vol1", Some(&from));
+            let mut req = Box::pin(request(&router, Method::PUT, "/api/exports/vol1", Some(&from)));
             let both = async {
                 store.live_stalled.notified().await;
                 store.def_saved.notified().await;
             };
             tokio::select! {
-                _ = req => panic!("the create answered while its Live PUT never does"),
+                _ = &mut req => panic!("the create answered while its Live PUT never does"),
                 _ = both => {}
             }
-            // `req` is dropped here: the client went away with the join in flight.
+            drop(req); // the client went away with the join in flight
         }
         store.stall_live.store(false, std::sync::atomic::Ordering::SeqCst); // the unwind's own head PUTs answer
         for _ in 0..500 {
