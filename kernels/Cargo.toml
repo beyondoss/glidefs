@@ -48,9 +48,11 @@ mut_purge_absent_creates_head = []
 # A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
 mut_fast_path_with_cut_hw = []
 # A purge of one incarnation admits another's head: `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
-mut_purge_ignores_inc = []
+mut_purge_plan_ignores_inc = []
 # The index is deleted by a cut_hw range, not by LIST: `the_index_is_deleted_by_list`.
 mut_ix_deleted_by_cut_hw_range = []
+# The image-index entry (keyed by name only) is deleted although it names another incarnation: `a_stalled_purge_does_not_delete_a_recreated_incarnations_image_entry`.
+mut_image_delete_ignores_inc = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
 # manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.

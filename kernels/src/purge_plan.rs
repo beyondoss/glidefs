@@ -5,8 +5,12 @@
 //! (`ReadHead`); [`step`] takes the reply ([`Obs`]) and returns the next plan and request:
 //!
 //! * Admission: no head, or a head of another incarnation, is `AlreadyGone` and writes nothing. A head already Purging (`tok == u128::MAX`,
-//!   the retry handle of a crashed purge) resumes at the incarnation tomb for any token (the claim was admitted, and it fenced every holder).
+//!   the retry handle of a crashed purge) resumes at the incarnation tomb for any token (D27: the claim was admitted and fenced every holder, so
+//!   `token >= stored` would refuse every retry, the claimed head's tok being MAX; every later write is conditioned on `(inc, ver)` or on an etag read
+//!   from an entry that names `inc`, so a stalled or redelivered purge of one incarnation touches nothing of a later one).
 //!   Otherwise the token must be at or above the head's (`Stale` writes nothing: the token catches up and the purge is admitted).
+//! * The image-index entry is keyed by name only, so a purge reads it (`ReadImage`) and deletes it only when it names this purge's inc, conditionally
+//!   on the version read (`DeleteImageIf`): a stalled purger cannot delete the entry of a re-created incarnation (D27 amended).
 //! * Fast path (`cut_hw == 0` and not indexed): one conditional delete of the head at the version read, no inc tomb.
 //! * Slow path, in order: claim CAS (Purging, tok MAX), PUT the incarnation tomb (create-only), LIST + delete `ix/{vol}/{inc}/`, LIST + delete
 //!   `so/{vol}/{inc}/`, delete the image entry when indexed, conditional delete of the head, LAST. The index entries are deleted by LIST, never
@@ -33,8 +37,8 @@
 //!   [`lemma_a_clean_run_completes`] (every phase advances on its ok reply: a ranking, no fairness beyond the store answering).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/purge_plan.rs`): `mut_head_deleted_first`,
-//! `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`, `mut_purge_ignores_inc`,
-//! `mut_ix_deleted_by_cut_hw_range`.
+//! `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`, `mut_purge_plan_ignores_inc`,
+//! `mut_ix_deleted_by_cut_hw_range`, `mut_image_delete_ignores_inc`.
 
 use vstd::prelude::*;
 
@@ -72,8 +76,10 @@ pub enum Phase {
     Ix,
     /// The LIST + delete of `so/{vol}/{inc}/` is out.
     So,
-    /// The image-index entry delete is out.
-    Img,
+    /// The read of the image-index entry is out.
+    ImgRead,
+    /// The conditional delete of the image-index entry is out.
+    ImgDel,
     /// The fast path's conditional head delete is out.
     DeleteFast,
     /// The slow path's conditional head delete is out.
@@ -92,6 +98,16 @@ pub struct Plan {
     pub indexed: bool,
     /// The head read's `cut_hw` (only a mutant reads it, to range-delete the index).
     pub hw: u64,
+    /// The version (etag) of the image-index entry read, the delete is conditioned on.
+    pub tag: u64,
+}
+
+/// The image-index entry as a read returned it: the incarnation it names for this volume (`None`: `image_entry_goes` says it is not this
+/// volume's), and its version. The entry is keyed by name only, so the incarnation is read from the entry, never assumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageEntry {
+    pub names: Option<u128>,
+    pub tag: u64,
 }
 
 /// The request the production performs next, and its reply is fed back as an [`Obs`].
@@ -109,8 +125,10 @@ pub enum Next {
     DeleteIxRange { inc: u128, hw: u64 },
     /// LIST `so/{vol}/{inc}/` and delete the owner markers. Reply `Ok` as above.
     DeleteSo { inc: u128 },
-    /// Delete the volume's own image-index entry (`image_entry_goes`). Reply `Ok` (absent is Ok).
-    DeleteImage { inc: u128 },
+    /// GET the volume's image-index entry. Reply `Obs::Image`.
+    ReadImage,
+    /// Delete the image-index entry if it is still the version `tag` (read as naming `inc`). Reply `Ok` or `Moved`.
+    DeleteImageIf { inc: u128, tag: u64 },
     /// Delete the head at `(inc, ver)` if it is that version. Reply `Ok` or `Moved`.
     DeleteHead { inc: u128, ver: u64 },
     /// The purge is complete.
@@ -126,6 +144,8 @@ pub enum Next {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Obs {
     Head(Option<HeadRead>),
+    /// The image-index entry read (none: absent).
+    Image(Option<ImageEntry>),
     /// The claim landed; the new head version.
     Applied(u64),
     /// The step's request succeeded.
@@ -137,7 +157,7 @@ pub enum Obs {
 }
 
 pub open spec fn start_spec(req: Req) -> Plan {
-    Plan { req, phase: Phase::Admit, ver: 0, indexed: false, hw: 0 }
+    Plan { req, phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0 }
 }
 
 pub fn start(req: Req) -> (r: (Plan, Next))
@@ -145,7 +165,7 @@ pub fn start(req: Req) -> (r: (Plan, Next))
         r.0 == start_spec(req),
         r.1 == Next::ReadHead,
 {
-    (Plan { req, phase: Phase::Admit, ver: 0, indexed: false, hw: 0 }, Next::ReadHead)
+    (Plan { req, phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0 }, Next::ReadHead)
 }
 
 pub open spec fn ended(p: Plan) -> Plan {
@@ -153,7 +173,7 @@ pub open spec fn ended(p: Plan) -> Plan {
 }
 
 pub open spec fn restarted(p: Plan) -> Plan {
-    Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, ..p }
+    Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0, ..p }
 }
 
 pub open spec fn fast_ok(h: HeadRead) -> bool {
@@ -167,7 +187,7 @@ pub open spec fn fast_ok(h: HeadRead) -> bool {
 /// Admission: the head read, against the request.
 pub open spec fn admit_spec(p: Plan, h: HeadRead) -> (Plan, Next) {
     let inc = p.req.inc;
-    if h.inc != inc && !cfg!(feature = "mut_purge_ignores_inc") {
+    if h.inc != inc && !cfg!(feature = "mut_purge_plan_ignores_inc") {
         (ended(p), Next::AlreadyGone)
     } else if h.tok == PURGING {
         (Plan { phase: Phase::Tomb, ver: h.ver, indexed: h.indexed, hw: h.cut_hw, ..p }, Next::PutIncTomb { inc })
@@ -177,6 +197,16 @@ pub open spec fn admit_spec(p: Plan, h: HeadRead) -> (Plan, Next) {
         (Plan { phase: Phase::DeleteFast, ver: h.ver, indexed: h.indexed, hw: h.cut_hw, ..p }, Next::DeleteHead { inc, ver: h.ver })
     } else {
         (Plan { phase: Phase::Claim, ver: h.ver, indexed: h.indexed, hw: h.cut_hw, ..p }, Next::Claim { inc, ver: h.ver })
+    }
+}
+
+/// The image entry is deleted only when it names this purge's incarnation (the entry is keyed by name, so a re-created incarnation's entry
+/// has the same key): `image_entry_goes` (it is this volume's) and the incarnation it names is `inc`.
+pub open spec fn image_is_ours(e: ImageEntry, inc: u128) -> bool {
+    if cfg!(feature = "mut_image_delete_ignores_inc") {
+        e.names is Some
+    } else {
+        e.names == Some(inc)
     }
 }
 
@@ -206,14 +236,31 @@ pub open spec fn step_spec(p: Plan, o: Obs) -> (Plan, Next) {
         },
         (Phase::Ix, Obs::Ok) => (Plan { phase: Phase::So, ..p }, Next::DeleteSo { inc }),
         (Phase::So, Obs::Ok) => if p.indexed {
-            (Plan { phase: Phase::Img, ..p }, Next::DeleteImage { inc })
+            (Plan { phase: Phase::ImgRead, ..p }, Next::ReadImage)
         } else {
             (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver })
         },
-        (Phase::Img, Obs::Ok) => (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver }),
+        (Phase::ImgRead, Obs::Image(None)) => (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver }),
+        (Phase::ImgRead, Obs::Image(Some(e))) => if image_is_ours(e, inc) {
+            (Plan { phase: Phase::ImgDel, tag: e.tag, ..p }, Next::DeleteImageIf { inc, tag: e.tag })
+        } else {
+            (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver })
+        },
+        (Phase::ImgDel, Obs::Ok) => (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver }),
+        (Phase::ImgDel, Obs::Moved) => (Plan { phase: Phase::ImgRead, ..p }, Next::ReadImage),
         (Phase::DeleteFast, Obs::Ok) | (Phase::DeleteSlow, Obs::Ok) => (ended(p), Next::Done),
         (Phase::DeleteFast, Obs::Moved) | (Phase::DeleteSlow, Obs::Moved) => (restarted(p), Next::ReadHead),
         _ => (restarted(p), Next::Failed),
+    }
+}
+
+fn image_is_ours_exec(e: ImageEntry, inc: u128) -> (r: bool)
+    ensures
+        r == image_is_ours(e, inc),
+{
+    match e.names {
+        Some(n) => if cfg!(feature = "mut_image_delete_ignores_inc") { true } else { n == inc },
+        None => false,
     }
 }
 
@@ -224,14 +271,14 @@ pub fn step(p: Plan, o: Obs) -> (r: (Plan, Next))
     let inc = p.req.inc;
     match (p.phase, o) {
         (Phase::Ended, _) => (p, Next::Failed),
-        (_, Obs::Err) => (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, ..p }, Next::Failed),
+        (_, Obs::Err) => (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0, ..p }, Next::Failed),
         (Phase::Admit, Obs::Head(None)) => if cfg!(feature = "mut_purge_absent_creates_head") {
             (Plan { phase: Phase::Claim, ver: 0, ..p }, Next::Claim { inc, ver: 0 })
         } else {
             (Plan { phase: Phase::Ended, ..p }, Next::AlreadyGone)
         },
         (Phase::Admit, Obs::Head(Some(h))) => {
-            if h.inc != inc && !cfg!(feature = "mut_purge_ignores_inc") {
+            if h.inc != inc && !cfg!(feature = "mut_purge_plan_ignores_inc") {
                 (Plan { phase: Phase::Ended, ..p }, Next::AlreadyGone)
             } else if h.tok == PURGING {
                 (Plan { phase: Phase::Tomb, ver: h.ver, indexed: h.indexed, hw: h.cut_hw, ..p }, Next::PutIncTomb { inc })
@@ -254,7 +301,7 @@ pub fn step(p: Plan, o: Obs) -> (r: (Plan, Next))
         } else {
             (Plan { phase: Phase::Tomb, ver: v, ..p }, Next::PutIncTomb { inc })
         },
-        (Phase::Claim, Obs::Moved) => (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, ..p }, Next::ReadHead),
+        (Phase::Claim, Obs::Moved) => (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0, ..p }, Next::ReadHead),
         (Phase::Tomb, Obs::Ok) => if cfg!(feature = "mut_ix_deleted_by_cut_hw_range") {
             (Plan { phase: Phase::Ix, ..p }, Next::DeleteIxRange { inc, hw: p.hw })
         } else {
@@ -262,22 +309,33 @@ pub fn step(p: Plan, o: Obs) -> (r: (Plan, Next))
         },
         (Phase::Ix, Obs::Ok) => (Plan { phase: Phase::So, ..p }, Next::DeleteSo { inc }),
         (Phase::So, Obs::Ok) => if p.indexed {
-            (Plan { phase: Phase::Img, ..p }, Next::DeleteImage { inc })
+            (Plan { phase: Phase::ImgRead, ..p }, Next::ReadImage)
         } else {
             (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver })
         },
-        (Phase::Img, Obs::Ok) => (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver }),
+        (Phase::ImgRead, Obs::Image(None)) => (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver }),
+        (Phase::ImgRead, Obs::Image(Some(e))) => if image_is_ours_exec(e, inc) {
+            (Plan { phase: Phase::ImgDel, tag: e.tag, ..p }, Next::DeleteImageIf { inc, tag: e.tag })
+        } else {
+            (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver })
+        },
+        (Phase::ImgDel, Obs::Ok) => (Plan { phase: Phase::DeleteSlow, ..p }, Next::DeleteHead { inc, ver: p.ver }),
+        (Phase::ImgDel, Obs::Moved) => (Plan { phase: Phase::ImgRead, ..p }, Next::ReadImage),
         (Phase::DeleteFast, Obs::Ok) | (Phase::DeleteSlow, Obs::Ok) => (Plan { phase: Phase::Ended, ..p }, Next::Done),
         (Phase::DeleteFast, Obs::Moved) | (Phase::DeleteSlow, Obs::Moved) => {
-            (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, ..p }, Next::ReadHead)
+            (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0, ..p }, Next::ReadHead)
         },
-        _ => (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, ..p }, Next::Failed),
+        _ => (Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0, ..p }, Next::Failed),
     }
 }
 
-// ---- The model ----
+// ---- The model: two purgers of one incarnation, then a re-created one ----
+//
+// Two plans purge incarnation `i1` (a stalled purge and its redelivery, any token, D27). After the head is gone the name is re-created as `i2`
+// and may be promoted, so a stalled plan resuming against `i2`'s objects is explored. The store holds the head (either incarnation's), `i1`'s
+// tomb, ix and so flags (inc-keyed objects: a request of `i1` can never name `i2`'s), the NAME-keyed image-index slot (one entry, `Img`, with
+// a version from a counter that only rises), and `i1`'s acked cut and snapshot.
 
-/// The head in the store (one incarnation at a time; another's is only a head of another `inc`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct H {
     pub inc: u128,
@@ -287,28 +345,45 @@ pub struct H {
     pub indexed: bool,
 }
 
+/// The image-index entry: keyed by name, it names the incarnation that promoted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Img {
+    pub inc: u128,
+    pub tag: u64,
+}
+
 pub struct Store {
     pub head: Option<H>,
-    /// The incarnation tomb of `req.inc` exists.
+    /// `i1`'s incarnation tomb, ix and so deletes.
     pub tomb: bool,
     pub ix_gone: bool,
     pub so_gone: bool,
-    pub img_gone: bool,
-    /// A W-cut commit was acked (a snapshot of `req.inc` may now be PUT).
+    pub image: Option<Img>,
+    /// The next entry version: only rises, so a version names one entry for ever.
+    pub ctr: u64,
+    /// A W-cut commit of `i1` was acked (a snapshot of `i1` may now be PUT).
     pub cut_acked: bool,
     pub snap_put: bool,
-    /// A W-promote was acked (an image entry may name the volume).
+    /// A W-promote of `i1` was acked.
     pub indexed_ever: bool,
 }
 
 pub struct World {
     pub store: Store,
-    pub plan: Plan,
-    pub next: Next,
+    pub a: Plan,
+    pub na: Next,
+    pub b: Plan,
+    pub nb: Next,
+    /// The re-created incarnation.
+    pub i2: u128,
 }
 
 pub open spec fn read_of(h: H) -> HeadRead {
     HeadRead { inc: h.inc, tok: h.tok, ver: h.ver, cut_hw: h.cut_hw, indexed: h.indexed }
+}
+
+pub open spec fn max_ver() -> u64 {
+    0xFFFF_FFFF_FFFF_FFFFu64
 }
 
 /// The store's reply to a request, and the store after it.
@@ -316,7 +391,7 @@ pub open spec fn apply(s: Store, n: Next) -> (Store, Obs) {
     match n {
         Next::ReadHead => (s, Obs::Head(match s.head { Some(h) => Some(read_of(h)), None => None })),
         Next::Claim { inc, ver } => match s.head {
-            Some(h) => if h.inc == inc && h.ver == ver && h.tok != PURGING && ver < 0xFFFF_FFFF_FFFF_FFFFu64 {
+            Some(h) => if h.inc == inc && h.ver == ver && h.tok != PURGING && ver < max_ver() {
                 (Store { head: Some(H { tok: PURGING, ver: (ver + 1) as u64, ..h }), ..s }, Obs::Applied((ver + 1) as u64))
             } else {
                 (s, Obs::Moved)
@@ -327,7 +402,20 @@ pub open spec fn apply(s: Store, n: Next) -> (Store, Obs) {
         Next::DeleteIx { inc } => (Store { ix_gone: true, ..s }, Obs::Ok),
         Next::DeleteIxRange { inc, hw } => (Store { ix_gone: true, ..s }, Obs::Ok),
         Next::DeleteSo { inc } => (Store { so_gone: true, ..s }, Obs::Ok),
-        Next::DeleteImage { inc } => (Store { img_gone: true, ..s }, Obs::Ok),
+        Next::ReadImage => (s, Obs::Image(match s.image {
+            Some(i) => Some(ImageEntry { names: Some(i.inc), tag: i.tag }),
+            None => None,
+        })),
+        // A conditional delete: it lands iff the entry is still the version read. The store cannot see the incarnation; the kernel's choice of
+        // `tag` (read from an entry naming `inc`) is what keeps another incarnation's entry out of reach.
+        Next::DeleteImageIf { inc, tag } => match s.image {
+            Some(i) => if i.tag == tag {
+                (Store { image: None, ..s }, Obs::Ok)
+            } else {
+                (s, Obs::Moved)
+            },
+            None => (s, Obs::Moved),
+        },
         Next::DeleteHead { inc, ver } => match s.head {
             Some(h) => if h.inc == inc && h.ver == ver {
                 (Store { head: None, ..s }, Obs::Ok)
@@ -344,45 +432,79 @@ pub open spec fn terminal(n: Next) -> bool {
     n is Done || n is AlreadyGone || n is Stale || n is Failed
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    A,
+    B,
+}
+
 pub enum Event {
-    /// The pending request is performed, and the reply fed to the plan.
-    Perform,
+    /// The plan's pending request is performed, and the reply fed to the plan.
+    Perform(Who),
     /// The pending request errors; it landed (the reply was lost) or not.
-    PerformErr { landed: bool },
+    PerformErr(Who, bool),
     /// The process dies: the plan is lost and restarts.
-    Crash,
-    /// A holder's commit on the head (a cut or not). Only a head that is not Purging takes one (the claim fences every holder).
-    Commit { cut: bool },
-    /// A promote's flag commit.
-    Promote,
+    Crash(Who),
+    /// A holder's commit on `i1`'s head (a cut or not). Only a head that is not Purging takes one.
+    Commit(bool),
+    /// A promote of `i1`: the head flag, and the name-keyed entry (only if the slot is empty: a held name refuses the promote).
+    Promote1,
+    /// The name is re-created as `i2` (only when no head exists).
+    Create2,
+    /// A promote of `i2` onto an empty slot.
+    Promote2,
     /// A snapshot PUT (only after an acked cut).
     PutSnapshot,
 }
 
+pub open spec fn plan_of(w: World, who: Who) -> (Plan, Next) {
+    match who {
+        Who::A => (w.a, w.na),
+        Who::B => (w.b, w.nb),
+    }
+}
+
+pub open spec fn with_plan(w: World, who: Who, s: Store, p: Plan, n: Next) -> World {
+    match who {
+        Who::A => World { store: s, a: p, na: n, ..w },
+        Who::B => World { store: s, b: p, nb: n, ..w },
+    }
+}
+
 pub open spec fn step_world(w: World, e: Event) -> World {
+    let s = w.store;
     match e {
-        Event::Perform => if terminal(w.next) {
-            w
-        } else {
-            let (s2, o) = apply(w.store, w.next);
-            let (p2, n2) = step_spec(w.plan, o);
-            World { store: s2, plan: p2, next: n2 }
+        Event::Perform(who) => {
+            let (p, n) = plan_of(w, who);
+            if terminal(n) {
+                w
+            } else {
+                let (s2, o) = apply(s, n);
+                let (p2, n2) = step_spec(p, o);
+                with_plan(w, who, s2, p2, n2)
+            }
         },
-        Event::PerformErr { landed } => if terminal(w.next) {
-            w
-        } else {
-            let s2 = if landed { apply(w.store, w.next).0 } else { w.store };
-            let (p2, n2) = step_spec(w.plan, Obs::Err);
-            World { store: s2, plan: p2, next: n2 }
+        Event::PerformErr(who, landed) => {
+            let (p, n) = plan_of(w, who);
+            if terminal(n) {
+                w
+            } else {
+                let s2 = if landed { apply(s, n).0 } else { s };
+                let (p2, n2) = step_spec(p, Obs::Err);
+                with_plan(w, who, s2, p2, n2)
+            }
         },
-        Event::Crash => World { plan: start_spec(w.plan.req), next: Next::ReadHead, ..w },
-        Event::Commit { cut } => match w.store.head {
-            Some(h) => if h.tok != PURGING && h.inc == w.plan.req.inc && h.ver < 0xFFFF_FFFF_FFFF_FFFFu64 {
+        Event::Crash(who) => {
+            let (p, n) = plan_of(w, who);
+            with_plan(w, who, s, start_spec(p.req), Next::ReadHead)
+        },
+        Event::Commit(cut) => match s.head {
+            Some(h) => if h.tok != PURGING && h.inc == w.a.req.inc && h.ver < max_ver() {
                 World {
                     store: Store {
                         head: Some(H { ver: (h.ver + 1) as u64, cut_hw: if cut && h.cut_hw == 0 { 1 } else { h.cut_hw }, ..h }),
-                        cut_acked: w.store.cut_acked || cut,
-                        ..w.store
+                        cut_acked: s.cut_acked || cut,
+                        ..s
                     },
                     ..w
                 }
@@ -391,10 +513,16 @@ pub open spec fn step_world(w: World, e: Event) -> World {
             },
             None => w,
         },
-        Event::Promote => match w.store.head {
-            Some(h) => if h.tok != PURGING && h.inc == w.plan.req.inc && h.ver < 0xFFFF_FFFF_FFFF_FFFFu64 {
+        Event::Promote1 => match s.head {
+            Some(h) => if h.tok != PURGING && h.inc == w.a.req.inc && h.ver < max_ver() && s.image is None && s.ctr < max_ver() {
                 World {
-                    store: Store { head: Some(H { ver: (h.ver + 1) as u64, indexed: true, ..h }), indexed_ever: true, ..w.store },
+                    store: Store {
+                        head: Some(H { ver: (h.ver + 1) as u64, indexed: true, ..h }),
+                        image: Some(Img { inc: h.inc, tag: s.ctr }),
+                        ctr: (s.ctr + 1) as u64,
+                        indexed_ever: true,
+                        ..s
+                    },
                     ..w
                 }
             } else {
@@ -402,8 +530,28 @@ pub open spec fn step_world(w: World, e: Event) -> World {
             },
             None => w,
         },
-        Event::PutSnapshot => if w.store.cut_acked {
-            World { store: Store { snap_put: true, ..w.store }, ..w }
+        Event::Create2 => match s.head {
+            None => World { store: Store { head: Some(H { inc: w.i2, tok: 0, ver: 1, cut_hw: 0, indexed: false }), ..s }, ..w },
+            Some(h) => w,
+        },
+        Event::Promote2 => match s.head {
+            Some(h) => if h.inc == w.i2 && s.image is None && s.ctr < max_ver() && h.ver < max_ver() {
+                World {
+                    store: Store {
+                        head: Some(H { ver: (h.ver + 1) as u64, indexed: true, ..h }),
+                        image: Some(Img { inc: w.i2, tag: s.ctr }),
+                        ctr: (s.ctr + 1) as u64,
+                        ..s
+                    },
+                    ..w
+                }
+            } else {
+                w
+            },
+            None => w,
+        },
+        Event::PutSnapshot => if s.cut_acked {
+            World { store: Store { snap_put: true, ..s }, ..w }
         } else {
             w
         },
@@ -419,52 +567,75 @@ pub open spec fn pending_matches(p: Plan, n: Next) -> bool {
         Phase::Tomb => n == Next::PutIncTomb { inc },
         Phase::Ix => n == Next::DeleteIx { inc },
         Phase::So => n == Next::DeleteSo { inc },
-        Phase::Img => n == Next::DeleteImage { inc },
+        Phase::ImgRead => n == Next::ReadImage,
+        Phase::ImgDel => n == Next::DeleteImageIf { inc, tag: p.tag },
         Phase::DeleteFast | Phase::DeleteSlow => n == Next::DeleteHead { inc, ver: p.ver },
         Phase::Ended => terminal(n),
     }
 }
 
-pub open spec fn purging_at(s: Store, p: Plan) -> bool {
-    s.head is Some && s.head->0.inc == p.req.inc && s.head->0.tok == PURGING && s.head->0.ver == p.ver && s.head->0.indexed == p.indexed
+pub open spec fn image_is(s: Store, inc: u128) -> bool {
+    s.image is Some && s.image->0.inc == inc
+}
+
+/// `i1`'s head is gone: absent, or the name was re-created.
+pub open spec fn gone(s: Store, i1: u128) -> bool {
+    s.head is None || s.head->0.inc != i1
+}
+
+/// What a plan's phase means about the store. Every clause survives another plan's step and a re-create (flags only turn on, a Purging head only
+/// leaves, versions and entry tags only rise).
+pub open spec fn plan_inv(s: Store, p: Plan, n: Next) -> bool {
+    let i1 = p.req.inc;
+    &&& pending_matches(p, n)
+    &&& (p.phase == Phase::Ix || p.phase == Phase::So || p.phase == Phase::ImgRead || p.phase == Phase::ImgDel || p.phase == Phase::DeleteSlow)
+        ==> s.tomb
+    &&& (p.phase == Phase::So || p.phase == Phase::ImgRead || p.phase == Phase::ImgDel || p.phase == Phase::DeleteSlow) ==> s.ix_gone
+    &&& (p.phase == Phase::ImgRead || p.phase == Phase::ImgDel || p.phase == Phase::DeleteSlow) ==> s.so_gone
+    // The claim stands: an i1 head, if there is one, is Purging.
+    &&& (p.phase == Phase::Tomb || p.phase == Phase::Ix || p.phase == Phase::So || p.phase == Phase::ImgRead || p.phase == Phase::ImgDel
+        || p.phase == Phase::DeleteSlow) ==> (s.head is Some && s.head->0.inc == i1 ==> s.head->0.tok == PURGING)
+    &&& (p.phase == Phase::Tomb || p.phase == Phase::Ix || p.phase == Phase::So || p.phase == Phase::ImgRead || p.phase == Phase::ImgDel
+        || p.phase == Phase::DeleteSlow) ==> (s.indexed_ever <==> p.indexed)
+    &&& (p.phase == Phase::ImgRead || p.phase == Phase::ImgDel) ==> p.indexed
+    // The entry's version read names i1: the version names one entry for ever, so a delete at it cannot reach another incarnation's.
+    &&& p.phase == Phase::ImgDel ==> p.tag < s.ctr && (s.image is Some && s.image->0.tag == p.tag ==> s.image->0.inc == i1)
+    &&& p.phase == Phase::DeleteSlow ==> (p.indexed ==> !image_is(s, i1))
+    &&& p.phase == Phase::Claim ==> (s.head is Some && s.head->0.inc == i1 ==> s.head->0.ver >= p.ver && (s.head->0.ver == p.ver
+        ==> s.head->0.tok != PURGING && s.head->0.indexed == p.indexed))
+    &&& p.phase == Phase::DeleteFast ==> (s.head is Some && s.head->0.inc == i1 ==> s.head->0.ver >= p.ver && (s.head->0.ver == p.ver
+        ==> s.head->0.cut_hw == 0 && !s.head->0.indexed && s.head->0.tok != PURGING))
+    &&& n is Done ==> gone(s, i1)
 }
 
 pub open spec fn inv(w: World) -> bool {
     let s = w.store;
-    let p = w.plan;
-    &&& pending_matches(p, w.next)
-    // A head of this purge's incarnation, if any.
-    &&& s.head is Some ==> s.head->0.inc == p.req.inc
-    // An acked cut means the head carries cut_hw >= 1; a promote means indexed.
-    &&& s.head is Some ==> (s.cut_acked <==> s.head->0.cut_hw >= 1)
-    &&& s.head is Some ==> (s.indexed_ever <==> s.head->0.indexed)
-    &&& w.next is Done ==> s.head is None
+    let i1 = w.a.req.inc;
+    &&& w.b.req.inc == i1
+    &&& w.i2 != i1
+    &&& plan_inv(s, w.a, w.na)
+    &&& plan_inv(s, w.b, w.nb)
+    &&& s.head is Some ==> s.head->0.inc == i1 || s.head->0.inc == w.i2
+    &&& s.head is Some && s.head->0.inc == i1 ==> (s.cut_acked <==> s.head->0.cut_hw >= 1) && (s.indexed_ever <==> s.head->0.indexed)
     &&& s.snap_put ==> s.cut_acked
-    // A head that is gone: a deleted volume that was cut or promoted had every item removed, tomb first.
-    &&& s.head is None && (s.cut_acked || s.indexed_ever) ==> s.tomb && s.ix_gone && s.so_gone && (s.indexed_ever ==> s.img_gone)
-    // What each phase has already done in the store.
-    &&& (p.phase == Phase::Tomb || p.phase == Phase::Ix || p.phase == Phase::So || p.phase == Phase::Img || p.phase == Phase::DeleteSlow)
-        ==> purging_at(s, p)
-    &&& (p.phase == Phase::Ix || p.phase == Phase::So || p.phase == Phase::Img || p.phase == Phase::DeleteSlow) ==> s.tomb
-    &&& (p.phase == Phase::So || p.phase == Phase::Img || p.phase == Phase::DeleteSlow) ==> s.ix_gone
-    &&& (p.phase == Phase::Img || p.phase == Phase::DeleteSlow) ==> s.so_gone
-    &&& p.phase == Phase::Img ==> p.indexed
-    &&& p.phase == Phase::DeleteSlow ==> (p.indexed ==> s.img_gone)
-    // The claim waits on a head at least as new as the version read, which is not Purging at that version.
-    &&& p.phase == Phase::Claim ==> s.head is Some && s.head->0.ver >= p.ver && (s.head->0.ver == p.ver ==> s.head->0.tok != PURGING
-        && s.head->0.indexed == p.indexed)
-    // The fast delete waits on a head at least as new as the read; at that version it is uncut and unindexed.
-    &&& p.phase == Phase::DeleteFast ==> s.head is Some && s.head->0.ver >= p.ver && (s.head->0.ver == p.ver ==> s.head->0.cut_hw == 0
-        && !s.head->0.indexed && s.head->0.tok != PURGING)
+    // The entries: a version below the counter, naming i1 or i2; i1's only after its promote; i2's only while i2's head stands.
+    &&& s.image is Some ==> s.image->0.tag < s.ctr && (s.image->0.inc == i1 || s.image->0.inc == w.i2)
+    &&& image_is(s, i1) ==> s.indexed_ever
+    &&& image_is(s, w.i2) ==> s.head is Some && s.head->0.inc == w.i2
+    // i1's head is gone: a volume that was cut or promoted had every item removed, tomb first.
+    &&& gone(s, i1) && (s.cut_acked || s.indexed_ever) ==> s.tomb && s.ix_gone && s.so_gone && !image_is(s, i1)
 }
 
 pub open spec fn initial(w: World) -> bool {
-    &&& w.store.head is None || (w.store.head->0.inc == w.plan.req.inc && w.store.head->0.tok != PURGING && (w.store.cut_acked
-        <==> w.store.head->0.cut_hw >= 1) && (w.store.indexed_ever <==> w.store.head->0.indexed))
-    &&& !w.store.tomb && !w.store.ix_gone && !w.store.so_gone && !w.store.img_gone
-    &&& !w.store.cut_acked && !w.store.snap_put && !w.store.indexed_ever
-    &&& w.plan == start_spec(w.plan.req)
-    &&& w.next == Next::ReadHead
+    let s = w.store;
+    let i1 = w.a.req.inc;
+    &&& w.b.req.inc == i1
+    &&& w.i2 != i1
+    &&& s.head is None || (s.head->0.inc == i1 && s.head->0.tok != PURGING && (s.cut_acked <==> s.head->0.cut_hw >= 1) && (s.indexed_ever
+        <==> s.head->0.indexed))
+    &&& !s.tomb && !s.ix_gone && !s.so_gone && s.image is None && s.ctr == 0
+    &&& !s.cut_acked && !s.snap_put && !s.indexed_ever
+    &&& w.a == start_spec(w.a.req) && w.na == Next::ReadHead && w.b == start_spec(w.b.req) && w.nb == Next::ReadHead
 }
 
 pub proof fn lemma_the_start_is_in_the_invariant(w: World)
@@ -475,11 +646,44 @@ pub proof fn lemma_the_start_is_in_the_invariant(w: World)
 {
 }
 
-pub proof fn lemma_crash_keeps_the_invariant(w: World)
+pub proof fn lemma_perform_keeps_the_invariant(w: World, who: Who)
     requires
         inv(w),
     ensures
-        inv(step_world(w, Event::Crash)),
+        inv(step_world(w, Event::Perform(who))),
+{
+    let (p, n) = plan_of(w, who);
+    if !terminal(n) {
+        let (s2, o) = apply(w.store, n);
+        let (p2, n2) = step_spec(p, o);
+        match p.phase {
+            Phase::Admit => {},
+            Phase::Claim => {},
+            Phase::Tomb => {},
+            Phase::Ix => {},
+            Phase::So => {},
+            Phase::ImgRead => {},
+            Phase::ImgDel => {},
+            Phase::DeleteFast => {},
+            Phase::DeleteSlow => {},
+            Phase::Ended => {},
+        }
+    }
+}
+
+pub proof fn lemma_perform_err_keeps_the_invariant(w: World, who: Who, landed: bool)
+    requires
+        inv(w),
+    ensures
+        inv(step_world(w, Event::PerformErr(who, landed))),
+{
+}
+
+pub proof fn lemma_crash_keeps_the_invariant(w: World, who: Who)
+    requires
+        inv(w),
+    ensures
+        inv(step_world(w, Event::Crash(who))),
 {
 }
 
@@ -487,15 +691,31 @@ pub proof fn lemma_commit_keeps_the_invariant(w: World, cut: bool)
     requires
         inv(w),
     ensures
-        inv(step_world(w, Event::Commit { cut })),
+        inv(step_world(w, Event::Commit(cut))),
 {
 }
 
-pub proof fn lemma_promote_keeps_the_invariant(w: World)
+pub proof fn lemma_promote1_keeps_the_invariant(w: World)
     requires
         inv(w),
     ensures
-        inv(step_world(w, Event::Promote)),
+        inv(step_world(w, Event::Promote1)),
+{
+}
+
+pub proof fn lemma_create2_keeps_the_invariant(w: World)
+    requires
+        inv(w),
+    ensures
+        inv(step_world(w, Event::Create2)),
+{
+}
+
+pub proof fn lemma_promote2_keeps_the_invariant(w: World)
+    requires
+        inv(w),
+    ensures
+        inv(step_world(w, Event::Promote2)),
 {
 }
 
@@ -507,40 +727,6 @@ pub proof fn lemma_put_snapshot_keeps_the_invariant(w: World)
 {
 }
 
-pub proof fn lemma_perform_err_keeps_the_invariant(w: World, landed: bool)
-    requires
-        inv(w),
-    ensures
-        inv(step_world(w, Event::PerformErr { landed })),
-{
-}
-
-pub proof fn lemma_perform_keeps_the_invariant(w: World)
-    requires
-        inv(w),
-    ensures
-        inv(step_world(w, Event::Perform)),
-{
-    if !terminal(w.next) {
-        let (s2, o) = apply(w.store, w.next);
-        let (p2, n2) = step_spec(w.plan, o);
-        match w.plan.phase {
-            Phase::Admit => {
-                assert(w.next == Next::ReadHead);
-                assert(s2 == w.store);
-            },
-            Phase::Claim => {},
-            Phase::Tomb => {},
-            Phase::Ix => {},
-            Phase::So => {},
-            Phase::Img => {},
-            Phase::DeleteFast => {},
-            Phase::DeleteSlow => {},
-            Phase::Ended => {},
-        }
-    }
-}
-
 pub proof fn lemma_every_event_keeps_the_invariant(w: World, e: Event)
     requires
         inv(w),
@@ -548,35 +734,39 @@ pub proof fn lemma_every_event_keeps_the_invariant(w: World, e: Event)
         inv(step_world(w, e)),
 {
     match e {
-        Event::Perform => lemma_perform_keeps_the_invariant(w),
-        Event::PerformErr { landed } => lemma_perform_err_keeps_the_invariant(w, landed),
-        Event::Crash => lemma_crash_keeps_the_invariant(w),
-        Event::Commit { cut } => lemma_commit_keeps_the_invariant(w, cut),
-        Event::Promote => lemma_promote_keeps_the_invariant(w),
+        Event::Perform(who) => lemma_perform_keeps_the_invariant(w, who),
+        Event::PerformErr(who, landed) => lemma_perform_err_keeps_the_invariant(w, who, landed),
+        Event::Crash(who) => lemma_crash_keeps_the_invariant(w, who),
+        Event::Commit(cut) => lemma_commit_keeps_the_invariant(w, cut),
+        Event::Promote1 => lemma_promote1_keeps_the_invariant(w),
+        Event::Create2 => lemma_create2_keeps_the_invariant(w),
+        Event::Promote2 => lemma_promote2_keeps_the_invariant(w),
         Event::PutSnapshot => lemma_put_snapshot_keeps_the_invariant(w),
     }
 }
 
 // ---- Theorems ----
 
-/// F4, CE-3a: the slow head delete is requested only from the phase after the tomb PUT, the ix and so deletes (and the image entry when
+/// F4, CE-3a: the slow head delete is requested only from the phase after the tomb PUT and the ix and so deletes (and the image entry when
 /// indexed). The head is deleted last, and the tomb precedes it.
 pub proof fn thm_the_inc_tomb_precedes_the_head_delete(p: Plan, o: Obs)
     ensures
         ({
             let r = step_spec(p, o);
-            r.1 is DeleteHead && r.0.phase == Phase::DeleteSlow ==> (p.phase == Phase::So && !p.indexed) || p.phase == Phase::Img
+            r.1 is DeleteHead && r.0.phase == Phase::DeleteSlow ==> (p.phase == Phase::So && !p.indexed) || p.phase == Phase::ImgRead
+                || p.phase == Phase::ImgDel
         }),
 {
 }
 
-/// The same over the store: a slow head delete is pending only with the tomb PUT, the ix and so deletes done and the head Purging.
-pub proof fn thm_a_slow_head_delete_waits_on_every_item(w: World)
+/// The same over the store, with a second purger and a re-create in play: a slow head delete is pending only with the tomb PUT, the ix and so
+/// deletes done and, for an indexed volume, no entry of this incarnation left in the name-keyed slot.
+pub proof fn thm_a_slow_head_delete_waits_on_every_item(w: World, who: Who)
     requires
         inv(w),
-        w.plan.phase == Phase::DeleteSlow,
+        plan_of(w, who).0.phase == Phase::DeleteSlow,
     ensures
-        w.store.tomb && w.store.ix_gone && w.store.so_gone && purging_at(w.store, w.plan) && (w.plan.indexed ==> w.store.img_gone),
+        w.store.tomb && w.store.ix_gone && w.store.so_gone && (plan_of(w, who).0.indexed ==> !image_is(w.store, w.a.req.inc)),
 {
 }
 
@@ -585,29 +775,61 @@ pub proof fn thm_a_slow_head_delete_waits_on_every_item(w: World)
 pub proof fn thm_fast_purge_leaves_no_snapshot(w: World)
     requires
         inv(w),
-        w.store.head is None,
+        gone(w.store, w.a.req.inc),
         !w.store.tomb,
     ensures
         !w.store.cut_acked && !w.store.indexed_ever && !w.store.snap_put,
 {
 }
 
-/// A purge reports Done only with the head deleted, and a deleted head of a volume that was cut or promoted has its tomb, ix and so entries (and
-/// its image entry) removed.
-pub proof fn thm_done_means_every_item_was_removed(w: World)
+/// A purge reports Done only with the head gone, and a gone head of a volume that was cut or promoted has its tomb, ix and so entries removed
+/// and no image entry of its incarnation left.
+pub proof fn thm_done_means_every_item_was_removed(w: World, who: Who)
     requires
         inv(w),
-        w.next is Done,
+        plan_of(w, who).1 is Done,
     ensures
-        w.store.head is None,
-        w.store.cut_acked || w.store.indexed_ever ==> w.store.tomb && w.store.ix_gone && w.store.so_gone && (w.store.indexed_ever
-            ==> w.store.img_gone),
+        gone(w.store, w.a.req.inc),
+        w.store.cut_acked || w.store.indexed_ever ==> w.store.tomb && w.store.ix_gone && w.store.so_gone && !image_is(w.store, w.a.req.inc),
 {
 }
 
-/// CE-G: a head of another incarnation (or none) is `AlreadyGone` and the purge writes nothing; and no request changes a head of another
-/// incarnation.
-pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(p: Plan, h: HeadRead, s: Store, inc: u128, ver: u64, hw: u64)
+pub open spec fn plan_event(e: Event) -> bool {
+    e is Perform || e is PerformErr || e is Crash
+}
+
+/// CE-G and the amended D27: whatever a purge of `i1` does (a stalled plan resuming after another finished and the name was re-created and
+/// promoted as `i2`), the re-created incarnation's head and its name-keyed image entry are unchanged. The conditional delete cannot reach the
+/// entry because the kernel only issues it with the version of an entry that names `i1`.
+pub proof fn thm_a_stalled_purge_cannot_touch_the_next_incarnation(w: World, e: Event)
+    requires
+        inv(w),
+        plan_event(e),
+    ensures
+        ({
+            let n = step_world(w, e);
+            &&& (w.store.head is Some && w.store.head->0.inc == w.i2 ==> n.store.head == w.store.head)
+            &&& (image_is(w.store, w.i2) ==> n.store.image == w.store.image)
+        }),
+{
+    match e {
+        Event::Perform(who) => {
+            let (p, nx) = plan_of(w, who);
+            if !terminal(nx) {
+                match p.phase {
+                    Phase::ImgDel => {},
+                    _ => {},
+                }
+            }
+        },
+        Event::PerformErr(who, landed) => {},
+        Event::Crash(who) => {},
+        _ => {},
+    }
+}
+
+/// An admission for another incarnation (or none) is `AlreadyGone` and writes nothing.
+pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(p: Plan, h: HeadRead, s: Store, inc: u128, ver: u64)
     requires
         p.phase == Phase::Admit,
         h.inc != p.req.inc,
@@ -617,10 +839,6 @@ pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(p: Plan, h: Head
             s,
             Next::DeleteHead { inc, ver },
         ).0.head == s.head,
-        apply(s, Next::PutIncTomb { inc }).0.head == s.head && apply(s, Next::DeleteIx { inc }).0.head == s.head && apply(
-            s,
-            Next::DeleteSo { inc },
-        ).0.head == s.head && apply(s, Next::DeleteImage { inc }).0.head == s.head,
 {
 }
 
@@ -637,32 +855,32 @@ pub proof fn thm_purge_of_absent_writes_nothing(p: Plan, s: Store)
 }
 
 /// A crashed purge resumes: a Purging head of the expected incarnation re-enters at the tomb PUT (every step after it is idempotent), whatever
-/// the token; and the invariant holds across a crash at every point.
-pub proof fn thm_purge_is_resumable(w: World, h: HeadRead)
+/// the token (D27); and the invariant holds across a crash of either purger at every point.
+pub proof fn thm_purge_is_resumable(w: World, who: Who, h: HeadRead)
     requires
         inv(w),
-        h.inc == w.plan.req.inc,
+        h.inc == w.a.req.inc,
         h.tok == PURGING,
     ensures
-        inv(step_world(w, Event::Crash)),
-        step_spec(start_spec(w.plan.req), Obs::Head(Some(h))).1 == (Next::PutIncTomb { inc: w.plan.req.inc }),
-        step_spec(start_spec(w.plan.req), Obs::Head(Some(h))).0.phase == Phase::Tomb,
+        inv(step_world(w, Event::Crash(who))),
+        step_spec(start_spec(w.a.req), Obs::Head(Some(h))).1 == (Next::PutIncTomb { inc: w.a.req.inc }),
+        step_spec(start_spec(w.a.req), Obs::Head(Some(h))).0.phase == Phase::Tomb,
 {
 }
 
-/// Kept: the claim stamps Purging (tok MAX), and no holder commits on a Purging head.
+/// Kept: the claim stamps Purging (tok MAX), and no holder commits or promotes on a Purging head.
 pub proof fn thm_no_attach_after_a_purge_claim(w: World, inc: u128, ver: u64, cut: bool)
     requires
         w.store.head is Some,
         w.store.head->0.inc == inc,
         w.store.head->0.ver == ver,
         w.store.head->0.tok != PURGING,
-        ver < 0xFFFF_FFFF_FFFF_FFFFu64,
+        ver < max_ver(),
     ensures
         ({
             let claimed = World { store: apply(w.store, Next::Claim { inc, ver }).0, ..w };
-            claimed.store.head is Some && claimed.store.head->0.tok == PURGING && step_world(claimed, Event::Commit { cut }) == claimed
-                && step_world(claimed, Event::Promote) == claimed
+            claimed.store.head is Some && claimed.store.head->0.tok == PURGING && step_world(claimed, Event::Commit(cut)) == claimed
+                && step_world(claimed, Event::Promote1) == claimed
         }),
 {
 }
@@ -683,9 +901,22 @@ pub proof fn thm_the_fast_path_is_only_for_an_uncut_head(p: Plan, h: HeadRead)
 {
 }
 
-// ---- Liveness partners ----
+/// The image entry is deleted only when it names this purge's incarnation.
+pub proof fn thm_the_image_delete_names_this_incarnation(p: Plan, e: ImageEntry)
+    requires
+        p.phase == Phase::ImgRead,
+    ensures
+        step_spec(p, Obs::Image(Some(e))).1 is DeleteImageIf ==> e.names == Some(p.req.inc),
+{
+}
 
-/// `Stale` is refused only below the head's token: once the token catches up the purge is admitted (fast or claim).
+// ---- Liveness partners (each refusal has its cure) ----
+//
+// Fairness axioms named, none proven: FA-holder-stopped (instd stops the volume's holder before it asks for the purge, so no commit moves the
+// head during the purge's read-to-CAS round trip), FA-supervisor-retry (a `Failed` attempt is retried), FA-placer (a `Stale` purge is
+// re-issued with the caught-up token), FA-store-answers (C9).
+
+/// `Stale` is refused only below the head's token: once the placer re-issues with the token caught up (FA-placer) the purge is admitted.
 pub proof fn lemma_a_stale_purge_is_admitted_once_its_token_catches_up(p: Plan, h: HeadRead)
     requires
         p.phase == Phase::Admit,
@@ -697,7 +928,8 @@ pub proof fn lemma_a_stale_purge_is_admitted_once_its_token_catches_up(p: Plan, 
 {
 }
 
-/// A refused CAS or conditional delete (the version moved) re-reads, and a re-read of the head decides again.
+/// A refused CAS or conditional delete (the version moved) re-reads, and a re-read of the head decides again; under FA-holder-stopped the head
+/// stops moving, so the re-read's decision lands.
 pub proof fn lemma_a_moved_version_re_reads(p: Plan)
     requires
         p.phase == Phase::Claim || p.phase == Phase::DeleteFast || p.phase == Phase::DeleteSlow,
@@ -707,7 +939,17 @@ pub proof fn lemma_a_moved_version_re_reads(p: Plan)
 {
 }
 
-/// A failed attempt ends loudly and the retry starts at admission, which resumes from the head.
+/// A moved image entry re-reads it (the entry changes only by a promote or a delete, finitely often under FA-holder-stopped).
+pub proof fn lemma_a_moved_image_re_reads(p: Plan)
+    requires
+        p.phase == Phase::ImgDel,
+    ensures
+        step_spec(p, Obs::Moved).1 == Next::ReadImage,
+        step_spec(p, Obs::Moved).0.phase == Phase::ImgRead,
+{
+}
+
+/// A failed attempt ends loudly and the retry (FA-supervisor-retry) starts at admission, which resumes from the head.
 pub proof fn lemma_a_failed_attempt_restarts_at_admission(p: Plan)
     requires
         p.phase != Phase::Ended,
@@ -719,32 +961,36 @@ pub proof fn lemma_a_failed_attempt_restarts_at_admission(p: Plan)
 
 pub open spec fn rank(ph: Phase) -> int {
     match ph {
-        Phase::Admit => 7,
-        Phase::Claim => 6,
-        Phase::Tomb => 5,
-        Phase::Ix => 4,
-        Phase::So => 3,
-        Phase::Img => 2,
+        Phase::Admit => 8,
+        Phase::Claim => 7,
+        Phase::Tomb => 6,
+        Phase::Ix => 5,
+        Phase::So => 4,
+        Phase::ImgRead => 3,
+        Phase::ImgDel => 2,
         Phase::DeleteFast | Phase::DeleteSlow => 1,
         Phase::Ended => 0,
     }
 }
 
-/// A clean run completes: every phase past admission advances on its ok reply, strictly lowering the rank to Ended (no fairness beyond the
-/// store answering).
+/// A clean run completes: with no interference every phase past admission advances on its ok reply, strictly lowering the rank to Ended.
 pub proof fn lemma_a_clean_run_completes(p: Plan, v: u64)
     requires
         p.phase != Phase::Admit,
         p.phase != Phase::Ended,
     ensures
         ({
-            let o = if p.phase == Phase::Claim { Obs::Applied(v) } else { Obs::Ok };
+            let o = if p.phase == Phase::Claim {
+                Obs::Applied(v)
+            } else if p.phase == Phase::ImgRead {
+                Obs::Image(None)
+            } else {
+                Obs::Ok
+            };
             rank(step_spec(p, o).0.phase) < rank(p.phase)
         }),
 {
 }
-
-// ---- The refusal's own re-read: a head read always decides ----
 
 /// Admission is total: every head read (or none) is decided, so a re-entered purge always moves.
 pub proof fn lemma_admission_is_total(p: Plan, h: Option<HeadRead>)

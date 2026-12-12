@@ -277,5 +277,6 @@ mut_head_deleted_first	y	kernels	-
 mut_head_deleted_before_inc_tomb	y	kernels	-
 mut_purge_absent_creates_head	y	kernels	-
 mut_fast_path_with_cut_hw	y	kernels	-
-mut_purge_ignores_inc	y	kernels	-
+mut_purge_plan_ignores_inc	y	kernels	-
 mut_ix_deleted_by_cut_hw_range	y	kernels	-
+mut_image_delete_ignores_inc	y	kernels	-

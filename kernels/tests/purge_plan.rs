@@ -1,7 +1,7 @@
 //! K8 (`purge_plan::start`, `step`): design v5.1 s8, F4. A step machine over a tiny store, driven by the real kernel. Red under
 //! `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`,
-//! `mut_purge_ignores_inc` and `mut_ix_deleted_by_cut_hw_range`.
-use glidefs_kernels::purge_plan::{HeadRead, Next, Obs, PURGING, Req, Plan, start, step};
+//! `mut_purge_plan_ignores_inc` and `mut_ix_deleted_by_cut_hw_range`.
+use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Req, Plan, start, step};
 
 const INC: u128 = 9;
 
@@ -11,7 +11,8 @@ struct Store {
     tomb: bool,
     ix: bool,
     so: bool,
-    img: bool,
+    /// The name-keyed image-index slot: the incarnation that promoted the entry, and its version.
+    image: Option<(u128, u64)>,
     log: Vec<Next>,
 }
 
@@ -39,16 +40,20 @@ impl Store {
                 self.so = true;
                 Obs::Ok
             }
-            Next::DeleteImage { .. } => {
-                self.img = true;
-                Obs::Ok
-            }
+            Next::ReadImage => Obs::Image(self.image.map(|(inc, tag)| ImageEntry { names: Some(inc), tag })),
+            Next::DeleteImageIf { tag, .. } => match self.image {
+                Some((_, t)) if t == tag => {
+                    self.image = None;
+                    Obs::Ok
+                }
+                _ => Obs::Moved,
+            },
             Next::DeleteHead { inc, ver } => match self.head {
                 Some(h) if h.inc == inc && h.ver == ver => {
                     // The slow head delete waits on every item; the fast one (an uncut, unindexed head) on none.
                     if h.cut_hw > 0 || h.indexed {
                         assert!(self.tomb, "the head was deleted before the incarnation tomb: {:?}", self.log);
-                        assert!(self.ix && self.so && (!h.indexed || self.img), "the head was deleted before every item: {:?}", self.log);
+                        assert!(self.ix && self.so && self.image.map_or(true, |(inc, _)| inc != INC), "the head was deleted before every item: {:?}", self.log);
                     }
                     self.head = None;
                     Obs::Ok
@@ -95,16 +100,16 @@ fn a_fast_purge_deletes_an_uncut_head_with_one_request_and_no_tomb() {
 fn a_cut_volume_takes_the_slow_path() {
     let mut s = Store { head: Some(head(5, 3, false)), ..Default::default() };
     assert_eq!(run(&mut s, req()), Next::Done);
-    assert!(s.head.is_none() && s.tomb && s.ix && s.so && !s.img);
-    let mut s = Store { head: Some(head(5, 0, true)), ..Default::default() };
+    assert!(s.head.is_none() && s.tomb && s.ix && s.so);
+    let mut s = Store { head: Some(head(5, 0, true)), image: Some((INC, 11)), ..Default::default() };
     assert_eq!(run(&mut s, req()), Next::Done);
-    assert!(s.tomb && s.img, "an indexed volume loses its image entry too");
+    assert!(s.tomb && s.image.is_none(), "an indexed volume loses its image entry too");
 }
 
 /// `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`: the order is claim, tomb, ix, so, (image), head last.
 #[test]
 fn a_slow_purge_deletes_the_head_last() {
-    let mut s = Store { head: Some(head(5, 3, true)), ..Default::default() };
+    let mut s = Store { head: Some(head(5, 3, true)), image: Some((INC, 11)), ..Default::default() };
     assert_eq!(run(&mut s, req()), Next::Done);
     let want = [
         Next::ReadHead,
@@ -112,7 +117,8 @@ fn a_slow_purge_deletes_the_head_last() {
         Next::PutIncTomb { inc: INC },
         Next::DeleteIx { inc: INC },
         Next::DeleteSo { inc: INC },
-        Next::DeleteImage { inc: INC },
+        Next::ReadImage,
+        Next::DeleteImageIf { inc: INC, tag: 11 },
         Next::DeleteHead { inc: INC, ver: 5 },
         Next::Done,
     ];
@@ -128,7 +134,7 @@ fn a_slow_purge_puts_the_inc_tomb_before_the_head_delete() {
     assert!(tomb < del);
 }
 
-/// `mut_purge_absent_creates_head`, `mut_purge_ignores_inc`: nothing is written for an absent head or another incarnation's.
+/// `mut_purge_absent_creates_head`, `mut_purge_plan_ignores_inc`: nothing is written for an absent head or another incarnation's.
 #[test]
 fn a_purge_of_an_absent_head_or_another_incarnation_writes_nothing() {
     let mut s = Store::default();
@@ -189,4 +195,29 @@ fn the_index_is_deleted_by_list() {
     run(&mut s, req());
     assert!(s.log.contains(&Next::DeleteIx { inc: INC }));
     assert!(!s.log.iter().any(|n| matches!(n, Next::DeleteIxRange { .. })));
+}
+
+/// `mut_image_delete_ignores_inc`: the image entry is keyed by name only. A purge of INC whose index entry now names a re-created incarnation
+/// leaves it alone: the purge reads the entry, sees another incarnation, and deletes nothing.
+#[test]
+fn a_stalled_purge_does_not_delete_a_recreated_incarnations_image_entry() {
+    let mut s = Store { head: Some(head(5, 0, true)), image: Some((INC + 1, 12)), ..Default::default() };
+    assert_eq!(run(&mut s, req()), Next::Done);
+    assert_eq!(s.image, Some((INC + 1, 12)), "the entry of the re-created incarnation stands: {:?}", s.log);
+    assert!(!s.log.iter().any(|n| matches!(n, Next::DeleteImageIf { .. })));
+}
+
+/// A conditional delete whose entry moved (a re-promote under a new version) re-reads rather than deleting the new entry.
+#[test]
+fn a_moved_image_entry_is_re_read_not_deleted() {
+    let (plan, _) = start(req());
+    let (plan, _) = step(plan, Obs::Head(Some(head(PURGING, 3, true))));
+    let (plan, _) = step(plan, Obs::Ok);
+    let (plan, _) = step(plan, Obs::Ok);
+    let (plan, next) = step(plan, Obs::Ok);
+    assert_eq!(next, Next::ReadImage);
+    let (plan, next) = step(plan, Obs::Image(Some(ImageEntry { names: Some(INC), tag: 3 })));
+    assert_eq!(next, Next::DeleteImageIf { inc: INC, tag: 3 });
+    let (_, next) = step(plan, Obs::Moved);
+    assert_eq!(next, Next::ReadImage);
 }
