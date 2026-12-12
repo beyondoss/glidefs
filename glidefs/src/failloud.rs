@@ -32,9 +32,11 @@ pub enum Leak {
     ProbeObject,
     /// A sandbox host mount (`HostMount`) could not be detached on drop: the mount stays until an operator unmounts it.
     HostMount,
+    /// A volume head commit that did not land while the head stood unmoved (a store outage): the commit is refused visibly and the flush retries.
+    HeadCommitLost,
 }
 
-const KINDS: [(Leak, &str); 7] = [
+const KINDS: [(Leak, &str); 8] = [
     (Leak::ScratchManifest, "scratch_manifest"),
     (Leak::PendingMarker, "pending_marker"),
     (Leak::OciMarker, "oci_marker"),
@@ -42,6 +44,7 @@ const KINDS: [(Leak, &str); 7] = [
     (Leak::PackIndexCache, "pack_index_cache"),
     (Leak::ProbeObject, "probe_object"),
     (Leak::HostMount, "host_mount"),
+    (Leak::HeadCommitLost, "head_commit_lost"),
 ];
 
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];

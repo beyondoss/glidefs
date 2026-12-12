@@ -457,10 +457,10 @@ impl WriteCache<Active> {
     /// Attach to the volume's head at the token this cache holds (`HeadRegister::attach`) and hold it ([`Self::set_head`]): a process (re)starting on
     /// an existing volume, or a successor taking over. A token below the stored one means a newer holder owns the volume: the cache latches
     /// fenced (reads still serve, every guest write is refused) and holds no head, so it commits nothing.
-    pub async fn attach_head(&self, heads: &crate::head::HeadRegister) -> Result<(), crate::head::Error> {
+    pub async fn attach_head(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), crate::head::Error> {
         let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
-        match heads.attach(&self.inner.export_name, held).await {
+        match heads.attach_on(&self.inner.export_name, held, read).await {
             Ok(handle) => {
                 self.set_head(Arc::new(handle)).await;
                 Ok(())
@@ -484,7 +484,7 @@ impl WriteCache<Active> {
         let blank = vm.read().serialize().expect("blank manifest serializes");
         match heads.create(&self.inner.export_name, held, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.expect("create the test head") {
             crate::head::Created::Created(handle) => self.set_head(Arc::new(handle)).await,
-            _ => self.attach_head(&heads).await.expect("attach the test head"),
+            _ => self.attach_head(&heads, None).await.expect("attach the test head"),
         }
     }
 

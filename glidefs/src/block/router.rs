@@ -2555,7 +2555,7 @@ impl ExportRouter {
                 Some(vm) => {
                     // The writer holds the head at the token its cache holds (V_own and V_a, s2.3). A token below the stored one is fenced: the
                     // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
-                    cache.attach_head(&heads).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                    cache.attach_head(&heads, stored.clone()).await.map_err(|e| RouterError::ContentStore(e.into()))?;
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -4561,7 +4561,17 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         // A base's packs are `chunks/` packs, never a volume's `p/` packs (layout v5.1 s1).
         cache.write_base_packs();
-        Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await
+        Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await?;
+        // A bless takes its token once and never renews it; the collector reclaims its markers once the token is `SCRATCH_MARKER_TTL_MS` old
+        // (`marker_reclaimable_at`). A bless that outlived that must not publish a base naming packs the collector may have deleted: it fails visibly.
+        let token = cache.held_token().0;
+        if glidefs_kernels::gc_liveness::scratch_marker_expired(token, crate::block::lease::now_ms()) {
+            return Err(RouterError::Manifest(format!(
+                "bless of '{name}' ran longer than {} ms: the collector may have reclaimed its markers, so it is not published; run it again",
+                glidefs_kernels::gc_liveness::SCRATCH_MARKER_TTL_MS
+            )));
+        }
+        Ok(())
     }
 
     /// Flush a cache to the store pass by pass until `ends` (a kernel: `detach::drained` for a detach, `export_lifecycle::bless_drained` for the
@@ -9596,6 +9606,78 @@ mod tests {
         async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
+    }
+
+    /// An object store whose head reads take a few milliseconds, so a task that holds something across a head read is overtaken by the others.
+    #[derive(Debug)]
+    struct SlowHeadReads {
+        inner: object_store::memory::InMemory,
+    }
+
+    impl std::fmt::Display for SlowHeadReads {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowHeadReads")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowHeadReads {
+        async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(&self, location: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            if location.as_ref().contains("/h/") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// The r200 hang (`w1-cutover` 1a953980): `purge_head` held the `purge_claims` guard across a head read, so under concurrent deletes every
+    /// runtime thread parked on the guard while its holder waited for a thread to be woken on: the API stopped, every thread idle. A purge that
+    /// holds a synchronous lock across an await deadlocks a runtime with fewer threads than purges; this runs 16 purges on 2 threads and must end.
+    /// The runtime is on its own thread so a hang fails the test (it cannot be timed out from inside the stuck runtime).
+    #[test]
+    fn concurrent_purges_of_head_less_names_do_not_deadlock_a_small_runtime() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async {
+                let temp = TempDir::new().unwrap();
+                let store = Arc::new(SlowHeadReads { inner: object_store::memory::InMemory::new() });
+                let router = Arc::new(create_test_router_on(&temp, store.clone()).await);
+                let cs = Arc::new(ContentStore::new(store, "test/exports/p"));
+                let tasks: Vec<_> = (0..16)
+                    .map(|i| {
+                        let (router, cs) = (Arc::clone(&router), Arc::clone(&cs));
+                        tokio::spawn(async move { router.purge_head(&cs, &format!("v{i}")).await })
+                    })
+                    .collect();
+                for t in tasks {
+                    t.await.unwrap().unwrap();
+                }
+            });
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(60)).expect("16 concurrent purges on 2 runtime threads deadlocked");
     }
 
     /// A write, then every manifest PUT fails: the detach is NOT reported (`DrainIncomplete`), and once the store recovers the same detach is

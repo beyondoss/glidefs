@@ -1631,11 +1631,13 @@ async fn markers_block(
     for (key, token) in content_store.list_markers(chunk_idx, pack_id).await? {
         let reclaimable = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
-                // A manifest that exists but does not parse is unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One
-                // read decides both. A base or layer name has no definition: absent manifest there
-                // means "not published yet", never "gone".
-                let (stamp, unparsed) = if volume.contains('/') {
-                    match content_store.get_manifest(&volume).await? {
+                // Where the holder's stamp is kept is the kernel's call (`stamp_source`): a volume's is its head, a base's its manifest object, and a
+                // bless scratch cache has neither (a base writer: no head, no scratch manifest). A record that exists but does not parse is
+                // unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One read
+                // decides both. A base has no definition: an absent manifest there means "not published yet", never "gone".
+                let holder = gc_liveness::holder_of(volume.as_bytes());
+                let (stamp, unparsed) = match gc_liveness::stamp_source(holder) {
+                    gc_liveness::StampSource::Manifest => match content_store.get_manifest(&volume).await? {
                         Some((data, _)) => match VolumeManifest::deserialize(&data) {
                             Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
                             Err(e) => {
@@ -1645,10 +1647,8 @@ async fn markers_block(
                             }
                         },
                         None => (None, false),
-                    }
-                } else {
-                    // A volume's holder record is its head (DESIGN-v5.1 s2): the token it holds.
-                    match content_store.heads()?.read(&volume).await {
+                    },
+                    gc_liveness::StampSource::Head => match content_store.heads()?.read(&volume).await {
                         Ok(Some(r)) => (Some(((r.head().tok >> 64) as u64, r.head().tok as u64)), false),
                         Ok(None) => (None, false),
                         // A head that does not decode is unreadable like an unparsable manifest: it blocks and the pass counts it.
@@ -1658,12 +1658,12 @@ async fn markers_block(
                         }
                         // A head that cannot be read now says nothing about the volume: the marker cannot be judged (the caller keeps the pack and counts it).
                         Err(e) => return Err(crate::block::content_store::ContentStoreError::from(e).into()),
-                    }
+                    },
+                    gc_liveness::StampSource::Nowhere => (None, false),
                 };
                 // What kind of holder this is is the kernel's call (`holder_of`): only a volume has a definition to read (any other kind is
                 // passed `Def::Found`, which the kernel ignores for it); a base and a bless scratch cache with no manifest have not
                 // published yet; an unknown shape blocks.
-                let holder = gc_liveness::holder_of(volume.as_bytes());
                 let definition = if unparsed || holder != Holder::Volume {
                     Def::Found
                 } else {
@@ -1682,7 +1682,7 @@ async fn markers_block(
                     stats.markers_unknown += 1;
                     warn!(volume, chunk_idx, pack_id, "marker kept: the volume's definition could not be read (not a 404)");
                 }
-                !unparsed && gc_liveness::marker_reclaimable(stamp, holder, definition, (generation, lease))
+                !unparsed && gc_liveness::marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())
             }
             None => false,
         };
@@ -3738,7 +3738,8 @@ mod tests {
         inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(25));
         // The bless dedups against the marked pack: its marker lands under the scratch's name.
         for scratch in ["bless-oci-img", "bless-erofs-img"] {
-            let (again, _) = cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner(scratch, 0)).await.unwrap();
+            // A live bless's token: taken now (a token is `now_ms << 16 | n`), so its bless may still publish.
+            let (again, _) = cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner(scratch, now_ms() << 16)).await.unwrap();
             assert_eq!(again, pack, "a dedup hit: the same pack");
         }
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 2);
@@ -3755,6 +3756,34 @@ mod tests {
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), "the base copied from the scratch names a pack that exists");
     }
 
+    /// A bless that crashed mid-scratch (its markers pending in a store that died with it, no manifest, no head) pins its pack until the collector
+    /// decides its bless is dead: its token (`now_ms << 16 | n`) is older than `SCRATCH_MARKER_TTL_MS` + `REAP_MARGIN_MS`. A younger one (a live
+    /// bless) keeps blocking. Red under `mut_scratch_reclaim_unexpired` (a live bless's marker is reclaimed) and `mut_scratch_marker_reclaimable`.
+    #[tokio::test]
+    async fn a_crashed_bless_scratch_marker_is_reclaimed_once_its_token_is_dead() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let (live, dead): (PackId, PackId) = (0x4a4a4a4a4a4a4a4a, 0x4b4b4b4b4b4b4b4b);
+        let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
+        let (g_live, l) = gc_liveness::scratch_token(((now_ms() - 60_000) << 16) | 1);
+        let (g_dead, _) = gc_liveness::scratch_token(((now_ms() - ttl - 60_000) << 16) | 1);
+        // Two blesses crashed: one a minute ago (it may be the live one), one past the TTL. The crash is the missing `end_scratch`.
+        let live_owner = crate::block::content_store::PublishOwner::new("bless-oci-live", g_live, l);
+        let dead_owner = crate::block::content_store::PublishOwner::new("bless-oci-dead", g_dead, l);
+        cs.stream_chunk_pack(0, live, one_block_pack(15), 4096, &live_owner).await.unwrap();
+        cs.stream_chunk_pack(0, dead, one_block_pack(16), 4096, &dead_owner).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let mut deleted = 0;
+        for _ in 0..3 {
+            deleted += reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap().packs_deleted();
+        }
+        assert_eq!(deleted, 1, "only the dead bless's pack is collected");
+        let packs = list_all_packs(&cs).await.unwrap();
+        assert!(packs.contains(&(0, live)), "a bless that may still publish keeps its pack");
+        assert!(!packs.contains(&(0, dead)), "a crashed bless's pack stops being pinned");
+        assert_eq!(cs.list_markers(0, live).await.unwrap().len(), 1);
+    }
+
     /// The scratch holder's own end releases its markers: a bless that failed after its uploads (a pack no manifest names, its marker pending in
     /// the bless's store) ends with `end_scratch`; the scratch's token (a bless's, never superseded) would otherwise pin the pack for ever
     /// (the collector counts it). The collector then deletes the pack. Red under
@@ -3764,7 +3793,7 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let scratch: PackId = 0x4141414141414141;
-        let (g, l) = gc_liveness::scratch_token(7);
+        let (g, l) = gc_liveness::scratch_token((now_ms() << 16) | 7);
         cs.stream_chunk_pack(0, scratch, one_block_pack(12), 4096, &crate::block::content_store::PublishOwner::new("bless-oci-img", g, l)).await.unwrap();
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();

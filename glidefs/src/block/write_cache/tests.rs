@@ -579,7 +579,7 @@ async fn test_a_restarted_writer_recovers_its_token_and_flushes() {
     let cache = cache.finish_recovery().await.unwrap();
     assert_eq!(cache.held_token(), (1, 0), "the restarted writer holds the token it held");
     let heads = content_store.heads().unwrap();
-    cache.attach_head(&heads).await.expect("a recovered writer re-attaches to its own head");
+    cache.attach_head(&heads, None).await.expect("a recovered writer re-attaches to its own head");
     let r = heads.read("test").await.unwrap().unwrap();
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&r.body.manifest).unwrap()));
     cache.write(8192, b"second").unwrap();
@@ -591,7 +591,7 @@ async fn test_a_restarted_writer_recovers_its_token_and_flushes() {
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert_eq!(cache.held_token(), (1, 0));
-    cache.attach_head(&heads).await.expect("a fenced attach latches, it is not an error");
+    cache.attach_head(&heads, None).await.expect("a fenced attach latches, it is not an error");
     let r = heads.read("test").await.unwrap().unwrap();
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&r.body.manifest).unwrap()));
     assert!(matches!(cache.write(16384, b"third"), Err(CacheError::Fenced { held: 1, .. })), "writes that can never commit are not acked");

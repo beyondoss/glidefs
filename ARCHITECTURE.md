@@ -723,8 +723,12 @@ conditional PUT and seeded from the clock, so tokens never repeat):
            and their marker blocks until the manifest carries a newer token. A scratch holds its bless's own token
            (`gc_liveness::scratch_token`: the `bless-lease/bases/{name}` counter), so two blesses of a name never share a marker key; its
            markers are released by its publish (the packs the manifest names), then by its own end (`ContentStore::end_scratch`,
-           `gc_liveness::scratch_end_releases`: whatever its store still holds, pending or owed), and after a crash by a later bless's
-           higher token or `glidefs gc --abandon-bless {base}`. The report counts what still blocks (`Markers held by an unpublished
+           `gc_liveness::scratch_end_releases`: whatever its store still holds, pending or owed), and after a crash by the collector once
+           the bless is dead (`gc_liveness::marker_reclaimable_at`: a scratch marker with no manifest is reclaimed when its token is
+           `SCRATCH_MARKER_TTL_MS` (24 h) + `REAP_MARGIN_MS` old; a bless holds no head and publishes no scratch manifest, and its token is
+           never renewed, so `drain_for_bless` refuses to publish a base past the TTL: an axiom, not a proof, that no bless publishes after it)
+           or by `glidefs gc --abandon-bless {base}`. A holder's stamp is read where it is kept (`gc_liveness::stamp_source`: a volume's head,
+           a base's manifest, none for a scratch). The report counts what still blocks (`Markers held by an unpublished
            base or scratch`, `Markers with an unknown holder name`). Any other name shape is Unknown and blocks. The definition is tri-state (gc_liveness::Def: Found | Absent | Unknown): only a 404 is Absent, any other HEAD
            error (503, timeout, reset) is Unknown, never reclaims, and is counted (`Markers blocked unknown` in the GC report)
   Scan 2   snapshots, then manifests again, after the claim and the marker listing
@@ -981,7 +985,7 @@ Per-export Prometheus metrics exposed at `/metrics`. Latency histograms are samp
 | `glidefs_handoff_ctl_socket_failures_total` | Counter | Handoff control socket listeners that exited with an error: no handoff can be requested of this daemon while it is down (`mut_handoff_ctl_failure_uncounted`) |
 | `glidefs_checkpoint_errors_total` | Counter | Local checkpoints that failed in the flush scheduler: the WAL is kept and the next cycle retries (`mut_checkpoint_failure_uncounted`) |
 | `glidefs_flush_blocks_cas_failed_total` | Counter | Blocks left dirty per flush due to concurrent writes (flush starvation indicator) |
-| `glidefs_failloud_total{kind}` | Counter | An effect failed and left something behind (`failloud.rs`): `scratch_manifest`, `pending_marker`, `oci_marker`, `sidecar`, `pack_index_cache`, `probe_object`, `host_mount`. Alert on any increase: `deploy/prometheus/glidefs-failloud.rules.yml` |
+| `glidefs_failloud_total{kind}` | Counter | An effect failed and left something behind (`failloud.rs`): `scratch_manifest`, `pending_marker`, `oci_marker`, `sidecar`, `pack_index_cache`, `probe_object`, `host_mount`, `head_commit_lost` (a volume head commit did not land while the head stood unmoved: a store outage; the flush retries with backoff). Alert on any increase: `deploy/prometheus/glidefs-failloud.rules.yml` |
 
 Histogram buckets: `<100µs`, `<1ms`, `<10ms`, `<100ms`, `<1s`, `>=1s`.
 

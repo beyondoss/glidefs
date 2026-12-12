@@ -813,6 +813,103 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, holder: Holder, def: Def, t
     }
 }
 
+/// How long a bless scratch cache may run (ms), counted from its token's time (a bless token is `now_ms << 16 | n`, `next_token`). A bless takes its
+/// token once and never renews it, so this is the bound on its life: past it the bless refuses to publish ([`scratch_marker_expired`], checked by
+/// `drain_for_bless`), and the collector may reclaim its markers [`REAP_MARGIN_MS`] later ([`marker_reclaimable_at`]).
+pub const SCRATCH_MARKER_TTL_MS: u64 = 86_400_000;
+
+/// A bless scratch cache's token is older than [`SCRATCH_MARKER_TTL_MS`]: its bless may no longer publish. Red under `mut_scratch_reclaim_unexpired`.
+pub open spec fn scratch_marker_expired_spec(bless_token: int, now_ms: int) -> bool {
+    now_ms >= bless_token / 65536 + SCRATCH_MARKER_TTL_MS as int || cfg!(feature = "mut_scratch_reclaim_unexpired")
+}
+
+pub fn scratch_marker_expired(bless_token: u64, now_ms: u64) -> (r: bool)
+    ensures
+        r == scratch_marker_expired_spec(bless_token as int, now_ms as int),
+{
+    now_ms >= bless_token / 65536 + SCRATCH_MARKER_TTL_MS || cfg!(feature = "mut_scratch_reclaim_unexpired")
+}
+
+/// [`marker_reclaimable`] at a time: a scratch cache's marker with no manifest (a bless never publishes one) is also reclaimable once its bless
+/// is dead: its token is older than [`SCRATCH_MARKER_TTL_MS`] plus the clock allowance [`REAP_MARGIN_MS`]. That is how a crashed bless's markers
+/// stop pinning their packs; a live bless (younger token) keeps blocking. AXIOM (not proved): no bless publishes after
+/// `token_time + SCRATCH_MARKER_TTL_MS` (enforced at the publish by [`scratch_marker_expired`]) and clocks agree within `REAP_MARGIN_MS`.
+pub open spec fn marker_reclaimable_at_spec(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), now_ms: int) -> bool {
+    marker_reclaimable_spec(stamp, holder, def, token)
+        || (match stamp {
+            None => holder == Holder::Scratch && scratch_marker_expired_spec(token.0 as int, now_ms - REAP_MARGIN_MS as int),
+            Some(_) => false,
+        })
+}
+
+pub fn marker_reclaimable_at(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), now_ms: u64) -> (r: bool)
+    ensures
+        r == marker_reclaimable_at_spec(stamp, holder, def, token, now_ms as int),
+{
+    marker_reclaimable(stamp, holder, def, token)
+        || (match stamp {
+            None => matches!(holder, Holder::Scratch) && now_ms >= REAP_MARGIN_MS && scratch_marker_expired(token.0, now_ms - REAP_MARGIN_MS),
+            Some(_) => false,
+        })
+}
+
+/// Safety: a scratch marker whose token is younger than the TTL plus the margin is never reclaimed for want of a manifest (its bless may still
+/// publish). Red under `mut_scratch_reclaim_unexpired`.
+pub proof fn thm_a_live_scratch_marker_is_not_reclaimed_for_want_of_a_manifest(def: Def, token: (u64, u64), now_ms: int)
+    requires
+        now_ms < token.0 / 65536 + SCRATCH_MARKER_TTL_MS as int + REAP_MARGIN_MS as int,
+    ensures
+        !marker_reclaimable_at_spec(None, Holder::Scratch, def, token, now_ms),
+{
+}
+
+/// Liveness partner: a scratch marker past the TTL and the margin, with no manifest, is reclaimed (a crashed bless's pack stops being pinned).
+pub proof fn lemma_a_dead_scratch_marker_is_reclaimed(def: Def, token: (u64, u64), now_ms: int)
+    requires
+        now_ms >= token.0 / 65536 + SCRATCH_MARKER_TTL_MS as int + REAP_MARGIN_MS as int,
+    ensures
+        marker_reclaimable_at_spec(None, Holder::Scratch, def, token, now_ms),
+{
+}
+
+/// Where a holder's fence stamp is read: a volume's is its head, a base's is its manifest object. A bless scratch cache holds neither (it is a base
+/// writer: no head, no scratch manifest) and an unknown shape has none. Red under `mut_holder_stamp_all_heads`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StampSource {
+    Head,
+    Manifest,
+    Nowhere,
+}
+
+pub open spec fn stamp_source_spec(holder: Holder) -> StampSource {
+    match holder {
+        Holder::Volume => StampSource::Head,
+        Holder::Base => if cfg!(feature = "mut_holder_stamp_all_heads") { StampSource::Head } else { StampSource::Manifest },
+        Holder::Scratch | Holder::Unknown => StampSource::Nowhere,
+    }
+}
+
+pub fn stamp_source(holder: Holder) -> (r: StampSource)
+    ensures
+        r == stamp_source_spec(holder),
+{
+    match holder {
+        Holder::Volume => StampSource::Head,
+        Holder::Base => if cfg!(feature = "mut_holder_stamp_all_heads") { StampSource::Head } else { StampSource::Manifest },
+        Holder::Scratch | Holder::Unknown => StampSource::Nowhere,
+    }
+}
+
+/// A volume's stamp is its head, a base's is its manifest object, and neither a scratch cache nor an unknown shape has one. Red under `mut_holder_stamp_all_heads`.
+pub proof fn lemma_a_stamp_is_read_where_the_holder_keeps_it()
+    ensures
+        stamp_source_spec(Holder::Volume) == StampSource::Head,
+        stamp_source_spec(Holder::Base) == StampSource::Manifest,
+        stamp_source_spec(Holder::Scratch) == StampSource::Nowhere,
+        stamp_source_spec(Holder::Unknown) == StampSource::Nowhere,
+{
+}
+
 /// Whether a bless's end releases the markers its own store still holds (pending after its last publish, or owed after a failed delete).
 /// A bless scratch cache ends with its manifest deleted and never publishes again, and its token is no other holder's to supersede: its
 /// markers would block for ever, so its own end releases them. A volume's or a base's pending markers are the next publish's.

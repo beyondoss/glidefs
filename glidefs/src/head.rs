@@ -394,13 +394,26 @@ impl HeadRegister {
     /// Attach/seize. `held` is the caller's composite fence token. A token below the stored one is [`Error::Fenced`]; above it, the head is stamped
     /// (`W-seize`); equal, nothing is written. A `Creating` head attaches as it is: completing it is the create kernel's (K4).
     pub async fn attach(&self, name: &str, held: u128) -> Result<HeadHandle> {
+        self.attach_on(name, held, None).await
+    }
+
+    /// [`Self::attach`] on a read the caller just made (`first`): the first decision uses it, saving the GET a recovering writer would repeat. A
+    /// lost race re-reads, as `attach` does.
+    pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>) -> Result<HeadHandle> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
+        let mut first = first;
         loop {
-            let io = Io::new(&*self.store, &key, vec![], Body::default());
-            let Some(f) = io.read().await? else { return Err(Error::NotFound) };
-            let r = io.last_read(&f)?;
+            let (f, r) = match first.take() {
+                Some(r) => (r.fresh.clone(), r),
+                None => {
+                    let io = Io::new(&*self.store, &key, vec![], Body::default());
+                    let Some(f) = io.read().await? else { return Err(Error::NotFound) };
+                    let r = io.last_read(&f)?;
+                    (f, r)
+                }
+            };
             let stored = *f.head();
             // The whole decision is the fence kernel's: reject, grant without a stamp (an equal token writes nothing), or grant and seize.
             let a = attach_seize((stored.tok >> 64) as u64, stored.tok as u64, (held >> 64) as u64, held as u64, true);
@@ -659,6 +672,7 @@ impl HeadHandle {
                                 // answers every PUT with an error). That is a store outage, a transient error the flush retries with backoff,
                                 // not a lost race, which ends the writer (`Halt`).
                                 if !moved {
+                                    crate::failloud::record(crate::failloud::Leak::HeadCommitLost, &self.key, &"the commit did not land and the head did not move");
                                     return Err(Error::Store(Failure::Ambiguous("the commit did not land and the head did not move".into())));
                                 }
                                 return Err(Error::Raced);
