@@ -1252,12 +1252,11 @@ async fn reconcile_prefix(
     if let Some(stats) = total_wipe_refusal(content_store, pool_drained).await {
         return Ok((GcStateDelta::default(), stats));
     }
-    // `p/` and `m/` (a volume's packs and DynamoDB spills) are collected by the `gc_pass` state machine (s9.2); `chunks/` (base and layer packs,
-    // s9.5) by the collector below.
-    let mut pass_stats = GcStats::default();
-    pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut pass_stats).await;
+    // `chunks/` (base and layer packs, s9.5) is collected by the claim collector; `p/` and `m/` (a volume's packs and DynamoDB spills) by the
+    // `gc_pass` state machine (s9.2). The two share no key and no state; the claim collector goes first because its tests schedule writes
+    // between its own reads (`hop_tests`).
     let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run).await?;
-    stats.merge(pass_stats);
+    pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut stats).await;
     let (blob_delta, blob_stats) = reconcile_oci_blobs(content_store.object_store(), content_store.base_path(), state, grace_period, budget, dry_run).await?;
     delta.merge(blob_delta);
     stats.merge(blob_stats);
