@@ -77,8 +77,23 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
 /// Delete a bless scratch cache's manifest (idempotent). A failure is a root left in the pool that pins the packs the bless uploaded:
 /// counted, and it fails a bless that succeeded (`failloud::settle`); running the bless again removes it.
 async fn drop_scratch_manifest<T>(content_store: &ContentStore, db_path: &str, device_name: &str, outcome: Result<T>) -> Result<T> {
-    let cleanup = content_store.delete_manifest(db_path, device_name).await.map_err(anyhow::Error::from);
+    // The scratch's manifest, and the markers of its uploads its own store still holds (its token is nobody's to supersede).
+    let cleanup = content_store.end_scratch(db_path, device_name).await.map_err(anyhow::Error::from);
     crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, device_name)
+}
+
+/// Give a bless scratch cache its own fence token (`gc_liveness::scratch_token` of this bless's token, a rising counter per base name): its
+/// markers are then its own (another bless of the name writes other keys), and a later bless's scratch manifest supersedes a crashed one's.
+pub(crate) async fn install_scratch_token(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    db_path: &str,
+    name: &str,
+    cache: &WriteCache<crate::block::Active>,
+) -> Result<()> {
+    let bless_token = super::gc::acquire_lease(object_store, &format!("{}/bless-lease/bases/{}", db_path, name), super::gc::now_ms()).await?.0;
+    let (generation, lease) = glidefs_kernels::gc_liveness::scratch_token(bless_token);
+    cache.install_held_token(generation, lease)?;
+    Ok(())
 }
 
 /// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`).
@@ -345,6 +360,7 @@ pub async fn run_bless_oci(
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
+    install_scratch_token(&object_store, &db_path, &name, &cache).await?;
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -615,6 +631,7 @@ pub async fn run_bless_oci_erofs(
         device_size,
         block_size: BLOCK_SIZE as usize,
     })?);
+    install_scratch_token(&object_store, &db_path, &name, &cache).await?;
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         device_size, BLOCK_SIZE,

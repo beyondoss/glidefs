@@ -527,6 +527,19 @@ pub fn holder_of(n: &[u8]) -> (h: Holder)
     }
 }
 
+/// Axiom `E-fence`, per holder kind, as the ground truth the collector's decision must respect: whether the holder may still publish a
+/// manifest naming the pack its marker guards. A newer fence token on its manifest ends it (any kind). With no manifest: a volume may unless
+/// its definition ANSWERED absent (the volume is purged); a base, a bless scratch cache and an unknown shape may (they have not published yet).
+pub open spec fn can_publish_spec(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> bool {
+    match stamp {
+        Some(s) => !(s.0 > token.0 || (s.0 == token.0 && s.1 > token.1)),
+        None => match holder {
+            Holder::Volume => def != Def::Absent,
+            _ => true,
+        },
+    }
+}
+
 /// A marker whose holder cannot publish: `stamp`: the (generation, lease) the holder's manifest carries now (`None`: no manifest);
 /// `holder`: its kind ([`holder_of`]); `def`: what the store said about a [`Holder::Volume`]'s definition (read for a volume only; any
 /// value for another kind); `token`: the (generation, lease) the marker was made under.
@@ -572,6 +585,53 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, holder: Holder, def: Def, t
             },
         }
     }
+}
+
+/// Whether a bless's end releases the markers its own store still holds (pending after its last publish, or owed after a failed delete).
+/// A bless scratch cache ends with its manifest deleted and never publishes again, and its token is no other holder's to supersede: its
+/// markers would block for ever, so its own end releases them. A volume's or a base's pending markers are the next publish's.
+pub open spec fn scratch_end_releases_spec(holder: Holder) -> bool {
+    if cfg!(feature = "mut_scratch_markers_kept_after_drop") { false } else { holder == Holder::Scratch }
+}
+
+pub fn scratch_end_releases(holder: Holder) -> (r: bool)
+    ensures
+        r == scratch_end_releases_spec(holder),
+{
+    if cfg!(feature = "mut_scratch_markers_kept_after_drop") { false } else { matches!(holder, Holder::Scratch) }
+}
+
+/// Liveness partner of the scratch's "no manifest is not published yet" refusal: the scratch's own end releases its markers.
+pub proof fn lemma_a_scratchs_own_end_releases_its_markers()
+    ensures
+        scratch_end_releases_spec(Holder::Scratch),
+        !scratch_end_releases_spec(Holder::Volume),
+        !scratch_end_releases_spec(Holder::Base),
+        !scratch_end_releases_spec(Holder::Unknown),
+{
+}
+
+/// The fence token a bless scratch cache holds: the bless's own token (a rising counter per base name, `acquire_lease`), so two blesses of
+/// one name write different marker keys and publish under different fences, and a later bless supersedes a crashed one's markers.
+pub open spec fn scratch_token_spec(bless_token: u64) -> (u64, u64) {
+    if cfg!(feature = "mut_scratch_token_shared") { (0, 0) } else { (bless_token, 0) }
+}
+
+pub fn scratch_token(bless_token: u64) -> (r: (u64, u64))
+    ensures
+        r == scratch_token_spec(bless_token),
+{
+    if cfg!(feature = "mut_scratch_token_shared") { (0, 0) } else { (bless_token, 0) }
+}
+
+/// Two blesses with different tokens hold different scratch tokens (so a marker key, which carries the token, is one bless's): red under
+/// `mut_scratch_token_shared`.
+pub proof fn lemma_two_blesses_never_share_a_scratch_token(a: u64, b: u64)
+    requires
+        a != b,
+    ensures
+        scratch_token_spec(a) != scratch_token_spec(b),
+{
 }
 
 /// After the child manifest is PUT: the source object was found, at the version the fork read.
@@ -658,6 +718,9 @@ pub struct PS {
     pub rl: int,
     pub dm: int,
     pub rm: int,
+    /// Writers whose marker was reclaimed though they can still publish (the E-fence axiom broken: a reclaim the holder's kind does not
+    /// allow). Always 0 under the kernel; a reclaim of a live scratch's marker makes it 1 (`mut_scratch_marker_reclaimable`).
+    pub ow: int,
     /// Every collector's pass, by token (any number; a token with no entry is a collector not yet started).
     pub cols: Map<int, Col>,
 }
@@ -668,7 +731,7 @@ pub enum Ev {
     WPublish,
     WRelease,
     WAbandon { from: Ph },
-    WFence { from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64) },
+    WFence { from: Ph, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64) },
     WUnname,
     SrcDrop,
     /// The source object is rewritten (a new version), still naming the pack or not.
@@ -712,6 +775,7 @@ pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
         rl: 0,
         dm: 0,
         rm: 0,
+        ow: 0,
         cols: Map::empty(),
     }
 }
@@ -782,8 +846,10 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         } else {
             s
         },
-        Ev::WFence { from, stamp, def, token } => if marker_reclaimable_spec(stamp, Holder::Volume, def, token) && count(s, from) > 0 {
-            PS { rm: s.rm + 1, ..take(s, from) }
+        // The collector reclaims the marker on the kernel's word. The writer is gone (its marker is `rm`) only if it truly cannot publish
+        // (`can_publish_spec`, axiom E-fence per holder kind); one that still can, is `ow`: it publishes with no marker standing.
+        Ev::WFence { from, stamp, holder, def, token } => if marker_reclaimable_spec(stamp, holder, def, token) && count(s, from) > 0 {
+            PS { rm: s.rm + 1, ow: if can_publish_spec(stamp, holder, def, token) { s.ow + 1 } else { s.ow }, ..take(s, from) }
         } else {
             s
         },
@@ -930,7 +996,7 @@ pub open spec fn inv(s: PS) -> bool {
     && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
-    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
+    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0 && s.ow == 0
     && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
 }
 
@@ -999,13 +1065,15 @@ proof fn ev_wabandon(s: PS, from: Ph)
     }
 }
 
-proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64))
+proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64))
     requires
         inv(s),
     ensures
-        inv(step(s, Ev::WFence { from, stamp, def, token })),
+        inv(step(s, Ev::WFence { from, stamp, holder, def, token })),
 {
-    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token }), col(step(s, Ev::WFence { from, stamp, def, token }), w)) by {
+    // E-fence per kind, checked here (not through the lemma) so the invariant itself goes red when the decision reclaims a live holder's marker.
+    assert(marker_reclaimable_spec(stamp, holder, def, token) ==> !can_publish_spec(stamp, holder, def, token));
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, holder, def, token }), col(step(s, Ev::WFence { from, stamp, holder, def, token }), w)) by {
         assert(col_inv(s, col(s, w)));
     }
 }
@@ -1247,7 +1315,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
-        Ev::WFence { from, stamp, def, token } => ev_wfence(s, from, stamp, def, token),
+        Ev::WFence { from, stamp, holder, def, token } => ev_wfence(s, from, stamp, holder, def, token),
         Ev::WUnname => ev_wunname(s),
         Ev::SrcDrop => ev_srcdrop(s),
         Ev::SrcRewrite { keep } => ev_srcrewrite(s, keep),
@@ -1352,6 +1420,15 @@ pub proof fn lemma_a_holder_with_no_definition_never_reclaims_an_unpublished_mar
     ensures
         !marker_reclaimable_spec(None, holder, def, token),
         holder == Holder::Unknown ==> forall|stamp: Option<(u64, u64)>| !marker_reclaimable_spec(stamp, holder, def, token),
+{
+}
+
+/// `E-fence` per kind: a marker the collector reclaims belongs to a holder that cannot publish. This is what ties the reclaim decision to
+/// safety in the model (`step` of `WFence`): red under `mut_scratch_marker_reclaimable` (a scratch with no manifest is reclaimed and may
+/// publish) and `mut_unknown_reads_absent` (a volume whose definition the store did not answer is reclaimed and may publish).
+pub proof fn lemma_a_reclaimable_marker_has_no_live_publisher(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64))
+    ensures
+        marker_reclaimable_spec(stamp, holder, def, token) ==> !can_publish_spec(stamp, holder, def, token),
 {
 }
 
@@ -1494,8 +1571,8 @@ pub open spec fn writers_finish(s: PS) -> bool {
 /// Fairness axiom `successor_arrives`: a holder that died is superseded (a newer fence token on its volume, a later bless of its base,
 /// which stamps a higher token into the base manifest) or its volume is gone. A bless that crashed and is never retried and whose base
 /// is never removed is outside this axiom: its markers stay until an operator abandons the base (`glidefs gc --abandon-bless`).
-pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> bool {
-    marker_reclaimable_spec(stamp, Holder::Volume, def, token)
+pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> bool {
+    marker_reclaimable_spec(stamp, holder, def, token)
 }
 
 pub open spec fn markers(s: PS) -> int {
@@ -1504,7 +1581,7 @@ pub open spec fn markers(s: PS) -> int {
 
 /// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
 /// is superseded or gone, becomes reclaimable and the next marker listing removes it.
-pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), large: bool, w: int)
+pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), large: bool, w: int)
     requires
         inv(s),
         writers_finish(s),
@@ -1512,8 +1589,8 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
         s.rl > 0 ==> markers(step(s, Ev::WRelease)) == markers(s) - 1,
         s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
         s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
-        (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
-            && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
+        (s.dm > 0 && successor_arrives(stamp, holder, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, holder, def, token }).dm == s.dm - 1
+            && step(s, Ev::WFence { from: Ph::Dm, stamp, holder, def, token }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,
 {
 }

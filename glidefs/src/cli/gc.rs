@@ -181,6 +181,10 @@ struct GcStats {
     manifest_errors: usize,
     /// Markers whose volume's definition the store did not answer for (a HEAD error that is not a 404): they block, the pass is blocked on them.
     markers_unknown: usize,
+    /// Markers held by a base or bless scratch cache with no manifest (not published yet, or its holder is gone and nothing released them: a
+    /// crashed bless; `glidefs gc --abandon-bless`), and markers whose holder name is no known kind. Both block their pack.
+    markers_held_unpublished: usize,
+    markers_unknown_holder: usize,
     /// Packs blocked because their marker listing errored (kept, retried next pass).
     markers_unreadable: usize,
     /// Dead markers whose delete failed (they stay, retried next pass).
@@ -235,6 +239,8 @@ impl GcStats {
         self.manifests_scanned += other.manifests_scanned;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
+        self.markers_held_unpublished += other.markers_held_unpublished;
+        self.markers_unknown_holder += other.markers_unknown_holder;
         self.markers_unreadable += other.markers_unreadable;
         self.markers_undeleted += other.markers_undeleted;
         self.claims_failed += other.claims_failed;
@@ -351,6 +357,8 @@ pub async fn run_gc(
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
+    println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
+    println!("Markers with an unknown holder name: {}", stats.markers_unknown_holder);
     println!("Markers unreadable:      {}", stats.markers_unreadable);
     println!("Markers undeleted:       {}", stats.markers_undeleted);
     println!("Leases reaped:           {}", stats.leases_reaped);
@@ -1593,8 +1601,7 @@ async fn markers_block(
         let reclaimable = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
                 // A manifest that exists but does not parse is unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One
-                // read decides both. A base or layer name has no definition: absent manifest there
-                // means "not published yet", never "gone".
+                // read decides both.
                 let (stamp, unparsed) = match content_store.get_manifest(&volume).await? {
                     Some((data, _)) => match VolumeManifest::deserialize(&data) {
                         Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
@@ -1606,8 +1613,9 @@ async fn markers_block(
                     },
                     None => (None, false),
                 };
-                // What kind of holder this is is the kernel's call (`holder_of`): only a volume has a definition to read; a base and a bless
-                // scratch cache with no manifest have not published yet; an unknown shape blocks.
+                // What kind of holder this is is the kernel's call (`holder_of`): only a volume has a definition to read (any other kind is
+                // passed `Def::Found`, which the kernel ignores for it); a base and a bless scratch cache with no manifest have not
+                // published yet; an unknown shape blocks.
                 let holder = gc_liveness::holder_of(volume.as_bytes());
                 let definition = if unparsed || holder != Holder::Volume {
                     Def::Found
@@ -1616,7 +1624,11 @@ async fn markers_block(
                     definition_of(content_store.object_store().head(&def).await)
                 };
                 if holder == Holder::Unknown {
+                    stats.markers_unknown_holder += 1;
                     warn!(volume, chunk_idx, pack_id, "marker kept: the holder's name is none of a volume, a base or a bless scratch cache");
+                }
+                if stamp.is_none() && matches!(holder, Holder::Base | Holder::Scratch) {
+                    stats.markers_held_unpublished += 1;
                 }
                 // Only a manifest-less volume's marker reads the definition; count the ones it could not.
                 if stamp.is_none() && holder == Holder::Volume && definition == Def::Unknown {
@@ -1900,6 +1912,14 @@ impl GcTestReport {
         self.stats.leases_unreaped
     }
     /// Markers kept because their volume's definition could not be read (not a 404).
+    pub fn markers_held_unpublished(&self) -> usize {
+        self.stats.markers_held_unpublished
+    }
+
+    pub fn markers_unknown_holder(&self) -> usize {
+        self.stats.markers_unknown_holder
+    }
+
     pub fn markers_unknown(&self) -> usize {
         self.stats.markers_unknown
     }
@@ -3461,6 +3481,58 @@ mod tests {
         let report = reconcile_prefix_for_test(&cs, &mut state, grace, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0);
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), "the base copied from the scratch names a pack that exists");
+    }
+
+    /// The scratch holder's own end releases its markers: a bless that failed after its uploads (a pack no manifest names, its marker pending in
+    /// the bless's store) ends with `end_scratch`; the scratch's token (a bless's, never superseded) would otherwise pin the pack for ever
+    /// (the collector counts it). The collector then deletes the pack. Red under
+    /// `mut_scratch_markers_kept_after_drop`.
+    #[tokio::test]
+    async fn test_a_scratchs_end_releases_the_markers_its_store_holds() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let scratch: PackId = 0x4141414141414141;
+        let (g, l) = gc_liveness::scratch_token(7);
+        cs.stream_chunk_pack(0, scratch, one_block_pack(12), 4096, &crate::block::content_store::PublishOwner::new("bless-oci-img", g, l)).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0);
+        assert_eq!(report.markers_held_unpublished(), 1, "the scratch's marker blocks, and the pass counts it");
+        cs.end_scratch("test", "bless-oci-img").await.unwrap();
+        assert!(cs.list_markers(0, scratch).await.unwrap().is_empty(), "the scratch's own end releases its marker");
+        let mut deleted = 0;
+        for _ in 0..2 {
+            deleted += reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap().packs_deleted();
+        }
+        assert_eq!(deleted, 1, "nothing holds the pack: the collector deletes it");
+        assert!(!gc_liveness::scratch_end_releases(gc_liveness::holder_of(b"vm9")), "a volume's end releases nothing");
+    }
+
+    /// Two blesses of one name hold different scratch tokens, so a deduped pack carries two markers and one bless's release never removes the
+    /// other's. Red under `mut_scratch_token_shared`.
+    #[tokio::test]
+    async fn test_two_blesses_of_a_name_write_different_scratch_markers() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x4343434343434343;
+        for bless_token in [5u64, 6] {
+            let (g, l) = gc_liveness::scratch_token(bless_token);
+            cs.stream_chunk_pack(0, pack, one_block_pack(14), 4096, &crate::block::content_store::PublishOwner::new("bless-oci-img", g, l)).await.unwrap();
+        }
+        assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 2, "one marker per bless");
+    }
+
+    /// A marker whose holder name is none of the known kinds blocks and is counted.
+    #[tokio::test]
+    async fn test_a_marker_with_an_unknown_holder_name_blocks_and_is_counted() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x4444444444444444;
+        cs.stream_chunk_pack(0, pack, one_block_pack(15), 4096, &owner("a/b", 1)).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+        assert_eq!(report.packs_deleted(), 0);
+        assert_eq!(report.markers_unknown_holder(), 1);
     }
 
     /// The grammar on the production mapping: every name the writers put markers under is a known kind, anything else blocks even superseded.

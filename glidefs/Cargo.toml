@@ -101,6 +101,8 @@ mut_delete_without_claim = ["glidefs-kernels/mut_delete_without_claim"]
 mut_marker_never_reclaimed = ["glidefs-kernels/mut_marker_never_reclaimed"]
 mut_unknown_reads_absent = ["glidefs-kernels/mut_unknown_reads_absent"]
 mut_scratch_marker_reclaimable = ["glidefs-kernels/mut_scratch_marker_reclaimable"]
+mut_scratch_markers_kept_after_drop = ["glidefs-kernels/mut_scratch_markers_kept_after_drop"]
+mut_scratch_token_shared = ["glidefs-kernels/mut_scratch_token_shared"]
 mut_drops_older_claim = ["glidefs-kernels/mut_drops_older_claim"]
 mut_clears_stale_claim = ["glidefs-kernels/mut_clears_stale_claim"]
 # Origin's layered bless and layer collection: no marker, no claim, no second read (glidefs only).

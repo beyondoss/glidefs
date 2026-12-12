@@ -2092,6 +2092,50 @@ impl ContentStore {
         }
     }
 
+    /// A bless scratch cache's end: delete its manifest and, as `gc_liveness::scratch_end_releases` decides for its holder kind, every marker
+    /// this store still holds for it (pending after its last publish, or owed after a failed delete). The scratch never publishes again and
+    /// its token is nobody's to supersede, so a marker left would block its pack for ever. Both steps always run; a failure of either is
+    /// returned (a marker that would not delete stays held and is counted: `failloud::Leak::PendingMarker`).
+    pub async fn end_scratch(&self, db: &str, device_name: &str) -> Result<(), ContentStoreError> {
+        let manifest = self.delete_manifest(db, device_name).await;
+        let markers = if glidefs_kernels::gc_liveness::scratch_end_releases(glidefs_kernels::gc_liveness::holder_of(device_name.as_bytes())) {
+            self.release_held_markers().await
+        } else {
+            Ok(())
+        };
+        manifest.and(markers)
+    }
+
+    /// Delete every marker this store holds (pending or owed). One that the store would not delete goes back where it came from.
+    async fn release_held_markers(&self) -> Result<(), ContentStoreError> {
+        let pending = std::mem::take(&mut *self.pending_markers.lock());
+        let owed = std::mem::take(&mut *self.stranded_markers.lock());
+        OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut first_err = None;
+        for (key, c, p) in pending {
+            match self.object_store.delete(&key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    crate::failloud::record(crate::failloud::Leak::PendingMarker, &self.base_path, &e);
+                    self.pending_markers.lock().push((key, c, p));
+                    first_err.get_or_insert(ContentStoreError::from(e));
+                }
+            }
+        }
+        for key in owed {
+            match self.object_store.delete(&key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    crate::failloud::record(crate::failloud::Leak::PendingMarker, &self.base_path, &e);
+                    self.stranded_markers.lock().push(key);
+                    OWED_MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    first_err.get_or_insert(ContentStoreError::from(e));
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// Delete a chunk pack from S3 (idempotent).
     pub async fn delete_chunk_pack(
         &self,
