@@ -2277,6 +2277,54 @@ impl ContentStore {
         }
     }
 
+    /// A bless scratch cache's end: delete its manifest and, as `gc_liveness::scratch_end_releases` decides for its holder kind, every marker
+    /// this store still holds for it (pending after its last publish, or owed after a failed delete). The scratch never publishes again and
+    /// its token is nobody's to supersede, so a marker left would block its pack for ever. Both steps always run; a failure of either is
+    /// returned (a marker that would not delete stays held and is counted: `failloud::Leak::PendingMarker`).
+    pub async fn end_scratch(&self, db: &str, device_name: &str) -> Result<(), ContentStoreError> {
+        // The kernel decides from the holder kind first; the release then takes what the store holds under its own lock.
+        let releases = glidefs_kernels::gc_liveness::scratch_end_releases(glidefs_kernels::gc_liveness::holder_of(device_name.as_bytes()));
+        // `delete_manifest` is fenced by `purge_gate`; the markers released are the ones this store put itself.
+        let held = self.pending_markers.lock().len() + self.stranded_markers.lock().len();
+        tracing::debug!(device_name, held, releases, "scratch end");
+        let manifest = self.delete_manifest(db, device_name).await;
+        let markers = if releases { self.release_held_markers().await } else { Ok(()) };
+        manifest.and(markers)
+    }
+
+    /// Delete every marker this store holds (pending or owed). A delete the store did not confirm is the kernel's `marker_fate` (`Owed`): the
+    /// marker stays held under its lock, is counted, and the error is returned.
+    async fn release_held_markers(&self) -> Result<(), ContentStoreError> {
+        use glidefs_kernels::object_owner::{MarkerDelete, MarkerFate, marker_fate};
+        let pending = std::mem::take(&mut *self.pending_markers.lock());
+        let owed = std::mem::take(&mut *self.stranded_markers.lock());
+        OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut first_err = None;
+        let held = pending.into_iter().map(|(k, c, p)| (k, Some((c, p)))).chain(owed.into_iter().map(|k| (k, None)));
+        for (key, pending) in held {
+            let (deleted, err) = match self.object_store.delete(&key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => (MarkerDelete::Gone, None),
+                Err(e) => (MarkerDelete::Failed, Some(e)),
+            };
+            if marker_fate(deleted) == MarkerFate::Owed {
+                if let Some(e) = &err {
+                    crate::failloud::record(crate::failloud::Leak::PendingMarker, &self.base_path, e);
+                }
+                match pending {
+                    Some((c, p)) => self.pending_markers.lock().push((key, c, p)),
+                    None => {
+                        self.stranded_markers.lock().push(key);
+                        OWED_MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if let Some(e) = err {
+                    first_err.get_or_insert(ContentStoreError::from(e));
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// Delete a chunk pack from S3 (idempotent).
     pub async fn delete_chunk_pack(
         &self,

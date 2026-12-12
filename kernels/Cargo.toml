@@ -217,6 +217,12 @@ mut_delete_without_claim = []
 mut_marker_never_reclaimed = []
 # A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
 mut_unknown_reads_absent = []
+# A bless scratch cache's marker with no manifest yet reads reclaimable: the pack its bless is about to publish is deleted.
+mut_scratch_marker_reclaimable = []
+# A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
+mut_scratch_markers_kept_after_drop = []
+# Every bless scratch cache holds the same token (0, 0): two blesses of one name share marker keys and one removes the other's.
+mut_scratch_token_shared = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.

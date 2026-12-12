@@ -10,6 +10,7 @@ pub mod fence;
 pub mod flush_scheduler;
 pub mod foyer_engine;
 pub mod handler;
+pub mod lease;
 pub mod content_store;
 pub mod manifest;
 pub mod pack;
