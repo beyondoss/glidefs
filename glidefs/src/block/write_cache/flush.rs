@@ -257,6 +257,15 @@ fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
 /// Flush passes a snapshot / drain flush may take to get a skip-free cut.
 const PUBLISH_FLUSH_PASSES: usize = 3;
 
+
+/// Why a cut's manifest write failed: the PUT (retried), or the copy epoch that fences the cut against the collector (not retried: the
+/// cut holds the head's flush lock, and the snapshot was taken back).
+enum CutPutError {
+    Put(crate::block::content_store::ContentStoreError),
+    /// The epoch could not be moved and the snapshot was taken back; `owed`: the store did not confirm the take-back delete.
+    Unfenced { error: crate::block::content_store::ContentStoreError, owed: bool },
+}
+
 impl WriteCache<Active> {
     /// Set the block compression level/codec used by the flush path.
     /// `block_map::COMPRESSION_LZ4` selects legacy LZ4; any other value selects
@@ -2390,6 +2399,10 @@ impl WriteCache<Active> {
             let closed = content_store.owner_closed(&self.inner.export_name, owner).await?;
             match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
                 glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
+                    // A cut whose epoch could not be moved and whose take-back delete is still owed is not answered (`gc_hop`, Theorem H).
+                    if content_store.snapshot_owed(&self.inner.export_name, sequence).await {
+                        return Err(CacheError::CutUnfenced { sequence });
+                    }
                     return Ok(SnapshotResult {
                         manifest_etag: None,
                         sequence,
@@ -2450,7 +2463,14 @@ impl WriteCache<Active> {
                         acked = put.manifest;
                         break;
                     }
-                    Err(e) => {
+                    // A refused cut whose take-back is owed fails loudly (the snapshot is hidden from list and fork until the delete lands, and
+                    // `glidefs_take_back_failed_total` counts it); one whose take-back landed is a visible, cleaned-up failure: not persisted.
+                    Err(CutPutError::Unfenced { owed: true, error }) => {
+                        tracing::error!(sequence = seq_cutpoint, error = %error, "cut refused and its snapshot could not be taken back");
+                        return Err(CacheError::CutUnfenced { sequence: seq_cutpoint });
+                    }
+                    Err(CutPutError::Unfenced { .. }) => break,
+                    Err(CutPutError::Put(e)) => {
                         warn!(
                             error = %e, sequence = seq_cutpoint, attempt = attempt + 1,
                             "failed to persist versioned snapshot, retrying"
@@ -2508,7 +2528,8 @@ impl WriteCache<Active> {
         let name = &self.inner.export_name;
         let mut owned = Vec::new();
         for sequence in content_store.list_snapshots_owned(name, owner).await? {
-            owned.push((sequence, content_store.get_snapshot(name, sequence).await?.is_some()));
+            // Existence, not visibility: a refused cut whose take-back is owed has a manifest the retry must not answer (`snapshot_owed`).
+            owned.push((sequence, content_store.head_snapshot_etag(name, sequence).await? != crate::block::content_store::StoreHead::Absent));
         }
         Ok(owned)
     }
@@ -2533,8 +2554,27 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         sequence: u64,
         manifest_bytes: Vec<u8>,
-    ) -> Result<crate::block::content_store::PutAcked, crate::block::content_store::ContentStoreError> {
-        content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await
+    ) -> Result<crate::block::content_store::PutAcked, CutPutError> {
+        // Mutant `mut_hop_bump_before_land`: the epoch moves before the snapshot lands, which is no fence.
+        if cfg!(feature = "mut_hop_bump_before_land") {
+            content_store.note_copy().await.map_err(CutPutError::Put)?;
+        }
+        let acked = content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await.map_err(CutPutError::Put)?;
+        // A cut is a copy of the head into a new root, made under the head's flush lock: the epoch moves before the lock is released, so
+        // the head cannot drop a pack its cut names before a collector that did not read the cut has seen the epoch move (`gc_hop`,
+        // Theorem H). If it cannot move, the snapshot is taken back under the lock (a delete the store does not confirm is owed and counted,
+        // and an owned retry does not answer it) and the cut fails at once, with no retry that would hold the lock.
+        if cfg!(feature = "mut_hop_bump_before_land") {
+            return Ok(acked);
+        }
+        let bumped = content_store.note_copy().await;
+        content_store.note_cut_bump(bumped.is_ok());
+        if let Err(e) = bumped {
+            let owed = content_store.take_back_snapshot(&self.inner.export_name, sequence).await;
+            tracing::error!(sequence, owed, error = %e, "cut not acknowledged: the copy epoch could not be moved, the snapshot is taken back");
+            return Err(CutPutError::Unfenced { error: e, owed });
+        }
+        Ok(acked)
     }
 
     /// The sequence `owner` already cut of this export, if any: the highest owner marker that has a manifest. Only the

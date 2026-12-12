@@ -197,7 +197,7 @@ impl Collector {
             (Op::Put { key, .. }, _) => self.feed(Obs::Put { key: real(key), end: PutEnd::Exists }),
             (Op::Get { key }, Reply::Got { body, .. }) => self.feed(Obs::Got { key: real(key), dec: Collector::dec_of(key, body) }),
             (Op::Get { key }, Reply::NotFound) => self.feed(Obs::NotFound { key: real(key) }),
-            (Op::ListPage { .. }, Reply::Listed { keys, next }) => {
+            (Op::ListPage { .. }, Reply::Listed { keys, next, .. }) => {
                 let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("a LIST page answers a LIST") };
                 let mut c = self.feed(Obs::Page {
                     prefix: prefix.clone(),

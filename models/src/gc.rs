@@ -17,6 +17,7 @@ use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Class, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store};
+use glidefs_kernels::gc_hop;
 use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
 use glidefs_kernels::gc_liveness::{
     self as gcl, Def, FinalAction, GcAction, HeadVerdict, Holder, Kind, Root, Slot as ClaimSlot, UploadVerdict,
@@ -60,10 +61,10 @@ enum Wpc {
     Complete(u8),
     Claims { tok: Option<ListToken>, claimed: bool },
     Release(After),
-    /// Takes the volume's flush lock; it holds it until the manifest commit is acknowledged or abandoned.
-    Lock,
     /// The claims listing found no claim: HEAD the pack (`pack_present`), it may have been deleted between its upload and the listing.
     Head,
+    /// Takes the volume's flush lock; it holds it until the manifest commit is acknowledged or abandoned.
+    Lock,
     CommitGet,
     CommitPut { etag: u32, packs: PackSet },
     Finish,
@@ -167,10 +168,10 @@ impl Writer {
             }
             (Wpc::Complete(_), Reply::PutOk { .. }) => self.at(Wpc::Claims { tok: None, claimed: false }),
             (Wpc::Complete(_), _) => abort(),
-            (Wpc::Claims { claimed, .. }, Reply::Listed { keys, next: Some(t) }) => {
+            (Wpc::Claims { claimed, .. }, Reply::Listed { keys, next: Some(t), .. }) => {
                 self.at(Wpc::Claims { tok: Some(t.clone()), claimed: *claimed || !keys.is_empty() })
             }
-            (Wpc::Claims { claimed, .. }, Reply::Listed { keys, next: None }) => {
+            (Wpc::Claims { claimed, .. }, Reply::Listed { keys, next: None, .. }) => {
                 let slot = if *claimed || !keys.is_empty() { ClaimSlot::Claimed } else { ClaimSlot::Free };
                 let max = match self.job() {
                     Some(Job::Add(ids)) => ids.len() as u32,
@@ -354,14 +355,27 @@ impl Forker {
     }
 }
 
-/// Where a cut is: the head's flush lock from its read to its landing (`snapshot_owned` holds `flush_lock` throughout), so the head cannot
-/// change in between.
+/// Where a cut is. `Epoch` follows `SnapshotPut`: the epoch moves once the snapshot has landed, before the flush lock is released
+/// (`ContentStore::note_copy`). A bump that fails takes the snapshot back (`take_back_snapshot`) and the cut is not acknowledged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Cpc {
     Lock,
     SourceGet,
     SnapshotPut,
+    EpochPut,
+    TakeBack,
     Done,
+}
+
+/// How a cut differs from production, for the mutant scenarios that show each ordering is load-bearing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CutOrder {
+    /// Production: the head's flush lock, the snapshot lands, then the epoch moves, then the lock goes.
+    Production,
+    /// `mut_hop_bump_before_land`: the epoch moves before the snapshot lands.
+    BumpBeforeLand,
+    /// `mut_hop_cut_unlocked`: the cut does not hold its head's flush lock.
+    Unlocked,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -372,17 +386,31 @@ pub struct Cutter {
     snap: u8,
     pc: Cpc,
     packs: PackSet,
+    order: CutOrder,
+    /// The epoch PUT has been made (the other order puts it first).
+    bumped: bool,
 }
 
 impl Cutter {
     pub fn new(vol: u8, snap: u8) -> Role {
-        Role::Cutter(Cutter { after: None, ok: false, vol, snap, pc: Cpc::Lock, packs: 0 })
+        Cutter::with(vol, snap, CutOrder::Production)
+    }
+    pub fn with(vol: u8, snap: u8, order: CutOrder) -> Role {
+        let pc = if order == CutOrder::Unlocked { Cpc::SourceGet } else { Cpc::Lock };
+        Role::Cutter(Cutter { after: None, ok: false, vol, snap, pc, packs: 0, order, bumped: false })
     }
     fn done(&self) -> Cutter {
         Cutter { pc: Cpc::Done, packs: 0, ..self.clone() }
     }
     fn at(&self, pc: Cpc) -> Cutter {
         Cutter { pc, ..self.clone() }
+    }
+    /// `gc_hop::epoch_token`: a fresh nonzero token per copy (axiom E-fresh); the model's cuts have distinct sequence numbers.
+    fn token(&self) -> u8 {
+        gc_hop::epoch_token(u64::from(self.snap)) as u8
+    }
+    fn epoch_put(&self) -> Op {
+        Op::Put { key: Key::epoch(), body: Body::Epoch(self.token()), cond: Cond::Overwrite }
     }
     fn moves(&self) -> Vec<Move<Cutter>> {
         match self.pc {
@@ -393,18 +421,35 @@ impl Cutter {
                 Op::Put { key: Key::snapshot(self.snap), body: Body::Snapshot { packs: self.packs }, cond: Cond::Create },
                 self.clone(),
             )],
+            Cpc::EpochPut => vec![Move::call(Site::CutEpochPut, self.epoch_put(), self.clone())],
+            Cpc::TakeBack => vec![Move::call(Site::CutTakeBack, Op::Delete { key: Key::snapshot(self.snap) }, self.clone())],
             Cpc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Cutter {
         match (self.pc, reply) {
-            (Cpc::SourceGet, Reply::Got { body, .. }) => Cutter { pc: Cpc::SnapshotPut, packs: body.names(), ..self.clone() },
-            (Cpc::SnapshotPut, Reply::PutOk { .. }) => Cutter { ok: true, ..self.done() },
+            (Cpc::SourceGet, Reply::Got { body, .. }) => {
+                let pc = if self.order == CutOrder::BumpBeforeLand { Cpc::EpochPut } else { Cpc::SnapshotPut };
+                Cutter { pc, packs: body.names(), ..self.clone() }
+            }
+            (Cpc::EpochPut, Reply::PutOk { .. }) if self.order == CutOrder::BumpBeforeLand && !self.bumped => Cutter { bumped: true, pc: Cpc::SnapshotPut, ..self.clone() },
+            (Cpc::SnapshotPut, Reply::PutOk { .. }) if self.order == CutOrder::BumpBeforeLand => Cutter { ok: true, ..self.done() },
+            (Cpc::SnapshotPut, Reply::PutOk { .. }) => self.at(Cpc::EpochPut),
+            (Cpc::EpochPut, Reply::PutOk { .. }) => Cutter { ok: true, ..self.done() },
+            (Cpc::EpochPut, _) => self.at(Cpc::TakeBack),
+            (Cpc::TakeBack, _) => self.done(),
+            _ => self.done(),
+        }
+    }
+    fn on_ambiguous(&self) -> Cutter {
+        match self.pc {
+            // The epoch may not have moved: the snapshot is taken back and the cut is not acknowledged.
+            Cpc::EpochPut if self.order != CutOrder::BumpBeforeLand => self.at(Cpc::TakeBack),
             _ => self.done(),
         }
     }
     fn holds_lock(&self) -> Option<u8> {
-        (!matches!(self.pc, Cpc::Lock | Cpc::Done)).then_some(self.vol)
+        (self.order != CutOrder::Unlocked && !matches!(self.pc, Cpc::Lock | Cpc::Done)).then_some(self.vol)
     }
     fn wants_lock(&self) -> Option<u8> {
         (self.pc == Cpc::Lock).then_some(self.vol)
@@ -481,11 +526,13 @@ struct Scan {
     complete: bool,
     /// The packs the scan asks about, and what it found: `(in_manifest, in_snapshot)`.
     flags: BTreeMap<u8, (bool, bool)>,
+    /// The manifests read, and the version of each (`ManifestReads`).
+    reads: BTreeMap<Key, u32>,
 }
 
 impl Scan {
     fn new(packs: impl IntoIterator<Item = u8>) -> Scan {
-        Scan { prev: None, listing: None, unread: BTreeSet::new(), complete: true, flags: packs.into_iter().map(|p| (p, (false, false))).collect() }
+        Scan { prev: None, listing: None, unread: BTreeSet::new(), complete: true, flags: packs.into_iter().map(|p| (p, (false, false))).collect(), reads: BTreeMap::new() }
     }
 
     fn done(&self) -> bool {
@@ -526,15 +573,18 @@ impl Scan {
 
     fn on_reply(&mut self, op: &Op, reply: Option<&Reply>) {
         match (op, reply) {
-            (Op::ListPage { .. }, Some(Reply::Listed { keys, next })) => {
+            (Op::ListPage { .. }, Some(Reply::Listed { keys, next, .. })) => {
                 self.unread.extend(keys.iter().copied());
                 if let Some((_, tok, exhausted)) = &mut self.listing {
                     *tok = next.clone();
                     *exhausted = next.is_none();
                 }
             }
-            (Op::Get { .. }, Some(Reply::Got { body, .. })) => {
+            (Op::Get { key }, Some(Reply::Got { body, etag })) => {
                 let in_m = matches!(body, Body::Manifest { .. });
+                if in_m {
+                    self.reads.insert(*key, *etag);
+                }
                 for (p, f) in self.flags.iter_mut() {
                     if body.names() >> p & 1 == 1 {
                         if in_m { f.0 = true } else { f.1 = true }
@@ -600,7 +650,7 @@ impl Mb {
             me.def_stage = false;
         };
         match (self.listed, self.def_stage, reply) {
-            (false, _, Some(Reply::Listed { keys, next })) => {
+            (false, _, Some(Reply::Listed { keys, next, .. })) => {
                 self.keys.extend(keys.iter().copied());
                 self.tok = next.clone();
                 self.listed = next.is_none();
@@ -636,9 +686,37 @@ enum Ph {
     Scan1(Scan),
     Decide { queue: Vec<u8>, mb: Option<Mb> },
     Claim { i: usize, st: ClaimSt, own: bool, blocking: bool, reclaim: Vec<Key> },
+    /// The copy epoch is read: before the second scan's first LIST (production), or after its last read (`late`: `mut_hop_epoch_late`).
+    Epoch(EpStage),
     Scan2(Scan),
+    /// Theorem H's re-LIST of the manifests after the second scan's last read (`relist_manifests`).
+    Relist(Relist),
     Final { i: usize, st: FinalSt },
     Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum EpStage {
+    Before,
+    /// `mut_hop_epoch_late`: the `before` read taken after the scan.
+    Late,
+    After,
+}
+
+/// One round of the re-LIST: LIST the manifests (pages), then read each one the pass has not read at the listed version.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Relist {
+    round: u32,
+    tok: Option<ListToken>,
+    listed: Vec<(Key, u32)>,
+    /// `Some`: the LIST finished and these are the keys still to read.
+    todo: Option<BTreeSet<Key>>,
+}
+
+impl Relist {
+    fn new(round: u32) -> Relist {
+        Relist { round, tok: None, listed: vec![], todo: None }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -654,14 +732,24 @@ pub struct Collector {
     claimed: Vec<(u8, bool, bool)>,
     second: BTreeMap<u8, (bool, bool)>,
     complete2: bool,
+    /// The manifests the second scan has read, by version.
+    reads: BTreeMap<Key, u32>,
+    /// The copy epoch read before the second scan (`0`: no copy ever landed).
+    ep_before: u64,
+    /// `mut_hop_epoch_late`, as an order of calls: the epoch is read after the scan's LISTs.
+    late: bool,
 }
 
 impl Collector {
     /// One pass (grace zero, the case Theorem G claims). `token` is the lease's unique pass token.
     pub fn new(token: u8) -> Role {
-        Role::Collector(Collector::fresh(token, token))
+        Role::Collector(Collector::fresh(token, token, false))
     }
-    fn fresh(base: u8, token: u8) -> Collector {
+    /// A pass that reads the copy epoch after its second scan's LISTs, not before them (the mutant order `mut_hop_epoch_late`).
+    pub fn epoch_late(token: u8) -> Role {
+        Role::Collector(Collector::fresh(token, token, true))
+    }
+    fn fresh(base: u8, token: u8, late: bool) -> Collector {
         Collector {
             base,
             token,
@@ -674,6 +762,9 @@ impl Collector {
             claimed: vec![],
             second: BTreeMap::new(),
             complete2: true,
+            reads: BTreeMap::new(),
+            ep_before: 0,
+            late,
         }
     }
     fn at(&self, ph: Ph) -> Collector {
@@ -770,8 +861,49 @@ impl Collector {
                     }
                 }
             }
+            Ph::Epoch(_) => vec![Move::call(Site::GcEpochGet, Op::Get { key: Key::epoch() }, self.clone())],
+            Ph::Relist(r) => match &r.todo {
+                None => vec![Move::call(
+                    Site::GcRelistList,
+                    Op::ListPage { prefix: Prefix::class(Class::Manifest), token: r.tok.clone() },
+                    self.clone(),
+                )],
+                Some(todo) => {
+                    let mut out: Vec<Move<Collector>> = todo.iter().map(|k| Move::call(Site::GcReread, Op::Get { key: *k }, self.clone())).collect();
+                    if todo.is_empty() {
+                        let to = self.at(Ph::Relist(Relist::new(r.round + 1)));
+                        out.push(Move::local(Site::GcRelistList, format!("round {} read; LIST the manifests again", r.round), to));
+                    }
+                    out
+                }
+            },
             Ph::Done => vec![],
         }
+    }
+
+    /// The re-LIST has shown every page: what is unread (`needs_reread`), and what the kernel says to do about it (`relist_next`).
+    fn relist_verdict(&self, r: &Relist) -> Collector {
+        let todo: BTreeSet<Key> = r
+            .listed
+            .iter()
+            .filter(|(k, etag)| {
+                let same = self.reads.get(k) == Some(etag);
+                gc_hop::needs_reread(self.reads.contains_key(k), same)
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        match gc_hop::relist_next(todo.is_empty(), r.round) {
+            gc_hop::RelistStep::Done => self.at(Ph::Epoch(EpStage::After)),
+            gc_hop::RelistStep::Reread => self.at(Ph::Relist(Relist { todo: Some(todo), ..r.clone() })),
+            gc_hop::RelistStep::GiveUp => self.unverified(),
+        }
+    }
+
+    /// The second scan cannot be trusted (an epoch or a root unreadable, the re-LIST gave up): every claimed pack is kept.
+    fn unverified(&self) -> Collector {
+        let mut c = self.clone();
+        c.complete2 = false;
+        c.at(Ph::Final { i: 0, st: FinalSt::Decide })
     }
 
     /// The first scan ends: decide.
@@ -787,7 +919,14 @@ impl Collector {
                 let mut c = self.clone();
                 c.complete2 = s.complete;
                 c.second = s.flags.clone();
-                c.at(Ph::Final { i: 0, st: FinalSt::Decide })
+                c.reads = s.reads.clone();
+                if !s.complete {
+                    c.at(Ph::Final { i: 0, st: FinalSt::Decide })
+                } else if self.late {
+                    c.at(Ph::Epoch(EpStage::Late))
+                } else {
+                    c.at(Ph::Relist(Relist::new(0)))
+                }
             }
         }
     }
@@ -816,7 +955,9 @@ impl Collector {
         } else {
             // The second scan asks about the claimed packs only; with none there is nothing to scan.
             let s = Scan::new(self.claimed.iter().map(|c| c.0));
-            self.at(Ph::Scan2(s))
+            let mut c = self.clone();
+            c.second = s.flags.clone();
+            if self.late { c.at(Ph::Scan2(s)) } else { c.at(Ph::Epoch(EpStage::Before)) }
         }
     }
 
@@ -828,7 +969,7 @@ impl Collector {
         let mut c = self.clone();
         match &self.ph {
             Ph::ListChunks(_) => match reply {
-                Some(Reply::Listed { keys, next }) => {
+                Some(Reply::Listed { keys, next, .. }) => {
                     for k in keys {
                         match k.class {
                             Class::Chunk => {
@@ -852,6 +993,61 @@ impl Collector {
                 s.on_reply(op, reply);
                 c.ph = if matches!(self.ph, Ph::Scan1(_)) { Ph::Scan1(s) } else { Ph::Scan2(s) };
             }
+            Ph::Epoch(stage) => {
+                let value = match reply {
+                    Some(Reply::Got { body: Body::Epoch(t), .. }) => Some(u64::from(*t)),
+                    Some(Reply::NotFound) => Some(0),
+                    _ => None,
+                };
+                match (stage, value) {
+                    // An epoch that cannot be read keeps every pack (`copy_epoch_unreadable`).
+                    (_, None) => return self.unverified(),
+                    (EpStage::Before, Some(v)) => {
+                        c.ep_before = v;
+                        c.ph = Ph::Scan2(Scan::new(self.claimed.iter().map(|x| x.0)));
+                    }
+                    (EpStage::Late, Some(v)) => {
+                        c.ep_before = v;
+                        c.ph = Ph::Relist(Relist::new(0));
+                    }
+                    (EpStage::After, Some(v)) => {
+                        c.complete2 = c.complete2 && gc_hop::epoch_stable(self.ep_before, v);
+                        c.ph = Ph::Final { i: 0, st: FinalSt::Decide };
+                    }
+                }
+            }
+            Ph::Relist(r) => match (&r.todo, reply) {
+                (None, Some(Reply::Listed { keys, etags, next })) => {
+                    let mut r2 = r.clone();
+                    r2.listed.extend(keys.iter().copied().zip(etags.iter().copied()));
+                    r2.tok = next.clone();
+                    if next.is_none() {
+                        return self.relist_verdict(&r2);
+                    }
+                    c.ph = Ph::Relist(r2);
+                }
+                (Some(todo), Some(Reply::Got { etag, body })) => {
+                    let Op::Get { key } = op else { return self.unverified() };
+                    for (p, f) in c.second.iter_mut() {
+                        if body.names() >> p & 1 == 1 {
+                            f.0 = true;
+                        }
+                    }
+                    c.reads.insert(*key, *etag);
+                    let mut todo = todo.clone();
+                    todo.remove(key);
+                    c.ph = Ph::Relist(Relist { todo: Some(todo), ..r.clone() });
+                }
+                // A manifest that vanished before it was read is deleted, not unreadable; it is not recorded as read.
+                (Some(todo), Some(Reply::NotFound)) => {
+                    let Op::Get { key } = op else { return self.unverified() };
+                    let mut todo = todo.clone();
+                    todo.remove(key);
+                    c.ph = Ph::Relist(Relist { todo: Some(todo), ..r.clone() });
+                }
+                // A read or a LIST that fails: the rounds are given up (`relist_gave_up`) and every pack is kept.
+                _ => return self.unverified(),
+            },
             Ph::Decide { queue, mb: Some(m) } => {
                 let mut m = m.clone();
                 m.on_reply(reply);
@@ -890,7 +1086,7 @@ impl Collector {
 
     fn restart(&self) -> Collector {
         // A new pass, a new lease token; the claims the dead pass left stay (nobody removes them).
-        Collector::fresh(self.base, self.token + 8)
+        Collector::fresh(self.base, self.token + 8, self.late)
     }
 }
 
@@ -961,7 +1157,7 @@ impl Actor for Role {
         match self {
             Role::Writer(a) => Role::Writer(a.on_ambiguous(op)),
             Role::Forker(a) => Role::Forker(a.on_ambiguous()),
-            Role::Cutter(a) => Role::Cutter(a.done()),
+            Role::Cutter(a) => Role::Cutter(a.on_ambiguous()),
             // A purge that errors is retried whole: the same delete again.
             Role::Purger(a) => Role::Purger(a.clone()),
             Role::Collector(a) => Role::Collector(a.on_reply(op, None)),
@@ -1099,26 +1295,53 @@ pub fn evacuation(only_p1: bool) -> Gc {
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
 
-/// A cut whose PUT is still in flight when the volume's guest overwrites the blocks and flushes (V4-REVIEW CE-C: "a cut checks nothing"). The
-/// cut holds its head's flush lock from its read to its landing, and the guest's flush waits for it: the pack is still named by the head when
-/// the snapshot lands, and the pass's second LIST of the snapshots (it starts after the first scan has read the head) finds it. Safe.
+/// A cut whose PUT is still in flight when the volume's guest overwrites the blocks and flushes (V4-REVIEW CE-C: "a cut checks
+/// nothing"). The cut holds its head's flush lock from its read to its epoch bump, and the guest's flush waits for it: the pack is still
+/// named by the head when the snapshot lands, and the pass's second LIST of the snapshots finds it. Safe with the lock
+/// (`CutOrder::Unlocked`: not).
 pub fn cut_in_flight(only_p1: bool) -> Gc {
+    cut_in_flight_with(CutOrder::Production, only_p1)
+}
+
+pub fn cut_in_flight_with(order: CutOrder, only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
-    let actors = vec![Collector::new(1), Cutter::new(1, 1), Writer::new(1, 1, vec![Job::Drop(bit(0))])];
+    let actors = vec![Collector::new(1), Cutter::with(1, 1, order), Writer::new(1, 1, vec![Job::Drop(bit(0))])];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
 
-/// The cut that is not safe: a fork C of V lands after the pass's LIST of the manifests (V drops the pack), and C is then cut into S
-/// (after the pass's LIST of the snapshots) and drops the pack. The pass's second scan reads C before the drop and sees no snapshot: the
-/// pack is named by S alone. A re-LIST of the manifests cannot find S; only a cut's own mark can (`gc_hop`'s copy epoch).
+/// The cut that is not safe without the epoch: a fork C of V lands after the pass's LIST of the manifests (V drops the pack), and C is then
+/// cut into S after its LIST of the snapshots and drops the pack. The second scan reads C before the drop and finds no snapshot: S names
+/// the pack alone, and a re-LIST of the manifests cannot find a snapshot. The cut's epoch bump does: the pass sees the epoch move.
 pub fn fork_then_cut(only_p1: bool) -> Gc {
+    fork_then_cut_with(CutOrder::Production, false, only_p1)
+}
+
+/// [`fork_then_cut`] with the cut's calls in another order (`CutOrder`), or the pass reading its epoch late: the orders production does
+/// not have, each of which loses the pack.
+pub fn fork_then_cut_with(order: CutOrder, epoch_late: bool, only_p1: bool) -> Gc {
+    let store = Store::with(volume(1, bit(0)));
+    let collector = if epoch_late { Collector::epoch_late(1) } else { Collector::new(1) };
+    let actors = vec![
+        collector,
+        Forker::new(Key::manifest(1), 2),                        // 1: fork V -> C
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]),              // 2: V drops the pack
+        Cutter::with(2, 1, order).after(1),                      // 3: cut C -> S
+        Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1),     // 4: C drops the pack (it waits for the cut's lock)
+    ];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+}
+
+/// A snapshot cut from V is tagged (a copy of the snapshot, like a fork: `publish_tag` with the snapshot's bytes) and then deleted
+/// (V4-REVIEW finding 3's schedule): the tag is the only root left to name the pack once V drops it. The tag's recheck rolls it back when
+/// the snapshot is gone; the pass finds a tag that stays in its re-LIST.
+pub fn tag_of_a_cut(only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
-        Forker::new(Key::manifest(1), 2),                        // 1: fork V -> C
-        Writer::new(1, 1, vec![Job::Drop(bit(0))]),              // 2: V drops the pack
-        Cutter::new(2, 1).after(1),                              // 3: cut C -> S
-        Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1),     // 4: C drops the pack (it waits for the cut's lock)
+        Cutter::new(1, 1),                                     // 1: cut V -> S1
+        Forker::new(Key::snapshot(1), 2).after(1),             // 2: tag S1 as manifest 2
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]).after(1),   // 3: V drops the pack once its cut returned
+        Purger::new(9, vec![1]).after(1),                      // 4: the snapshot is deleted
     ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
