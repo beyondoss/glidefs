@@ -33,7 +33,7 @@ pub(crate) async fn acquire_lease(
 ) -> Result<(u64, u64)> {
     let path = ObjectPath::from(key.to_string());
     let expires = now_ms + ttl_ms;
-    for _ in 0..16 {
+    for _ in 0..gc_liveness::LEASE_ATTEMPTS {
         let (prev, opts) = match store.get(&path).await {
             Ok(r) => {
                 let etag = r.meta.e_tag.clone();

@@ -297,6 +297,8 @@ pub const LEASE_TTL_MS: u64 = 900_000;
 pub const CLAIM_BUDGET_MS: u64 = 60_000;
 /// How long past its expiry a lone lease waits before it is deleted (ms): the clock-skew allowance between collectors.
 pub const REAP_MARGIN_MS: u64 = 300_000;
+/// How many times a lease take retries a lost conditional PUT before it gives up loudly (another taker advanced the lease each time).
+pub const LEASE_ATTEMPTS: u32 = 16;
 /// A token is `now_ms << 16` at least: the low 16 bits count the tokens one millisecond issues.
 pub const TOKEN_SHIFT: u64 = 65536;
 
