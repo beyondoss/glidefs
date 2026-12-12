@@ -547,6 +547,14 @@ struct CreateGate {
     release: tokio::sync::Notify,
 }
 
+/// A PUT held between its read of the map and its read of the going-live hold, for tests that interleave a create with it.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Default)]
+pub struct LookupGate {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
 /// What `claim_export` took.
 enum Claim {
     /// Nothing to remove: a detach reports.
@@ -813,6 +821,9 @@ pub struct ExportRouter {
     /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
     #[cfg(any(test, feature = "test-utils"))]
     create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
+    /// Test seam: a create's PUT stops after its read of the map, before it reads the going-live hold, until released (`after_map_lookup`).
+    #[cfg(any(test, feature = "test-utils"))]
+    lookup_gate: parking_lot::Mutex<Option<Arc<LookupGate>>>,
     /// Failed-create unwinds that left a kernel device or an owed teardown behind (`glidefs_cleanup_failures_total`).
     cleanup_failures: AtomicU64,
     /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
@@ -1214,6 +1225,8 @@ impl ExportRouter {
             cond_delete,
             #[cfg(any(test, feature = "test-utils"))]
             create_gate: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "test-utils"))]
+            lookup_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
             bless_failures: AtomicU64::new(0),
             pressure_flush_timeouts: AtomicU64::new(0),
@@ -2120,6 +2133,27 @@ impl ExportRouter {
     /// Count a failed `Creating -> Live` PUT of a create that was unwound for it.
     pub fn count_create_live_failure(&self) {
         self.unlive_creates.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test seam between the PUT's read of the map and its read of the hold: stops there while a test holds `lookup_gate`. Compiled to nothing
+    /// without `test-utils`; with it and no gate set, it returns at once.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn after_map_lookup(&self) {
+        let gate = self.lookup_gate.lock().clone();
+        if let Some(g) = gate {
+            g.reached.notify_one();
+            g.release.notified().await;
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-utils")))]
+    #[inline(always)]
+    pub async fn after_map_lookup(&self) {}
+
+    /// Hold (`Some`) or clear (`None`) the lookup gate.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_lookup_gate(&self, gate: Option<Arc<LookupGate>>) {
+        *self.lookup_gate.lock() = gate;
     }
 
     /// The name's fork head is `Creating`, its `Live` PUT not yet acknowledged: a re-PUT must not be answered with the export.
