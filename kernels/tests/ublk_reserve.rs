@@ -5,7 +5,7 @@
 //! register. A plain exhaustive search (this repo has no Stateright). Every transition is a call to the production kernel; the model owns only the
 //! scheduling and the reservation tokens, never a decision.
 
-use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, remaining_ms, wait_step, WaitStep, WAIT_DEADLINE_MS};
+use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, late_step, remaining_ms, Late, wait_step, WaitStep, WAIT_DEADLINE_MS};
 use std::collections::HashSet;
 
 const NEED: u64 = 1;
@@ -80,6 +80,17 @@ fn ur7_a_register_and_a_flush_are_bounded() {
     for e in [0, 1, 59_999, 60_000, 1 << 40] {
         assert_eq!(remaining_ms(e, WAIT_DEADLINE_MS) > 0, wait_step(1, e, WAIT_DEADLINE_MS) == WaitStep::Wait, "agrees with wait_step at {e}");
     }
+}
+
+/// `mut_release_before_late_register_returns`: an abandoned register holds its name until it returns; then a device is torn down (never published) and the
+/// name released.
+#[test]
+fn ur8_a_late_register_never_publishes_and_holds_its_name() {
+    assert_eq!(late_step(false, false, false), Late::Hold, "abandoned and still running: the name stays reserved");
+    assert_eq!(late_step(true, true, false), Late::TearDownRelease);
+    assert_eq!(late_step(true, false, false), Late::Release);
+    assert_eq!(late_step(true, true, true), Late::Deliver);
+    assert_eq!(late_step(false, false, true), Late::Hold);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

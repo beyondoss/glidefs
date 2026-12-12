@@ -4036,7 +4036,7 @@ impl ExportRouter {
     /// the name, under the lock), register (`ADD_DEV`..`START_DEV`, no lock), commit (under the lock, then the device-map flush with it dropped).
     /// A failed register gives its reservation back under the lock and returns the error it always did.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    async fn register_ublk(&self, name: &str, handler: Arc<BlockHandler>, queues: Option<u16>, deadline_ms: u64) -> Result<(), RouterError> {
+    async fn register_ublk(self: &Arc<Self>, name: &str, handler: Arc<BlockHandler>, queues: Option<u16>, deadline_ms: u64) -> Result<(), RouterError> {
         let t_lock = Instant::now();
         let reservation = {
             let mut ublk = self.ublk_server.lock().await;
@@ -4049,8 +4049,48 @@ impl ExportRouter {
         let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
         let t_add = Instant::now();
         // A panic in the register tears its kernel device down and fails loud (`register_caught`); the reservation is settled either way.
-        // The register and the map write after it share one deadline (`ublk_reserve_kernel::remaining_ms`): a hung kernel call or disk write is an error, not a name stuck `Pending`.
-        let built = reservation.register_within(deadline_ms).await;
+        // The register runs in a task of its own that owns the reservation until the register (its blocking thread included) returns. The caller waits at most the
+        // add's deadline (`ublk_reserve_kernel::remaining_ms`; the map write after it shares it). A caller that gives up fails loudly, and the name stays reserved
+        // until the register returns: then a device it built is deleted, never published, and the name released (`late_step`, `finish_late_register`).
+        let reservation = Arc::new(reservation);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        {
+            let (router, reservation) = (Arc::clone(self), Arc::clone(&reservation));
+            tokio::spawn(async move {
+                let built = reservation.register_caught().await;
+                if let Err(built) = tx.send(built) {
+                    router.finish_late_register(&reservation, built).await;
+                }
+            });
+        }
+        let budget = std::time::Duration::from_millis(glidefs_kernels::ublk_reserve_kernel::remaining_ms(0, deadline_ms));
+        let built = match tokio::time::timeout(budget, &mut rx).await {
+            Ok(Ok(built)) => built,
+            Ok(Err(_)) => Err(anyhow::anyhow!("ublk register task for '{name}' ended without a result")),
+            Err(_) => {
+                // Closed first, so a result sent from here on is the task's to clean up; one already sent is ours.
+                rx.close();
+                match rx.try_recv() {
+                    Ok(built) => built,
+                    Err(_) => {
+                        use glidefs_kernels::ublk_reserve_kernel::{late_step, Late};
+                        crate::block::ublk::ADD_DEADLINES_EXPIRED.fetch_add(1, Ordering::Relaxed);
+                        error!(export = %name, deadline_ms, "ublk register hit its deadline: the name stays reserved until it returns");
+                        // `Hold` is the only answer for a register still running; whatever else the kernel said would release the name under it.
+                        let held = matches!(late_step(false, false, false), Late::Hold);
+                        if !held {
+                            let _ = self.ublk_server.lock().await.commit_device(&reservation, Err(anyhow::anyhow!("ublk register abandoned at its deadline")));
+                            self.ublk_settled.notify_waiters();
+                        }
+                        return Err(RouterError::Io(std::io::Error::other(format!(
+                            "ublk register for '{name}' did not finish in {}s{}",
+                            deadline_ms / 1000,
+                            if held { "; the name stays reserved until it returns" } else { "" }
+                        ))));
+                    }
+                }
+            }
+        };
         let add_device_ms = t_add.elapsed().as_millis() as u64;
         let (committed, flush) = {
             let mut ublk = self.ublk_server.lock().await;
@@ -4114,6 +4154,37 @@ impl ExportRouter {
         info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
         info!(export = %name, path = %path.display(), "ublk device registered");
         Ok(())
+    }
+
+    /// A register returned after its caller gave up (`ublk_reserve_kernel::late_step`): a device it built is deleted, never published, and its name is
+    /// released (the commit of an error under its own reservation) and the waiters woken.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn finish_late_register(&self, reservation: &crate::block::ublk::Reservation, built: anyhow::Result<crate::block::ublk::device::UblkDevice>) {
+        use glidefs_kernels::ublk_reserve_kernel::{late_step, Late};
+        let name = reservation.name();
+        let outcome = match (late_step(true, built.is_ok(), false), built) {
+            (Late::TearDownRelease, Ok(device)) => match crate::block::ublk::unregister_device(name, device).await {
+                Ok(()) => anyhow::anyhow!("late register torn down"),
+                Err(u) => {
+                    crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    error!(export = %name, error = %u, "a ublk register returned after its deadline and its device could not be taken down: the device is leaked");
+                    anyhow::anyhow!("late register: taking its device down failed: {u}")
+                }
+            },
+            (_, Err(e)) => e,
+            // `late_step` is `TearDownRelease` exactly for a built device and `Release` for a failure; nothing else is possible for an abandoned, returned register.
+            (_, Ok(device)) => {
+                error!(export = %name, "late_step did not tear down a late device: taking it down");
+                let _ = crate::block::ublk::unregister_device(name, device).await;
+                anyhow::anyhow!("late register torn down")
+            }
+        };
+        {
+            let mut ublk = self.ublk_server.lock().await;
+            let _ = ublk.commit_device(reservation, Err(outcome));
+        }
+        self.ublk_settled.notify_waiters();
+        crate::block::ublk::LATE_REGISTER_CLEANUPS.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Take the named ublk device out of the table. A name whose register is running, or whose device another call is tearing down, is waited
@@ -10235,23 +10306,31 @@ mod tests {
             assert!(again.is_ok(), "the name can be reserved again");
         }
 
-        /// A register that never returns (a hung kernel call) fails loudly at the add's deadline: the creator gets an error, it is counted, and the name
-        /// leaves `Pending` with its slots back. Red under `mut_wait_ignores_deadline`.
+        /// A register that does not return (a hung kernel call) fails the add loudly at its deadline and is counted, but its name stays reserved: nothing
+        /// can add or take the name under the running register. When the register returns late, its name is released and counted
+        /// (`glidefs_ublk_late_register_cleanups_total`). Red under `mut_wait_ignores_deadline` (no deadline) and `mut_release_before_late_register_returns`.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn ublk_reserve_a_hung_register_fails_loudly_at_its_deadline() {
+        async fn ublk_reserve_a_late_register_holds_its_name_until_it_returns() {
             let temp = TempDir::new().unwrap();
             let router = router_with_export(&temp, "h").await;
             let fault = router.ublk_server.lock().await.register_fault();
-            fault.mode.store(1, Relaxed); // the gate is never opened: the register hangs
+            fault.mode.store(1, Relaxed); // the gate stays shut: the register hangs
             let handler = router.get_handler("h").await.unwrap();
-            let expired = crate::block::ublk::ADD_DEADLINES_EXPIRED.load(Relaxed);
+            let (expired, late) = (crate::block::ublk::ADD_DEADLINES_EXPIRED.load(Relaxed), crate::block::ublk::LATE_REGISTER_CLEANUPS.load(Relaxed));
             let err = tokio::time::timeout(Duration::from_secs(10), router.register_ublk("h", Arc::clone(&handler), None, 200))
                 .await
                 .expect("the add is bounded by its deadline")
                 .unwrap_err();
             assert!(err.to_string().contains("did not finish"), "{err}");
             assert!(crate::block::ublk::ADD_DEADLINES_EXPIRED.load(Relaxed) > expired, "the expiry is counted");
-            assert_eq!(pending(&router).await, 0, "the name left Pending");
+            assert_eq!(pending(&router).await, 1, "the name stays reserved while the register runs");
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 1, "and so do its slots");
+            let again = router.ublk_server.lock().await.reserve_device("h", Arc::clone(&handler), None, &router.ublk_settled).await;
+            assert!(again.is_err(), "no one else can take the name");
+
+            fault.gate.add_permits(1); // the register returns late (a failure here; a built device is torn down by the same path)
+            until(|| crate::block::ublk::LATE_REGISTER_CLEANUPS.load(Relaxed) > late).await;
+            assert_eq!(pending(&router).await, 0, "the name is released once the register has returned");
             assert_eq!(router.ublk_server.lock().await.queues_held(), 0, "its slots are back");
             fault.mode.store(0, Relaxed);
             let again = router.ublk_server.lock().await.reserve_device("h", handler, None, &router.ublk_settled).await;

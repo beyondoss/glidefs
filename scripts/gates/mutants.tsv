@@ -202,6 +202,7 @@ mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_an
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
+mut_release_before_late_register_returns	y	glidefs:ublk_reserve_a_late_register_holds_its_name_until_it_returns	-
 mut_rollback_ignores_inc	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_tag_fork_skips_recheck	y	kernels	-

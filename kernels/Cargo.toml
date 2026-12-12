@@ -413,6 +413,8 @@ mut_recover_ignores_reservation = []
 mut_wait_never_gives_up = []
 # ublk_reserve_kernel: a register or a device-map write waits for ever (no deadline): `ublk_reserve.rs` ur7.
 mut_wait_ignores_deadline = []
+# ublk_reserve_kernel: the name of a register its caller gave up on is released while the register still runs: `ublk_reserve.rs` ur8.
+mut_release_before_late_register_returns = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 mut_legacy_retries_any_error = []
