@@ -417,6 +417,12 @@ mut_step_takes_unowned_field_from_writer = ["glidefs-kernels/mut_step_takes_unow
 mut_ver_not_bumped = ["glidefs-kernels/mut_ver_not_bumped"]
 mut_zero_held_below_is_fenced = ["glidefs-kernels/mut_zero_held_below_is_fenced"]
 
+# `create_kernel` mutants (kernels/Cargo.toml).
+mut_child_live_before_recheck = ["glidefs-kernels/mut_child_live_before_recheck"]
+mut_rollback_ignores_inc = ["glidefs-kernels/mut_rollback_ignores_inc"]
+mut_attach_serves_creating = ["glidefs-kernels/mut_attach_serves_creating"]
+mut_exists_retries_put = ["glidefs-kernels/mut_exists_retries_put"]
+
 [dependencies]
 glidefs-kernels = { path = "../kernels" }
 console-subscriber = { version = "0.5", optional = true }
