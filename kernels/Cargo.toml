@@ -583,6 +583,13 @@ mut_child_live_before_recheck = []
 mut_rollback_ignores_inc = []
 # A reader of a Creating head serves it.
 mut_attach_serves_creating = []
+# promote_plan (K5): `kernels/tests/promote_plan.rs` and Verus red under each.
+mut_promote_indexes_before_recheck = []
+mut_promote_rollback_ignores_etag = []
+mut_existing_base_indexed_unchecked = []
+mut_index_refusal_keeps_base = []
+mut_tag_replaces_base_entry = []
+mut_promote_nonce_random = []
 
 # compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
 mut_compaction_drops_newest = []

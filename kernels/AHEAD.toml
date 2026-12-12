@@ -27,4 +27,15 @@ since = "2026-12-11"
 fn = "create_kernel::rollback_plan"
 tracker = "G3-K4"
 wired_by = "G3 head wiring (Creating head, attach path router:2486-2495, MetaStore delete_if)"
+
+[[ahead]]
+fn = "promote_plan::pick_nonce"
+tracker = "G3-K5"
+wired_by = "G3 promote wiring (base trailer nonce, MetaStore delete_if)"
+since = "2026-12-11"
+
+[[ahead]]
+fn = "promote_plan::owner_of"
+tracker = "G3-K5"
+wired_by = "G3 promote wiring (base trailer nonce, MetaStore delete_if)"
 since = "2026-12-11"
