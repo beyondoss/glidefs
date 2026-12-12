@@ -176,7 +176,10 @@ if base:
         for k, r in sorted(listed.items()):
             ks = " ".join(map(str, k))
             if r[5] == "gap" and k not in bgap and not (k in bsites and bsites[k][0] == "OPEN" and k not in bok):
-                bad.append(f"GAP-GREW {ks}: not a tracked gap, nor an open site, on {base}; fix the site (the gap set only shrinks)")
+                # same (family, file, fn, kind) as a base gap row but fewer calls: the gap shrank, not grew; restamp the row, do not fail
+                if any(b[:4] == k[:4] and b[4] > k[4] for b in bgap):
+                    print(f"GAP-SHRANK {ks}: fewer calls than the base's gap row for the same fn/kind; restamp {ROWS} (not a failure)")
+                else: bad.append(f"GAP-GREW {ks}: not a tracked gap, nor an open site, on {base}; fix the site (the gap set only shrinks)")
             if r[5] == "ok" and k not in bok:
                 if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
                 elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")

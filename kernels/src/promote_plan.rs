@@ -467,6 +467,7 @@ pub open spec fn index_plan_spec(new: Kind, same_target: bool, existing: Option<
     }
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 pub fn index_plan(new: Kind, same_target: bool, existing: Option<Kind>) -> (p: IxPlan)
     ensures
         p == index_plan_spec(new, same_target, existing),

@@ -55,6 +55,7 @@ pub open spec fn admit_spec(w: Walk, chunk_offset: u32, offset: u32, comp_length
     }
 }
 
+#[allow(clippy::collapsible_if)] // verus! exec code: Verus has no let chains
 pub fn admit(w: Walk, chunk_offset: u32, offset: u32, comp_length: u32) -> (r: Option<Walk>)
     ensures
         r == admit_spec(w, chunk_offset, offset, comp_length),
