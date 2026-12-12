@@ -10,6 +10,8 @@ fn = "head_kernel"
 tracker = "gfs-head-register-wiring"
 wired_by = "#236"
 since = "2026-12-12"
+
+[[ahead]]
 fn = "pack_window"
 tracker = "gfs-pack-window-wiring"
 wired_by = "G3 pack window wiring lane"
