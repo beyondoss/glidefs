@@ -5645,6 +5645,11 @@ impl ExportRouter {
     }
 
     /// An attach was interrupted with no runtime to unwind it: counted, never silent; the purge of the name deletes what it wrote.
+    /// A registered block device an interrupted attach left behind, with no runtime to remove it on (`glidefs_cleanup_failures_total`).
+    pub fn count_device_left(&self, name: &str) {
+        self.fail_cleanup(name, "the block device of an interrupted attach was left registered (no runtime to remove it on)");
+    }
+
     pub fn count_skipped_unwind(&self, name: &str, attempt: Option<&UnsavedAttempt>) {
         self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
         if let Some(a) = attempt {

@@ -812,6 +812,18 @@ async fn create_or_attach_volume(
     }
 }
 
+/// The volume name a route carries, in the one segment position that carries it (the routes of `handle_request`): `exports/{name}[/..]`,
+/// `resolve/{name}`, `images/{name}`, `manifests/{prefix}/{name}`, `manifests/{prefix}/bases/{name}`, `bless|profile/{prefix}/{name}`. A pool
+/// prefix, a snapshot sequence or an owner is not a volume name.
+fn volume_name_of<'a>(parts: &[&'a str]) -> Option<&'a str> {
+    match parts {
+        ["api", "exports", name, ..] | ["api", "resolve", name] | ["api", "images", name] => Some(name),
+        ["api", "manifests", _, "bases", name] | ["api", "manifests", _, name] => Some(name),
+        ["api", "bless" | "profile", _, name] => Some(name),
+        _ => None,
+    }
+}
+
 /// A create of `name` has not yet acknowledged its head's `Live` PUT: every other request for the name is told to retry.
 fn going_live_response(name: &str) -> Response<BoxBody> {
     error_response(
@@ -912,15 +924,28 @@ impl Drop for AttachGuard {
                 drop(pending);
             });
         } else {
-            // No runtime to run the unwind on: the export stays in the map until restart. Never silent. The attempt's intent is already durable;
-            // it leaves the live set as `attempt` drops here, and the sweep (or the next start's) decides it.
-            router.count_skipped_unwind(&name, attempt.as_ref());
-            // The export stays in the map with its head `Creating` and nothing will unwind it: the name stays held for the life of the process
-            // (every request on it answers 503), never released into a re-PUT that would be handed the export. The leak is the point.
-            if let Some(p) = pending {
-                std::mem::forget(p);
+            // No runtime on this thread. The guard lives in the create's spawned task (`handle_request`), so this is reached only when the task is
+            // dropped off a runtime thread, i.e. while a runtime is being torn down (the process is exiting). Unwind it anyway, synchronously, on a
+            // private runtime: the export leaves the map, its device goes, the head and the definition are purged, and only then is the name
+            // released, so the same code is right if a server is still serving.
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => {
+                    rt.block_on(unwind_unsaved(&router, &name, &transport, attempt.as_ref(), saved_here));
+                    drop(pending);
+                }
+                Err(e) => {
+                    // Nothing can unwind it: owed whole to the sweep, counted (a registered device is left too), and the name stays held for the
+                    // life of the process, never released into a re-PUT that would be handed an export whose head is `Creating`.
+                    router.count_skipped_unwind(&name, attempt.as_ref());
+                    if self.registered {
+                        router.count_device_left(&name);
+                    }
+                    if let Some(p) = pending {
+                        std::mem::forget(p);
+                    }
+                    error!(export = %name, error = %e, "attach interrupted with no runtime and none could be built: its intent is left to the sweep, the name stays held");
+                }
             }
-            error!(export = %name, "attach interrupted with no runtime to unwind it on: its intent is left to the sweep");
         }
     }
 }
@@ -941,13 +966,16 @@ where
     let path = uri.path().to_string();
     let path_parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
 
-    // Every request that names a held name, in any position, other than the create's own PUT (which orders its own check after the map read),
-    // is refused while that name's create waits on its head's `Live` PUT. Fail closed: a DELETE (purge), drain, snapshot, tag, promote, a bless or
-    // profile, a manifest HEAD or a resolve must not read or act on a head still `Creating`. `api/exports/{name}` is the export routes;
-    // `api/resolve/{name}`, `api/images/{name}`, `api/manifests/{prefix}[/bases]/{name}`, `api/bless|profile/{prefix}/{name}` are the others.
+    // Every request that names a held name, other than the create's own PUT (which orders its own check after the map read), is refused while
+    // that name's create waits on its head's `Live` PUT: a DELETE (purge), drain, snapshot, tag, promote, a bless or profile, a manifest HEAD or a
+    // resolve must not read or act on a head still `Creating`. Only the segment that carries a volume name is read (`volume_name_of`): a pool
+    // prefix, a snapshot sequence or an owner that equals a held name is not that volume. instd's cleanup DELETE of a held name gets this 503
+    // only while the create is in flight; the hold is released when the create ends (acknowledged or unwound).
     let is_create_put = method == Method::PUT && matches!(path_parts.as_slice(), ["api", "exports", _]);
-    if !is_create_put && path_parts.len() > 2 && path_parts[2..].iter().any(|seg| router.is_going_live(seg)) {
-        let held = path_parts[2..].iter().find(|seg| router.is_going_live(seg)).copied().unwrap_or("");
+    if !is_create_put
+        && let Some(held) = volume_name_of(&path_parts)
+        && router.is_going_live(held)
+    {
         return Ok(going_live_response(held));
     }
 
@@ -4763,6 +4791,40 @@ mod tests {
         assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "released: the re-PUT is answered");
     }
 
+    /// The gate reads the one segment that carries a volume name: a snapshot sequence or a manifest prefix equal to a held name is not that volume.
+    #[tokio::test]
+    async fn the_held_name_gate_reads_only_the_volume_name_segment() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+        let config = crate::config::ExportConfig {
+            name: "vol1".to_string(),
+            size_gb: 0.01,
+            s3_prefix: Some("base".to_string()),
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        for (m, uri) in [(Method::GET, "/api/exports/base/snapshots/vol1"), (Method::HEAD, "/api/manifests/vol1/other"), (Method::HEAD, "/api/manifests/vol1/bases/other"), (Method::GET, "/api/bless/vol1/other")] {
+            let resp = request(&router, m.clone(), uri, None).await;
+            assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
+        }
+        for (m, uri) in [(Method::GET, "/api/resolve/vol1"), (Method::HEAD, "/api/manifests/p/vol1"), (Method::HEAD, "/api/manifests/p/bases/vol1"), (Method::GET, "/api/bless/p/vol1"), (Method::GET, "/api/profile/p/vol1"), (Method::GET, "/api/exports/vol1/snapshots")] {
+            let resp = request(&router, m.clone(), uri, None).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}");
+        }
+        drop(pending);
+    }
+
     /// A PUT that read the map before a create of the same name inserted its hold and export, and meets that export in `create_export`
     /// (`Ok(None)`), is answered 503: the hold is read after the map. Pinned with a test-only seam between the two reads (`after_map_lookup`).
     #[tokio::test]
@@ -4806,10 +4868,10 @@ mod tests {
         drop(pending);
     }
 
-    /// An attach dropped with no runtime to unwind it on leaves its export in the map with its head `Creating`: the name must stay held (every
-    /// request on it 503), never released into a re-PUT that would be handed the export.
+    /// An attach dropped on a thread with no runtime (reached only while a runtime is torn down) unwinds synchronously on a private runtime,
+    /// then releases the name: the export leaves the map, the head is purged, the hold is released, and it is counted.
     #[test]
-    fn a_guard_dropped_with_no_runtime_keeps_the_name_held() {
+    fn a_guard_dropped_with_no_runtime_unwinds_then_releases_the_name() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let temp = TempDir::new().unwrap();
         let (router, guard) = rt.block_on(async {
@@ -4836,9 +4898,10 @@ mod tests {
             (router, guard)
         });
         assert!(router.is_going_live("vol1"));
-        drop(guard); // this thread is in no runtime: the unwind cannot be spawned
-        assert!(router.is_going_live("vol1"), "the hold outlives the guard: the export is still in the map with a Creating head");
-        assert!(rt.block_on(router.get_export_info("vol1")).is_some());
+        drop(guard); // this thread is in no runtime: the unwind runs on a private one
+        assert!(!router.is_going_live("vol1"), "released after the unwind");
+        assert!(rt.block_on(router.get_export_info("vol1")).is_none(), "the export left the map");
+        assert_eq!(router.unlive_creates(), 1, "counted");
     }
 
     /// The re-PUT reads the map first and the hold second (the create inserts the hold before the export is visible and drops it after the `Live`
