@@ -98,15 +98,21 @@ pub fn vol_id(name: &str) -> u128 {
 /// never routine, so the label set is the volumes it has happened to, not the fleet.
 static LIVE_PEER: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
-/// A commit that halted as a live peer: the kernel's ending for it (`manifest_publish::head_ending_of`) is `HaltLoud`, which is this count and
-/// an `error!` the alert pages on (`GlidefsSameTokenLivePeer`). A kernel that ended it quietly (`mut_live_peer_silent`) counts nothing.
-fn live_peer_halt(key: &str) {
+/// A commit that met a live peer: what happens is the kernel's verdict (`manifest_publish::head_ending_of(HeadFailure::LivePeer)`). `HaltLoud` halts the
+/// writer, counts `glidefs_same_token_live_peer_total{volume}` and logs the error the alert pages on (`GlidefsSameTokenLivePeer`); `Halt` halts without the
+/// count (`mut_live_peer_silent`); `Abandon` ends the writer as a lost volume.
+fn live_peer_halt(key: &str) -> Error {
     use glidefs_kernels::manifest_publish::{HeadEnding, HeadFailure, head_ending_of};
     let vol = key.rsplit('/').next().unwrap_or(key);
-    if head_ending_of(HeadFailure::LivePeer) == HeadEnding::HaltLoud {
+    let ending = head_ending_of(HeadFailure::LivePeer);
+    if ending == HeadEnding::HaltLoud {
         *LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(vol.to_string()).or_default() += 1;
     }
-    tracing::error!(volume = vol, "a live peer commits under this writer's token: two live writers on one volume; this writer halts");
+    tracing::error!(volume = vol, ?ending, "a live peer commits under this writer's token: two live writers on one volume; this writer ends");
+    match ending {
+        HeadEnding::Abandon => Error::Gone,
+        HeadEnding::Halt | HeadEnding::HaltLoud => Error::LivePeer,
+    }
 }
 
 /// The Prometheus text for the head register's counters.
@@ -717,10 +723,7 @@ impl HeadHandle {
                         Conflict::Gone => return Err(Error::Gone),
                         Conflict::Fenced => return Err(Error::Fenced { stored: stored.map_or(0, |f| f.head().tok) }),
                         Conflict::HaltConflict => return Err(Error::HaltConflict),
-                        Conflict::LivePeer => {
-                            live_peer_halt(&self.key);
-                            return Err(Error::LivePeer);
-                        }
+                        Conflict::LivePeer => return Err(live_peer_halt(&self.key)),
                         Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost => {
                             let (Some(f), Some(o)) = (stored, v.adopted) else { return Err(Error::Gone) };
                             let r = io.last_read(&f)?;
