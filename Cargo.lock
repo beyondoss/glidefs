@@ -1749,6 +1749,7 @@ dependencies = [
 name = "glidefs-kernels"
 version = "0.1.0"
 dependencies = [
+ "stateright",
  "trybuild",
  "vstd",
 ]

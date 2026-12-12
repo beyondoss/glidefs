@@ -34,6 +34,10 @@ pub enum ContentStoreError {
     #[error("S3 concurrency semaphore closed")]
     SemaphoreClosed,
 
+    /// A root this head landed has not been covered by the copy epoch and the epoch cannot be moved: nothing is published (`gc_hop::publish_fence`).
+    #[error("a landed copy is not covered by the copy epoch and the epoch cannot be moved: {0}")]
+    CopyUnfenced(String),
+
     #[error("purge refused to delete {0}: {1}")]
     PurgeRefused(String, &'static str),
 
@@ -504,6 +508,9 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// This head owes the copy epoch a bump (`gc_hop::unfenced_after_cut`, `unfenced_on_open`): a root it landed may not be covered. Its next
+    /// manifest publish moves the epoch first, and publishes nothing if it cannot, so the head cannot drop a pack that root names.
+    unfenced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
@@ -567,6 +574,7 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            unfenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -639,6 +647,7 @@ impl ContentStore {
     ) -> Result<ManifestSeen, ContentStoreError> {
         use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
+        self.fence_before_publish().await?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
         let opts = match publish_mode(seen.kind()) {
@@ -1041,6 +1050,9 @@ impl ContentStore {
         sequence: u64,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
+        if !self.snapshot_visible(name, sequence) {
+            return Ok(None);
+        }
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
         let result = self.object_store.get(&path).await;
@@ -1059,6 +1071,9 @@ impl ContentStore {
     /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
     pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
         self.check_circuit()?;
+        if let ForkSource::Snapshot(name, sequence) = source && !self.snapshot_visible(name, sequence) {
+            return Ok(None);
+        }
         let key = match source {
             ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
             ForkSource::Snapshot(name, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)),
@@ -1088,7 +1103,7 @@ impl ContentStore {
                     return Err(e.into());
                 }
             };
-            if let Some(filename) = meta.location.filename() && let Ok(seq) = filename.parse::<u64>() {
+            if let Some(filename) = meta.location.filename() && let Ok(seq) = filename.parse::<u64>() && self.snapshot_visible(name, seq) {
                 sequences.push(seq);
             }
         }
@@ -2161,6 +2176,128 @@ impl ContentStore {
                 self.take_back(&path, "pack claim").await;
                 failed.map_err(ContentStoreError::from)
             }
+        }
+    }
+
+    /// A root a copy landed is taken back: a cut's snapshot or a live tag whose copy epoch could not be moved (`note_copy` failed), taken back
+    /// before the head's flush lock is released, so no root the epoch never covered outlives the lock. A delete the store does not confirm leaves the key
+    /// owed (counted in `take_backs_failed`, logged at error, retried by `settle_takebacks`); [`Self::snapshot_owed`] says whether it still is.
+    pub async fn take_back_snapshot(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        let owed = self.delete_or_owe(&path, "snapshot whose copy epoch could not be moved").await;
+        if owed {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        owed
+    }
+
+    /// [`Self::take_back_snapshot`] for a tag (`manifests/{tag}`): also a snapshot's tag whose source was deleted before the recheck.
+    pub async fn take_back_tag(&self, tag: &str) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, manifest_s3_key(tag)));
+        let owed = self.delete_or_owe(&path, "tag whose copy epoch could not be moved").await;
+        if owed {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        owed
+    }
+
+    /// Whether the snapshot's take-back delete is still owed after one more try: such a snapshot is not served (an owned-cut retry must not
+    /// answer a cut the epoch never covered).
+    pub async fn snapshot_owed(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        if !self.owed_takebacks.lock().contains(&path) {
+            return false;
+        }
+        self.settle_takebacks().await;
+        self.owed_takebacks.lock().contains(&path)
+    }
+
+    /// Whether the snapshot may be listed, read for a fork or restored: not while a take-back of it is owed (`gc_hop::snapshot_visible`).
+    /// Read-only and synchronous, so the listing and the fork's reads consult the same fence a cut's refusal sets.
+    fn snapshot_visible(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        let owed = self.owed_takebacks.lock().contains(&path);
+        glidefs_kernels::gc_hop::snapshot_visible(owed)
+    }
+
+    /// This store is opened on a head, `existing` when the store already held its manifest: the process that held it may have died between
+    /// landing a cut and moving the epoch, which a new head (no manifest, so no root of its own) cannot have done. The kernel decides.
+    pub fn opened_on_head(&self, existing: bool) {
+        if glidefs_kernels::gc_hop::unfenced_on_open(existing) {
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A cut landed its snapshot and its bump's result is `bump_ok`: a failed bump leaves a root the epoch never covered, whatever became of
+    /// the take-back.
+    pub fn note_cut_bump(&self, bump_ok: bool) {
+        if glidefs_kernels::gc_hop::unfenced_after_cut(bump_ok) {
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether this head still owes the epoch a bump.
+    pub fn is_unfenced(&self) -> bool {
+        self.unfenced.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Before a manifest publish (the head may drop a pack): move the epoch if a landed root is not covered, and publish nothing if it cannot
+    /// (`gc_hop::publish_fence`). The bump follows every root that owed it, so it covers them.
+    async fn fence_before_publish(&self) -> Result<(), ContentStoreError> {
+        use glidefs_kernels::gc_hop::{Fence, publish_fence};
+        let owed = self.is_unfenced();
+        match publish_fence(owed, None) {
+            Fence::Publish => Ok(()),
+            Fence::Refuse => Err(ContentStoreError::CopyUnfenced("refused".into())),
+            Fence::BumpFirst => {
+                let bumped = self.note_copy().await;
+                match publish_fence(owed, Some(bumped.is_ok())) {
+                    Fence::Publish => {
+                        if bumped.is_ok() {
+                            self.unfenced.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(())
+                    }
+                    _ => Err(ContentStoreError::CopyUnfenced(bumped.err().map(|e| e.to_string()).unwrap_or_default())),
+                }
+            }
+        }
+    }
+
+    /// The pool's copy epoch (`{base}/copy.epoch`): 8 bytes, a fresh random nonzero value per copy, absent until the first copy.
+    fn copy_epoch_path(&self) -> ObjectPath {
+        ObjectPath::from(format!("{}/copy.epoch", self.base_path))
+    }
+
+    /// A cut (and a live tag: a copy of a head under its flush lock) moves the epoch once its root has landed, before the lock is released.
+    /// A collector pass reads the epoch before it LISTs a root class and trusts its scan only if it is unchanged after the last read
+    /// ([`glidefs_kernels::gc_hop::epoch_stable`], Theorem H): a snapshot that landed after the LIST is not read, and the head it copied may
+    /// drop the pack before the collector reads that. A fork, a snapshot's tag and a promote do not write here: the collector's re-LIST of the
+    /// manifests finds their roots (`gc_hop::relist_next`). Unconditional (last writer wins): any write moves it, and the value is fresh (axiom
+    /// `E-fresh`, 2^-64 repeat). An error fails the copy; a PUT that errored but landed only moves the epoch once more.
+    pub async fn note_copy(&self) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        // The epoch is a fence against the collector, written blind on purpose (no CAS): any write moves it, whichever copy lands last.
+        let fence_token = glidefs_kernels::gc_hop::epoch_token(rand::random::<u64>());
+        let result = self.object_store.put(&self.copy_epoch_path(), PutPayload::from(fence_token.to_le_bytes().to_vec())).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(())
+    }
+
+    /// The copy epoch now: `0` when no copy has ever landed in the pool.
+    pub async fn copy_epoch(&self) -> Result<u64, ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.get(&self.copy_epoch_path()).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(response) => {
+                let bytes = response.bytes().await?;
+                let raw: [u8; 8] = bytes.as_ref().try_into().map_err(|_| ContentStoreError::Undecodable(format!("copy.epoch is {} bytes, not 8", bytes.len())))?;
+                Ok(u64::from_le_bytes(raw))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(0),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -3430,6 +3567,18 @@ mod tests {
         raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(store.list_claims(0, 0xdef).await.unwrap().len(), 1, "and the claim is left alone");
         assert_eq!(store.owed_takebacks(), 0);
+    }
+
+    /// A store opened on a head that has no manifest owes the epoch nothing (a new head has no root of its own); one opened on an existing head does
+    /// (`gc_hop::unfenced_on_open`; red under `mut_hop_open_trusted` for the second).
+    #[tokio::test]
+    async fn a_head_opened_new_owes_no_bump_and_one_opened_existing_does() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        store.opened_on_head(false);
+        assert!(!store.is_unfenced(), "a new head owes a bump");
+        store.opened_on_head(true);
+        assert!(store.is_unfenced(), "an existing head is trusted to have bumped");
     }
 
     /// A take-back whose DELETE fails too is owed, counted, and removed by the next call that reaches the store (mutant-free: asserts the
