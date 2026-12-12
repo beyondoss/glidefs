@@ -188,6 +188,7 @@ mut_hop_refused_listed	y	glidefs:a_refused_cuts_snapshot_is_invisible_to_list_an
 mut_hop_relist_keys_only	y	glidefs:hop_tests::a_manifest_overwritten_after_it_was_read_is_read_again	-
 mut_hop_today	y	kernels	-
 mut_hop_unfenced_published	y	glidefs:a_head_with_an_unfenced_snapshot_publishes_nothing_until_the_epoch_moves	-
+mut_hop_snapshot_before_head	-	glidefs:a_snapshot_that_lands_names_only_packs_the_stored_head_names	-
 mut_hop_zero_token	-	kernels	-
 mut_image_delete_ignores_inc	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-

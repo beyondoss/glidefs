@@ -313,6 +313,8 @@ mut_hop_today = []
 mut_hop_epoch_late = []
 # gc_hop: a copy bumps the epoch before its root lands (Verus red).
 mut_hop_bump_before_land = []
+# gc_hop: a cut lands its snapshot before the head commits the packs the snapshot names (glidefs test `a_snapshot_that_lands_names_only_packs_the_stored_head_names`).
+mut_hop_snapshot_before_head = []
 # gc_hop: a cut does not hold its source head's flush lock until it bumps (Verus red).
 mut_hop_cut_unlocked = []
 # gc_hop: a copy may write the token 0, which a pool no copy touched reads (kernels `gc_hop::a_copy_never_writes_the_untouched_token`).
