@@ -19,10 +19,15 @@ pub struct SuiteCfg {
     pub spec: SpecCfg,
     /// How many of [`KEYS`] the clients use: fewer, and calls collide more.
     pub nkeys: usize,
+    /// Half the create-only writes are multipart (C1-mp): needs a backend with a `MultipartCreate`.
+    pub multipart: bool,
+    /// Send only the five operations of the production `MetaStore` (create, put_if, delete_if, get, list): an overwrite, a ranged read and an
+    /// unconditional delete become a create and a get.
+    pub metastore: bool,
 }
 
 impl SuiteCfg {
-    pub const CI: SuiteCfg = SuiteCfg { clients: 4, ops_per_client: 9, histories: 40, seed: 1, spec: SpecCfg { lost_retry_rejects: false, conflict_409: false }, nkeys: 6 };
+    pub const CI: SuiteCfg = SuiteCfg { clients: 4, ops_per_client: 9, histories: 40, seed: 1, spec: SpecCfg { lost_retry_rejects: false, conflict_409: false }, nkeys: 6, multipart: false, metastore: false };
 }
 
 struct Clock(AtomicU64);
@@ -51,7 +56,7 @@ impl Rng {
     }
 }
 
-async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -> Vec<Event> {
+async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize, cfg_mp: bool, metastore: bool) -> Vec<Event> {
     let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
     let mut etags: HashMap<Key, Vec<String>> = HashMap::new(); // what this client has seen of each key, to condition on later
     let mut out = Vec::with_capacity(n);
@@ -59,11 +64,10 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
         let key = KEYS[rng.below(nkeys)];
         let val = sh.next_val.fetch_add(1, SeqCst);
         let if_match = || -> Cond { Cond::IfMatch("\"stale-etag\"".into()) };
-        // The five operations of the production `MetaStore`: create, put_if (mostly at an etag this client saw, sometimes a stale one),
-        // get, delete_if, list. The object store's other calls (overwrite, delete, ranged GET, multipart) are not the trait's.
         let op = match rng.below(100) {
-            0..=29 => Op::Put { key, val, cond: Cond::Create },
-            30..=54 => {
+            0..=14 => Op::Put { key, val, cond: Cond::Overwrite },
+            15..=29 => Op::Put { key, val, cond: if cfg_mp && rng.below(2) == 0 { Cond::CreateMultipart } else { Cond::Create } },
+            30..=49 => {
                 let seen = etags.get(&key).filter(|v| !v.is_empty());
                 let cond = match seen {
                     Some(v) if rng.below(10) != 0 => Cond::IfMatch(v[rng.below(v.len())].clone()),
@@ -71,8 +75,14 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
                 };
                 Op::Put { key, val, cond }
             }
-            55..=74 => Op::Get { key },
-            75..=89 => {
+            50..=57 => Op::Get { key },
+            58..=63 => Op::Head { key },
+            64..=70 => {
+                let start = rng.below(BODY_LEN - 1);
+                Op::GetRange { key, start, end: start + 1 + rng.below(BODY_LEN - start) }
+            }
+            71..=78 => Op::Delete { key },
+            79..=87 => {
                 let seen = etags.get(&key).filter(|v| !v.is_empty());
                 let etag = match seen {
                     Some(v) if rng.below(8) != 0 => v[rng.below(v.len())].clone(),
@@ -81,6 +91,11 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
                 Op::DeleteIfMatch { key, etag }
             }
             _ => Op::List { group: [None, Some(0), Some(1)][rng.below(3)] },
+        };
+        let op = match op {
+            Op::Put { key, val, cond: Cond::Overwrite } if metastore => Op::Put { key, val, cond: Cond::Create },
+            Op::GetRange { key, .. } | Op::Delete { key } if metastore => Op::Get { key },
+            o => o,
         };
         let call = sh.clock.tick();
         let outcome = sh.store.call(&op).await;
@@ -97,7 +112,7 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
 /// One history on `store` under `base`: `cfg.clients` tasks of `cfg.ops_per_client` random calls each.
 pub async fn run_history(store: Arc<dyn ContractStore>, cfg: SuiteCfg, seed: u64) -> Vec<Event> {
     let sh = Arc::new(Shared { store, clock: Clock(AtomicU64::new(1)), next_val: AtomicU64::new(seed.wrapping_mul(1_000_003) << 8 | 1) });
-    let tasks: Vec<_> = (0..cfg.clients).map(|c| tokio::spawn(client(sh.clone(), c, seed * 31 + c as u64, cfg.ops_per_client, cfg.nkeys))).collect();
+    let tasks: Vec<_> = (0..cfg.clients).map(|c| tokio::spawn(client(sh.clone(), c, seed * 31 + c as u64, cfg.ops_per_client, cfg.nkeys, cfg.multipart, cfg.metastore))).collect();
     let mut h = Vec::new();
     for t in tasks {
         h.extend(t.await.expect("client task"));

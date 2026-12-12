@@ -368,6 +368,22 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
     }
 }
 
+impl ContentStoreError {
+    /// How a refused manifest publish failed (`manifest_publish::Failure`), or `None` for any other error (a transient store error: retry). The
+    /// one mapping the ending (`ending_of`) and the fence latch (`latches_fence`) both read.
+    pub fn publish_failure(&self) -> Option<glidefs_kernels::manifest_publish::Failure> {
+        use glidefs_kernels::manifest_publish::Failure;
+        match self {
+            ContentStoreError::ManifestFenced { .. } => Some(Failure::Fenced),
+            ContentStoreError::ManifestGone(_) => Some(Failure::Gone),
+            ContentStoreError::PreconditionFailed(_) => Some(Failure::Conflict),
+            ContentStoreError::ManifestUnversioned(_) => Some(Failure::Unversioned),
+            ContentStoreError::ManifestRaced(_) => Some(Failure::Raced),
+            _ => None,
+        }
+    }
+}
+
 impl From<object_store::Error> for ContentStoreError {
     fn from(e: object_store::Error) -> Self {
         match e {
@@ -426,6 +442,42 @@ static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Total failed take-back DELETEs since start.
 pub fn take_backs_failed() -> u64 {
     TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The refusal a conditional manifest PUT got, from the store's HTTP status. `object_store` reports a 412 as `Precondition`, and on a create-only
+/// PUT re-wraps that 412 (or a 304) as `AlreadyExists` with the `Precondition` / `NotModified` as its source (`aws/mod.rs`, `PutMode::Create`):
+/// both are `KeyExisted`. An `AlreadyExists` whose source is anything else is the 409 (`client/retry.rs`: `StatusCode::CONFLICT`).
+fn refusal_of(e: &object_store::Error) -> glidefs_kernels::manifest_publish::Refusal {
+    use glidefs_kernels::manifest_publish::Refusal;
+    match e {
+        object_store::Error::Precondition { .. } => Refusal::KeyExisted,
+        object_store::Error::AlreadyExists { source, .. }
+            if matches!(
+                source.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. })
+            ) =>
+        {
+            Refusal::KeyExisted
+        }
+        _ => Refusal::CreateConflict,
+    }
+}
+
+/// Publishes abandoned because the manifest key was deleted under them (a purge or fork rollback), by refusal: index 0 = 412, 1 = 409
+/// (`glidefs_manifest_publish_abandoned_total{cause}`).
+static PUBLISH_DELETE_RACE: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Publishes that lost every rebase attempt (`glidefs_manifest_publish_raced_total`): terminal (`Failure::Raced` is `Halt`).
+static MANIFEST_RACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total abandoned publishes since start: `(412, 409)`.
+pub fn publish_delete_race() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (PUBLISH_DELETE_RACE[0].load(Relaxed), PUBLISH_DELETE_RACE[1].load(Relaxed))
+}
+
+/// Total rebase-exhausted publishes since start.
+pub fn manifest_raced() -> u64 {
+    MANIFEST_RACED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A name under `manifests/` that is a sidecar of a manifest (boot set, boot-set metadata, run spec, legacy hot set), not a manifest. The one
@@ -515,7 +567,7 @@ impl ContentStore {
         seen: &ManifestSeen,
         held_token: u128,
     ) -> Result<ManifestSeen, ContentStoreError> {
-        use glidefs_kernels::manifest_publish::{Landing, Mode, Resolution, on_ambiguous, on_conflict, publish_mode};
+        use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
@@ -568,10 +620,24 @@ impl ContentStore {
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
+                                MANIFEST_RACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 return Err(ContentStoreError::ManifestRaced(name.to_string()));
                             }
                         }
-                        Resolution::Gone => return Err(ContentStoreError::ManifestGone(name.to_string())),
+                        Resolution::Gone => {
+                            // An absent re-read after a refusal is a DELETE that won (the S3 conditional-writes documentation: a create-only 409 means a
+                            // concurrent DELETE succeeded first): a purge or a fork rollback. The writer is abandoned, never retried, because a retry
+                            // would re-create a purged volume. Counted by cause.
+                            let refusal = refusal_of(&e);
+                            return match absent_after_refusal(refusal) {
+                                AbsentVerdict::Purged => {
+                                    PUBLISH_DELETE_RACE[refusal as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    warn!(name, ?refusal, "manifest publish abandoned: the key was deleted under it (a purge or a rollback)");
+                                    Err(ContentStoreError::ManifestGone(name.to_string()))
+                                }
+                                AbsentVerdict::Retry => continue,
+                            };
+                        }
                         Resolution::Fenced => {
                             let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
                             return Err(ContentStoreError::ManifestFenced {
@@ -1681,7 +1747,8 @@ impl ContentStore {
                         source: Box::new(e),
                     })
                 })?;
-            let payload = PutPayload::from(pack_bytes);
+            let size = pack_bytes.len() as u64;
+            let payload = PutPayload::from(bytes::Bytes::from(pack_bytes));
             let opts = PutOptions::from(PutMode::Create);
             // A small pack is exactly one PUT request -> one global write permit.
             let _permit = match &self.upload_semaphore {
@@ -1692,22 +1759,50 @@ impl ContentStore {
                 ),
                 None => None,
             };
-            let result = self.object_store.put_opts(path, payload, opts).await;
-            match &result {
-                Ok(_) => {
-                    self.record_s3_result(&result);
-                    debug!("uploaded chunk pack (single PUT)");
-                }
-                Err(object_store::Error::AlreadyExists { .. }) => {
-                    // Content-addressed dedup: identical pack already in S3.
-                    debug!("chunk pack already exists (dedup hit)");
-                    if let Some(cb) = &self.circuit_breaker {
-                        cb.record_success();
+            // `AlreadyExists` does not prove the pack is in the store: S3 answers a create-only PUT with 409 ConditionalRequestConflict when
+            // another operation on the key (a collector's DELETE) overlaps it, and the client maps that to `AlreadyExists`. So it is verified
+            // with a HEAD; `pack_put::after_exists` decides (stored only if present at the pack's size; absent: create again, bounded by
+            // `attempts::Site::PackCreate`; anything else: an error, the pack is not reported stored).
+            use glidefs_kernels::pack_put::{after_exists, Probe, Verdict};
+            let mut failed = 0u32;
+            loop {
+                let result = self.object_store.put_opts(path, payload.clone(), opts.clone()).await;
+                match &result {
+                    Ok(_) => {
+                        self.record_s3_result(&result);
+                        debug!("uploaded chunk pack (single PUT)");
+                        break;
                     }
-                }
-                Err(_) => {
-                    self.record_s3_result(&result);
-                    result?;
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        failed += 1;
+                        let head = self.object_store.head(path).await;
+                        let probe = match &head {
+                            Ok(meta) => Probe::Present { size_matches: meta.size == size },
+                            Err(object_store::Error::NotFound { .. }) => Probe::Absent,
+                            Err(_) => Probe::Unknown,
+                        };
+                        self.record_s3_result(&head);
+                        match after_exists(probe, failed) {
+                            Verdict::Stored => {
+                                debug!("chunk pack already exists at its size (dedup hit)");
+                                break;
+                            }
+                            Verdict::Create => {
+                                tracing::warn!(key = %path, failed, "a create-only pack PUT answered already-exists and the key is absent: created again");
+                            }
+                            Verdict::Fail => {
+                                tracing::error!(key = %path, failed, ?probe, "a create-only pack PUT answered already-exists and the pack is not verified in the store: not stored");
+                                return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                                    store: "pack-put",
+                                    source: format!("{path}: already-exists answered but the pack is not verified in the store ({probe:?}, try {failed})").into(),
+                                }));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.record_s3_result(&result);
+                        result?;
+                    }
                 }
             }
             Ok(entries)
@@ -2214,6 +2309,19 @@ mod tests {
         assert_eq!(store.updates.load(Ordering::SeqCst), 3, "the bound the loop had as a literal");
     }
 
+    /// The metric's `cause` is the store's real refusal: a create-only 412 (re-wrapped by `object_store` as `AlreadyExists` over a `Precondition`) is
+    /// 412 like an If-Match 412; only an `AlreadyExists` with no such source is the 409.
+    #[test]
+    fn a_refusal_is_classified_by_its_status() {
+        use glidefs_kernels::manifest_publish::Refusal;
+        let pre = || object_store::Error::Precondition { path: "m".into(), source: "412".into() };
+        let wrapped = |inner: object_store::Error| object_store::Error::AlreadyExists { path: "m".into(), source: Box::new(inner) };
+        assert_eq!(refusal_of(&pre()), Refusal::KeyExisted);
+        assert_eq!(refusal_of(&wrapped(pre())), Refusal::KeyExisted, "a create-only 412");
+        assert_eq!(refusal_of(&wrapped(object_store::Error::NotModified { path: "m".into(), source: "304".into() })), Refusal::KeyExisted);
+        assert_eq!(refusal_of(&object_store::Error::AlreadyExists { path: "m".into(), source: "409".into() }), Refusal::CreateConflict);
+    }
+
     /// `marker_release`: a publish deletes only the markers of packs its manifest names, and a marker whose delete the store did not confirm
     /// returns to the pending list (red under `mut_marker_released_unnamed` and `mut_marker_retired_unconfirmed`).
     #[tokio::test]
@@ -2287,6 +2395,105 @@ mod tests {
         async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
+    }
+
+    /// A store whose create-only PUT of a `.pack` answers `AlreadyExists` without storing anything, `conflicts` times (S3's 409
+    /// ConditionalRequestConflict against a racing DELETE, as the client maps it), counting the PUTs it saw.
+    #[derive(Debug)]
+    struct ConflictingCreate {
+        inner: InMemory,
+        conflicts: std::sync::atomic::AtomicU32,
+        puts: std::sync::atomic::AtomicU32,
+        head_fails: bool,
+    }
+
+    impl std::fmt::Display for ConflictingCreate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ConflictingCreate")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ConflictingCreate {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if location.as_ref().ends_with(".pack") && matches!(opts.mode, PutMode::Create) {
+                self.puts.fetch_add(1, SeqCst);
+                if self.conflicts.load(SeqCst) > 0 {
+                    self.conflicts.fetch_sub(1, SeqCst);
+                    return Err(object_store::Error::AlreadyExists { path: location.to_string(), source: "409 ConditionalRequestConflict".into() });
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> object_store::Result<object_store::GetResult> {
+            if self.head_fails && options.head {
+                return Err(object_store::Error::Generic { store: "ConflictingCreate", source: "head refused".into() });
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    fn one_small_block() -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
+        let data = vec![7u8; 4096];
+        vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))]
+    }
+
+    /// `pack_put::after_exists` at `upload_pack`: a create-only PUT that answers `AlreadyExists` while the key is absent never reports the pack
+    /// stored. One conflict then success lands the pack (created again); conflicts past `attempts::Site::PackCreate`'s bound, or a HEAD that
+    /// fails, are errors with nothing in the store. Red under `mut_alreadyexists_is_present` and `mut_absent_after_conflict_is_ok`.
+    #[tokio::test]
+    async fn an_already_exists_pack_that_is_absent_is_not_reported_stored() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
+        let blocks = one_small_block();
+        let mk = |conflicts: u32, head_fails: bool| {
+            Arc::new(ConflictingCreate { inner: InMemory::new(), conflicts: conflicts.into(), puts: 0.into(), head_fails })
+        };
+        // Always conflicting: the key stays absent; the upload fails after exactly the bound's PUTs.
+        let always = mk(u32::MAX, false);
+        let cs = ContentStore::new(Arc::clone(&always) as Arc<dyn ObjectStore>, "db");
+        let r = cs.upload_pack(&blocks, 4096, &path).await;
+        assert!(r.is_err(), "an absent pack was reported stored");
+        assert!(always.inner.head(&path).await.is_err(), "nothing landed");
+        assert_eq!(always.puts.load(SeqCst), glidefs_kernels::attempts::bound(Site::PackCreate), "creates before it gave up");
+        // One conflict, then the create lands: success, and the pack is in the store.
+        let once = mk(1, false);
+        let cs = ContentStore::new(Arc::clone(&once) as Arc<dyn ObjectStore>, "db");
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        assert!(once.inner.head(&path).await.is_ok(), "the pack landed");
+        assert_eq!(once.puts.load(SeqCst), 2);
+        // The HEAD cannot answer: no proof, an error.
+        let blind = mk(u32::MAX, true);
+        let cs = ContentStore::new(Arc::clone(&blind) as Arc<dyn ObjectStore>, "db");
+        assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err());
+        assert_eq!(blind.puts.load(SeqCst), 1, "an unverified conflict is not retried");
+        // A pack already there at its size is a dedup hit (a re-upload of the same bytes).
+        let dup = mk(0, false);
+        let cs = ContentStore::new(Arc::clone(&dup) as Arc<dyn ObjectStore>, "db");
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        // ...and one of another size is a conflict, not a hit.
+        dup.inner.put(&path, PutPayload::from(vec![1u8; 3])).await.unwrap();
+        assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err(), "another object stands at the key");
     }
 
     /// A pack over the multipart cutoff whose part or `complete` fails leaves no upload open: `ListMultipartUploads` is empty afterwards.

@@ -631,6 +631,19 @@ async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     assert!(matches!(h.cache.write(16384, b"third"), Err(CacheError::Fenced { .. })), "writes that can never commit are no longer acked");
 }
 
+/// A publish that lost every rebase (`ManifestRaced`) stops the flush scheduler (`Failure::Raced` is `Halt`), so it must also latch `fenced`
+/// (`manifest_publish::latches_fence`): the next guest write is refused, not acked into a cache nothing flushes (NEW-5). Red under
+/// `mut_halt_without_fence`.
+#[tokio::test]
+async fn test_a_raced_publish_latches_the_fence_and_the_next_write_is_refused() {
+    use crate::block::content_store::ContentStoreError;
+    let h = V2Harness::new().await;
+    h.cache.write(0, b"first").unwrap();
+    let err = h.cache.publish_error(ContentStoreError::ManifestRaced("test".to_string()));
+    assert!(matches!(err, CacheError::ContentStore(ContentStoreError::ManifestRaced(_))), "{err:?}");
+    assert!(matches!(h.cache.write(8192, b"second"), Err(CacheError::Fenced { .. })), "a halted scheduler must not leave writes acked");
+}
+
 /// An object store whose manifest PUTs can lose their reply: while `down` is set, the first conditional manifest PUT lands and answers
 /// with an error, and every later one answers with an error without landing; manifest reads fail too (the connection stays down).
 #[derive(Debug)]

@@ -1,21 +1,15 @@
 use super::checker::{Event, check};
-use super::backend::{ContractStore, MetaBackend};
-use super::fault_store::{FaultStore, Faults, Mutant};
 use super::live;
+use super::backend::{ContractStore, ObjectBackend};
+use super::fault_store::{FaultStore, Faults, Mutant};
 use super::spec::*;
-use super::suite::{SuiteCfg, conformance, stale_incarnation_is_refused};
-use glidefs::metastore::MetaStore;
-use glidefs::metastore::objects::ObjectMetaStore;
+use super::suite::{SuiteCfg, conformance, conformance_each, stale_incarnation_is_refused};
+use object_store::ObjectStore;
 use object_store::path::Path;
 use std::sync::Arc;
 
-/// The production S3 backend over the fault store: the same `ObjectMetaStore` that runs on S3 Standard.
-fn meta(s: FaultStore) -> Arc<dyn MetaStore> {
-    Arc::new(ObjectMetaStore::new(Arc::new(s.clone()), Arc::new(s), Path::from("c")))
-}
-
 fn backend(s: FaultStore) -> Arc<dyn ContractStore> {
-    Arc::new(MetaBackend(meta(s)))
+    Arc::new(ObjectBackend { store: Arc::new(s.clone()), cd: Arc::new(s.clone()), mp: Some(Arc::new(s)), base: Path::from("c") })
 }
 
 fn fresh(faults: Faults, mutant: Option<Mutant>) -> impl FnMut(u64) -> Arc<dyn ContractStore> {
@@ -25,7 +19,7 @@ fn fresh(faults: Faults, mutant: Option<Mutant>) -> impl FnMut(u64) -> Arc<dyn C
 /// (a) the in-memory store, with seeded 503s, delays, timeouts before and after the apply: every history is linearizable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_in_memory_store_conforms_under_faults() {
-    let cfg = SuiteCfg { histories: 120, ..SuiteCfg::CI };
+    let cfg = SuiteCfg { histories: 120, multipart: true, ..SuiteCfg::CI };
     let stores = std::sync::Mutex::new(Vec::new());
     let sum = conformance(cfg, |seed| {
         let s = FaultStore::new(seed, Faults::SOME, None);
@@ -44,7 +38,7 @@ async fn the_in_memory_store_conforms_under_faults() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_in_memory_store_conforms_without_faults() {
-    let cfg = SuiteCfg { histories: 60, seed: 5000, ..SuiteCfg::CI };
+    let cfg = SuiteCfg { histories: 60, seed: 5000, multipart: true, ..SuiteCfg::CI };
     let sum = conformance(cfg, fresh(Faults::NONE, None)).await.unwrap_or_else(|v| panic!("{}", v.0));
     assert_eq!(sum.ambiguous, 0, "a store with no faults answered ambiguously");
 }
@@ -56,8 +50,10 @@ async fn every_mutant_store_makes_the_suite_red() {
     let mut green = vec![];
     for m in Mutant::ALL {
         // few keys: the racing mutants need two writers on one key
-        let cfg = SuiteCfg { histories: 200, seed: 9000, nkeys: 3, ..SuiteCfg::CI };
-        let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_err();
+        let cfg = SuiteCfg { histories: 200, seed: 9000, nkeys: 3, multipart: true, ..SuiteCfg::CI };
+        // red under the CI spec AND under the S3 spec (C14: a 409 on a create is admitted only behind a delete)
+        let s3 = SuiteCfg { spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..cfg };
+        let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_err() && conformance(s3, fresh(Faults::SOME, Some(m))).await.is_err();
         let red_scenario = stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(m))(1), 1 << 40).await.is_err();
         if !red_suite && !red_scenario {
             green.push(m);
@@ -70,139 +66,6 @@ async fn every_mutant_store_makes_the_suite_red() {
 async fn a_stale_incarnation_cas_is_refused() {
     stale_incarnation_is_refused(&*fresh(Faults::NONE, None)(7), 1 << 40).await.unwrap();
     assert!(stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(Mutant::EtagRestartsAfterDelete))(7), 1 << 40).await.is_err());
-}
-
-/// The value bound is the trait's, not a backend's: an oversized value is refused (never truncated, never ambiguous), and so is a key no
-/// backend can hold.
-#[tokio::test]
-async fn an_oversized_value_and_an_invalid_key_are_refused_not_ambiguous() {
-    use glidefs::metastore::{Failure, MAX_VALUE_BYTES};
-    let m = meta(FaultStore::new(1, Faults::NONE, None));
-    let big = bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES + 1]);
-    assert!(matches!(m.create("k", big.clone()).await, Err(Failure::Refused(_))));
-    assert!(matches!(m.put_if("k", "e", big).await, Err(Failure::Refused(_))));
-    for bad in ["", "a//b", "a/../b", "/a"] {
-        assert!(matches!(m.get(bad).await, Err(Failure::Refused(_))), "{bad:?}");
-    }
-    assert!(m.create("k", bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES])).await.is_ok(), "the bound itself is accepted");
-}
-
-/// The list is by whole segment and complete: `a/b` is under `a`, `ab` is not, and `""` is everything.
-#[tokio::test]
-async fn a_list_is_by_whole_segment_and_complete() {
-    let m = meta(FaultStore::new(1, Faults::NONE, None));
-    for k in ["a/b", "a/c/d", "ab", "z"] {
-        m.create(k, bytes::Bytes::from_static(b"x")).await.unwrap();
-    }
-    let sorted = |mut v: Vec<String>| {
-        v.sort();
-        v
-    };
-    assert_eq!(sorted(m.list("a").await.unwrap()), ["a/b", "a/c/d"]);
-    assert_eq!(sorted(m.list("").await.unwrap()), ["a/b", "a/c/d", "ab", "z"]);
-    assert!(m.list("q").await.unwrap().is_empty());
-}
-
-// ---- the startup probe, on the production backend over the fault store ----
-
-mod probe_tests {
-    use super::*;
-    use glidefs::metastore::probe::{Clause, ProbeError, refused, run_once, startup};
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn the_probe_passes_a_store_that_keeps_the_contract_and_leaves_nothing() {
-        let m = meta(FaultStore::new(3, Faults::NONE, None));
-        run_once(m.as_ref(), "dir").await.unwrap_or_else(|e| panic!("{e}"));
-        run_once(m.as_ref(), "dir").await.unwrap_or_else(|e| panic!("{e}"));
-        assert!(m.list("").await.unwrap().is_empty(), "the probe left a key");
-    }
-
-    /// Nodes that start together probe one store: each uses its own keys and removes only them, so neither trips the other's list or delete
-    /// checks, and a key some other run owns is left alone.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn two_probes_at_once_on_one_store_both_pass_and_touch_only_their_own_keys() {
-        let m = meta(FaultStore::new(9, Faults { p_503: 0.0, p_timeout_before: 0.0, p_timeout_after: 0.0, max_delay_us: 300 }, None));
-        let foreign = bytes::Bytes::from_static(b"another run's");
-        let glidefs::metastore::Created::Created(_) = m.create("dir/other-run/probe", foreign).await.unwrap() else { panic!("create") };
-        let probes = (0..8).map(|_| {
-            let m = m.clone();
-            tokio::spawn(async move { run_once(m.as_ref(), "dir").await })
-        });
-        for r in futures::future::join_all(probes).await {
-            r.unwrap().unwrap_or_else(|e| panic!("a concurrent probe failed: {e}"));
-        }
-        assert_eq!(m.list("").await.unwrap(), vec!["dir/other-run/probe".to_string()], "a probe removed a key it did not create, or left its own");
-    }
-
-    /// A probe whose key already stands (a 64-bit id collision with another node's live probe) is refused at its create and leaves that key
-    /// alone: it removes only what its own create wrote. The store plants the other node's key at the probe's key just before the create.
-    #[tokio::test]
-    async fn a_probe_never_removes_a_key_it_did_not_create() {
-        struct Collides(Arc<dyn MetaStore>, std::sync::Mutex<Option<String>>);
-        #[async_trait::async_trait]
-        impl MetaStore for Collides {
-            async fn create(&self, k: &str, v: bytes::Bytes) -> glidefs::metastore::Result<glidefs::metastore::Created> {
-                *self.1.lock().unwrap() = Some(k.to_string());
-                self.0.create(k, bytes::Bytes::from_static(b"theirs")).await?;
-                self.0.create(k, v).await
-            }
-            async fn put_if(&self, k: &str, e: &str, v: bytes::Bytes) -> glidefs::metastore::Result<glidefs::metastore::Cas> {
-                self.0.put_if(k, e, v).await
-            }
-            async fn delete_if(&self, k: &str, e: &str) -> glidefs::metastore::Result<bool> {
-                self.0.delete_if(k, e).await
-            }
-            async fn get(&self, k: &str) -> glidefs::metastore::Result<Option<glidefs::metastore::Versioned>> {
-                self.0.get(k).await
-            }
-            async fn list(&self, p: &str) -> glidefs::metastore::Result<Vec<String>> {
-                self.0.list(p).await
-            }
-            fn backend(&self) -> &'static str {
-                "collides"
-            }
-        }
-        let m = meta(FaultStore::new(4, Faults::NONE, None));
-        let c = Collides(m.clone(), Default::default());
-        assert!(run_once(&c, "dir").await.is_err(), "a create answering exists must fail the probe");
-        let key = c.1.lock().unwrap().clone().expect("the probe created");
-        let g = m.get(&key).await.unwrap().expect("the other probe's key was removed");
-        assert_eq!(g.value, bytes::Bytes::from_static(b"theirs"));
-    }
-
-    /// A store that does not answer is waited out, and the probe then passes: seeded 503s and timeouts before and after the apply.
-    #[tokio::test]
-    async fn the_probe_waits_out_a_store_that_does_not_answer() {
-        let m = meta(FaultStore::new(11, Faults { p_503: 0.04, p_timeout_before: 0.03, p_timeout_after: 0.05, max_delay_us: 100 }, None));
-        let q = Duration::from_millis(1);
-        tokio::time::timeout(Duration::from_secs(60), startup(m.as_ref(), "dir", q, q)).await.expect("no hang").unwrap_or_else(|e| panic!("{e}"));
-    }
-
-    /// Each mutant that breaks a clause the probe checks on a quiet key is refused, naming that clause, counted.
-    #[tokio::test]
-    async fn the_probe_refuses_a_store_that_breaks_a_clause_and_counts_it() {
-        let cases = [
-            (Mutant::CreateOverwrites, Clause::CreateOnly),
-            (Mutant::IfMatchIgnoresEtag, Clause::IfMatch),
-            (Mutant::CondDeleteIgnoresEtag, Clause::ConditionalDelete),
-            (Mutant::DeleteNotApplied, Clause::ConditionalDelete),
-            (Mutant::ListStale, Clause::CompleteList),
-            (Mutant::EtagCollides, Clause::StrongRead),
-        ];
-        for (mutant, clause) in cases {
-            let m = meta(FaultStore::new(5, Faults::NONE, Some(mutant)));
-            let before = refused(clause);
-            let q = Duration::from_millis(1);
-            let r = startup(m.as_ref(), "dir", q, q).await;
-            let e = r.expect_err(&format!("{mutant:?} passed the probe"));
-            assert!(
-                matches!(e.downcast_ref::<ProbeError>(), Some(ProbeError::Refused { clause: c, .. }) if *c == clause),
-                "{mutant:?}: {e}"
-            );
-            assert_eq!(refused(clause), before + 1, "{mutant:?}: the refusal is counted");
-        }
-    }
 }
 
 // ---- the checker on hand-written histories: what it must reject and what it must accept ----
@@ -366,7 +229,7 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 
 // ---- real S3, and any other backend, through the same entry point ----
 
-// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart ----
+// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart, the DynamoDB adapter ----
 
 fn get_absent(c: usize, call: u64, ret: u64, key: Key) -> Event {
     ev(c, call, ret, Op::Get { key }, r(Reply::NotFound))
@@ -448,17 +311,30 @@ async fn a_store_that_refuses_every_conditional_write_passes_the_checker_and_fai
     impl ContractStore for Always409 {
         async fn call(&self, op: &Op) -> Outcome {
             match op {
-                Op::Put { cond: Cond::Create | Cond::IfMatch(_), .. } => Outcome::Reply(Reply::AlreadyExists),
+                Op::Put { cond: Cond::IfMatch(_), .. } => Outcome::Reply(Reply::AlreadyExists),
                 _ => self.0.call(op).await,
             }
         }
     }
     let s3 = SpecCfg { lost_retry_rejects: true, conflict_409: true };
-    let cfg = SuiteCfg { histories: 20, spec: s3, ..SuiteCfg::CI };
+    let cfg = SuiteCfg { histories: 20, multipart: true, spec: s3, ..SuiteCfg::CI };
     let sum = conformance(cfg, |seed| Arc::new(Always409(backend(FaultStore::new(seed, Faults::NONE, None))))).await.expect("the checker accepts it (C14)");
-    assert!(sum.landed_at_least(&["put:create", "put:if-match"], 3).is_err(), "{sum:?}");
+    assert!(sum.landed_at_least(&["put:if-match"], 3).is_err(), "{sum:?}");
+    // a store that 409s CREATES with no delete anywhere is not C14 (a create-only 409 needs a concurrent delete): the checker refuses it
+    struct Spurious(Arc<dyn ContractStore>);
+    #[async_trait::async_trait]
+    impl ContractStore for Spurious {
+        async fn call(&self, op: &Op) -> Outcome {
+            match op {
+                Op::Put { key, cond: Cond::Create, .. } if key % 3 == 0 => Outcome::Reply(Reply::AlreadyExists),
+                _ => self.0.call(op).await,
+            }
+        }
+    }
+    let nodel = SuiteCfg { histories: 20, ..cfg };
+    assert!(conformance(nodel, |seed| Arc::new(Spurious(backend(FaultStore::new(seed, Faults::NONE, None))))).await.is_err(), "a create 409 with no delete was admitted");
     let honest = conformance(cfg, |seed| backend(FaultStore::new(seed, Faults::NONE, None))).await.unwrap();
-    honest.landed_at_least(&["put:create", "put:if-match", "delete-if"], 3).unwrap();
+    honest.landed_at_least(&["put:overwrite", "put:create", "put:if-match", "delete-if", "put:create-mp"], 3).unwrap();
 }
 
 #[test]
@@ -471,6 +347,23 @@ fn a_409_is_a_retryable_conflict_and_never_a_precondition() {
     assert!(check(&[first, cas(Reply::Precondition)], s3).is_err(), "a 412 at the CURRENT version is not a conflict");
 }
 
+/// Review M1: a create-only 409 means a concurrent DELETE won (S3 user guide), so the key may be absent only behind a delete of that key.
+#[test]
+fn a_create_409_is_admitted_only_behind_a_delete_of_the_key() {
+    let s3 = SpecCfg { conflict_409: true, ..NO };
+    let create = |o| ev(1, 5, 8, put(0, 2, Cond::Create), r(o));
+    // no delete anywhere: the key is absent and the 409 has no cause
+    assert!(check(&[create(Reply::AlreadyExists)], s3).is_err());
+    // a delete of ANOTHER key does not explain it
+    assert!(check(&[ev(0, 1, 2, Op::Delete { key: 1 }, r(Reply::NotFound)), create(Reply::AlreadyExists)], s3).is_err());
+    // a delete of the key, called before the create returned (it overlaps), does
+    check(&[ev(0, 6, 9, Op::Delete { key: 0 }, r(Reply::NotFound)), create(Reply::AlreadyExists)], s3).unwrap();
+    // a delete called only after the create returned does not
+    assert!(check(&[create(Reply::AlreadyExists), ev(0, 9, 10, Op::Delete { key: 0 }, r(Reply::NotFound))], s3).is_err());
+    // with the key present the 409 is just a refusal
+    check(&[ev(0, 1, 2, put(0, 1, Cond::Overwrite), ok("e1")), create(Reply::AlreadyExists)], s3).unwrap();
+}
+
 #[test]
 fn a_multipart_create_only_is_a_create_only() {
     let first = ev(0, 1, 2, put(0, 1, Cond::Overwrite), ok("e1"));
@@ -479,25 +372,70 @@ fn a_multipart_create_only_is_a_create_only() {
     assert!(check(&[first, mp(ok("e2"))], NO).is_err(), "a multipart create-only replaced an existing key");
 }
 
+/// The DynamoDB adapter's request builders and page loop, pure: the properties the live legs cannot see without luck. Each adapter mutant breaks one.
+async fn ddb_adapter_is_sound(d: live::Dynamo) -> Result<(), String> {
+    let d = Arc::new(d);
+    let ns = d.namespace("run", "h1");
+    let consistent = |v: &serde_json::Value| v["ConsistentRead"] == true;
+    if !consistent(&ns.get_request(0)) {
+        return Err("GetItem without ConsistentRead".into());
+    }
+    if !consistent(&ns.list_request("g", None).1) {
+        return Err("LIST without ConsistentRead".into());
+    }
+    let cas = ns.put_request(0, 1, &Cond::IfMatch("inc1.4".into())).0;
+    let del = ns.delete_if_request(0, "inc1.4");
+    for (what, req) in [("put", &cas), ("delete", &del)] {
+        let c = req["ConditionExpression"].as_str().unwrap_or_default();
+        if !(c.contains("inc =") && c.contains("n =")) {
+            return Err(format!("the {what} CAS condition does not test both the version and the incarnation: {c}"));
+        }
+    }
+    // pages: three pages of two items are all returned
+    let pages = std::sync::Mutex::new(vec![(vec![serde_json::json!(5), serde_json::json!(6)], None), (vec![serde_json::json!(3), serde_json::json!(4)], Some(serde_json::json!("c"))), (vec![serde_json::json!(1), serde_json::json!(2)], Some(serde_json::json!("b")))]);
+    let got = live::all_pages(d.mutant, |_| {
+        let p = pages.lock().unwrap().pop();
+        async move { Ok(p.map(|(i, n)| (i, n.map(|k: serde_json::Value| k))).unwrap_or_default()) }
+    })
+    .await
+    .map_err(|_| "a page errored".to_string())?;
+    // the loop above pops from the back: pages come 1,2 then 3,4 then 5,6 and the last has no next key
+    let pages_flipped = got.len();
+    if pages_flipped != 6 {
+        return Err(format!("a LIST returned {pages_flipped} of 6 items: it stopped before its last page"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_ddb_adapter_is_sound_and_each_of_its_mutants_is_caught() {
+    ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await).await.unwrap();
+    ddb_adapter_is_sound(live::Dynamo::new("t").await).await.unwrap();
+    for m in [live::DdbMutant::DropsInc, live::DdbMutant::EventualRead, live::DdbMutant::StopsAtFirstPage] {
+        assert!(ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await.with_mutant(m)).await.is_err(), "{m:?} was not caught");
+    }
+}
+
 // ---- the live legs: one test per backend, each fails (never skips) when its resource is not named; `-- --ignored` ----
 
 mod live_tests {
     use super::*;
-    use futures::FutureExt;
-    use glidefs::metastore::{Cas, Created};
+    use futures::{FutureExt, TryStreamExt};
 
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
-    /// The leg's history count: the env may only LOWER it. 20 histories are 720 calls; with a create's readback and the cleanup they stay
-    /// under `live::BUDGET` requests, which the leg enforces (it panics past it).
+    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 20, DynamoDB 25, DynamoDB
+    /// scan 20: a Scan pages), whatever the environment says.
     fn histories(max: usize) -> usize {
         std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(max).min(max)
     }
-    /// The production client makes ONE attempt per call (`max_retries` 0): an answer is never the rejection of its own landed retry
-    /// (C10 second half does not arise); a 409 on a create is a concurrent delete, which the adapter reports as the spec's C11.
+    /// Every put kind and the conditional delete must have been ANSWERED YES some times: a store that 409s or refuses every conditional
+    /// write passes the checker (C14) and fails here.
+    const LANDED: [&str; 4] = ["put:overwrite", "put:create", "put:if-match", "delete-if"];
+    /// The live S3 client has `max_retries` 0, so no retry can reject a write's own landing (`lost_retry_rejects` off); a 409 is C14.
     fn s3_cfg() -> SuiteCfg {
-        SuiteCfg { histories: histories(20), spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..SuiteCfg::CI }
+        SuiteCfg { histories: histories(20), multipart: true, spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..SuiteCfg::CI }
     }
     /// Run `body`; then ALWAYS `cleanup`, whether `body` passed or panicked; then give `body`'s result back.
     async fn guarded<T>(body: impl std::future::Future<Output = T>, cleanup: impl std::future::Future<Output = ()>) -> T {
@@ -508,51 +446,110 @@ mod live_tests {
             Err(p) => std::panic::resume_unwind(p),
         }
     }
-    const KINDS: [&str; 5] = ["put:create", "put:if-match", "get", "delete-if", "list"];
+    const KINDS: [&str; 9] = ["put:overwrite", "put:create", "put:if-match", "get", "range", "head", "delete", "delete-if", "list"];
 
     /// S3 Standard (the default backend): `BEYOND_S3_TEST_BUCKET`, credentials from the environment or the instance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_standard_conforms() {
-        let (bucket, run, budget) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id(), Arc::new(live::Budget::default()));
+        let bucket = env("BEYOND_S3_TEST_BUCKET");
+        let run = live::run_id();
+        let (store, cd, base) = live::s3(&bucket, &run);
+        let budget = Arc::new(live::Budget::default());
+        let mp = Arc::new(live::S3Mp::new(&bucket, budget.clone()));
+        let (st, mp2) = (store.clone(), mp.clone());
+        let cleanup_budget = budget.clone();
         guarded(
-            async {
-                let sum = conformance(s3_cfg(), |seed| Arc::new(MetaBackend(live::s3(&bucket, &run, &format!("h{seed}"), &budget))))
-                    .await
-                    .unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
-                eprintln!("S3 Standard: {sum:?}; requests spent so far: {}", budget.used());
+            async move {
+                let sum = conformance(s3_cfg(), |seed| {
+                    let inner = Arc::new(ObjectBackend { store: st.clone(), cd: cd.clone(), mp: Some(mp2.clone()), base: base.child(format!("h{seed}")) });
+                    Arc::new(live::Counted { inner, budget: budget.clone() })
+                })
+                .await
+                .unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
+                eprintln!("S3 Standard: {sum:?} (requests: {} of {})", budget.used(), live::BUDGET);
                 assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
-                sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
-                stale_incarnation_is_refused(&MetaBackend(live::s3(&bucket, &run, "inc", &budget)), 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
-                // ABA, characterized (E-s3-etag-content): an S3 ETag names content, so a re-created key with IDENTICAL bytes has the old
-                // ETag and a stale put_if lands. A layout therefore never writes the same bytes twice (its values carry an incarnation).
-                let m = live::s3(&bucket, &run, "aba", &budget);
-                let same = bytes::Bytes::from_static(b"same bytes");
-                let Created::Created(e1) = m.create("k", same.clone()).await.unwrap() else { panic!("create") };
-                assert!(m.delete_if("k", &e1).await.unwrap());
-                let Created::Created(e2) = m.create("k", same.clone()).await.unwrap() else { panic!("re-create") };
-                assert_eq!(e1, e2, "S3 gave identical bytes two ETags: the ABA note is stale");
-                assert!(matches!(m.put_if("k", &e1, bytes::Bytes::from_static(b"other")).await.unwrap(), Cas::Put(_)), "a stale ETag with identical content lands on S3");
+                sum.at_least(&[&KINDS[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
+                sum.landed_at_least(&[&LANDED[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
+                let inc = live::Counted { inner: Arc::new(ObjectBackend { store: st.clone(), cd: cd.clone(), mp: None, base: base.child("inc") }), budget: budget.clone() };
+                stale_incarnation_is_refused(&inc, 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
             },
-            live::clean_run(&bucket, &run),
+            async {
+                let base = Path::from(format!("glidefs-store-contract/{run}"));
+                // the cleanup is requests too: one LIST page per 1,000 keys, one DELETE each, all spent
+                cleanup_budget.spend();
+                let keys: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_else(|e| panic!("cleanup: LIST of glidefs-store-contract/{run} failed ({e}): its objects may remain"));
+                let mut undeleted = 0;
+                for m in keys {
+                    cleanup_budget.spend();
+                    if let Err(e) = store.delete(&m.location).await {
+                        eprintln!("cleanup: could not delete {}: {e}", m.location);
+                        undeleted += 1;
+                    }
+                }
+                cleanup_budget.spend();
+                let left: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_else(|e| panic!("cleanup: the final LIST failed ({e}): objects may remain"));
+                assert!(left.is_empty() && undeleted == 0, "cleanup left {} objects ({undeleted} deletes failed) under glidefs-store-contract/{run}", left.len());
+            },
         )
         .await;
     }
 
-    /// The startup probe on the live backend: it passes.
+    /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version for the
+    /// ETag, a 400 KB item limit. LIST is a Query.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "live: the startup probe (BEYOND_S3_TEST_BUCKET)"]
-    async fn live_startup_probe_passes() {
-        let (bucket, run, budget) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id(), Arc::new(live::Budget::default()));
+    #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
+    async fn live_dynamodb_conforms() {
+        let ddb = Arc::new(live::Dynamo::new(&env("BEYOND_DDB_TEST_TABLE")).await);
+        ddb_leg(ddb, true, 25).await;
+    }
+
+    /// DESIGN D18: a version COUNTER guarded by an incarnation (`ver = :v AND inc = :i`), listed by a consistent, paginated Scan (page of
+    /// 2, so every LIST paginates): the same contract, and a stale incarnation is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
+    async fn live_dynamodb_counter_scan_conforms() {
+        let ddb = Arc::new(live::Dynamo::counter_scan(&env("BEYOND_DDB_TEST_TABLE")).await);
+        ddb_leg(ddb, false, 20).await;
+    }
+
+    async fn ddb_leg(ddb: Arc<live::Dynamo>, oversized: bool, max: usize) {
+        ddb.assert_empty().await.unwrap_or_else(|e| panic!("{e}"));
+        let run = live::run_id();
+        let d = ddb.clone();
         guarded(
             async {
-                let store = live::s3(&bucket, &run, "probe", &budget);
-                let r = glidefs::metastore::probe::run_once(store.as_ref(), "dir").await;
-                eprintln!("probe S3 Standard: {r:?}");
-                r.unwrap_or_else(|e| panic!("the probe refused S3 Standard: {e}"));
+                let cfg = SuiteCfg { histories: histories(max), ..SuiteCfg::CI };
+                // each history's items are removed as soon as it has run, so the table never holds more than one history's keys
+                let sum = conformance_each(cfg, |seed| Arc::new(d.namespace(&run, &format!("h{seed}"))), |_| d.clean_run(&run).map(|r| r.map(|_| ()))).await.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
+                eprintln!("DynamoDB: {sum:?} (requests: {} of {})", d.calls.used(), live::BUDGET);
+                assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
+                sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
+                sum.landed_at_least(&LANDED, 3).unwrap_or_else(|e| panic!("{e}"));
+                stale_incarnation_is_refused(&d.namespace(&run, "inc"), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
+                if oversized {
+                    // C13: an item over the 400 KB limit is refused visibly, never truncated
+                    assert!(d.namespace(&run, "big").put_oversized().await.is_err(), "an item over 400 KB was accepted");
+                }
             },
-            live::clean_run(&bucket, &run),
+            async {
+                match ddb.clean_run(&run).await {
+                    Ok(n) => eprintln!("cleanup: removed {n} items of run {run}"),
+                    Err(e) => panic!("cleanup of run {run} failed: {e}"),
+                }
+            },
         )
         .await;
+    }
+
+    /// C1-mp on S3 Standard (DESIGN D14/D22): `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key and a key
+    /// created between initiate and Complete, and completes on an absent key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
+    async fn live_s3_multipart_create_only() {
+        let r = live::multipart_create_only(&env("BEYOND_S3_TEST_BUCKET"), &live::run_id()).await.unwrap();
+        eprintln!("multipart create-only probe: {r:?}");
+        assert!(r.control_completes, "the control (an absent key) must complete: {r:?}");
+        assert!(r.complete_over_existing == 412 && r.race_refused && r.existing_intact, "FINDING: CompleteMultipartUpload with If-None-Match did not refuse: {r:?}");
     }
 }

@@ -5,13 +5,15 @@
 //! errors are `Error::Generic`: the caller cannot tell them apart, which is the contract (C10, C12). LIST may answer from the
 //! snapshot it took at its call while writes land during its delay: S3 allows that (the list linearizes at its call). It does not
 //! allow a LIST that misses a write completed before it was called: that is the `ListStale` mutant.
-use glidefs::metastore::CondDelete;
+use super::backend::{ConditionalDelete, MultipartCreate};
+use super::spec::{Outcome, Reply};
+use super::spec::BODY_LEN;
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    Error, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    Error, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use std::collections::HashMap;
@@ -48,27 +50,42 @@ pub enum Mutant {
     CondDeleteIgnoresEtag,
     /// C8a (`E-s3-list-current`): a LIST answers what the previous LIST saw.
     ListStale,
+    /// C8b: a LIST is not in ascending order.
+    ListReversed,
     /// C4: a third of the reads answer the version before the last overwrite.
     StaleRead,
     /// C5: every version of a key has the same ETag.
     EtagCollides,
     /// C15: a version counter that restarts when the key is deleted and created again: a stale incarnation's `If-Match` matches the new one.
     EtagRestartsAfterDelete,
+    /// C9: a ranged GET is shifted by one byte.
+    RangeOffByOne,
+    /// C1-mp: a multipart create-only upload has no condition at all (what `upload_pack`'s large-pack branch does today).
+    MultipartIgnoresCondition,
+    /// C1-mp: a multipart create-only upload tests the key at INITIATE and writes at Complete: a key created in between is overwritten.
+    MultipartCondAtInitiate,
+    /// C14: a third of the create-only PUTs on an ABSENT key answer `AlreadyExists` with no delete anywhere (S3 409s only for a concurrent delete).
+    Spurious409OnCreate,
     /// C11: a quarter of the acknowledged writes are lost right after the acknowledgement.
     DropsAckedWrite,
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 10] = [
+    pub const ALL: [Mutant; 15] = [
         Mutant::IfMatchIgnoresEtag,
         Mutant::CreateOverwrites,
         Mutant::CasNotAtomic,
         Mutant::DeleteNotApplied,
         Mutant::CondDeleteIgnoresEtag,
         Mutant::ListStale,
+        Mutant::ListReversed,
         Mutant::StaleRead,
         Mutant::EtagCollides,
         Mutant::EtagRestartsAfterDelete,
+        Mutant::RangeOffByOne,
+        Mutant::MultipartIgnoresCondition,
+        Mutant::MultipartCondAtInitiate,
+        Mutant::Spurious409OnCreate,
         Mutant::DropsAckedWrite,
     ];
 }
@@ -226,6 +243,9 @@ impl ObjectStore for FaultStore {
         match &opts.mode {
             PutMode::Update(_) if self.is(Mutant::IfMatchIgnoresEtag) => opts = PutOptions::default(),
             PutMode::Create if self.is(Mutant::CreateOverwrites) => opts = PutOptions::default(),
+            PutMode::Create if self.is(Mutant::Spurious409OnCreate) && self.rand() % 3 == 0 && self.0.mem.head(location).await.is_err() => {
+                return Err(Error::AlreadyExists { path: location.to_string(), source: "409 with no delete".into() });
+            }
             PutMode::Update(v) if self.is(Mutant::CasNotAtomic) => {
                 // test, yield, write: not one step
                 let cur = self.0.mem.head(location).await.ok().and_then(|m| m.e_tag);
@@ -265,6 +285,12 @@ impl ObjectStore for FaultStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let fate = self.before().await?;
+        let mut options = options;
+        if self.is(Mutant::RangeOffByOne)
+            && let Some(GetRange::Bounded(r)) = &options.range
+        {
+            options.range = Some(GetRange::Bounded(r.start + 1..(r.end + 1).min(BODY_LEN as u64)));
+        }
         let stale = self.is(Mutant::StaleRead) && !options.head && options.range.is_none() && self.rand() % 3 == 0;
         let mut res = self.0.mem.get_opts(location, options).await?;
         if stale && let Some((b, e)) = self.0.prev.lock().unwrap().get(location).cloned() {
@@ -293,6 +319,9 @@ impl ObjectStore for FaultStore {
             let fate = this.before().await?;
             // The snapshot is taken here, at the call; writes that land during the delay below are not in it (allowed).
             let mut metas: Vec<ObjectMeta> = this.0.mem.list(prefix.as_ref()).try_collect().await?;
+            if this.is(Mutant::ListReversed) {
+                metas.reverse();
+            }
             if this.is(Mutant::ListStale) {
                 metas = std::mem::replace(this.0.last_list.lock().unwrap().entry(prefix.clone()).or_default(), metas);
             }
@@ -320,7 +349,7 @@ impl ObjectStore for FaultStore {
 }
 
 #[async_trait]
-impl CondDelete for FaultStore {
+impl ConditionalDelete for FaultStore {
     async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
         let fate = self.before().await.map_err(|e| e.to_string())?;
         let removed = {
@@ -344,5 +373,48 @@ impl CondDelete for FaultStore {
             }
         };
         self.after(fate, removed).await.map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait]
+impl MultipartCreate for FaultStore {
+    async fn create(&self, key: &Path, bytes: Vec<u8>) -> Outcome {
+        let Ok(fate) = self.before().await else { return Outcome::Ambiguous };
+        // initiate; a mutant that tests here has looked at the key before the window
+        let seen_at_initiate = self.0.mem.head(key).await.is_ok();
+        if self.is(Mutant::MultipartCondAtInitiate) && seen_at_initiate {
+            return Outcome::Reply(Reply::AlreadyExists);
+        }
+        // the part uploads: the window in which another writer can create the key
+        tokio::time::sleep(Duration::from_micros(1200)).await;
+        // Complete, with If-None-Match: tested and applied as one step
+        let res = {
+            let _g = self.0.apply.lock().await;
+            let mode = if self.is(Mutant::MultipartIgnoresCondition) || self.is(Mutant::MultipartCondAtInitiate) { PutOptions::default() } else { PutOptions::from(PutMode::Create) };
+            let r = self.0.mem.put_opts(key, PutPayload::from(bytes), mode).await;
+            if r.is_ok() {
+                *self.0.count.lock().unwrap().entry(key.clone()).or_default() += 1;
+            }
+            r
+        };
+        match res {
+            Ok(mut p) => {
+                p.e_tag = self.out_etag(key, p.e_tag);
+                match self.after(fate, p).await {
+                    Ok(p) => Outcome::Reply(Reply::PutOk { etag: p.e_tag.unwrap_or_default() }),
+                    Err(_) => Outcome::Ambiguous,
+                }
+            }
+            Err(Error::AlreadyExists { .. }) => Outcome::Reply(Reply::AlreadyExists),
+            Err(_) => Outcome::Ambiguous,
+        }
+    }
+}
+
+/// The production `ObjectMetaStore` takes the same conditional DELETE through its own trait.
+#[async_trait]
+impl glidefs::metastore::CondDelete for FaultStore {
+    async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
+        ConditionalDelete::delete_if_match(self, key, etag).await
     }
 }

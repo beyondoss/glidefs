@@ -1715,6 +1715,17 @@ where
             }
             {
                 use std::fmt::Write;
+                let (c412, c409) = crate::block::content_store::publish_delete_race();
+                let _ = writeln!(output, "# HELP glidefs_manifest_publish_abandoned_total Manifest publishes abandoned because the key was deleted under them (a purge or a fork rollback), by the store's refusal");
+                let _ = writeln!(output, "# TYPE glidefs_manifest_publish_abandoned_total counter");
+                let _ = writeln!(output, "glidefs_manifest_publish_abandoned_total{{cause=\"412\"}} {c412}");
+                let _ = writeln!(output, "glidefs_manifest_publish_abandoned_total{{cause=\"409\"}} {c409}");
+                let _ = writeln!(output, "# HELP glidefs_manifest_publish_raced_total Manifest publishes that lost every rebase attempt; terminal, the dirty blocks stay on the SSD");
+                let _ = writeln!(output, "# TYPE glidefs_manifest_publish_raced_total counter");
+                let _ = writeln!(output, "glidefs_manifest_publish_raced_total {}", crate::block::content_store::manifest_raced());
+            }
+            {
+                use std::fmt::Write;
                 let _ = writeln!(output, "# HELP glidefs_take_back_failed_total Deletes of an object whose PUT errored (so it may have landed) that failed too; the key stays owed and is retried");
                 let _ = writeln!(output, "# TYPE glidefs_take_back_failed_total counter");
                 let _ = writeln!(output, "glidefs_take_back_failed_total {}", crate::block::content_store::take_backs_failed());
