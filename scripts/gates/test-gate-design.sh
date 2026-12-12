@@ -19,7 +19,7 @@ mkdir -p kernels/src glidefs/src/block models/src scripts/gates
 cp "$here/_parse.py" scripts/gates/
 echo 'pub mod k;' > kernels/src/lib.rs
 printf 'pub fn f() -> bool { cfg!(feature = "mut_a") }\npub fn g() {}\n' > kernels/src/k.rs
-printf 'fn prod_caller() { let _ = k::f(); }\n#[cfg(test)]\nmod tests { fn t() { k::g(); } }\nfn only_in_tests() {}\n' > glidefs/src/p.rs
+printf 'use glidefs_kernels::k as kk;\nfn aliased() { let _ = kk::f(); }\nfn prod_caller() { let _ = k::f(); }\n#[cfg(test)]\nmod tests { fn t() { k::g(); } }\nfn only_in_tests() {}\n' > glidefs/src/p.rs
 printf 'use glidefs_kernels::k::f;\nstruct Actor;\nimpl Actor { fn step(&self) { let _ = f(); } fn other(&self) {} }\nfn restates() { let _ = 1; }\n' > models/src/m.rs
 cat > glidefs/src/block/api.rs <<'RS'
 #[cfg(test)]
@@ -48,6 +48,7 @@ red() { if out=$(g ${3:-}); then echo "FAIL: $1 stayed green"; exit 1; fi; echo 
 row() { printf '%s\n%s\n' "$1" "$OPEN" > $R; }
 F() { echo "$LIVE" | awk -F'\t' -v OFS='\t' -v c="$1" -v v="$2" '{$c=v; print}'; }
 row "$(F 3 k::nope)"; red "a kernel fn that does not exist" 'KERNEL-MISSING R1'
+row "$(F 4 glidefs/src/p.rs::aliased)"; g | grep -q 'gate-design OK' && echo "green ok: a caller through a module alias" || { echo "FAIL: an aliased kernel call must be green"; exit 1; }; git checkout -q -- .
 row "$(F 4 glidefs/src/p.rs::only_in_tests)"; red "a production caller with no kernel call" 'PROD-NOCALL R1'
 row "$(F 4 glidefs/src/p.rs::gone)"; red "a production caller that does not exist" 'PROD-MISSING R1'
 row "$(F 5 models/src/m.rs::restates)"; red "a model fn that restates the transition" 'MODEL-NOCALL R1'
