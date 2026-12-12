@@ -37,6 +37,20 @@ mut_ambiguous_not_landed = []
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
 mut_cache_serves_unchecked = []
+
+# purge_plan (K8, design v5.1 s8, F4)
+# The head is deleted right after the claim: `a_slow_purge_deletes_the_head_last`.
+mut_head_deleted_first = []
+# The slow path skips the incarnation tomb before the head delete: `a_slow_purge_puts_the_inc_tomb_before_the_head_delete`.
+mut_head_deleted_before_inc_tomb = []
+# A purge of an absent head claims (writes): `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
+mut_purge_absent_creates_head = []
+# A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
+mut_fast_path_with_cut_hw = []
+# A purge of one incarnation admits another's head: `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
+mut_purge_ignores_inc = []
+# The index is deleted by a cut_hw range, not by LIST: `the_index_is_deleted_by_list`.
+mut_ix_deleted_by_cut_hw_range = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
 # manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.
