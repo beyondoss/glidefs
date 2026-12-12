@@ -1,6 +1,6 @@
 use futures::StreamExt;
 use glidefs_kernels::store_probe::{ProbeState, Reply, Step};
-use crate::metastore::CondDelete;
+use crate::metastore::{CondDelete, CreateOnlyMultipart};
 use object_store::{Error, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,13 +27,14 @@ pub enum CheckFailure {
 pub async fn wait_for_if_match_support(
     object_store: &Arc<dyn ObjectStore>,
     cond_delete: Option<&dyn CondDelete>,
+    multipart: Option<&dyn CreateOnlyMultipart>,
     db_path: &str,
     initial: Duration,
     max: Duration,
 ) -> anyhow::Result<()> {
     let mut delay = initial;
     loop {
-        match check_once(object_store, cond_delete, db_path).await {
+        match check_once(object_store, cond_delete, multipart, db_path).await {
             Ok(()) => return Ok(()),
             Err(CheckFailure::Unsupported(e)) => return Err(e),
             Err(CheckFailure::Unreachable(e)) => {
@@ -58,6 +59,11 @@ fn reply_of(result: &Result<object_store::PutResult, Error>, rejection: fn(&Erro
     }
 }
 
+/// A request the store refused outright (401, 403, 501): no retry fixes it. Anything else did not answer.
+fn refusal_of(e: &str) -> Reply {
+    if ["returned 401", "returned 403", "returned 501"].iter().any(|d| e.contains(d)) { Reply::NotImplemented } else { Reply::Unreachable }
+}
+
 /// A probe object that could not be removed or listed: counted and logged (never swallowed).
 fn leak(what: &str, e: &dyn std::fmt::Display) {
     if !cfg!(feature = "mut_failloud_probe_uncounted") {
@@ -66,9 +72,14 @@ fn leak(what: &str, e: &dyn std::fmt::Display) {
 }
 
 /// One compatibility check: does the provider enforce both conditional writes GlideFS's fences use (axiom `E-s3-cond`: create-only and
-/// `If-Match` update), and, where it has one (`cond_delete`: S3), the conditional DELETE the sweeps use? `store_probe` decides each step from
-/// the store's reply.
-async fn check_once(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dyn CondDelete>, db_path: &str) -> Result<(), CheckFailure> {
+/// `If-Match` update), and, where it has them (`cond_delete`, `multipart`: S3), the conditional DELETE the sweeps use and the create-only
+/// multipart completion the packs use (clause C1-mp)? `store_probe` decides each step from the store's reply.
+async fn check_once(
+    object_store: &Arc<dyn ObjectStore>,
+    cond_delete: Option<&dyn CondDelete>,
+    multipart: Option<&dyn CreateOnlyMultipart>,
+    db_path: &str,
+) -> Result<(), CheckFailure> {
     // Clean up any old test files from previous runs (best effort)
     let prefix_path = Path::from(db_path).child(TEST_FILE_PREFIX);
     let mut list = object_store.list(Some(&prefix_path));
@@ -96,9 +107,13 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dy
         .await
         .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
 
-    let outcome = run_probes(object_store, cond_delete, &test_path, initial.e_tag).await;
-    if let Err(e) = crate::failloud::gone(object_store.delete(&test_path).await) {
-        leak(test_path.as_ref(), &e);
+    let mp_path = multipart_path(&test_path);
+    let (outcome, at) = run_probes(object_store, cond_delete, multipart, &test_path, &mp_path, initial.e_tag).await;
+    // the multipart probe's object exists only for a store with multipart packs
+    for path in std::iter::once(&test_path).chain(multipart.is_some().then_some(&mp_path)) {
+        if let Err(e) = crate::failloud::gone(object_store.delete(path).await) {
+            leak(path.as_ref(), &e);
+        }
     }
     match outcome {
         Step::Pass => {
@@ -106,8 +121,9 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dy
             Ok(())
         }
         Step::Unsupported => Err(CheckFailure::Unsupported(anyhow::anyhow!(
-            "Storage provider does not enforce conditional writes (create-only and If-Match update). \
-            This feature is required for fencing in GlideFS."
+            "Storage provider does not enforce conditional writes (create-only and If-Match update, DELETE If-Match, multipart completion \
+            If-None-Match: refused at {}). This feature is required for fencing in GlideFS.",
+            clause_of(at)
         ))),
         Step::Retry | Step::Continue(_) => {
             Err(CheckFailure::Unreachable(anyhow::anyhow!("Storage provider conditional-write probe got no usable answer")))
@@ -115,8 +131,35 @@ async fn check_once(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dy
     }
 }
 
-/// Drive `store_probe` to a terminal step against the scratch object holding `etag`.
-async fn run_probes(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dyn CondDelete>, path: &Path, etag: Option<String>) -> Step {
+/// The multipart probes' scratch object, beside the update probes' (they hold different objects: a delete removes the one, a completion
+/// creates the other).
+fn multipart_path(test_path: &Path) -> Path {
+    Path::from(format!("{test_path}.mp"))
+}
+
+/// The contract clause a probe step checks (DESIGN-v5.1 s0), for the refusal's message.
+fn clause_of(state: ProbeState) -> &'static str {
+    match state {
+        ProbeState::NeedCreate => "C1 create-only PUT",
+        ProbeState::NeedStale | ProbeState::NeedMatch => "C2 conditional replace",
+        ProbeState::NeedDeleteStale | ProbeState::NeedDeleteMatch => "C3 conditional delete",
+        ProbeState::NeedMpCreate | ProbeState::NeedMpDuplicate => "C1-mp create-only multipart completion",
+    }
+}
+
+/// The probe object a create-only multipart completion writes.
+const MULTIPART_PROBE_BODY: &[u8] = b"glidefs-probe-multipart";
+
+/// Drive `store_probe` to a terminal step against the scratch object holding `etag` (`mp_path` for the multipart probes), and the state it
+/// ended in.
+async fn run_probes(
+    object_store: &Arc<dyn ObjectStore>,
+    cond_delete: Option<&dyn CondDelete>,
+    multipart: Option<&dyn CreateOnlyMultipart>,
+    path: &Path,
+    mp_path: &Path,
+    etag: Option<String>,
+) -> (Step, ProbeState) {
     let mut state = ProbeState::NeedCreate;
     // The ETag the object holds after the matching update: what the delete probes are conditioned on.
     let mut updated_etag: Option<String> = None;
@@ -150,18 +193,25 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dy
                     match cd.delete_if_match(path, at).await {
                         Ok(true) => Reply::Accepted,
                         Ok(false) => Reply::Rejected,
-                        // A definite refusal of the DELETE itself (401, 403, 501): no retry fixes it. Anything else did not answer.
-                        Err(e) if ["returned 401", "returned 403", "returned 501"].iter().any(|d| e.contains(d)) => Reply::NotImplemented,
-                        Err(_) => Reply::Unreachable,
+                        Err(e) => refusal_of(&e),
                     }
                 }
                 // A store whose update returned no ETag cannot serve a conditional delete either.
                 _ => Reply::NotImplemented,
             },
+            // C1-mp: a completion with `If-None-Match: *` over an absent key creates the object, and a second over it is refused.
+            ProbeState::NeedMpCreate | ProbeState::NeedMpDuplicate => match multipart {
+                Some(mp) => match mp.complete_create_only(mp_path, bytes::Bytes::from_static(MULTIPART_PROBE_BODY)).await {
+                    Ok(true) => Reply::Accepted,
+                    Ok(false) => Reply::Rejected,
+                    Err(e) => refusal_of(&e),
+                },
+                None => Reply::NotImplemented,
+            },
         };
-        match glidefs_kernels::store_probe::probe_step(state, reply, cond_delete.is_some()) {
+        match glidefs_kernels::store_probe::probe_step(state, reply, cond_delete.is_some(), multipart.is_some()) {
             Step::Continue(next) => state = next,
-            terminal => return terminal,
+            terminal => return (terminal, state),
         }
     }
 }
@@ -246,10 +296,10 @@ mod tests {
     async fn waits_out_unreachable_storage() {
         let store = Flaky::store(3, true);
         assert!(
-            matches!(check_once(&store, None, "wait").await, Err(CheckFailure::Unreachable(_))),
+            matches!(check_once(&store, None, None, "wait").await, Err(CheckFailure::Unreachable(_))),
             "a single attempt against unreachable storage fails as unreachable"
         );
-        let waited = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, "wait", QUICK, QUICK)).await;
+        let waited = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, None, "wait", QUICK, QUICK)).await;
         assert!(matches!(waited, Ok(Ok(()))), "the wait passes once storage answers: {waited:?}");
     }
 
@@ -259,7 +309,7 @@ mod tests {
     async fn unsupported_storage_fails_without_waiting() {
         let store = Flaky::store(0, false);
         let result =
-            tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, "unsupported", QUICK, QUICK)).await;
+            tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, None, "unsupported", QUICK, QUICK)).await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "an unsupported provider must fail at once, without waiting: {result:?}"
@@ -269,7 +319,7 @@ mod tests {
     #[tokio::test]
     async fn test_compatible_store_passes() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let result = check_once(&store, None, "test-compat").await;
+        let result = check_once(&store, None, None, "test-compat").await;
         assert!(result.is_ok(), "InMemory supports PutMode::Create: {:?}", result.err());
     }
 
@@ -278,8 +328,8 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
 
         // Run twice — second run should clean up files from the first
-        check_once(&store, None, "test-cleanup").await.unwrap();
-        check_once(&store, None, "test-cleanup").await.unwrap();
+        check_once(&store, None, None, "test-cleanup").await.unwrap();
+        check_once(&store, None, None, "test-cleanup").await.unwrap();
 
         // Verify no leftover test files
         let prefix = Path::from("test-cleanup").child(TEST_FILE_PREFIX);
@@ -296,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_ignores_if_match_is_refused() {
         let store = Flaky::create_only();
-        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, "ifmatch", QUICK, QUICK)).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, None, "ifmatch", QUICK, QUICK)).await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match must fail startup at once: {result:?}"
@@ -328,7 +378,7 @@ mod tests {
     async fn a_store_with_a_conditional_delete_that_enforces_it_passes() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let cd = MemCd { store: store.clone(), honest: true };
-        let result = check_once(&store, Some(&cd), "cd-ok").await;
+        let result = check_once(&store, Some(&cd), None, "cd-ok").await;
         assert!(result.is_ok(), "{:?}", result.err());
     }
 
@@ -338,11 +388,89 @@ mod tests {
     async fn a_store_that_ignores_if_match_on_delete_is_refused() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let cd = MemCd { store: store.clone(), honest: false };
-        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, Some(&cd), "cd-ignores", QUICK, QUICK)).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, Some(&cd), None, "cd-ignores", QUICK, QUICK)).await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match on DELETE must fail startup at once: {result:?}"
         );
+    }
+
+    /// A create-only multipart completion over `store`, as S3's is (`honest`), as a store that takes `If-None-Match` and ignores it has it
+    /// (`ignores`: the completion overwrites), or as one that does not implement it (`not_implemented`).
+    struct MemMp {
+        store: Arc<dyn ObjectStore>,
+        mode: MpMode,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MpMode {
+        Honest,
+        Ignores,
+        NotImplemented,
+    }
+
+    #[async_trait::async_trait]
+    impl CreateOnlyMultipart for MemMp {
+        async fn complete_create_only(&self, key: &Path, body: bytes::Bytes) -> Result<bool, String> {
+            let mode = match self.mode {
+                MpMode::Honest => PutMode::Create,
+                MpMode::Ignores => PutMode::Overwrite,
+                MpMode::NotImplemented => return Err("CompleteMultipartUpload returned 501".into()),
+            };
+            match self.store.put_opts(key, body.into(), PutOptions::from(mode)).await {
+                Ok(_) => Ok(true),
+                Err(Error::AlreadyExists { .. }) => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
+    async fn probe_multipart(mode: MpMode, db: &str) -> (Result<(), CheckFailure>, Arc<dyn ObjectStore>) {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cd = MemCd { store: store.clone(), honest: true };
+        let mp = MemMp { store: store.clone(), mode };
+        (check_once(&store, Some(&cd), Some(&mp), db).await, store)
+    }
+
+    /// Clause C1-mp: a store whose multipart completion is create-only passes, and neither probe object is left.
+    #[tokio::test]
+    async fn a_store_whose_multipart_completion_is_create_only_passes() {
+        let (result, store) = probe_multipart(MpMode::Honest, "mp-ok").await;
+        assert!(result.is_ok(), "{:?}", result.err());
+        let left: Vec<_> = store.list(Some(&Path::from("mp-ok"))).collect().await;
+        assert!(left.is_empty(), "the probe objects are removed: {left:?}");
+    }
+
+    /// Clause C1-mp (`store_probe`): a store whose multipart completion takes `If-None-Match` and ignores it is refused at once, naming the
+    /// clause. Red under `mut_probe_skips_c1mp` and `mut_probe_c1mp_duplicate_unprobed`: the probe then passes it and the flush would complete
+    /// unconditionally.
+    #[tokio::test]
+    async fn a_store_whose_multipart_completion_ignores_if_none_match_is_refused() {
+        let (result, store) = probe_multipart(MpMode::Ignores, "mp-ignores").await;
+        assert!(
+            matches!(&result, Err(CheckFailure::Unsupported(e)) if e.to_string().contains("refused at C1-mp")),
+            "a completion that ignores If-None-Match must fail startup, naming C1-mp: {result:?}"
+        );
+        let left: Vec<_> = store.list(Some(&Path::from("mp-ignores"))).collect().await;
+        assert!(left.is_empty(), "a refused probe still removes its objects: {left:?}");
+    }
+
+    /// Clause C1-mp: a store that refuses the completion request outright (501) is refused, not waited out.
+    #[tokio::test]
+    async fn a_store_that_does_not_implement_the_multipart_condition_is_refused() {
+        let (result, _) = probe_multipart(MpMode::NotImplemented, "mp-501").await;
+        assert!(matches!(&result, Err(CheckFailure::Unsupported(e)) if e.to_string().contains("refused at C1-mp")), "{result:?}");
+    }
+
+    /// An S3 store (a conditional DELETE and a multipart completion) is refused for the clause it breaks, whichever of the three breaks first:
+    /// the clause the message names is the one the probe reached.
+    #[tokio::test]
+    async fn the_refusal_names_the_clause_it_reached() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cd = MemCd { store: store.clone(), honest: false };
+        let mp = MemMp { store: store.clone(), mode: MpMode::Honest };
+        let result = check_once(&store, Some(&cd), Some(&mp), "named").await;
+        assert!(matches!(&result, Err(CheckFailure::Unsupported(e)) if e.to_string().contains("refused at C3")), "{result:?}");
     }
 
     /// Each cleanup site of the probe counts: a stale object that cannot be removed, a listing that fails, the check's own object.
@@ -355,13 +483,13 @@ mod tests {
         let stale = Path::from("db").child(TEST_FILE_PREFIX).child("old");
         store.put(&stale, "x".into()).await.unwrap();
         let before = count(Leak::ProbeObject);
-        let _ = check_once(&store, None, "db").await;
+        let _ = check_once(&store, None, None, "db").await;
         // the stale object and the check's own object both stayed
         assert_eq!(count(Leak::ProbeObject), before + 2, "stale delete + own delete are counted");
         fail.heal();
         fail.list_fails.store(true, Ordering::SeqCst);
         let before = count(Leak::ProbeObject);
-        let _ = check_once(&store, None, "db").await;
+        let _ = check_once(&store, None, None, "db").await;
         assert_eq!(count(Leak::ProbeObject), before + 1, "a failed listing is counted");
     }
 }

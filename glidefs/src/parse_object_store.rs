@@ -361,7 +361,6 @@ impl S3Delete {
 
     /// Delete `key` only if it is still at `etag`: `Ok(true)` removed or already gone, `Ok(false)` replaced since.
     pub async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
-        use object_store::CredentialProvider;
         let credential = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
         let req = self.request(&self.object_url(key).await?, etag, &credential)?;
         let (parts, _) = req.into_parts();
@@ -378,6 +377,94 @@ impl S3Delete {
             s => Err(format!("conditional DELETE returned {s}")),
         }
     }
+}
+
+impl S3Delete {
+    /// One signed request to the object's URL with `query`, `headers` and `body`: the status, and the answer's headers and body.
+    async fn send(
+        &self,
+        method: http::Method,
+        key: &Path,
+        query: &[(&str, &str)],
+        headers: &[(&'static str, &str)],
+        body: bytes::Bytes,
+    ) -> Result<(u16, http::HeaderMap, String), String> {
+        let credential = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
+        let mut url = self.object_url(key).await?;
+        {
+            let mut q = url.query_pairs_mut();
+            for (k, v) in query {
+                q.append_pair(k, v);
+            }
+        }
+        let mut req = object_store::client::HttpRequest::new(object_store::client::HttpRequestBody::from(body));
+        *req.method_mut() = method;
+        *req.uri_mut() = url.as_str().parse().map_err(|e: http::uri::InvalidUri| e.to_string())?;
+        for (k, v) in headers {
+            req.headers_mut().insert(*k, http::HeaderValue::from_str(v).map_err(|e| e.to_string())?);
+        }
+        object_store::aws::AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut req, None);
+        let (parts, body) = req.into_parts();
+        let body = body.as_bytes().map(|b| b.to_vec()).unwrap_or_default();
+        let resp = self.http.request(parts.method, parts.uri.to_string()).headers(parts.headers).body(body).send().await.map_err(|e| e.to_string())?;
+        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+        Ok((status, headers, resp.text().await.map_err(|e| e.to_string())?))
+    }
+
+    /// Create `key` with `body` as a one-part multipart upload completed with `If-None-Match: *` (clause C1-mp): `Ok(true)` created, `Ok(false)`
+    /// the key holds an object (412, or a 200 whose body is `PreconditionFailed`) and the upload is aborted. A store that rejects the request
+    /// itself (`returned 501`) or fails in any other way is `Err`, and the upload is aborted too (a failed abort is counted, never swallowed).
+    pub async fn complete_create_only(&self, key: &Path, body: bytes::Bytes) -> Result<bool, String> {
+        let (status, _, xml) = self.send(http::Method::POST, key, &[("uploads", "")], &[], bytes::Bytes::new()).await?;
+        if status != 200 {
+            return Err(format!("CreateMultipartUpload returned {status}"));
+        }
+        let upload_id = xml_tag(&xml, "UploadId").ok_or_else(|| "CreateMultipartUpload answered no UploadId".to_string())?;
+        let outcome = self.upload_and_complete(key, &upload_id, body).await;
+        if !matches!(outcome, Ok(true)) {
+            if let Err(e) = self.abort(key, &upload_id).await {
+                crate::failloud::record(crate::failloud::Leak::ProbeObject, key.as_ref(), &e);
+            }
+        }
+        outcome
+    }
+
+    async fn upload_and_complete(&self, key: &Path, upload_id: &str, body: bytes::Bytes) -> Result<bool, String> {
+        let (status, headers, _) =
+            self.send(http::Method::PUT, key, &[("partNumber", "1"), ("uploadId", upload_id)], &[], body).await?;
+        if status != 200 {
+            return Err(format!("UploadPart returned {status}"));
+        }
+        let etag = headers.get(http::header::ETAG).and_then(|v| v.to_str().ok()).ok_or("UploadPart answered no ETag")?.to_string();
+        let complete = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
+        // Mutation: the completion is unconditional, as the packs' is today.
+        let cond: &[(&'static str, &str)] = if cfg!(feature = "mut_multipart_probe_unconditional") { &[] } else { &[("if-none-match", "*")] };
+        let (status, _, xml) = self.send(http::Method::POST, key, &[("uploadId", upload_id)], cond, complete.into()).await?;
+        match status {
+            412 => Ok(false),
+            // CompleteMultipartUpload may answer 200 and carry the failure in the body.
+            200 => match xml_tag(&xml, "Code").as_deref() {
+                None => Ok(true),
+                Some("PreconditionFailed") => Ok(false),
+                Some("NotImplemented") => Err("CompleteMultipartUpload returned 501".into()),
+                Some(code) => Err(format!("CompleteMultipartUpload answered {code}")),
+            },
+            s => Err(format!("CompleteMultipartUpload returned {s}")),
+        }
+    }
+
+    async fn abort(&self, key: &Path, upload_id: &str) -> Result<(), String> {
+        match self.send(http::Method::DELETE, key, &[("uploadId", upload_id)], &[], bytes::Bytes::new()).await? {
+            (204 | 404, _, _) => Ok(()),
+            (s, _, _) => Err(format!("AbortMultipartUpload returned {s}")),
+        }
+    }
+}
+
+/// The text of the first `<tag>..</tag>` in an S3 XML answer.
+fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let rest = &xml[xml.find(&format!("<{tag}>"))? + tag.len() + 2..];
+    Some(rest[..rest.find(&format!("</{tag}>"))?].to_string())
 }
 
 #[cfg(test)]
@@ -720,6 +807,84 @@ mod slack_tests {
         assert!(fake.etag.lock().unwrap().is_none(), "the current version is removed");
         assert!(d.delete_if_match(&key, "\"v2\"").await.unwrap(), "a repeat finds it gone");
         assert!(fake.asked.lock().unwrap().iter().all(|h| h.is_some()), "every DELETE carried If-Match");
+    }
+
+    /// A fake S3 for the multipart protocol on one key: `POST ?uploads` answers an upload id, `PUT ?partNumber` an ETag, `POST ?uploadId`
+    /// completes (412 when `enforces` and the key holds an object; always 200 when not), `DELETE ?uploadId` aborts. Records every request.
+    mod fake_mp {
+        use std::sync::{Arc, Mutex};
+        pub struct Fake {
+            pub enforces: bool,
+            pub exists: Mutex<bool>,
+            /// (method, query, if-none-match) of every request.
+            pub asked: Mutex<Vec<(String, String, Option<String>)>>,
+        }
+        pub async fn serve(fake: Arc<Fake>) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else { return };
+                    let fake = Arc::clone(&fake);
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let fake = Arc::clone(&fake);
+                            async move {
+                                let method = req.method().to_string();
+                                let query = req.uri().query().unwrap_or("").to_string();
+                                let inm = req.headers().get("if-none-match").map(|v| v.to_str().unwrap().to_string());
+                                fake.asked.lock().unwrap().push((method.clone(), query.clone(), inm.clone()));
+                                let resp = hyper::Response::builder();
+                                let (resp, body) = match (method.as_str(), query.as_str()) {
+                                    ("POST", "uploads=") => (resp.status(200), "<InitiateMultipartUploadResult><UploadId>up1</UploadId></InitiateMultipartUploadResult>"),
+                                    ("PUT", q) if q.contains("partNumber=1") => (resp.status(200).header("etag", "\"part1\""), ""),
+                                    ("POST", _) => {
+                                        let mut exists = fake.exists.lock().unwrap();
+                                        if fake.enforces && inm.as_deref() == Some("*") && *exists {
+                                            (resp.status(412), "")
+                                        } else {
+                                            *exists = true;
+                                            (resp.status(200), "<CompleteMultipartUploadResult><ETag>\"obj\"</ETag></CompleteMultipartUploadResult>")
+                                        }
+                                    }
+                                    ("DELETE", _) => (resp.status(204), ""),
+                                    _ => (resp.status(400), ""),
+                                };
+                                Ok::<_, std::convert::Infallible>(resp.body(http_body_util::Full::new(bytes::Bytes::from(body))).unwrap())
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(sock), svc)
+                            .await;
+                    });
+                }
+            });
+            addr
+        }
+    }
+
+    /// C1-mp on the wire: the completion carries `If-None-Match: *`; over an absent key it creates the object, over a present one it is
+    /// refused (412) and the upload aborted. Red under `mut_multipart_probe_unconditional`, which sends the completion without the header.
+    #[tokio::test]
+    async fn the_multipart_completion_is_create_only() {
+        let fake = Arc::new(fake_mp::Fake { enforces: true, exists: Default::default(), asked: Default::default() });
+        let addr = fake_mp::serve(Arc::clone(&fake)).await;
+        let d = s3_at(&format!("http://{addr}"));
+        let key = Path::from("probe/mp");
+        assert!(d.complete_create_only(&key, bytes::Bytes::from_static(b"x")).await.unwrap(), "an absent key is created");
+        assert!(!d.complete_create_only(&key, bytes::Bytes::from_static(b"y")).await.unwrap(), "a present key is refused");
+        let asked = fake.asked.lock().unwrap();
+        let completions: Vec<_> = asked.iter().filter(|(m, q, _)| m == "POST" && q.starts_with("uploadId")).collect();
+        assert_eq!(completions.len(), 2);
+        assert!(completions.iter().all(|(_, _, inm)| inm.as_deref() == Some("*")), "every completion carried If-None-Match: *: {completions:?}");
+        assert_eq!(asked.iter().filter(|(m, _, _)| m == "DELETE").count(), 1, "the refused upload was aborted, the created one was not");
+    }
+
+    /// A 200 whose body is an `<Error>` is how S3 can answer a failed completion.
+    #[test]
+    fn a_completion_error_is_read_from_a_200_body() {
+        assert_eq!(xml_tag("<Error><Code>PreconditionFailed</Code><Message>m</Message></Error>", "Code").as_deref(), Some("PreconditionFailed"));
+        assert_eq!(xml_tag("<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>", "Code"), None);
     }
 
     /// The signed request carries `If-Match` as a signed header on the key's URL.
