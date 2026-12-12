@@ -204,6 +204,11 @@ pub enum MetastoreCommand {
         /// Config file (storage URL, credentials and `[metastore]`)
         #[arg(short, long)]
         config: PathBuf,
+        /// The FA-operator re-pair instead: rewrite both sentinels with the table's current id and a new E ("the table was restored, I accept the
+        /// loss"; also the way out of a table whose sentinel has no S3 copy). Refuses a pool whose S3 side holds heads, an unreadable or
+        /// other-backend sentinel and a pool with no sentinel at all (that is the plain `pair`); a pair that already matches is left alone.
+        #[arg(long)]
+        repair: bool,
     },
 }
 

@@ -71,7 +71,7 @@ fn an_unreadable_check_is_waited_out() {
 
 #[test]
 fn the_first_pairing_needs_an_empty_head_store() {
-    assert_eq!(pair_plan(Rec::Absent, Rec::Absent, ID, true), PairAct::Create);
+    assert_eq!(pair_plan(Rec::Absent, Rec::Absent, ID, true), PairAct::PutS3);
     assert_eq!(pair_plan(Rec::Absent, Rec::Absent, ID, false), PairAct::Refuse);
 }
 
@@ -79,7 +79,7 @@ fn the_first_pairing_needs_an_empty_head_store() {
 fn a_half_pairing_is_completed_only_for_the_live_table() {
     let ours = Rec::Is(pair(ID, Backend::Ddb));
     // a crash between the two writes: the present copy names the live table, the other is absent, heads are empty
-    assert_eq!(pair_plan(ours, Rec::Absent, ID, true), PairAct::CompleteItem);
+    assert_eq!(pair_plan(ours, Rec::Absent, ID, true), PairAct::PutItem);
     // the item alone is a table paired to ANOTHER S3 store as far as this store can tell: refused, never completed
     assert_eq!(pair_plan(Rec::Absent, ours, ID, true), PairAct::Refuse);
     // ... never over heads
@@ -144,4 +144,37 @@ fn a_moving_head_is_not_lineage_lost() {
     assert_eq!(after_404(HeadNow::NamesOther, K_M), Spill::Retry, "re-reads exhausted: unavailable, never lost");
     assert_eq!(after_404(HeadNow::Err, 0), Spill::Retry);
     assert_eq!(after_404(HeadNow::Absent, 0), Spill::Purged);
+}
+
+#[test]
+fn the_item_is_never_written_before_the_s3_copy() {
+    let ours = Rec::Is(pair(ID, Backend::Ddb));
+    for item in [Rec::Absent, ours, Rec::Unreadable, Rec::Is(pair(ID + 1, Backend::Ddb))] {
+        for h in [true, false] {
+            if pair_plan(Rec::Absent, item, ID, h) == PairAct::PutItem {
+                panic!("the item write was planned with no S3 copy");
+            }
+        }
+    }
+    assert_eq!(pair_plan(Rec::Absent, Rec::Absent, ID, true), PairAct::PutS3);
+}
+
+#[test]
+fn a_repair_never_converts_an_s3_pool() {
+    let ours = Rec::Is(pair(ID, Backend::Ddb));
+    let old = Rec::Is(pair(ID + 1, Backend::Ddb));
+    // heads on the S3 side: refused whatever the sentinels
+    for (s3, item) in [(ours, Rec::Absent), (old, old), (Rec::Absent, ours)] {
+        assert_eq!(repair_plan(s3, item, ID, false), RepairAct::Refuse);
+    }
+    // the exits: a restored table (old TableId), the item with no S3 copy, the S3 copy with no item
+    assert_eq!(repair_plan(old, old, ID, true), RepairAct::Rewrite);
+    assert_eq!(repair_plan(Rec::Absent, ours, ID, true), RepairAct::Rewrite);
+    assert_eq!(repair_plan(ours, Rec::Absent, ID, true), RepairAct::Rewrite);
+    // matching pair: nothing to do
+    assert_eq!(repair_plan(ours, ours, ID, true), RepairAct::Noop);
+    // never: no sentinel (that is the first pairing), an unreadable copy, another backend's sentinel
+    assert_eq!(repair_plan(Rec::Absent, Rec::Absent, ID, true), RepairAct::Refuse);
+    assert_eq!(repair_plan(Rec::Unreadable, ours, ID, true), RepairAct::Refuse);
+    assert_eq!(repair_plan(Rec::Is(pair(ID, Backend::S3)), ours, ID, true), RepairAct::Refuse);
 }

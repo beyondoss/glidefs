@@ -365,6 +365,10 @@ mut_pair_ignores_table_identity = []
 mut_pair_ignores_backend = []
 # `pair_plan` completes a half pairing whose sentinel names ANOTHER table: Verus red on `ddb_meta::pair_plan`'s postcondition; kernels test `a_half_pairing_is_completed_only_for_the_live_table`.
 mut_pair_completes_foreign = []
+# `pair_plan` writes the item before the S3 copy exists: Verus red on `pair_plan`'s postcondition; kernels test `the_item_is_never_written_before_the_s3_copy`.
+mut_pair_item_first = []
+# `repair_plan` rewrites a pool whose S3 side holds heads: Verus red on `repair_plan`'s postcondition; kernels test `a_repair_never_converts_an_s3_pool`.
+mut_repair_over_s3_heads = []
 # CE-D1: a grant reuses a validation begun before it was asked for: Verus red on `ddb_meta::thm_a_grant_follows_a_validation_begun_after_the_ask`; kernels test `a_grant_needs_a_validation_begun_after_the_ask`.
 mut_gate_reuses_stale_validation = []
 # The DynamoDB probe skips the TTL clause: Verus red on `ddb_meta::thm_a_passing_table_has_no_ttl_and_is_protected`; kernels test `a_table_with_ttl_is_refused`.

@@ -199,6 +199,13 @@ fn created(c: Created) -> std::result::Result<(), PairError> {
     }
 }
 
+/// `h/{4 hex}/{vol}` at the root of the metastore or under `exports/{pool}/`: a volume's head (`head.rs`).
+fn is_head_key(k: &str) -> bool {
+    let seg: Vec<&str> = k.split('/').collect();
+    let at = |i: usize| seg.len() > i + 2 && seg[i] == "h" && seg[i + 1].len() == 4 && seg[i + 1].bytes().all(|b| b.is_ascii_hexdigit());
+    at(0) || (seg.len() > 2 && seg[0] == "exports" && (1..seg.len()).any(|i| at(i)))
+}
+
 impl DdbMetaStore {
     pub fn with_api(api: Arc<dyn DdbApi>, table: &str, pool: &str, s3: Arc<dyn MetaStore>) -> Self {
         Self { api, table: table.into(), pool: pool.into(), s3, gate: Mutex::new(GateState { gate: km::gate_new(), running: false, table_id: 0 }), done: Notify::new() }
@@ -429,38 +436,64 @@ impl DdbMetaStore {
         }
     }
 
-    /// The explicit first pairing (an operator act, DESIGN-v5.1 s10: "operator tool, once"): both sentinels, create-only, over an EMPTY head store.
-    /// Idempotent and crash-safe (the kernel's `pair_plan` decides): both absent, write the S3 copy then the item; a crash between the two leaves
-    /// the S3 copy for the live table, and a re-run copies its bytes (same `E`) into the item; both present, nothing is written and the check says
-    /// whether they match this table (a different table or backend is refused). An item with no S3 copy is a table paired to ANOTHER store: refused.
-    /// Nothing is ever overwritten (`repair` is that act).
-    pub async fn pair(&self) -> std::result::Result<(), PairError> {
-        let (live, _) = self.describe().await;
-        let Live::Id(table_id) = live else { return Err(PairError::Unknown(format!("DescribeTable: {live:?}"))) };
-        let (s3, item) = self.read_pair().await;
-        let h_empty = self.scan("").await.map_err(|e| PairError::Unknown(e.to_string()))?.iter().all(|k| *k == self.pair_pk());
+    /// Whether the pool has no head on either side (CE-I): no key of this pool's DynamoDB namespace but the sentinel, and no head of the S3 metastore
+    /// (`P/h/{4 hex}/{vol}` at the root or under `exports/{pool}/`), which an S3-era pool's volumes live at and would be orphaned by a pairing. Both
+    /// listings are complete (a scan to the end; an S3 LIST of the metastore), an error on either is no answer.
+    async fn heads_empty(&self) -> std::result::Result<bool, PairError> {
         let w = |e: Failure| PairError::Unknown(e.to_string());
-        match km::pair_plan(s3, item, table_id, h_empty) {
-            km::PairAct::Create => {
-                let bytes = encode_pair(&Pair { e: rand::random(), table_id, backend: Backend::Ddb });
-                created(self.s3.create(PAIR_S3_KEY, bytes.clone()).await.map_err(w)?)?;
-                created(self.create_pk(&self.pair_pk(), bytes).await.map_err(w)?)?;
+        let ddb = self.scan("").await.map_err(w)?.iter().all(|k| *k == self.pair_pk());
+        let s3 = self.s3_heads_empty().await?;
+        Ok(ddb && s3)
+    }
+
+    async fn s3_heads_empty(&self) -> std::result::Result<bool, PairError> {
+        let keys = self.s3.list("").await.map_err(|e| PairError::Unknown(e.to_string()))?;
+        Ok(!keys.iter().any(|k| is_head_key(k)))
+    }
+
+    /// The explicit first pairing (an operator act, DESIGN-v5.1 s10: "operator tool, once"), one write at a time: read both sentinels and the live
+    /// table, ask the kernel's `pair_plan`, do its one write, and ask again. Neither sentinel: the S3 copy is created, then (next step) the item takes
+    /// its bytes. A crash between the two leaves the S3 copy for the live table, and a re-run copies it into the item (same `E`). Both present: nothing
+    /// is written and the check says whether they match this table (a different table or backend is refused). An item with no S3 copy is a table
+    /// paired to ANOTHER store: refused (`repair` is the act). Nothing is ever overwritten.
+    pub async fn pair(&self) -> std::result::Result<(), PairError> {
+        let w = |e: Failure| PairError::Unknown(e.to_string());
+        for _ in 0..3 {
+            let (live, _) = self.describe().await;
+            let Live::Id(table_id) = live else { return Err(PairError::Unknown(format!("DescribeTable: {live:?}"))) };
+            let (s3, item) = self.read_pair().await;
+            let h_empty = self.heads_empty().await?;
+            match km::pair_plan(s3, item, table_id, h_empty) {
+                km::PairAct::PutS3 => {
+                    let bytes = encode_pair(&Pair { e: rand::random(), table_id, backend: Backend::Ddb });
+                    created(self.s3.create(PAIR_S3_KEY, bytes).await.map_err(w)?)?;
+                }
+                km::PairAct::PutItem => {
+                    let Rec::Is(p) = s3 else { unreachable!("pair_plan: PutItem only over a readable S3 sentinel") };
+                    created(self.create_pk(&self.pair_pk(), encode_pair(&p)).await.map_err(w)?)?;
+                }
+                // Both present: the check says whether they are this table's (a re-run is then a no-op). Otherwise refused, with the reason.
+                km::PairAct::Refuse if matches!((s3, item), (Rec::Is(_), Rec::Is(_))) => return self.check_pair().await,
+                km::PairAct::Refuse => return Err(PairError::Refused(format!("first pairing refused: sentinels {s3:?} / {item:?}, live table {table_id:032x}, no head on either side: {h_empty}"))),
             }
-            km::PairAct::CompleteItem => {
-                let Rec::Is(p) = s3 else { unreachable!("pair_plan: CompleteItem only over a readable S3 sentinel") };
-                created(self.create_pk(&self.pair_pk(), encode_pair(&p)).await.map_err(w)?)?;
-            }
-            // Both present: the check below says whether they are this table's (a re-run is then a no-op). Otherwise refused, with the reason.
-            km::PairAct::Refuse if matches!((s3, item), (Rec::Is(_), Rec::Is(_))) => {}
-            km::PairAct::Refuse => return Err(PairError::Refused(format!("first pairing refused: sentinels {s3:?} / {item:?}, live table {table_id:032x}, head store empty: {h_empty}"))),
         }
         self.check_pair().await
     }
 
-    /// The operator's re-pair (FA-operator): "restored, I accept the loss". Rewrites both copies with the live TableId and a new `E`.
+    /// The operator's re-pair (FA-operator: "restored, I accept the loss", or the way out of "item with no S3 copy"): the kernel's `repair_plan`
+    /// refuses an S3 side that holds heads, an unreadable or other-backend sentinel and a pool with no sentinel (that is `pair`); a pair that matches
+    /// is a no-op. Otherwise both copies are rewritten with the live TableId and a new `E`, the item first (a crash between leaves two `E`s, which
+    /// the check refuses and a re-run rewrites).
     pub async fn repair(&self) -> std::result::Result<(), PairError> {
         let (live, _) = self.describe().await;
         let Live::Id(table_id) = live else { return Err(PairError::Unknown(format!("DescribeTable: {live:?}"))) };
+        let (s3, item) = self.read_pair().await;
+        let s3_h_empty = self.s3_heads_empty().await?;
+        match km::repair_plan(s3, item, table_id, s3_h_empty) {
+            km::RepairAct::Noop => return self.check_pair().await,
+            km::RepairAct::Refuse => return Err(PairError::Refused(format!("repair refused: sentinels {s3:?} / {item:?}, live table {table_id:032x}, no S3 head: {s3_h_empty}"))),
+            km::RepairAct::Rewrite => {}
+        }
         let bytes = encode_pair(&Pair { e: rand::random(), table_id, backend: Backend::Ddb });
         let w = |e: Failure| PairError::Unknown(e.to_string());
         match self.get_pk(&self.pair_pk()).await.map_err(w)? {

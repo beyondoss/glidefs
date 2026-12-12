@@ -274,15 +274,17 @@ fn ddb_store(
 }
 
 /// `glidefs metastore pair`: the explicit, idempotent first pairing of the configured DynamoDB table with the storage URL's S3 metastore
-/// (DESIGN-v5.1 s10). Refuses a table already paired to another store, a non-empty head store and a non-DynamoDB config.
+/// (DESIGN-v5.1 s10). Refuses a table already paired to another store, a non-empty head store (either side) and a non-DynamoDB config.
+/// `repair`: the FA-operator re-pair instead ("restored, I accept the loss"; the way out of an item with no S3 copy).
 pub async fn pair(
     cfg: &MetaStoreConfig,
     storage_url: &url::Url,
     options: Vec<(String, String)>,
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
+    repair: bool,
 ) -> anyhow::Result<()> {
     let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
-    store.pair().await?;
+    if repair { store.repair().await? } else { store.pair().await? }
     Ok(())
 }

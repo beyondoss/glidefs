@@ -269,3 +269,58 @@ async fn a_crash_between_the_two_sentinels_is_completed_by_a_re_run() {
     // and a further re-run changes nothing
     st.pair().await.unwrap();
 }
+
+#[tokio::test]
+async fn s3_heads_refuse_the_pairing_and_the_repair() {
+    // an S3-era pool: its heads live in the S3 metastore (`exports/{pool}/h/..`), the table is empty
+    for key in ["exports/pool/h/0a1b/vol", "h/0a1b/vol"] {
+        let api = Arc::new(MemDdb::clean(27));
+        let heads = s3();
+        heads.create(key, Bytes::from_static(b"head")).await.unwrap();
+        let st = store_on(api.clone(), heads.clone());
+        let e = st.pair().await.unwrap_err();
+        assert!(e.to_string().contains("first pairing refused"), "{key}: {e}");
+        assert!(heads.get(PAIR_S3_KEY).await.unwrap().is_none() && api.len() == 0, "{key}: nothing written");
+        // a repair does not convert it either (here an item exists, so only the S3 heads stop it)
+        let paired = Arc::new(MemDdb::clean(28));
+        let other = s3();
+        store_on(paired.clone(), other.clone()).pair().await.unwrap();
+        other.create(key, Bytes::from_static(b"head")).await.unwrap();
+        paired.restore_same_name("22222222-2222-4222-8222-222222222222");
+        let e = store_on(paired, other).repair().await.unwrap_err();
+        assert!(e.to_string().contains("repair refused"), "{key}: {e}");
+    }
+    // other keys of the S3 metastore (bases, a sentinel) are not heads
+    let api = Arc::new(MemDdb::clean(29));
+    let s3 = s3();
+    s3.create("bases/ubuntu", Bytes::from_static(b"x")).await.unwrap();
+    store_on(api, s3).pair().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_repair_is_the_way_out_of_an_item_with_no_s3_copy() {
+    let api = Arc::new(MemDdb::clean(30));
+    store_on(api.clone(), s3()).pair().await.unwrap();
+    // a new S3 store with no sentinel: the pairing refuses (the table looks paired to another store) ...
+    let fresh = s3();
+    let st = store_on(api.clone(), fresh.clone());
+    assert!(st.pair().await.is_err());
+    assert!(fresh.get(PAIR_S3_KEY).await.unwrap().is_none());
+    // ... the explicit repair rewrites both and the pair holds
+    st.repair().await.unwrap();
+    st.check_pair().await.unwrap();
+    assert!(fresh.get(PAIR_S3_KEY).await.unwrap().is_some());
+    // a repair of a matching pair changes nothing; a repair with no sentinel at all is refused (that is the first pairing)
+    let before = fresh.get(PAIR_S3_KEY).await.unwrap().unwrap().value;
+    st.repair().await.unwrap();
+    assert_eq!(fresh.get(PAIR_S3_KEY).await.unwrap().unwrap().value, before);
+    let e = store_on(Arc::new(MemDdb::clean(31)), s3()).repair().await.unwrap_err();
+    assert!(e.to_string().contains("repair refused"), "{e}");
+    // a crash between the repair's two writes (item rewritten, S3 copy not) is finished by a re-run
+    let api = Arc::new(MemDdb::clean(32));
+    let s3 = s3();
+    store_on(api.clone(), s3.clone()).pair().await.unwrap();
+    api.restore_same_name("22222222-2222-4222-8222-222222222222");
+    store_on(api.clone(), s3.clone()).repair().await.unwrap();
+    store_on(api, s3).check_pair().await.unwrap();
+}
