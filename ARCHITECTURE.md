@@ -477,6 +477,10 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 * **Every bounded retry takes its bound and its verdict from one kernel** (`attempts`, Verus; called by `publish_manifest`'s rebase, the attach seize and the purge claim in `router.rs`, both drain loops, `zc_prepare_write`'s handoff cut, `hold_blob`'s bound and the NBD connect): a site names its `Site`, counts its failed tries, and `next_try(site, failed, retryable)` says `Again` only while `failed < bound(site)` and the failure is one a retry cures, else `GiveUp` and the caller returns its error (`ManifestRaced`, `HolderUnreadable`, `DrainIncomplete`, `EIO`). `lemma_a_failing_loop_gives_up_after_exactly_its_bound` is the liveness partner (ranking `bound - failed`), and the drain's wait (`backoff_after`: 100 ms doubling to 5 s) keeps its 100 passes under 510 s. The sites at `gc.rs` (collector lease, claim sweep) are `gc_liveness`'s.
 * **A published manifest releases only the markers of packs it names** (`marker_release`, called by `ContentStore::end_publish`): a pending-publish marker leaves the list only when the manifest names its pack and the store confirmed the delete; an unnamed or unconfirmed one stays for the next publish (`lemma_a_marker_is_retired_only_if_named_and_deleted`).
 
+### The store contract
+
+What GlideFS assumes of its object store is written once, as a pure model, and tested against every backend: `glidefs/tests/store_contract/` (`spec.rs` the clauses, `fault_store.rs` an in-memory store with seeded 503s, delays and timeouts before or after the apply plus one mutant store per clause, `checker.rs` a linearizability checker, `suite.rs` the entry point `conformance`), with the clause-to-call-site-to-kernel table in `docs/STORE_CONTRACT.md`. CI runs the in-memory leg with the glidefs tests; `store-contract-nightly.yml` (weekly, on demand, and on PRs that touch it) runs S3 Standard and DynamoDB (`-- --ignored`) under a hard request budget. A new backend implements `ContractStore` and passes the same suite. It changes no runtime behaviour.
+
 ### Snapshot Lifecycle
 
 ```
@@ -681,6 +685,12 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
      decides: present at the pack's size is a dedup hit; absent is created again, at most `attempts::Site::PackCreate` (3) times; another size,
      a HEAD that fails, or the creates running out is an error (logged at error, the marker released as for any failed upload). Mutants:
      `mut_alreadyexists_is_present`, `mut_absent_after_conflict_is_ok`. The multipart pack has no create-only mode (its `complete` replaces).
+  2b. no claim: HEAD the pack (gc_liveness::head_verdict). A collector that claimed the key before our marker was down may have
+     deleted the pack and dropped its claim between our upload and the listing, so a free listing alone does not say the pack is
+     there. Present: commit (a claim made after the listing lists our marker). Gone: upload again with the marker still down, up to
+     attempts::Site::PackReupload (3) uploads, then fail loud (ContentStoreError::PackMissing, warn per absence, marker removed).
+     Cost: one HEAD per pack upload that finds no claim (a pack is one PUT or a multipart, plus one claims LIST, plus this HEAD).
+     Red under mut_skip_post_claim_head (Verus ev_whead; test a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again).
   3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
      A marker whose upload failed (the pack PUT, the claim listing, a retired key) is deleted at once; a delete the store did not
