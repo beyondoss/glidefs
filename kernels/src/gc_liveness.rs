@@ -16,6 +16,8 @@
 //!   collectors never contend and never remove each other's claims ([`claim_removable`]: only the owner, after its delete or on abandon).
 //!   A writer that finds ANY claim on a pack key, whether the pack already existed or its own create won, does not use that key: it writes
 //!   the pack under a fresh id ([`upload_verdict`]). Marker down, then claims listed; claim down, then markers listed: one sees the other.
+//!   A PACK is stored before its claims are listed (a blob after), so a collector that claimed the key before the marker was down can delete the pack
+//!   and drop its claim in between and the listing reads free: the writer then HEADs the pack ([`head_verdict`]) and uploads it again if gone.
 //! * **The order of a pass.** List the packs; scan every snapshot, then every manifest ([`scan_after`]) to pick the unnamed ones
 //!   ([`gc_action`]); claim each (own claim); list its markers; scan the snapshots then the manifests AGAIN; delete only if the own claim
 //!   stands, no marker blocks, nothing names the pack and every root was read ([`delete_decision`]); then drop the own claim. The first
@@ -36,7 +38,7 @@
 //!   ([`lemma_an_unnamed_pack_is_reclaimed_within_two_passes`], under `grace_fairness`); a claim a crashed collector left retires its pack
 //!   key (writers use fresh ids) and blocks no collector.
 //!
-//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_g1_today` (a writer uses a claimed key),
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_g1_today` (a writer uses a claimed key), `mut_skip_post_claim_head` (a pack writer commits without the HEAD after its claims listing),
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
@@ -45,6 +47,9 @@
 
 #[cfg(verus_only)]
 use crate::pack_liveness::verdict_spec;
+#[cfg(verus_only)]
+use crate::attempts::next_spec;
+use crate::attempts::Site;
 use crate::pack_liveness::{pack_verdict, Verdict};
 use vstd::prelude::*;
 
@@ -457,6 +462,45 @@ pub fn upload_verdict(claim: Slot, attempt: u32, max: u32) -> (v: UploadVerdict)
     }
 }
 
+/// The writer's last look at its pack, a HEAD AFTER the claims listing came back free (a pack writer uploads before it lists the claims):
+/// `present` is whether the pack is in the store. A collector that claimed the key before our marker was down may delete it (and drop its
+/// claim) between our upload and our listing; the listing then finds nothing, and only this look sees the pack gone. A pack that is there is
+/// safe from here on (a claim made after the listing lists our marker); one that is not is uploaded again, `failed` times at most
+/// (`attempts::Site::PackReupload`; `failed` counts the absence just seen), then the writer fails loud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadVerdict {
+    /// The pack is stored: its entries may be committed.
+    Commit,
+    /// The pack is gone: upload it again (the marker stays down).
+    Reupload,
+    /// It went every time: report it, remove the marker.
+    GiveUp,
+}
+
+pub open spec fn head_verdict_spec(present: bool, failed: u32) -> HeadVerdict {
+    if present || cfg!(feature = "mut_skip_post_claim_head") {
+        HeadVerdict::Commit
+    } else if next_spec(Site::PackReupload, failed, true) is Again {
+        HeadVerdict::Reupload
+    } else {
+        HeadVerdict::GiveUp
+    }
+}
+
+pub fn head_verdict(present: bool, failed: u32) -> (v: HeadVerdict)
+    ensures
+        v == head_verdict_spec(present, failed),
+{
+    if present || cfg!(feature = "mut_skip_post_claim_head") {
+        HeadVerdict::Commit
+    } else {
+        match crate::attempts::next_try(Site::PackReupload, failed, true) {
+            crate::attempts::Next::Again => HeadVerdict::Reupload,
+            crate::attempts::Next::GiveUp => HeadVerdict::GiveUp,
+        }
+    }
+}
+
 /// What the store said about a volume's definition (`exports/{volume}/export.json`): the object is there, the store answered "not
 /// found" (a 404), or the store did not answer (a 503, a timeout, a reset). An answer that is not a 404 never reads as absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -549,6 +593,8 @@ pub enum Gp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ph {
     Pm,
+    Pu,
+    Pv,
     Pub,
     Rel,
     Dm,
@@ -583,6 +629,10 @@ pub struct PS {
     pub child: bool,
     /// Writers by place; each has exactly one marker. `rm`: markers of writers that cannot publish, not yet reclaimed.
     pub pm: int,
+    /// A pack writer's pack is uploaded (marker down), its claims not yet listed.
+    pub pu: int,
+    /// The claims listed free; the pack not yet looked at again (`head_verdict`).
+    pub pv: int,
     pub pb: int,
     pub rl: int,
     pub dm: int,
@@ -593,7 +643,12 @@ pub struct PS {
 
 pub enum Ev {
     WMark,
+    /// A pack writer's upload, its marker down (a blob is uploaded after its claims listing: no step of its own).
+    WUp,
+    /// The claims on the key listed. (`large`: a blob's upload, which this step stands for, is a multipart one.)
     WCheck { large: bool },
+    /// A pack writer's HEAD after the claims listing; `failed`: the absences seen, this one included.
+    WHead { failed: u32 },
     WPublish,
     WRelease,
     WAbandon { from: Ph },
@@ -637,6 +692,8 @@ pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
         fork: ForkSt::Idle,
         child: false,
         pm: 0,
+        pu: 0,
+        pv: 0,
         pb: 0,
         rl: 0,
         dm: 0,
@@ -665,6 +722,8 @@ pub open spec fn any_claim(s: PS) -> bool {
 pub open spec fn count(s: PS, from: Ph) -> int {
     match from {
         Ph::Pm => s.pm,
+        Ph::Pu => s.pu,
+        Ph::Pv => s.pv,
         Ph::Pub => s.pb,
         Ph::Rel => s.rl,
         Ph::Dm => s.dm,
@@ -674,6 +733,8 @@ pub open spec fn count(s: PS, from: Ph) -> int {
 pub open spec fn take(s: PS, from: Ph) -> PS {
     match from {
         Ph::Pm => PS { pm: s.pm - 1, ..s },
+        Ph::Pu => PS { pu: s.pu - 1, ..s },
+        Ph::Pv => PS { pv: s.pv - 1, ..s },
         Ph::Pub => PS { pb: s.pb - 1, ..s },
         Ph::Rel => PS { rl: s.rl - 1, ..s },
         Ph::Dm => PS { dm: s.dm - 1, ..s },
@@ -683,15 +744,42 @@ pub open spec fn take(s: PS, from: Ph) -> PS {
 pub open spec fn step(s: PS, e: Ev) -> PS {
     match e {
         Ev::WMark => PS { pm: s.pm + 1, ..s },
-        // The writer lists the claims on the key after its marker (whether the pack existed or its create won).
-        Ev::WCheck { large } => if s.pm > 0 {
+        // A pack is stored before the claims on its key are listed (the marker is down first).
+        Ev::WUp => if s.kind == Kind::Pack && s.pm > 0 {
+            PS { pm: s.pm - 1, pu: s.pu + 1, exists: true, ..s }
+        } else {
+            s
+        },
+        // The writer lists the claims on the key after its marker (a pack: after its upload; a blob: before its upload).
+        Ev::WCheck { large } => if s.kind == Kind::Pack {
+            if s.pu > 0 {
+                let claim = if any_claim(s) { Slot::Claimed } else { Slot::Free };
+                if upload_verdict_spec(claim, 0, 8) == UploadVerdict::Proceed {
+                    PS { pu: s.pu - 1, pv: s.pv + 1, ..s }
+                } else {
+                    // The key is retired for it; the pack it stored stays behind, unnamed, for a collector.
+                    PS { pu: s.pu - 1, ..s }
+                }
+            } else {
+                s
+            }
+        } else if s.pm > 0 {
             let created = !s.exists && !large;
             let claim = if any_claim(s) { Slot::Claimed } else { Slot::Free };
             if upload_verdict_spec(claim, 0, 8) == UploadVerdict::Proceed {
                 PS { pm: s.pm - 1, pb: s.pb + 1, exists: true, ..s }
             } else {
-                // The key is retired for it; a pack it just created stays behind, unnamed, for a collector.
                 PS { pm: s.pm - 1, exists: s.exists || created, ..s }
+            }
+        } else {
+            s
+        },
+        // The look at the pack after the claims came back free: commit if it is there, upload again or give up if it is not.
+        Ev::WHead { failed } => if s.kind == Kind::Pack && s.pv > 0 {
+            match head_verdict_spec(s.exists, failed) {
+                HeadVerdict::Commit => PS { pv: s.pv - 1, pb: s.pb + 1, ..s },
+                HeadVerdict::Reupload => PS { pv: s.pv - 1, pm: s.pm + 1, ..s },
+                HeadVerdict::GiveUp => PS { pv: s.pv - 1, ..s },
             }
         } else {
             s
@@ -748,7 +836,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         },
         // The markers, listed after the claim; the reclaimable ones removed.
         Ev::GList { w } => if col(s, w).gp == Gp::Claimed {
-            let c = Col { gp: Gp::Scan(None), blk: s.pm + s.pb + s.rl + s.dm > 0, os: false, om: false, complete: true, ..col(s, w) };
+            let c = Col { gp: Gp::Scan(None), blk: s.pm + s.pu + s.pv + s.pb + s.rl + s.dm > 0, os: false, om: false, complete: true, ..col(s, w) };
             PS { rm: 0, ..with_col(s, w, c) }
         } else {
             s
@@ -843,13 +931,13 @@ pub open spec fn scanned_manifests(c: Col) -> bool {
 /// its check, and what its clean scans found stays true.
 pub open spec fn col_inv(s: PS, c: Col) -> bool {
     (pass(c) ==> c.claim)
-    && (scanning(c) && !c.blk ==> s.pb == 0 && s.rl == 0)
+    && (scanning(c) && !c.blk ==> s.pb == 0 && s.rl == 0 && s.pv == 0)
     && (scanned_snapshots(c) && c.complete && !c.os ==> !(s.src && s.src_snap) && !s.snp)
     && (scanned_manifests(c) && c.complete && !c.om ==> !(s.src && !s.src_snap))
     && (scanned_manifests(c) && c.complete && !c.om && !c.os ==> !s.child)
     && (scanned_manifests(c) && c.complete && !c.om && !c.blk ==> !s.mnf)
     // The decision to delete, once taken, stays safe to carry out: nothing names the pack, nothing is in flight, and nothing can start.
-    && (c.gp == Gp::Pending ==> !s.mnf && !s.child && !s.src && !s.snp && s.pb == 0 && c.claim)
+    && (c.gp == Gp::Pending ==> !s.mnf && !s.child && !s.src && !s.snp && s.pb == 0 && s.pv == 0 && c.claim)
 }
 
 pub open spec fn inv(s: PS) -> bool {
@@ -859,7 +947,7 @@ pub open spec fn inv(s: PS) -> bool {
     && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
-    && s.pm >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
+    && s.pm >= 0 && s.pu >= 0 && s.pv >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
     && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
 }
 
@@ -880,6 +968,28 @@ proof fn ev_wmark(s: PS)
         inv(step(s, Ev::WMark)),
 {
     assert forall|w: int| #[trigger] col_inv(step(s, Ev::WMark), col(step(s, Ev::WMark), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_wup(s: PS)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WUp)),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WUp), col(step(s, Ev::WUp), w)) by {
+        assert(col_inv(s, col(s, w)));
+    }
+}
+
+proof fn ev_whead(s: PS, failed: u32)
+    requires
+        inv(s),
+    ensures
+        inv(step(s, Ev::WHead { failed })),
+{
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WHead { failed }), col(step(s, Ev::WHead { failed }), w)) by {
         assert(col_inv(s, col(s, w)));
     }
 }
@@ -1172,7 +1282,9 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
 {
     match e {
         Ev::WMark => ev_wmark(s),
+        Ev::WUp => ev_wup(s),
         Ev::WCheck { large } => ev_wcheck(s, large),
+        Ev::WHead { failed } => ev_whead(s, failed),
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
@@ -1377,6 +1489,20 @@ pub proof fn lemma_a_writer_without_a_claim_proceeds(attempt: int, max: int)
 {
 }
 
+/// Liveness partner of the post-claim HEAD (the refusal's completeness): a pack that is there commits; one that is gone is uploaded again
+/// while tries remain, and gives up (fails loud) at the bound, so the loop ends under no fairness axiom, only the count.
+pub proof fn lemma_a_present_pack_commits_and_an_absent_one_is_bounded(failed: u32)
+    ensures
+        head_verdict_spec(true, failed) == HeadVerdict::Commit,
+        !cfg!(feature = "mut_skip_post_claim_head") && failed < bound_pack_reupload() ==> head_verdict_spec(false, failed) == HeadVerdict::Reupload,
+        !cfg!(feature = "mut_skip_post_claim_head") && failed >= bound_pack_reupload() ==> head_verdict_spec(false, failed) == HeadVerdict::GiveUp,
+{
+}
+
+pub open spec fn bound_pack_reupload() -> u32 {
+    crate::attempts::bound_spec(Site::PackReupload)
+}
+
 /// Fairness axiom `writers_finish`: an in-flight writer takes its next step (check, publish, release); its pack is stored.
 pub open spec fn writers_finish(s: PS) -> bool {
     s.exists
@@ -1390,7 +1516,7 @@ pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: Def, token: (
 }
 
 pub open spec fn markers(s: PS) -> int {
-    s.pm + s.pb + s.rl + s.dm + s.rm
+    s.pm + s.pu + s.pv + s.pb + s.rl + s.dm + s.rm
 }
 
 /// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
@@ -1402,7 +1528,9 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
     ensures
         s.rl > 0 ==> markers(step(s, Ev::WRelease)) == markers(s) - 1,
         s.pb > 0 ==> markers(step(step(s, Ev::WPublish), Ev::WRelease)) == markers(s) - 1,
-        s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
+        s.kind == Kind::Pack && s.pm > 0 ==> step(s, Ev::WUp).pm == s.pm - 1,
+        s.kind == Kind::Pack && s.pu > 0 ==> step(s, Ev::WCheck { large }).pu == s.pu - 1,
+        s.kind == Kind::Blob && s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
         (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
             && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,

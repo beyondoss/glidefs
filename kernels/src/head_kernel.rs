@@ -1,0 +1,1927 @@
+//! The per-volume head register as a pure kernel (metastore DESIGN-v5.1 s2, D25-D27): every decision about the one object that holds a volume's
+//! mutable state, proven with Verus, to be called verbatim by the head store's writers. Nothing in the data path calls it yet: the `MetaStore`
+//! trait (#236) wires it, and the trait accepts only a [`Checked`] that a step returned.
+//!
+//! The head is [`Head`]: `fmt`, `vol`, `inc` (the incarnation nonce, minted by the create), `ver` (+1 on every write), `tok` (the composite fence
+//! token, `u128::MAX` = the purge claim), `life` (`Creating` -> `Live` -> `Purging`, terminal), `def`, `published` (the number of commits: the slot of
+//! the last one), `cut_hw`, `indexed` and `manifest` (inline, or a spill key). There is no reserved window: a commit names its packs at the slot
+//! `published + 1` and nothing else (the slot rule, v5.1 s4.4).
+//!
+//! # The predecessor types (F2, CE-5)
+//!
+//! A head write is conditioned on a predecessor, and the type of the predecessor decides what the write may change:
+//!
+//! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize, promote), none of which
+//!   owns the manifest or `published`, so a CAS conditioned on a fresh read can never unname a block ([`thm_a_fresh_predecessor_never_moves_the_chain`]).
+//! * [`Owned`]: a version THIS writer wrote or adopted. Its field is private and it has NO public constructor: it is minted only inside this module,
+//!   by [`attach`] (a read of the store the writer adopts: the attach/seize, the create's completion, the handoff successor's adopt), by [`write`]
+//!   (its own CAS applied, or an ambiguous one re-read as landed) and by [`on_conflict`]'s adoption verdicts ([`thm_an_owned_head_is_minted_only_by_adoption`]).
+//!   The store implementation ([`HeadStore`]) answers with plain data and never builds one. [`step_owned`] takes an `Owned` (its predecessor trait is
+//!   sealed) and an [`OwnedEvent`] (commit, cut, live): a commit on a fresh read does not typecheck (`tests/ui`, trybuild).
+//! * [`Checked`]: what a step returns, with the version the CAS is conditioned on. Its fields are private: only a step makes one.
+//!
+//! * [`create`]: mints the nonce from its own draw (D19), never from the caller's command.
+//! * [`delete_owned`], [`delete_fresh`]: the conditional delete of the head (purge, last): for the expected incarnation, not below the stored token,
+//!   only a `Purging` head or a head with nothing to clean (`cut_hw == 0`, not indexed); a fresh predecessor only for the second.
+//! * [`on_conflict`]: after a refused or ambiguous CAS, the verdict on a re-read from `V_own` and `V_a` (F1): adopt, gone, fenced, rebase, `SlotLost`
+//!   (exactly one foreign commit on `V_a`, nothing written since the attach) or `LivePeer` (any other shape: halt loudly).
+//! * [`reread`]: after a `WrongIncarnation` or `Gone`, a definite answer: proceed, `LineageLost`, `NotFound`.
+//! * [`decode`]: which decoded fields and lengths a node accepts (exact length, CRC ok, known tags, `life` and `tok` coherent). The byte layout and
+//!   CRC32C are the caller's.
+//!
+//! The token ORDERS holders. It is NOT a holder identity: equal-token re-attach, the 0/0 caller, handoff adopt and a kill -9 restart share one.
+//! What keeps two equal-token writers from corrupting a pack is the content-hash suffix of the pack key (D14), outside this kernel, and `SlotLost` /
+//! `LivePeer`.
+//!
+//! Theorems (unbounded): fence [`thm_a_superseded_holder_is_refused`], [`thm_a_superseded_commit_is_refused`],
+//! [`thm_a_superseded_holder_is_refused_forever`]; counters [`thm_head_counters_monotone`], [`thm_counters_never_fall_along_any_chain`];
+//! [`thm_head_inc_is_fixed`]; slot rule [`thm_may_name_is_strict`], [`thm_a_commit_names_only_pending_keys`], [`thm_a_passed_slot_is_never_named`],
+//! [`thm_a_higher_token_key_is_pending`], [`thm_a_lower_token_key_is_never_pending`], [`thm_a_late_key_of_a_superseded_holder_is_not_pending`];
+//! [`thm_purging_is_terminal`], [`thm_life_moves_forward_only`]; [`thm_step_keeps_unowned_fields`]; F2 [`thm_a_fresh_predecessor_never_moves_the_chain`],
+//! [`thm_an_owned_head_is_minted_only_by_adoption`], [`thm_a_cas_is_conditioned_on_its_predecessors_version`]; [`thm_every_cut_has_its_own_commit`];
+//! [`thm_head_names_only_stored_content`]; [`thm_head_codec_roundtrip`], [`thm_decode_admits_only_valid_heads`]; [`thm_create_mints_the_inc`];
+//! [`thm_a_purge_destroys_only_its_expected_incarnation`]; F1 [`thm_one_slot_lost_per_attach`], [`thm_rebase_only_if_the_commit_chain_is_unmoved`],
+//! [`thm_slot_lost_is_one_foreign_commit_on_the_attach_version`], [`thm_any_other_equal_token_move_is_a_live_peer`],
+//! [`thm_a_commit_takes_an_owned_predecessor_only`]. Liveness partners: [`lemma_a_correct_commit_is_admitted`],
+//! [`lemma_a_creating_head_goes_live_then_commits`], [`lemma_a_higher_seize_is_admitted`] (NotHigher, BadToken, Fenced, the held-0 halt),
+//! [`lemma_a_same_generation_refork_is_fenced`], [`lemma_a_stale_writer_adopts_and_commits`], [`lemma_a_slot_lost_writer_commits_or_halts`],
+//! [`lemma_exhaustion_needs_a_full_counter`], [`lemma_a_reread_cures_wrong_incarnation`], [`lemma_a_stored_spill_cures_not_stored`],
+//! [`lemma_a_claim_then_delete_removes_the_head`].
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red in Verus, and `kernels/tests/head_kernel.rs` red): see `Cargo.toml`.
+
+use vstd::prelude::*;
+
+use crate::fence_kernel;
+
+verus! {
+
+pub const TOK_MAX: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
+pub const FMT: u32 = 1;
+/// The head's encoded length: fmt 4, vol 16, inc 16, ver 8, tok 16, life 1, def 16, published 8, cut_hw 8, indexed 1, manifest tag 1, manifest 16, crc 4.
+pub const WIRE_LEN: usize = 115;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Life {
+    Creating,
+    Live,
+    Purging,
+}
+
+/// The manifest: inline (an id of the GLVM bytes the head carries) or a spill key (an `m/` object). Opaque: the kernel compares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Manifest {
+    Inline(u128),
+    Spill(u128),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    pub fmt: u32,
+    pub vol: u128,
+    pub inc: u128,
+    pub ver: u64,
+    pub tok: u128,
+    pub life: Life,
+    pub def: u128,
+    pub published: u64,
+    pub cut_hw: u64,
+    pub indexed: bool,
+    pub manifest: Manifest,
+}
+
+/// A pack key `p/{vol}/{inc}/{tok}/{seq}.{cid}` without its content id (D14: the cid only keeps one key to one byte string).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackKey {
+    pub vol: u128,
+    pub inc: u128,
+    pub tok: u128,
+    pub seq: u64,
+}
+
+/// Any decoded read. Only [`decode`] makes one; anyone may hold it. A step on it owns no manifest and no `published`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fresh {
+    head: Head,
+}
+
+/// A head version THIS writer wrote or adopted. Not `Clone`, no public constructor from a head: see the module doc for the three ways to make one.
+///
+/// None of these compiles (F2, CE-5): the field is private, and a commit takes an `Owned`, not a read. `tests/ui/*.rs` (trybuild) proves each.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Owned {
+    head: Head,
+}
+
+/// The only head a store accepts: the new head, and the version its CAS is conditioned on (0 = the key must be absent: a create).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    head: Head,
+    cond: u64,
+}
+
+pub closed spec fn mk_checked(head: Head, cond: u64) -> Checked {
+    Checked { head, cond }
+}
+
+pub closed spec fn ch_head(c: Checked) -> Head {
+    c.head
+}
+
+pub closed spec fn ch_cond(c: Checked) -> u64 {
+    c.cond
+}
+
+pub closed spec fn mk_fresh(head: Head) -> Fresh {
+    Fresh { head }
+}
+
+pub closed spec fn fr_head(f: Fresh) -> Head {
+    f.head
+}
+
+pub closed spec fn mk_owned(head: Head) -> Owned {
+    Owned { head }
+}
+
+pub closed spec fn ow_head(o: Owned) -> Head {
+    o.head
+}
+
+/// What the owner of a head writes: carries only the fields its writer owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnedEvent {
+    /// The holder's commit (flush, compaction, drain, publish) or, with `cut`, a cut's final commit (`cut_hw' = published'`: every cut owns its
+    /// own commit, CE-11). The manifest, the held token (the sync decides `tok'`), the new pack keys it names, and whether a spill's `m/` object is
+    /// stored. `published' = published + 1` is computed by the step, not passed.
+    Commit { inc: u128, held: u128, manifest: Manifest, content_stored: bool, cut: bool, keys: Vec<PackKey> },
+    /// `Creating -> Live` after the create's recheck.
+    Live { inc: u128 },
+}
+
+/// What any reader of a head may write: none of it owns the manifest or `published`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FreshEvent {
+    /// An attach with a token above the stored one.
+    Seize { inc: u128, tok: u128 },
+    /// The purge claim: `Purging`, token `MAX`.
+    Claim { inc: u128 },
+    /// Owns `def`; the held token only has to pass the fence.
+    Resize { inc: u128, held: u128, def: u128 },
+    /// Owns `indexed`; the held token only has to pass the fence.
+    Promote { inc: u128, held: u128 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    WrongIncarnation,
+    /// The head is `Purging`: terminal.
+    Purging,
+    /// The held token is below the stored one: a newer holder owns the volume.
+    Fenced,
+    /// The event does not apply to this life.
+    BadLife,
+    /// A seize whose token does not exceed the stored one.
+    NotHigher,
+    /// A holder token of `u128::MAX` (the purge claim's).
+    BadToken,
+    /// A commit names a spill whose `m/` object is not stored (the head is written after its content).
+    NotStored,
+    /// A commit names a key outside the slot `published + 1` of its own volume, incarnation and held token.
+    OutsideSlot,
+    /// `ver` or `published` is at the top of its range (2^64 - 1 writes).
+    Exhausted,
+    /// A delete of a head that still has an index or snapshots to clean, or a fresh delete of a `Purging` head.
+    NotClean,
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Specs
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The head is one the kernel could have made: `Purging` exactly when the token is `MAX`, and the format is current.
+pub open spec fn head_valid(h: Head) -> bool {
+    h.fmt == FMT && ((h.life == Life::Purging) == (h.tok == TOK_MAX))
+}
+
+pub open spec fn ev_inc_o(ev: OwnedEvent) -> u128 {
+    match ev {
+        OwnedEvent::Commit { inc, .. } => inc,
+        OwnedEvent::Live { inc } => inc,
+    }
+}
+
+pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
+    match ev {
+        FreshEvent::Seize { inc, .. } => inc,
+        FreshEvent::Claim { inc } => inc,
+        FreshEvent::Resize { inc, .. } => inc,
+        FreshEvent::Promote { inc, .. } => inc,
+    }
+}
+
+/// The token a holder write carries (a seize's new token, a commit's held one); a claim and a live carry none.
+pub open spec fn ev_held_o(ev: OwnedEvent) -> u128 {
+    match ev {
+        OwnedEvent::Commit { held, .. } => held,
+        OwnedEvent::Live { .. } => 0,
+    }
+}
+
+pub open spec fn ev_held_f(ev: FreshEvent) -> u128 {
+    match ev {
+        FreshEvent::Seize { tok, .. } => tok,
+        FreshEvent::Claim { .. } => 0,
+        FreshEvent::Resize { held, .. } => held,
+        FreshEvent::Promote { held, .. } => held,
+    }
+}
+
+/// The fresh events that write under the fence: they carry a held token that must not be below the stored one.
+pub open spec fn fenced_write_f(ev: FreshEvent) -> bool {
+    ev is Resize || ev is Promote
+}
+
+pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
+    match ev {
+        OwnedEvent::Commit { held, manifest, content_stored, cut, keys, .. } => OwnedEvent::Commit { inc, held, manifest, content_stored, cut, keys },
+        OwnedEvent::Live { .. } => OwnedEvent::Live { inc },
+    }
+}
+
+pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
+    match ev {
+        FreshEvent::Seize { tok, .. } => FreshEvent::Seize { inc, tok },
+        FreshEvent::Claim { .. } => FreshEvent::Claim { inc },
+        FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
+        FreshEvent::Promote { held, .. } => FreshEvent::Promote { inc, held },
+    }
+}
+
+/// A key a commit may name: of the head's volume and incarnation, under the held token, at the slot AFTER the last commit (strict, s4.4).
+pub open spec fn may_name_spec(pred: Head, held: u128, k: PackKey) -> bool {
+    k.vol == pred.vol && k.inc == pred.inc && (k.tok == held || cfg!(feature = "mut_may_name_ignores_tok"))
+        && (k.seq as int == pred.published as int + 1 || (cfg!(feature = "mut_may_name_accepts_old_slot") && k.seq == pred.published))
+}
+
+pub open spec fn all_may_name_spec(pred: Head, held: u128, keys: Seq<PackKey>) -> bool {
+    forall|i: int| 0 <= i < keys.len() ==> #[trigger] may_name_spec(pred, held, keys[i])
+}
+
+/// A pack key is pending (a PUT in flight or landed, not yet named; D15) when it is of the head's volume and incarnation and its token is ABOVE
+/// the head's (a seize whose head the reader has not seen: fail closed) or EQUAL with a seq at or above `published`. Every other key is garbage
+/// on arrival: a fenced holder's late PUT (lower token), a slot already passed, another incarnation's.
+pub open spec fn pending_spec(h: Head, k: PackKey) -> bool {
+    k.vol == h.vol && (k.inc == h.inc || cfg!(feature = "mut_pending_ignores_inc"))
+        && ((k.tok > h.tok && !cfg!(feature = "mut_higher_tok_reads_dead")) || (k.tok == h.tok && k.seq >= h.published))
+}
+
+/// What every write checks first: the incarnation, then the terminal state, then the counter's room.
+pub open spec fn gate_spec(pred: Head, inc: u128) -> Option<Refusal> {
+    if inc != pred.inc {
+        Some(Refusal::WrongIncarnation)
+    } else if pred.life == Life::Purging && !cfg!(feature = "mut_purging_reopens") {
+        Some(Refusal::Purging)
+    } else if pred.ver == u64::MAX {
+        Some(Refusal::Exhausted)
+    } else {
+        None
+    }
+}
+
+/// The published count after a commit: +1, always, a cut included (a cut with no dirty block still makes this commit, CE-11).
+pub open spec fn next_published(pred: Head, cut: bool) -> u64 {
+    if cut && cfg!(feature = "mut_empty_cut_skips_commit") { pred.published } else { (pred.published + 1) as u64 }
+}
+
+/// The cut's high-water after a commit: a cut sets it to the commit's own slot, merged by max; any other commit keeps it.
+pub open spec fn next_cut_hw(pred: Head, cut: bool) -> u64 {
+    if cfg!(feature = "mut_rebase_overwrites_counters") {
+        if cut { next_published(pred, cut) } else { 0 }
+    } else if cut && next_published(pred, cut) > pred.cut_hw {
+        next_published(pred, cut)
+    } else {
+        pred.cut_hw
+    }
+}
+
+pub open spec fn commit_spec(pred: Head, held: u128, manifest: Manifest, stored: bool, cut: bool, keys: Seq<PackKey>) -> Result<Checked, Refusal> {
+    if pred.life != Life::Live {
+        Err(Refusal::BadLife)
+    } else if held == TOK_MAX {
+        Err(Refusal::BadToken)
+    } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+        Err(Refusal::Fenced)
+    } else if manifest is Spill && !stored && !cfg!(feature = "mut_head_before_content") {
+        Err(Refusal::NotStored)
+    } else if pred.published == u64::MAX {
+        Err(Refusal::Exhausted)
+    } else if !all_may_name_spec(pred, held, keys) {
+        Err(Refusal::OutsideSlot)
+    } else {
+        Ok(mk_checked(Head {
+                ver: if cfg!(feature = "mut_ver_not_bumped") { pred.ver } else { (pred.ver + 1) as u64 },
+                tok: held,
+                published: next_published(pred, cut),
+                cut_hw: next_cut_hw(pred, cut),
+                manifest,
+                ..pred
+            }, pred.ver))
+    }
+}
+
+/// The fence a held token must pass, for a write that does not move the token.
+pub open spec fn fence_spec(pred: Head, held: u128) -> Option<Refusal> {
+    if pred.life != Life::Live {
+        Some(Refusal::BadLife)
+    } else if held == TOK_MAX {
+        Some(Refusal::BadToken)
+    } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+        Some(Refusal::Fenced)
+    } else {
+        None
+    }
+}
+
+/// One owner write: from the head the writer holds as its own and the event, to the [`Checked`] head or a refusal.
+pub open spec fn step_owned_spec(pred: Head, ev: OwnedEvent) -> Result<Checked, Refusal> {
+    match gate_spec(pred, ev_inc_o(ev)) {
+        Some(r) => Err(r),
+        None => match ev {
+            OwnedEvent::Commit { held, manifest, content_stored, cut, keys, .. } => commit_spec(pred, held, manifest, content_stored, cut, keys@),
+            OwnedEvent::Live { .. } => if pred.life != Life::Creating && !cfg!(feature = "mut_purging_reopens") {
+                Err(Refusal::BadLife)
+            } else {
+                Ok(mk_checked(Head { ver: (pred.ver + 1) as u64, life: Life::Live, ..pred }, pred.ver))
+            },
+        },
+    }
+}
+
+/// One write on any read: seize, claim, resize, promote. None owns the manifest or `published`.
+pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, Refusal> {
+    match gate_spec(pred, ev_inc_f(ev)) {
+        Some(r) => Err(r),
+        None => match ev {
+            FreshEvent::Seize { tok, .. } => if pred.life != Life::Live {
+                Err(Refusal::BadLife)
+            } else if tok == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if tok <= pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+                Err(Refusal::NotHigher)
+            } else {
+                Ok(mk_checked(Head { inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc }, ver: (pred.ver + 1) as u64, tok, ..pred }, pred.ver))
+            },
+            FreshEvent::Claim { .. } => if pred.life != Life::Live && !cfg!(feature = "mut_claim_admitted_on_creating") {
+                Err(Refusal::BadLife)
+            } else {
+                Ok(mk_checked(Head { ver: (pred.ver + 1) as u64, tok: TOK_MAX, life: Life::Purging, ..pred }, pred.ver))
+            },
+            FreshEvent::Resize { held, def, .. } => match fence_spec(pred, held) {
+                Some(r) => Err(r),
+                None => Ok(mk_checked(Head {
+                        ver: (pred.ver + 1) as u64,
+                        tok: if cfg!(feature = "mut_resize_raises_token") { held } else { pred.tok },
+                        def,
+                        indexed: if cfg!(feature = "mut_step_takes_unowned_field_from_writer") { false } else { pred.indexed },
+                        ..pred
+                    }, pred.ver)),
+            },
+            FreshEvent::Promote { held, .. } => match fence_spec(pred, held) {
+                Some(r) => Err(r),
+                None => Ok(mk_checked(Head {
+                        ver: (pred.ver + 1) as u64,
+                        tok: if cfg!(feature = "mut_promote_raises_token") { held } else { pred.tok },
+                        indexed: true,
+                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
+                        ..pred
+                    }, pred.ver)),
+            },
+        },
+    }
+}
+
+/// The create. The nonce is the create's own draw (D19). `caller_inc` is the incarnation the command carried (a redelivered command's is stale)
+/// and is ignored. The CAS is create-only (`cond` 0).
+pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest) -> Result<Checked, Refusal> {
+    if life == Life::Purging {
+        Err(Refusal::BadLife)
+    } else if tok == TOK_MAX {
+        Err(Refusal::BadToken)
+    } else {
+        Ok(mk_checked(Head {
+                fmt: FMT,
+                vol,
+                inc: if cfg!(feature = "mut_create_takes_caller_inc") { caller_inc } else { draw },
+                ver: 1,
+                tok,
+                life,
+                def,
+                published: 0,
+                cut_hw: 0,
+                indexed: false,
+                manifest,
+            }, 0))
+    }
+}
+
+/// The conditional delete of the head (purge, last): for the incarnation the purge expected, conditioned on the version of the head it holds
+/// (`Owned`: the version the claim wrote; `Fresh`: the fast path's read), only a head whose cleaning is done (`Purging`) or that has none
+/// (`cut_hw == 0`, not indexed). A live head is deleted only by a token not below the stored one; a fresh predecessor is never `Purging`.
+pub open spec fn delete_spec(pred: Head, expected_inc: u128, held: u128, fresh: bool) -> Result<u64, Refusal> {
+    if pred.inc != expected_inc && !cfg!(feature = "mut_purge_ignores_inc") {
+        Err(Refusal::WrongIncarnation)
+    } else if (fresh && pred.life == Life::Purging) || !(pred.life == Life::Purging || (pred.cut_hw == 0 && !pred.indexed)) {
+        Err(Refusal::NotClean)
+    } else if pred.life != Life::Purging && held < pred.tok && !cfg!(feature = "mut_delete_ignores_fence") {
+        Err(Refusal::Fenced)
+    } else {
+        Ok(pred.ver)
+    }
+}
+
+// ---- the fence token ---------------------------------------------------------------------------------------------------------------
+
+/// The fence token a holder writes with: the COMPOSITE of the placement generation and the lease revision (`fence_kernel::compose_token`), never
+/// the generation alone, so a same-generation re-fork on the same node (which bumps only the lease revision) outranks its predecessor.
+pub open spec fn fence_token_spec(generation: u64, lease: u64) -> int {
+    if cfg!(feature = "mut_head_token_gen_only") {
+        generation as int
+    } else {
+        fence_kernel::compose_spec(generation, lease)
+    }
+}
+
+pub fn fence_token(generation: u64, lease: u64) -> (t: u128)
+    ensures
+        t as int == fence_token_spec(generation, lease),
+{
+    if cfg!(feature = "mut_head_token_gen_only") {
+        generation as u128
+    } else {
+        fence_kernel::compose_token(generation, lease)
+    }
+}
+
+// ---- the codec ---------------------------------------------------------------------------------------------------------------------
+
+/// The decoded scalars of an encoded head (the byte layout and CRC32C are the caller's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wire {
+    pub fmt: u32,
+    pub vol: u128,
+    pub inc: u128,
+    pub ver: u64,
+    pub tok: u128,
+    pub life_tag: u8,
+    pub def: u128,
+    pub published: u64,
+    pub cut_hw: u64,
+    pub indexed_tag: u8,
+    pub man_tag: u8,
+    pub man: u128,
+}
+
+pub open spec fn encode_spec(h: Head) -> Wire {
+    Wire {
+        fmt: h.fmt,
+        vol: h.vol,
+        inc: h.inc,
+        ver: h.ver,
+        tok: h.tok,
+        life_tag: match h.life {
+            Life::Creating => 0u8,
+            Life::Live => 1u8,
+            Life::Purging => 2u8,
+        },
+        def: h.def,
+        published: h.published,
+        cut_hw: h.cut_hw,
+        indexed_tag: if h.indexed { 1u8 } else { 0u8 },
+        man_tag: match h.manifest {
+            Manifest::Inline(_) => 0u8,
+            Manifest::Spill(_) => 1u8,
+        },
+        man: match h.manifest {
+            Manifest::Inline(x) => x,
+            Manifest::Spill(x) => x,
+        },
+    }
+}
+
+/// What a node accepts: the exact encoded length (trailing bytes refused), a matching CRC, the current format, known tags, and `life`/`tok`
+/// coherent (`Purging` exactly when the token is `MAX`).
+pub open spec fn decode_spec(w: Wire, len: int, crc_ok: bool) -> Option<Head> {
+    if !(len == WIRE_LEN as int || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN as int)) || !crc_ok || w.fmt != FMT || w.life_tag > 2
+        || w.indexed_tag > 1 || w.man_tag > 1 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
+        None
+    } else {
+        Some(Head {
+            fmt: w.fmt,
+            vol: w.vol,
+            inc: w.inc,
+            ver: w.ver,
+            tok: w.tok,
+            life: if w.life_tag == 0 { Life::Creating } else if w.life_tag == 1 { Life::Live } else { Life::Purging },
+            def: w.def,
+            published: w.published,
+            cut_hw: w.cut_hw,
+            indexed: w.indexed_tag == 1,
+            manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
+        })
+    }
+}
+
+// ---- conflicts and re-reads ----------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    /// The stored bytes are ours: the write landed. Adopt the stored version.
+    Adopt,
+    /// The head is absent, or another incarnation: a purge or a re-created name. Abandon.
+    Gone,
+    /// The held token is below the stored one: a newer holder. Abandon (the fence latch).
+    Fenced,
+    /// Held 0 below a stored token: today's Conflict, a halt.
+    HaltConflict,
+    /// Only `def`, `indexed` or `cut_hw` moved: adopt the stored version and re-run the step on it.
+    Rebase,
+    /// Exactly one foreign commit on `V_a`, this process having written nothing since its attach: a dead same-token predecessor's last in-flight
+    /// CAS. Rebuild from the stored head, adopt, re-stage. At most once per attach (F1).
+    SlotLost,
+    /// Any other shape of equal-token move (a second foreign commit, or one after this process wrote): a LIVE second writer. Halt loudly: an error to
+    /// the flush caller, a metric and an alert; no rebuild, no merge, nothing more made durable (F1).
+    LivePeer,
+}
+
+/// The verdict on a re-read after a refused or ambiguous CAS (v5.1 s4.3), from the stored head, whether its bytes are the ones this writer wrote,
+/// the incarnation this writer works on, its held token, `V_own` (the version it last wrote or adopted) and `V_a` (the version adopted at this attach,
+/// never moved by its own later writes).
+pub open spec fn on_conflict_spec(stored: Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, v_own: Head, v_a: Head) -> Conflict {
+    match stored {
+        None => Conflict::Gone,
+        Some(h) => if bytes_equal {
+            Conflict::Adopt
+        } else if h.inc != my_inc {
+            Conflict::Gone
+        } else if held < h.tok && (held != 0 || cfg!(feature = "mut_zero_held_below_is_fenced")) {
+            Conflict::Fenced
+        } else if held < h.tok {
+            Conflict::HaltConflict
+        } else if held != h.tok {
+            Conflict::LivePeer
+        } else if h.published == v_own.published && (h.manifest == v_own.manifest || cfg!(feature = "mut_rebase_when_manifest_moved")) {
+            Conflict::Rebase
+        } else if (v_own.ver == v_a.ver || cfg!(feature = "mut_slot_lost_ignores_v_own")) && h.ver as int == v_a.ver as int + 1
+            && h.published as int == v_a.published as int + 1 {
+            if cfg!(feature = "mut_slot_lost_abandons") { Conflict::Gone } else { Conflict::SlotLost }
+        } else if cfg!(feature = "mut_second_slot_lost_merges") {
+            Conflict::SlotLost
+        } else {
+            Conflict::LivePeer
+        },
+    }
+}
+
+/// The verdicts that adopt the stored head as this writer's own version.
+pub open spec fn adopts(c: Conflict) -> bool {
+    c is Adopt || c is Rebase || c is SlotLost
+}
+
+/// The head the verdict makes the writer's own, if any. Only an adoption mints one; a fresh read that is not adopted stays fresh.
+pub open spec fn adopted_spec(stored: Option<Head>, c: Conflict) -> Option<Head> {
+    match stored {
+        None => None,
+        Some(h) => if adopts(c) || cfg!(feature = "mut_commit_conditions_on_fresh_read") { Some(h) } else { None },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reread {
+    /// The store holds the incarnation the caller named: proceed on it.
+    Proceed,
+    /// The store holds another incarnation: the one the caller named is gone (`lineage_lost`).
+    LineageLost,
+    /// The store holds no head (`not_found`).
+    NotFound,
+}
+
+pub open spec fn reread_spec(stored: Option<Head>, inc: u128) -> Reread {
+    match stored {
+        None => Reread::NotFound,
+        Some(h) => if h.inc == inc { Reread::Proceed } else { Reread::LineageLost },
+    }
+}
+
+/// The verdict and the version it adopts, if any.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verdict {
+    pub conflict: Conflict,
+    pub adopted: Option<Owned>,
+}
+
+pub open spec fn opt_fresh(o: Option<Head>) -> Option<Fresh> {
+    match o {
+        Some(h) => Some(mk_fresh(h)),
+        None => None,
+    }
+}
+
+pub open spec fn opt_owned(o: Option<Head>) -> Option<Owned> {
+    match o {
+        Some(h) => Some(mk_owned(h)),
+        None => None,
+    }
+}
+
+pub open spec fn opt_head(o: Option<Fresh>) -> Option<Head> {
+    match o {
+        Some(f) => Some(fr_head(f)),
+        None => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The exec kernel
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+impl Fresh {
+    pub fn head(&self) -> (h: &Head)
+        ensures
+            *h == fr_head(*self),
+    {
+        &self.head
+    }
+}
+
+impl Owned {
+    pub fn head(&self) -> (h: &Head)
+        ensures
+            *h == ow_head(*self),
+    {
+        &self.head
+    }
+}
+
+impl Checked {
+    pub fn head(&self) -> (h: &Head)
+        ensures
+            *h == ch_head(*self),
+    {
+        &self.head
+    }
+
+    /// The version the store's CAS is conditioned on (0: the key must be absent).
+    pub fn cond(&self) -> (c: u64)
+        ensures
+            c == ch_cond(*self),
+    {
+        self.cond
+    }
+}
+
+#[allow(clippy::match_like_matches_macro)]
+pub fn life_eq(a: Life, b: Life) -> (r: bool)
+    ensures
+        r == (a == b),
+{
+    match (a, b) {
+        (Life::Creating, Life::Creating) => true,
+        (Life::Live, Life::Live) => true,
+        (Life::Purging, Life::Purging) => true,
+        _ => false,
+    }
+}
+
+pub fn manifest_eq(a: &Manifest, b: &Manifest) -> (r: bool)
+    ensures
+        r == (*a == *b),
+{
+    match (a, b) {
+        (Manifest::Inline(x), Manifest::Inline(y)) => *x == *y,
+        (Manifest::Spill(x), Manifest::Spill(y)) => *x == *y,
+        _ => false,
+    }
+}
+
+#[allow(clippy::match_like_matches_macro)]
+pub fn is_spill(m: &Manifest) -> (r: bool)
+    ensures
+        r == (*m is Spill),
+{
+    match m {
+        Manifest::Spill(_) => true,
+        _ => false,
+    }
+}
+
+pub fn may_name(pred: &Head, held: u128, k: &PackKey) -> (r: bool)
+    ensures
+        r == may_name_spec(*pred, held, *k),
+{
+    k.vol == pred.vol && k.inc == pred.inc && (k.tok == held || cfg!(feature = "mut_may_name_ignores_tok"))
+        && ((k.seq as u128) == (pred.published as u128) + 1 || (cfg!(feature = "mut_may_name_accepts_old_slot") && k.seq == pred.published))
+}
+
+#[allow(clippy::ptr_arg)]
+pub fn all_may_name(pred: &Head, held: u128, keys: &Vec<PackKey>) -> (r: bool)
+    ensures
+        r == all_may_name_spec(*pred, held, keys@),
+{
+    let mut i: usize = 0;
+    while i < keys.len()
+        invariant
+            0 <= i <= keys.len(),
+            forall|j: int| 0 <= j < i ==> may_name_spec(*pred, held, #[trigger] keys@[j]),
+        decreases keys.len() - i,
+    {
+        if !may_name(pred, held, &keys[i]) {
+            assert(!may_name_spec(*pred, held, keys@[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn is_pending(h: &Head, k: &PackKey) -> (r: bool)
+    ensures
+        r == pending_spec(*h, *k),
+{
+    k.vol == h.vol && (k.inc == h.inc || cfg!(feature = "mut_pending_ignores_inc"))
+        && ((k.tok > h.tok && !cfg!(feature = "mut_higher_tok_reads_dead")) || (k.tok == h.tok && k.seq >= h.published))
+}
+
+fn gate(pred: &Head, inc: u128) -> (r: Option<Refusal>)
+    ensures
+        r == gate_spec(*pred, inc),
+{
+    if inc != pred.inc {
+        Some(Refusal::WrongIncarnation)
+    } else if life_eq(pred.life, Life::Purging) && !cfg!(feature = "mut_purging_reopens") {
+        Some(Refusal::Purging)
+    } else if pred.ver == u64::MAX {
+        Some(Refusal::Exhausted)
+    } else {
+        None
+    }
+}
+
+fn fence(pred: &Head, held: u128) -> (r: Option<Refusal>)
+    ensures
+        r == fence_spec(*pred, held),
+{
+    if !life_eq(pred.life, Life::Live) {
+        Some(Refusal::BadLife)
+    } else if held == TOK_MAX {
+        Some(Refusal::BadToken)
+    } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+        Some(Refusal::Fenced)
+    } else {
+        None
+    }
+}
+
+fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, keys: &Vec<PackKey>) -> (r: Result<Checked, Refusal>)
+    requires
+        pred.ver < u64::MAX,
+    ensures
+        r == commit_spec(*pred, held, manifest, stored, cut, keys@),
+{
+    if !life_eq(pred.life, Life::Live) {
+        Err(Refusal::BadLife)
+    } else if held == TOK_MAX {
+        Err(Refusal::BadToken)
+    } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+        Err(Refusal::Fenced)
+    } else if is_spill(&manifest) && !stored && !cfg!(feature = "mut_head_before_content") {
+        Err(Refusal::NotStored)
+    } else if pred.published == u64::MAX {
+        Err(Refusal::Exhausted)
+    } else if !all_may_name(pred, held, keys) {
+        Err(Refusal::OutsideSlot)
+    } else {
+        let published = if cut && cfg!(feature = "mut_empty_cut_skips_commit") { pred.published } else { pred.published + 1 };
+        let cut_hw = if cfg!(feature = "mut_rebase_overwrites_counters") {
+            if cut { published } else { 0 }
+        } else if cut && published > pred.cut_hw {
+            published
+        } else {
+            pred.cut_hw
+        };
+        Ok(Checked {
+            head: Head {
+                fmt: pred.fmt,
+                vol: pred.vol,
+                inc: pred.inc,
+                ver: if cfg!(feature = "mut_ver_not_bumped") { pred.ver } else { pred.ver + 1 },
+                tok: held,
+                life: pred.life,
+                def: pred.def,
+                published,
+                cut_hw,
+                indexed: pred.indexed,
+                manifest,
+            },
+            cond: pred.ver,
+        })
+    }
+}
+
+fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>)
+    ensures
+        r == step_owned_spec(*pred, *ev),
+{
+    match ev {
+        OwnedEvent::Commit { inc, held, manifest, content_stored, cut, keys } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => commit(pred, *held, *manifest, *content_stored, *cut, keys),
+        },
+        OwnedEvent::Live { inc } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Creating) && !cfg!(feature = "mut_purging_reopens") {
+                Err(Refusal::BadLife)
+            } else {
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: pred.tok,
+                        life: Life::Live,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                    },
+                    cond: pred.ver,
+                })
+            },
+        },
+    }
+}
+
+fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>)
+    ensures
+        r == step_fresh_spec(*pred, *ev),
+{
+    match ev {
+        FreshEvent::Seize { inc, tok } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Live) {
+                Err(Refusal::BadLife)
+            } else if *tok == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if *tok <= pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+                Err(Refusal::NotHigher)
+            } else {
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc },
+                        ver: pred.ver + 1,
+                        tok: *tok,
+                        life: pred.life,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                    },
+                    cond: pred.ver,
+                })
+            },
+        },
+        FreshEvent::Claim { inc } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Live) && !cfg!(feature = "mut_claim_admitted_on_creating") {
+                Err(Refusal::BadLife)
+            } else {
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: TOK_MAX,
+                        life: Life::Purging,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                    },
+                    cond: pred.ver,
+                })
+            },
+        },
+        FreshEvent::Resize { inc, held, def } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => match fence(pred, *held) {
+                Some(x) => Err(x),
+                None => Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: if cfg!(feature = "mut_resize_raises_token") { *held } else { pred.tok },
+                        life: pred.life,
+                        def: *def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: if cfg!(feature = "mut_step_takes_unowned_field_from_writer") { false } else { pred.indexed },
+                        manifest: pred.manifest,
+                    },
+                    cond: pred.ver,
+                }),
+            },
+        },
+        FreshEvent::Promote { inc, held } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => match fence(pred, *held) {
+                Some(x) => Err(x),
+                None => Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: if cfg!(feature = "mut_promote_raises_token") { *held } else { pred.tok },
+                        life: pred.life,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: true,
+                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
+                    },
+                    cond: pred.ver,
+                }),
+            },
+        },
+    }
+}
+
+/// One write on any read (seize, claim, resize, promote): none of them owns the manifest or `published`.
+pub fn step_fresh(pred: &Fresh, ev: &FreshEvent) -> (r: Result<Checked, Refusal>)
+    ensures
+        r == step_fresh_spec(fr_head(*pred), *ev),
+{
+    step_fresh_head(&pred.head, ev)
+}
+
+/// The create. The incarnation is `draw`, minted here; `caller_inc` is never read.
+pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest) -> (r: Result<Checked, Refusal>)
+    ensures
+        r == create_spec(vol, draw, caller_inc, tok, life, def, manifest),
+{
+    if life_eq(life, Life::Purging) {
+        Err(Refusal::BadLife)
+    } else if tok == TOK_MAX {
+        Err(Refusal::BadToken)
+    } else {
+        Ok(Checked {
+            head: Head {
+                fmt: FMT,
+                vol,
+                inc: if cfg!(feature = "mut_create_takes_caller_inc") { caller_inc } else { draw },
+                ver: 1,
+                tok,
+                life,
+                def,
+                published: 0,
+                cut_hw: 0,
+                indexed: false,
+                manifest,
+            },
+            cond: 0,
+        })
+    }
+}
+
+fn delete_head(pred: &Head, expected_inc: u128, held: u128, fresh: bool) -> (r: Result<u64, Refusal>)
+    ensures
+        r == delete_spec(*pred, expected_inc, held, fresh),
+{
+    if pred.inc != expected_inc && !cfg!(feature = "mut_purge_ignores_inc") {
+        Err(Refusal::WrongIncarnation)
+    } else if (fresh && life_eq(pred.life, Life::Purging)) || !(life_eq(pred.life, Life::Purging) || (pred.cut_hw == 0 && !pred.indexed)) {
+        Err(Refusal::NotClean)
+    } else if !life_eq(pred.life, Life::Purging) && held < pred.tok && !cfg!(feature = "mut_delete_ignores_fence") {
+        Err(Refusal::Fenced)
+    } else {
+        Ok(pred.ver)
+    }
+}
+
+/// The delete of the head the purge itself wrote (its claim) or adopted: returns the version the conditional delete is conditioned on.
+pub fn delete_owned(pred: &Owned, expected_inc: u128, held: u128) -> (r: Result<u64, Refusal>)
+    ensures
+        r == delete_spec(ow_head(*pred), expected_inc, held, false),
+{
+    delete_head(&pred.head, expected_inc, held, false)
+}
+
+/// The fast path's delete (nothing to clean) conditioned on the version it read: a delete names nothing, so a stale one is a refused CAS.
+pub fn delete_fresh(pred: &Fresh, expected_inc: u128, held: u128) -> (r: Result<u64, Refusal>)
+    ensures
+        r == delete_spec(fr_head(*pred), expected_inc, held, true),
+{
+    delete_head(&pred.head, expected_inc, held, true)
+}
+
+fn conflict_of(h: &Head, bytes_equal: bool, my_inc: u128, held: u128, v_own: &Head, v_a: &Head) -> (r: Conflict)
+    ensures
+        r == on_conflict_spec(Some(*h), bytes_equal, my_inc, held, *v_own, *v_a),
+{
+    if bytes_equal {
+        Conflict::Adopt
+    } else if h.inc != my_inc {
+        Conflict::Gone
+    } else if held < h.tok && (held != 0 || cfg!(feature = "mut_zero_held_below_is_fenced")) {
+        Conflict::Fenced
+    } else if held < h.tok {
+        Conflict::HaltConflict
+    } else if held != h.tok {
+        Conflict::LivePeer
+    } else if h.published == v_own.published && (manifest_eq(&h.manifest, &v_own.manifest) || cfg!(feature = "mut_rebase_when_manifest_moved")) {
+        Conflict::Rebase
+    } else if (v_own.ver == v_a.ver || cfg!(feature = "mut_slot_lost_ignores_v_own")) && (h.ver as u128) == (v_a.ver as u128) + 1
+        && (h.published as u128) == (v_a.published as u128) + 1 {
+        if cfg!(feature = "mut_slot_lost_abandons") { Conflict::Gone } else { Conflict::SlotLost }
+    } else if cfg!(feature = "mut_second_slot_lost_merges") {
+        Conflict::SlotLost
+    } else {
+        Conflict::LivePeer
+    }
+}
+
+/// The verdict on a re-read, and the version it adopts (only `Adopt`, `Rebase` and `SlotLost` make one).
+pub fn on_conflict(stored: &Option<Fresh>, bytes_equal: bool, my_inc: u128, held: u128, v_own: &Owned, v_a: &Owned) -> (r: Verdict)
+    ensures
+        r.conflict == on_conflict_spec(opt_head(*stored), bytes_equal, my_inc, held, ow_head(*v_own), ow_head(*v_a)),
+        r.adopted == opt_owned(adopted_spec(opt_head(*stored), r.conflict)),
+{
+    match stored {
+        None => Verdict { conflict: Conflict::Gone, adopted: None },
+        Some(f) => {
+            let c = conflict_of(&f.head, bytes_equal, my_inc, held, &v_own.head, &v_a.head);
+            let adopts = matches!(c, Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost);
+            let adopted = if adopts || cfg!(feature = "mut_commit_conditions_on_fresh_read") { Some(Owned { head: f.head }) } else { None };
+            Verdict { conflict: c, adopted }
+        },
+    }
+}
+
+/// The decoder's decision over the decoded scalars and the encoded length. A `Fresh`: any decoded read.
+pub fn decode(w: &Wire, len: usize, crc_ok: bool) -> (r: Option<Fresh>)
+    ensures
+        r == opt_fresh(decode_spec(*w, len as int, crc_ok)),
+{
+    let len_ok = len == WIRE_LEN || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN);
+    if !len_ok || !crc_ok || w.fmt != FMT || w.life_tag > 2 || w.indexed_tag > 1 || w.man_tag > 1 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
+        None
+    } else {
+        Some(Fresh {
+            head: Head {
+                fmt: w.fmt,
+                vol: w.vol,
+                inc: w.inc,
+                ver: w.ver,
+                tok: w.tok,
+                life: if w.life_tag == 0 { Life::Creating } else if w.life_tag == 1 { Life::Live } else { Life::Purging },
+                def: w.def,
+                published: w.published,
+                cut_hw: w.cut_hw,
+                indexed: w.indexed_tag == 1,
+                manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
+            },
+        })
+    }
+}
+
+pub fn encode(h: &Head) -> (w: Wire)
+    ensures
+        w == encode_spec(*h),
+{
+    Wire {
+        fmt: h.fmt,
+        vol: h.vol,
+        inc: h.inc,
+        ver: h.ver,
+        tok: h.tok,
+        life_tag: match h.life {
+            Life::Creating => 0u8,
+            Life::Live => 1u8,
+            Life::Purging => 2u8,
+        },
+        def: h.def,
+        published: h.published,
+        cut_hw: h.cut_hw,
+        indexed_tag: if h.indexed { 1u8 } else { 0u8 },
+        man_tag: match h.manifest {
+            Manifest::Inline(_) => 0u8,
+            Manifest::Spill(_) => 1u8,
+        },
+        man: match h.manifest {
+            Manifest::Inline(x) => x,
+            Manifest::Spill(x) => x,
+        },
+    }
+}
+
+pub fn reread(stored: &Option<Fresh>, inc: u128) -> (r: Reread)
+    ensures
+        r == reread_spec(opt_head(*stored), inc),
+{
+    match stored {
+        None => Reread::NotFound,
+        Some(f) => if f.head.inc == inc { Reread::Proceed } else { Reread::LineageLost },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Theorems
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The head a step made, if it did.
+pub open spec fn made_o(pred: Head, ev: OwnedEvent) -> Head {
+    ch_head(step_owned_spec(pred, ev)->Ok_0)
+}
+
+pub open spec fn made_f(pred: Head, ev: FreshEvent) -> Head {
+    ch_head(step_fresh_spec(pred, ev)->Ok_0)
+}
+
+pub open spec fn mono(a: Head, b: Head) -> bool {
+    b.inc == a.inc && b.vol == a.vol && b.ver >= a.ver && b.tok >= a.tok && b.published >= a.published && b.cut_hw >= a.cut_hw
+}
+
+/// Counters: every admitted owner write keeps the incarnation, raises `ver` by exactly 1, and never lowers `tok`, `published` or `cut_hw` (merge by
+/// max). A commit raises `published` by exactly 1.
+pub proof fn thm_head_counters_monotone(pred: Head, ev: OwnedEvent)
+    requires
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        mono(pred, made_o(pred, ev)),
+        made_o(pred, ev).ver == pred.ver + 1,
+        ev is Commit ==> made_o(pred, ev).published == pred.published + 1,
+{
+}
+
+pub proof fn thm_head_counters_monotone_fresh(pred: Head, ev: FreshEvent)
+    requires
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        mono(pred, made_f(pred, ev)),
+        made_f(pred, ev).ver == pred.ver + 1,
+{
+}
+
+/// The incarnation never changes under a write, and the event must name it.
+pub proof fn thm_head_inc_is_fixed(pred: Head, ev: OwnedEvent)
+    requires
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        made_o(pred, ev).inc == pred.inc,
+        ev_inc_o(ev) == pred.inc,
+{
+}
+
+pub proof fn thm_head_inc_is_fixed_fresh(pred: Head, ev: FreshEvent)
+    requires
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).inc == pred.inc,
+        ev_inc_f(ev) == pred.inc,
+{
+}
+
+/// A step keeps head validity (`Purging` exactly when the token is `MAX`, current format).
+pub proof fn thm_step_preserves_validity(pred: Head, ev: OwnedEvent, ev2: FreshEvent)
+    requires
+        head_valid(pred),
+    ensures
+        step_owned_spec(pred, ev) is Ok ==> head_valid(made_o(pred, ev)),
+        step_fresh_spec(pred, ev2) is Ok ==> head_valid(made_f(pred, ev2)),
+{
+}
+
+/// CE-B: each writer changes only the fields it owns; every other field is copied from `pred`. The token moves only for a commit (held, after the
+/// sync), a seize and a claim: a resize, a promote and a live never raise the fence.
+pub proof fn thm_step_keeps_unowned_fields(pred: Head, ev: OwnedEvent)
+    requires
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        made_o(pred, ev).fmt == pred.fmt,
+        made_o(pred, ev).vol == pred.vol,
+        ev is Commit ==> made_o(pred, ev).def == pred.def && made_o(pred, ev).indexed == pred.indexed && made_o(pred, ev).life == pred.life
+            && made_o(pred, ev).tok == ev_held_o(ev),
+        ev is Live ==> made_o(pred, ev).published == pred.published && made_o(pred, ev).manifest == pred.manifest
+            && made_o(pred, ev).cut_hw == pred.cut_hw && made_o(pred, ev).def == pred.def && made_o(pred, ev).indexed == pred.indexed
+            && made_o(pred, ev).tok == pred.tok,
+{
+}
+
+pub proof fn thm_step_keeps_unowned_fields_fresh(pred: Head, ev: FreshEvent)
+    requires
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).fmt == pred.fmt,
+        made_f(pred, ev).vol == pred.vol,
+        !(ev is Claim) ==> made_f(pred, ev).life == pred.life,
+        !(ev is Seize || ev is Claim) ==> made_f(pred, ev).tok == pred.tok,
+        !(ev is Resize) ==> made_f(pred, ev).def == pred.def,
+        !(ev is Promote) ==> made_f(pred, ev).indexed == pred.indexed,
+        ev is Seize ==> made_f(pred, ev).tok == ev_held_f(ev),
+        ev is Claim ==> made_f(pred, ev).tok == TOK_MAX && made_f(pred, ev).life == Life::Purging,
+{
+}
+
+/// F2 (CE-5), the rule: a write on a fresh read owns neither the manifest nor `published` nor `cut_hw`: whatever it writes, it keeps the chain of
+/// commits it read, so a CAS conditioned on a fresh read can never unname a block (the worst case is a refused CAS). The types decide which events
+/// a `Fresh` may take; this says what those events may do.
+pub proof fn thm_a_fresh_predecessor_never_moves_the_chain(pred: Head, ev: FreshEvent)
+    requires
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).published == pred.published,
+        made_f(pred, ev).manifest == pred.manifest,
+        made_f(pred, ev).cut_hw == pred.cut_hw,
+{
+}
+
+/// F2 (CE-5), the mint: an `Owned` is made from a re-read only by an adoption (the bytes were ours, a rebase, or the one slot lost); every other
+/// verdict (gone, fenced, halt, live peer) leaves the re-read fresh, and what is adopted is exactly the stored head.
+pub proof fn thm_an_owned_head_is_minted_only_by_adoption(stored: Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    ensures
+        ({
+            let c = on_conflict_spec(stored, bytes_equal, my_inc, held, v_own, v_a);
+            &&& adopted_spec(stored, c) is Some ==> adopts(c) && stored is Some && adopted_spec(stored, c)->Some_0 == stored->Some_0
+            &&& (c is Gone || c is Fenced || c is HaltConflict || c is LivePeer) ==> adopted_spec(stored, c) is None
+        }),
+{
+}
+
+/// An admitted write is conditioned on the version of the head it was built from, and its result is that version + 1.
+pub proof fn thm_a_cas_is_conditioned_on_its_predecessors_version(pred: Head, ev: OwnedEvent, ev2: FreshEvent)
+    ensures
+        step_owned_spec(pred, ev) is Ok ==> ch_cond(step_owned_spec(pred, ev)->Ok_0) == pred.ver && made_o(pred, ev).ver == pred.ver + 1,
+        step_fresh_spec(pred, ev2) is Ok ==> ch_cond(step_fresh_spec(pred, ev2)->Ok_0) == pred.ver && made_f(pred, ev2).ver == pred.ver + 1,
+{
+}
+
+/// Purging is terminal: no write is admitted over a `Purging` head, so no write leaves it.
+pub proof fn thm_purging_is_terminal(pred: Head, ev: OwnedEvent, ev2: FreshEvent)
+    requires
+        pred.life == Life::Purging,
+    ensures
+        step_owned_spec(pred, ev) is Err,
+        step_fresh_spec(pred, ev2) is Err,
+{
+}
+
+/// Life moves `Creating -> Live` (a live event) and `Live -> Purging` (a claim) only.
+pub proof fn thm_life_moves_forward_only(pred: Head, ev: OwnedEvent, ev2: FreshEvent)
+    ensures
+        step_owned_spec(pred, ev) is Ok && made_o(pred, ev).life != pred.life ==> (ev is Live && pred.life == Life::Creating
+            && made_o(pred, ev).life == Life::Live),
+        step_fresh_spec(pred, ev2) is Ok && made_f(pred, ev2).life != pred.life ==> (ev2 is Claim && pred.life == Life::Live
+            && made_f(pred, ev2).life == Life::Purging),
+{
+}
+
+/// CE-11: every cut owns a distinct commit: a cut makes `published + 1` and its `cut_hw` is at least that slot, so a cut's `cut_hw` is never 0 and
+/// never equals an earlier cut's.
+pub proof fn thm_every_cut_has_its_own_commit(pred: Head, ev: OwnedEvent)
+    requires
+        ev is Commit,
+        ev->Commit_cut,
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        made_o(pred, ev).published == pred.published + 1,
+        made_o(pred, ev).published >= 1,
+        made_o(pred, ev).cut_hw >= made_o(pred, ev).published,
+{
+}
+
+/// Fence: a holder write whose held token is below the stored one is refused (a newer holder owns the volume) and writes nothing.
+pub proof fn thm_a_superseded_holder_is_refused(pred: Head, ev: FreshEvent)
+    requires
+        fenced_write_f(ev),
+        ev_inc_f(ev) == pred.inc,
+        pred.life == Life::Live,
+        pred.ver < u64::MAX,
+        ev_held_f(ev) < pred.tok,
+        ev_held_f(ev) != TOK_MAX,
+    ensures
+        step_fresh_spec(pred, ev) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
+{
+}
+
+pub proof fn thm_a_superseded_commit_is_refused(pred: Head, ev: OwnedEvent)
+    requires
+        ev is Commit,
+        ev_inc_o(ev) == pred.inc,
+        pred.life == Life::Live,
+        pred.ver < u64::MAX,
+        ev_held_o(ev) < pred.tok,
+        ev_held_o(ev) != TOK_MAX,
+    ensures
+        step_owned_spec(pred, ev) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
+{
+}
+
+/// MAY_NAME is strict: a commit that names a key names it at the slot after the last commit, in its own volume and incarnation, under the held
+/// token.
+pub proof fn thm_may_name_is_strict(pred: Head, held: u128, k: PackKey)
+    requires
+        may_name_spec(pred, held, k),
+    ensures
+        k.vol == pred.vol,
+        k.inc == pred.inc,
+        k.tok == held,
+        k.seq == pred.published + 1,
+{
+}
+
+/// M1: every key an admitted commit names is pending against the head it was conditioned on (so no GC pass that read that head or a later one
+/// deletes it before the commit lands), and it is at the new slot.
+pub proof fn thm_a_commit_names_only_pending_keys(pred: Head, ev: OwnedEvent, i: int)
+    requires
+        ev is Commit,
+        step_owned_spec(pred, ev) is Ok,
+        0 <= i < ev->Commit_keys@.len(),
+    ensures
+        pending_spec(pred, ev->Commit_keys@[i]),
+        ev->Commit_keys@[i].seq == made_o(pred, ev).published,
+        ev->Commit_keys@[i].tok == made_o(pred, ev).tok,
+{
+    let keys = ev->Commit_keys@;
+    assert(may_name_spec(pred, ev->Commit_held, keys[i]));
+}
+
+/// A key at a slot the head has passed (`seq <= published`) is never nameable: not by this head and, `published` only rising, by no later one.
+pub proof fn thm_a_passed_slot_is_never_named(pred: Head, held: u128, k: PackKey)
+    requires
+        k.seq <= pred.published,
+    ensures
+        !may_name_spec(pred, held, k),
+{
+}
+
+/// D15, pending fails closed: a key of the head's incarnation under a HIGHER token (a seize not yet read) is pending at any seq.
+pub proof fn thm_a_higher_token_key_is_pending(h: Head, k: PackKey)
+    requires
+        k.vol == h.vol,
+        k.inc == h.inc,
+        k.tok > h.tok,
+    ensures
+        pending_spec(h, k),
+{
+}
+
+/// A key under a lower token is never pending: its holder was superseded.
+pub proof fn thm_a_lower_token_key_is_never_pending(h: Head, k: PackKey)
+    requires
+        k.tok < h.tok,
+    ensures
+        !pending_spec(h, k),
+{
+}
+
+/// A key of another incarnation is never pending.
+pub proof fn thm_a_foreign_incarnation_key_is_never_pending(h: Head, k: PackKey)
+    requires
+        k.inc != h.inc,
+    ensures
+        !pending_spec(h, k),
+{
+}
+
+/// Chain: along any sequence of heads each of which is an admitted write from the one before, `tok`, `published`, `cut_hw` and `ver` only rise
+/// and `inc` and `vol` stay.
+pub open spec fn is_step(a: Head, b: Head) -> bool {
+    (exists|ev: OwnedEvent| step_owned_spec(a, ev) is Ok && #[trigger] made_o(a, ev) == b)
+        || (exists|ev: FreshEvent| step_fresh_spec(a, ev) is Ok && #[trigger] made_f(a, ev) == b)
+}
+
+/// A late PUT: after any admitted write, a key under a token below the new head's, or at a slot below `published` under its token, is not pending:
+/// the fenced holder's keys are garbage on arrival.
+pub proof fn thm_a_late_key_of_a_superseded_holder_is_not_pending(a: Head, b: Head, k: PackKey)
+    requires
+        is_step(a, b),
+        k.tok < b.tok || (k.tok == b.tok && k.seq < b.published),
+    ensures
+        !pending_spec(b, k),
+{
+}
+
+pub proof fn lemma_step_is_monotone(a: Head, b: Head)
+    requires
+        is_step(a, b),
+    ensures
+        mono(a, b),
+{
+    if exists|ev: OwnedEvent| step_owned_spec(a, ev) is Ok && #[trigger] made_o(a, ev) == b {
+        let ev = choose|ev: OwnedEvent| step_owned_spec(a, ev) is Ok && #[trigger] made_o(a, ev) == b;
+        thm_head_counters_monotone(a, ev);
+    } else {
+        let ev = choose|ev: FreshEvent| step_fresh_spec(a, ev) is Ok && #[trigger] made_f(a, ev) == b;
+        thm_head_counters_monotone_fresh(a, ev);
+    }
+}
+
+pub proof fn thm_counters_never_fall_along_any_chain(heads: Seq<Head>)
+    requires
+        heads.len() >= 1,
+        forall|i: int| 0 <= i < heads.len() - 1 ==> #[trigger] is_step(heads[i], heads[i + 1]),
+    ensures
+        mono(heads[0], heads[heads.len() - 1]),
+    decreases heads.len(),
+{
+    if heads.len() > 1 {
+        let rest = heads.drop_first();
+        assert forall|i: int| 0 <= i < rest.len() - 1 implies #[trigger] is_step(rest[i], rest[i + 1]) by {
+            assert(rest[i] == heads[i + 1]);
+            assert(rest[i + 1] == heads[i + 2]);
+        }
+        let z: int = 0;
+        assert(is_step(heads[z], heads[z + 1]));
+        assert(heads[z + 1] == heads[1]);
+        lemma_step_is_monotone(heads[0], heads[1]);
+        thm_counters_never_fall_along_any_chain(rest);
+        assert(rest[rest.len() - 1] == heads[heads.len() - 1]);
+        assert(rest[0] == heads[1]);
+    }
+}
+
+/// Fence over every chain: once the stored token is above a writer's held token, it stays above it at every later head, so the writer's
+/// holder writes are refused for good (until it seizes with a higher one).
+pub proof fn thm_a_superseded_holder_is_refused_forever(heads: Seq<Head>, held: u128)
+    requires
+        heads.len() >= 1,
+        forall|i: int| 0 <= i < heads.len() - 1 ==> #[trigger] is_step(heads[i], heads[i + 1]),
+        held < heads[0].tok,
+    ensures
+        held < heads[heads.len() - 1].tok,
+{
+    thm_counters_never_fall_along_any_chain(heads);
+}
+
+/// CE-G: a purge destroys only its expected incarnation, and only the head it holds the version of; a head that still has index entries or
+/// snapshots to clean is not deleted until the claim (`Purging`) is in; a live head is deleted only by a token not below the stored one.
+pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(pred: Head, expected: u128, held: u128, fresh: bool)
+    requires
+        delete_spec(pred, expected, held, fresh) is Ok,
+    ensures
+        pred.inc == expected,
+        delete_spec(pred, expected, held, fresh)->Ok_0 == pred.ver,
+        pred.life == Life::Purging || (pred.cut_hw == 0 && !pred.indexed && held >= pred.tok),
+        fresh ==> pred.life != Life::Purging,
+{
+}
+
+/// D19: the create mints the nonce itself. The head's inc is the create's own draw, whatever incarnation the command carried.
+pub proof fn thm_create_mints_the_inc(vol: u128, draw: u128, a: u128, b: u128, tok: u128, life: Life, def: u128, man: Manifest)
+    ensures
+        create_spec(vol, draw, a, tok, life, def, man) == create_spec(vol, draw, b, tok, life, def, man),
+        create_spec(vol, draw, a, tok, life, def, man) is Ok ==> ch_head(create_spec(vol, draw, a, tok, life, def, man)->Ok_0).inc == draw,
+{
+}
+
+/// A created head is empty, valid, and its CAS is create-only.
+pub proof fn thm_create_makes_an_empty_valid_head(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, man: Manifest)
+    requires
+        create_spec(vol, draw, caller_inc, tok, life, def, man) is Ok,
+    ensures
+        ({
+            let c = create_spec(vol, draw, caller_inc, tok, life, def, man)->Ok_0;
+            &&& head_valid(ch_head(c))
+            &&& ch_head(c).ver == 1
+            &&& ch_head(c).published == 0
+            &&& ch_head(c).cut_hw == 0
+            &&& !ch_head(c).indexed
+            &&& ch_head(c).life != Life::Purging
+            &&& ch_cond(c) == 0
+        }),
+{
+}
+
+/// The head is written after its content: an admitted commit that names a spill has the `m/` object stored.
+pub proof fn thm_head_names_only_stored_content(pred: Head, ev: OwnedEvent)
+    requires
+        ev is Commit,
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        made_o(pred, ev).manifest is Spill ==> ev->Commit_content_stored,
+{
+}
+
+/// Codec: every valid head encodes to scalars that decode, at the exact length with a matching CRC, to itself.
+pub proof fn thm_head_codec_roundtrip(h: Head)
+    requires
+        head_valid(h),
+    ensures
+        decode_spec(encode_spec(h), WIRE_LEN as int, true) == Some(h),
+{
+}
+
+/// Codec: a head is decoded only if it is valid, of the exact length and with a matching CRC (trailing bytes are refused).
+pub proof fn thm_decode_admits_only_valid_heads(w: Wire, len: int, crc_ok: bool)
+    requires
+        decode_spec(w, len, crc_ok) is Some,
+    ensures
+        head_valid(decode_spec(w, len, crc_ok)->Some_0),
+        len == WIRE_LEN as int,
+        crc_ok,
+{
+}
+
+/// F1: `SlotLost` is exactly one foreign commit on the version adopted at the attach, with nothing written since: `V_own == V_a`, the stored head one
+/// version and one commit past `V_a`.
+pub proof fn thm_slot_lost_is_one_foreign_commit_on_the_attach_version(h: Head, bytes_equal: bool, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        on_conflict_spec(Some(h), bytes_equal, my_inc, held, v_own, v_a) == Conflict::SlotLost,
+    ensures
+        v_own.ver == v_a.ver,
+        h.ver == v_a.ver + 1,
+        h.published == v_a.published + 1,
+        h.inc == my_inc,
+        held == h.tok,
+{
+}
+
+/// F1: one `SlotLost` per attach. A `SlotLost` adopts the stored head (`ver = V_a.ver + 1`), so this writer's `V_own` is past `V_a` from then on, and
+/// no later conflict of this attach, whatever the stored head, answers `SlotLost`: a second foreign commit is `LivePeer`.
+pub proof fn thm_one_slot_lost_per_attach(h: Head, stored2: Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        on_conflict_spec(Some(h), false, my_inc, held, v_own, v_a) == Conflict::SlotLost,
+    ensures
+        forall|b: bool, held2: u128| on_conflict_spec(stored2, b, my_inc, held2, h, v_a) != Conflict::SlotLost,
+{
+}
+
+/// A rebase happens only when the stored head's `published` and manifest are the writer's own: the only things that moved are `def`, `indexed`
+/// or `cut_hw`.
+pub proof fn thm_rebase_only_if_the_commit_chain_is_unmoved(stored: Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        on_conflict_spec(stored, bytes_equal, my_inc, held, v_own, v_a) == Conflict::Rebase,
+    ensures
+        stored is Some,
+        stored->Some_0.published == v_own.published,
+        stored->Some_0.manifest == v_own.manifest,
+        stored->Some_0.inc == my_inc,
+        held == stored->Some_0.tok,
+{
+}
+
+/// D24: a holder with token 0 below a stored token is today's `Conflict`: it halts (it is neither fenced nor abandoned).
+pub proof fn thm_a_zero_held_below_the_stored_token_halts(h: Head, my_inc: u128, v_own: Head, v_a: Head)
+    requires
+        h.inc == my_inc,
+        h.tok > 0,
+    ensures
+        on_conflict_spec(Some(h), false, my_inc, 0, v_own, v_a) == Conflict::HaltConflict,
+{
+}
+
+/// F1, the halt: every equal-token foreign move that is neither a rebase (the chain unmoved) nor the one commit on `V_a` the attach adopted (`SlotLost`)
+/// is a `LivePeer`, and so is a held token ABOVE the stored one (the head went backwards): the writer halts loudly, adopting nothing. Nothing else
+/// (gone, abandon, merge) is reachable from these shapes.
+pub proof fn thm_any_other_equal_token_move_is_a_live_peer(h: Head, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        h.inc == my_inc,
+        held >= h.tok,
+        held != h.tok || !(h.published == v_own.published && h.manifest == v_own.manifest),
+        held != h.tok || !(v_own.ver == v_a.ver && h.ver as int == v_a.ver as int + 1 && h.published as int == v_a.published as int + 1),
+    ensures
+        on_conflict_spec(Some(h), false, my_inc, held, v_own, v_a) == Conflict::LivePeer,
+{
+}
+
+/// The F2 mutant `mut_commit_accepts_fresh` loosens `step_owned`'s predecessor to a `Fresh` (a type fact in plain Rust below); this is its Verus-visible
+/// face: the kernel declares that a commit takes an owned predecessor only.
+pub open spec fn commit_takes_owned_only() -> bool {
+    !cfg!(feature = "mut_commit_accepts_fresh")
+}
+
+pub proof fn thm_a_commit_takes_an_owned_predecessor_only()
+    ensures
+        commit_takes_owned_only(),
+{
+}
+
+/// F1 liveness: a dead same-token predecessor's one in-flight commit on `V_a` (nothing written since the attach, the stored head one version and one
+/// commit past `V_a`, the chain moved) is a `SlotLost`, which rebuilds and re-stages: it is neither abandoned nor halted.
+pub proof fn lemma_a_dead_predecessors_one_commit_is_a_slot_lost(h: Head, my_inc: u128, held: u128, v_own: Head, v_a: Head)
+    requires
+        h.inc == my_inc,
+        held == h.tok,
+        v_own.ver == v_a.ver,
+        h.ver as int == v_a.ver as int + 1,
+        h.published as int == v_a.published as int + 1,
+        h.published != v_own.published,
+    ensures
+        on_conflict_spec(Some(h), false, my_inc, held, v_own, v_a) == Conflict::SlotLost,
+{
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Liveness: every refusal has its cure
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// A commit on a live head with room, with a token at least the stored one (and not `MAX`), naming keys at the next slot under it, with a stored
+/// spill if it names one, is admitted.
+pub proof fn lemma_a_correct_commit_is_admitted(pred: Head, ev: OwnedEvent)
+    requires
+        ev is Commit,
+        ev_inc_o(ev) == pred.inc,
+        pred.ver < u64::MAX,
+        pred.published < u64::MAX,
+        pred.life == Life::Live,
+        ev_held_o(ev) >= pred.tok,
+        ev_held_o(ev) != TOK_MAX,
+        ev->Commit_manifest is Spill ==> ev->Commit_content_stored,
+        all_may_name_spec(pred, ev_held_o(ev), ev->Commit_keys@),
+    ensures
+        step_owned_spec(pred, ev) is Ok,
+{
+}
+
+/// NotStored / OutsideSlot cure: a writer whose commit was refused adopts the stored head (re-staging at its next slot) and commits on it: the same
+/// lemma over the stored head. (`Stale` no longer exists: a fresh read is not a predecessor, so there is nothing to be stale about.)
+pub proof fn lemma_a_stale_writer_adopts_and_commits(stored: Head, ev: OwnedEvent)
+    requires
+        ev is Commit,
+        ev_inc_o(ev) == stored.inc,
+        stored.ver < u64::MAX,
+        stored.published < u64::MAX,
+        stored.life == Life::Live,
+        ev_held_o(ev) >= stored.tok,
+        ev_held_o(ev) != TOK_MAX,
+        ev->Commit_manifest is Spill ==> ev->Commit_content_stored,
+        all_may_name_spec(stored, ev_held_o(ev), ev->Commit_keys@),
+    ensures
+        step_owned_spec(stored, ev) is Ok,
+{
+}
+
+/// BadLife cure: a `Creating` head refuses a commit and goes `Live` by the create's own recheck, after which the same commit is admitted.
+pub proof fn lemma_a_creating_head_goes_live_then_commits(pred: Head, held: u128, keys: Vec<PackKey>, man: Manifest)
+    requires
+        pred.life == Life::Creating,
+        pred.ver < u64::MAX - 1,
+        pred.published < u64::MAX,
+        held >= pred.tok,
+        held != TOK_MAX,
+        !(man is Spill),
+        all_may_name_spec(pred, held, keys@),
+    ensures
+        step_owned_spec(pred, OwnedEvent::Commit { inc: pred.inc, held, manifest: man, content_stored: true, cut: false, keys })
+            == Result::<Checked, Refusal>::Err(Refusal::BadLife),
+        step_owned_spec(pred, OwnedEvent::Live { inc: pred.inc }) is Ok,
+        step_owned_spec(
+            made_o(pred, OwnedEvent::Live { inc: pred.inc }),
+            OwnedEvent::Commit { inc: pred.inc, held, manifest: man, content_stored: true, cut: false, keys },
+        ) is Ok,
+{
+    let made = made_o(pred, OwnedEvent::Live { inc: pred.inc });
+    assert forall|i: int| 0 <= i < keys@.len() implies #[trigger] may_name_spec(made, held, keys@[i]) by {
+        assert(may_name_spec(pred, held, keys@[i]));
+    }
+}
+
+/// NotHigher / BadToken / Fenced / the held-0 halt cure: a seize with a token above the stored one (and not `MAX`) is admitted, and then the seizing
+/// writer's commit at that token is admitted (a re-attach is how a refused or halted writer is cured).
+pub proof fn lemma_a_higher_seize_is_admitted(pred: Head, tok: u128, keys: Vec<PackKey>, man: Manifest)
+    requires
+        pred.ver < u64::MAX - 1,
+        pred.published < u64::MAX,
+        pred.life == Life::Live,
+        tok > pred.tok,
+        tok != TOK_MAX,
+        !(man is Spill),
+        all_may_name_spec(pred, tok, keys@),
+    ensures
+        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok }) is Ok,
+        step_owned_spec(
+            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok }),
+            OwnedEvent::Commit { inc: pred.inc, held: tok, manifest: man, content_stored: true, cut: false, keys },
+        ) is Ok,
+{
+    let made = made_f(pred, FreshEvent::Seize { inc: pred.inc, tok });
+    assert forall|i: int| 0 <= i < keys@.len() implies #[trigger] may_name_spec(made, tok, keys@[i]) by {
+        assert(may_name_spec(pred, tok, keys@[i]));
+    }
+}
+
+/// A same-generation re-fork on the same node (a higher lease revision) is a higher token: its seize is admitted and the old holder's commit is
+/// refused `Fenced`.
+pub proof fn lemma_a_same_generation_refork_is_fenced(pred: Head, generation: u64, l1: u64, l2: u64, keys: Vec<PackKey>, man: Manifest)
+    requires
+        l1 < l2,
+        pred.ver < u64::MAX - 1,
+        pred.life == Life::Live,
+        pred.tok as int == fence_token_spec(generation, l1),
+        fence_token_spec(generation, l2) != TOK_MAX as int,
+    ensures
+        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128 }) is Ok,
+        step_owned_spec(
+            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128 }),
+            OwnedEvent::Commit { inc: pred.inc, held: pred.tok, manifest: man, content_stored: true, cut: false, keys },
+        ) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
+{
+    fence_kernel::lemma_token_order(generation, l1, generation, l2);
+    fence_kernel::lemma_token_injective(generation, l1, generation, l2);
+}
+
+/// Exhausted needs a full counter: the only head that refuses a write for room has `ver` or `published` at `u64::MAX`.
+pub proof fn lemma_exhaustion_needs_a_full_counter(pred: Head, ev: OwnedEvent, ev2: FreshEvent)
+    ensures
+        step_owned_spec(pred, ev) == Result::<Checked, Refusal>::Err(Refusal::Exhausted) ==> pred.ver == u64::MAX || pred.published == u64::MAX,
+        step_fresh_spec(pred, ev2) == Result::<Checked, Refusal>::Err(Refusal::Exhausted) ==> pred.ver == u64::MAX || pred.published == u64::MAX,
+{
+}
+
+/// F1 liveness, held 0 included, no fairness premise: after a `SlotLost` the writer holds the stored head as `V_own`; its next commit, naming keys at
+/// that head's next slot, is admitted; and any LATER equal-token conflict of the attach (`h2`, not the bytes it wrote) is a `Rebase` (only `def` or
+/// `indexed` moved) or a `LivePeer` (halt): never a second `SlotLost`, never a silent abandon.
+pub proof fn lemma_a_slot_lost_writer_commits_or_halts(stored: Head, v_a: Head, keys: Vec<PackKey>, man: Manifest, held: u128, h2: Head)
+    requires
+        stored.life == Life::Live,
+        stored.ver as int == v_a.ver as int + 1,
+        stored.ver < u64::MAX,
+        stored.published < u64::MAX,
+        held >= stored.tok,
+        held != TOK_MAX,
+        !(man is Spill),
+        all_may_name_spec(stored, held, keys@),
+        h2.inc == stored.inc,
+        held >= h2.tok,
+    ensures
+        step_owned_spec(stored, OwnedEvent::Commit { inc: stored.inc, held, manifest: man, content_stored: true, cut: false, keys }) is Ok,
+        on_conflict_spec(Some(h2), false, stored.inc, held, stored, v_a) == Conflict::Rebase
+            || on_conflict_spec(Some(h2), false, stored.inc, held, stored, v_a) == Conflict::LivePeer,
+{
+    if !(held == h2.tok && h2.published == stored.published && h2.manifest == stored.manifest) {
+        thm_any_other_equal_token_move_is_a_live_peer(h2, stored.inc, held, stored, v_a);
+    }
+}
+
+/// NotStored cure: once the `m/` object is stored, the same commit is admitted.
+pub proof fn lemma_a_stored_spill_cures_not_stored(pred: Head, ev: OwnedEvent, ev2: OwnedEvent)
+    requires
+        ev is Commit,
+        ev2 is Commit,
+        ev->Commit_manifest is Spill,
+        !ev->Commit_content_stored,
+        ev2 == (OwnedEvent::Commit {
+            inc: ev->Commit_inc,
+            held: ev->Commit_held,
+            manifest: ev->Commit_manifest,
+            content_stored: true,
+            cut: ev->Commit_cut,
+            keys: ev->Commit_keys,
+        }),
+        step_owned_spec(pred, ev) == Result::<Checked, Refusal>::Err(Refusal::NotStored),
+        ev_inc_o(ev) == pred.inc,
+        pred.ver < u64::MAX,
+        pred.published < u64::MAX,
+        pred.life == Life::Live,
+        ev_held_o(ev) >= pred.tok,
+        ev_held_o(ev) != TOK_MAX,
+        all_may_name_spec(pred, ev_held_o(ev), ev->Commit_keys@),
+    ensures
+        step_owned_spec(pred, ev2) is Ok,
+{
+}
+
+/// WrongIncarnation, for EVERY event kind: an event naming another incarnation than the head's is refused and writes nothing; the re-read answers
+/// `LineageLost` (definite: the incarnation the caller named is gone) or, over no head, `NotFound`; and the event aimed at the head's incarnation is
+/// not refused as `WrongIncarnation`.
+pub proof fn lemma_a_reread_cures_wrong_incarnation(pred: Head, ev: OwnedEvent, ev2: FreshEvent)
+    requires
+        ev_inc_o(ev) != pred.inc,
+        ev_inc_f(ev2) != pred.inc,
+    ensures
+        step_owned_spec(pred, ev) == Result::<Checked, Refusal>::Err(Refusal::WrongIncarnation),
+        step_fresh_spec(pred, ev2) == Result::<Checked, Refusal>::Err(Refusal::WrongIncarnation),
+        reread_spec(Some(pred), ev_inc_o(ev)) == Reread::LineageLost,
+        reread_spec(Some(pred), ev_inc_f(ev2)) == Reread::LineageLost,
+        reread_spec(Some(pred), pred.inc) == Reread::Proceed,
+        reread_spec(None, ev_inc_o(ev)) == Reread::NotFound,
+        step_owned_spec(pred, with_inc_o(ev, pred.inc)) != Result::<Checked, Refusal>::Err(Refusal::WrongIncarnation),
+        step_fresh_spec(pred, with_inc_f(ev2, pred.inc)) != Result::<Checked, Refusal>::Err(Refusal::WrongIncarnation),
+{
+}
+
+/// Purge: a claim on a live head is admitted and the delete at the version the claim wrote is then admitted: the head can always be removed. The fast
+/// path (nothing to clean, a token not below the stored one) deletes a head it only read.
+pub proof fn lemma_a_claim_then_delete_removes_the_head(pred: Head, held: u128)
+    requires
+        pred.ver < u64::MAX,
+        pred.life == Life::Live,
+    ensures
+        step_fresh_spec(pred, FreshEvent::Claim { inc: pred.inc }) is Ok,
+        delete_spec(made_f(pred, FreshEvent::Claim { inc: pred.inc }), pred.inc, held, false) is Ok,
+        (pred.cut_hw == 0 && !pred.indexed && held >= pred.tok) ==> delete_spec(pred, pred.inc, held, true) is Ok,
+{
+}
+
+} // verus!
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Plain Rust: who may hold an `Owned`
+// ---------------------------------------------------------------------------------------------------------------------------------
+//
+// `Owned` has no public constructor. A caller gets one only from a `HeadStore` round trip run by this module: [`attach`] (a read the writer adopts: the
+// attach/seize, the create's completion, the handoff successor's adopt), [`write`] (its own CAS applied, or an ambiguous one re-read as landed), or
+// an [`on_conflict`] adoption. The store implementation supplies only a read and a CAS that answer with plain data; it never builds an `Owned`.
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A predecessor `step_owned` accepts: only an [`Owned`] (sealed: no other type can implement it).
+pub trait OwnedPred: sealed::Sealed {
+    fn pred_head(&self) -> &Head;
+}
+
+impl sealed::Sealed for Owned {}
+
+impl OwnedPred for Owned {
+    fn pred_head(&self) -> &Head {
+        &self.head
+    }
+}
+
+/// MUTANT `mut_commit_accepts_fresh`: a commit on a fresh read typechecks (the CE-5 bug F2 closes). `tests/ui/commit_on_a_read.rs` must then compile and
+/// the trybuild test goes red.
+#[cfg(feature = "mut_commit_accepts_fresh")]
+impl sealed::Sealed for Fresh {}
+
+#[cfg(feature = "mut_commit_accepts_fresh")]
+impl OwnedPred for Fresh {
+    fn pred_head(&self) -> &Head {
+        &self.head
+    }
+}
+
+/// One owner write (commit, cut, live): the store accepts only the [`Checked`] this returns, conditioned on its `cond`, the version of `pred`. Its
+/// decision is `step_owned_spec` (`step_owned_head` is verified against it).
+pub fn step_owned<P: OwnedPred>(pred: &P, ev: &OwnedEvent) -> Result<Checked, Refusal> {
+    step_owned_head(pred.pred_head(), ev)
+}
+
+/// What a store's CAS answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cas {
+    Applied,
+    /// The stored version is not the one the CAS was conditioned on (or the key exists, for a create).
+    Refused,
+    /// A timeout or an unknown outcome: re-read to learn.
+    Ambiguous,
+}
+
+/// The head store, as the kernel drives it: a read and a conditional write, answering with plain data.
+#[allow(async_fn_in_trait)]
+pub trait HeadStore {
+    type Error;
+    /// GET the head: `None` when absent.
+    async fn read(&self) -> Result<Option<Fresh>, Self::Error>;
+    /// The conditional write of `c.head()` at `c.cond()` (0: create-only).
+    async fn cas(&self, c: &Checked) -> Result<Cas, Self::Error>;
+}
+
+/// The outcome of [`write`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Written {
+    /// The head this writer sent is stored (applied, or an ambiguous write re-read as landed): its own version.
+    Landed(Owned),
+    /// Another head is stored (or none): the re-read, for [`on_conflict`].
+    Refused(Option<Fresh>),
+}
+
+/// Read the head and adopt it as this writer's own (an attach, a seize's read, a create's completion, a handoff adopt).
+pub async fn attach<S: HeadStore>(s: &S) -> Result<Option<Owned>, S::Error> {
+    Ok(s.read().await?.map(|f| Owned { head: f.head }))
+}
+
+/// Run the store's CAS of `c`. An applied CAS, or an ambiguous one whose re-read is the head sent, is `Landed`; anything else is `Refused` with the re-read.
+pub async fn write<S: HeadStore>(s: &S, c: &Checked) -> Result<Written, S::Error> {
+    match s.cas(c).await? {
+        Cas::Applied => Ok(Written::Landed(Owned { head: c.head })),
+        Cas::Refused => Ok(Written::Refused(s.read().await?)),
+        Cas::Ambiguous => {
+            let stored = s.read().await?;
+            match stored {
+                Some(f) if f.head == c.head => Ok(Written::Landed(Owned { head: f.head })),
+                other => Ok(Written::Refused(other)),
+            }
+        }
+    }
+}

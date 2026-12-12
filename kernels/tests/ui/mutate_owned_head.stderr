@@ -1,0 +1,5 @@
+error[E0616]: field `head` of struct `glidefs_kernels::head_kernel::Owned` is private
+ --> tests/ui/mutate_owned_head.rs:5:7
+  |
+5 |     o.head = h;
+  |       ^^^^ private field

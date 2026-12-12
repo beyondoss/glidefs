@@ -137,10 +137,8 @@ impl CacheError {
     pub fn publish_ending(&self) -> Option<glidefs_kernels::manifest_publish::Ending> {
         use glidefs_kernels::manifest_publish::{Failure, ending_of};
         let failure = match self {
-            CacheError::Fenced { .. } | CacheError::ContentStore(ContentStoreError::ManifestFenced { .. }) => Failure::Fenced,
-            CacheError::ContentStore(ContentStoreError::ManifestGone(_)) => Failure::Gone,
-            CacheError::ContentStore(ContentStoreError::PreconditionFailed(_)) => Failure::Conflict,
-            CacheError::ContentStore(ContentStoreError::ManifestUnversioned(_)) => Failure::Unversioned,
+            CacheError::Fenced { .. } => Failure::Fenced,
+            CacheError::ContentStore(e) => e.publish_failure()?,
             _ => return None,
         };
         Some(ending_of(failure))
