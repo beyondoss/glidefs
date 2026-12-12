@@ -9,7 +9,7 @@ suite (`checker.rs`, `suite.rs`) against any backend that implements `ContractSt
 * **Suite**: concurrent clients run random ops, the history is recorded, `checker.rs` (Wing-Gong-Luchangco with memoization, nondeterministic
   for ambiguous calls: Stateright's tester needs a deterministic spec) decides linearizability. `conformance(cfg, fresh)` is the one entry
   point; a new backend implements `ContractStore::call`.
-* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard and DynamoDB (weekly and on PRs that touch it,
+* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard and DynamoDB (our AWS lane, not GitHub: `scripts/store-contract-aws.sh`, which writes `~/.cache/tmp/pgfs/store-contract/<sha9>.pass`,
   `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`, `BEYOND_DDB_TEST_TABLE`; Express is out of this build, D17: the adapter seam takes it back unchanged). A live leg fails, never skips, without its resource.
   Each leg is at most 25 histories (S3 20, DynamoDB scan 20: a Scan pages) of 4 clients x 9 calls, no ramp, and a HARD request budget in
   code (`live::BUDGET` 1,200 per leg; every S3 and DynamoDB request is spent, cleanup and the stale-incarnation check included, and the
