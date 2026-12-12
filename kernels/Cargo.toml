@@ -261,6 +261,8 @@ mut_probe_unreachable_is_unsupported = []
 mut_probe_skips_conditional_delete = []
 # An answer that does not say whether a metadata-store call applied is read as "not applied": Verus red on `metastore_reply::thm_only_a_definite_answer_is_a_reply`; kernels test `an_unknown_failure_is_ambiguous`.
 mut_metastore_other_is_rejected = []
+# A create refused while its key reads back absent (S3 409 ConditionalRequestConflict) is reported as already existing: Verus red on `metastore_reply::thm_a_conflict_is_never_a_refusal`; kernels test `a_create_conflict_is_not_already_exists`.
+mut_metastore_conflict_is_exists = []
 # Today's multipart upload ends: only a failed part aborts; a failed stream, a dropped future (cancel, panic) leaves the upload and its billed parts: Verus red on `multipart_abort::thm_an_ended_upload_is_completed_or_aborted`; glidefs `pack::tests::a_failed_stream_aborts_the_upload`, `a_cancelled_upload_is_aborted`.
 mut_mp_open_not_aborted = []
 # A failed `complete` leaves the upload (it may not have landed): same theorem; glidefs `pack::tests::a_failed_complete_aborts_the_upload`.

@@ -46,16 +46,20 @@ pub enum Mutant {
     DeleteNotApplied,
     /// C7: a conditional delete ignores the version.
     CondDeleteIgnoresEtag,
-    /// C8: a LIST answers what the previous LIST saw.
+    /// C8a (`E-s3-list-current`): a LIST answers what the previous LIST saw.
     ListStale,
     /// C4: a third of the reads answer the version before the last overwrite.
     StaleRead,
     /// C5: every version of a key has the same ETag.
     EtagCollides,
+    /// C15: a version counter that restarts when the key is deleted and created again: a stale incarnation's `If-Match` matches the new one.
+    EtagRestartsAfterDelete,
+    /// C11: a quarter of the acknowledged writes are lost right after the acknowledgement.
+    DropsAckedWrite,
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 8] = [
+    pub const ALL: [Mutant; 10] = [
         Mutant::IfMatchIgnoresEtag,
         Mutant::CreateOverwrites,
         Mutant::CasNotAtomic,
@@ -64,6 +68,8 @@ impl Mutant {
         Mutant::ListStale,
         Mutant::StaleRead,
         Mutant::EtagCollides,
+        Mutant::EtagRestartsAfterDelete,
+        Mutant::DropsAckedWrite,
     ];
 }
 
@@ -85,6 +91,8 @@ struct Inner {
     prev: std::sync::Mutex<HashMap<Path, (bytes::Bytes, String)>>,
     /// `ListStale`: what the last LIST of a prefix answered.
     last_list: std::sync::Mutex<HashMap<Option<Path>, Vec<ObjectMeta>>>,
+    /// `EtagRestartsAfterDelete`: writes to a key since it was last deleted.
+    count: std::sync::Mutex<HashMap<Path, u64>>,
     stats: Stats,
 }
 
@@ -122,6 +130,7 @@ impl FaultStore {
             apply: tokio::sync::Mutex::new(()),
             prev: Default::default(),
             last_list: Default::default(),
+            count: Default::default(),
             stats: Stats::default(),
         }))
     }
@@ -187,7 +196,13 @@ impl FaultStore {
     }
 
     fn out_etag(&self, path: &Path, real: Option<String>) -> Option<String> {
-        if self.is(Mutant::EtagCollides) { real.map(|_| self.collided(path)) } else { real }
+        if self.is(Mutant::EtagCollides) {
+            real.map(|_| self.collided(path))
+        } else if self.is(Mutant::EtagRestartsAfterDelete) {
+            real.map(|_| format!("\"v{}\"", self.0.count.lock().unwrap().get(path).copied().unwrap_or(0)))
+        } else {
+            real
+        }
     }
 
     async fn remember_prev(&self, path: &Path) {
@@ -224,17 +239,23 @@ impl ObjectStore for FaultStore {
             _ => {}
         }
         if let PutMode::Update(v) = &mut opts.mode
-            && self.is(Mutant::EtagCollides)
-            && v.e_tag.as_deref() == Some(self.collided(location).as_str())
+            && (self.is(Mutant::EtagCollides) || self.is(Mutant::EtagRestartsAfterDelete))
+            && v.e_tag.is_some()
+            && v.e_tag == self.out_etag(location, Some(String::new()))
         {
             v.e_tag = self.0.mem.head(location).await.ok().and_then(|m| m.e_tag);
         }
         let mut put = {
             let _g = self.0.apply.lock().await;
             self.remember_prev(location).await;
-            self.0.mem.put_opts(location, payload, opts).await?
+            let p = self.0.mem.put_opts(location, payload, opts).await?;
+            *self.0.count.lock().unwrap().entry(location.clone()).or_default() += 1;
+            p
         };
         put.e_tag = self.out_etag(location, put.e_tag);
+        if self.is(Mutant::DropsAckedWrite) && self.rand() % 4 == 0 {
+            let _ = self.0.mem.delete(location).await; // acknowledged, then gone
+        }
         self.after(fate, put).await
     }
 
@@ -260,6 +281,7 @@ impl ObjectStore for FaultStore {
         if !self.is(Mutant::DeleteNotApplied) {
             let _g = self.0.apply.lock().await;
             self.0.mem.delete(location).await?;
+            self.0.count.lock().unwrap().remove(location);
         }
         self.after(fate, ()).await
     }
@@ -308,10 +330,11 @@ impl CondDelete for FaultStore {
                 Err(e) => return Err(e.to_string()),
                 Ok(m) => {
                     let real = m.e_tag.unwrap_or_default();
-                    let held = if self.is(Mutant::EtagCollides) { self.collided(key) } else { real };
+                    let held = self.out_etag(key, Some(real.clone())).unwrap_or(real);
                     if held == etag || self.is(Mutant::CondDeleteIgnoresEtag) {
                         if !self.is(Mutant::DeleteNotApplied) {
                             self.0.mem.delete(key).await.map_err(|e| e.to_string())?;
+                            self.0.count.lock().unwrap().remove(key);
                         }
                         true
                     } else {

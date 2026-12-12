@@ -42,6 +42,8 @@ impl ContractStore for MetaBackend {
                 Op::Put { key, val, cond: Cond::Create } => match ambiguous(s.create(&key_name(*key), body(*val).into()).await)? {
                     Created::Created(etag) => Reply::PutOk { etag },
                     Created::AlreadyExists => Reply::AlreadyExists,
+                    // a 409 on a create with the key absent: C11, "not applied, whatever the key holds", reported as the spec's AlreadyExists
+                    Created::Conflict => Reply::AlreadyExists,
                 },
                 Op::Put { key, val, cond: Cond::IfMatch(e) } => match ambiguous(s.put_if(&key_name(*key), e, body(*val).into()).await)? {
                     Cas::Put(etag) => Reply::PutOk { etag },
@@ -69,7 +71,7 @@ impl ContractStore for MetaBackend {
                     keys.sort_unstable();
                     Reply::Listed(keys)
                 }
-                Op::Put { cond: Cond::Overwrite, .. } | Op::Delete { .. } | Op::GetRange { .. } => {
+                Op::Put { cond: Cond::Overwrite | Cond::CreateMultipart, .. } | Op::Delete { .. } | Op::GetRange { .. } | Op::Probe { .. } => {
                     panic!("{op:?} is not a MetaStore operation: the suite sends only create, put_if, delete_if, get and list")
                 }
             })

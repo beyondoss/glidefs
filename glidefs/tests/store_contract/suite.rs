@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 /// Keys per history: two groups of three. Small, so calls collide; one LIST page holds them all.
-pub const KEYS: [Key; 6] = [0, 1, 2, 10, 11, 12];
+pub use super::spec::KEYS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SuiteCfg {
@@ -59,7 +59,8 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
         let key = KEYS[rng.below(nkeys)];
         let val = sh.next_val.fetch_add(1, SeqCst);
         let if_match = || -> Cond { Cond::IfMatch("\"stale-etag\"".into()) };
-        // The five operations of the trait: create, put_if (mostly at an etag this client saw, sometimes a stale one), get, delete_if, list.
+        // The five operations of the production `MetaStore`: create, put_if (mostly at an etag this client saw, sometimes a stale one),
+        // get, delete_if, list. The object store's other calls (overwrite, delete, ranged GET, multipart) are not the trait's.
         let op = match rng.below(100) {
             0..=29 => Op::Put { key, val, cond: Cond::Create },
             30..=54 => {
@@ -109,6 +110,31 @@ pub struct Summary {
     pub histories: usize,
     pub calls: usize,
     pub ambiguous: usize,
+    /// Calls that got a definite answer, by kind: a backend on which one kind is always ambiguous proves nothing about it.
+    pub definite: std::collections::BTreeMap<&'static str, usize>,
+}
+
+pub fn kind(op: &Op) -> &'static str {
+    match op {
+        Op::Put { cond: Cond::Overwrite, .. } => "put:overwrite",
+        Op::Put { cond: Cond::Create, .. } => "put:create",
+        Op::Put { cond: Cond::CreateMultipart, .. } => "put:create-mp",
+        Op::Put { cond: Cond::IfMatch(_), .. } => "put:if-match",
+        Op::Get { .. } => "get",
+        Op::GetRange { .. } => "range",
+        Op::Head { .. } => "head",
+        Op::Delete { .. } => "delete",
+        Op::DeleteIfMatch { .. } => "delete-if",
+        Op::List { .. } | Op::Probe { .. } => "list",
+    }
+}
+
+impl Summary {
+    /// Every kind in `kinds` got at least `n` definite answers.
+    pub fn at_least(&self, kinds: &[&str], n: usize) -> Result<(), String> {
+        let short: Vec<_> = kinds.iter().filter(|k| self.definite.get(*k).copied().unwrap_or(0) < n).collect();
+        if short.is_empty() { Ok(()) } else { Err(format!("fewer than {n} definite answers for {short:?}: {:?}", self.definite)) }
+    }
 }
 
 /// Run `cfg.histories` histories, each on a fresh store (or a fresh namespace of one) from `fresh(seed)`, and check each against the
@@ -124,6 +150,9 @@ where
         sum.histories += 1;
         sum.calls += h.len();
         sum.ambiguous += h.iter().filter(|e| e.outcome == Outcome::Ambiguous).count();
+        for e in h.iter().filter(|e| e.outcome != Outcome::Ambiguous) {
+            *sum.definite.entry(kind(&e.op)).or_default() += 1;
+        }
         check(&h, cfg.spec).map_err(|v| Violation(format!("seed {seed}: {}", v.0)))?;
     }
     Ok(sum)
@@ -132,4 +161,31 @@ where
 #[allow(dead_code)]
 pub fn show(h: &[Event]) -> String {
     render(h)
+}
+
+/// C15, stale-incarnation CAS refused (DESIGN D18): a holder of the ETag of a deleted incarnation cannot update the key's next
+/// incarnation. Create, delete, create again, update at the first ETag: the update must be refused and the second incarnation stand.
+pub async fn stale_incarnation_is_refused(store: &dyn ContractStore, val_base: Val) -> Result<(), String> {
+    let (a, b, c) = (val_base, val_base + 1, val_base + 2);
+    let key = 0;
+    let put = |val, cond| Op::Put { key, val, cond };
+    let first = store.call(&put(a, Cond::Create)).await;
+    let Outcome::Reply(Reply::PutOk { etag: e1 }) = first else { return Err(format!("first create answered {first:?}")) };
+    let del = store.call(&Op::DeleteIfMatch { key, etag: e1.clone() }).await;
+    if del != Outcome::Reply(Reply::CondDeleted(true)) {
+        return Err(format!("delete answered {del:?}"));
+    }
+    let second = store.call(&put(b, Cond::Create)).await;
+    let Outcome::Reply(Reply::PutOk { etag: e2 }) = second else { return Err(format!("second create answered {second:?}")) };
+    if e1 == e2 {
+        return Err(format!("the second incarnation has the first's ETag {e1}"));
+    }
+    match store.call(&put(c, Cond::IfMatch(e1))).await {
+        Outcome::Reply(Reply::Precondition) => {}
+        o => return Err(format!("an update at the first incarnation's ETag answered {o:?}, not Precondition"))
+    }
+    match store.call(&Op::Get { key }).await {
+        Outcome::Reply(Reply::Got { val, .. }) if val == b => Ok(()),
+        o => Err(format!("the second incarnation does not stand: {o:?}")),
+    }
 }

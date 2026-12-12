@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use glidefs_kernels::store_probe::{ProbeState, Reply, Step, probe_step};
+use glidefs_kernels::store_probe::{ProbeState, Reply, Step};
 use crate::metastore::CondDelete;
 use object_store::{Error, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
 use std::sync::Arc;
@@ -150,6 +150,8 @@ async fn run_probes(object_store: &Arc<dyn ObjectStore>, cond_delete: Option<&dy
                     match cd.delete_if_match(path, at).await {
                         Ok(true) => Reply::Accepted,
                         Ok(false) => Reply::Rejected,
+                        // A definite refusal of the DELETE itself (401, 403, 501): no retry fixes it. Anything else did not answer.
+                        Err(e) if ["returned 401", "returned 403", "returned 501"].iter().any(|d| e.contains(d)) => Reply::NotImplemented,
                         Err(_) => Reply::Unreachable,
                     }
                 }

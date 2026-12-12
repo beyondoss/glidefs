@@ -15,10 +15,9 @@
 //! returned). A caller that gets `Ambiguous` reads the key back before it acts again; it never assumes either outcome. Only a failure that
 //! says the call did NOT apply (an oversized value, a key no backend can hold) is [`Failure::Refused`].
 //!
-//! Two backends, one config enum ([`MetaStoreConfig`], S3 Standard by default): [`objects::ObjectMetaStore`] on S3 Standard and
-//! [`dynamo::DynamoMetaStore`]. (S3 Express One Zone is not a backend: lead decision D17.) `tests/store_contract`
+//! One backend, behind a config enum ([`MetaStoreConfig`], S3 Standard the default): [`objects::ObjectMetaStore`]. The trait is written to
+//! host others (DynamoDB comes after gate G4, D23; S3 Express is dropped, D17): a backend answers every call with a reply or `Ambiguous`. `tests/store_contract`
 //! runs the conformance suite on the production types; [`probe`] runs the clauses against the configured backend at startup.
-pub mod dynamo;
 pub mod objects;
 pub mod probe;
 
@@ -32,8 +31,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-/// A version of a key. Opaque: only [`MetaStore::put_if`] and [`MetaStore::delete_if`] compare it, and only for equality (C5: one etag
-/// names one version, one version has one etag).
+/// A version of a key. Opaque: only [`MetaStore::put_if`] and [`MetaStore::delete_if`] compare it, and only for equality.
+///
+/// On the object backend an ETag names CONTENT (S3: the MD5 of a single-part PUT, E-s3-etag-content): a purge and re-create, or an
+/// A -> B -> A rewrite, with identical bytes yields the same ETag, and a stale `put_if` or `delete_if` then lands (ABA). One etag names one
+/// version only when its bytes are unique: every value a layout writes carries an incarnation or a generation that makes it so.
 pub type Etag = String;
 
 /// The largest value any backend takes. DynamoDB's item limit is 400 KB; every backend enforces the same bound, so a layout never depends on
@@ -52,8 +54,11 @@ pub struct Versioned {
 pub enum Created {
     /// The key was absent and now holds the value, at this version.
     Created(Etag),
-    /// The key was present: nothing changed. (A retrying client may see its own landed create answered this way, C10.)
+    /// The key was present (read back after the refusal): nothing changed.
     AlreadyExists,
+    /// The create did not apply because a racing conditional write was in flight (S3's 409), and the key reads absent: not `AlreadyExists`.
+    /// Retry.
+    Conflict,
 }
 
 /// What [`MetaStore::put_if`] answered.
@@ -119,8 +124,8 @@ fn check_value(value: &Bytes) -> Result<()> {
     Ok(())
 }
 
-static AMBIGUOUS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-const BACKENDS: [&str; 2] = ["object", "dynamo"];
+static AMBIGUOUS: [AtomicU64; 1] = [AtomicU64::new(0)];
+const BACKENDS: [&str; 1] = ["object"];
 
 /// An ambiguous call: counted and returned, never retried here (a retry that lands twice is the caller's to reason about).
 fn ambiguous(backend: &'static str, op: &str, why: impl std::fmt::Display) -> Failure {
@@ -146,8 +151,6 @@ pub enum MetaStoreConfig {
     /// S3 Standard: the `metastore/` prefix of the storage URL.
     #[default]
     S3,
-    /// DynamoDB: one table (hash key `pk` S, range key `sk` S), one partition key per namespace. `endpoint` overrides the regional one.
-    Dynamo { table: String, region: String, #[serde(default)] namespace: Option<String>, #[serde(default)] endpoint: Option<String> },
 }
 
 /// Build the configured backend. `storage_url` and `options` are the storage section's (credentials, region, endpoint); S3 Standard lives
@@ -165,10 +168,6 @@ pub fn open(
             let path = format!("{}/metastore", url.path().trim_end_matches('/'));
             url.set_path(&path);
             Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
-        }
-        MetaStoreConfig::Dynamo { table, region, namespace, endpoint } => {
-            let ns = namespace.clone().unwrap_or_else(|| format!("glidefs{}", storage_url.path().trim_end_matches('/')));
-            Ok(Arc::new(dynamo::DynamoMetaStore::new(table, region, &ns, endpoint.as_deref(), options, request_timeout)?))
         }
     }
 }

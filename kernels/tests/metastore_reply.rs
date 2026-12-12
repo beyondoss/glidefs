@@ -21,3 +21,10 @@ fn a_definite_answer_is_a_reply() {
     assert_eq!(verdict(Call::DeleteIf, Answer::Absent), Verdict::Applied);
     assert_eq!(verdict(Call::Create, Answer::Absent), Verdict::Ambiguous);
 }
+
+#[test]
+fn a_create_conflict_is_not_already_exists() {
+    assert_eq!(verdict(Call::Create, Answer::Conflict), Verdict::Conflict);
+    assert_eq!(verdict(Call::Create, Answer::ConditionFailed), Verdict::Rejected, "a create refused with the key present is AlreadyExists");
+    assert_eq!(verdict(Call::PutIf, Answer::Conflict), Verdict::Ambiguous);
+}

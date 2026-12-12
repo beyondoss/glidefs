@@ -8,7 +8,7 @@ bound	glidefs/src/cli/gc.rs	acquire_lease	for_bound	1	gap	GAPS:B7	known: 12-11 a
 bound	glidefs/src/cli/server.rs	serve_with_router_inner	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..REGISTER_CONCURRENCY {
 bound	glidefs/src/handoff/fault.rs	pause#1	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..1200 {
 bound	glidefs/src/oci/boot_set.rs	resolve_real	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..40 {
-bound	glidefs/src/oci/sandbox/cgroup.rs	drop	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..50 {
+bound	glidefs/src/oci/sandbox/cgroup.rs	drop	for_bound	1	ok	-	visible: metric the 50 x 20ms wait for the cgroup to empty ends in fail_cgroup("remove"): a cgroup that stayed is counted and logged as leaked
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..2 {
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd_async	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..2 {
 effect	glidefs/src/block/content_store.rs	clear_own_claim	store_delete	1	gap	GFSB-2	deletes the key ending in the pass's own token only when the claim's body (read first) names that owner (claim_removable(owner, token)); no other pass writes or deletes that key; NotFound is done, any other error (a read or delete failure, or a body that is not this pass's) is returned and reconcile_chunk_packs counts it (claims_undeleted) and logs at error; the claim then stays
@@ -43,7 +43,6 @@ effect	glidefs/src/block/router.rs	remove_export	store_delete	1	gap	UNREVIEWED	f
 effect	glidefs/src/block/router.rs	remove_file_if_exists	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::remove_file(path)
 effect	glidefs/src/block/router.rs	run_bless_oci_task	store_delete	1	gap	GAPS:A9	known: 12-11 audit A9 (GAPS.md)
 effect	glidefs/src/block/server.rs	start	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(path);
-effect	glidefs/src/block/ublk/mod.rs	shutdown_with_kill_dev_legacy	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
 effect	glidefs/src/block/ublk/teardown.rs	step	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.ops.delete(self.dev_id) {
 effect	glidefs/src/block/wal.rs	upgrade_to_v2_locked	fs_rename	1	gap	GAPS:A19	known: 12-11 audit A19 (GAPS.md)
 effect	glidefs/src/block/write_cache/flush.rs	install_held_token	fs_rename	1	ok	-	tmp+rename replace of a process-owned file with the error returned to the caller (atomic: readers see the old or the new file)
@@ -95,7 +94,6 @@ failloud	glidefs/src/block/handler.rs	backfill_and_write	let_discard	2	ok	-	chan
 failloud	glidefs/src/block/handler.rs	release	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/handler.rs	trigger_readahead	let_discard	1	ok	-	visible: error prefetch_chunk returns Ok on every path (a pack index that cannot be fetched is logged and refetched by the demand read, which returns its own error), and a panic is counted by spawn_supervised
 failloud	glidefs/src/block/nbd/mod.rs	add_device	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::write(&path, value) {
-failloud	glidefs/src/block/nbd/mod.rs	crash_disconnect	log_only	1	ok	-	visible: error compiled only with the test-utils feature (a crash simulation helper that kills the device and keeps the map on purpose); the failure is logged with the index and the test that called it observes the device
 failloud	glidefs/src/block/nbd/mod.rs	take_down	log_only	1	ok	-	visible: an already-gone device is logged at info (nothing left to disconnect); any other failure is counted (glidefs_nbd_disconnect_failures_total), logged at error and returned
 failloud	glidefs/src/block/nbd/mod.rs	stop_session	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/router.rs	close_export	log_only	1	ok	-	visible: error a failed final manifest sync returns final_sync_ok=false into remaining_after_drain: the blocks count as owed, the detach is not reported (DrainIncomplete) and a retained cache is retried
@@ -113,29 +111,26 @@ failloud	glidefs/src/block/router.rs	stop_flush_schedulers	let_discard	2	ok	-	vi
 failloud	glidefs/src/block/router.rs	stop_flush_schedulers	log_only	1	ok	-	visible: error compiled only with the test-utils feature (crash simulation): a scheduler panic or join error is logged WARN and the test then reopens the cache files, where WAL recovery is what it asserts
 failloud	glidefs/src/block/router.rs	teardown_export	let_discard	2	ok	-	visible: error a prefetch task is aborted, so its join is Err(Cancelled); one that panicked was caught by spawn_supervised (counted by record_panic, logged ERROR) and comes back as Ok(Err(Panicked)), the report of that already-visible panic; a closed shutdown channel means the scheduler already exited
 failloud	glidefs/src/block/router.rs	teardown_export	log_only	1	ok	-	visible: metric a scheduler panic is counted and logged ERROR by spawn_supervised (task.rs record_panic); the join error is then only the report of it, and the drain that follows flushes whatever the scheduler left, owed blocks are DrainIncomplete
-failloud	glidefs/src/block/server.rs	handle_transmission	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(join_err) => {
+failloud	glidefs/src/block/server.rs	handle_transmission	log_only	1	ok	-	visible: metric a response writer that panicked is counted by spawn_supervised (record_panic) and logged at ERROR; the connection is torn down by the cancel-on-drop guard
 failloud	glidefs/src/block/server.rs	request_reader_loop	let_discard	8	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/block/server.rs	request_reader_loop	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
+failloud	glidefs/src/block/server.rs	request_reader_loop	log_only	1	ok	-	visible: error a read failure sends Shutdown to the writer and returns NBDError::Io to handle_transmission, which ends the connection and logs it; the client sees a closed socket
 failloud	glidefs/src/block/server.rs	response_writer	let_discard	1	ok	-	visible: metric the flush before the drain fails only when the client socket is gone; the drain that follows runs regardless and its failure is counted (record_drain_error)
 failloud	glidefs/src/block/server.rs	response_writer	log_only	1	ok	-	visible: metric a failed drain on disconnect is counted by router.record_drain_error before the warn
 failloud	glidefs/src/block/server.rs	run_mutating_request	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/server.rs	run_request	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/block/server.rs	spawn_client_handler	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = handle_client_stream(stream, router, client_shutdown).
+failloud	glidefs/src/block/server.rs	spawn_client_handler	log_only	1	ok	-	visible: error a client whose handler failed is logged at ERROR with its name and its connection is closed (the client sees a disconnect); a panic is counted by spawn_supervised
 failloud	glidefs/src/block/server.rs	start	let_discard	1	ok	-	visible: error a socket file that cannot be removed makes the UnixListener::bind that follows fail with `Failed to bind NBD Unix socket at <path>`, returned from start
 failloud	glidefs/src/block/ublk/device.rs	drain_queues	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/ublk/device.rs	run_mutating	log_only	1	ok	-	visible: metric a panic in a mutating handler is counted (task::record_panic), logged ERROR, marks the handler degraded and the op returns -EIO to the guest
 failloud	glidefs/src/block/ublk/device.rs	run_zero_copy	let_discard	3	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/ublk/device.rs	sync_owed	is_ok_bool	1	ok	-	visible: error a failed or panicked sync passes ok=false to done, and the worker acknowledges every owed FUA write with the error (durability::owed_ack): the guest sees EIO, never success
 failloud	glidefs/src/block/ublk/mod.rs	probe_quiesced_glidefs	ok_discard	1	ok	-	visible: error a control device that cannot be opened or read answers None, so add_device takes the register path, where UBLK_CMD_ADD_DEV fails with -EEXIST for a parked device and the error is returned
-failloud	glidefs/src/block/ublk/mod.rs	shutdown	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.pool.shutdown().await {
-failloud	glidefs/src/block/ublk/mod.rs	shutdown_with_kill_dev_legacy	let_discard	1	ok	-	visible: error dead code (`#[allow(dead_code)]`, no caller): the production shutdown keeps the map on purpose
 failloud	glidefs/src/block/ublk/numa.rs	numa_node_for_path	ok_discard	2	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
 failloud	glidefs/src/block/ublk/worker_pool.rs	drain_until_shutdown	let_discard	3	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/ublk/worker_pool.rs	handle_add_queue	let_discard	5	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/ublk/worker_pool.rs	handle_add_queue	log_only	1	ok	-	visible: error each failure is sent to the caller through `ready` (Err) and the queue is not added: the add_device that asked fails with the message
 failloud	glidefs/src/block/ublk/worker_pool.rs	run_worker_loop	let_discard	3	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/ublk/worker_pool.rs	shutdown	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/block/ublk/worker_pool.rs	shutdown	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(_) => tracing::warn!(
 failloud	glidefs/src/block/ublk/worker_pool.rs	worker_thread_main	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/ublk/zc_pool.rs	add_queue	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/wal.rs	read_pid_from_lockfile	ok_discard	1	ok	-	visible: error an unreadable lockfile reads as no owner and falls to the flock(LOCK_EX|LOCK_NB), the real exclusion: a live owner makes it return WouldBlock, and a failed PID write after it is returned (set_len/seek/write_all use ?)
@@ -161,10 +156,9 @@ failloud	glidefs/src/cli/gc.rs	settle_lease	log_only	1	ok	-	visible: error log p
 failloud	glidefs/src/cli/gc.rs	snapshot_manifest_state	log_only	1	ok	-	visible: metric GcStats.index_unreadable, the sweep counts every entry this returns Unknown for (warned with the key); Unknown is never swept
 failloud	glidefs/src/cli/server.rs	reply_ctl	is_ok_bool	1	ok	-	channel send: a closed receiver means the requester gave up; nobody to tell
 failloud	glidefs/src/cli/server.rs	reply_ctl	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	is_ok_bool	2	gap	UNREVIEWED	found by the gate, not yet read: if stream.read_exact(&mut req).await.is_err() {
-failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	let_discard	3	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(&socket_path);
-failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: std::fs::create_dir_all(parent).ok();
-failloud	glidefs/src/cli/server.rs	serve_with_router_inner	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = run_handoff_control_socket(p, ctrl_tx).await {
+failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	is_ok_bool	2	ok	-	visible: error a control client that hung up before its request was read runs no handoff (none was requested) and the CLI reads the closed connection as failure; one that hung up after its request was accepted leaves the handoff running with its outcome logged by the daemon
+failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	let_discard	3	ok	-	visible: error the stale socket file is removed before the bind that follows, which fails with `binding handoff control socket` if it could not be; the reply write and the `written` signal go to a client that may be gone, whose handoff outcome the daemon already logged
+failloud	glidefs/src/cli/server.rs	run_handoff_control_socket	ok_discard	1	ok	-	visible: error a parent directory that could not be created makes the UnixListener::bind that follows fail with `binding handoff control socket`, returned and counted (glidefs_handoff_ctl_socket_failures_total)
 failloud	glidefs/src/handoff/coordinator.rs	adopt_snapshot	log_only	1	ok	-	visible: error adopt_snapshot returns the failed export names and the caller refuses on them; each is logged with its error
 failloud	glidefs/src/handoff/fault.rs	pause#1	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::write(dir.join(format!("{point}.reached")), b"");
 failloud	glidefs/src/handoff/predecessor.rs	run_predecessor	let_discard	2	ok	-	visible: error a stale socket that cannot be removed makes bind_seqpacket fail (`failed to bind handoff socket`) and the handoff returns the error; the final cleanup removal leaves a file the next handoff removes the same way
@@ -178,10 +172,7 @@ failloud	glidefs/src/oci/boot_set.rs	rd_usize	ok_discard	1	ok	-	pure conversion 
 failloud	glidefs/src/oci/boot_set.rs	read_if_elf	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if entry.take(size - 4).read_to_end(&mut buf).is_err() {
 failloud	glidefs/src/oci/profile_runner.rs	profile_base	ok_discard	1	gap	UNREVIEWED	found by the gate, not yet read: Some(b) => RunSpec::from_json(&b).ok(),
 failloud	glidefs/src/oci/sandbox/caps_seccomp.rs	cap_last_cap	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
-failloud	glidefs/src/oci/sandbox/cgroup.rs	create	let_discard	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::create_dir_all(&parent);
-failloud	glidefs/src/oci/sandbox/cgroup.rs	drop	let_discard	1	ok	-	Drop of a process-local scratch dir or cgroup; a destructor cannot return the error and the next start re-creates it
-failloud	glidefs/src/oci/sandbox/cgroup.rs	kill_all	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
-failloud	glidefs/src/oci/sandbox/cgroup.rs	write_limit	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::write(dir.join(file), val.as_bytes()) {
+failloud	glidefs/src/oci/sandbox/cgroup.rs	create	let_discard	2	ok	-	visible: metric the parent directory and subtree delegation are best effort; when they are refused the leaf's own create_dir_all or the limit writes that depend on them fail, and each is counted and logged (fail_cgroup, glidefs_profile_cgroup_failures_total)
 failloud	glidefs/src/oci/sandbox/firecracker.rs	drop	let_discard	1	ok	-	Drop of a process-local scratch dir or cgroup; a destructor cannot return the error and the next start re-creates it
 failloud	glidefs/src/oci/sandbox/firecracker.rs	run	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::write(dst, &console_text);
 failloud	glidefs/src/oci/sandbox/namespaces.rs	drop	let_discard	1	ok	-	Drop of a process-local scratch dir or cgroup; a destructor cannot return the error and the next start re-creates it
@@ -207,3 +198,7 @@ effect	glidefs/src/block/pack_index_cache.rs	open_with_sizes	fs_remove	1	gap	UNR
 effect	glidefs/src/cli/gc.rs	reconcile_chunk_packs	store_delete	2	gap	GFSB-1	the dead-marker delete is the marker_reclaimable kernel's verdict, a failure is counted (markers_undeleted); the pack delete runs only on gc_liveness::delete_decision == Delete after own claim (claim_pack), marker listing and a second scan; a failure leaves the pack for the next pass
 failloud	glidefs/src/block/api.rs	unwind_unsaved	log_only	1	ok	-	visible: metric glidefs_unsaved_unwind_failures_total; logged at error, the intent stays and the sweep finishes the unwind (glidefs_unsaved_unwind_pending)
 failloud	glidefs/src/block/content_store.rs	put_claim	log_only	2	ok	-	visible: error the unreadable body is logged at error and is a ClaimPut::StandingUnread, which claim_fate refuses: the caller counts claims_failed and token_collisions and logs at error, and the claim is left
+
+failloud	glidefs/src/block/ublk/worker_pool.rs	shutdown	log_only	1	ok	-	visible: error a worker that exits without acknowledging either panicked (its thread join below is counted by task::record_panic and fails the shutdown, shutdown_result) or left on a closed channel, which is a normal stop
+failloud	glidefs/src/cli/server.rs	serve_with_router_inner	log_only	1	ok	-	visible: error a join that was cancelled during shutdown is the expected end of a task the shutdown stopped; a task that panicked is counted and logged at ERROR (fail_server_task)
+failloud	glidefs/src/block/nbd/mod.rs	crash_disconnect	log_only	1	ok	-	visible: error a disconnect that finds the device already gone is the wanted end state (disconnect_means_gone) and is logged; every other netlink failure is returned to the caller by the arm above it

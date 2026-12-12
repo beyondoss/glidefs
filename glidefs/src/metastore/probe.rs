@@ -93,8 +93,17 @@ async fn checks(store: &dyn MetaStore, dir: &str, key: &str) -> Result<(), Probe
 
     // C1: a create on an absent key lands, a second is refused and changes nothing
     let r = store.create(key, v1.clone()).await?;
-    let Created::Created(e1) = r else { return expect(false, Clause::CreateOnly, "create on an absent key", &r) };
+    let Created::Created(e1) = r else {
+        // a racing conditional write on a key nobody else uses: the store was busy, not wrong
+        if r == Created::Conflict {
+            return Err(ProbeError::Unreachable("create answered Conflict".into()));
+        }
+        return expect(false, Clause::CreateOnly, "create on an absent key", &r);
+    };
     let r = store.create(key, Bytes::from_static(b"probe-x")).await?;
+    if r == Created::Conflict {
+        return Err(ProbeError::Unreachable("create answered Conflict".into()));
+    }
     expect(r == Created::AlreadyExists, Clause::CreateOnly, "create on a present key", &r)?;
 
     // C4, C5: the read answers the create, not the refused create
