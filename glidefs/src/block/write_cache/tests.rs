@@ -5826,7 +5826,9 @@ async fn a_slot_lost_with_an_unreadable_stored_manifest_fences_and_commits_nothi
     let _ = head;
     let before = h.stored_head().await.head().ver;
     h.cache.write(4096, b"mine").unwrap();
+    let unreadable_before = crate::block::content_store::slot_lost_unreadable();
     assert!(matches!(h.try_flush().await, Err(CacheError::SlotLostUnreadable(_))));
+    assert!(crate::block::content_store::slot_lost_unreadable() > unreadable_before, "the unreadable manifest is counted");
     assert!(h.cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire), "the writer is fenced");
     assert_eq!(h.stored_head().await.head().ver, before, "nothing was committed on the old manifest");
     assert_eq!(h.read(4096, 4).await.as_ref(), b"mine", "the write is still on the SSD");
@@ -5880,4 +5882,13 @@ async fn a_base_writing_cache_stores_chunks_packs() {
     let key = packs[0].key("test-bucket", 0);
     assert_eq!(key, format!("test-bucket/chunks/0000/{id:016x}.pack"));
     assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
+}
+
+/// A slot-lost failure is never retried in place by the publish loop, whichever arm would otherwise catch it.
+#[test]
+fn a_slot_lost_publish_error_never_retries_in_place() {
+    use super::flush::publish_error_retries_in_place as retries;
+    assert!(!retries(&CacheError::SlotLost { restage: vec![1] }));
+    assert!(!retries(&CacheError::SlotLostUnreadable("x".into())));
+    assert!(retries(&CacheError::NoPackSlot));
 }

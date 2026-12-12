@@ -589,6 +589,19 @@ pub struct ContentStore {
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
 static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Writers fenced because a `SlotLost` stored manifest could not be read (process-wide, `glidefs_slot_lost_unreadable_total`).
+static SLOT_LOST_UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count one unreadable slot-lost manifest.
+pub(crate) fn count_slot_lost_unreadable() {
+    SLOT_LOST_UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Total unreadable slot-lost manifests since start.
+pub fn slot_lost_unreadable() -> u64 {
+    SLOT_LOST_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Total failed take-back DELETEs since start.
 pub fn take_backs_failed() -> u64 {
     TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)

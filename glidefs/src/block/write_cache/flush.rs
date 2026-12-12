@@ -672,6 +672,7 @@ impl WriteCache<Active> {
             Ok(vm) => vm,
             Err(e) => {
                 self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                crate::block::content_store::count_slot_lost_unreadable();
                 tracing::error!(export = %self.inner.export_name, error = %e, "SlotLost: the stored head's manifest is unreadable; the writer is fenced");
                 return CacheError::SlotLostUnreadable(e.to_string());
             }
@@ -2162,10 +2163,9 @@ impl WriteCache<Active> {
                     // flush_dirty_inner re-dirties the SYNCING blocks via flushing-file recovery. `SlotLost` never retries in place either: the
                     // manifest was rebuilt from the stored head, so a second commit here would land a manifest that does not name this pass's
                     // blocks and the eviction below would drop them from the SSD; the pass fails and the next one uploads them at the new slot.
+                    Err(e) if !publish_error_retries_in_place(&e) => return Err(e),
                     Err(
                         e @ (CacheError::Fenced { .. }
-                        | CacheError::SlotLost { .. }
-                        | CacheError::SlotLostUnreadable(_)
                         | CacheError::ContentStore(
                             crate::block::content_store::ContentStoreError::PreconditionFailed(_)
                             | crate::block::content_store::ContentStoreError::ManifestGone(_)
@@ -2682,3 +2682,9 @@ impl WriteCache<Active> {
     }
 }
 
+
+/// Whether a failed manifest publish may be retried in place. A `SlotLost` rebuilt the manifest from the stored head, so a second
+/// commit would land a manifest that does not name this pass's blocks: it never retries here, whatever arm follows.
+pub(super) fn publish_error_retries_in_place(e: &CacheError) -> bool {
+    !matches!(e, CacheError::SlotLost { .. } | CacheError::SlotLostUnreadable(_))
+}
