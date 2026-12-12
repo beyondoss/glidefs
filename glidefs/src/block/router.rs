@@ -876,7 +876,7 @@ fn validate_owner_name(name: &str) -> Result<(), RouterError> {
 }
 
 /// A volume, base or tag name: `key_grammar::vol_name_admitted` (the charset, and no family's first segment: `h`, `p`, `s`, `manifests`, ...).
-fn validate_export_name(name: &str) -> Result<(), RouterError> {
+pub(crate) fn validate_export_name(name: &str) -> Result<(), RouterError> {
     if glidefs_kernels::key_grammar::vol_name_admitted(name.as_bytes()) {
         Ok(())
     } else {

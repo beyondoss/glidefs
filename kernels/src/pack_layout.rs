@@ -6,11 +6,9 @@
 //!   blocks, so a layout change can never name a key an older layout already wrote. (The id is a truncated hash of those bytes: the theorem is
 //!   that the inputs never coincide, not a statement about the hash.)
 //! * One layout (s3.3): [`header`], [`entry`] and [`trailer`] are the only code that writes a pack's non-block bytes, and each `ensures` its
-//!   bytes equal the spec. A pack is the pieces `[header, block data in index order.., entry bytes in index order.., trailer]` ([`plan`]).
-//!   [`thm_the_small_and_multipart_images_are_one_image`]: the small path appends the plan's pieces into one buffer; the multipart path writes
-//!   them in order to an upload whose parts cut that stream anywhere (a part is a run of consecutive pieces' bytes, [`cat`]); every cut gives
-//!   the same bytes as the one buffer. What stays outside the proof is the loop that hands the pieces to the kernel in index order (production code,
-//!   pinned byte for byte by `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object`).
+//!   bytes equal the spec. Both upload paths call them, so the small and the multipart path cannot lay out a header, entry or trailer differently.
+//!   There is no lemma about the paths' composition: the order in which pieces reach each path (production loops) is carried by the mutant and
+//!   by `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object` (byte for byte, every block count and part size).
 //!
 //! Mutations (each must go red in Verus and in the named production test):
 //! * `mut_cid_no_domain`: the domain ignores the version; Verus red on `thm_cids_of_different_format_versions_never_collide`;
@@ -145,53 +143,6 @@ pub fn trailer(block_count: u16) -> (t: [u8; 8])
 {
     let reserved: u8 = if cfg!(feature = "mut_pack_trailer_diverges") { 1 } else { 0 };
     [(block_count % 256) as u8, (block_count / 256) as u8, reserved, reserved, 0x47, 0x4C, 0x49, 0x58]
-}
-
-/// The pieces of a pack, in the order every path writes them: the header, each block's data, each index entry, the trailer.
-pub open spec fn plan(block_count: u16, chunk_size: u32, data: Seq<Seq<u8>>, entries: Seq<Seq<u8>>) -> Seq<Seq<u8>> {
-    seq![header_spec(block_count, chunk_size)] + data + entries + seq![trailer_spec(block_count)]
-}
-
-/// The bytes of a run of consecutive pieces.
-pub open spec fn cat(parts: Seq<Seq<u8>>) -> Seq<u8>
-    decreases parts.len(),
-{
-    if parts.len() == 0 {
-        Seq::empty()
-    } else {
-        cat(parts.drop_last()) + parts.last()
-    }
-}
-
-pub proof fn lemma_cat_append(a: Seq<Seq<u8>>, b: Seq<Seq<u8>>)
-    ensures
-        cat(a + b) == cat(a) + cat(b),
-    decreases b.len(),
-{
-    if b.len() == 0 {
-        assert(a + b =~= a);
-        assert(cat(a) + cat(b) =~= cat(a));
-    } else {
-        let init = b.drop_last();
-        assert((a + b).drop_last() =~= a + init);
-        assert((a + b).last() == b.last());
-        lemma_cat_append(a, init);
-        assert(cat(a + b) =~= cat(a + init) + b.last());
-        assert(cat(b) == cat(init) + b.last());
-        assert(cat(a) + cat(b) =~= cat(a) + cat(init) + b.last());
-    }
-}
-
-/// The small path's image is one buffer holding the plan's pieces in order. The multipart path's object is the plan's stream cut into
-/// parts anywhere: whatever the cut between its first `k` pieces and the rest, the parts rejoin to the one buffer's bytes.
-pub proof fn thm_the_small_and_multipart_images_are_one_image(plan: Seq<Seq<u8>>, k: int)
-    requires
-        0 <= k <= plan.len(),
-    ensures
-        cat(plan) == cat(plan.take(k)) + cat(plan.skip(k)),
-{
-    assert(plan =~= plan.take(k) + plan.skip(k));
-    lemma_cat_append(plan.take(k), plan.skip(k));
 }
 
 } // verus!
