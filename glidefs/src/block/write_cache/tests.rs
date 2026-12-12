@@ -5725,3 +5725,20 @@ async fn a_flush_whose_token_is_not_the_heads_uploads_nothing() {
     let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
     assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
 }
+
+/// A cache that writes a base image (bless, OCI import) names its packs `chunks/{idx:04}/{id:016x}.pack`, never `p/` (layout v5.1 s1), and
+/// they are stored there.
+#[tokio::test]
+async fn a_base_writing_cache_stores_chunks_packs() {
+    use crate::block::pack_ref::PackRef;
+    let h = V2Harness::new().await;
+    h.cache.write_base_packs();
+    h.cache.write(0, b"base block").unwrap();
+    h.flush().await;
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 1);
+    let PackRef::Chunk(id) = packs[0] else { panic!("a base's pack is a chunks/ ref: {}", packs[0]) };
+    let key = packs[0].key("test-bucket", 0);
+    assert_eq!(key, format!("test-bucket/chunks/0000/{id:016x}.pack"));
+    assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
+}
