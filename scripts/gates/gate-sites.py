@@ -15,6 +15,7 @@ behind an old listing. The row's status:
         now guarded or gone is STALE).
   ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
         is ALLOW-GREW unless it was a gap there: guard the site); a new failloud/bound `ok` row (or a gap flipped to ok) must carry why = `visible: metric|error ...`, the outcome a reviewer sees.
+log_only (failloud) covers every Err arm shape: Err(e), Err(_), Err(P::V(..)), Err(e @ P { .. }), Err(A(x) | B(y)), `Err(e) if guard`, and `if let Err(<pattern>) = ..`; the arm's match scrutinee is found by walking back to its block, not by a text window.
 Limits (documented, not hidden; the reviewer reads the fn): the key is a COUNT of calls per fn, so it cannot see an argument: swapping what a
 `delete(..)` deletes, in a fn that keeps the same kind and count, keeps its row and its verdict (test-gate-sites.sh "key limit"). GUARDED is a
 text check: release_marker (content_store.rs) counts as guarded because it names a kernel and a `.lock(`, though that lock guards the owed list,
@@ -81,6 +82,37 @@ def drop_tests(t):  # blank `#[cfg(test)] mod x { .. }`, #[test] and #[tokio::te
             e = span(t, m.end()); t = t[:m.start()] + "\n" * t[m.start():e].count("\n") + t[e:]
     return t
 FNRE = re.compile(r"\bfn\s+([A-Za-z_0-9]+)[^{;]*\{")
+class _M:  # a match-like record for one Err arm: start, end (after `=>` / `{`), group(1) = the `if let` scrutinee or None, group(2) = `{` or None
+    def __init__(s, a, b, g1, g2): s.a, s.b, s.g = a, b, (g1, g2)
+    def start(s): return s.a
+    def end(s): return s.b
+    def group(s, i): return s.g[i - 1]
+ERRHEAD = re.compile(r"\bErr\(")
+ARMTAIL = re.compile(r"(?:\s+if\s[^{;]*?)?\s*=>\s*(\{)?")
+IFLET = re.compile(r"\bif\s+let\s+(?:\w+\s*@\s*)?$")
+SCRUT = re.compile(r"\s*=\s*([^{;]*?)\{")
+def err_arms(t):  # every `Err(<any pattern>) [if guard] =>` arm and `if let Err(<any pattern>) = x {`: Err(e), Err(_), Err(Path::V(..)), Err(e @ P { .. }), Err(A(x) | B(y))
+    for m in ERRHEAD.finditer(t):
+        j, d = m.end(), 1
+        while j < len(t) and d: d += (t[j] == "(") - (t[j] == ")"); j += 1
+        if d: continue
+        if IFLET.search(t[max(0, m.start() - 24):m.start()]):
+            r = SCRUT.match(t, j)
+            if r: yield _M(m.start(), r.end(), r.group(1), None)
+            continue
+        r = ARMTAIL.match(t, j)
+        if r: yield _M(m.start(), r.end(), None, r.group(1))
+def match_scrutinee(t, i):  # the `match <scrutinee>` whose block holds the arm at i: walk back to the block's unmatched `{` (a long arm list is not a window)
+    d, j = 0, i
+    while j > 0 and i - j < 20000:
+        j -= 1
+        if t[j] == "}": d += 1
+        elif t[j] == "{":
+            if d == 0: break
+            d -= 1
+    else: return None
+    head = t[max(0, j - 600):j]; k = head.rfind("match ")
+    return head[k:] if k >= 0 and not re.search(r"[;{}]", head[k:]) else None
 def scan(read, files, MODS):
     KERNEL = kernel_re(MODS)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
@@ -104,13 +136,13 @@ def scan(read, files, MODS):
                     if not cand: continue
                     s, e, fname = min(cand, key=lambda x: x[1] - x[0])
                     hits[(fam, fname, kind, s, e)].append((t.count("\n", 0, anchor) + 1, m.group(0)))
-        for m in re.finditer(r"\bif\s+let\s+Err\(\s*\w+\s*\)\s*=\s*([^{;]*?)\{|\bErr\(\s*\w+\s*\)\s*=>\s*(\{)?", t):
+        for m in err_arms(t):
             if m.group(1) is not None:
                 if not re.search(VERB, m.group(1)): continue
                 body = t[m.end():span(t, m.end())]
             else:
-                pre = t[max(0, m.start() - 500):m.start()]; k = pre.rfind("match ")
-                if k < 0 or not re.search(VERB, pre[k:]): continue
+                scrut = match_scrutinee(t, m.start())
+                if scrut is None or not re.search(VERB, scrut): continue
                 if m.group(2): body = t[m.end():span(t, m.end())]
                 else:
                     j = m.end(); d = 0
