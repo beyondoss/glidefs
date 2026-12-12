@@ -2402,7 +2402,7 @@ impl ContentStore {
 
     /// Before a manifest publish (the head may drop a pack): move the epoch if a landed root is not covered, and publish nothing if it cannot
     /// (`gc_hop::publish_fence`). The bump follows every root that owed it, so it covers them.
-    async fn fence_before_publish(&self) -> Result<(), ContentStoreError> {
+    pub(crate) async fn fence_before_publish(&self) -> Result<(), ContentStoreError> {
         use glidefs_kernels::gc_hop::{Fence, publish_fence};
         let owed = self.is_unfenced();
         match publish_fence(owed, None) {

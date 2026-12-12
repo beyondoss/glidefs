@@ -615,6 +615,8 @@ impl WriteCache<Active> {
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
         // stay (`ContentStore::begin_publish`, theorem G).
+        // A head whose landed root the copy epoch does not cover moves the epoch first and publishes nothing if it cannot (`gc_hop::publish_fence`).
+        content_store.fence_before_publish().await.map_err(CacheError::ContentStore)?;
         let ticket = content_store.begin_publish();
         let (bytes, epoch, named, refs) = {
             let vm = volume_manifest.read();
