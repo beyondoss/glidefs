@@ -18,6 +18,7 @@ pub mod durability;
 pub mod export_lifecycle;
 pub mod fence_kernel;
 pub mod flush_kernel;
+pub mod key_grammar;
 pub mod manifest_cover;
 pub mod manifest_decode;
 pub mod manifest_publish;

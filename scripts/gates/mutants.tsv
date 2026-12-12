@@ -34,6 +34,7 @@ mut_c2_today	claimed	kernels	GATES-1
 mut_cache_serves_unchecked	-	kernels	-
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_own_landed_refused	y	kernels	-
+mut_classify_ignores_suffix	y	kernels	-
 mut_clears_stale_claim	-	kernels	-
 mut_closed_marker_removed_early	y	glidefs:test_a_closed_marker_is_removed_only_when_older_than_the_request_bound	-
 mut_closed_tag_still_cuts	y	glidefs:test_a_closed_owner_refuses_a_late_cut	-
@@ -128,6 +129,7 @@ mut_h_opens_before_revive	-	kernels	-
 mut_h_partial_revival_ok	-	kernels	-
 mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
+mut_inc_tomb_parses_as_snapshot	y	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
 mut_index_skips_listed	claimed	kernels	GATES-1
 mut_keep_omits_clock_skew	y	kernels	-
@@ -155,6 +157,8 @@ mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	kernels	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
+mut_nonce_dropped_from_key	y	kernels	-
+mut_purge_deletes_snapshot_object	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-

@@ -527,6 +527,19 @@ mut_zc5_clean_wait_ignores_deadline = []
 # The wait on a CLEAN block proceeds past it at the deadline: Verus red on `backfill_kernel::clean_wait`.
 mut_zc6_clean_wait_proceeds_at_deadline = []
 
+# `key_grammar` (K2): a purge deletes a snapshot object (the gate admits `s/{h}/{vol}/{inc}/{seq}`): Verus red on `key_grammar::purge_allowed`;
+# `kernels/tests/key_grammar.rs`.
+mut_purge_deletes_snapshot_object = []
+# `key_grammar` (K2): the parser ignores a key's suffix (`.tomb` reads as a snapshot): Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_classify_ignores_suffix = []
+# `key_grammar` (K2): the incarnation is dropped from a parsed key (two incarnations' keys read alike): Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_nonce_dropped_from_key = []
+# `key_grammar` (K2): the incarnation tomb `s/{h}/{vol}/{inc}.purged` reads as a snapshot: Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_inc_tomb_parses_as_snapshot = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

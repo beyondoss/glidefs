@@ -2327,7 +2327,7 @@ mod tests {
         }
     }
 
-    /// A purge deletes no pack (`glidefs_kernels::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`): the keys `ContentStore` writes a pack
+    /// A purge deletes no pack (`glidefs_kernels::key_grammar::thm_the_legacy_purge_keys_are_not_refused`): the keys `ContentStore` writes a pack
     /// under are the keys the gate refuses, and purging a disk leaves its pool's packs in the store.
     #[tokio::test]
     async fn a_purge_leaves_every_pack_in_the_store() {
