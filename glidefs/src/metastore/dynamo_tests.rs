@@ -34,6 +34,9 @@ impl MetaStore for NoS3 {
     fn backend(&self) -> &'static str {
         "none"
     }
+    fn max_value_bytes(&self) -> usize {
+        unreachable!("the S3 sentinel")
+    }
 }
 
 fn store(api: Arc<MemDdb>) -> DdbMetaStore {

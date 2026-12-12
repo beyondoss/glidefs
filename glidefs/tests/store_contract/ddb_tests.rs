@@ -61,7 +61,7 @@ async fn the_limit_is_the_items_and_a_value_over_it_is_refused() {
     let api = Arc::new(MemDdb::clean(4));
     let st = store(api);
     let max = st.max_value_bytes();
-    assert!(max > glidefs::metastore::MAX_VALUE_BYTES && max < 400 * 1024);
+    assert!(max > 256 * 1024 && max < 400 * 1024);
     assert!(matches!(st.create("h/a", Bytes::from(vec![7u8; 400 * 1024])).await, Err(Failure::Refused(_))));
     assert!(st.create("h/b", Bytes::from(vec![7u8; max - 64])).await.is_ok());
 }
