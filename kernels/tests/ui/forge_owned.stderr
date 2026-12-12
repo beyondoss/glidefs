@@ -1,0 +1,5 @@
+error[E0451]: field `head` of struct `glidefs_kernels::head_kernel::Owned` is private
+ --> tests/ui/forge_owned.rs:5:13
+  |
+5 |     Owned { head: h }
+  |             ^^^^ private field
