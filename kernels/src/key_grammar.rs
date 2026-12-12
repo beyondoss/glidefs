@@ -2669,7 +2669,7 @@ pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
     true
 }
 
-#[cfg(not(feature = "mut_purge_deletes_snapshot_object"))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest")))]
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
@@ -2679,12 +2679,23 @@ fn is_refused_fam(f: Fam) -> (r: bool)
     }
 }
 
-#[cfg(feature = "mut_purge_deletes_snapshot_object")]
+#[cfg(all(feature = "mut_purge_deletes_snapshot_object", not(feature = "mut_purge_refuses_manifest")))]
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
     match f {
         Fam::Pack | Fam::Spill | Fam::Chunk => true,
+        _ => false,
+    }
+}
+
+/// Mutation `mut_purge_refuses_manifest`: the gate refuses a manifest too, a family a purge deletes.
+#[cfg(feature = "mut_purge_refuses_manifest")]
+fn is_refused_fam(f: Fam) -> (r: bool)
+    ensures r == purge_refused(f),
+{
+    match f {
+        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb | Fam::Manifest => true,
         _ => false,
     }
 }
@@ -2703,7 +2714,10 @@ fn purge_allowed_impl(db: &[u8], key: &[u8]) -> (r: bool)
                 assert(key@.subrange(db@.len() as int, db@.len() as int + 9) =~= lit_exports());
             }
         }
+        #[cfg(not(feature = "mut_purge_refuses_d_keys"))]
         return true;
+        #[cfg(feature = "mut_purge_refuses_d_keys")]
+        return false;
     }
     let start = db.len() + 9;
     let i = seg_end(key, start);
@@ -2879,9 +2893,17 @@ pub open spec fn name_chunks() -> Seq<u8> {
 
 /// A name that is the first segment of some family's key (s1: "h", "m", "p", "s", "so", "manifests", "index", "chunks", "gc.pass",
 /// "gc.lease", "store.pair", and the `D` side's "ix").
+#[cfg(not(feature = "mut_family_name_forgets_ix"))]
 pub open spec fn family_name(s: Seq<u8>) -> bool {
     s =~= lit_h() || s =~= lit_m() || s =~= lit_p() || s =~= lit_s() || s =~= lit_so() || s =~= name_manifests() || s =~= lit_index()
         || s =~= name_chunks() || s =~= lit_gc_pass() || s =~= lit_gc_lease() || s =~= lit_store_pair() || s =~= lit_ix()
+}
+
+/// Mutation `mut_family_name_forgets_ix`: `ix` (the `D` side's index tree) is a free volume name.
+#[cfg(feature = "mut_family_name_forgets_ix")]
+pub open spec fn family_name(s: Seq<u8>) -> bool {
+    s =~= lit_h() || s =~= lit_m() || s =~= lit_p() || s =~= lit_s() || s =~= lit_so() || s =~= name_manifests() || s =~= lit_index()
+        || s =~= name_chunks() || s =~= lit_gc_pass() || s =~= lit_gc_lease() || s =~= lit_store_pair()
 }
 
 /// A volume name: `manifest_names`' rules (the character set, no sidecar or scratch shape) and no family's name.
