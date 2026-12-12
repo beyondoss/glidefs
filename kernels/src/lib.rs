@@ -26,7 +26,11 @@ pub mod multipart_abort;
 pub mod marker_release;
 pub mod pack_index;
 pub mod copy_verdict;
+<<<<<<< HEAD
 pub mod create_kernel;
+=======
+pub mod pack_put;
+>>>>>>> jared/copy-verdict
 pub mod gc_liveness;
 pub mod live_after;
 pub mod manifest_names;
