@@ -154,6 +154,9 @@ mut_marker_forgets_failed	-	kernels	-
 mut_marker_never_reclaimed	-	kernels	-
 mut_marker_released_unnamed	-	kernels	-
 mut_marker_retired_unconfirmed	-	kernels	-
+mut_metastore_deleted_is_exists	y	kernels	-
+mut_metastore_retries	-	glidefs:a_conditional_write_that_applied_then_answered_5xx_is_ambiguous	-
+mut_metastore_other_is_rejected	y	kernels	-
 mut_move_forgets_syncing	claimed	kernels	GATES-1
 mut_mp_abort_never_gives_up	-	kernels	-
 mut_mp_completing_not_aborted	-	kernels	-
@@ -205,6 +208,7 @@ mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
+mut_probe_skips_conditional_delete	y	glidefs:a_store_that_ignores_if_match_on_delete_is_refused	GATES-1
 mut_probe_unreachable_is_unsupported	claimed	kernels	GATES-1
 mut_promote_admits_stale	-	kernels	-
 mut_purge_admits_stale	claimed	kernels	GATES-1

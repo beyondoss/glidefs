@@ -29,6 +29,11 @@ pub struct Settings {
     /// `bless --profile`). Optional; absent = namespace backend with defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileConfig>,
+    /// The metadata store backend (`[metastore] backend = "s3"`). Absent: nothing uses the metadata store yet
+    /// (it is not wired into the data path), so no backend is built or probed. Present: the daemon builds it and refuses to start when its
+    /// startup probe finds a contract clause broken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metastore: Option<crate::metastore::MetaStoreConfig>,
 }
 
 impl Settings {
@@ -983,6 +988,7 @@ impl Settings {
             aws: Some(AwsConfig(aws_config)),
             azure: None,
             gcp: None,
+            metastore: None,
             profile: None,
         }
     }

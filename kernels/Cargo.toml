@@ -264,6 +264,12 @@ mut_snapshot_refuses_identical = []
 mut_s11_probe_create_only = []
 # A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
 mut_probe_unreachable_is_unsupported = []
+# A store with a conditional DELETE passes the startup probe without it being probed: Verus red on `store_probe::thm_a_pass_probed_the_conditional_delete`; glidefs `storage_compatibility::tests::a_store_that_ignores_if_match_on_delete_is_refused`.
+mut_probe_skips_conditional_delete = []
+# An answer that does not say whether a metadata-store call applied is read as "not applied": Verus red on `metastore_reply::thm_only_a_definite_answer_is_a_reply`; kernels test `an_unknown_failure_is_ambiguous`.
+mut_metastore_other_is_rejected = []
+# A create refused while its key reads back absent (S3 409 ConditionalRequestConflict) is reported as already existing: Verus red on `metastore_reply::thm_a_concurrent_delete_is_never_a_refusal`; kernels test `a_create_deleted_concurrently_is_not_already_exists`.
+mut_metastore_deleted_is_exists = []
 # Today's multipart upload ends: only a failed part aborts; a failed stream, a dropped future (cancel, panic) leaves the upload and its billed parts: Verus red on `multipart_abort::thm_an_ended_upload_is_completed_or_aborted`; glidefs `pack::tests::a_failed_stream_aborts_the_upload`, `a_cancelled_upload_is_aborted`.
 mut_mp_open_not_aborted = []
 # A failed `complete` leaves the upload (it may not have landed): same theorem; glidefs `pack::tests::a_failed_complete_aborts_the_upload`.
@@ -301,6 +307,7 @@ mut_purge_prefix_refuses_all = []
 # An identical retry of a published snapshot is refused as a conflict (the liveness partner): Verus red on `snapshot_put::thm_an_identical_retry_is_acknowledged`.
 # Today's startup probe: a rejected create-only write passes, the update condition is never probed: Verus red on `store_probe::thm_a_pass_saw_both_conditions_enforced`; glidefs `storage_compatibility::tests::a_store_that_ignores_if_match_is_refused`.
 # A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
+# A store with a conditional DELETE passes the startup probe without it being probed: Verus red on `store_probe::thm_a_pass_probed_the_conditional_delete`.
 # Today's purge: a failed listing, a failed delete and a refusal are lost and the purge reports done: Verus red on `purge_tally::thm_done_means_every_item_was_removed`.
 # A pass that met no failure is not done (the liveness partner): Verus red on `purge_tally::thm_a_clean_retry_completes`.
 # Origin's live count: `existing`'s live blocks plus the per-entry `now - was` against `existing` alone, cast to `u32`: Verus red on `live_after::live_after`; glidefs `pack_index_cache::tests::a_block_zeroed_twice_is_counted_once`.

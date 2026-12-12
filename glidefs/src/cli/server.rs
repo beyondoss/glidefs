@@ -76,6 +76,13 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         Some(settings.storage.request_timeout()),
     )?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    // S3's conditional DELETE (the sweeps rely on it); other providers have none.
+    let cond_delete = crate::parse_object_store::s3_conditional_delete(
+        &url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
 
     let db_path = path_from_url.to_string();
 
@@ -91,11 +98,30 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     // yet (see `wait_for_if_match_support`).
     crate::storage_compatibility::wait_for_if_match_support(
         &object_store,
+        cond_delete.as_ref().map(|c| c as &dyn crate::metastore::CondDelete),
         &db_path,
         std::time::Duration::from_secs(1),
         std::time::Duration::from_secs(30),
     )
     .await?;
+
+    // The configured metadata store must keep the contract before anything is built on it (not wired into the data path yet).
+    if let Some(cfg) = &settings.metastore {
+        let metastore = crate::metastore::open(
+            cfg,
+            &url.parse()?,
+            settings.cloud_provider_env_vars(),
+            Some(settings.storage.connect_timeout()),
+            Some(settings.storage.request_timeout()),
+        )?;
+        crate::metastore::probe::startup(
+            metastore.as_ref(),
+            ".glidefs_probe",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(30),
+        )
+        .await?;
+    }
 
     let nbd_config = settings
         .servers
