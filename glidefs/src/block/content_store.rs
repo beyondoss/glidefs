@@ -73,6 +73,11 @@ pub enum ContentStoreError {
     #[error("snapshot {0} is already published with other bytes")]
     SnapshotConflict(String),
 
+    /// A conditional PUT of a small JSON object was refused and the key then read absent: a concurrent DELETE won (S3 answers a create-only PUT
+    /// with a 409 in that case). Nothing was written and the key was not re-created.
+    #[error("{0} was deleted while it was being written: nothing written, not re-created")]
+    DeletedDuringPut(String),
+
     #[error("purge incomplete: {0}")]
     PurgeIncomplete(&'static str),
 }
@@ -288,15 +293,25 @@ pub enum ForkSource<'a> {
     Snapshot(&'a str, u64),
 }
 
-/// The fork's verdict after its child manifest is PUT: `Commit` only when the source is still found at the version the fork read
-/// (`glidefs_kernels::gc_liveness::fork_verdict`). A source with no ETag on either side never matches: the fork fails closed.
+/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
+/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
+/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed.
+pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> glidefs_kernels::copy_verdict::SourceRead {
+    use glidefs_kernels::copy_verdict::{Head, SObs, SourceRead, sameness};
+    let s = match now {
+        None => SObs::Absent,
+        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
+    };
+    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
+}
+
+/// The recheck of a fork of a manifest (a base or a volume): `copy_verdict::copy_verdict` over [`fork_source_read`].
 pub fn fork_source_verdict(
     read_version: Option<&str>,
     now: &Option<Option<String>>,
-) -> glidefs_kernels::gc_liveness::ForkVerdict {
-    let found = now.is_some();
-    let same = matches!((read_version, now), (Some(read), Some(Some(head))) if read == head.as_str());
-    glidefs_kernels::gc_liveness::fork_verdict(found, same)
+) -> glidefs_kernels::copy_verdict::Verdict {
+    use glidefs_kernels::copy_verdict::{Phase, Via, copy_verdict};
+    copy_verdict(Via::Snapshot, Phase::Recheck, fork_source_read(read_version, now))
 }
 
 /// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
@@ -322,13 +337,15 @@ pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
 
 /// PUT a small JSON object of the store (an export definition, an image or snapshot index entry) create-or-If-Match: HEAD the key, then
 /// `manifest_publish::publish_mode` picks create-only (absent), `If-Match` (at an ETag) or a refusal (no ETag to name). A writer that raced
-/// this one makes the PUT fail with [`ContentStoreError::PreconditionFailed`]; nothing it wrote is replaced unread.
+/// this one makes the PUT fail with [`ContentStoreError::PreconditionFailed`]; nothing it wrote is replaced unread. A refusal whose re-read
+/// finds exactly the bytes sent is the caller's own landed write (the client re-sent after a 5xx): `Ok`; a refusal over a key that reads absent is a
+/// concurrent delete ([`ContentStoreError::DeletedDuringPut`]); a 5xx that may have landed is read back too (`manifest_publish::json_fate`).
 pub async fn put_json_guarded(
     store: &dyn ObjectStore,
     path: &ObjectPath,
     json: Vec<u8>,
 ) -> Result<(), ContentStoreError> {
-    use glidefs_kernels::manifest_publish::{Mode, publish_mode};
+    use glidefs_kernels::manifest_publish::{JsonFate, Mode, PutErr, json_fate, publish_mode, reread_after};
     let seen = match store.head(path).await {
         Ok(meta) => ManifestSeen::read(true, meta.e_tag),
         Err(object_store::Error::NotFound { .. }) => ManifestSeen::Absent,
@@ -340,8 +357,46 @@ pub async fn put_json_guarded(
         Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion { e_tag: seen.etag().map(str::to_string), version: None })),
         Mode::Overwrite => PutOptions::default(),
     };
-    store.put_opts(path, PutPayload::from(json), opts).await?;
-    Ok(())
+    let json = bytes::Bytes::from(json);
+    let e = match store.put_opts(path, PutPayload::from(json.clone()), opts).await {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    // The client re-sends a PUT after a 5xx; when the first attempt had landed the re-send meets its own write (`AlreadyExists` for a
+    // create-only PUT, `Precondition` for an If-Match one), and a 5xx that outlasts the retries may have landed too. The kernel decides
+    // which errors are read back (`reread_after`) and, from the key's bytes, what the failure means (`json_fate`).
+    let kind = match &e {
+        object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. } => PutErr::Refused,
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. }
+        | object_store::Error::NotSupported { .. }
+        | object_store::Error::InvalidPath { .. } => PutErr::Definite,
+        _ => PutErr::Ambiguous,
+    };
+    let stored = if reread_after(kind) {
+        match store.get(path).await {
+            Ok(got) => Some(got.bytes().await?),
+            Err(object_store::Error::NotFound { .. }) => None,
+            // The key cannot be read: whether the PUT landed is unknown, so the original failure stands (and says so).
+            Err(reread) => {
+                tracing::warn!(path = %path, error = %e, %reread, "JSON PUT failed and the re-read failed: whether it landed is unknown");
+                return Err(e.into());
+            }
+        }
+    } else {
+        None
+    };
+    match json_fate(kind, stored.as_deref(), &json) {
+        JsonFate::Done => {
+            tracing::warn!(path = %path, error = %e, "JSON PUT was refused or errored but landed; adopted");
+            Ok(())
+        }
+        JsonFate::Conflict => Err(e.into()),
+        // S3 answers a create-only PUT with a 409 when a concurrent DELETE succeeded first, and a refused key that reads absent was deleted
+        // after the refusal: nothing is written and the key is not re-created (a purge's delete is not undone by a late save).
+        JsonFate::Deleted => Err(ContentStoreError::DeletedDuringPut(path.to_string())),
+        JsonFate::Failed => Err(e.into()),
+    }
 }
 
 /// PUT a small JSON object of the store that the caller read as absent: create-only, no HEAD first (`publish_mode(Absent)` is create-only, the
@@ -2232,6 +2287,54 @@ impl ContentStore {
         }
     }
 
+    /// A bless scratch cache's end: delete its manifest and, as `gc_liveness::scratch_end_releases` decides for its holder kind, every marker
+    /// this store still holds for it (pending after its last publish, or owed after a failed delete). The scratch never publishes again and
+    /// its token is nobody's to supersede, so a marker left would block its pack for ever. Both steps always run; a failure of either is
+    /// returned (a marker that would not delete stays held and is counted: `failloud::Leak::PendingMarker`).
+    pub async fn end_scratch(&self, db: &str, device_name: &str) -> Result<(), ContentStoreError> {
+        // The kernel decides from the holder kind first; the release then takes what the store holds under its own lock.
+        let releases = glidefs_kernels::gc_liveness::scratch_end_releases(glidefs_kernels::gc_liveness::holder_of(device_name.as_bytes()));
+        // `delete_manifest` is fenced by `purge_gate`; the markers released are the ones this store put itself.
+        let held = self.pending_markers.lock().len() + self.stranded_markers.lock().len();
+        tracing::debug!(device_name, held, releases, "scratch end");
+        let manifest = self.delete_manifest(db, device_name).await;
+        let markers = if releases { self.release_held_markers().await } else { Ok(()) };
+        manifest.and(markers)
+    }
+
+    /// Delete every marker this store holds (pending or owed). A delete the store did not confirm is the kernel's `marker_fate` (`Owed`): the
+    /// marker stays held under its lock, is counted, and the error is returned.
+    async fn release_held_markers(&self) -> Result<(), ContentStoreError> {
+        use glidefs_kernels::object_owner::{MarkerDelete, MarkerFate, marker_fate};
+        let pending = std::mem::take(&mut *self.pending_markers.lock());
+        let owed = std::mem::take(&mut *self.stranded_markers.lock());
+        OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut first_err = None;
+        let held = pending.into_iter().map(|(k, c, p)| (k, Some((c, p)))).chain(owed.into_iter().map(|k| (k, None)));
+        for (key, pending) in held {
+            let (deleted, err) = match self.object_store.delete(&key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => (MarkerDelete::Gone, None),
+                Err(e) => (MarkerDelete::Failed, Some(e)),
+            };
+            if marker_fate(deleted) == MarkerFate::Owed {
+                if let Some(e) = &err {
+                    crate::failloud::record(crate::failloud::Leak::PendingMarker, &self.base_path, e);
+                }
+                match pending {
+                    Some((c, p)) => self.pending_markers.lock().push((key, c, p)),
+                    None => {
+                        self.stranded_markers.lock().push(key);
+                        OWED_MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                if let Some(e) = err {
+                    first_err.get_or_insert(ContentStoreError::from(e));
+                }
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     /// Delete a chunk pack from S3 (idempotent).
     pub async fn delete_chunk_pack(
         &self,
@@ -2579,7 +2682,7 @@ mod tests {
         }
     }
 
-    /// A purge deletes no pack (`glidefs_kernels::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`): the keys `ContentStore` writes a pack
+    /// A purge deletes no pack (the refusal of `glidefs_kernels::purge_gate::purge_gate`): the keys `ContentStore` writes a pack
     /// under are the keys the gate refuses, and purging a disk leaves its pool's packs in the store.
     #[tokio::test]
     async fn a_purge_leaves_every_pack_in_the_store() {
@@ -2672,7 +2775,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_manifest_idempotent() {
-        let store = test_store("test-bucket");
+        // The purge gate admits `{db}/exports/{pool}/manifests/{name}`: the store's base is that shape in production.
+        let store = test_store("test/exports/pool");
         let name = "vm-to-delete";
         let data = b"manifest data".to_vec();
 
@@ -2790,11 +2894,11 @@ mod tests {
     /// trailer via `WriteMultipart`. This test verifies that `get_pack_index`
     /// can parse the footer and that `get_chunk_block` returns data that
     /// decompresses to the original block content.
-    /// G-3: a fork commits only if its source is still found at the version it read (`gc_liveness::fork_verdict`); red under
+    /// G-3: a fork commits only if its source is still found at the version it read (`copy_verdict::copy_verdict`); red under
     /// `mut_g3_no_recheck`.
     #[tokio::test]
     async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
-        use glidefs_kernels::gc_liveness::ForkVerdict;
+        use glidefs_kernels::copy_verdict::{Verdict, Why};
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
         let vm = VolumeManifest::new(1024 * 1024, 4096);
@@ -2806,7 +2910,7 @@ mod tests {
                 ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
             };
             let head = cs.head_fork_source(source).await.unwrap();
-            assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Commit, "{source:?} unchanged");
+            assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Commit, "{source:?} unchanged");
         }
         // The manifest is rewritten after the fork read it: the version differs.
         let read = cs.get_manifest_object("src").await.unwrap().unwrap();
@@ -2814,12 +2918,12 @@ mod tests {
         changed.append_pack(0, 0xAB, None);
         cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
         let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
-        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a rewritten source");
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceChanged), "a rewritten source");
         // The snapshot is deleted after the fork read it: not found.
         let read = cs.get_snapshot_object("src", 1).await.unwrap().unwrap();
         store.delete(&ObjectPath::from(format!("test/exports/p/{}", snapshot_s3_key("src", 1)))).await.unwrap();
         let head = cs.head_fork_source(ForkSource::Snapshot("src", 1)).await.unwrap();
-        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a vanished source");
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceGone), "a vanished source");
     }
 
     #[tokio::test]
@@ -3042,7 +3146,7 @@ mod tests {
     /// Another writer's version is a conflict, never adopted and never replaced (`mut_adopt_foreign`).
     #[tokio::test]
     async fn a_foreign_version_is_a_conflict_not_adopted() {
-        let store = test_store("db");
+        let store = test_store("db/exports/pool");
         let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         let theirs = manifest_at(1, 7);
         store.publish_manifest("vol", theirs.clone(), &seen, 0).await.unwrap();
@@ -3326,8 +3430,24 @@ mod tests {
         put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await.unwrap_err();
         assert!(matches!(put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await, Err(ContentStoreError::PreconditionFailed(_))));
         arm(&raw.effect_then_err);
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.unwrap_err();
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("the guarded retry replaces the version it reads");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("a 5xx whose PUT landed is read back and adopted (`json_fate`)");
+        arm(&raw.err_before);
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.unwrap_err();
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"a\":1}", "a 5xx that did not land is an error and writes nothing");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.expect("the guarded retry replaces the version it reads");
+    }
+
+    /// A guarded PUT whose first attempt landed and whose client re-send answered `AlreadyExists` (create-only) or `Precondition` (If-Match) is
+    /// the caller's own write, not a conflict (`manifest_publish::on_ambiguous`, red under `mut_ambiguous_not_landed`).
+    #[tokio::test]
+    async fn a_guarded_json_put_that_landed_and_was_resent_is_ok() {
+        let raw = EffectThenErr::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        arm(&raw.landed_then_resent);
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("create landed, re-send got AlreadyExists");
+        arm(&raw.landed_then_resent);
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.expect("update landed, re-send got Precondition");
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"a\":2}");
     }
 
     /// A delete that took effect and answered 503 is done on the retry (404 is success), for every key a purge deletes.
@@ -3376,9 +3496,9 @@ mod tests {
         store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
         let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
         let seen = |head: Option<Option<String>>| fork_source_verdict(first.version(), &head);
-        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Commit);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Commit);
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
-        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Rollback);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Refuse(glidefs_kernels::copy_verdict::Why::SourceChanged));
     }
 
     /// A manifest the store cannot decode is never published (an empty marker set would release nothing and the bytes would be unreadable).
@@ -3505,6 +3625,62 @@ mod tests {
         assert_eq!(owed_markers(), 0, "and the gauge drains with it");
     }
 
+    /// An object store scripted for `put_json_guarded`: another writer's bytes land between the HEAD and the PUT (`racer`), or the PUT is
+    /// refused with a given error and nothing is applied (`refuse`). Counts the body reads (`get`, not `head`).
+    #[derive(Debug)]
+    struct JsonFault {
+        inner: InMemory,
+        racer: std::sync::atomic::AtomicBool,
+        refuse: std::sync::Mutex<Option<object_store::Error>>,
+        body_reads: std::sync::atomic::AtomicU32,
+    }
+    impl JsonFault {
+        fn new() -> Self {
+            Self { inner: InMemory::new(), racer: false.into(), refuse: std::sync::Mutex::new(None), body_reads: 0.into() }
+        }
+    }
+    impl std::fmt::Display for JsonFault {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "JsonFault")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for JsonFault {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
+            if let Some(e) = self.refuse.lock().unwrap().take() {
+                return Err(e);
+            }
+            if self.racer.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.inner.put(l, PutPayload::from_static(b"{\"theirs\":1}")).await?;
+            }
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
+            if !o.head {
+                self.body_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
     /// A store that runs a collector's delete the instant after a pack's PUT lands: the pack is deleted and the collector's claim (made before
     /// the writer's marker) dropped, so the writer's claims listing, which comes next, reads free.
     struct CollectorBetweenPutAndList {
@@ -3561,6 +3737,44 @@ mod tests {
         async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
+    }
+
+    /// Another writer's bytes under a refusal stay a conflict, for create-only and If-Match, and are never replaced
+    /// (`mut_json_foreign_refusal_done`; the reviewer's wrong implementation "any refusal is Ok" fails here).
+    #[tokio::test]
+    async fn a_foreign_write_after_a_refusal_is_a_conflict() {
+        let raw = JsonFault::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        raw.racer.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::PreconditionFailed(_))), "create-only: {r:?}");
+        raw.racer.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = put_json_guarded(&raw, &path, b"{\"a\":2}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::PreconditionFailed(_))), "if-match: {r:?}");
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"theirs\":1}");
+    }
+
+    /// A create-only PUT refused while the key reads absent lost to a concurrent DELETE (S3's 409): reported as that, nothing written, not
+    /// re-created (`mut_json_deleted_is_conflict`).
+    #[tokio::test]
+    async fn a_create_refused_with_the_key_deleted_is_reported_deleted() {
+        let raw = JsonFault::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        *raw.refuse.lock().unwrap() = Some(object_store::Error::AlreadyExists { path: path.to_string(), source: "409 ConditionalRequestConflict".into() });
+        let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::DeletedDuringPut(_))), "{r:?}");
+        assert!(matches!(raw.get(&path).await, Err(object_store::Error::NotFound { .. })), "the deleted key is not re-created");
+    }
+
+    /// A definite error (403) is returned as it is and the key is never read back (`mut_json_definite_rereads`).
+    #[tokio::test]
+    async fn a_definite_put_error_is_not_read_back() {
+        let raw = JsonFault::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        *raw.refuse.lock().unwrap() = Some(object_store::Error::PermissionDenied { path: path.to_string(), source: "403 AccessDenied".into() });
+        let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::ObjectStore(object_store::Error::PermissionDenied { .. }))), "{r:?}");
+        assert_eq!(raw.body_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     fn collector_store(deletes: u32) -> (Arc<CollectorBetweenPutAndList>, ContentStore) {
