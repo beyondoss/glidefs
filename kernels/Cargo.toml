@@ -160,7 +160,7 @@ mut_purge_gate_admits_packs = []
 mut_purge_refuses_d_keys = []
 # key_grammar::is_refused_fam (exec only): the gate refuses a manifest the spec set does not; Verus red on its `ensures r == purge_refused(f)`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
 mut_purge_gate_family_set_drifts = []
-# key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
+# key_grammar::family_name forgets "ix": a volume named `ix` reads as a free name; Verus red on `family_name_exec` / `thm_no_volume_name_collides_with_a_family`; Rust red in `block::router::tests::a_volume_named_for_a_key_family_is_refused`.
 mut_family_name_forgets_ix = []
 # key_grammar::shape_segs leaves out the owner markers' directory (`snapshot-owners`): a purge refuses a key it deletes today, no refusal changes; Verus red on `lemma_shape_tree` as called by `thm_the_keys_a_purge_deletes_today_are_allowed`; `kernels/tests/key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
 mut_purge_shape_omits_owners = []
