@@ -1820,6 +1820,26 @@ impl ContentStore {
         }
     }
 
+    /// Upload a pack named `name`: a `p/` ref goes to its slot key (`put_volume_pack`), a `chunks/` ref (a base image's pack) through the
+    /// marker and claim protocol (`stream_chunk_pack`), which may name the pack under a fresh id if a collector had claimed the key. Returns
+    /// the ref the pack is stored under.
+    pub async fn put_pack(
+        &self,
+        name: PackRef,
+        chunk_idx: u32,
+        blocks: Vec<(super::block_map::Blake3Hash, u32, bytes::Bytes)>,
+        chunk_size: u32,
+        owner: &PublishOwner,
+    ) -> Result<(PackRef, Vec<super::pack::PackIndexEntry>), ContentStoreError> {
+        match name {
+            PackRef::Vol { .. } => Ok((name, self.put_volume_pack(name, &blocks, chunk_size).await?)),
+            PackRef::Chunk(id) => {
+                let (id, entries) = self.stream_chunk_pack(chunk_idx, id, blocks, chunk_size, owner).await?;
+                Ok((PackRef::Chunk(id), entries))
+            }
+        }
+    }
+
     /// Upload a volume's pack at `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` (layout v5.1, s3): `name` is the ref `PackSlot::name` returned for these
     /// blocks. No marker and no claim: the slot rule keeps the key (a collector deletes it only when no root names it and it is not pending),
     /// and the key holds one byte string, so a create-only `AlreadyExists` is the same pack (`upload_pack` verifies it with a HEAD).
@@ -1833,7 +1853,12 @@ impl ContentStore {
         chunk_size: u32,
     ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
         self.check_circuit()?;
-        debug_assert!(matches!(name, PackRef::Vol { .. }), "a volume pack is named by a p/ ref");
+        if !matches!(name, PackRef::Vol { .. }) {
+            return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                store: "pack-put",
+                source: format!("{name}: a volume pack is named by a p/ ref").into(),
+            }));
+        }
         debug_assert_eq!(name.cid(), super::pack::content_pack_id(blocks), "the key's cid is the pack's content id");
         let path = ObjectPath::from(name.key(&self.base_path, 0));
         self.upload_pack(blocks, chunk_size, &path).await

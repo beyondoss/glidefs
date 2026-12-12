@@ -4392,6 +4392,8 @@ impl ExportRouter {
         pack_index_cache: &Arc<PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     ) -> Result<(), RouterError> {
+        // A base's packs are `chunks/` packs, never a volume's `p/` packs (layout v5.1 s1).
+        cache.write_base_packs();
         Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await
     }
 

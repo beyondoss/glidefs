@@ -99,6 +99,8 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     crate::storage_compatibility::wait_for_if_match_support(
         &object_store,
         cond_delete.as_ref().map(|c| c as &dyn crate::metastore::CondDelete),
+        // S3 Std packs are multipart objects: the completion must be create-only (DESIGN-v5.1 s3.4, C1-mp), or the daemon does not start.
+        cond_delete.as_ref().map(|c| c as &dyn crate::metastore::CreateOnlyMultipart),
         &db_path,
         std::time::Duration::from_secs(1),
         std::time::Duration::from_secs(30),

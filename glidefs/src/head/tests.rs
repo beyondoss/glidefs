@@ -1,0 +1,282 @@
+//! The head register over an in-memory MetaStore with injectable faults: the wiring of `head_kernel`, not its decisions (those are the kernel's
+//! tests). Each test names the path it covers.
+use super::*;
+use crate::metastore::{Cas as MCas, Created as MCreated, Failure, MetaStore, Versioned};
+use async_trait::async_trait;
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Mem {
+    objs: Mutex<HashMap<String, (Bytes, u64)>>,
+    n: Mutex<u64>,
+    /// The next write applies, then answers ambiguous.
+    apply_then_lose: Mutex<bool>,
+    /// The next write is lost: not applied, answers ambiguous.
+    lose: Mutex<bool>,
+}
+
+impl Mem {
+    fn etag(&self) -> u64 {
+        let mut n = self.n.lock().unwrap();
+        *n += 1;
+        *n
+    }
+    fn faulted(&self, applied: bool) -> Option<Failure> {
+        if std::mem::take(&mut *self.lose.lock().unwrap()) && !applied {
+            return Some(Failure::Ambiguous("lost".into()));
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl MetaStore for Mem {
+    async fn create(&self, key: &str, value: Bytes) -> metastore::Result<MCreated> {
+        if let Some(f) = self.faulted(false) {
+            return Err(f);
+        }
+        let e = self.etag();
+        let mut o = self.objs.lock().unwrap();
+        if o.contains_key(key) {
+            return Ok(MCreated::AlreadyExists);
+        }
+        o.insert(key.to_string(), (value, e));
+        if std::mem::take(&mut *self.apply_then_lose.lock().unwrap()) {
+            return Err(Failure::Ambiguous("applied, reply lost".into()));
+        }
+        Ok(MCreated::Created(e.to_string()))
+    }
+    async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> metastore::Result<MCas> {
+        if let Some(f) = self.faulted(false) {
+            return Err(f);
+        }
+        let e = self.etag();
+        let mut o = self.objs.lock().unwrap();
+        match o.get(key) {
+            Some((_, cur)) if cur.to_string() == etag => {}
+            _ => return Ok(MCas::Precondition),
+        }
+        o.insert(key.to_string(), (value, e));
+        if std::mem::take(&mut *self.apply_then_lose.lock().unwrap()) {
+            return Err(Failure::Ambiguous("applied, reply lost".into()));
+        }
+        Ok(MCas::Put(e.to_string()))
+    }
+    async fn delete_if(&self, key: &str, etag: &str) -> metastore::Result<bool> {
+        if let Some(f) = self.faulted(false) {
+            return Err(f);
+        }
+        let mut o = self.objs.lock().unwrap();
+        let r = match o.get(key) {
+            None => true,
+            Some((_, cur)) if cur.to_string() == etag => {
+                o.remove(key);
+                true
+            }
+            _ => false,
+        };
+        if std::mem::take(&mut *self.apply_then_lose.lock().unwrap()) {
+            return Err(Failure::Ambiguous("applied, reply lost".into()));
+        }
+        Ok(r)
+    }
+    async fn get(&self, key: &str) -> metastore::Result<Option<Versioned>> {
+        Ok(self.objs.lock().unwrap().get(key).map(|(v, e)| Versioned { value: v.clone(), etag: e.to_string() }))
+    }
+    async fn list(&self, prefix: &str) -> metastore::Result<Vec<String>> {
+        Ok(self.objs.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+    }
+    fn backend(&self) -> &'static str {
+        "mem"
+    }
+}
+
+fn reg() -> (HeadRegister, Arc<Mem>) {
+    let m = Arc::new(Mem::default());
+    (HeadRegister::new(m.clone()), m)
+}
+
+fn b(s: &str) -> Bytes {
+    Bytes::copy_from_slice(s.as_bytes())
+}
+
+async fn created(r: &HeadRegister, name: &str, tok: u128) -> HeadHandle {
+    match r.create(name, tok, Life::Live, b("def0"), b("m0")).await.unwrap() {
+        Created::Created(h) => h,
+        _ => panic!("create"),
+    }
+}
+
+fn commit(m: &str, held: u128) -> Commit {
+    Commit { manifest: b(m), held, cut: false, keys: vec![] }
+}
+
+#[test]
+fn the_codec_round_trips_and_refuses_a_foreign_body() {
+    let h = Head {
+        fmt: hk::FMT,
+        vol: 1,
+        inc: 2,
+        ver: 3,
+        tok: 4,
+        life: Life::Live,
+        def: content_id(b"d"),
+        published: 5,
+        cut_hw: 6,
+        indexed: true,
+        manifest: Manifest::Inline(content_id(b"m")),
+    };
+    let body = Body { def: b("d"), manifest: b("m") };
+    let bytes = encode(&h, &body);
+    let (f, got) = decode("k", &bytes).unwrap();
+    assert_eq!((*f.head(), got), (h, body.clone()));
+    let mut x = bytes.to_vec();
+    *x.last_mut().unwrap() ^= 1;
+    assert!(decode("k", &Bytes::from(x)).is_err(), "a manifest that is not the one named");
+    let mut x = bytes.to_vec();
+    x[20] ^= 1;
+    assert!(decode("k", &Bytes::from(x)).is_err(), "a flipped scalar fails the CRC");
+    assert!(decode("k", &bytes.slice(..WIRE_LEN)).is_err(), "no body");
+}
+
+#[tokio::test]
+async fn create_attach_and_commit_chain_published() {
+    let (r, _) = reg();
+    let h = created(&r, "vol", 10).await;
+    assert!(matches!(r.create("vol", 10, Life::Live, b("x"), b("y")).await.unwrap(), Created::Exists(_)));
+    let c1 = h.commit(commit("m1", 10)).await.unwrap();
+    let c2 = h.commit(commit("m2", 10)).await.unwrap();
+    assert_eq!((c1.published, c2.published, c2.ver), (1, 2, 3));
+    let read = r.read("vol").await.unwrap().unwrap();
+    assert_eq!((read.body.manifest, read.body.def), (b("m2"), b("def0")));
+}
+
+#[tokio::test]
+async fn a_higher_attach_seizes_and_fences_the_old_holder() {
+    let (r, _) = reg();
+    let a = created(&r, "vol", 10).await;
+    a.commit(commit("m1", 10)).await.unwrap();
+    assert!(matches!(r.attach("vol", 9).await, Err(Error::Fenced)));
+    let s = r.attach("vol", 11).await.unwrap();
+    assert_eq!(s.current().await.0.tok, 11);
+    assert!(matches!(a.commit(commit("m2", 10)).await, Err(Error::Fenced)));
+    s.commit(commit("m2", 11)).await.unwrap();
+    assert!(matches!(r.attach("nope", 1).await, Err(Error::NotFound)));
+}
+
+#[tokio::test]
+async fn an_equal_token_attach_writes_nothing() {
+    let (r, m) = reg();
+    let a = created(&r, "vol", 10).await;
+    let before = *m.n.lock().unwrap();
+    let s = r.attach("vol", 10).await.unwrap();
+    assert_eq!(*m.n.lock().unwrap(), before);
+    assert_eq!(s.current().await.0.ver, a.current().await.0.ver);
+}
+
+#[tokio::test]
+async fn a_commit_whose_reply_is_lost_landed() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    *m.apply_then_lose.lock().unwrap() = true;
+    let c = h.commit(commit("m1", 10)).await.unwrap();
+    assert_eq!(c.published, 1);
+    h.commit(commit("m2", 10)).await.unwrap();
+    *m.lose.lock().unwrap() = true;
+    // The write was lost (it did not apply): the re-read shows the head unmoved, the kernel rebases, and the commit lands once.
+    let c = h.commit(commit("m3", 10)).await.unwrap();
+    assert_eq!(c.published, 3);
+    let stored = r.read("vol").await.unwrap().unwrap();
+    assert_eq!((stored.head().published, stored.body.manifest), (3, b("m3")));
+}
+
+#[tokio::test]
+async fn a_dead_peers_last_commit_is_slot_lost_once_then_a_second_is_a_live_peer() {
+    let (r, _) = reg();
+    let a = created(&r, "vol", 10).await;
+    let dead = r.attach("vol", 10).await.unwrap();
+    // The same-token peer's commit lands after this process attached: one foreign commit on the attach version.
+    dead.commit(commit("peer1", 10)).await.unwrap();
+    let Err(Error::SlotLost(stored)) = a.commit(commit("mine", 10)).await else { panic!("slot lost") };
+    assert_eq!(stored.body.manifest, b("peer1"));
+    // Re-staged on the stored head, the commit lands.
+    a.commit(commit("peer1+mine", 10)).await.unwrap();
+    // The peer is stale now (a's commit moved the head); a live second writer re-attaches at the equal token and commits: a live peer.
+    drop(dead);
+    r.attach("vol", 10).await.unwrap().commit(commit("peer2", 10)).await.unwrap();
+    assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
+}
+
+#[tokio::test]
+async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
+    let (r, _) = reg();
+    let a = created(&r, "vol", 10).await;
+    a.commit(commit("m1", 10)).await.unwrap();
+    a.resize(10, b("def1")).await.unwrap();
+    let c = a.commit(commit("m2", 10)).await.unwrap();
+    assert_eq!(c.published, 2);
+    let read = r.read("vol").await.unwrap().unwrap();
+    assert_eq!((read.body.def, read.body.manifest), (b("def1"), b("m2")));
+    // A resize by another process moves the head under the handle: the next commit rebases over it and keeps the new definition.
+    let other = r.attach("vol", 10).await.unwrap();
+    other.resize(10, b("def2")).await.unwrap();
+    a.commit(commit("m3", 10)).await.unwrap();
+    let read = r.read("vol").await.unwrap().unwrap();
+    let published = read.head().published;
+    assert_eq!((read.body.def, read.body.manifest, published), (b("def2"), b("m3"), 3));
+}
+
+#[tokio::test]
+async fn creating_goes_live_once() {
+    let (r, _) = reg();
+    let Created::Created(h) = r.create("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
+    h.live().await.unwrap();
+    assert!(matches!(h.live().await, Err(Error::Refused(Refusal::BadLife))));
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Live);
+}
+
+#[tokio::test]
+async fn a_purged_name_is_gone_to_its_old_holder() {
+    let (r, _) = reg();
+    let a = created(&r, "vol", 10).await;
+    let inc = a.current().await.0.inc;
+    let claim = r.claim("vol").await.unwrap();
+    assert_eq!(claim.head().tok, hk::TOK_MAX);
+    assert!(r.delete_claimed(&claim, inc, 10).await.unwrap());
+    assert!(matches!(a.commit(commit("m", 10)).await, Err(Error::Gone)));
+    assert!(r.read("vol").await.unwrap().is_none());
+    // A re-created name has a new incarnation: the old holder is still refused.
+    let b2 = created(&r, "vol", 10).await;
+    assert_ne!(b2.current().await.0.inc, inc);
+    assert!(matches!(a.commit(commit("m", 10)).await, Err(Error::Gone)));
+}
+
+#[tokio::test]
+async fn a_clean_head_deletes_on_its_read_and_a_promoted_one_does_not() {
+    let (r, _) = reg();
+    let a = created(&r, "vol", 10).await;
+    let inc = a.current().await.0.inc;
+    r.promote("vol", 10).await.unwrap();
+    assert!(matches!(r.delete_clean("vol", inc, 10).await, Err(Error::Refused(Refusal::NotClean))));
+    let c = created(&r, "other", 10).await;
+    let inc = c.current().await.0.inc;
+    assert!(r.delete_clean("other", inc, 10).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_ambiguous_delete_is_read_again_and_decided() {
+    // The delete applied and the reply was lost: the head is absent, so it is deleted.
+    let (r, m) = reg();
+    let a = created(&r, "vol", 10).await;
+    let inc = a.current().await.0.inc;
+    let claim = r.claim("vol").await.unwrap();
+    *m.apply_then_lose.lock().unwrap() = true;
+    assert!(r.delete_claimed(&claim, inc, 10).await.unwrap());
+    assert!(r.read("vol").await.unwrap().is_none());
+    // The delete was lost (it did not apply): the same version stands, so it is tried again and lands.
+    let c = created(&r, "other", 10).await;
+    let inc = c.current().await.0.inc;
+    *m.lose.lock().unwrap() = true;
+    assert!(r.delete_clean("other", inc, 10).await.unwrap());
+    assert!(r.read("other").await.unwrap().is_none());
+}

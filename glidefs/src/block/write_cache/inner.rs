@@ -734,6 +734,10 @@ pub(crate) struct CacheInner {
     /// (`WriteCache::set_pack_slot`): a flush with no slot fails loudly and uploads nothing.
     pub(crate) pack_slot: Mutex<Option<crate::block::pack_ref::PackSlot>>,
 
+    /// This cache writes a base image (bless, OCI import): its packs are `chunks/` packs (`PackRef::Chunk`), not a volume's `p/` packs
+    /// (layout v5.1 s1: "base/layer packs ... bless/OCI only"). Set by `WriteCache::write_base_packs`.
+    pub(crate) chunk_packs: std::sync::atomic::AtomicBool,
+
     /// Set once this writer is FENCED — a strictly-newer generation took the
     /// volume (detected at manifest sync). Latches forever: once fenced, the
     /// write path rejects further guest writes so the guest stops receiving

@@ -1,0 +1,306 @@
+//! G4 crash replay for the GlideFS v5.1 layout (D23, `metastore/PROGRAM.md`).
+//!
+//! The existing crash-replay harness (`tests/crash_replay/`, python) crashes the real daemon at sampled points of a block workload, with
+//! the S3 state at each point rebuilt from a journal of every S3 mutation. This target applies the same discipline, exhaustively, to the
+//! v5.1 METADATA operations, through the production `ExportRouter`: the store journals every mutation an operation lands
+//! ([`journal::JournalStore`]); for EVERY prefix k of that journal (k = 0..=N, so a crash before, between and after every mutation, and a
+//! reply lost after any of them) a fresh node (new cache dir, no local state) starts on the state at k, checks what a reader may see, and
+//! RETRIES the operation as the caller would. The retry must complete (or be refused for the reason the first run was refused), leave
+//! nothing owed, and a second retry must change nothing.
+//!
+//! A crash between two await points that issue no mutation is the state of the last mutation before it, so replaying every prefix covers
+//! every await point that can change what S3 holds. What this does not cover: a crash that tears a single PUT (S3 PUTs are atomic), the
+//! node's local WAL and cache (the python harness's job), and two live processes at once (the Stateright harness's).
+//!
+//! `OPS` is the table. A WIRED op replays. A TODO op (its v5.1 path is not on this branch yet) is a test in `todo.rs`, built with
+//! `--features g4-gate`, that FAILS with the lane that wires it; the wiring PR replaces the TODO with a replay in the same change.
+//!
+//! Run: `cargo test --features test-utils --test g4_crash_replay` (replays), `--features g4-gate` (also the TODO entries: red until wired).
+mod journal;
+#[cfg(feature = "g4-gate")]
+mod todo;
+
+use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::router::{ExportRouter, RouterConfig, RouterError, DEFAULT_MANIFEST_CACHE_BYTES};
+use glidefs::config::ExportConfig;
+use glidefs::metastore::CondDelete;
+use journal::JournalStore;
+use object_store::ObjectStore;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+const VOL: &str = "composed";
+const BASE: &str = "img";
+const REQ: &str = "req-1";
+const OLD: u8 = 0xDD;
+const NEW: u8 = 0xEE;
+const LEN: usize = 128 * 1024;
+
+/// HEAD, compare the ETag, DELETE: the test stand-in for S3's `If-Match` DELETE (not atomic; one process drives each replay).
+struct StoreCondDelete(Arc<dyn ObjectStore>);
+
+#[async_trait::async_trait]
+impl CondDelete for StoreCondDelete {
+    async fn delete_if_match(&self, key: &object_store::path::Path, etag: &str) -> Result<bool, String> {
+        match self.0.head(key).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            Err(e) => Err(e.to_string()),
+            Ok(meta) if meta.e_tag.as_deref() == Some(etag) => match self.0.delete(key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
+                Err(e) => Err(e.to_string()),
+            },
+            Ok(_) => Ok(false),
+        }
+    }
+}
+
+async fn node(dir: &TempDir, store: Arc<dyn ObjectStore>) -> ExportRouter {
+    ExportRouter::new(RouterConfig {
+        object_store: Arc::clone(&store),
+        db_path: "test".to_string(),
+        cache_dir: dir.path().to_path_buf(),
+        block_size: LEN,
+        clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
+        pack_index_cache: None,
+        max_s3_uploads: 0,
+        max_s3_downloads: 0,
+        default_flush_threshold: glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD,
+        ublk_nr_queues: 1,
+        ublk_max_devices: None,
+        nbd_dead_conn_timeout: 0,
+        max_exports: 10_000,
+        manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+        profile: None,
+    })
+    .await
+    .expect("router")
+    .with_cond_delete(Some(Arc::new(StoreCondDelete(store))))
+}
+
+fn export(name: &str, prefix: Option<&str>) -> ExportConfig {
+    ExportConfig {
+        name: name.to_string(),
+        size_gb: 0.01,
+        s3_prefix: prefix.map(str::to_string),
+        block_size: None,
+        flush_threshold: None,
+        flush_mode: None,
+        transport: None,
+        compaction_cooldown: None,
+        source: None,
+        kind: None,
+        ublk_queues: None,
+    }
+}
+
+type Check = Result<(), String>;
+
+fn ensure(c: bool, what: impl FnOnce() -> String) -> Check {
+    if c { Ok(()) } else { Err(what()) }
+}
+
+async fn fill(r: &ExportRouter, name: &str, byte: u8) {
+    r.get_handler(name).await.expect("handler").write(0, &vec![byte; LEN], false).await.expect("write");
+}
+
+async fn reads(r: &ExportRouter, name: &str) -> Result<Vec<u8>, String> {
+    let h = r.get_handler(name).await.ok_or_else(|| format!("{name}: no handler"))?;
+    h.read(0, LEN as u32).await.map(|b| b.to_vec()).map_err(|e| format!("{name}: read: {e:?}"))
+}
+
+/// A fork of the base serves the promoted bytes: the base is whole, not just present.
+async fn base_serves(r: &ExportRouter, child: &str, want: u8) -> Check {
+    r.create_export(export(child, Some(VOL)), false, Some(&format!("bases/{BASE}")), None).await.map_err(|e| format!("fork of bases/{BASE}: {e}"))?;
+    let got = reads(r, child).await?;
+    ensure(got.iter().all(|b| *b == want), || format!("fork of bases/{BASE} reads other bytes than the promoted {want:#x}"))
+}
+
+/// The v5.1 metadata operations that run through production code on this branch. Each is replayed at every journal prefix.
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    /// W3 promote_plan: read, create-only PUT of the base (nonce trailer), recheck, index entry (create-only).
+    Promote,
+    /// W3 promote_plan rollback: the index name is held by a tag, so the promote deletes its own base (DELETE-if at its ETag) and answers 409.
+    PromoteRefused,
+    /// A cut: pack PUTs (pack_put), then the snapshot manifest, then the index entry. Owned, so a retry finds the first run's cut.
+    Cut,
+    /// A tag: a cut plus its index entry (create-only).
+    Tag,
+    /// Fork of a promoted base: the child's manifest. NOT in `OPS`: red today (W3 create wiring, see `w3_fork_of_base_replays_at_every_prefix`).
+    ForkOfBase,
+    /// Delete of a snapshot (its object, then its index entry).
+    DeleteSnapshot,
+}
+
+pub const OPS: [Op; 5] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::DeleteSnapshot];
+
+struct Fixture {
+    snap: u64,
+}
+
+/// Everything before the recorded operation: the volume, 0xDD written, one snapshot cut, plus what the op needs already in place.
+async fn setup(op: Op, a: &ExportRouter) -> Fixture {
+    a.create_export(export(VOL, None), false, None, None).await.expect("create");
+    fill(a, VOL, OLD).await;
+    let snap = a.snapshot_export(VOL, None).await.expect("setup snapshot").sequence;
+    match op {
+        Op::PromoteRefused => a.tag_export(VOL, BASE).await.expect("setup tag"),
+        Op::ForkOfBase => {
+            assert!(a.promote_snapshot_to_base(VOL, snap, BASE, Some(REQ)).await.expect("setup promote"));
+        }
+        _ => {}
+    }
+    Fixture { snap }
+}
+
+/// The operation, once, on the node that will be crashed. Returns what the first run answered.
+async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
+    match op {
+        Op::Promote => {
+            let r = a.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("first promote: {e}"))?;
+            ensure(r, || "first promote answered 'already there'".into())
+        }
+        Op::PromoteRefused => {
+            let r = a.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await;
+            ensure(matches!(r, Err(RouterError::BaseConflict(_))), || format!("first promote of a held name: {r:?}"))
+        }
+        Op::Cut => {
+            fill(a, VOL, NEW).await;
+            a.snapshot_export_owned(VOL, None, Some("cap1")).await.map(|_| ()).map_err(|e| format!("first cut: {e}"))
+        }
+        Op::Tag => {
+            fill(a, VOL, NEW).await;
+            a.tag_export(VOL, "t1").await.map_err(|e| format!("first tag: {e}"))
+        }
+        Op::ForkOfBase => a
+            .create_export(export("child", Some(VOL)), false, Some(&format!("bases/{BASE}")), None)
+            .await
+            .map_err(|e| format!("first fork: {e}")),
+        Op::DeleteSnapshot => a.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("first delete: {e}")),
+    }
+}
+
+/// What a node that finds the store at prefix k must see, and the retry. `k == n` is the finished operation.
+async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fixture, k: usize, n: usize) -> Check {
+    b.create_export(export(VOL, None), false, None, None).await.map_err(|e| format!("attach: {e}"))?;
+    let before = reads(b, VOL).await?;
+    ensure(before.iter().all(|x| *x == OLD) || before.iter().all(|x| *x == NEW), || "the volume reads torn bytes after the crash".into())?;
+    match op {
+        Op::Promote => {
+            // An entry never runs ahead of its base.
+            if let Some(e) = b.load_image_entry(BASE).await.map_err(|e| e.to_string())? {
+                ensure(b.head_manifest(VOL, &format!("bases/{BASE}")).await.map_err(|e| e.to_string())?, || format!("index entry {e:?} names a base that is absent"))?;
+            }
+            let first = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("retry promote: {e}"))?;
+            // `Ok(true)` is "newly promoted": a retry that only resumes an earlier run's base may answer either; the first run's own
+            // answer (k == 0: nothing landed, k == n: everything landed) is fixed. What matters is the state below.
+            ensure(k != 0 || first, || "a retry from nothing answered 'already there'".into())?;
+            ensure(k != n || !first, || "a retry of a finished promote promoted again".into())?;
+            let e = b.load_image_entry(BASE).await.map_err(|e| e.to_string())?.ok_or("no index entry after the retry")?;
+            ensure(e.manifest == format!("bases/{BASE}"), || format!("entry names {}", e.manifest))?;
+            base_serves(b, "kid", OLD).await?;
+            let again = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("second retry: {e}"))?;
+            ensure(!again, || "a second retry promoted again".into())
+        }
+        Op::PromoteRefused => {
+            let r = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await;
+            ensure(matches!(r, Err(RouterError::BaseConflict(_))), || format!("retry of a held name: {r:?}"))?;
+            ensure(!b.head_manifest(VOL, &format!("bases/{BASE}")).await.map_err(|e| e.to_string())?, || "the refused promote left its base behind".into())?;
+            let e = b.load_image_entry(BASE).await.map_err(|e| e.to_string())?.ok_or("the tag's entry is gone")?;
+            ensure(e.manifest == BASE, || format!("the tag's entry now names {}", e.manifest))
+        }
+        Op::Cut => {
+            // The owned listing includes a cut that crashed after its marker and before its manifest (by design: the caller can find and
+            // delete it), so a listed sequence need not have a manifest yet; the retry must answer that same sequence, with a manifest.
+            let listed = b.list_export_snapshots_owned(VOL, Some("cap1")).await.map_err(|e| e.to_string())?;
+            let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let r = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("retry cut: {e}"))?;
+            if let Some(s) = listed.first() {
+                ensure(r.sequence == *s, || format!("retry cut {} but the first run's cut {s} stands", r.sequence))?;
+            }
+            // The unflushed 0xEE died with node A, so a retry with nothing dirty may answer the setup snapshot: never below it.
+            ensure(r.sequence >= fx.snap, || format!("cut {} below the setup snapshot {}", r.sequence, fx.snap))?;
+            ensure(cs.get_snapshot(VOL, r.sequence).await.map_err(|e| e.to_string())?.is_some(), || format!("the answered cut {} has no manifest", r.sequence))?;
+            let again = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("second retry: {e}"))?;
+            ensure(again.sequence == r.sequence, || "a second retry cut again".into())
+        }
+        Op::Tag => {
+            b.tag_export(VOL, "t1").await.map_err(|e| format!("retry tag: {e}"))?;
+            let e = b.load_image_entry("t1").await.map_err(|e| e.to_string())?.ok_or("no entry for the tag after the retry")?;
+            ensure(b.head_manifest(&e.pool, &e.manifest).await.map_err(|e| e.to_string())?, || format!("tag entry {e:?} names an absent manifest"))?;
+            b.tag_export(VOL, "t1").await.map_err(|e| format!("second retry: {e}"))
+        }
+        Op::ForkOfBase => {
+            if let Err(e) = b.create_export(export("child", Some(VOL)), false, Some(&format!("bases/{BASE}")), None).await {
+                return Err(format!("retry fork: {e}"));
+            }
+            let got = reads(b, "child").await?;
+            ensure(got.iter().all(|x| *x == OLD), || "the fork reads other bytes than the base".into())
+        }
+        Op::DeleteSnapshot => {
+            b.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("retry delete: {e}"))?;
+            let left = b.list_export_snapshots(VOL).await.map_err(|e| e.to_string())?;
+            ensure(!left.contains(&fx.snap), || "the snapshot is listed after its delete".into())?;
+            b.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("second retry: {e}"))
+        }
+    }
+}
+
+/// Replay `op` at every prefix of its journal. Returns the number of crash states checked.
+async fn replay(op: Op) -> usize {
+    let store = JournalStore::new();
+    let dir_a = TempDir::new().unwrap();
+    let a = node(&dir_a, store.clone()).await;
+    let fx = setup(op, &a).await;
+    store.begin().await;
+    if let Err(e) = drive(op, &a, &fx).await {
+        panic!("{op:?}: the uncrashed run failed: {e}");
+    }
+    let n = store.len().await;
+    assert!(n > 0, "{op:?}: the operation landed no mutation: nothing to replay");
+    let trail = store.trail().await;
+    let mut bad = Vec::new();
+    for k in 0..=n {
+        let state = store.state_at(k).await;
+        let dir_b = TempDir::new().unwrap();
+        let state: Arc<dyn ObjectStore> = state;
+        let b = node(&dir_b, Arc::clone(&state)).await;
+        if let Err(e) = recover(op, &b, &state, &fx, k, n).await {
+            let after = if k == 0 { "before any mutation".to_string() } else { format!("after {}", trail[k - 1]) };
+            bad.push(format!("  prefix {k}/{n} ({after}): {e}"));
+        }
+    }
+    assert!(bad.is_empty(), "{op:?}: {} of {} crash states failed:\n{}", bad.len(), n + 1, bad.join("\n"));
+    n + 1
+}
+
+macro_rules! replays {
+    ($($name:ident: $op:expr,)*) => { $(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() { let n = replay($op).await; eprintln!("{}: {n} crash states replayed", stringify!($name)); }
+    )* };
+}
+
+replays! {
+    promote_replays_at_every_prefix: Op::Promote,
+    refused_promote_replays_at_every_prefix: Op::PromoteRefused,
+    cut_replays_at_every_prefix: Op::Cut,
+    tag_replays_at_every_prefix: Op::Tag,
+    delete_snapshot_replays_at_every_prefix: Op::DeleteSnapshot,
+}
+
+/// W3 create/fork: today a create whose manifest PUT landed answers 409 to its own retry ("already exists"), where DESIGN-v5.1 s13 row
+/// "put_create landed, reply lost" has the retry find its own nonce and complete. Observed on layout-v51 (prefix 1/1 of the fork);
+/// this runs the real replay, so it is red now (a finding, not a skip) and goes green when W3's create wiring lands. Move it to
+/// `OPS`/`replays!` then.
+#[cfg(feature = "g4-gate")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_fork_of_base_replays_at_every_prefix() {
+    replay(Op::ForkOfBase).await;
+}
+
+/// The table covers every op: adding an `Op` without a replay is a compile error in `drive`/`recover`; this keeps the count honest.
+#[test]
+fn every_wired_op_has_a_replay() {
+    assert_eq!(OPS.len(), 5);
+}

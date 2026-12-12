@@ -13,6 +13,8 @@ categories = ["filesystem", "network-programming"]
 
 [features]
 default = []
+# The pack name takes the held token as the head's: `block::pack_ref::tests::a_writer_whose_token_is_not_the_heads_names_nothing` must fail.
+mut_pack_name_passes_held = []
 # The purge keeps the disk's own image-index entry: `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` must fail.
 mut_purge_gate_skips_image_index = ["glidefs-kernels/mut_purge_gate_skips_image_index"]
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.
@@ -200,6 +202,8 @@ mut_any_error_is_unsupported = ["glidefs-kernels/mut_any_error_is_unsupported"]
 mut_async_delete_counts_as_deleted = ["glidefs-kernels/mut_async_delete_counts_as_deleted"]
 mut_reissue_delete_on_retry = ["glidefs-kernels/mut_reissue_delete_on_retry"]
 mut_sweep_ignores_version = []
+# The probe's multipart completion carries no If-None-Match, so it is unconditional (C1-mp on the wire): glidefs `parse_object_store::tests::the_multipart_completion_is_create_only`.
+mut_multipart_probe_unconditional = []
 mut_backoff_unbounded = ["glidefs-kernels/mut_backoff_unbounded"]
 mut_any_error_is_gone = ["glidefs-kernels/mut_any_error_is_gone"]
 mut_queues_unbounded = ["glidefs-kernels/mut_queues_unbounded"]
@@ -234,6 +238,9 @@ mut_purge_refuses_clean = ["glidefs-kernels/mut_purge_refuses_clean"]
 mut_s11_probe_create_only = ["glidefs-kernels/mut_s11_probe_create_only"]
 mut_probe_unreachable_is_unsupported = ["glidefs-kernels/mut_probe_unreachable_is_unsupported"]
 mut_probe_skips_conditional_delete = ["glidefs-kernels/mut_probe_skips_conditional_delete"]
+mut_probe_skips_stale_update = ["glidefs-kernels/mut_probe_skips_stale_update"]
+mut_probe_skips_c1mp = ["glidefs-kernels/mut_probe_skips_c1mp"]
+mut_probe_c1mp_duplicate_unprobed = ["glidefs-kernels/mut_probe_c1mp_duplicate_unprobed"]
 mut_metastore_other_is_rejected = ["glidefs-kernels/mut_metastore_other_is_rejected"]
 mut_metastore_deleted_is_exists = ["glidefs-kernels/mut_metastore_deleted_is_exists"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
@@ -341,6 +348,8 @@ mut_legacy_retries_any_error = ["glidefs-kernels/mut_legacy_retries_any_error"]
 tokio-console = ["dep:console-subscriber"]
 # Enable test utilities (skip_recovery_for_test, etc.) for integration tests
 test-utils = []
+# G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
+g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
 docker-tests = ["test-utils"]
 # Expose protocol types for fuzzing
@@ -570,3 +579,8 @@ required-features = ["ublk", "test-utils"]
 name = "handoff_durability"
 path = "tests/handoff_durability.rs"
 required-features = ["fio-bench", "ublk"]
+
+[[test]]
+name = "g4_crash_replay"
+path = "tests/g4_crash_replay/main.rs"
+required-features = ["test-utils"]

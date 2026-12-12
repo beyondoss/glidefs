@@ -90,3 +90,32 @@ the bare FUA bio).
 * The guest above glidefs is a raw block writer, not a filesystem; a guest-fs oracle would exercise the same daemon paths
   with kernel-originated FUA/PREFLUSH mixes.
 * Sampled points, not every point. Raise `--points` (cost grows linearly).
+
+## v5.1 metadata ops (G4): `tests/g4_crash_replay/`
+
+The python harness above crashes the daemon under a block workload. The v5.1 layout adds metadata operations (head register, promote,
+packs, create/fork, purge, GC) whose crash rows are DESIGN-v5.1 s13. `tests/g4_crash_replay` replays them through the production
+`ExportRouter` with the same discipline: the store journals every landed mutation; for every prefix k of an operation's journal (a crash
+before, between and after every mutation, and a reply lost after any) a fresh node starts on the state at k, checks what a reader may see,
+retries the operation as the caller would, and retries again (idempotent).
+
+```sh
+cargo test -p glidefs --features test-utils --test g4_crash_replay                  # wired ops: green
+cargo test -p glidefs --features g4-gate --test g4_crash_replay                     # + TODO entries: RED until the lanes wire them
+```
+
+| op | status |
+|---|---|
+| promote (promote_plan: base PUT, recheck, index) | replays green |
+| promote refused, rollback (DELETE-if own base) | replays green |
+| cut (packs, manifest, owner marker, index) | replays green |
+| tag (cut + index entry) | replays green |
+| snapshot delete | replays green |
+| create / fork (create_kernel Creating head) | RED (`w3_fork_of_base_replays_at_every_prefix`: a create whose manifest PUT landed answers 409 to its own retry) |
+| head attach/seize, flush commit, resize (W1) | TODO, fails |
+| packs at may_name slots (W2) | TODO, fails |
+| cut recheck / owner marker (W4), purge with inc tomb (W4) | TODO, fails |
+| gc_pass (W5) | TODO, fails |
+
+A wiring PR deletes its TODO entry and adds the op to `OPS` with a replay in the same change. Not covered: a torn PUT (S3 PUTs are atomic),
+the node's local WAL and cache (the python harness), two live processes at once (the Stateright harness).

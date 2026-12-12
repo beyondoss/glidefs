@@ -1,0 +1,289 @@
+//! G4 before/after harness: create, wake and GC at the GlideFS layer, n samples each, p50/p95 and S3 requests per op.
+//!
+//! One template (g4_bench.rs.in), built UNCHANGED against every ref (`g4-bench.sh` copies it into the ref's tree as `glidefs/examples/g4_bench.rs`; the only
+//! per-ref text is `G4_PROMOTE_REQ` (filled with `, Some("r")` where `promote_snapshot_to_base` takes a request id) and the lines
+//! `G4_PACK_REF(x)` (`x`, or `PackRef::Chunk(x)` on a ref with `block/pack_ref.rs`) and the lines
+//! marked `G4:COND` (dropped on a ref whose router has no `with_cond_delete`). It
+//! drives only the public router/content-store API that exists on both main and layout-v51, over an in-process store that counts every
+//! S3 request by class and (optionally) sleeps the modelled S3 latency per request, so before/after differ by what the layout does, not by
+//! where it ran. The GC arm seeds through the layout-specific content-store calls (`gc_arm`): when W5 changes them this file fails to
+//! compile on layout-v51, loudly, and that is the one function to port.
+//!
+//! create: fork a child of a promoted base (the instd create path's glidefs half).
+//! wake:   a volume written and flushed on node A, detached, then attached on node B (a fresh node, no local state) and its first block read.
+//! gc:     one reconcile pass over a fixed pool (50 volumes x 25 live packs, 5 dead, 3 snapshots), the `benches/gc.rs` "small" scenario.
+//!
+//! Modelled latency applies to get/head/put/delete and list_with_delimiter; a streaming `list` is counted but not delayed.
+//! Output: `key=value` lines (diff them between refs). Run: `g4_bench [--n 30] [--model-ms get,head,put,del,list] [--out file]`.
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::content_store::ContentStore;
+use glidefs::block::router::{DEFAULT_MANIFEST_CACHE_BYTES, ExportRouter, RouterConfig};
+use glidefs::block::volume_manifest::VolumeManifest;
+use glidefs::cli::gc::{new_gc_state_for_test, reconcile_prefix_for_test};
+use glidefs::config::ExportConfig;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+const BS: usize = 128 * 1024;
+
+#[derive(Debug, Default)]
+struct Counts {
+    get: AtomicU64,
+    head: AtomicU64,
+    put: AtomicU64,
+    list: AtomicU64,
+    del: AtomicU64,
+}
+impl Counts {
+    fn snap(&self) -> [u64; 5] {
+        [self.get.load(Relaxed), self.head.load(Relaxed), self.put.load(Relaxed), self.list.load(Relaxed), self.del.load(Relaxed)]
+    }
+}
+
+/// InMemory with a request counter per class and a modelled per-request latency (ms: get, head, put, del, list; all 0 = none).
+#[derive(Debug)]
+struct Bench {
+    inner: InMemory,
+    c: Counts,
+    model: AtomicBool,
+    ms: [u64; 5],
+}
+impl Bench {
+    async fn lat(&self, class: usize) {
+        if self.model.load(Relaxed) && self.ms[class] > 0 {
+            tokio::time::sleep(Duration::from_millis(self.ms[class])).await;
+        }
+    }
+}
+impl std::fmt::Display for Bench {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Bench")
+    }
+}
+#[async_trait]
+impl ObjectStore for Bench {
+    async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> object_store::Result<PutResult> {
+        self.c.put.fetch_add(1, Relaxed);
+        self.lat(2).await;
+        self.inner.put_opts(l, p, o).await
+    }
+    async fn put_multipart_opts(&self, l: &Path, o: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.c.put.fetch_add(1, Relaxed);
+        self.inner.put_multipart_opts(l, o).await
+    }
+    async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+        if o.head { self.c.head.fetch_add(1, Relaxed) } else { self.c.get.fetch_add(1, Relaxed) };
+        self.lat(if o.head { 1 } else { 0 }).await;
+        self.inner.get_opts(l, o).await
+    }
+    async fn delete(&self, l: &Path) -> object_store::Result<()> {
+        self.c.del.fetch_add(1, Relaxed);
+        self.lat(3).await;
+        self.inner.delete(l).await
+    }
+    fn list(&self, p: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.c.list.fetch_add(1, Relaxed);
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+        self.c.list.fetch_add(1, Relaxed);
+        self.lat(4).await;
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy(&self, a: &Path, b: &Path) -> object_store::Result<()> {
+        self.c.put.fetch_add(1, Relaxed);
+        self.inner.copy(a, b).await
+    }
+    async fn copy_if_not_exists(&self, a: &Path, b: &Path) -> object_store::Result<()> {
+        self.c.put.fetch_add(1, Relaxed);
+        self.inner.copy_if_not_exists(a, b).await
+    }
+}
+
+// G4:COND-BEGIN
+struct CondDel(Arc<dyn ObjectStore>);
+#[async_trait]
+impl glidefs::metastore::CondDelete for CondDel {
+    async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
+        match self.0.head(key).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            Err(e) => Err(e.to_string()),
+            Ok(m) if m.e_tag.as_deref() == Some(etag) => self.0.delete(key).await.map(|_| true).or_else(|e| if matches!(e, object_store::Error::NotFound { .. }) { Ok(true) } else { Err(e.to_string()) }),
+            Ok(_) => Ok(false),
+        }
+    }
+}
+
+// G4:COND-END
+async fn node(dir: &tempfile::TempDir, s: Arc<dyn ObjectStore>) -> ExportRouter {
+    ExportRouter::new(RouterConfig {
+        object_store: s.clone(),
+        db_path: "bench".into(),
+        cache_dir: dir.path().to_path_buf(),
+        block_size: BS,
+        clean_cache: Arc::new(SimpleBlockCache::new(256 << 20)),
+        pack_index_cache: None,
+        max_s3_uploads: 0,
+        max_s3_downloads: 0,
+        default_flush_threshold: glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD,
+        ublk_nr_queues: 1,
+        ublk_max_devices: None,
+        nbd_dead_conn_timeout: 0,
+        max_exports: 10_000,
+        manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+        profile: None,
+    })
+    .await
+    .expect("router")
+    .with_cond_delete(Some(Arc::new(CondDel(s)))) // G4:COND
+}
+
+fn cfg(name: &str, prefix: Option<&str>) -> ExportConfig {
+    ExportConfig { name: name.into(), size_gb: 0.01, s3_prefix: prefix.map(str::to_string), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None }
+}
+
+fn pct(v: &mut [f64], p: f64) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[(((v.len() as f64) * p).ceil() as usize).clamp(1, v.len()) - 1]
+}
+
+struct Arm {
+    ms: Vec<f64>,
+    req: Vec<[u64; 5]>,
+}
+impl Arm {
+    fn new() -> Self {
+        Arm { ms: vec![], req: vec![] }
+    }
+    fn report(mut self, name: &str, out: &mut String) {
+        use std::fmt::Write;
+        let n = self.ms.len();
+        let mean = |i: usize| self.req.iter().map(|r| r[i] as f64).sum::<f64>() / n as f64;
+        let (g, h, p, l, d) = (mean(0), mean(1), mean(2), mean(3), mean(4));
+        let _ = writeln!(out, "{name}_n={n}\n{name}_p50_ms={:.1}\n{name}_p95_ms={:.1}", pct(&mut self.ms, 0.5), pct(&mut self.ms, 0.95));
+        let _ = writeln!(out, "{name}_requests_per_op={:.1} (GET {g:.1}, HEAD {h:.1}, PUT {p:.1}, LIST {l:.1}, DEL {d:.1})", g + h + p + l + d);
+    }
+}
+
+async fn timed<F: std::future::Future>(s: &Bench, arm: &mut Arm, f: F) -> F::Output {
+    let before = s.c.snap();
+    let t = Instant::now();
+    let r = f.await;
+    arm.ms.push(t.elapsed().as_secs_f64() * 1e3);
+    let a = s.c.snap();
+    arm.req.push([a[0] - before[0], a[1] - before[1], a[2] - before[2], a[3] - before[3], a[4] - before[4]]);
+    r
+}
+
+/// The one layout-specific arm: seed a pool through the content-store calls and run one reconcile pass over it.
+async fn gc_arm(s: &Arc<Bench>, arm: &mut Arm) {
+    const EXPORTS: usize = 50;
+    for e in 0..EXPORTS {
+        let name = format!("vm{e}");
+        let cs = ContentStore::new(Arc::clone(s) as _, &format!("gc/exports/{name}"));
+        let mut vm = VolumeManifest::new(1 << 30, BS as u32);
+        for i in 0..25u64 {
+            let id = ((e as u64) << 24) | i;
+            cs.put_chunk_pack(0, id, vec![42u8; 64]).await.unwrap();
+            vm.append_pack(0, G4_PACK_REF(id), None);
+        }
+        cs.seed_manifest(&name, vm.serialize().unwrap()).await.unwrap();
+        for q in 0..3u64 {
+            cs.put_snapshot(&name, q, vm.serialize().unwrap()).await.unwrap();
+        }
+        for i in 0..5u64 {
+            cs.put_chunk_pack(0, 0xDEAD_0000_0000_0000 | ((e as u64) << 16) | i, vec![0u8; 64]).await.unwrap();
+        }
+    }
+    s.model.store(true, Relaxed);
+    let st = Arc::clone(s);
+    let deleted = timed(s, arm, async move {
+        futures::stream::iter(0..EXPORTS)
+            .map(|e| {
+                let st = Arc::clone(&st);
+                async move {
+                    let cs = ContentStore::new(st as _, &format!("gc/exports/vm{e}"));
+                    let mut state = new_gc_state_for_test();
+                    reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100_000, false).await.unwrap().deleted_count()
+                }
+            })
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .sum::<usize>()
+    })
+    .await;
+    s.model.store(false, Relaxed);
+    assert_eq!(deleted, EXPORTS * 5, "the GC pass must delete exactly the dead packs");
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let n: usize = arg("--n").map(|v| v.parse().unwrap()).unwrap_or(30);
+    assert!(n >= 30, "G4 needs n >= 30 samples per arm");
+    let ms: Vec<u64> = arg("--model-ms").unwrap_or("20,15,30,20,60".into()).split(',').map(|v| v.parse().unwrap()).collect();
+    let ms: [u64; 5] = ms.try_into().expect("--model-ms get,head,put,del,list");
+    let new_store = || Arc::new(Bench { inner: InMemory::new(), c: Counts::default(), model: AtomicBool::new(false), ms });
+    let mut out = format!("g4_bench_model_ms(get,head,put,del,list)={ms:?}\n");
+
+    // create + wake share one pool.
+    let s = new_store();
+    let dir_a = tempfile::TempDir::new().unwrap();
+    let a = node(&dir_a, s.clone()).await;
+    a.create_export(cfg("src", None), false, None, None).await.unwrap();
+    a.get_handler("src").await.unwrap().write(0, &vec![0xAB; BS], false).await.unwrap();
+    let snap = a.snapshot_export("src", None).await.unwrap().sequence;
+    a.promote_snapshot_to_base("src", snap, "img" G4_PROMOTE_REQ).await.unwrap();
+
+    let mut create = Arm::new();
+    s.model.store(true, Relaxed);
+    for i in 0..n {
+        let c = cfg(&format!("c{i}"), Some("src"));
+        timed(&s, &mut create, async { a.create_export(c, false, Some("bases/img"), None).await.unwrap() }).await;
+    }
+    s.model.store(false, Relaxed);
+    create.report("create", &mut out);
+
+    let dir_b = tempfile::TempDir::new().unwrap();
+    let b = node(&dir_b, s.clone()).await;
+    let mut wake = Arm::new();
+    for i in 0..n {
+        let v = format!("w{i}");
+        a.create_export(cfg(&v, None), false, None, None).await.unwrap();
+        let h = a.get_handler(&v).await.unwrap();
+        h.write(0, &vec![(i % 251) as u8; BS], false).await.unwrap();
+        a.snapshot_export(&v, None).await.unwrap();
+        drop(h);
+        a.detach_export(&v).await.unwrap();
+        s.model.store(true, Relaxed);
+        let got = timed(&s, &mut wake, async {
+            b.create_export(cfg(&v, None), false, None, None).await.unwrap();
+            b.get_handler(&v).await.unwrap().read(0, 4096).await.unwrap()
+        })
+        .await;
+        s.model.store(false, Relaxed);
+        assert!(got.iter().all(|x| *x == (i % 251) as u8), "wake {i}: the woken volume reads other bytes");
+    }
+    wake.report("wake", &mut out);
+
+    let mut gc = Arm::new();
+    for _ in 0..n {
+        gc_arm(&new_store(), &mut gc).await;
+    }
+    gc.report("gc", &mut out);
+
+    print!("{out}");
+    if let Some(p) = arg("--out") {
+        std::fs::write(p, &out).unwrap();
+    }
+}
