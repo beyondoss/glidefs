@@ -395,6 +395,12 @@ impl HeadRegister {
         Self { store }
     }
 
+    /// The name of every volume that has a head here, in no order (`list` is complete, C8: a failed listing is an error, never a short answer).
+    pub async fn names(&self) -> Result<Vec<String>> {
+        let keys = self.store.list("h").await?;
+        Ok(keys.iter().filter_map(|k| k.rsplit_once('/').map(|(_, name)| name.to_string())).collect())
+    }
+
     /// The head of `name`, or `None`.
     pub async fn read(&self, name: &str) -> Result<Option<Read>> {
         check_name(name)?;
