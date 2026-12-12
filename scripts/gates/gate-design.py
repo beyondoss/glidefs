@@ -77,22 +77,26 @@ try: ahead = tomllib.loads(rd("kernels/AHEAD.toml")).get("ahead", [])
 except (FileNotFoundError, tomllib.TOMLDecodeError): ahead = []
 ahead_fns = {e.get("fn", "") for e in ahead}
 
-def resolve(r):
-    """-> list of problems of a row's columns (empty: every column resolves)"""
+def resolve(r, open_row=False):
+    """-> (problems, complete): the problems of a row's columns; complete = no column is `-`. An open row may leave a column `-` (it is then not
+    complete); every column it does fill must resolve. A live row must be complete."""
     rid, kern, prod, model, test, muts, backend = r[0], r[2], r[3], r[4], r[5], r[6], r[7]
     p = []
+    complete = all(c not in ("-", "") for c in (kern, prod, model, test, muts, backend))
+    skip = (lambda v: open_row and v == "-")
     km, _, kf = kern.partition("::")
-    if not kf or not kernel_has(km, kf): p.append(f"KERNEL-MISSING {rid}: `{kern}` is no fn in kernels/src/<module>.rs")
+    if not skip(kern) and (not kf or not kernel_has(km, kf)): p.append(f"KERNEL-MISSING {rid}: `{kern}` is no fn in kernels/src/<module>.rs")
     for col, val, root in (("prod", prod, "glidefs/"), ("model", model, "models/src/")):
         if col == "model" and MUT == "mut_gate_ignores_model_column": continue
+        if skip(val): continue
         f, _, q = val.partition("::")
         if not q or f not in files or not f.startswith(root): p.append(f"{col.upper()}-MISSING {rid}: `{val}` is not <file under {root}>::<fn>"); continue
         t = prod_text(f); bodies = fn_bodies(t, q)
         if not bodies: p.append(f"{col.upper()}-MISSING {rid}: no fn `{q}` outside cfg(test) in {f}")
         elif kf and not calls(t, bodies, km, kf): p.append(f"{col.upper()}-NOCALL {rid}: `{q}` in {f} does not call {kern}" + (" (the model restates the transition)" if col == "model" else ""))
-    if test not in tests: p.append(f"TEST-MISSING {rid}: no test fn `{test}`")
+    if not skip(test) and test not in tests: p.append(f"TEST-MISSING {rid}: no test fn `{test}`")
     ms = [m for m in muts.split(",") if m and m != "-"]
-    if not ms: p.append(f"MUTANT-MISSING {rid}: a row names at least one mutant")
+    if not ms and not skip(muts): p.append(f"MUTANT-MISSING {rid}: a row names at least one mutant")
     for m in ms:
         mr = mrows.get(m)
         if not mr: p.append(f"MUTANT-UNREGISTERED {rid}: {m} is not in {MUTS}"); continue
@@ -100,7 +104,7 @@ def resolve(r):
         if not (mr[2] == "kernels" or mr[2].startswith("glidefs:")): p.append(f"MUTANT-NO-RUST-TEST {rid}: {m} has rust={mr[2]} (needs kernels or glidefs:<test>)")
         if f"kernels/src/{km}.rs" not in cfg_sites.get(m, set()): p.append(f"MUTANT-ELSEWHERE {rid}: {m} has no cfg site in kernels/src/{km}.rs (it is not a mutant of {kern})")
     if not backend: p.append(f"BACKEND-EMPTY {rid}: backend clauses (s3, ddb, or `-`)")
-    return p
+    return p, complete
 
 rows = {}
 if not os.path.exists(os.path.join(tree, ROWS)): bad.append(f"NO-ROWS {ROWS}")
@@ -112,13 +116,12 @@ for l in (rd(ROWS).split("\n") if os.path.exists(os.path.join(tree, ROWS)) else 
     rows[r[0]] = r
 live = {i for i, r in rows.items() if r[8] == "y"}
 for i, r in rows.items():
-    probs = resolve(r) if (r[8] == "y" or (r[2] != "-" and r[3] != "-" and r[4] != "-" and r[5] != "-" and r[6] != "-")) else ["open"]
-    if r[8] == "y": bad += [p for p in probs if p != "open"]
-    else:
+    probs, complete = resolve(r, open_row=r[8] == "n")
+    bad += probs
+    if r[8] == "n":
         if not re.match(r"^(GAPS:[A-D]\d+|[A-Za-z]+[-:]\S+|#\d+)$", r[9]): bad.append(f"NO-TRACKER {i}: an open row needs a tracker in ref")
-        if not probs: bad.append(f"ROW-RESOLVES {i}: every column resolves; set live=y")
+        if complete and not probs: bad.append(f"ROW-RESOLVES {i}: every column resolves; set live=y")
     km, _, kf = r[2].partition("::")
-    if r[2] != "-" and not kernel_has(km, kf) and r[8] == "n": bad.append(f"KERNEL-MISSING {i}: `{r[2]}` is no fn in kernels/src/<module>.rs")
     if RELEASE and (r[2] in ahead_fns or km in ahead_fns): bad.append(f"AHEAD-AT-RELEASE {i}: kernel {r[2]} is in kernels/AHEAD.toml at a release tag")
 
 # request budget (T8.3)

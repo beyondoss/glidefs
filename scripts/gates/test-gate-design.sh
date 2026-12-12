@@ -61,6 +61,9 @@ row "$(F 7 mut_d)"; red "a mutant of another module" 'MUTANT-ELSEWHERE R1'
 row "$(F 8 '')"; red "an empty backend column" 'BACKEND-EMPTY R1'
 printf '%s\n%s\n' "$LIVE" "$(echo "$LIVE" | awk -F'\t' -v OFS='\t' '{$1="R2"; $9="n"; $10="CONF:2"; print}')" > $R; red "an open row whose columns all resolve" 'ROW-RESOLVES R2'
 printf '%s\n%s\n' "$LIVE" "$(echo "$OPEN" | awk -F'\t' -v OFS='\t' '{$10="-"; print}')" > $R; red "an open row with no tracker" 'NO-TRACKER R2'
+PARTIAL=$(echo "$LIVE" | awk -F'\t' -v OFS='\t' '{$1="R2"; $5="-"; $9="n"; $10="T-8.2-writer"; print}')
+printf '%s\n%s\n' "$LIVE" "$PARTIAL" > $R; g | grep -q 'gate-design OK' && echo "green ok: an open row with its model column still open" || { echo "FAIL: a partial open row is green"; exit 1; }
+printf '%s\n%s\n' "$LIVE" "$(echo "$PARTIAL" | awk -F'\t' -v OFS='\t' '{$4="glidefs/src/p.rs::only_in_tests"; print}')" > $R; red "an open row whose filled column does not resolve" 'PROD-NOCALL R2'
 printf '%s\n' "$LIVE" > $R; red "a deleted row" 'ROW-DELETED R2'
 printf '%s\n%s\n%s\n' "$LIVE" "$OPEN" "$(echo "$OPEN" | awk -F'\t' -v OFS='\t' '{$1="R3"; $10="CONF:3"; print}')" > $R
 g | grep -q 'gate-design OK' && echo "green ok: a new rule may land open with a tracker" || { echo "FAIL: a new open row with a tracker must be green"; exit 1; }; git checkout -q -- .
