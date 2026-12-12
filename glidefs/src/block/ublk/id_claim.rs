@@ -16,7 +16,8 @@ pub(crate) fn try_claim_id(dev_id: i32) -> Option<IdClaim> {
     #[cfg(not(feature = "mut_reclaim_without_id_claim"))]
     {
         let mut held = ID_CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        held.insert(dev_id).then_some(IdClaim(dev_id))
+        // The claim is built only when the id was free: a built-then-dropped `IdClaim` would release the other holder's id (and lock again under `held`).
+        if held.insert(dev_id) { Some(IdClaim(dev_id)) } else { None }
     }
 }
 
