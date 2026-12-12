@@ -3115,6 +3115,7 @@ impl ExportRouter {
             Some(_) => Idx::Other,
         };
         let present = Some(version.clone());
+        let mut pre_existing = false;
         let (mut ph, mut act) = step(Ph::Start, Ev::Source(fork_source_read(version.as_deref(), &present)));
         let outcome = loop {
             let ev = match act {
@@ -3122,10 +3123,20 @@ impl ExportRouter {
                 Act::PutBase => {
                     // Create-only: no base was there at the last read, and one another writer created since is not replaced
                     // (`manifest_publish::publish_mode` for an absent object).
-                    match content_store.publish_manifest(&manifest_name, snapshot_bytes.clone(), &ManifestSeen::Absent, 0).await {
-                        Ok(_) => Ev::Put(PutOut::Landed),
-                        Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => Ev::Put(PutOut::Refused),
-                        Err(e) => return Err(RouterError::ContentStore(e)),
+                    // A base already at the name is the create-only PUT's refusal: `publish_manifest` would read byte-identical bytes as its
+                    // own landed PUT (`on_conflict` `Adopt`), and today's base has no nonce to tell a retry from another promoter.
+                    if content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?.is_some() {
+                        pre_existing = true;
+                        Ev::Put(PutOut::Refused)
+                    } else {
+                        match content_store.publish_manifest(&manifest_name, snapshot_bytes.clone(), &ManifestSeen::Absent, 0).await {
+                            Ok(_) => Ev::Put(PutOut::Landed),
+                            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
+                                pre_existing = true;
+                                Ev::Put(PutOut::Refused)
+                            }
+                            Err(e) => return Err(RouterError::ContentStore(e)),
+                        }
                     }
                 }
                 Act::ReadBase => {
@@ -3167,7 +3178,8 @@ impl ExportRouter {
         match outcome {
             Outcome::Promoted => {
                 info!(export = %name, sequence, base = %base_name, "promoted snapshot to base manifest");
-                Ok(true)
+                // `Ok(false)`: the base's bytes were already there (a retry that only registered it).
+                Ok(!pre_existing)
             }
             Outcome::AlreadyThere => {
                 debug!(export = %name, base = %base_name, "promote: base already holds this snapshot and is indexed, skipping");
