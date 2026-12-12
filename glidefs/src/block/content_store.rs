@@ -284,14 +284,19 @@ pub enum ForkSource<'a> {
 }
 
 /// The fork's verdict after its child manifest is PUT: `Commit` only when the source is still found at the version the fork read
-/// (`glidefs_kernels::gc_liveness::fork_verdict`). A source with no ETag on either side never matches: the fork fails closed.
+/// (`glidefs_kernels::copy_verdict::copy_verdict`, the recheck). A source with no ETag on either side never matches: the fork fails closed.
+/// Today's layout has no tomb or head object to read for a snapshot's source, so the read carries the facts that layout cannot express (no tomb, a
+/// live head of the source's incarnation); the metastore wiring reads them fresh (design v5.1 s6.2).
 pub fn fork_source_verdict(
     read_version: Option<&str>,
     now: &Option<Option<String>>,
-) -> glidefs_kernels::gc_liveness::ForkVerdict {
-    let found = now.is_some();
-    let same = matches!((read_version, now), (Some(read), Some(Some(head))) if read == head.as_str());
-    glidefs_kernels::gc_liveness::fork_verdict(found, same)
+) -> glidefs_kernels::copy_verdict::Verdict {
+    use glidefs_kernels::copy_verdict::{Head, Phase, SObs, SourceRead, Via, copy_verdict, sameness};
+    let s = match now {
+        None => SObs::Absent,
+        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
+    };
+    copy_verdict(Via::Snapshot, Phase::Recheck, SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } })
 }
 
 /// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
@@ -2538,11 +2543,11 @@ mod tests {
     /// trailer via `WriteMultipart`. This test verifies that `get_pack_index`
     /// can parse the footer and that `get_chunk_block` returns data that
     /// decompresses to the original block content.
-    /// G-3: a fork commits only if its source is still found at the version it read (`gc_liveness::fork_verdict`); red under
+    /// G-3: a fork commits only if its source is still found at the version it read (`copy_verdict::copy_verdict`); red under
     /// `mut_g3_no_recheck`.
     #[tokio::test]
     async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
-        use glidefs_kernels::gc_liveness::ForkVerdict;
+        use glidefs_kernels::copy_verdict::{Verdict, Why};
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
         let vm = VolumeManifest::new(1024 * 1024, 4096);
@@ -2554,7 +2559,7 @@ mod tests {
                 ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
             };
             let head = cs.head_fork_source(source).await.unwrap();
-            assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Commit, "{source:?} unchanged");
+            assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Commit, "{source:?} unchanged");
         }
         // The manifest is rewritten after the fork read it: the version differs.
         let read = cs.get_manifest_object("src").await.unwrap().unwrap();
@@ -2562,12 +2567,12 @@ mod tests {
         changed.append_pack(0, 0xAB, None);
         cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
         let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
-        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a rewritten source");
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceChanged), "a rewritten source");
         // The snapshot is deleted after the fork read it: not found.
         let read = cs.get_snapshot_object("src", 1).await.unwrap().unwrap();
         store.delete(&ObjectPath::from(format!("test/exports/p/{}", snapshot_s3_key("src", 1)))).await.unwrap();
         let head = cs.head_fork_source(ForkSource::Snapshot("src", 1)).await.unwrap();
-        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a vanished source");
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceGone), "a vanished source");
     }
 
     #[tokio::test]
@@ -3124,9 +3129,9 @@ mod tests {
         store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
         let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
         let seen = |head: Option<Option<String>>| fork_source_verdict(first.version(), &head);
-        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Commit);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Commit);
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
-        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Rollback);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Refuse(glidefs_kernels::copy_verdict::Why::SourceChanged));
     }
 
     /// A manifest the store cannot decode is never published (an empty marker set would release nothing and the bytes would be unreadable).
