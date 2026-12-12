@@ -286,12 +286,15 @@ fn an_etag_a_condition_resolved_names_one_version_for_ever() {
     // (b) a CAS at a deleted incarnation's ETag lands on the next incarnation (C15)
     let b = [create(0, 1, 0, 1), cas(0, 3, 0, 10), ev(0, 5, 6, Op::Delete { key: 0 }, r(Reply::Deleted)), create(0, 7, 0, 3), cas(0, 9, 0, 12)];
     assert!(check(&b, NO).is_err(), "a CAS at a deleted incarnation's ETag landed");
-    // (c) the same as (a) through the conditional delete, then an empty LIST
-    let c = [create(0, 1, 0, 1), create(0, 3, 1, 2), del_if(0, 5, 0), del_if(0, 7, 1), ev(0, 9, 10, Op::List { group: None }, r(Reply::Listed(vec![])))];
+    // (c) the same as (a) through the conditional delete, then an empty LIST. k1's create is ACKNOWLEDGED: were it ambiguous, the key
+    // could be absent and `CondDeleted(true)` on an absent key is legal (C7, an adapter mapping), so the history would be linearizable.
+    let c = [create(0, 1, 0, 1), ev(0, 3, 4, put(1, 2, Cond::Create), ok("E2")), del_if(0, 5, 0), del_if(0, 7, 1), ev(0, 9, 10, Op::List { group: None }, r(Reply::Listed(vec![])))];
     assert!(check(&c, NO).is_err(), "S was the current ETag of two versions");
     // the controls: ONE use of S is legal, and so is a second after the key it named is gone and S is not shown again
     check(&a[..3], NO).unwrap();
     check(&c[..3], NO).unwrap();
+    let absent = [create(0, 1, 0, 1), create(0, 3, 1, 2), del_if(0, 5, 0), del_if(0, 7, 1)];
+    check(&absent, NO).unwrap(); // k1's create may not have landed: deleting an absent key is `true`
 }
 
 /// Review finding 3: C14 lets S3 answer 409 to any conditional write, so a store that always does passes the checker. The per-kind count of
@@ -304,7 +307,6 @@ async fn a_store_that_refuses_every_conditional_write_passes_the_checker_and_fai
         async fn call(&self, op: &Op) -> Outcome {
             match op {
                 Op::Put { cond: Cond::Create | Cond::CreateMultipart | Cond::IfMatch(_), .. } => Outcome::Reply(Reply::AlreadyExists),
-                Op::DeleteIfMatch { .. } => Outcome::Reply(Reply::CondDeleted(false)),
                 _ => self.0.call(op).await,
             }
         }
