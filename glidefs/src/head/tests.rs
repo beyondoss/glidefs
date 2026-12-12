@@ -13,6 +13,10 @@ struct Mem {
     apply_then_lose: Mutex<bool>,
     /// The next write is lost: not applied, answers ambiguous.
     lose: Mutex<bool>,
+    /// Every write is lost until cleared: a store outage.
+    outage: Mutex<bool>,
+    /// GETs served.
+    gets: Mutex<u64>,
 }
 
 impl Mem {
@@ -22,7 +26,7 @@ impl Mem {
         *n
     }
     fn faulted(&self, applied: bool) -> Option<Failure> {
-        if std::mem::take(&mut *self.lose.lock().unwrap()) && !applied {
+        if (std::mem::take(&mut *self.lose.lock().unwrap()) || *self.outage.lock().unwrap()) && !applied {
             return Some(Failure::Ambiguous("lost".into()));
         }
         None
@@ -81,6 +85,7 @@ impl MetaStore for Mem {
         Ok(r)
     }
     async fn get(&self, key: &str) -> metastore::Result<Option<Versioned>> {
+        *self.gets.lock().unwrap() += 1;
         Ok(self.objs.lock().unwrap().get(key).map(|(v, e)| Versioned { value: v.clone(), etag: e.to_string() }))
     }
     async fn list(&self, prefix: &str) -> metastore::Result<Vec<String>> {
@@ -88,6 +93,9 @@ impl MetaStore for Mem {
     }
     fn backend(&self) -> &'static str {
         "mem"
+    }
+    fn max_value_bytes(&self) -> usize {
+        crate::metastore::OBJECT_MAX_VALUE_BYTES
     }
 }
 
@@ -156,10 +164,10 @@ async fn a_higher_attach_seizes_and_fences_the_old_holder() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     a.commit(commit("m1", 10)).await.unwrap();
-    assert!(matches!(r.attach("vol", 9).await, Err(Error::Fenced)));
+    assert!(matches!(r.attach("vol", 9).await, Err(Error::Fenced { .. })));
     let s = r.attach("vol", 11).await.unwrap();
     assert_eq!(s.current().await.0.tok, 11);
-    assert!(matches!(a.commit(commit("m2", 10)).await, Err(Error::Fenced)));
+    assert!(matches!(a.commit(commit("m2", 10)).await, Err(Error::Fenced { .. })));
     s.commit(commit("m2", 11)).await.unwrap();
     assert!(matches!(r.attach("nope", 1).await, Err(Error::NotFound)));
 }
@@ -188,6 +196,19 @@ async fn a_commit_whose_reply_is_lost_landed() {
     assert_eq!(c.published, 3);
     let stored = r.read("vol").await.unwrap().unwrap();
     assert_eq!((stored.head().published, stored.body.manifest), (3, b("m3")));
+}
+
+/// A store that answers every write with an error is an outage, not a lost race: the commit fails as a transient store error (the flush retries with
+/// backoff), never `Raced` (which ends the writer), and the writer commits once the store heals.
+#[tokio::test]
+async fn a_commit_that_never_lands_with_the_head_unmoved_is_a_store_error_not_a_race() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    *m.outage.lock().unwrap() = true;
+    let e = h.commit(commit("m1", 10)).await.unwrap_err();
+    assert!(matches!(e, Error::Store(Failure::Ambiguous(_))), "{e:?}");
+    *m.outage.lock().unwrap() = false;
+    assert_eq!(h.commit(commit("m1", 10)).await.unwrap().published, 1);
 }
 
 #[tokio::test]
@@ -260,6 +281,32 @@ async fn a_claim_of_another_incarnation_is_refused_and_writes_nothing() {
     assert!(matches!(r.claim("vol", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
     let h = r.read("vol").await.unwrap().unwrap();
     assert_eq!((h.head().life, h.head().ver), (Life::Live, ver));
+}
+
+/// `claim_at` claims on the read it is given, with no GET of its own; a head that moved since is a refused CAS (`Raced`) that writes nothing, and
+/// a head that is gone is `NotFound`.
+#[tokio::test]
+async fn claim_at_uses_the_callers_read_and_a_moved_head_is_raced() {
+    let (r, m) = reg();
+    let a = created(&r, "vol", 10).await;
+    let read = r.read("vol").await.unwrap().unwrap();
+    let before = *m.gets.lock().unwrap();
+    let claim = r.claim_at("vol", read.clone()).await.unwrap();
+    assert_eq!(*m.gets.lock().unwrap(), before, "the claim read nothing");
+    assert_eq!(claim.head().tok, hk::TOK_MAX);
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Purging);
+    // The head moved since the read (a seize stamped it): the CAS on the old etag is refused and the newer head stands.
+    let b = created(&r, "other", 10).await;
+    let stale = r.read("other").await.unwrap().unwrap();
+    let _ = r.attach("other", 11).await.unwrap();
+    let now = r.read("other").await.unwrap().unwrap();
+    assert_ne!(stale.etag, now.etag);
+    assert!(matches!(r.claim_at("other", stale).await, Err(Error::Raced)));
+    assert_eq!(r.read("other").await.unwrap().unwrap(), now, "a refused claim writes nothing");
+    // Deleted since the read: the key is gone.
+    assert!(r.delete_claimed(&claim, claim.head().inc, 0).await.unwrap());
+    assert!(matches!(r.claim_at("vol", read).await, Err(Error::NotFound)));
+    drop((a, b));
 }
 
 #[tokio::test]

@@ -30,6 +30,17 @@ python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAI
 echo 'fn extra(s: &S) { let _ = s.object_store.put(&p, b).await; }' >> glidefs/src/a.rs
 printf 'failloud\tglidefs/src/a.rs\textra\tlet_discard\t1\tgap\tUNREVIEWED\tnew\n' >> $rows; printf 'effect\tglidefs/src/a.rs\textra\tstore_put\t1\tgap\tUNREVIEWED\tnew\n' >> $rows
 red "gap rows added vs base" GAP-GREW
+# a gap whose call count went DOWN is a shrink (GAP-SHRANK, green); UP is growth; a new kind is growth
+sed -i 's|^fn tracked.*|fn tracked(s: \&S) { let _ = s.object_store.delete(\&m).await; let _ = s.object_store.delete(\&m).await; }|' glidefs/src/a.rs
+sed -i 's|tracked\tstore_delete\t1|tracked\tstore_delete\t2|; s|tracked\tlet_discard\t1|tracked\tlet_discard\t2|' $rows; git commit -qam "tracked has two calls"
+sed -i 's|^fn tracked.*|fn tracked(s: \&S) { let _ = s.object_store.delete(\&m).await; }|' glidefs/src/a.rs
+sed -i 's|tracked\tstore_delete\t2|tracked\tstore_delete\t1|; s|tracked\tlet_discard\t2|tracked\tlet_discard\t1|' $rows
+out=$(g) && echo "$out" | grep -q 'GAP-SHRANK' && echo "$out" | grep -q 'gate-sites OK' || { echo "FAIL: a lower gap count must be green with GAP-SHRANK"; echo "$out"; exit 1; }; echo "green ok: gap shrink says GAP-SHRANK"
+git reset -q --hard HEAD~1
+sed -i 's|^fn tracked.*|fn tracked(s: \&S) { let _ = s.object_store.delete(\&m).await; let _ = s.object_store.delete(\&m).await; }|' glidefs/src/a.rs
+sed -i 's|tracked\tstore_delete\t1|tracked\tstore_delete\t2|; s|tracked\tlet_discard\t1|tracked\tlet_discard\t2|' $rows
+red "a gap whose call count grew" GAP-GREW
+printf 'effect\tglidefs/src/a.rs\ttracked\tstore_put\t1\tgap\tGAPS:A1\tnew kind\n' >> $rows; red "a gap row of a new kind" GAP-GREW
 printf 'effect\tglidefs/src/a.rs\tgone\tstore_delete\t1\tgap\tGAPS:A1\tx\n' >> $rows; red "stale row" STALE-ROW
 printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tsoon\tx\n' > $rows; red "gap without a tracker row" BAD-GAP-REF
 sed -i 's/channel closed means the peer is gone, nobody to tell/fine/' $rows; red "ok row without a reason" BAD-OK-WHY

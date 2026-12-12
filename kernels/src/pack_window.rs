@@ -410,6 +410,7 @@ pub open spec fn head_opt_view(h: Option<HeadX>) -> Option<HeadV> {
 }
 
 /// [`pending`] over plain data.
+#[allow(clippy::needless_return)] // verus! exec code: keep the form Verus verifies
 pub fn pending_exec(k: PackX, h: Option<HeadX>) -> (r: bool)
     ensures r == pending(pack_view(k), head_opt_view(h)),
 {
@@ -441,6 +442,7 @@ pub fn pending_exec(k: PackX, h: Option<HeadX>) -> (r: bool)
 }
 
 /// [`dead`] over plain data: the collector may delete `k` when this is true.
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 pub fn dead_exec(k: PackX, named: bool, h: Option<HeadX>) -> (r: bool)
     ensures r == dead(pack_view(k), named, head_opt_view(h)),
 {
@@ -459,6 +461,7 @@ pub fn dead_exec(k: PackX, named: bool, h: Option<HeadX>) -> (r: bool)
 }
 
 /// [`may_name`] over plain data.
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 pub fn may_name_exec(pred: HeadX, held_tok: u128, k: PackX) -> (r: bool)
     ensures r == may_name(head_view(pred), held_tok as int, pack_view(k)),
 {

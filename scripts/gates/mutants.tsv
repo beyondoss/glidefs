@@ -137,12 +137,12 @@ mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
+mut_family_name_forgets_ix	y	verus-only	thm_no_volume_name_collides_with_a_family is spec-only: vol_name_ok has no exec twin and no production caller
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_flush_unwritten	-	kernels	-
 mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
-mut_fork_no_writer_nonce	-	glidefs:two_creators_of_one_name_never_delete_each_others_manifest	-
 mut_fork_recheck_ignores_source_head	y	kernels	-
 mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-
@@ -174,6 +174,17 @@ mut_head_deleted_first	y	kernels	-
 mut_head_token_gen_only	y	kernels	head_kernel
 mut_head_trailing_bytes_accepted	y	kernels	head_kernel
 mut_higher_tok_reads_dead	y	kernels	head_kernel
+mut_hop_bump_before_land	y	glidefs:a_cut_lands_its_snapshot_then_moves_the_epoch_under_the_flush_lock	-
+mut_hop_cut_failure_forgotten	y	glidefs:a_head_with_an_unfenced_snapshot_publishes_nothing_until_the_epoch_moves	-
+mut_hop_cut_unlocked	y	glidefs:a_live_tag_lands_then_moves_the_epoch_under_the_flush_lock	-
+mut_hop_epoch_late	y	glidefs:hop_tests::a_cut_that_lands_during_the_second_scan_keeps_the_pack_the_cut_names	-
+mut_hop_no_relist	y	glidefs:hop_tests::a_fork_chain_never_loses_a_named_pack	-
+mut_hop_open_trusted	y	glidefs:a_head_reopened_after_a_crash_between_put_and_note_copy_moves_the_epoch_before_it_publishes	-
+mut_hop_refused_listed	y	glidefs:a_refused_cuts_snapshot_is_invisible_to_list_and_fork_and_the_cut_fails_loudly	-
+mut_hop_relist_keys_only	y	glidefs:hop_tests::a_manifest_overwritten_after_it_was_read_is_read_again	-
+mut_hop_today	y	kernels	-
+mut_hop_unfenced_published	y	glidefs:a_head_with_an_unfenced_snapshot_publishes_nothing_until_the_epoch_moves	-
+mut_hop_zero_token	-	kernels	-
 mut_image_delete_ignores_inc	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-
 mut_inc_tomb_with_snapshots_left	y	kernels	-
@@ -277,6 +288,7 @@ mut_purge_admits_foreign	y	kernels	-
 mut_purge_admits_stale	claimed	kernels	GATES-1
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_purge_gate_admits_packs	y	kernels	-
+mut_purge_gate_family_set_drifts	y	kernels	-
 mut_purge_gate_skips_image_index	claimed	kernels	GATES-1
 mut_purge_ignores_inc	y	kernels	head_kernel
 mut_purge_manifest_first	claimed	glidefs:a_purge_deletes_a_snapshots_index_entry_before_its_manifest	GATES-1
@@ -284,6 +296,9 @@ mut_purge_plan_ignores_inc	y	kernels	-
 mut_purge_prefix_refuses_all	claimed	kernels	GATES-1
 mut_purge_prefix_unchecked	claimed	kernels	GATES-1
 mut_purge_refuses_clean	claimed	kernels	GATES-1
+mut_purge_refuses_d_keys	y	kernels	-
+mut_purge_refuses_manifest	y	kernels	-
+mut_purge_shape_omits_owners	y	kernels	-
 mut_purging_reopens	y	kernels	head_kernel
 mut_pw_higher_tok_reads_dead	y	kernels	-
 mut_pw_pending_ignores_inc	y	kernels	-
@@ -297,9 +312,12 @@ mut_rebase_when_manifest_moved	y	kernels	head_kernel
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
 mut_reissue_delete_on_retry	y	kernels	-
+mut_release_before_late_register_returns	y	kernels	-
 mut_release_ignores_token	claimed	kernels	GATES-1
 mut_report_refuses_an_indexed_cut	claimed	kernels	GATES-1
 mut_report_without_index	claimed	glidefs:test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source	GATES-1
+mut_reserve_grants_a_taken_name	y	kernels	-
+mut_reserve_overcommits	y	kernels	-
 mut_resize_raises_token	y	kernels	head_kernel
 mut_restage_everything	y	kernels	-
 mut_restage_skips_syncing	y	kernels	-
@@ -323,6 +341,7 @@ mut_seed_ignores_store	-	glidefs:test_a_relocated_export_cuts_above_every_earlie
 mut_seize_admits_lower	y	kernels	head_kernel
 mut_seize_stamps_the_lower	y	kernels	-
 mut_serial_resolve	-	glidefs:s3_requests_of_a_fork_and_of_its_purge	-
+mut_shape_drops_manifest_bases	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_skip_post_claim_head	y	glidefs:a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again	-
 mut_slot_lost_abandons	y	kernels	head_kernel
@@ -351,6 +370,7 @@ mut_token_revision_dominates	y	kernels	-
 mut_tomb_before_object	y	kernels	-
 mut_ublk_forgets_failed_unregister	-	glidefs:a_ublk_device_whose_unregister_failed_is_not_reported_gone_until_the_kernel_says_so	-
 mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_head_is_not_absent	-
+mut_unknown_version_is_same	y	kernels	-
 mut_unlink_dir_sync_forgiven	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
 mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
 mut_unwind_ignores_identity	-	glidefs:an_unwind_never_purges_a_live_same_token_attach	-
@@ -368,6 +388,7 @@ mut_w3_latches_an_equal_token	-	kernels	-
 mut_w3_sync_fences_its_own_token	claimed	kernels	GATES-1
 mut_w3_sync_stamps_held_always	claimed	kernels	GATES-1
 mut_w3_zero_held_never_latches	claimed	kernels	GATES-1
+mut_wait_ignores_deadline	y	kernels	-
 mut_wait_never_gives_up	y	kernels	-
 mut_wal_header_read_error_is_v1	-	glidefs:a_wal_header_that_cannot_be_read_is_an_error_not_v1	-
 mut_worker_panic_forgiven	-	glidefs:a_worker_that_panicked_fails_the_shutdown	-
@@ -404,3 +425,8 @@ mut_gate_reuses_stale_validation	y	kernels	-
 mut_ddb_probe_skips_ttl	y	kernels	-
 mut_ddb_probe_skips_protection	y	kernels	-
 mut_m404_is_lineage_lost	y	kernels	-
+mut_metastore_cap_ignored	-	glidefs:a_value_over_the_backends_cap_is_refused_before_the_store_sees_it	-
+mut_create_retry_adopts_other	y	kernels	-
+mut_scratch_reclaim_unexpired	y	glidefs:a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused	-
+mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
+mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-

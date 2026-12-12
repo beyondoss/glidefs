@@ -199,6 +199,15 @@ struct GcStats {
     leases_waiting: usize,
     /// Claims or deletes a pass did not start because its lease would expire first (left to the next pass).
     claims_expired: usize,
+    /// Passes whose second scan was not trusted because a copy (a fork, a cut, a tag, a promote) landed during it: every pack kept
+    /// (`gc_liveness::epoch_stable`).
+    copy_epoch_moved: usize,
+    /// Passes whose copy epoch could not be read: every pack kept.
+    copy_epoch_unreadable: usize,
+    /// Manifests a pass read again because its re-LIST showed a version it had not read (a fork or tag that landed during the scan).
+    manifests_reread: usize,
+    /// Passes whose re-LIST kept finding manifests it had not read for `gc_hop::MAX_RELIST_ROUNDS` rounds, or could not be run: every pack kept.
+    relist_gave_up: usize,
     /// Lone leases that could not be listed or deleted: logged at error, retried next pass.
     leases_unreaped: usize,
     /// Own layer or blob claims whose delete failed on every try (`attempts::Site::ClaimRelease`): only the owner's token may remove a claim
@@ -239,12 +248,17 @@ struct GcStats {
     index_unreadable: usize,
     /// Orphaned index entries whose conditional delete failed: left, retried next pass.
     index_deletes_failed: usize,
+    /// Stale `Creating` heads deleted (a failed fork's child whose rollback was lost), and those that could not be read or deleted (retried next pass).
+    creating_heads_reaped: usize,
+    creating_heads_failed: usize,
 }
 
 impl GcStats {
     fn merge(&mut self, other: GcStats) {
         self.prefixes_scanned += other.prefixes_scanned;
         self.manifests_scanned += other.manifests_scanned;
+        self.creating_heads_reaped += other.creating_heads_reaped;
+        self.creating_heads_failed += other.creating_heads_failed;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
         self.markers_held_unpublished += other.markers_held_unpublished;
@@ -256,6 +270,10 @@ impl GcStats {
         self.leases_reaped += other.leases_reaped;
         self.leases_waiting += other.leases_waiting;
         self.claims_expired += other.claims_expired;
+        self.copy_epoch_moved += other.copy_epoch_moved;
+        self.copy_epoch_unreadable += other.copy_epoch_unreadable;
+        self.manifests_reread += other.manifests_reread;
+        self.relist_gave_up += other.relist_gave_up;
         self.leases_unreaped += other.leases_unreaped;
         self.claims_undeleted += other.claims_undeleted;
         self.pack_deletes_failed += other.pack_deletes_failed;
@@ -368,6 +386,7 @@ pub async fn run_gc(
     }
     println!("Prefixes scanned:        {}", stats.prefixes_scanned);
     println!("Manifests scanned:       {}", stats.manifests_scanned);
+    println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
@@ -378,6 +397,10 @@ pub async fn run_gc(
     println!("Leases waiting:          {}", stats.leases_waiting);
     println!("Leases unreaped:         {}", stats.leases_unreaped);
     println!("Claims past lease expiry:{}", stats.claims_expired);
+    println!("Copy epoch moved:        {}", stats.copy_epoch_moved);
+    println!("Copy epoch unreadable:   {}", stats.copy_epoch_unreadable);
+    println!("Manifests re-read:       {}", stats.manifests_reread);
+    println!("Re-LIST gave up:         {}", stats.relist_gave_up);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Claims undeleted:        {}", stats.claims_undeleted);
     println!("Pack deletes failed:     {}", stats.pack_deletes_failed);
@@ -1254,6 +1277,13 @@ async fn reconcile_chunk_packs(
         }
     }
 
+    // A fork child head left `Creating` by a failed rollback pins the packs its manifest names as a root: stale ones go before the scan.
+    if !dry_run {
+        let (reaped, failed) = reap_stale_creating_heads_at(content_store, Utc::now()).await;
+        stats.creating_heads_reaped += reaped;
+        stats.creating_heads_failed += failed;
+    }
+
     // First scan: which unnamed packs are worth claiming. Snapshots then manifests, in the kernel's order; a root that cannot be read ends
     // the scans and the pass is incomplete.
     let (complete, _) = scan_roots(content_store, &mut packs, &mut stats).await;
@@ -1391,11 +1421,46 @@ async fn reconcile_chunk_packs(
         .iter()
         .map(|&(key, _, _)| (key, ListedPack { written: pass_start, in_manifest: false, in_snapshot: false }))
         .collect();
-    let (complete2, _) = if second.is_empty() {
-        (true, ())
+    // Theorem H. A snapshot a cut lands during the scan: the copy epoch is read before the first LIST and again after the last read, and a
+    // moved or unreadable epoch keeps every pack. A manifest a fork, a snapshot's tag or a promote lands during the scan: the manifests are
+    // LISTed again after the last read, and what the pass has not read at the version listed is read (again), until a LIST shows nothing
+    // new; the rounds are bounded and a pass that runs out keeps every pack.
+    let (complete2, epoch_moved) = if second.is_empty() {
+        (true, false)
     } else {
-        scan_roots(content_store, &mut second, &mut GcStats::default()).await
+        match content_store.copy_epoch().await {
+            Err(e) => {
+                stats.copy_epoch_unreadable += 1;
+                warn!(error = %e, "every pack kept: the copy epoch could not be read");
+                (false, false)
+            }
+            Ok(mut before) => {
+                let (scanned, mut reads) = scan_roots(content_store, &mut second, &mut GcStats::default()).await;
+                // Mutant `mut_hop_epoch_late`: the epoch is read after the scan's LISTs, so a cut that landed during the scan moved it before.
+                if cfg!(feature = "mut_hop_epoch_late") {
+                    if let Ok(late) = content_store.copy_epoch().await {
+                        before = late;
+                    }
+                }
+                let verified = scanned && relist_manifests(content_store, &mut second, &mut stats, &mut reads).await;
+                match content_store.copy_epoch().await {
+                    Err(e) => {
+                        stats.copy_epoch_unreadable += 1;
+                        warn!(error = %e, "every pack kept: the copy epoch could not be read");
+                        (false, false)
+                    }
+                    Ok(after) => {
+                        let stable = glidefs_kernels::gc_hop::epoch_stable(before, after);
+                        (verified && stable, !stable)
+                    }
+                }
+            }
+        }
     };
+    if epoch_moved {
+        stats.copy_epoch_moved += 1;
+        warn!("every pack kept: a copy landed during the second scan");
+    }
     let mut decisions: Vec<(u32, PackId, FinalAction)> = Vec::with_capacity(claimed.len());
     for &((chunk_idx, pack_id), own_claim, blocking) in &claimed {
         let listed = &second[&(chunk_idx, pack_id)];
@@ -1509,23 +1574,29 @@ async fn settle_lease(
     let base = content_store.base_path().to_string();
     let lease = ObjectPath::from(format!("{base}/gc.lease"));
     let prefix = ObjectPath::from(base.clone());
+    // The pool's copy epoch (`copy.epoch`, Theorem H) is not a root: a prefix holding only it and the lease is lone, and reaping the lease
+    // deletes it with it.
+    let epoch = ObjectPath::from(format!("{base}/copy.epoch"));
     let mut list = content_store.object_store().list(Some(&prefix));
-    let first = list.next().await;
-    let second = if first.is_some() {
-        list.next().await
-    } else {
-        None
-    };
-    drop(list);
-    let expected_lone = match (first, second) {
-        (Some(Ok(m)), None) => m.location == lease,
-        (Some(Err(e)), _) | (_, Some(Err(e))) => {
-            stats.leases_unreaped += 1;
-            tracing::error!(prefix = %base, error = %e, "could not list a prefix to settle its collector lease");
-            return;
+    let mut others = Vec::new();
+    while let Some(item) = list.next().await {
+        match item {
+            Ok(m) if m.location == epoch => {}
+            Ok(m) => {
+                others.push(m.location);
+                if others.len() > 1 {
+                    break;
+                }
+            }
+            Err(e) => {
+                stats.leases_unreaped += 1;
+                tracing::error!(prefix = %base, error = %e, "could not list a prefix to settle its collector lease");
+                return;
+            }
         }
-        _ => false,
-    };
+    }
+    drop(list);
+    let expected_lone = others.len() == 1 && others[0] == lease;
     // The kernel decides even for a prefix that is not lone (the lease is then not read: its expiry cannot make it reapable).
     let expires_ms = if !expected_lone {
         0
@@ -1561,6 +1632,14 @@ async fn settle_lease(
         stats.leases_reaped += 1;
         return;
     }
+    // The epoch first: a lease that cannot be deleted is retried next pass, with the epoch gone or not.
+    if let Err(e) = content_store.object_store().delete(&epoch).await {
+        if !matches!(e, object_store::Error::NotFound { .. }) {
+            stats.leases_unreaped += 1;
+            tracing::error!(prefix = %base, error = %e, "could not delete the copy epoch of a lone collector lease's prefix");
+            return;
+        }
+    }
     match content_store.object_store().delete(&lease).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => {
             stats.leases_reaped += 1;
@@ -1573,25 +1652,137 @@ async fn settle_lease(
     }
 }
 
+/// The manifests a pass has read: name -> the ETag of the version it read (`None`: the store gave none, so the version is never the one a
+/// LIST shows and the manifest is read again until the rounds run out).
+type ManifestReads = HashMap<String, Option<String>>;
+
 /// Scan every snapshot, then every manifest, in the order the kernel gives; set the flags of the packs each names. Returns
-/// `(complete, ())`: `false` if any root could not be read (the scans then stop).
+/// `(complete, manifests read)`: `false` if any root could not be read (the scans then stop).
 async fn scan_roots(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
-) -> (bool, ()) {
+) -> (bool, ManifestReads) {
     let mut complete = true;
+    let mut reads = ManifestReads::new();
     let mut prev = None;
     while let Some(root) = gc_liveness::scan_after(gc_liveness::Kind::Pack, prev) {
         if complete {
             complete = match root {
                 gc_liveness::Root::Snapshots => scan_snapshots(content_store, packs, stats).await,
-                gc_liveness::Root::Manifests => scan_manifests(content_store, packs, stats).await,
+                gc_liveness::Root::Manifests => scan_manifests(content_store, packs, stats, &mut reads).await,
             };
         }
         prev = Some(root);
     }
-    (complete, ())
+    (complete, reads)
+}
+
+/// Read one manifest: the ETag of the version read and the packs it names. A manifest that is gone is `Ok(None)`.
+async fn read_manifest(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    location: &ObjectPath,
+    name: &str,
+) -> Result<Option<(Option<String>, Vec<(u32, PackId)>)>> {
+    let response = match store.get(location).await {
+        Ok(r) => r,
+        Err(object_store::Error::NotFound { .. }) => {
+            warn!(manifest = %name, "manifest disappeared during GC");
+            return Ok(None);
+        }
+        Err(e) => return Err(anyhow::anyhow!("failed to fetch manifest {}: {}", name, e)),
+    };
+    let etag = response.meta.e_tag.clone();
+    let data = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
+    match VolumeManifest::deserialize(&data) {
+        Ok(vm) => Ok(Some((etag, vm.chunk_packs()))),
+        Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
+    }
+}
+
+/// The manifests under `manifests/` now, as `(name, meta)`: no sidecars (`.boot-set`, `.hot-set`).
+async fn list_manifests(content_store: &ContentStore) -> Result<Vec<(String, object_store::ObjectMeta)>> {
+    let prefix_str = format!("{}/manifests/", content_store.base_path());
+    let prefix = ObjectPath::from(prefix_str.clone());
+    let mut stream = content_store.object_store().list(Some(&prefix));
+    let mut out = Vec::new();
+    while let Some(result) = stream.next().await {
+        let meta = result.map_err(|e| anyhow::anyhow!("failed to list manifests: {}", e))?;
+        let path_str = meta.location.to_string();
+        if let Some(r) = path_str.strip_prefix(&prefix_str) {
+            if !r.is_empty() && !crate::block::content_store::is_manifest_sidecar(r) {
+                out.push((r.to_string(), meta));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Theorem H, the manifests a fork, a snapshot's tag or a promote lands during the scan: LIST them again after the last read and read what
+/// the pass has not read at the listed version (`gc_hop::needs_reread`), until a LIST shows nothing new (`gc_hop::relist_next`). A fork
+/// that lands after this LIST has a source this pass already read (it names the pack, so the pack is kept) or one that dropped the pack
+/// before, and its recheck then rolls the child back. `false`: the rounds ran out or a read failed; nothing is deleted then.
+async fn relist_manifests(
+    content_store: &ContentStore,
+    packs: &mut HashMap<(u32, PackId), ListedPack>,
+    stats: &mut GcStats,
+    reads: &mut ManifestReads,
+) -> bool {
+    let store = std::sync::Arc::clone(content_store.object_store());
+    let mut round = 0u32;
+    loop {
+        let listed = match list_manifests(content_store).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(error = %e, "every pack kept: the manifests could not be listed again");
+                stats.relist_gave_up += 1;
+                return false;
+            }
+        };
+        let todo: Vec<(String, ObjectPath)> = listed
+            .into_iter()
+            .filter(|(name, meta)| {
+                let same = matches!((reads.get(name), &meta.e_tag), (Some(Some(read)), Some(listed)) if read == listed);
+                glidefs_kernels::gc_hop::needs_reread(reads.contains_key(name), same)
+            })
+            .map(|(name, meta)| (name, meta.location))
+            .collect();
+        match glidefs_kernels::gc_hop::relist_next(todo.is_empty(), round) {
+            glidefs_kernels::gc_hop::RelistStep::Done => return true,
+            glidefs_kernels::gc_hop::RelistStep::GiveUp => {
+                stats.relist_gave_up += 1;
+                warn!(round, "every pack kept: manifests kept landing faster than they were read");
+                return false;
+            }
+            glidefs_kernels::gc_hop::RelistStep::Reread => {}
+        }
+        stats.manifests_reread += todo.len();
+        let mut results = futures::stream::iter(todo.into_iter().map(|(name, location)| {
+            let store = std::sync::Arc::clone(&store);
+            async move { read_manifest(&store, &location, &name).await.map(|r| (name, r)) }
+        }))
+        .buffer_unordered(16);
+        while let Some(result) = results.next().await {
+            match result {
+                Ok((name, Some((etag, pack_ids)))) => {
+                    for id in pack_ids {
+                        if let Some(listed) = packs.get_mut(&id) {
+                            listed.in_manifest = true;
+                        }
+                    }
+                    reads.insert(name, etag);
+                }
+                Ok((_, None)) => {}
+                Err(e) => {
+                    warn!("{}", e);
+                    stats.manifest_errors += 1;
+                    stats.relist_gave_up += 1;
+                    return false;
+                }
+            }
+        }
+        round += 1;
+    }
 }
 
 enum ChunkKey {
@@ -1631,23 +1822,39 @@ async fn markers_block(
     for (key, token) in content_store.list_markers(chunk_idx, pack_id).await? {
         let reclaimable = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
-                // A manifest that exists but does not parse is unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One
-                // read decides both.
-                let (stamp, unparsed) = match content_store.get_manifest(&volume).await? {
-                    Some((data, _)) => match VolumeManifest::deserialize(&data) {
-                        Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
-                        Err(e) => {
-                            warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's manifest does not parse");
-                            // Mutant: an unparsable holder manifest reads as "no manifest", so the definition decides.
+                // Where the holder's stamp is kept is the kernel's call (`stamp_source`): a volume's is its head, a base's its manifest object, and a
+                // bless scratch cache has neither (a base writer: no head, no scratch manifest). A record that exists but does not parse is
+                // unreadable: it blocks (warned; the root scan counts it in manifest_errors and, being incomplete, keeps every pack too). One read
+                // decides both. A base has no definition: an absent manifest there means "not published yet", never "gone".
+                let holder = gc_liveness::holder_of(volume.as_bytes());
+                let (stamp, unparsed) = match gc_liveness::stamp_source(holder) {
+                    gc_liveness::StampSource::Manifest => match content_store.get_manifest(&volume).await? {
+                        Some((data, _)) => match VolumeManifest::deserialize(&data) {
+                            Ok(vm) => (Some((vm.generation, vm.lease_revision)), false),
+                            Err(e) => {
+                                warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's manifest does not parse");
+                                // Mutant: an unparsable holder manifest reads as "no manifest", so the definition decides.
+                                (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
+                            }
+                        },
+                        None => (None, false),
+                    },
+                    gc_liveness::StampSource::Head => match content_store.heads()?.read(&volume).await {
+                        Ok(Some(r)) => (Some(((r.head().tok >> 64) as u64, r.head().tok as u64)), false),
+                        Ok(None) => (None, false),
+                        // A head that does not decode is unreadable like an unparsable manifest: it blocks and the pass counts it.
+                        Err(e @ crate::head::Error::Corrupt { .. }) => {
+                            warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's head does not decode");
                             (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
                         }
+                        // A head that cannot be read now says nothing about the volume: the marker cannot be judged (the caller keeps the pack and counts it).
+                        Err(e) => return Err(crate::block::content_store::ContentStoreError::from(e).into()),
                     },
-                    None => (None, false),
+                    gc_liveness::StampSource::Nowhere => (None, false),
                 };
                 // What kind of holder this is is the kernel's call (`holder_of`): only a volume has a definition to read (any other kind is
                 // passed `Def::Found`, which the kernel ignores for it); a base and a bless scratch cache with no manifest have not
                 // published yet; an unknown shape blocks.
-                let holder = gc_liveness::holder_of(volume.as_bytes());
                 let definition = if unparsed || holder != Holder::Volume {
                     Def::Found
                 } else {
@@ -1666,7 +1873,7 @@ async fn markers_block(
                     stats.markers_unknown += 1;
                     warn!(volume, chunk_idx, pack_id, "marker kept: the volume's definition could not be read (not a 404)");
                 }
-                !unparsed && gc_liveness::marker_reclaimable(stamp, holder, definition, (generation, lease))
+                !unparsed && gc_liveness::marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())
             }
             None => false,
         };
@@ -1716,12 +1923,13 @@ struct ListedPack {
     in_snapshot: bool,
 }
 
-/// Scan every live manifest 16-wide; mark the listed packs each names. `false`: a manifest could not be read (a manifest that vanished
-/// between the listing and its read is deleted, not unreadable).
+/// Scan every live manifest 16-wide; mark the listed packs each names; record the version of each read in `reads`. `false`: a manifest could
+/// not be read (a manifest that vanished between the listing and its read is deleted, not unreadable).
 async fn scan_manifests(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
+    reads: &mut ManifestReads,
 ) -> bool {
     let manifests_prefix_str = format!("{}/manifests/", content_store.base_path());
     let manifests_prefix = ObjectPath::from(manifests_prefix_str.clone());
@@ -1738,31 +1946,102 @@ async fn scan_manifests(
                 let name = match path_str.strip_prefix(&prefix) {
                     Some(r) if !r.is_empty() && !crate::block::content_store::is_manifest_sidecar(r) => r.to_string(),
                     // skip legacy sidecars (.boot-set, .hot-set) + non-manifest entries
-                    _ => return Ok(None),
+                    _ => return Ok::<_, anyhow::Error>(None),
                 };
-                let response = match store.get(&meta.location).await {
-                    Ok(r) => r,
-                    Err(object_store::Error::NotFound { .. }) => {
-                        warn!(manifest = %name, "manifest disappeared during GC");
-                        return Ok(None);
-                    }
-                    Err(e) => return Err(anyhow::anyhow!("failed to fetch manifest {}: {}", name, e)),
-                };
-                let data = response
-                    .bytes()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
-                match VolumeManifest::deserialize(&data) {
-                    Ok(vm) => Ok(Some(vm.chunk_packs())),
-                    Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
-                }
+                Ok(read_manifest(&store, &meta.location, &name).await?.map(|read| (name, read)))
             }
         })
         .buffer_unordered(16);
     while let Some(result) = results.next().await {
         match result {
-            Ok(Some(pack_ids)) => {
+            Ok(Some((name, (etag, pack_ids)))) => {
                 for id in pack_ids {
+                    if let Some(listed) = packs.get_mut(&id) {
+                        listed.in_manifest = true;
+                    }
+                }
+                reads.insert(name, etag);
+                stats.manifests_scanned += 1;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!("{}", e);
+                stats.manifest_errors += 1;
+                return false;
+            }
+        }
+    }
+    scan_heads(content_store, packs, stats).await
+}
+
+/// Delete every head still `Creating` after `CREATING_REAP_MS` (`gc_liveness::creating_head_reapable`: its create died or its rollback delete failed
+/// and was forgotten with its process; a live create is `Live` or rolled back in seconds). The delete is conditional on the version judged
+/// (`HeadRegister::reap_creating`). A head that cannot be read or deleted is counted and left for the next pass; it stays a root meanwhile.
+pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, now: DateTime<Utc>) -> (usize, usize) {
+    let (mut reaped, mut failed) = (0, 0);
+    let Ok(heads) = content_store.heads() else { return (0, 0) };
+    let store = std::sync::Arc::clone(content_store.object_store());
+    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
+    let mut list = store.list(Some(&prefix));
+    while let Some(entry) = list.next().await {
+        let Ok(meta) = entry else { return (reaped, failed + 1) };
+        let age_ms = (now - meta.last_modified).num_milliseconds().max(0) as u64;
+        // Only a head old enough could be reaped: the others are not read.
+        if !gc_liveness::creating_head_reapable(true, age_ms) {
+            continue;
+        }
+        let Some(name) = meta.location.filename().map(str::to_string) else { continue };
+        match heads.read(&name).await {
+            Ok(Some(r)) if gc_liveness::creating_head_reapable(r.head().life == crate::head::HeadLife::Creating, age_ms) => {
+                match heads.reap_creating(&name, r.head().inc, r.head().ver).await {
+                    Ok(true) => {
+                        warn!(volume = %name, age_ms, "deleted a stale Creating head (its create died or its rollback was lost)");
+                        reaped += 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(volume = %name, error = %e, "a stale Creating head could not be deleted: retried next pass");
+                        failed += 1;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(volume = %name, error = %e, "a head could not be read to judge it: retried next pass");
+                failed += 1;
+            }
+        }
+    }
+    (reaped, failed)
+}
+
+/// Every volume's manifest is its head's (`h/{h}/{vol}`, DESIGN-v5.1 s2): each head is a root, and the `chunks/` packs its manifest names are live.
+/// `false`: a head could not be listed, read or decoded (the pass is incomplete and keeps every pack).
+async fn scan_heads(
+    content_store: &ContentStore,
+    packs: &mut HashMap<(u32, PackId), ListedPack>,
+    stats: &mut GcStats,
+) -> bool {
+    let store = std::sync::Arc::clone(content_store.object_store());
+    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
+    let mut list = store.list(Some(&prefix));
+    while let Some(entry) = list.next().await {
+        let outcome: Result<Option<Vec<(u32, PackId)>>> = async {
+            let meta = entry.map_err(|e| anyhow::anyhow!("failed to list heads: {}", e))?;
+            let response = match store.get(&meta.location).await {
+                Ok(r) => r,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(anyhow::anyhow!("failed to fetch head {}: {}", meta.location, e)),
+            };
+            let bytes = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read head {} bytes: {}", meta.location, e))?;
+            let (_, body) = crate::head::decode(meta.location.as_ref(), &bytes).map_err(|e| anyhow::anyhow!("corrupt head {}: {}", meta.location, e))?;
+            let vm = VolumeManifest::deserialize(&body.manifest).map_err(|e| anyhow::anyhow!("failed to parse the manifest of head {}: {}", meta.location, e))?;
+            Ok(Some(vm.chunk_packs()))
+        }
+        .await;
+        match outcome {
+            Ok(Some(ids)) => {
+                for id in ids {
                     if let Some(listed) = packs.get_mut(&id) {
                         listed.in_manifest = true;
                     }
@@ -1939,6 +2218,17 @@ impl GcTestReport {
     pub fn claims_expired(&self) -> usize {
         self.stats.claims_expired
     }
+    pub fn copy_epoch_moved(&self) -> usize {
+        self.stats.copy_epoch_moved
+    }
+
+    pub fn manifests_reread(&self) -> usize {
+        self.stats.manifests_reread
+    }
+
+    pub fn relist_gave_up(&self) -> usize {
+        self.stats.relist_gave_up
+    }
     pub fn leases_unreaped(&self) -> usize {
         self.stats.leases_unreaped
     }
@@ -2003,6 +2293,8 @@ impl GcTestReport {
     }
 }
 
+#[cfg(test)]
+mod hop_tests;
 #[cfg(test)]
 #[path = "gc_cost_test.rs"]
 mod gc_cost;
@@ -3202,23 +3494,29 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x2020202020202020;
         cs.stream_chunk_pack(0, pack, one_block_pack(2), 4096, &owner("vm1", 1)).await.unwrap();
-        // The volume's manifest (token 1) exists and names nothing yet.
+        // The volume's head (token 1) exists and its manifest names nothing yet.
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.generation = 1;
-        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        let tok1 = crate::block::fence::compose_token(1, 0);
+        let handle = match cs.heads().unwrap().create("vm1", tok1, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap() {
+            crate::head::Created::Created(h) => h,
+            _ => panic!("fresh volume"),
+        };
+        let commit = |vm: &VolumeManifest| crate::head::Commit { manifest: vm.serialize().unwrap().into(), held: tok1, cut: false, keys: vec![] };
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "a pack with a live holder's marker is not deleted, at any grace");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
         // The manifest naming it is published: the marker goes with it, the manifest keeps the pack.
         vm.append_pack(0, PackRef::Chunk(pack), None);
-        cs.put_manifest_published("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        let ticket = cs.begin_publish();
+        handle.commit(commit(&vm)).await.unwrap();
+        cs.end_publish(ticket, &vm.all_pack_ids()).await;
         assert!(cs.list_markers(0, pack).await.unwrap().is_empty());
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "named by the manifest");
         // Nothing names it and no marker stands: it goes, at grace zero.
         let vm2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        cs.put_manifest("vm1", vm2.serialize().unwrap(), None).await.unwrap();
+        handle.commit(commit(&vm2)).await.unwrap();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 1);
         assert!(cs.list_claims(0, pack).await.unwrap().is_empty(), "the delete leaves no claim behind");
@@ -3234,10 +3532,10 @@ mod tests {
         // Superseded: marker under token 1, the manifest carries token 2.
         let p1: PackId = 0x3131313131313131;
         cs.stream_chunk_pack(0, p1, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
-        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.generation = 2;
-        cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        // Gone: no manifest, no definition.
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let made = cs.heads().unwrap().create("vm1", crate::block::fence::compose_token(2, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
+        // Gone: no head, no definition.
         let p2: PackId = 0x3232323232323232;
         cs.stream_chunk_pack(0, p2, one_block_pack(4), 4096, &owner("vmgone", 1)).await.unwrap();
         // First manifest in flight: the definition exists, the manifest does not.
@@ -3296,7 +3594,7 @@ mod tests {
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3838383838383838;
         cs.stream_chunk_pack(0, pack, one_block_pack(8), 4096, &owner("vmbad", 1)).await.unwrap();
-        cs.put_manifest("vmbad", b"garbage".to_vec(), None).await.unwrap();
+        s3.put(&ObjectPath::from(format!("test/exports/vm1/{}", crate::head::key_of("vmbad"))), object_store::PutPayload::from_static(b"garbage")).await.unwrap();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "an unparsable holder manifest is not 'the volume is gone'");
         assert!(report.manifest_errors() >= 1, "and the pass counts it");
@@ -3383,7 +3681,7 @@ mod tests {
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3737373737373737;
         cs.stream_chunk_pack(0, pack, one_block_pack(7), 4096, &owner("vmnew", 1)).await.unwrap();
-        faulty.fail_on_get(&format!("test/exports/vm1/{}", crate::block::manifest::manifest_s3_key("vmnew")));
+        faulty.fail_on_get(&format!("test/exports/vm1/{}", crate::head::key_of("vmnew")));
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 0, "an unjudgeable marker blocks the delete");
         assert!(report.markers_unreadable() >= 1, "the pass counts the pack it kept for that");
@@ -3398,7 +3696,7 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3434343434343434;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
-        let other = now_ms() << 16;
+        let other = (now_ms() - 60_000) << 16; // a live pass (its lease window is 15 min), not the token this pass takes
         cs.claim_pack(0, pack, other).await.unwrap();
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
@@ -3527,8 +3825,9 @@ mod tests {
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        // Scan 1 reads the manifest, then the claims, then scan 2 reads it again: the circuit opens right after that read.
-        *faulty.open_circuit_after_get.lock().unwrap() = Some(("manifests/".into(), 2, Arc::clone(&cb)));
+        // The pass reads the copy epoch before scan 2 and again after its last read (Theorem H): the circuit opens right after the second read,
+        // before any delete is sent.
+        *faulty.open_circuit_after_get.lock().unwrap() = Some(("copy.epoch".into(), 2, Arc::clone(&cb)));
         let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
         #[derive(Clone)]
         struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -3672,7 +3971,8 @@ mod tests {
         inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(25));
         // The bless dedups against the marked pack: its marker lands under the scratch's name.
         for scratch in ["bless-oci-img", "bless-erofs-img"] {
-            let (again, _) = cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner(scratch, 0)).await.unwrap();
+            // A live bless's token: taken now (a token is `now_ms << 16 | n`), so its bless may still publish.
+            let (again, _) = cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner(scratch, now_ms() << 16)).await.unwrap();
             assert_eq!(again, pack, "a dedup hit: the same pack");
         }
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 2);
@@ -3689,6 +3989,34 @@ mod tests {
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), "the base copied from the scratch names a pack that exists");
     }
 
+    /// A bless that crashed mid-scratch (its markers pending in a store that died with it, no manifest, no head) pins its pack until the collector
+    /// decides its bless is dead: its token (`now_ms << 16 | n`) is older than `SCRATCH_MARKER_TTL_MS` + `REAP_MARGIN_MS`. A younger one (a live
+    /// bless) keeps blocking. Red under `mut_scratch_reclaim_unexpired` (a live bless's marker is reclaimed) and `mut_scratch_marker_reclaimable`.
+    #[tokio::test]
+    async fn a_crashed_bless_scratch_marker_is_reclaimed_once_its_token_is_dead() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let (live, dead): (PackId, PackId) = (0x4a4a4a4a4a4a4a4a, 0x4b4b4b4b4b4b4b4b);
+        let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
+        let (g_live, l) = gc_liveness::scratch_token(((now_ms() - 60_000) << 16) | 1);
+        let (g_dead, _) = gc_liveness::scratch_token(((now_ms() - ttl - 60_000) << 16) | 1);
+        // Two blesses crashed: one a minute ago (it may be the live one), one past the TTL. The crash is the missing `end_scratch`.
+        let live_owner = crate::block::content_store::PublishOwner::new("bless-oci-live", g_live, l);
+        let dead_owner = crate::block::content_store::PublishOwner::new("bless-oci-dead", g_dead, l);
+        cs.stream_chunk_pack(0, live, one_block_pack(15), 4096, &live_owner).await.unwrap();
+        cs.stream_chunk_pack(0, dead, one_block_pack(16), 4096, &dead_owner).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let mut deleted = 0;
+        for _ in 0..3 {
+            deleted += reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap().packs_deleted();
+        }
+        assert_eq!(deleted, 1, "only the dead bless's pack is collected");
+        let packs = list_all_packs(&cs).await.unwrap();
+        assert!(packs.contains(&(0, live)), "a bless that may still publish keeps its pack");
+        assert!(!packs.contains(&(0, dead)), "a crashed bless's pack stops being pinned");
+        assert_eq!(cs.list_markers(0, live).await.unwrap().len(), 1);
+    }
+
     /// The scratch holder's own end releases its markers: a bless that failed after its uploads (a pack no manifest names, its marker pending in
     /// the bless's store) ends with `end_scratch`; the scratch's token (a bless's, never superseded) would otherwise pin the pack for ever
     /// (the collector counts it). The collector then deletes the pack. Red under
@@ -3698,7 +4026,7 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let scratch: PackId = 0x4141414141414141;
-        let (g, l) = gc_liveness::scratch_token(7);
+        let (g, l) = gc_liveness::scratch_token((now_ms() << 16) | 7);
         cs.stream_chunk_pack(0, scratch, one_block_pack(12), 4096, &crate::block::content_store::PublishOwner::new("bless-oci-img", g, l)).await.unwrap();
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();

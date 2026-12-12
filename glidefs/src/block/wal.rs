@@ -649,6 +649,40 @@ impl Wal {
         Ok(outcome.entries)
     }
 
+    /// Every record of a V2 WAL, in file order: intact (with its counters) or bad (complete or short), and what each bad one looked like.
+    /// A read error that is not a short record fails the replay (`flushing_file::replay_read_verdict`).
+    fn read_slots(reader: &mut impl Read) -> io::Result<(Vec<(bool, Option<Intact>)>, std::collections::HashMap<usize, bool>)> {
+        use std::collections::HashMap;
+        // Every record, in file order: intact (with its counters) or bad (complete or short).
+        let mut slots: Vec<(bool, Option<Intact>)> = Vec::new();
+        // What a bad record looked like, by index into `slots` (a diagnosis aid: a page-sized hole of zeros and a garbled record read differently).
+        let mut bad_zero: HashMap<usize, bool> = HashMap::new();
+        loop {
+            match Self::read_entry(reader) {
+                Ok(Entry::Intact(rec)) => slots.push((true, Some(rec))),
+                Ok(Entry::Eof) => break,
+                Ok(Entry::Bad { zero }) => {
+                    bad_zero.insert(slots.len(), zero);
+                    slots.push((true, None));
+                }
+                // A short record is the torn tail; any other read error (EIO) is not: it must not silently drop the entries after it.
+                // Decided by `flushing_file::replay_read_verdict`.
+                Err(e) => {
+                    use glidefs_kernels::flushing_file::{ReadFailure, Replay as Rp, replay_read_verdict};
+                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof { ReadFailure::ShortRecord } else { ReadFailure::Io };
+                    match replay_read_verdict(failure) {
+                        Rp::StopAtTornTail => {
+                            slots.push((false, None));
+                            break;
+                        }
+                        Rp::FailRead => return Err(e),
+                    }
+                }
+            }
+        }
+        Ok((slots, bad_zero))
+    }
+
     /// Replay a WAL file, judging every record with `durability::wal_record_verdict`: an intact record is kept; a bad record (short, or
     /// failing its CRC) that a completed WAL sync covered is counted in `corrupt_records` for the caller to refuse
     /// (`durability::recover_plan`): it may have held an acknowledged dirty mark; every other bad record is dropped and counted in
@@ -680,33 +714,7 @@ impl Wal {
         file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64))?;
         let mut reader = io::BufReader::new(file);
 
-        // Every record, in file order: intact (with its counters) or bad (complete or short).
-        let mut slots: Vec<(bool, Option<Intact>)> = Vec::new();
-        // What a bad record looked like, by index into `slots` (a diagnosis aid: a page-sized hole of zeros and a garbled record read differently).
-        let mut bad_zero: HashMap<usize, bool> = HashMap::new();
-        loop {
-            match Self::read_entry(&mut reader) {
-                Ok(Entry::Intact(rec)) => slots.push((true, Some(rec))),
-                Ok(Entry::Eof) => break,
-                Ok(Entry::Bad { zero }) => {
-                    bad_zero.insert(slots.len(), zero);
-                    slots.push((true, None));
-                }
-                // A short record is the torn tail; any other read error (EIO) is not: it must not silently drop the entries after it.
-                // Decided by `flushing_file::replay_read_verdict`.
-                Err(e) => {
-                    use glidefs_kernels::flushing_file::{ReadFailure, Replay as Rp, replay_read_verdict};
-                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof { ReadFailure::ShortRecord } else { ReadFailure::Io };
-                    match replay_read_verdict(failure) {
-                        Rp::StopAtTornTail => {
-                            slots.push((false, None));
-                            break;
-                        }
-                        Rp::FailRead => return Err(e),
-                    }
-                }
-            }
-        }
+        let (slots, bad_zero) = Self::read_slots(&mut reader)?;
 
         // From the end: the first intact record after each bad one, and the highest `done` among the intact records after it of its session.
         let mut tally = Tally::default();
@@ -934,12 +942,31 @@ mod tests {
         wal.append_batch(&mut buf).unwrap();
     }
 
-    /// F-DUR10 (`mut_f10_today`): an I/O error mid-read is not a torn tail. A directory opens for reading and fails the read with EISDIR.
+    /// A reader that yields its bytes, then fails with EIO (a medium error mid-WAL).
+    struct EioAfter(std::io::Cursor<Vec<u8>>);
+    impl io::Read for EioAfter {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(io::Error::from_raw_os_error(5)),
+                n => Ok(n),
+            }
+        }
+    }
+
+    /// F-DUR10 (`mut_f10_today`): an I/O error mid-read is not a torn tail. The production record loop (`read_slots`, which `replay_outcome`
+    /// runs after the header probe) reads one intact record, then EIO: the replay fails with that error and does not keep the prefix.
     #[test]
     fn test_replay_fails_on_an_io_error_instead_of_dropping_the_rest() {
         let dir = TempDir::new().unwrap();
-        let err = Wal::replay(dir.path(), 0).expect_err("an I/O error is not a torn tail");
-        assert_ne!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let wal_path = dir.path().join("eio.wal");
+        {
+            let wal = Wal::open(&wal_path).unwrap();
+            append_test_entry(&wal, 1);
+        }
+        let bytes = std::fs::read(&wal_path).unwrap();
+        let mut reader = EioAfter(std::io::Cursor::new(bytes[WAL_HEADER_BYTES..].to_vec()));
+        let err = Wal::read_slots(&mut reader).err().expect("an I/O error is not a torn tail");
+        assert_eq!(err.raw_os_error(), Some(5));
     }
 
     /// A torn last record still replays the prefix.

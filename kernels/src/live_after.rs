@@ -48,6 +48,7 @@ proof fn lemma_apply_concat(m: Map<u32, bool>, a: Seq<(u32, bool)>, b: Seq<(u32,
 }
 
 /// One entry applied to `m`, with the live count kept in step.
+#[allow(clippy::assign_op_pattern)] // verus! exec code: keep the form Verus verifies
 fn absorb(m: &mut HashMap<u32, bool>, count: &mut u128, entries: &[(u32, bool)])
     requires
         *old(count) < 0x1_0000_0000_0000_0000_0000_0000u128,

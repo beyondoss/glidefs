@@ -35,8 +35,12 @@ pub enum ContentStoreError {
     #[error("S3 concurrency semaphore closed")]
     SemaphoreClosed,
 
-    #[error("purge refused to delete {0}: it is a pack's key")]
-    PurgeRefused(String),
+    /// A root this head landed has not been covered by the copy epoch and the epoch cannot be moved: nothing is published (`gc_hop::publish_fence`).
+    #[error("a landed copy is not covered by the copy epoch and the epoch cannot be moved: {0}")]
+    CopyUnfenced(String),
+
+    #[error("purge refused to delete {0}: {1}")]
+    PurgeRefused(String, &'static str),
 
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
@@ -81,6 +85,14 @@ pub enum ContentStoreError {
 
     #[error("purge incomplete: {0}")]
     PurgeIncomplete(&'static str),
+
+    /// The metadata store failed a head call (an ambiguous answer, or a refused value): the head is as it was, or the caller reads it again.
+    #[error("head store: {0}")]
+    HeadStore(String),
+
+    /// The head kernel refused the step (a pack name outside the slot window, a bad life, a stale incarnation).
+    #[error("the head kernel refused: {0}")]
+    HeadRefused(String),
 }
 
 /// What [`ContentStore::create_base`] answered.
@@ -278,6 +290,11 @@ pub struct StoreObject<T> {
 }
 
 impl<T> StoreObject<T> {
+    /// An object as a store returned it: `version` is its ETag.
+    pub fn new(inner: T, version: Option<String>) -> Self {
+        Self { inner, version }
+    }
+
     pub fn get(&self) -> &T {
         &self.inner
     }
@@ -319,21 +336,14 @@ pub struct PutAcked {
 /// What a fork copied its child manifest from.
 #[derive(Clone, Copy, Debug)]
 pub enum ForkSource<'a> {
+    /// A base's manifest object (`manifests/bases/{n}`).
     Manifest(&'a str),
+    /// A volume's head (`h/{h}/{vol}`): its version is the head's ETag.
+    Head(&'a str),
     Snapshot(&'a str, u64),
 }
 
-/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
-/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
-/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed.
-pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> glidefs_kernels::copy_verdict::SourceRead {
-    use glidefs_kernels::copy_verdict::{Head, SObs, SourceRead, sameness};
-    let s = match now {
-        None => SObs::Absent,
-        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
-    };
-    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
-}
+pub use glidefs_kernels::copy_verdict::fork_source_read;
 
 /// The recheck of a fork of a manifest (a base or a volume): `copy_verdict::copy_verdict` over [`fork_source_read`].
 pub fn fork_source_verdict(
@@ -476,6 +486,24 @@ impl ContentStoreError {
     }
 }
 
+/// A head register refusal as the manifest publish's failure (`manifest_publish::Failure`), the one taxonomy the flush ending and the fence latch
+/// read: a newer holder or a lost slot is a conflict the writer cannot commit through, a purged head is gone, a lost rebase race is `Raced`.
+impl From<crate::head::Error> for ContentStoreError {
+    fn from(e: crate::head::Error) -> Self {
+        use crate::head::Error as H;
+        match e {
+            H::Fenced { stored } => Self::ManifestFenced { generation: (stored >> 64) as u64, lease_revision: stored as u64 },
+            H::HaltConflict | H::Refused(crate::head::Refusal::Fenced) => Self::ManifestFenced { generation: 0, lease_revision: 0 },
+            H::Gone | H::NotFound => Self::ManifestGone("head".to_string()),
+            H::Raced => Self::ManifestRaced("head".to_string()),
+            H::LivePeer | H::SlotLost(_) | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
+            H::Store(f) => Self::HeadStore(f.to_string()),
+            H::Corrupt { key, why } => Self::Undecodable(format!("head {key}: {why}")),
+            H::Refused(r) => Self::HeadRefused(format!("{r:?}")),
+        }
+    }
+}
+
 impl From<object_store::Error> for ContentStoreError {
     fn from(e: object_store::Error) -> Self {
         match e {
@@ -526,6 +554,11 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// The store's conditional DELETE, which the pool's head register needs (`heads`). Tests get the stand-in; production passes S3's.
+    cond_delete: Option<Arc<dyn crate::metastore::CondDelete>>,
+    /// This head owes the copy epoch a bump (`gc_hop::unfenced_after_cut`, `unfenced_on_open`): a root it landed may not be covered. Its next
+    /// manifest publish moves the epoch first, and publishes nothing if it cannot, so the head cannot drop a pack that root names.
+    unfenced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
@@ -581,7 +614,7 @@ pub fn is_manifest_sidecar(relative: &str) -> bool {
 impl ContentStore {
     pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str) -> Self {
         Self {
-            object_store,
+            object_store: Arc::clone(&object_store),
             base_path: base_path.trim_end_matches('/').to_string(),
             circuit_breaker: None,
             upload_semaphore: None,
@@ -589,7 +622,33 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            #[cfg(any(test, feature = "test-utils"))]
+            cond_delete: Some(Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&object_store)))),
+            #[cfg(not(any(test, feature = "test-utils")))]
+            cond_delete: None,
+            unfenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// The conditional DELETE this pool's heads use (`ExportRouter::with_cond_delete`).
+    pub fn with_cond_delete(mut self, cd: Option<Arc<dyn crate::metastore::CondDelete>>) -> Self {
+        self.cond_delete = cd.or(self.cond_delete);
+        self
+    }
+
+    /// The head register of this pool: `h/{h}/{vol}` under the pool prefix (DESIGN-v5.1 s1). A store with no conditional DELETE has none.
+    pub fn heads(&self) -> Result<crate::head::HeadRegister, ContentStoreError> {
+        let cd = self.cond_delete.clone().ok_or_else(|| ContentStoreError::PurgeIncomplete("no conditional DELETE: the head register needs S3's"))?;
+        let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
+        Ok(crate::head::HeadRegister::new(Arc::new(meta)))
+    }
+
+    /// Attach an existing head at `held`. The process that held it may have died between landing a cut and moving the copy epoch, so the
+    /// store is opened on an existing head (`opened_on_head`) by the same call: no attach path can forget it.
+    pub async fn attach_head(&self, name: &str, held: u128) -> Result<crate::head::HeadHandle, crate::head::Error> {
+        let handle = self.heads().map_err(|e| crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string())))?.attach(name, held).await?;
+        self.opened_on_head(true);
+        Ok(handle)
     }
 
     /// Attach a shared circuit breaker for S3 calls.
@@ -661,6 +720,7 @@ impl ContentStore {
     ) -> Result<ManifestSeen, ContentStoreError> {
         use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
+        self.fence_before_publish().await?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
         let opts = match publish_mode(seen.kind()) {
@@ -870,7 +930,7 @@ impl ContentStore {
     pub async fn delete_manifest(&self, db: &str, name: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or(ContentStoreError::PurgeRefused(key))?;
+        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or_else(|| ContentStoreError::PurgeRefused(key.clone(), glidefs_kernels::purge_gate::purge_refusal(db, &key)))?;
         let path = ObjectPath::from(target.key());
         let result = self.object_store.delete(&path).await;
         self.record_s3_result(&result);
@@ -1116,6 +1176,9 @@ impl ContentStore {
         sequence: u64,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
+        if !self.snapshot_visible(name, sequence) {
+            return Ok(None);
+        }
         let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence));
         let path = ObjectPath::from(key);
         let result = self.object_store.get(&path).await;
@@ -1134,7 +1197,16 @@ impl ContentStore {
     /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
     pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
         self.check_circuit()?;
+        if let ForkSource::Snapshot(name, sequence) = source && !self.snapshot_visible(name, sequence) {
+            return Ok(None);
+        }
         let key = match source {
+            ForkSource::Head(name) => {
+                return match self.heads()?.read(name).await? {
+                    Some(read) => Ok(Some(Some(read.etag))),
+                    None => Ok(None),
+                };
+            }
             ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
             ForkSource::Snapshot(name, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)),
         };
@@ -1163,7 +1235,7 @@ impl ContentStore {
                     return Err(e.into());
                 }
             };
-            if let Some(filename) = meta.location.filename() && let Ok(seq) = filename.parse::<u64>() {
+            if let Some(filename) = meta.location.filename() && let Ok(seq) = filename.parse::<u64>() && self.snapshot_visible(name, seq) {
                 sequences.push(seq);
             }
         }
@@ -2274,6 +2346,128 @@ impl ContentStore {
         }
     }
 
+    /// A root a copy landed is taken back: a cut's snapshot or a live tag whose copy epoch could not be moved (`note_copy` failed), taken back
+    /// before the head's flush lock is released, so no root the epoch never covered outlives the lock. A delete the store does not confirm leaves the key
+    /// owed (counted in `take_backs_failed`, logged at error, retried by `settle_takebacks`); [`Self::snapshot_owed`] says whether it still is.
+    pub async fn take_back_snapshot(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        let owed = self.delete_or_owe(&path, "snapshot whose copy epoch could not be moved").await;
+        if owed {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        owed
+    }
+
+    /// [`Self::take_back_snapshot`] for a tag (`manifests/{tag}`): also a snapshot's tag whose source was deleted before the recheck.
+    pub async fn take_back_tag(&self, tag: &str) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, manifest_s3_key(tag)));
+        let owed = self.delete_or_owe(&path, "tag whose copy epoch could not be moved").await;
+        if owed {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        owed
+    }
+
+    /// Whether the snapshot's take-back delete is still owed after one more try: such a snapshot is not served (an owned-cut retry must not
+    /// answer a cut the epoch never covered).
+    pub async fn snapshot_owed(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        if !self.owed_takebacks.lock().contains(&path) {
+            return false;
+        }
+        self.settle_takebacks().await;
+        self.owed_takebacks.lock().contains(&path)
+    }
+
+    /// Whether the snapshot may be listed, read for a fork or restored: not while a take-back of it is owed (`gc_hop::snapshot_visible`).
+    /// Read-only and synchronous, so the listing and the fork's reads consult the same fence a cut's refusal sets.
+    fn snapshot_visible(&self, name: &str, sequence: u64) -> bool {
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, sequence)));
+        let owed = self.owed_takebacks.lock().contains(&path);
+        glidefs_kernels::gc_hop::snapshot_visible(owed)
+    }
+
+    /// This store is opened on a head, `existing` when the store already held its manifest: the process that held it may have died between
+    /// landing a cut and moving the epoch, which a new head (no manifest, so no root of its own) cannot have done. The kernel decides.
+    pub fn opened_on_head(&self, existing: bool) {
+        if glidefs_kernels::gc_hop::unfenced_on_open(existing) {
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A cut landed its snapshot and its bump's result is `bump_ok`: a failed bump leaves a root the epoch never covered, whatever became of
+    /// the take-back.
+    pub fn note_cut_bump(&self, bump_ok: bool) {
+        if glidefs_kernels::gc_hop::unfenced_after_cut(bump_ok) {
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether this head still owes the epoch a bump.
+    pub fn is_unfenced(&self) -> bool {
+        self.unfenced.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Before a manifest publish (the head may drop a pack): move the epoch if a landed root is not covered, and publish nothing if it cannot
+    /// (`gc_hop::publish_fence`). The bump follows every root that owed it, so it covers them.
+    pub(crate) async fn fence_before_publish(&self) -> Result<(), ContentStoreError> {
+        use glidefs_kernels::gc_hop::{Fence, publish_fence};
+        let owed = self.is_unfenced();
+        match publish_fence(owed, None) {
+            Fence::Publish => Ok(()),
+            Fence::Refuse => Err(ContentStoreError::CopyUnfenced("refused".into())),
+            Fence::BumpFirst => {
+                let bumped = self.note_copy().await;
+                match publish_fence(owed, Some(bumped.is_ok())) {
+                    Fence::Publish => {
+                        if bumped.is_ok() {
+                            self.unfenced.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(())
+                    }
+                    _ => Err(ContentStoreError::CopyUnfenced(bumped.err().map(|e| e.to_string()).unwrap_or_default())),
+                }
+            }
+        }
+    }
+
+    /// The pool's copy epoch (`{base}/copy.epoch`): 8 bytes, a fresh random nonzero value per copy, absent until the first copy.
+    fn copy_epoch_path(&self) -> ObjectPath {
+        ObjectPath::from(format!("{}/copy.epoch", self.base_path))
+    }
+
+    /// A cut (and a live tag: a copy of a head under its flush lock) moves the epoch once its root has landed, before the lock is released.
+    /// A collector pass reads the epoch before it LISTs a root class and trusts its scan only if it is unchanged after the last read
+    /// ([`glidefs_kernels::gc_hop::epoch_stable`], Theorem H): a snapshot that landed after the LIST is not read, and the head it copied may
+    /// drop the pack before the collector reads that. A fork, a snapshot's tag and a promote do not write here: the collector's re-LIST of the
+    /// manifests finds their roots (`gc_hop::relist_next`). Unconditional (last writer wins): any write moves it, and the value is fresh (axiom
+    /// `E-fresh`, 2^-64 repeat). An error fails the copy; a PUT that errored but landed only moves the epoch once more.
+    pub async fn note_copy(&self) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        // The epoch is a fence against the collector, written blind on purpose (no CAS): any write moves it, whichever copy lands last.
+        let fence_token = glidefs_kernels::gc_hop::epoch_token(rand::random::<u64>());
+        let result = self.object_store.put(&self.copy_epoch_path(), PutPayload::from(fence_token.to_le_bytes().to_vec())).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(())
+    }
+
+    /// The copy epoch now: `0` when no copy has ever landed in the pool.
+    pub async fn copy_epoch(&self) -> Result<u64, ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.get(&self.copy_epoch_path()).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(response) => {
+                let bytes = response.bytes().await?;
+                let raw: [u8; 8] = bytes.as_ref().try_into().map_err(|_| ContentStoreError::Undecodable(format!("copy.epoch is {} bytes, not 8", bytes.len())))?;
+                Ok(u64::from_le_bytes(raw))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The claim key of a pass, for tests that arrange a standing claim.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn claim_path_for_test(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {
@@ -2878,13 +3072,12 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".delete_manifest(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
+        for call in [".purge_head(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
         let store = include_str!("content_store.rs");
         let deleters = [
-            body(store, "pub async fn delete_manifest("),
             body(store, "pub async fn delete_all_snapshots("),
             body(router, "async fn delete_own_image_entry("),
             body(router, "async fn delete_export_definition("),
@@ -3070,6 +3263,7 @@ mod tests {
             let read = match source {
                 ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
                 ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
+                ForkSource::Head(_) => unreachable!("this loop forks objects; a head source is the head register's"),
             };
             let head = cs.head_fork_source(source).await.unwrap();
             assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Commit, "{source:?} unchanged");
@@ -3541,6 +3735,18 @@ mod tests {
         raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(store.list_claims(0, 0xdef).await.unwrap().len(), 1, "and the claim is left alone");
         assert_eq!(store.owed_takebacks(), 0);
+    }
+
+    /// A store opened on a head that has no manifest owes the epoch nothing (a new head has no root of its own); one opened on an existing head does
+    /// (`gc_hop::unfenced_on_open`; red under `mut_hop_open_trusted` for the second).
+    #[tokio::test]
+    async fn a_head_opened_new_owes_no_bump_and_one_opened_existing_does() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        store.opened_on_head(false);
+        assert!(!store.is_unfenced(), "a new head owes a bump");
+        store.opened_on_head(true);
+        assert!(store.is_unfenced(), "an existing head is trusted to have bumped");
     }
 
     /// A take-back whose DELETE fails too is owed, counted, and removed by the next call that reaches the store (mutant-free: asserts the

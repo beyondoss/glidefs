@@ -1,5 +1,7 @@
-//! Theorem G: no pack is deleted while any reachable manifest, snapshot, fork or in-flight publish names it; and a pack no root names is
-//! reclaimed. No clock, any grace (`--grace-period 0` included), any number of collectors interleaved in any way. The decisions are kernel
+//! Theorem G: with every root class read in ONE observation (`GObs`), no pack is deleted while any reachable manifest, snapshot, fork or
+//! in-flight publish names it; and a pack no root names is reclaimed. No clock, any grace (`--grace-period 0` included), any number of
+//! collectors interleaved in any way. G does NOT model how production reads a class (LIST, then a GET per object over time) while copies land
+//! new roots and their sources drop the pack or go: that is Theorem H, [`crate::gc_hop`], whose epoch rule the collector's second scan also obeys. The decisions are kernel
 //! fns called verbatim by the collector (`cli::gc::reconcile_prefix`), the pack upload (`ContentStore::stream_chunk_pack`) and the fork
 //! (`ExportRouter::create_export`); the model below calls their specs.
 //!
@@ -23,7 +25,8 @@
 //!   nobody removes its claim, so no writer revives the key meanwhile and its late delete finds nothing named. The collector lease only
 //!   makes tokens unique and orders work (liveness); safety does not read it.
 //! * **Forks.** A fork reads its source, PUTs the child manifest, and re-reads the source; it commits only if the source is still found at
-//!   the version it read ([`copy_verdict::copy_verdict`]), else rolls the child back. Snapshots scanned first, manifests last.
+//!   the version it read ([`copy_verdict::copy_verdict`]), else rolls the child back. Snapshots scanned first, manifests last. (G reads a class in one
+//!   event; a fork child that is itself copied, a cut and a snapshot delete are Theorem H's.)
 //! * **Fail closed.** A root that cannot be read makes the scan incomplete: nothing is deleted.
 //!
 //! * [`thm_g_no_named_pack_is_deleted`]: along every sequence of events of ANY number of collectors (`PS::cols`, a map from token to pass)
@@ -811,6 +814,137 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, holder: Holder, def: Def, t
             },
         }
     }
+}
+
+/// How long a bless scratch cache may run (ms), counted from its token's time (a bless token is `now_ms << 16 | n`, `next_token`). A bless takes its
+/// token once and never renews it, so this is the bound on its life: past it the bless refuses to publish ([`scratch_marker_expired`], checked by
+/// `ExportRouter::bless_may_publish`, immediately before the manifest PUT), and the collector may reclaim its markers [`REAP_MARGIN_MS`] later ([`marker_reclaimable_at`]).
+pub const SCRATCH_MARKER_TTL_MS: u64 = 86_400_000;
+
+/// A bless scratch cache's token is older than [`SCRATCH_MARKER_TTL_MS`]: its bless may no longer publish. Red under `mut_scratch_reclaim_unexpired`.
+pub open spec fn scratch_marker_expired_spec(bless_token: int, now_ms: int) -> bool {
+    now_ms >= bless_token / 65536 + SCRATCH_MARKER_TTL_MS as int || cfg!(feature = "mut_scratch_reclaim_unexpired")
+}
+
+pub fn scratch_marker_expired(bless_token: u64, now_ms: u64) -> (r: bool)
+    ensures
+        r == scratch_marker_expired_spec(bless_token as int, now_ms as int),
+{
+    now_ms >= bless_token / 65536 + SCRATCH_MARKER_TTL_MS || cfg!(feature = "mut_scratch_reclaim_unexpired")
+}
+
+/// [`marker_reclaimable`] at a time: a scratch cache's marker with no manifest (a bless never publishes one) is also reclaimable once its bless
+/// is dead: its token is older than [`SCRATCH_MARKER_TTL_MS`] plus the clock allowance [`REAP_MARGIN_MS`]. That is how a crashed bless's markers
+/// stop pinning their packs; a live bless (younger token) keeps blocking. AXIOM (not proved): no bless publishes after
+/// `token_time + SCRATCH_MARKER_TTL_MS` (enforced at the publish by [`scratch_marker_expired`]) and clocks agree within `REAP_MARGIN_MS`.
+pub open spec fn marker_reclaimable_at_spec(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), now_ms: int) -> bool {
+    marker_reclaimable_spec(stamp, holder, def, token)
+        || (match stamp {
+            None => holder == Holder::Scratch && scratch_marker_expired_spec(token.0 as int, now_ms - REAP_MARGIN_MS as int),
+            Some(_) => false,
+        })
+}
+
+pub fn marker_reclaimable_at(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), now_ms: u64) -> (r: bool)
+    ensures
+        r == marker_reclaimable_at_spec(stamp, holder, def, token, now_ms as int),
+{
+    marker_reclaimable(stamp, holder, def, token)
+        || (match stamp {
+            None => matches!(holder, Holder::Scratch) && now_ms >= REAP_MARGIN_MS && scratch_marker_expired(token.0, now_ms - REAP_MARGIN_MS),
+            Some(_) => false,
+        })
+}
+
+/// Safety: a scratch marker whose token is younger than the TTL plus the margin is never reclaimed for want of a manifest (its bless may still
+/// publish). Red under `mut_scratch_reclaim_unexpired`.
+pub proof fn thm_a_live_scratch_marker_is_not_reclaimed_for_want_of_a_manifest(def: Def, token: (u64, u64), now_ms: int)
+    requires
+        now_ms < token.0 / 65536 + SCRATCH_MARKER_TTL_MS as int + REAP_MARGIN_MS as int,
+    ensures
+        !marker_reclaimable_at_spec(None, Holder::Scratch, def, token, now_ms),
+{
+}
+
+/// Liveness partner: a scratch marker past the TTL and the margin, with no manifest, is reclaimed (a crashed bless's pack stops being pinned).
+pub proof fn lemma_a_dead_scratch_marker_is_reclaimed(def: Def, token: (u64, u64), now_ms: int)
+    requires
+        now_ms >= token.0 / 65536 + SCRATCH_MARKER_TTL_MS as int + REAP_MARGIN_MS as int,
+    ensures
+        marker_reclaimable_at_spec(None, Holder::Scratch, def, token, now_ms),
+{
+}
+
+/// How old a `Creating` head's last write must be before the collector reclaims it (ms): a create goes `Live` (or is rolled back) within seconds,
+/// so a head still `Creating` after a lease and the clock allowance is one whose creator died, or whose rollback delete failed and was forgotten with
+/// its process. It names the packs its manifest copied and so pins them as a root until it is deleted.
+pub const CREATING_REAP_MS: u64 = LEASE_TTL_MS + REAP_MARGIN_MS;
+
+/// Whether a head is a stale `Creating` one: `creating` (its `life`), and `age_ms` since the store last wrote it. Red under `mut_creating_reaped_early`.
+pub open spec fn creating_head_reapable_spec(creating: bool, age_ms: int) -> bool {
+    creating && (age_ms >= CREATING_REAP_MS as int || cfg!(feature = "mut_creating_reaped_early"))
+}
+
+pub fn creating_head_reapable(creating: bool, age_ms: u64) -> (r: bool)
+    ensures
+        r == creating_head_reapable_spec(creating, age_ms as int),
+{
+    creating && (age_ms >= CREATING_REAP_MS || cfg!(feature = "mut_creating_reaped_early"))
+}
+
+/// Safety: a `Live` or `Purging` head is never reaped, and a `Creating` one only after [`CREATING_REAP_MS`]. Red under `mut_creating_reaped_early`.
+pub proof fn thm_a_head_is_reaped_only_when_creating_and_stale(creating: bool, age_ms: int)
+    ensures
+        !creating ==> !creating_head_reapable_spec(creating, age_ms),
+        creating_head_reapable_spec(creating, age_ms) ==> age_ms >= CREATING_REAP_MS as int,
+{
+}
+
+/// Liveness partner: a `Creating` head older than the threshold is reaped (a forgotten failed rollback stops pinning its packs).
+pub proof fn lemma_a_stale_creating_head_is_reaped(age_ms: int)
+    requires
+        age_ms >= CREATING_REAP_MS as int,
+    ensures
+        creating_head_reapable_spec(true, age_ms),
+{
+}
+
+/// Where a holder's fence stamp is read: a volume's is its head, a base's is its manifest object. A bless scratch cache holds neither (it is a base
+/// writer: no head, no scratch manifest) and an unknown shape has none. Red under `mut_holder_stamp_all_heads`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StampSource {
+    Head,
+    Manifest,
+    Nowhere,
+}
+
+pub open spec fn stamp_source_spec(holder: Holder) -> StampSource {
+    match holder {
+        Holder::Volume => StampSource::Head,
+        Holder::Base => if cfg!(feature = "mut_holder_stamp_all_heads") { StampSource::Head } else { StampSource::Manifest },
+        Holder::Scratch | Holder::Unknown => StampSource::Nowhere,
+    }
+}
+
+pub fn stamp_source(holder: Holder) -> (r: StampSource)
+    ensures
+        r == stamp_source_spec(holder),
+{
+    match holder {
+        Holder::Volume => StampSource::Head,
+        Holder::Base => if cfg!(feature = "mut_holder_stamp_all_heads") { StampSource::Head } else { StampSource::Manifest },
+        Holder::Scratch | Holder::Unknown => StampSource::Nowhere,
+    }
+}
+
+/// A volume's stamp is its head, a base's is its manifest object, and neither a scratch cache nor an unknown shape has one. Red under `mut_holder_stamp_all_heads`.
+pub proof fn lemma_a_stamp_is_read_where_the_holder_keeps_it()
+    ensures
+        stamp_source_spec(Holder::Volume) == StampSource::Head,
+        stamp_source_spec(Holder::Base) == StampSource::Manifest,
+        stamp_source_spec(Holder::Scratch) == StampSource::Nowhere,
+        stamp_source_spec(Holder::Unknown) == StampSource::Nowhere,
+{
 }
 
 /// Whether a bless's end releases the markers its own store still holds (pending after its last publish, or owed after a failed delete).

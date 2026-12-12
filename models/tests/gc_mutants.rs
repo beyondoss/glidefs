@@ -36,7 +36,8 @@ fn scenario_a_snapshot_outlives_the_blocks_its_volume_overwrote() {
     no_property_is_violated(gc::scenario(store, actors, B));
 }
 
-/// A fork whose source changed is rolled back, not committed (`mut_g3_no_recheck`: red).
+/// A fork whose source changed is rolled back, not committed (`mut_g3_no_recheck`: red). The recheck is also explored with no ETag from the
+/// store (`Unknown`, so a refusal: `mut_unknown_version_is_same`: red).
 #[test]
 fn scenario_a_fork_of_a_volume_that_changed_is_rolled_back() {
     let store = Store::with(gc::volume(1, 1));
@@ -59,4 +60,24 @@ fn scenario_one_kill_never_loses_a_pack() {
     let store = Store::with(gc::volume(1, 1));
     let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Job::Add(vec![2, 3])])];
     no_property_is_violated(gc::scenario(store, actors, Bounds { kills: 1, ..B }));
+}
+
+/// A fork's child lands after the pass's LIST of the manifests and the source drops the pack: the pass's re-LIST finds the child
+/// (`mut_hop_no_relist`: red, today's collector).
+#[test]
+fn scenario_a_fork_chain_is_found_by_the_relist() {
+    no_property_is_violated(gc::hop_chain(true));
+}
+
+/// The same through snapshots, as instd evacuates a disk (`mut_hop_no_relist`: red).
+#[test]
+fn scenario_an_evacuation_chain_is_found_by_the_relist() {
+    no_property_is_violated(gc::evacuation_chain(true));
+}
+
+/// A clone cut into a snapshot after the pass LISTed the snapshots, and then dropping the pack: the epoch the cut moved is what the
+/// pass sees change (`mut_hop_today`: red, today's collector).
+#[test]
+fn scenario_a_cut_of_a_fresh_clone_is_seen_by_the_epoch() {
+    no_property_is_violated(gc::fork_then_cut(true));
 }

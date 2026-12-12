@@ -156,6 +156,16 @@ mut_keep_omits_clock_skew = []
 
 # The purge gate admits every key, a pack's included: Verus red on `purge_gate::not_a_pack`.
 mut_purge_gate_admits_packs = []
+# key_grammar::purge_allowed: a key under `{db}/` but not under `{db}/exports/` (an index entry, an image) is refused (mut_purge_refuses_d_keys): Verus red on `purge_allowed_impl`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_refuses_d_keys = []
+# key_grammar::is_refused_fam (exec only): the gate refuses a manifest the spec set does not; Verus red on its `ensures r == purge_refused(f)`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_gate_family_set_drifts = []
+# key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
+mut_family_name_forgets_ix = []
+# key_grammar::shape_segs leaves out the owner markers' directory (`snapshot-owners`): a purge refuses a key it deletes today, no refusal changes; Verus red on `lemma_shape_tree` as called by `thm_the_keys_a_purge_deletes_today_are_allowed`; `kernels/tests/key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_shape_omits_owners = []
+# key_grammar::shape_segs leaves out `manifests/bases/{name}` (a refused promote's own base): a purge refuses a key it deletes today, no refusal changes; Verus red on the ensures of `lemma_allow_base` (the theorem's base line); `kernels/tests/key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_shape_drops_manifest_bases = []
 
 # The purge keeps the disk's own image-index entry: Verus red on `purge_gate::image_entry_goes`; glidefs
 # `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` and `purge_gate::tests::only_the_disks_own_image_entry_goes`.
@@ -232,6 +242,9 @@ mut_marker_never_reclaimed = []
 mut_unknown_reads_absent = []
 # A bless scratch cache's marker with no manifest yet reads reclaimable: the pack its bless is about to publish is deleted.
 mut_scratch_marker_reclaimable = []
+mut_scratch_reclaim_unexpired = []
+mut_creating_reaped_early = []
+mut_holder_stamp_all_heads = []
 # A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
 mut_scratch_markers_kept_after_drop = []
 # Every bless scratch cache holds the same token (0, 0): two blesses of one name share marker keys and one removes the other's.
@@ -294,6 +307,27 @@ mut_claims_past_expiry = []
 mut_g2_today = []
 # A pass scans the manifests before the snapshots.
 mut_g3_manifests_first = []
+# gc_hop: a pass trusts its second scan whatever copy landed during it (today): Verus red in `gc_hop::thm_h_no_live_pack_is_deleted`; glidefs `gfs_gc_hop_chain` and kernels `gc_hop::epoch`.
+mut_hop_today = []
+# gc_hop: a pass reads the copy epoch after its first LIST (Verus red).
+mut_hop_epoch_late = []
+# gc_hop: a copy bumps the epoch before its root lands (Verus red).
+mut_hop_bump_before_land = []
+# gc_hop: a cut does not hold its source head's flush lock until it bumps (Verus red).
+mut_hop_cut_unlocked = []
+# gc_hop: a copy may write the token 0, which a pool no copy touched reads (kernels `gc_hop::a_copy_never_writes_the_untouched_token`).
+mut_hop_zero_token = []
+# gc-hop: a pass trusts its scan though the manifests re-LIST shows a manifest it has not read (a fork that landed during the scan).
+mut_hop_no_relist = []
+# gc_hop: a cut whose bump failed owes the epoch nothing once its take-back was tried (a delete that is not confirmed leaves the root).
+mut_hop_cut_failure_forgotten = []
+# gc_hop: a store opened on an existing head trusts it to have bumped for every root it landed.
+mut_hop_open_trusted = []
+mut_hop_refused_listed = []
+# gc_hop: a head publishes whatever bump it owes.
+mut_hop_unfenced_published = []
+# gc-hop: the re-LIST compares keys only: a manifest overwritten after it was read is not read again.
+mut_hop_relist_keys_only = []
 # An unreadable root names nothing: the pass decides on an incomplete scan.
 mut_g4_skip_unreadable = []
 
@@ -447,6 +481,13 @@ mut_delete_ignores_pending = []
 mut_publish_under_other_reservation = []
 mut_recover_ignores_reservation = []
 mut_wait_never_gives_up = []
+# ublk_reserve_kernel: a register or a device-map write waits for ever (no deadline): `ublk_reserve.rs` ur7.
+mut_wait_ignores_deadline = []
+# ublk_reserve_kernel: the name of a register its caller gave up on is released while the register still runs: `ublk_reserve.rs` ur8.
+mut_release_before_late_register_returns = []
+# ublk_reserve_kernel::reserve: a taken name is granted again (mut_reserve_grants_a_taken_name) / a grant overruns the pool (mut_reserve_overcommits): Verus red on `reserve`, `ublk_reserve.rs` ur1.
+mut_reserve_grants_a_taken_name = []
+mut_reserve_overcommits = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 mut_legacy_retries_any_error = []
@@ -643,6 +684,7 @@ mut_fork_ignores_tomb = []
 mut_fork_ignores_inc_tomb = []
 mut_fork_recheck_ignores_source_head = []
 mut_absent_head_refuses_fork = []
+mut_unknown_version_is_same = []
 mut_cut_reports_without_recheck = []
 mut_cut_recheck_on_ver = []
 # `key_grammar` (K2): a purge deletes a snapshot object (the gate admits `s/{h}/{vol}/{inc}/{seq}`): Verus red on `key_grammar::purge_allowed`;
@@ -659,6 +701,8 @@ mut_nonce_dropped_from_key = []
 mut_inc_tomb_parses_as_snapshot = []
 # K2 key_grammar: the purge gate admits a key the grammar does not know (it is an allowlist): `thm_a_key_the_grammar_does_not_know_is_refused`; test `kernels/tests/key_grammar.rs`.
 mut_purge_admits_foreign = []
+# K2 key_grammar: the purge gate refuses a manifest, a key today's purge deletes (the liveness partner of the refusals): Verus red on `thm_the_legacy_purge_keys_are_not_refused`, `thm_the_keys_a_purge_deletes_today_are_allowed`; test `kernels/tests/key_grammar.rs`.
+mut_purge_refuses_manifest = []
 # K3 pack_window: a key above the head's token is not pending: `thm_pending_fails_closed_above_head`, `thm_a_commit_names_only_pending_keys`; test `kernels/tests/pack_window.rs`.
 mut_pw_higher_tok_reads_dead = []
 # K3 pack_window: a head of another incarnation still holds the key: `lemma_a_pack_of_another_incarnation_is_dead`; test `kernels/tests/pack_window.rs`.
@@ -688,6 +732,8 @@ mut_child_live_before_recheck = []
 mut_rollback_ignores_inc = []
 # A reader of a Creating head serves it.
 mut_attach_serves_creating = []
+# A create adopts whatever head stands at its name, whatever definition it records.
+mut_create_retry_adopts_other = []
 # A create whose put found a head at the name puts again instead of adopting it (liveness: the create never terminates against an existing head).
 mut_exists_retries_put = []
 
@@ -758,11 +804,13 @@ mut_pass_ignores_snapshots = []
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"
 
+[dev-dependencies]
+# The liveness model (tests/gc_hop_live.rs) drives the production kernels under every interleaving of the pass and the forks.
+stateright = "0.31"
+trybuild = "1"
+
 [package.metadata.verus]
 verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
-
-[dev-dependencies]
-trybuild = "1"
