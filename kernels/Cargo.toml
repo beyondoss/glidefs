@@ -552,6 +552,33 @@ mut_zc5_clean_wait_ignores_deadline = []
 # The wait on a CLEAN block proceeds past it at the deadline: Verus red on `backfill_kernel::clean_wait`.
 mut_zc6_clean_wait_proceeds_at_deadline = []
 
+# `key_grammar` (K2): a purge deletes a snapshot object (the gate admits `s/{h}/{vol}/{inc}/{seq}`): Verus red on `key_grammar::purge_allowed`;
+# `kernels/tests/key_grammar.rs`.
+mut_purge_deletes_snapshot_object = []
+# `key_grammar` (K2): the parser ignores a key's suffix (`.tomb` reads as a snapshot): Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_classify_ignores_suffix = []
+# `key_grammar` (K2): the incarnation is dropped from a parsed key (two incarnations' keys read alike): Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_nonce_dropped_from_key = []
+# `key_grammar` (K2): the incarnation tomb `s/{h}/{vol}/{inc}.purged` reads as a snapshot: Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_inc_tomb_parses_as_snapshot = []
+# K2 key_grammar: the purge gate admits a key the grammar does not know (it is an allowlist): `thm_a_key_the_grammar_does_not_know_is_refused`; test `kernels/tests/key_grammar.rs`.
+mut_purge_admits_foreign = []
+# K3 pack_window: a key above the head's token is not pending: `thm_pending_fails_closed_above_head`, `thm_a_commit_names_only_pending_keys`; test `kernels/tests/pack_window.rs`.
+mut_pw_higher_tok_reads_dead = []
+# K3 pack_window: a head of another incarnation still holds the key: `lemma_a_pack_of_another_incarnation_is_dead`; test `kernels/tests/pack_window.rs`.
+mut_pw_pending_ignores_inc = []
+# K3 pack_window: dead ignores pending: `thm_dead_means_unnamed_and_not_pending`; test `kernels/tests/pack_window.rs`.
+mut_delete_pending = []
+# K3 pack_window: no head keeps every key (liveness partner): `lemma_a_dead_pack_is_reclaimed`; test `kernels/tests/pack_window.rs`.
+mut_absent_head_reads_pending = []
+# K3 pack_window: the slot at `published` is released: `thm_the_slot_at_published_is_pending`; test `kernels/tests/pack_window.rs`.
+mut_pending_gt = []
+# K3 pack_window: a holder above the head's token may name: `thm_may_name_is_the_next_slot_of_the_held_token`; test `kernels/tests/pack_window.rs`.
+mut_may_name_any_tok = []
+
 # `head_kernel` (the per-volume head register, DESIGN-v5.1 s2). Each is red in Verus (`--verify-module head_kernel`) and in `kernels/tests/` (head_kernel.rs, head_kernel_compile_fail.rs), calling the real kernel.
 mut_claim_admitted_on_creating = []
 mut_commit_accepts_fresh = []
