@@ -618,6 +618,7 @@ mut_fork_ignores_tomb = []
 mut_fork_ignores_inc_tomb = []
 mut_fork_recheck_ignores_source_head = []
 mut_absent_head_refuses_fork = []
+mut_unknown_version_is_same = []
 mut_cut_reports_without_recheck = []
 mut_cut_recheck_on_ver = []
 # `key_grammar` (K2): a purge deletes a snapshot object (the gate admits `s/{h}/{vol}/{inc}/{seq}`): Verus red on `key_grammar::purge_allowed`;
