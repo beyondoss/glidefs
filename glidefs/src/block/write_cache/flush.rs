@@ -441,8 +441,16 @@ impl WriteCache<Active> {
         *self.inner.pack_slot.lock() = Some(slot);
     }
 
+    /// This cache writes a base image: every pack it uploads is a `chunks/` pack (a bless or OCI import; layout v5.1 s1).
+    pub fn write_base_packs(&self) {
+        self.inner.chunk_packs.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// The ref a pack of these blocks is named by, or `NoPackSlot`.
     pub(crate) fn name_pack(&self, cid: crate::block::pack::PackId) -> Result<crate::block::pack_ref::PackRef, CacheError> {
+        if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(crate::block::pack_ref::PackRef::Chunk(cid));
+        }
         let (gen_, lease) = self.held_token();
         let held = crate::block::fence::compose_token(gen_, lease);
         let slot = (*self.inner.pack_slot.lock()).ok_or(CacheError::NoPackSlot)?;
@@ -471,6 +479,12 @@ impl WriteCache<Active> {
         std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         *self.inner.current_generation.lock() = generation;
         *self.inner.current_lease_revision.lock() = lease_revision;
+        // Without a head register (tests), the grant is the seize: the head holds the token the writer was just granted. Production's owner of
+        // V_own sets the slot from the head it wrote (`set_pack_slot`), never from this.
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
+            slot.tok = crate::block::fence::compose_token(generation, lease_revision);
+        }
         Ok(())
     }
 
@@ -588,8 +602,10 @@ impl WriteCache<Active> {
                 *self.inner.manifest_seen.lock() = now;
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
                 // Every commit is one slot (`published' = published + 1`): the next pack is named after it.
+                // The commit's sync stamped the held token (it was at least the stored one), so the head holds it now.
                 if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
                     slot.published += 1;
+                    slot.tok = held;
                 }
                 content_store.end_publish(ticket, &named).await;
                 Ok(())
@@ -1954,8 +1970,9 @@ impl WriteCache<Active> {
 
             // Push upload future — runs concurrently with next chunk's compute.
             let cs = &content_store;
+            let owner = self.publish_owner();
             in_flight.push(Box::pin(async move {
-                let entries = cs.put_volume_pack(pack_ref, &blocks_for_pack, blocks_per_chunk).await?;
+                let (pack_ref, entries) = cs.put_pack(pack_ref, chunk_idx, blocks_for_pack, blocks_per_chunk, &owner).await?;
                 Ok((chunk_idx, pack_ref, live_blocks, entries))
             }));
 

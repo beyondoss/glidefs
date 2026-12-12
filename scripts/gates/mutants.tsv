@@ -176,6 +176,7 @@ mut_named_block_reads_zero	-	kernels	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_nonce_dropped_from_key	y	kernels	-
+mut_pack_name_passes_held	-	glidefs:a_writer_whose_token_is_not_the_heads_names_nothing	-
 mut_pending_gt	y	kernels	-
 mut_purge_admits_foreign	y	kernels	-
 mut_purge_deletes_snapshot_object	y	kernels	-
