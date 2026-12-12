@@ -2871,6 +2871,11 @@ pub open spec fn name_manifests() -> Seq<u8> {
     seq![109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8]
 }
 
+/// `bases` (the literal directory a promote's base manifest lives in: `manifests/bases/{name}`)
+pub open spec fn word_bases() -> Seq<u8> {
+    seq![98u8, 97u8, 115u8, 101u8, 115u8]
+}
+
 /// `chunks`
 pub open spec fn name_chunks() -> Seq<u8> {
     seq![99u8, 104u8, 117u8, 110u8, 107u8, 115u8]
@@ -3071,6 +3076,8 @@ pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
 
 /// The segments of a key under `{db}/` (`sg = split(key after "{db}/")`) that a purge deletes today, and no others:
 /// * `exports/{pool}/manifests/{name}` (`ContentStore::delete_manifest`),
+/// * `exports/{pool}/manifests/bases/{name}` (a refused promote's own base: `ExportRouter::settle_child` -> `ContentStore::delete_manifest`, router.rs
+///   `Act::Delete`; the literal word `bases`, then exactly one non-empty segment),
 /// * `exports/{pool}/snapshots/{name}/{seq}` and `exports/{pool}/snapshot-owners/{name}/{owner}[/{closed}]` (`delete_all_snapshots`),
 /// * `exports/{name}/export.json` (`delete_export_definition`),
 /// * `index/images/{name}.json` (`delete_own_image_entry`) and `index/snapshots/{name}@{seq}.json` (`delete_snapshot_index_entries`, the gc sweep).
@@ -3079,6 +3086,7 @@ pub open spec fn shape_segs(sg: Seq<Seq<u8>>) -> bool {
     let n = sg.len();
     (n == 3 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= word_export_json())
         || (n == 4 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && sg[3].len() > 0)
+        || (n == 5 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && sg[3] =~= word_bases() && sg[4].len() > 0)
         || ((n == 5 || n == 6) && sg[0] =~= word_exports() && sg[1].len() > 0
             && (sg[2] =~= word_snapshots() || sg[2] =~= word_snapshot_owners())
             && sg[3].len() > 0 && sg[4].len() > 0 && (n == 5 || sg[5].len() > 0))
@@ -3298,6 +3306,12 @@ proof fn lemma_shape_tree(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u
 }
 
 /// `shape_ok` over bytes.
+pub fn purge_shape_ok(db: &[u8], key: &[u8]) -> (r: bool)
+    ensures r == shape_ok(db@, key@),
+{
+    shape_ok_impl(db, key)
+}
+
 #[verifier::spinoff_prover]
 fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     ensures r == shape_ok(db@, key@),
@@ -3338,6 +3352,7 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     let export_json: [u8; 11] = [101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 46u8, 106u8, 115u8, 111u8, 110u8];
     let manifests: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
     let json: [u8; 5] = [46u8, 106u8, 115u8, 111u8, 110u8];
+    let bases: [u8; 5] = [98u8, 97u8, 115u8, 101u8, 115u8];
     #[cfg(feature = "mut_purge_deletes_snapshot_object")]
     let s_lit: [u8; 1] = [115u8];
     proof {
@@ -3351,6 +3366,7 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
         assert(export_json@ =~= word_export_json());
         assert(manifests@ =~= name_manifests());
         assert(json@ =~= lit_json());
+        assert(bases@ =~= word_bases());
         assert(rest@ =~= key@.skip(db@.len() as int + 1));
     }
     let n = g.n;
@@ -3381,7 +3397,10 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     } else if n == 5 || n == 6 {
         let w2s = seg_is(rest, g.st[2], g.en[2], snapshots.as_slice());
         let w2o = seg_is(rest, g.st[2], g.en[2], owners.as_slice());
-        w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5])
+        let w2m = seg_is(rest, g.st[2], g.en[2], manifests.as_slice());
+        let w3b = seg_is(rest, g.st[3], g.en[3], bases.as_slice());
+        (w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5]))
+            || (n == 5 && w0e && g.st[1] < g.en[1] && w2m && w3b && g.st[4] < g.en[4])
     } else {
         false
     };
