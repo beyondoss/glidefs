@@ -501,6 +501,7 @@ async fn test_sync_fence_supersedes_incumbent() {
 
     // Incumbent owns generation 5.
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
 
     // First flush commits at generation 5; the S3 manifest now carries gen 5.
     h.cache.write(0, b"first").unwrap();
@@ -607,6 +608,7 @@ async fn test_a_torn_token_file_fails_the_open() {
 async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     let h = V2Harness::new().await;
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
 
@@ -721,6 +723,7 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     });
     let h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store) as Arc<dyn object_store::ObjectStore>).await;
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
 
     h.cache.write(0, &[0xA1; 4096]).unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
@@ -754,6 +757,7 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
 async fn test_idle_drain_of_superseded_writer_is_fenced() {
     let h = V2Harness::new().await;
     *h.cache.inner.current_generation.lock() = 5;
+    h.cache.set_pack_slot(crate::block::pack_ref::PackSlot { inc: 1, published: 0, tok: crate::block::fence::compose_token(5, 0) });
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
 
