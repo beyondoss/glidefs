@@ -1,0 +1,5 @@
+error[E0451]: field `head` of struct `glidefs_kernels::head_kernel::Fresh` is private
+ --> tests/ui/forge_fresh.rs:5:13
+  |
+5 |     Fresh { head: h }
+  |             ^^^^ private field
