@@ -49,6 +49,10 @@ pub mod ublk_zc_policy;
 #[path = "ublk/device_map.rs"]
 pub(crate) mod device_map;
 
+// The per-device-id claim a ublk register and the startup sweep share: outside the ublk feature so its mutant is swept in the default build.
+#[path = "ublk/id_claim.rs"]
+pub(crate) mod ublk_id_claim;
+
 // ublk transport (Linux 6.0+, io_uring-based userspace block device)
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 #[allow(unsafe_code)] // io_uring + eventfd FFI, single-threaded executor

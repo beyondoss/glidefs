@@ -421,6 +421,12 @@ mut_failed_write_marked_written = []
 mut_corrupt_is_fresh = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
+# The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
+mut_scan_skips_dead = []
+# A device with no ownership marker (the old `none` name, which every device read as) is taken for glidefs's: Verus red and `the_scan_never_touches_a_device_without_glidefss_mark`.
+mut_scan_unmarked_is_owned = []
+# The sweep deletes the id the scan probed without re-reading the device: Verus red and `the_sweep_rechecks_the_device_before_it_deletes_it`.
+mut_reclaim_skips_recheck = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
 mut_admit_ignores_need = []
 mut_del_before_removed = []
