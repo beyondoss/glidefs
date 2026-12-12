@@ -251,6 +251,10 @@ struct GcStats {
     /// Stale `Creating` heads deleted (a failed fork's child whose rollback was lost), and those that could not be read or deleted (retried next pass).
     creating_heads_reaped: usize,
     creating_heads_failed: usize,
+    /// Heads the root scan read (the head register's, not the legacy `manifests/` objects).
+    heads_scanned: usize,
+    /// Prefixes the total-wipe guard refused (no head, yet packs or snapshots): nothing in them was judged or deleted, and the run exits non-zero.
+    total_wipe_refused: usize,
 }
 
 impl GcStats {
@@ -259,6 +263,8 @@ impl GcStats {
         self.manifests_scanned += other.manifests_scanned;
         self.creating_heads_reaped += other.creating_heads_reaped;
         self.creating_heads_failed += other.creating_heads_failed;
+        self.heads_scanned += other.heads_scanned;
+        self.total_wipe_refused += other.total_wipe_refused;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
         self.markers_held_unpublished += other.markers_held_unpublished;
@@ -397,6 +403,7 @@ pub async fn run_gc(
     println!("Prefixes scanned:        {}", stats.prefixes_scanned);
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
+    println!("Total-wipe refusals:     {}", stats.total_wipe_refused);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
@@ -435,6 +442,9 @@ pub async fn run_gc(
     println!("Index entries unreadable:{}", stats.index_unreadable);
     println!("Index deletes failed:    {}", stats.index_deletes_failed);
 
+    if stats.total_wipe_refused > 0 {
+        anyhow::bail!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused);
+    }
     Ok(())
 }
 
@@ -1303,6 +1313,24 @@ async fn reconcile_chunk_packs(
         warn!("a manifest or snapshot could not be read — keeping every pack in the prefix");
     }
 
+    // Total-wipe guard (D24, `gc_pass::total_wipe`): an empty head register over a pool that holds packs or snapshots (a mis-scoped store, a pool
+    // written before the register moved) would read every pack as unreferenced. No verdict: nothing is marked, claimed or deleted. A pass that is
+    // already incomplete keeps every pack and needs no refusal. This collector has no drained-pool input, so the operator's exception is absent.
+    if complete
+        && !cfg!(feature = "mut_gc_total_wipe_unguarded")
+        && glidefs_kernels::gc_pass::total_wipe(stats.heads_scanned, packs.len(), stats.snapshots_checked, false)
+    {
+        error!(
+            prefix = %base,
+            packs = packs.len(),
+            snapshots = stats.snapshots_checked,
+            "REFUSED: the head register lists no head, yet this pool holds packs or snapshots: nothing is judged or deleted (wrong [metastore] scope, or a pool written before the register moved)"
+        );
+        stats.total_wipe_refused += 1;
+        stats.prefixes_scanned += 1;
+        return Ok((delta, stats));
+    }
+
     let db = base.rsplit_once("/exports/").map(|(db, _)| db.to_string()).unwrap_or_default();
     let mut to_claim: Vec<(u32, PackId)> = Vec::new();
     for (&(chunk_idx, pack_id), listed) in &packs {
@@ -2072,6 +2100,7 @@ async fn scan_heads(
                     }
                 }
                 stats.manifests_scanned += 1;
+                stats.heads_scanned += 1;
             }
             Ok(None) => {}
             Err(e) => {
@@ -2224,6 +2253,9 @@ pub struct GcTestReport {
 #[cfg(any(test, feature = "test-utils"))]
 #[allow(dead_code)]
 impl GcTestReport {
+    pub fn total_wipe_refused(&self) -> usize {
+        self.stats.total_wipe_refused
+    }
     pub fn manifests_scanned(&self) -> usize {
         self.stats.manifests_scanned
     }
@@ -2521,6 +2553,46 @@ mod tests {
         assert!(!state
             .dead_packs
             .contains_key(&pack_key(chunk_idx, pack_c)));
+    }
+
+    /// An empty head register over a pool that holds packs (a mis-scoped `[metastore]`, a pool written before the register moved) is refused: no
+    /// verdict, nothing marked or deleted, the refusal counted (and `run_gc` exits non-zero on it). The guard is `gc_pass::total_wipe`. Red under
+    /// `mut_gc_total_wipe_unguarded` (the guard is dropped and the packs, past their grace, are deleted).
+    #[tokio::test]
+    async fn test_gc_refuses_a_pool_with_packs_and_an_empty_head_register() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let written = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let (live, dead): (PackId, PackId) = (0xAAAAAAAAAAAAAAAA, 0xBBBBBBBBBBBBBBBB);
+        for pid in [live, dead] {
+            written.put_chunk_pack(0, pid, vec![0u8; 100]).await.unwrap();
+        }
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.append_pack(0, PackRef::Chunk(live), None);
+        written.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+
+        // The collector's register is a different (empty) one: it reads no head for this pool.
+        let other: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("elsewhere"),
+        ));
+        let blind = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_metastore(Some(other));
+
+        let mut state = new_gc_state_for_test();
+        let old_ts = Utc::now() - chrono::Duration::hours(25);
+        inject_dead_pack_for_test(&mut state, 0, live, old_ts);
+        inject_dead_pack_for_test(&mut state, 0, dead, old_ts);
+        let report = reconcile_prefix_for_test(&blind, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        assert_eq!(report.total_wipe_refused(), 1, "the pool is refused");
+        assert_eq!(report.packs_deleted(), 0, "nothing is deleted");
+        for pid in [live, dead] {
+            let key = ObjectPath::from(format!("test/exports/vm1/chunks/{:04}/{:016x}.pack", 0, pid));
+            assert!(s3.head(&key).await.is_ok(), "pack {pid:x} is still stored");
+        }
+
+        // The right register still collects: the guard refuses only the empty one.
+        let report = reconcile_prefix_for_test(&written, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        assert_eq!((report.total_wipe_refused(), report.packs_deleted()), (0, 1), "the dead pack goes under the real register");
     }
 
     /// A disk forked from a snapshot disk keeps every pack it names after the snapshot disk is deleted and the collector runs

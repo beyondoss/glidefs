@@ -658,7 +658,9 @@ impl ContentStore {
     }
 
     /// The daemon's metadata store, which this pool's heads live in (`ExportRouter::with_metastore`). The pool's keys sit under its scope: the
-    /// path below `{db}` (`exports/{pool}`), so pools sharing one store never share a key. `None` keeps what the store has (the test stand-in).
+    /// path below `{db}` (`exports/{pool}`), so pools sharing one store never share a key. The scope deliberately omits `db_path`: pool (volume)
+    /// names are globally unique, and a volume's head must be found from any node (cross-node wake), whatever `db_path` that node runs under.
+    /// `None` keeps what the store has (the test stand-in).
     pub fn with_metastore(mut self, store: Option<Arc<dyn crate::metastore::MetaStore>>) -> Self {
         if let Some(store) = store {
             let base = self.base_path.trim_matches('/');
