@@ -50,6 +50,12 @@ pub struct CompactionResult {
     pub new_pack_size: u64,
 }
 
+/// A namer for tests that call `compact_chunk` on a hand-built manifest: every pack is volume `vol`'s, incarnation 1, token 0, slot 1.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_namer(vol: &'static str) -> impl Fn(PackId) -> Result<PackRef, CacheError> + Sync {
+    move |cid| Ok(PackRef::vol(vol, 1, 0, 1, cid))
+}
+
 /// The packs of `old` that `kept` no longer names (`compaction_kernel::released`).
 fn released(old: &[PackRef], kept: &[PackRef]) -> Vec<PackRef> {
     let mut ids = crate::block::pack_ref::Ids::default();

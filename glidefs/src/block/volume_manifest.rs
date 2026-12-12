@@ -1452,4 +1452,28 @@ mod tests {
         extra.insert(extra.len() - 4, 0);
         assert!(matches!(VolumeManifest::deserialize(&recrc(extra)), Err(VolumeManifestError::TrailingBytes { extra: 1 })));
     }
+
+    /// A manifest with volume packs carries a source table: it round-trips, names the same refs, and a base manifest (only `chunks/` packs)
+    /// keeps its plain form and bytes.
+    #[test]
+    fn volume_packs_round_trip_through_the_source_table_and_a_base_stays_plain() {
+        let mut base = VolumeManifest::new(8 * 1024 * 1024, 4096);
+        base.append_pack(0, C(0xabc), None);
+        let plain = base.serialize().unwrap();
+        assert_eq!(plain[26] & FLAG_SOURCES, 0, "a base names only chunks/ packs: no table");
+        assert_eq!(VolumeManifest::deserialize(&plain).unwrap(), base);
+
+        let mut m = base.clone();
+        m.append_pack(0, PackRef::vol("vm-1", 7, 9, 300, 0xdef), None);
+        m.append_pack(1, PackRef::vol("vm-1", 7, 9, 1, 0x1), None);
+        m.append_pack(1, PackRef::vol("vm-2", 8, 0, u64::MAX, u64::MAX), Some(1)); // a fork names another volume's pack
+        let bytes = m.serialize().unwrap();
+        assert_ne!(bytes[26] & FLAG_SOURCES, 0);
+        let back = VolumeManifest::deserialize(&bytes).unwrap();
+        assert_eq!(back.chunks, m.chunks);
+        assert_eq!(back.serialize().unwrap(), bytes, "re-serializes byte for byte");
+        // a ref naming a source that is not in the table is refused, never read as a pack
+        let ref_bytes = [5u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(matches!(get_ref(&ref_bytes, &mut 0, ref_bytes.len(), &[]), Err(VolumeManifestError::BadPackRef { src: 5, .. })));
+    }
 }

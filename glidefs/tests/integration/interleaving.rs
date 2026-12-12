@@ -1725,7 +1725,7 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
             // put_multipart_opts. Fail chunk pack uploads when
             // fail_multipart is set so failure injection works for both paths.
             if self.fail_multipart.load(std::sync::atomic::Ordering::SeqCst)
-                && location.as_ref().contains("chunks/")
+                && (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/"))
             {
                 return Err(object_store::Error::Generic {
                     store: "FailMultipart",
@@ -2017,7 +2017,7 @@ async fn state_clean_then_evicted_to_np() {
 async fn probe_foyer_insert_get_visibility() {
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
 
-    let pack_id: u64 = rand::random();
+    let pack_id = glidefs::block::pack_ref::PackRef::Chunk(rand::random());
     let entries = vec![glidefs::block::pack::PackIndexEntry {
         hash: glidefs::block::block_map::Blake3Hash::from_bytes([0xAA; 16]),
         chunk_offset: 0,
@@ -2031,7 +2031,7 @@ async fn probe_foyer_insert_get_visibility() {
     let got = pic.get_entries(pack_id).await;
     assert!(
         got.is_some(),
-        "foyer insert→get should be immediately visible. pack_id={pack_id:016x}"
+        "foyer insert→get should be immediately visible. pack_id={pack_id}"
     );
     let got = got.unwrap();
     assert_eq!(got.len(), 1);
