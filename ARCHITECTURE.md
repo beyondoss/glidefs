@@ -137,7 +137,7 @@ Inline compaction: if chunk.packs.len() > threshold (default 16)
     └── compact_chunk(): merge N delta packs → 1 base pack
         ├── Load all pack indices from PackIndexCache (or S3 on miss)
         ├── Build merged block map: newest entry wins per chunk_offset
-        ├── Fetch live blocks: clean cache (foyer) first, then S3 range-reads on miss
+        ├── Fetch live blocks: S3 range-reads (the clean cache holds uncompressed blocks and is not read)
         ├── ContentStore::stream_chunk_pack() → stream new base pack to S3
         ├── VolumeManifest::replace_packs(chunk_idx, [new_pack_id])
         └── Old pack_ids removed from manifest → GC collects them eventually
@@ -241,12 +241,13 @@ Each flush cycle produces one delta pack per dirty chunk and appends its ID to t
 1. **Pack count**: chunk has more than `DEFAULT_COMPACTION_THRESHOLD` (16) packs
 2. **Dead-block ratio**: >50% of entries across a chunk's packs are superseded by newer entries (catches heavy overwrites on few-pack chunks)
 
-**Compaction algorithm** (`compact_chunk()`):
-1. Merge all pack indices — newest entry wins per `chunk_offset`
-2. Fetch live blocks: try clean cache (foyer) first, fall back to S3 range-reads on miss
+**Compaction algorithm** (`compact_chunk()`; every decision is `compaction_kernel`, see "Store writes proven in `kernels/`"):
+1. Merge all pack indices — newest entry wins per `chunk_offset` (`plan`); zero blocks are kept as tombstones without a fetch; an empty merge uploads nothing and only removes the packs
+2. Fetch live blocks with S3 range-reads (the clean cache is not consulted: it holds uncompressed blocks); each block's hash is verified (`hash_matches`) because the result may become the only copy
 3. Stream to a single GLPK base pack via `stream_chunk_pack()`
-4. Upload completes — index and trailer appended by the streaming writer
-5. `replace_packs_cas(chunk_idx, old_pack_ids, [new_pack_id])` — CAS-replaces old pack_ids in manifest, detecting concurrent appends
+4. Upload completes — index and trailer appended by the streaming writer (no manifest names the result yet; a crash leaves an orphan for GC)
+5. `replace_packs_cas(chunk_idx, old_pack_ids, [new_pack_id])` (`swap_packs`) — CAS-replaces old pack_ids in the in-memory manifest, detecting a diverged list; packs appended since stay named
+6. The flush scheduler then syncs the manifest (3 attempts, then the next flush or compaction retries). Until that PUT lands the stored manifest still names the old packs, so a crash restarts from a manifest that names every live block. The packs the swapped list no longer names are `released` and logged; the collector, not compaction, decides whether any is deleted.
 
 Old packs are NOT deleted inline. After `replace_packs`, the old pack_ids are absent from the live manifest. GC identifies them as dead and deletes them after the grace period. This design keeps the flush path simple (no snapshot scanning inline) and leverages GC's existing safety mechanisms (grace period, max-delete cap, snapshot pinning). (`write_cache/compact.rs`)
 
@@ -469,6 +470,7 @@ Zero-padding the sequence to 20 digits (`{seq:020}`) ensures S3 LIST returns res
 * **A published snapshot is never replaced** (`snapshot_put`, driven by `ContentStore::put_snapshot`): the PUT is create-only. A key already holding the same bytes is an idempotent retry (acknowledged with the stored object's ETag); other bytes are `ContentStoreError::SnapshotConflict` and the store keeps what it held.
 * **A purge reports done only when nothing remains** (`purge_tally`, folded by `ContentStore::delete_all_snapshots`): a failed listing, a failed delete or a refused key makes it `ContentStoreError::PurgeIncomplete`; `purge_s3_state` keeps the export definition, so the retry runs again.
 * **A chunk's live-block count is the merged view's** (`live_after`, called by `pack_index_cache::live_blocks_after` from the flush and the backfill): the offsets whose newest entry (existing, then new) is live, exact for every input including a block the new entries zero twice; `None` only past `u32::MAX` (the flush records it unknown for the backfill).
+* **Compaction's decisions are one kernel** (`kernels/src/compaction_kernel.rs`, called by `write_cache/compact.rs` and `VolumeManifest::replace_packs_cas`): `trigger`, `dead_exceeds` and `dead_entries` pick the chunks; `merge_newest` and `plan` pick the entries; `hash_matches` admits a fetched block; `swap_packs` is the manifest compare-and-swap; `released` lists the packs of the old list the swapped list no longer names. Proven with no bound: the winners of a merge are exactly the newest entry of each `chunk_offset` (zero blocks are kept as tombstones, an empty merge builds no pack); a swap leaves the result then every pack appended since, and refuses only a list that no longer starts with the packs read; `dead_entries` is the count of entries a newer entry of the same offset supersedes; `released` is exactly the old list minus the swapped list (the result can carry an old pack's content id, which then stays named). Liveness partners: an over-threshold chunk is always compacted, an aged one is evaluated after `cooldown - idle_age` cycles (axiom: each unwritten cycle raises the age by one), a swap of a fresh snapshot always applies and an append never refuses one (axiom: one compaction of a chunk in flight). NOT proven here: when a pack may be deleted. Compaction deletes nothing; the collector decides from every root (manifests, snapshots, fork children, tags), so a pack in `released` can still be named elsewhere. The dead-ratio threshold crosses into the kernel as millionths (`0.5` is `500_000`); the comparison is exact integer arithmetic where it was `f32`, which differs only for thresholds off the millionths grid.
 * **A purge lists only keys the gate admits** (`purge_tally::purge_prefix`, called by `ContentStore::purge_prefix`): the listing prefix is built only when the store's base is `{db}/exports/{pool}` with a one-segment pool (`create_export` rejects an empty or `/`-containing `s3_prefix`), so every key listed is a snapshot or owner-marker key, never a pack's (`thm_a_listed_key_is_never_refused`).
 * **Startup probes both conditional writes** (`store_probe`, driven by `storage_compatibility::check_once`; axiom `E-s3-cond`: the store enforces `If-None-Match` and `If-Match`): a create-only write over an existing object and an update at a stale ETag must both be rejected, and an update at the current ETag applied. A store that ignores `If-Match` fails startup at once; one that does not answer is waited out.
 * **Every bounded retry takes its bound and its verdict from one kernel** (`attempts`, Verus; called by `publish_manifest`'s rebase, the attach seize and the purge claim in `router.rs`, both drain loops, `zc_prepare_write`'s handoff cut, `hold_blob`'s bound and the NBD connect): a site names its `Site`, counts its failed tries, and `next_try(site, failed, retryable)` says `Again` only while `failed < bound(site)` and the failure is one a retry cures, else `GiveUp` and the caller returns its error (`ManifestRaced`, `HolderUnreadable`, `DrainIncomplete`, `EIO`). `lemma_a_failing_loop_gives_up_after_exactly_its_bound` is the liveness partner (ranking `bound - failed`), and the drain's wait (`backoff_after`: 100 ms doubling to 5 s) keeps its 100 passes under 510 s. The sites at `gc.rs` (collector lease, claim sweep) are `gc_liveness`'s.
@@ -673,6 +675,11 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
   1. PUT the marker  chunks/{c}/{pack}.pack.{hex(volume)}@{gen}.{lease}.mk      (before the first byte of the pack)
   2. upload the pack, then LIST {pack}.pack.claim.*: gc_liveness::upload_verdict: any claim on the key -> the key is retired for
      this writer: its marker is removed and the same bytes go under a fresh id (PackId + attempt * golden), which the caller names
+     The single-PUT pack is create-only, and `AlreadyExists` is not proof the pack is stored: S3 answers 409 ConditionalRequestConflict to a create
+     that overlaps another operation on the key, and the client maps it to `AlreadyExists`. `upload_pack` HEADs the key and `pack_put::after_exists`
+     decides: present at the pack's size is a dedup hit; absent is created again, at most `attempts::Site::PackCreate` (3) times; another size,
+     a HEAD that fails, or the creates running out is an error (logged at error, the marker released as for any failed upload). Mutants:
+     `mut_alreadyexists_is_present`, `mut_absent_after_conflict_is_ok`. The multipart pack has no create-only mode (its `complete` replaces).
   3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
      A marker whose upload failed (the pack PUT, the claim listing, a retired key) is deleted at once; a delete the store did not

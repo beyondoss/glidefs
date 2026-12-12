@@ -24,7 +24,6 @@ effect	glidefs/src/block/content_store.rs	put_runspec	store_put	1	gap	GAPS:A8	kn
 effect	glidefs/src/block/content_store.rs	put_snapshot	store_put	2	gap	GAPS:B2	known: 12-11 audit B2 (GAPS.md)
 effect	glidefs/src/block/content_store.rs	put_snapshot_owner	store_put	1	gap	GAPS:B2	known: 12-11 audit B2 (GAPS.md)
 effect	glidefs/src/block/content_store.rs	seed_manifest	store_put	1	gap	GFSB-2	compiled only for tests and test-utils (cfg(any(test, feature = "test-utils")), asserted by a manifest.rs test); it arranges a manifest in a test store; errors returned
-effect	glidefs/src/block/content_store.rs	upload_pack	store_put	1	gap	GFSB-2	one PutMode::Create PUT: an existing key is a dedup hit (pack ids are content ids and a single PUT is whole or absent); the caller stream_chunk_pack lists the claims on the key after the upload and upload_verdict (kernel) retires a claimed key for a fresh id; every other error is returned and the caller releases its marker (owed on failure)
 effect	glidefs/src/block/foyer_engine.rs	o_direct_supported	fs_remove	1	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
 effect	glidefs/src/block/nbd/mod.rs	add_device	fs_write	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::write(&path, value) {
 effect	glidefs/src/block/nbd/mod.rs	shutdown	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
