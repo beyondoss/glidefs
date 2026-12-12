@@ -134,7 +134,7 @@ fn ends_with_exec(s: &[u8], suf: &[u8]) -> (r: bool)
     true
 }
 
-fn starts_with_exec(s: &[u8], pre: &[u8]) -> (r: bool)
+pub(crate) fn starts_with_exec(s: &[u8], pre: &[u8]) -> (r: bool)
     ensures
         r == starts_with(s@, pre@),
 {

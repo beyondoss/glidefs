@@ -4,7 +4,6 @@
 bound	glidefs/src/block/content_store.rs	stream_chunk_pack	limit_const	1	gap	GAPS:A14	known: 12-11 audit A14 (GAPS.md)
 bound	glidefs/src/block/live_count.rs	stored_bytes_exact	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..ENSURE_ROUNDS {
 bound	glidefs/src/block/ublk/numa.rs	numa_node_for_path	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..4 {
-bound	glidefs/src/cli/gc.rs	acquire_lease	for_bound	1	gap	GAPS:B7	known: 12-11 audit B7 (GAPS.md)
 bound	glidefs/src/cli/server.rs	serve_with_router_inner	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..REGISTER_CONCURRENCY {
 bound	glidefs/src/handoff/fault.rs	pause#1	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..1200 {
 bound	glidefs/src/oci/boot_set.rs	resolve_real	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..40 {
@@ -37,7 +36,6 @@ effect	glidefs/src/block/router.rs	readiness_check	fs_remove	1	ok	-	removes the 
 effect	glidefs/src/block/router.rs	readiness_check	fs_write	1	gap	UNREVIEWED	found by the gate, not yet read: tokio::fs::write(&probe, b"ok").await.is_ok()
 effect	glidefs/src/block/router.rs	remove_export	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: purge_result = self.purge_s3_state(name, pool, cs).await;
 effect	glidefs/src/block/router.rs	remove_file_if_exists	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::remove_file(path)
-effect	glidefs/src/block/router.rs	run_bless_oci_task	store_delete	1	gap	GAPS:A9	known: 12-11 audit A9 (GAPS.md)
 effect	glidefs/src/block/server.rs	start	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(path);
 effect	glidefs/src/block/ublk/teardown.rs	step	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.ops.delete(self.dev_id) {
 effect	glidefs/src/block/wal.rs	upgrade_to_v2_locked	fs_rename	1	gap	GAPS:A19	known: 12-11 audit A19 (GAPS.md)
@@ -46,7 +44,6 @@ effect	glidefs/src/block/write_cache/flush.rs	rotate_data_file_inner	fs_rename	2
 effect	glidefs/src/block/write_cache/inner.rs	finish_copy_back	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: match std::fs::remove_file(flushing_path) {
 effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_remove	1	gap	GAPS:A18	known: 12-11 audit A18 (GAPS.md)
 effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_rename	1	gap	GAPS:A18	known: 12-11 audit A18 (GAPS.md)
-effect	glidefs/src/cli/bless.rs	drop_scratch_manifest	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = content_store.delete_manifest(db_path, device_name).aw
 effect	glidefs/src/cli/gc.rs	abandon_bless_markers	store_delete	3	gap	GFSB-1	operator-run after asserting no bless or collector runs; deletes only keys listed under this base's marker and claim prefixes (and the base's own .mk); a delete error is returned with ? and the rerun is idempotent (list then delete)
 effect	glidefs/src/cli/gc.rs	delete_index_entry	store_delete	1	gap	GFSB-1	S3 DeleteObject with If-Match on the etag the sweep read (S3Delete::delete_if_match): a replaced entry is a 412 and is left; a store with no conditional DELETE returns Err and the entry is left; the HEAD-then-delete path is cfg(test) on an in-memory store with no concurrent writer
 effect	glidefs/src/cli/gc.rs	delete_layer_subtree	store_delete	1	gap	GFSB-1	called only after gc_liveness::delete_decision == Delete (own claim, no pending marker, descriptors read again); NotFound is a delete already done, any other error is returned and aborts the pass, and the rerun lists what is left (idempotent)
