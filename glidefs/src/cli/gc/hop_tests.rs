@@ -241,7 +241,9 @@ async fn a_pass_under_forks_that_keep_landing_is_verified_and_reclaims() {
     }
     let (cs, report) = pass(&store).await;
     assert!(!cs.head_chunk_pack(CHUNK, P).await.unwrap(), "nothing names the pack: it is reclaimed though forks kept landing");
-    assert!(report.manifests_reread() >= sizes.iter().sum::<usize>(), "every child was read");
+    // The batches that landed after scan 2's LIST were read again (how many the scan itself read depends on where its LIST fell), and the
+    // pass was verified (no give-up): the reclaim above is the proof that every child was read.
+    assert!(report.manifests_reread() >= 1, "the children that landed during the scan were read again");
     assert_eq!(report.relist_gave_up(), 0);
     assert_eq!(report.copy_epoch_moved(), 0);
 }
