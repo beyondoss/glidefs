@@ -2135,9 +2135,12 @@ impl WriteCache<Active> {
                     }
                     // Another writer's version stands (it is never replaced), a strictly newer token owns the volume, the manifest was
                     // purged, or the backend names no version: none retries here. A plain conflict returns Err and the outer
-                    // flush_dirty_inner re-dirties the SYNCING blocks via flushing-file recovery.
+                    // flush_dirty_inner re-dirties the SYNCING blocks via flushing-file recovery. `SlotLost` never retries in place either: the
+                    // manifest was rebuilt from the stored head, so a second commit here would land a manifest that does not name this pass's
+                    // blocks and the eviction below would drop them from the SSD; the pass fails and the next one uploads them at the new slot.
                     Err(
                         e @ (CacheError::Fenced { .. }
+                        | CacheError::SlotLost { .. }
                         | CacheError::ContentStore(
                             crate::block::content_store::ContentStoreError::PreconditionFailed(_)
                             | crate::block::content_store::ContentStoreError::ManifestGone(_)
