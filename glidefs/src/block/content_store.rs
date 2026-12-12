@@ -661,8 +661,10 @@ impl ContentStore {
             return Ok(crate::head::HeadRegister::new(Arc::new(meta)));
         }
         #[cfg(not(feature = "mut_heads_in_object_store"))]
+        {
         let meta = self.meta.clone().ok_or(ContentStoreError::PurgeIncomplete("no metadata store: the head register lives in the daemon's [metastore]"))?;
         Ok(crate::head::HeadRegister::new(meta))
+        }
     }
 
     /// Attach an existing head at `held`. The process that held it may have died between landing a cut and moving the copy epoch, so the
