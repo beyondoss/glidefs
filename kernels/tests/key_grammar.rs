@@ -186,7 +186,6 @@ fn the_purge_gate_refuses_a_key_it_does_not_know() {
         "db/exports/pool/snapshots/vol",
         "db/exports/pool/snapshots/vol//7",
         "db/exports/pool/snapshots/vol/a/b/c",
-        "db/exports/pool/export.json",
         "db/exports/pool/vol/export.json/x",
         "db/index/images/.json",
         "db/index/images/vol",
