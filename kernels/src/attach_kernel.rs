@@ -21,7 +21,7 @@
 //!   stays for the purge of the name), never a delete and never a drop.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_keeps_manifest` (an unwind never deletes the store state),
-//! `mut_attach_keeps_unlive` (success is answered before the head's `Creating -> Live` PUT is acknowledged),
+//! `mut_attach_answers_before_live` (success is answered before the head's `Creating -> Live` PUT is acknowledged),
 //! `mut_attach_keeps_deviceless` (an export whose definition is saved
 //! is kept whether or not its device is registered), `mut_drop_counts_inflight_registration` (a registration still running counts as registered
 //! when the guard decides).
@@ -43,7 +43,7 @@ pub open spec fn fate_spec(needs_device: bool, registered: bool, saved: bool, li
     if saved && live && (!needs_device || registered) { Fate::Keep } else { Fate::Unwind }
 }
 
-#[cfg(not(any(feature = "mut_attach_keeps_deviceless", feature = "mut_attach_keeps_unlive")))]
+#[cfg(not(any(feature = "mut_attach_keeps_deviceless", feature = "mut_attach_answers_before_live")))]
 pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool) -> (f: Fate)
     ensures
         f == fate_spec(needs_device, registered, saved, live),
@@ -52,7 +52,7 @@ pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool
 }
 
 /// Mutation: the device is not asked for.
-#[cfg(all(feature = "mut_attach_keeps_deviceless", not(feature = "mut_attach_keeps_unlive")))]
+#[cfg(all(feature = "mut_attach_keeps_deviceless", not(feature = "mut_attach_answers_before_live")))]
 pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool) -> (f: Fate)
     ensures
         f == fate_spec(needs_device, registered, saved, live),
@@ -61,7 +61,7 @@ pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool
 }
 
 /// Mutation: success is answered before the head's `Creating -> Live` is acknowledged.
-#[cfg(feature = "mut_attach_keeps_unlive")]
+#[cfg(feature = "mut_attach_answers_before_live")]
 pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool) -> (f: Fate)
     ensures
         f == fate_spec(needs_device, registered, saved, live),

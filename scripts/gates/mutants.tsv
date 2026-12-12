@@ -14,8 +14,8 @@ mut_any_error_is_unsupported	y	kernels	-
 mut_any_id_failure_asks_again	y	kernels	-
 mut_async_delete_counts_as_deleted	y	kernels	-
 mut_attach_admits_older	y	kernels	-
+mut_attach_answers_before_live	y	kernels	-
 mut_attach_keeps_deviceless	y	kernels	-
-mut_attach_keeps_unlive	y	kernels	-
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
 mut_attach_serves_creating	y	kernels	-
 mut_attach_stamp_unconditional	claimed	glidefs:test_an_attach_stamp_cannot_overwrite_a_purge_claim	GATES-1

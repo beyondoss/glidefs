@@ -1,5 +1,5 @@
 //! `attach_kernel`: an attach keeps an export only when it saved, its head is `Live` and, if it needs a device, a device is registered; a dropped
-//! attach does not count a registration still running as one. Red under `mut_attach_keeps_deviceless`, `mut_attach_keeps_unlive` and
+//! attach does not count a registration still running as one. Red under `mut_attach_keeps_deviceless`, `mut_attach_answers_before_live` and
 //! `mut_drop_counts_inflight_registration`.
 use glidefs_kernels::attach_kernel::{attach_fate, drop_fate, Fate};
 

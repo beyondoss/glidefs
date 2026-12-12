@@ -4632,7 +4632,7 @@ mod tests {
 
     /// The fork's `Creating -> Live` PUT runs beside the definition save and the device registration. When it fails, the create answers 503, the
     /// export (and the device it registered, if any) leaves the map, the child head the create wrote is deleted, and the failure is counted: the
-    /// attach is kept only for a head acknowledged `Live` (`attach_kernel::attach_fate`). Red under `mut_attach_keeps_unlive` (201 on a `Creating` head).
+    /// attach is kept only for a head acknowledged `Live` (`attach_kernel::attach_fate`). Red under `mut_attach_answers_before_live` (201 on a `Creating` head).
     /// The same name then creates cleanly.
     #[tokio::test]
     async fn a_fork_whose_live_put_fails_is_unwound_and_answers_503() {

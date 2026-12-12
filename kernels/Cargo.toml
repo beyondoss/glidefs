@@ -139,7 +139,7 @@ mut_write_keeps_syncing = []
 # An export whose definition is saved is kept whether or not its device is registered: Verus red on `attach_kernel::attach_fate`.
 mut_attach_keeps_deviceless = []
 # Success is answered before the head's Creating -> Live PUT is acknowledged: Verus red on `attach_kernel::attach_fate`.
-mut_attach_keeps_unlive = []
+mut_attach_answers_before_live = []
 # A registration still running when the attach is dropped counts as registered at the guard's decision: Verus red on `attach_kernel::lemma_every_registration_event_keeps_the_invariant`.
 mut_drop_counts_inflight_registration = []
 
