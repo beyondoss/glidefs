@@ -430,12 +430,14 @@ Forking a VM copies the VolumeManifest — a compact binary blob mapping chunk i
 ```
 router.create_export(config, fork_from="parent-vm")
     │
-    ├── HeadRegister::read("parent-vm")            ← GET h/{h}/parent-vm (~53KB for 1TB); a snapshot or base: its manifest object
+    ├── HeadRegister::read("parent-vm")            ← GET h/{h}/parent-vm (~53KB for 1TB); a snapshot: its manifest object (never cached); a base: `BaseCache`,
+    │                                                one GET conditional on the cached ETag (304: cached bytes; `cache_kernel::serve`), the boot-set likewise
     ├── VolumeManifest::deserialize()              ← parse binary GLVM
     ├── WriteCache::open_fresh_active(config)      ← empty SparseStateMap (all NotPresent)
-    ├── HeadRegister::create("fork-vm", tok, Creating, def, manifest)   ← create-only PUT h/{h}/fork-vm
-    ├── source recheck (copy_verdict)              ← the source is still the version the fork read, else roll the child back
-    └── HeadHandle::live()                         ← Creating → Live (one conditional PUT)
+    ├── HeadRegister::create("fork-vm", tok, life, def, manifest)   ← create-only PUT h/{h}/fork-vm; `create_kernel::step` picks `life`:
+    │                                                a base fork is born Live (no recheck, no second PUT); snapshot/tag/volume: Creating
+    ├── source recheck (copy_verdict)              ← (Creating only) the source is still the version the fork read, else roll the child back
+    └── HeadHandle::live()                         ← (Creating only) Creating → Live (one conditional PUT)
     │
     ▼
 The fork's head is DURABLE before create_export returns (and so before

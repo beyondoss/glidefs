@@ -584,6 +584,7 @@ async fn create_or_attach_volume(
             Err(RouterError::SourceNotFound(s)) => {
                 return error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}"));
             }
+            Err(e @ RouterError::BaseNotByImage(_)) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
         // D29: a restore in place (a snapshot of this very volume as its own source) is refused. The collector's soundness (Theorem H)
@@ -4627,6 +4628,46 @@ mod tests {
         assert!(h304 as usize >= 2 * (n - 1), "every warm fork revalidated its manifest and boot-set with a 304: {h304} of {}", 2 * (n - 1));
         assert!(warm[warm.len() - 1] < (boot.len() / 4) as u64, "a warm fork reads neither the manifest nor the boot-set body: {warm:?}");
         assert!(cold >= boot.len() as u64, "a cold node reads the boot-set once");
+    }
+
+    /// DESIGN-v5.2 T1.2: a fork of a base is born Live. `create_kernel::step(Req::Base, ..)` needs no recheck, so the child head is ONE create-only
+    /// PUT (Live): no Creating head, no recheck HEAD of the base's manifest, no Live CAS. Red under `mut_base_fork_creating`.
+    #[tokio::test]
+    async fn a_base_fork_is_born_live() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/golden/snapshot", None).await;
+        let seq = body_json(resp).await["sequence"].as_u64().unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/golden/promote-base", Some(&format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        store.reset();
+        let resp = request(&router, Method::PUT, "/api/exports/vm1", Some(r#"{"size_gb": 0.01, "from": "image:ubuntu"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let head = crate::head::key_of("vm1");
+        assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the child head is one PUT:\n{}", store.table());
+        assert_eq!(store.count("HEAD", "manifests/bases/ubuntu"), 0, "a base fork rechecks nothing:\n{}", store.table());
+        assert_eq!(store.total("HEAD"), 0, "{}", store.table());
+        let resp = request(&router, Method::GET, "/api/exports/vm1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// DESIGN-v5.2 T1.2: a `bases/...` manifest name that did not come through `image:` is refused with 400: a snapshot entry that names a base's
+    /// manifest as its volume is not a way to fork a base. Red under `mut_born_live_without_base_entry`.
+    #[tokio::test]
+    async fn a_bases_manifest_name_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        use object_store::ObjectStore as _;
+        let entry = crate::block::registry::SnapshotEntry { id: "evil@1".into(), pool: "golden".into(), volume: "bases/ubuntu".into(), sequence: 1, label: None, parent: None };
+        store.inner.put(&crate::block::registry::snapshot_index_path("test", "evil@1"), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+        store.reset();
+        let resp = request(&router, Method::PUT, "/api/exports/vm2", Some(r#"{"size_gb": 0.01, "from": "snapshot:evil@1"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(store.total("PUT"), 0, "a refused fork writes nothing:\n{}", store.table());
     }
 
     /// A base whose object changed under a warm node is read in full by the next fork (the store answers 200, `cache_kernel::serve` replaces the

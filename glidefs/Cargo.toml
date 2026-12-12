@@ -127,6 +127,9 @@ mut_stage_unconditioned = ["glidefs-kernels/mut_stage_unconditioned"]
 mut_promote_over_claim = ["glidefs-kernels/mut_promote_over_claim"]
 # registry::index_image_entry: a refused write over a base entry is written anyway (the bless CLI repoints image:<n>).
 mut_cli_bless_repoints = []
+# router: a base fork takes the Creating path (+1 PUT +1 HEAD) / a `bases/` manifest name is forked from a volume or snapshot source.
+mut_base_fork_creating = []
+mut_born_live_without_base_entry = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
 mut_new7_today = ["glidefs-kernels/mut_new7_today"]

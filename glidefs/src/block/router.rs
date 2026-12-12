@@ -154,6 +154,11 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    /// A `bases/...` manifest name reached a fork through anything but an `image:` source (DESIGN-v5.2 T1.2): a base is forked only by its image
+    /// name, so a volume or snapshot whose name begins `bases/` is not one.
+    #[error("'{0}' names a base's manifest: a base is forked as `image:<name>` only")]
+    BaseNotByImage(String),
+
     /// A fork's source was rewritten or deleted between its read and the recheck after the child manifest was PUT (`fork_source_verdict`
     /// is `Rollback`); the child is deleted.
     #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
@@ -1592,6 +1597,9 @@ impl ExportRouter {
                     .ok_or_else(|| RouterError::SourceNotFound(format!("volume:{name}")))?;
                 // Fork from the volume's current committed manifest, which lives
                 // at `manifests/{name}` within the volume's pool.
+                if name.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
+                    return Err(RouterError::BaseNotByImage(format!("volume:{name}")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(cfg.s3_prefix().to_string()),
                     manifest_name: Some(name.clone()),
@@ -1607,6 +1615,9 @@ impl ExportRouter {
                 );
                 // Snapshots are read via `get_snapshot(volume, sequence)`, so the
                 // fork "manifest name" is the owning volume's name.
+                if entry.volume.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
+                    return Err(RouterError::BaseNotByImage(format!("snapshot:{id}")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.volume),
@@ -2304,7 +2315,20 @@ impl ExportRouter {
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
-                let handle = match heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await {
+                // `create_kernel::step` decides how the child is born (DESIGN-v5.2 T1.2): a fork of a Base entry's manifest needs no recheck (a base is
+                // immutable by name), so its head is PUT `Live` in one create; a snapshot, tag or volume source is `Creating` until its recheck commits.
+                let req = if snapshot_sequence.is_some() {
+                    create_kernel::Req::Snapshot
+                } else if is_base {
+                    create_kernel::Req::Base
+                } else if source_is_tag {
+                    create_kernel::Req::Tag
+                } else {
+                    create_kernel::Req::Snapshot
+                };
+                let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
+                let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
+                let handle = match heads.create(&name, tok, born_life, def.clone(), bytes.into()).await {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
                         let life = match read.head().life {
