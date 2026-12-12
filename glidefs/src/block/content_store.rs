@@ -876,7 +876,11 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let data = bytes::Bytes::from(super::base_trailer::attach(manifest, nonce));
-        let result = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), PutOptions::from(PutMode::Create)).await;
+        let opts = match glidefs_kernels::manifest_publish::publish_mode(ManifestSeen::Absent.kind()) {
+            glidefs_kernels::manifest_publish::Mode::CreateOnly => PutOptions::from(PutMode::Create),
+            _ => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
+        };
+        let result = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), opts).await;
         self.record_s3_result(&result);
         match result {
             Ok(put) => Ok(BaseCreate::Landed(put.e_tag)),
