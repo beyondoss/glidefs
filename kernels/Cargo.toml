@@ -402,6 +402,8 @@ mut_corrupt_is_fresh = []
 mut_scan_ignores_ownership = []
 # The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
 mut_scan_skips_dead = []
+# A device with no ownership marker (the old `none` name, which every device read as) is taken for glidefs's: Verus red and `the_scan_never_touches_a_device_without_glidefss_mark`.
+mut_scan_unmarked_is_owned = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
 mut_admit_ignores_need = []
 mut_del_before_removed = []

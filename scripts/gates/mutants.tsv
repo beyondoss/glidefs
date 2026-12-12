@@ -269,8 +269,9 @@ mut_s11_probe_create_only	claimed	glidefs:a_store_that_ignores_if_match_is_refus
 mut_s2_snapshot_overwrites	claimed	glidefs:a_published_snapshot_is_never_replaced	GATES-1
 mut_s4_purge_swallows	claimed	kernels	GATES-1
 mut_s9_live_by_delta	claimed	glidefs:a_block_zeroed_twice_is_counted_once	GATES-1
-mut_scan_ignores_ownership	claimed	kernels	GATES-1
+mut_scan_ignores_ownership	y	kernels	-
 mut_scan_skips_dead	y	kernels	-
+mut_scan_unmarked_is_owned	y	kernels	-
 mut_seed_ignores_store	-	glidefs:test_a_relocated_export_cuts_above_every_earlier_cut	-
 mut_seize_stamps_the_lower	y	kernels	-
 mut_serial_resolve	-	glidefs:s3_requests_of_a_fork_and_of_its_purge	-
