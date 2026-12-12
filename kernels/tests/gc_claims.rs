@@ -54,3 +54,19 @@ fn every_name_a_writer_puts_markers_under_has_a_kind() {
         assert_eq!(holder_of(bad), Holder::Unknown, "{:?}", String::from_utf8_lossy(bad));
     }
 }
+
+/// The writer's HEAD after a free claims listing: a pack that is there commits; one that is gone is uploaded again until
+/// `attempts::Site::PackReupload` is spent, then the writer gives up. Red under `mut_skip_post_claim_head` (an absent pack commits).
+#[test]
+fn a_pack_gone_after_the_claims_listing_is_uploaded_again_then_fails_loud() {
+    use glidefs_kernels::attempts::{bound, Site};
+    use glidefs_kernels::gc_liveness::{head_verdict, HeadVerdict};
+    for failed in 0..=bound(Site::PackReupload) + 1 {
+        assert_eq!(head_verdict(true, failed), HeadVerdict::Commit, "present, failed={failed}");
+    }
+    for failed in 1..bound(Site::PackReupload) {
+        assert_eq!(head_verdict(false, failed), HeadVerdict::Reupload, "absent, failed={failed}");
+    }
+    assert_eq!(head_verdict(false, bound(Site::PackReupload)), HeadVerdict::GiveUp);
+    assert_eq!(head_verdict(false, bound(Site::PackReupload) + 1), HeadVerdict::GiveUp);
+}
