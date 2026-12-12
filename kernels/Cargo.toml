@@ -249,8 +249,6 @@ mut_token_restarts = []
 mut_claims_past_expiry = []
 # Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
 mut_g2_today = []
-# A fork commits without re-reading its source.
-mut_g3_no_recheck = []
 # A pass scans the manifests before the snapshots.
 mut_g3_manifests_first = []
 # An unreadable root names nothing: the pass decides on an incomplete scan.
@@ -573,6 +571,33 @@ mut_step_changes_inc = []
 mut_step_takes_unowned_field_from_writer = []
 mut_ver_not_bumped = []
 mut_zero_held_below_is_fenced = []
+# copy_verdict (K6): `kernels/tests/copy_verdict.rs` and Verus red under each.
+# A fork commits without re-reading its source.
+mut_g3_no_recheck = []
+mut_promote_no_recheck = []
+mut_tag_fork_skips_recheck = []
+mut_fork_ignores_tomb = []
+mut_fork_ignores_inc_tomb = []
+mut_fork_recheck_ignores_source_head = []
+mut_absent_head_refuses_fork = []
+mut_cut_reports_without_recheck = []
+mut_cut_recheck_on_ver = []
+
+# create_kernel (K4): `kernels/tests/create_kernel.rs` and Verus red under each.
+# A snapshot create goes Live as soon as its Creating head is put, without the recheck.
+mut_child_live_before_recheck = []
+# A refused create deletes any Creating head at the name, not only its own incarnation's.
+mut_rollback_ignores_inc = []
+# A reader of a Creating head serves it.
+mut_attach_serves_creating = []
+# promote_plan (K5): `kernels/tests/promote_plan.rs` and Verus red under each.
+mut_promote_indexes_before_recheck = []
+mut_promote_rollback_ignores_etag = []
+mut_existing_base_indexed_unchecked = []
+mut_index_refusal_keeps_base = []
+mut_tag_replaces_base_entry = []
+mut_promote_nonce_random = []
+
 # compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
 mut_compaction_drops_newest = []
 # A swap forgets the packs appended since the compaction read the list: Verus red on `compaction_kernel::swap_packs`; `a_swap_keeps_the_packs_appended_since`; glidefs `volume_manifest::tests::test_v4_replace_packs_cas_preserves_concurrent_appends`.

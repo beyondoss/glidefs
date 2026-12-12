@@ -10,3 +10,32 @@ fn = "head_kernel"
 tracker = "gfs-head-register-wiring"
 wired_by = "#236"
 since = "2026-12-12"
+
+[[ahead]]
+fn = "copy_verdict::cut_recheck"
+tracker = "G3-K6"
+wired_by = "G3 cut wiring (flush:2510 recheck, MetaStore head read)"
+since = "2026-12-11"
+
+[[ahead]]
+fn = "create_kernel::creating_on_attach"
+tracker = "G3-K4"
+wired_by = "G3 head wiring (Creating head, attach path router:2486-2495, MetaStore delete_if)"
+since = "2026-12-11"
+
+[[ahead]]
+fn = "create_kernel::rollback_plan"
+tracker = "G3-K4"
+wired_by = "G3 head wiring (Creating head, attach path router:2486-2495, MetaStore delete_if)"
+
+[[ahead]]
+fn = "promote_plan::pick_nonce"
+tracker = "G3-K5"
+wired_by = "G3 promote wiring (base trailer nonce, MetaStore delete_if)"
+since = "2026-12-11"
+
+[[ahead]]
+fn = "promote_plan::owner_of"
+tracker = "G3-K5"
+wired_by = "G3 promote wiring (base trailer nonce, MetaStore delete_if)"
+since = "2026-12-11"
