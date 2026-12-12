@@ -133,6 +133,10 @@ pub enum Commands {
         /// collects nothing else.
         #[arg(long)]
         abandon_bless: Option<String>,
+        /// Operator-driven (DESIGN-v5.1 s9.2 `PoolDrained{pool}`): this pool's volumes are all purged and its packs and snapshots should be
+        /// reclaimed. Releases the total-wipe guard for the named pool, and only while its head register lists no head. Repeatable.
+        #[arg(long = "pool-drained")]
+        pool_drained: Vec<String>,
     },
     /// Profile a blessed base's boot working set (off the bless critical path).
     ///

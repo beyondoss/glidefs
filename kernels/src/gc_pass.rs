@@ -1508,7 +1508,7 @@ impl Gc {
         ensures final(self).wf(), final(self).licensed(&n),
     {
         // Total-wipe guard (D24): no head listed, yet packs or snapshots.
-        if total_wipe(self.head_keys.len(), self.cands.len(), self.s_listed, self.pool_drained) {
+        if !cfg!(feature = "mut_pass_skips_total_wipe") && total_wipe(self.head_keys.len(), self.cands.len(), self.s_listed, self.pool_drained) {
             return self.no_verdict(Reason::TotalWipe);
         }
         self.decide_packs();

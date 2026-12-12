@@ -799,6 +799,8 @@ mut_inc_tomb_with_snapshots_left = []
 mut_pass_decides_without_own_record = []
 # `mut_pass_ignores_snapshots`: the packs a snapshot names are not read as named (red in `kernels/tests/gc_pass.rs` and in the v5.1 model's hop chain; no Verus claim).
 mut_pass_ignores_snapshots = []
+# `mut_pass_skips_total_wipe`: `Gc::decide` no longer asks `total_wipe`, so a pool with packs and no head is judged and its packs deleted (red in `kernels/tests/gc_pass.rs`; no Verus claim: with no head every pack is legitimately unnamed).
+mut_pass_skips_total_wipe = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
