@@ -7,7 +7,7 @@
 use crate::block::cache::BlockCache;
 use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, cached_source_serves, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
-use glidefs_kernels::gc_liveness::ForkVerdict;
+use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
 use crate::block::pack_index_cache::PackIndexCache;
@@ -2409,7 +2409,7 @@ impl ExportRouter {
             let sent = (manifest_name != name).then_some(sent);
             // The collector scans the snapshots, then the manifests: a child manifest in the store before its source goes is seen by the
             // manifest scan. The fork commits only if its source is still found at the version it read; else the child is deleted and
-            // the fork fails (`gc_liveness::fork_verdict`).
+            // the fork fails (`copy_verdict::copy_verdict`).
             // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the source in place with a copy that
             // names the same packs: there is no second object to race, and the "child" must never be rolled back (it is the volume).
             if let Some(sent) = &sent {
@@ -2423,7 +2423,7 @@ impl ExportRouter {
                 };
                 let cached = manifest_cache_hit == Some(true);
                 // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
-                if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback
+                if fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
                     || (cached && !cached_source_serves(source_version.as_deref(), &recheck))
                 {
                     // Evict the stale entry so the retry reads the store.

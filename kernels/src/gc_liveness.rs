@@ -23,7 +23,7 @@
 //!   nobody removes its claim, so no writer revives the key meanwhile and its late delete finds nothing named. The collector lease only
 //!   makes tokens unique and orders work (liveness); safety does not read it.
 //! * **Forks.** A fork reads its source, PUTs the child manifest, and re-reads the source; it commits only if the source is still found at
-//!   the version it read ([`fork_verdict`]), else rolls the child back. Snapshots scanned first, manifests last.
+//!   the version it read ([`copy_verdict::copy_verdict`]), else rolls the child back. Snapshots scanned first, manifests last.
 //! * **Fail closed.** A root that cannot be read makes the scan incomplete: nothing is deleted.
 //!
 //! * [`thm_g_no_named_pack_is_deleted`]: along every sequence of events of ANY number of collectors (`PS::cols`, a map from token to pass)
@@ -38,7 +38,7 @@
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_g1_today` (a writer uses a claimed key), `mut_skip_post_claim_head` (a pack writer commits without the HEAD after its claims listing),
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
-//! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
+//! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck` (now in `copy_verdict`), `mut_g3_manifests_first`,
 //! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_token_restarts` (a token after a deleted lease restarts), `mut_claims_past_expiry`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_scratch_marker_reclaimable` (a bless scratch cache's marker with no manifest yet reads reclaimable: [`lemma_a_holder_with_no_definition_never_reclaims_an_unpublished_marker`]), `mut_unknown_reads_absent` (a definition HEAD
 //! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
@@ -51,6 +51,8 @@ use crate::manifest_names::{bless_erofs, bless_oci, name_char, name_ok_spec, sta
 use crate::attempts::next_spec;
 use crate::attempts::Site;
 use crate::pack_liveness::{pack_verdict, Verdict};
+#[cfg(verus_only)]
+use crate::copy_verdict::{copy_spec, Head, Phase, SObs, Sameness, SourceRead, Verdict as CopyVerdict, Via};
 use vstd::slice::slice_subrange;
 use vstd::prelude::*;
 
@@ -93,13 +95,6 @@ pub enum UploadVerdict {
     FreshId,
     /// Every id tried was claimed.
     GiveUp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkVerdict {
-    Commit,
-    /// The source changed or vanished between the fork's read and its child's PUT: delete the child, fail the fork.
-    Rollback,
 }
 
 /// The second look, after the claim and the marker listing.
@@ -680,24 +675,19 @@ pub proof fn lemma_two_blesses_never_share_a_scratch_token(a: u64, b: u64)
 {
 }
 
-/// After the child manifest is PUT: the source object was found, at the version the fork read.
-pub open spec fn fork_verdict_spec(found: bool, same_version: bool) -> ForkVerdict {
-    if (found && same_version) || cfg!(feature = "mut_g3_no_recheck") {
-        ForkVerdict::Commit
-    } else {
-        ForkVerdict::Rollback
-    }
-}
-
-pub fn fork_verdict(found: bool, same_version: bool) -> (v: ForkVerdict)
-    ensures
-        v == fork_verdict_spec(found, same_version),
-{
-    if (found && same_version) || cfg!(feature = "mut_g3_no_recheck") {
-        ForkVerdict::Commit
-    } else {
-        ForkVerdict::Rollback
-    }
+/// The fork's recheck as the model takes it: the source read after the child's PUT, as `copy_verdict` decides it (no tomb or head is modelled: the pack
+/// protocol here concerns S's presence and version; `copy_verdict`'s theorems cover the rest).
+pub open spec fn fork_recheck(found: bool, same_version: bool) -> CopyVerdict {
+    copy_spec(
+        Via::Snapshot,
+        Phase::Recheck,
+        SourceRead {
+            s_inc: 0,
+            s: if found { SObs::Present { sameness: if same_version { Sameness::Same } else { Sameness::Differs } } } else { SObs::Absent },
+            tomb: false,
+            head: Head::Present { inc: 0, purging: false },
+        },
+    )
 }
 
 // ---- The model: one pack, the roots that may name it, markers, one fork, two collectors, writers ----
@@ -958,7 +948,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             s
         },
         Ev::ForkRecheck => if s.fork == ForkSt::Put {
-            if fork_verdict_spec(s.sfound, s.sv == s.rv) == ForkVerdict::Commit {
+            if fork_recheck(s.sfound, s.sv == s.rv) == CopyVerdict::Commit {
                 PS { child: true, fork: ForkSt::Idle, ..s }
             } else {
                 PS { fork: ForkSt::Idle, ..s }
@@ -1728,7 +1718,7 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
 /// Liveness partner of `Rollback` (a validator's completeness): a fork whose source is found at the version it read commits.
 pub proof fn lemma_a_fork_of_an_unchanged_source_commits()
     ensures
-        fork_verdict_spec(true, true) == ForkVerdict::Commit,
+        fork_recheck(true, true) == CopyVerdict::Commit,
 {
 }
 

@@ -6,6 +6,12 @@
 # since = "YYYY-MM-DD"
 
 [[ahead]]
+fn = "copy_verdict::cut_recheck"
+tracker = "G3-K6"
+wired_by = "G3 cut wiring (flush:2510 recheck, MetaStore head read)"
+since = "2026-12-11"
+
+[[ahead]]
 fn = "pack_window"
 tracker = "gfs-pack-window-wiring"
 wired_by = "G3 pack window wiring lane"

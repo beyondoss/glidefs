@@ -271,8 +271,6 @@ mut_token_restarts = []
 mut_claims_past_expiry = []
 # Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
 mut_g2_today = []
-# A fork commits without re-reading its source.
-mut_g3_no_recheck = []
 # A pass scans the manifests before the snapshots.
 mut_g3_manifests_first = []
 # An unreadable root names nothing: the pass decides on an incomplete scan.
@@ -574,6 +572,17 @@ mut_zc5_clean_wait_ignores_deadline = []
 # The wait on a CLEAN block proceeds past it at the deadline: Verus red on `backfill_kernel::clean_wait`.
 mut_zc6_clean_wait_proceeds_at_deadline = []
 
+# copy_verdict (K6): `kernels/tests/copy_verdict.rs` and Verus red under each.
+# A fork commits without re-reading its source.
+mut_g3_no_recheck = []
+mut_promote_no_recheck = []
+mut_tag_fork_skips_recheck = []
+mut_fork_ignores_tomb = []
+mut_fork_ignores_inc_tomb = []
+mut_fork_recheck_ignores_source_head = []
+mut_absent_head_refuses_fork = []
+mut_cut_reports_without_recheck = []
+mut_cut_recheck_on_ver = []
 # `key_grammar` (K2): a purge deletes a snapshot object (the gate admits `s/{h}/{vol}/{inc}/{seq}`): Verus red on `key_grammar::purge_allowed`;
 # `kernels/tests/key_grammar.rs`.
 mut_purge_deletes_snapshot_object = []
