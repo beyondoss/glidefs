@@ -4,3 +4,9 @@
 # tracker = "QUEUE row id"
 # wired_by = "lane/PR that will wire it"
 # since = "YYYY-MM-DD"
+
+[[ahead]]
+fn = "head_kernel"
+tracker = "gfs-head-register-wiring"
+wired_by = "#236"
+since = "2026-12-12"
