@@ -35,6 +35,8 @@ jobs:
         run: cargo clippy -p ext4 -p oci-registry -p oci-distribution --tests
       - name: Clippy (glidefs)
         run: cargo clippy -p glidefs --features test-utils --tests --benches
+      - name: Clippy (glidefs-kernels, warnings denied)
+        run: cargo clippy -p glidefs-kernels --all-targets -- -D warnings
 
   build:
     name: Build and Test

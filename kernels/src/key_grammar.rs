@@ -1305,6 +1305,7 @@ pub proof fn lemma_dec_push(s: Seq<u8>, c: u8, r: int)
 }
 
 /// Reads `s[a..b]` as digits of radix `r` (`b - a` digits, the value fits a `u128`).
+#[allow(clippy::manual_range_contains)] // verus! exec code: Verus does not reason about Range::contains
 pub fn read_digits(s: &[u8], a: usize, b: usize, r: u8) -> (out: (bool, u128))
     requires
         a <= b <= s.len(),
@@ -1768,6 +1769,7 @@ fn inc_tomb_family() -> (f: Fam)
 
 /// The key a split key is (`key_of_segs`).
 #[verifier::spinoff_prover]
+#[allow(clippy::collapsible_if)] // verus! exec code: Verus has no let chains
 pub fn parse_segs(s: &[u8], g: &Segs) -> (r: Parsed)
     requires
         g.ok,
@@ -1890,6 +1892,7 @@ pub fn parse_p(rel: &[u8]) -> (r: Parsed)
 
 /// The key below `D/` (`key_of_d`).
 #[verifier::spinoff_prover]
+#[allow(clippy::collapsible_if)] // verus! exec code: Verus has no let chains
 pub fn parse_d(rel: &[u8]) -> (r: Parsed)
     ensures
         parsed_ok(r, rel.len() as nat),
@@ -2006,6 +2009,7 @@ proof fn lemma_pw_step(r: int, k: nat)
 
 /// Appends `n` as exactly `w` zero-padded digits of radix `r` (`enc`).
 #[verifier::spinoff_prover]
+#[allow(clippy::assign_op_pattern)] // verus! exec code: keep the form Verus verifies
 pub fn push_enc(out: &mut Vec<u8>, n: u128, w: usize, rad: u128)
     requires
         rad == 10 || rad == 16,
@@ -2677,6 +2681,7 @@ pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
 }
 
 #[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest", feature = "mut_purge_gate_family_set_drifts")))]
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
