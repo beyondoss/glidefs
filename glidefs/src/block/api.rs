@@ -804,6 +804,8 @@ async fn create_or_attach_volume(
         }
         // 409: restore in place is refused (D29); the caller forks the snapshot to a new name.
         Err(e @ RouterError::RestoreInPlace(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
+        // 503: the fork's source volume has a head its create has not made Live; the retry reads it once acknowledged.
+        Err(e @ RouterError::SourceNotLive(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         // 404: the volume's manifest is not in the store. Typed, so a client never reads the text of a 500.
         Err(e @ RouterError::ManifestMissing(_)) => {
             error_response(StatusCode::NOT_FOUND, &format!("{MANIFEST_MISSING_PREFIX} {e}"))
@@ -1094,12 +1096,6 @@ where
                     return Ok(error_response(StatusCode::BAD_REQUEST, &e.to_string()));
                 }
             };
-            // A fork source whose head is not yet acknowledged live must not be forked: refuse like any other request for a held name.
-            if let FromRef::Volume(src) = &from {
-                if router.is_going_live(src) {
-                    return Ok(going_live_response(src));
-                }
-            }
 
             // Run the create to completion even if the client goes away. hyper drops the handler
             // future when its connection closes, and a drop between `create_export` and
@@ -4824,6 +4820,14 @@ mod tests {
         let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(router.get_export_info("child").await.is_none(), "nothing was forked from the held head");
+        // The handler holds no check of its own: the source read refuses a `Creating` head, so a fork that read the hold before the
+        // source's create inserted it (the window) still gets no copy. Called on the router, below the handler.
+        let child = |n: &str| crate::config::ExportConfig { name: n.to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None };
+        let e = router.create_export(child("direct"), false, Some("vol1"), None).await.unwrap_err();
+        assert!(matches!(e, RouterError::SourceNotLive(_)), "volume source: {e}");
+        let e = router.create_export(child("direct-snap"), false, Some("vol1"), Some(1)).await.unwrap_err();
+        assert!(matches!(e, RouterError::SourceNotLive(_)), "snapshot of the volume: {e}");
+        assert!(router.get_export_info("direct").await.is_none() && router.get_export_info("direct-snap").await.is_none());
         drop(pending);
         let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
         assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "released: the fork is answered");

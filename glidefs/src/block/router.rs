@@ -296,6 +296,10 @@ pub enum RouterError {
     #[error("Source not found: {0}")]
     SourceNotFound(String),
 
+    /// A fork's source volume has a head that is not `Live`: its create has not acknowledged it. The fork reads only an acknowledged head (503).
+    #[error("fork source '{0}' is still completing its head; retry the request")]
+    SourceNotLive(String),
+
     /// The manifest of a volume the index lists is not in the store (`get_manifest` answered `None`). The same text as
     /// `Manifest`'s, a typed variant: the API answers it `404 manifest_missing:` so a client never reads the text.
     #[error("Manifest error: manifest '{0}' not found")]
@@ -2241,8 +2245,14 @@ impl ExportRouter {
     }
 
     /// A volume's manifest as its head holds it, with the head's version (what a fork's recheck compares). `None`: no head.
-    async fn read_head_manifest(&self, cs: &ContentStore, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
+    async fn read_head_manifest(&self, cs: &ContentStore, name: &str, child: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
         let Some(read) = cs.heads()?.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
+        // A fork copies only an acknowledged head: a `Creating` one is a create whose `Live` PUT has not landed (or never will). The read that
+        // takes the manifest is the check, so no window lies between a check and the read.
+        // (A volume attaching its own `Creating` head, `child == name`, takes it as it is: completing it is the create kernel's.)
+        if name != child && read.head().life == crate::head::HeadLife::Creating {
+            return Err(RouterError::SourceNotLive(name.to_string()));
+        }
         let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
         Ok(Some(StoreObject::new(Arc::new(vm), Some(read.etag))))
     }
@@ -2440,6 +2450,14 @@ impl ExportRouter {
             if manifest_name != name.as_str() {
                 self.settle_owed_child(&content_store, &name).await?;
             }
+            // A snapshot is read through the volume it was cut from: that volume's head must be acknowledged (`Live`), as a fork of the volume
+            // itself requires (`read_head_manifest`). No head: the snapshot outlives its volume, which a fork may still read.
+            if snapshot_sequence.is_some() && manifest_name != name.as_str()
+                && let Some(read) = content_store.heads()?.read(manifest_name).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                && read.head().life == crate::head::HeadLife::Creating
+            {
+                return Err(RouterError::SourceNotLive(manifest_name.to_string()));
+            }
             let mut source_cache_key: Option<String> = None;
             let mut source_is_tag = false;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
@@ -2498,7 +2516,7 @@ impl ExportRouter {
             } else {
                 // A volume's own manifest is its head's (DESIGN-v5.1 s2): always read fresh, never cached. A name with no head is a tag,
                 // whose manifest is a `manifests/{tag}` object (a tag is a frozen copy, not a volume).
-                match self.read_head_manifest(&content_store, manifest_name).await? {
+                match self.read_head_manifest(&content_store, manifest_name, &name).await? {
                     Some(fetched) => fetched,
                     None => match content_store.get_manifest_object(manifest_name).await {
                         Ok(Some(fetched)) => {
