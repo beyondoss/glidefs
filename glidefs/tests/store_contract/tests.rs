@@ -382,6 +382,7 @@ fn a_multipart_create_only_is_a_create_only() {
 mod live_tests {
     use super::*;
     use futures::FutureExt;
+    use glidefs::metastore::{Cas, Created};
 
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
@@ -421,6 +422,15 @@ mod live_tests {
                 assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
                 sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
                 stale_incarnation_is_refused(&MetaBackend(live::s3(&bucket, &run, "inc")), 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
+                // ABA, characterized (E-s3-etag-content): an S3 ETag names content, so a re-created key with IDENTICAL bytes has the old
+                // ETag and a stale put_if lands. A layout therefore never writes the same bytes twice (its values carry an incarnation).
+                let m = live::s3(&bucket, &run, "aba");
+                let same = bytes::Bytes::from_static(b"same bytes");
+                let Created::Created(e1) = m.create("k", same.clone()).await.unwrap() else { panic!("create") };
+                assert!(m.delete_if("k", &e1).await.unwrap());
+                let Created::Created(e2) = m.create("k", same.clone()).await.unwrap() else { panic!("re-create") };
+                assert_eq!(e1, e2, "S3 gave identical bytes two ETags: the ABA note is stale");
+                assert!(matches!(m.put_if("k", &e1, bytes::Bytes::from_static(b"other")).await.unwrap(), Cas::Put(_)), "a stale ETag with identical content lands on S3");
             },
             live::clean_run(&bucket, &run),
         )
