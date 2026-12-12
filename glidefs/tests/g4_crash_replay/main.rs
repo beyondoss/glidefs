@@ -21,7 +21,8 @@ mod journal;
 mod todo;
 
 use glidefs::block::cache::SimpleBlockCache;
-use glidefs::block::router::{ExportRouter, RouterConfig, RouterError, DEFAULT_BASE_CACHE_BYTES};
+use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
+use glidefs::block::router::{ExportRouter, RouterConfig, RouterError};
 use glidefs::config::ExportConfig;
 use glidefs::metastore::CondDelete;
 use journal::JournalStore;

@@ -21,7 +21,8 @@ use object_store::memory::InMemory;
 use tempfile::TempDir;
 
 use glidefs::block::cache::{BlockCache, SimpleBlockCache};
-use glidefs::block::router::{DEFAULT_BASE_CACHE_BYTES, ExportRouter, RouterConfig, RouterError};
+use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
+use glidefs::block::router::{ExportRouter, RouterConfig, RouterError};
 use glidefs::config::ExportConfig;
 
 const BS: usize = 128 * 1024;
