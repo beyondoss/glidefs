@@ -33,7 +33,7 @@ SRC = re.compile(r"^(glidefs/src|glidefs/ublk-core|oci-registry/src|ext4/src)/.*
 VERB = (r"(?:\.await\b|\b(?:fs|File|OpenOptions|tokio::fs)::\w+\(|\.(?:delete|put|put_opts|put_multipart|head|get|get_opts|list|copy|rename|write|write_all|"
         r"read|read_exact|sync_all|sync_data|set_len|flush|abort|send|remove|create|create_dir_all|metadata|persist|unlink)\w*\()")
 EFFECTS = {
-    "store_delete": r"\.delete\(|\.delete_(?:manifest|snapshot|all_snapshots|export_definition|own_image_entry|chunk_pack|marker|index_entry|layer_subtree|if_match)\(|\.purge_(?:s3_state|prefix)\(",
+    "store_delete": r"\.delete\(|\.delete_stream\(|\.delete_(?:manifest|snapshot|all_snapshots|export_definition|own_image_entry|chunk_pack|marker|index_entry|layer_subtree|if_match)\(|\.purge_(?:s3_state|prefix)\(",
     "fs_remove": r"\bremove_file\(|\bremove_dir_all\(|\bremove_dir\(",
     "fs_write": r"\bfs::write\(",
     "fs_rename": r"\bfs::rename\(|\.rename\(",

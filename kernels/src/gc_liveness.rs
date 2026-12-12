@@ -259,6 +259,145 @@ pub fn claim_removable(owner: u64, who: u64, after_own_delete: bool) -> (r: bool
         || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
 }
 
+/// The pack keys one bulk DELETE removes, from a pass's final decisions `(chunk, pack, decision)`: exactly the packs decided `Delete`, in
+/// order. No `Release` key is ever sent (a pack a marker or a root still holds), and no `Delete` key is left out (it would be claimed, decided
+/// and then silently kept). The batch is only the grouping of decisions already made: each pack's decision rests on its own claim and the
+/// second scan, as when it was one DELETE per pack (a collector's decision and its DELETE are separate events: `Ev::GDelete`).
+/// Mutants: `mut_batch_includes_released` (every key goes), `mut_batch_drops_a_decision` (the first `Delete` is not sent).
+pub fn batch_keys(decisions: &[(u32, u64, FinalAction)]) -> (keys: Vec<(u32, u64)>)
+    ensures
+        keys@ == delete_keys_spec(decisions@),
+{
+    let mut keys: Vec<(u32, u64)> = Vec::new();
+    let mut skipped = false;
+    let mut i = 0;
+    while i < decisions.len()
+        invariant
+            0 <= i <= decisions.len(),
+            keys@ == delete_keys_spec(decisions@.take(i as int)),
+        decreases decisions.len() - i,
+    {
+        let (chunk, pack, decision) = decisions[i];
+        let send = match decision {
+            FinalAction::Delete => {
+                if cfg!(feature = "mut_batch_drops_a_decision") && !skipped {
+                    skipped = true;
+                    false
+                } else {
+                    true
+                }
+            },
+            FinalAction::Release => cfg!(feature = "mut_batch_includes_released"),
+        };
+        proof {
+            let t = decisions@.take(i as int + 1);
+            assert(t.drop_last() =~= decisions@.take(i as int));
+            assert(t.last() == decisions@[i as int]);
+        }
+        if send {
+            keys.push((chunk, pack));
+        }
+        i += 1;
+    }
+    assert(decisions@.take(decisions.len() as int) =~= decisions@);
+    keys
+}
+
+/// The keys of the `Delete` decisions, in order: what `batch_keys` returns, and so the whole of the claim that a batch is exactly the
+/// packs decided `Delete`, none decided `Release`, none dropped.
+pub open spec fn delete_keys_spec(ds: Seq<(u32, u64, FinalAction)>) -> Seq<(u32, u64)>
+    decreases ds.len(),
+{
+    if ds.len() == 0 {
+        Seq::empty()
+    } else {
+        let rest = delete_keys_spec(ds.drop_last());
+        let last = ds.last();
+        if last.2 == FinalAction::Delete {
+            rest.push((last.0, last.1))
+        } else {
+            rest
+        }
+    }
+}
+
+/// The most keys one bulk DELETE request carries (S3 `DeleteObjects`; `object_store` splits a longer batch into requests of this size).
+pub const DELETE_BATCH: usize = 1000;
+
+/// Requests a batch of `n` keys takes.
+pub open spec fn batch_requests_spec(n: nat) -> nat {
+    (n + 999) / 1000
+}
+
+/// Liveness partner of [`batch_keys`]: a batch of `n` decided deletes is sent in `ceil(n / 1000)` requests: bounded, enough to carry every key
+/// (`requests * 1000 >= n`), none when there is nothing to send, at least one when there is, and never more requests than keys (a batch costs
+/// no more than the per-pack DELETEs it replaces).
+pub proof fn lemma_every_decided_delete_is_sent_in_bounded_requests(n: nat)
+    ensures
+        batch_requests_spec(n) * 1000 >= n,
+        n == 0 ==> batch_requests_spec(n) == 0,
+        n > 0 ==> batch_requests_spec(n) >= 1,
+        batch_requests_spec(n) <= n,
+{
+}
+
+/// What became of the pack DELETE of a pack the collector holds its own claim on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// No DELETE of this pack is in flight: it was decided `Release`, or its `Delete` was never sent (the lease window, the circuit breaker).
+    NotSent,
+    /// The store confirmed the pack gone (a 404 counts).
+    Confirmed,
+    /// The DELETE was sent and the store did not confirm it (a per-key error, a timeout, a 5xx): the request may still apply later.
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimFate {
+    /// The collector removes its own claim.
+    Clear,
+    /// The claim stays standing: a DELETE that may still land keeps the key retired for writers.
+    Keep,
+}
+
+/// The fate of the collector's own claim once its bulk DELETE has been tried. The claim is what stops a writer reusing the key (`upload_verdict`):
+/// it may be dropped only when no DELETE of the pack can still apply (`Ev::GClear` follows `Ev::GDelete`, never an open one). Mutant
+/// `mut_clear_claim_after_failed_delete`: an unconfirmed DELETE clears the claim, and a late DELETE then deletes a pack a writer re-uploaded under the key.
+pub open spec fn claim_fate_spec(o: DeleteOutcome) -> ClaimFate {
+    match o {
+        DeleteOutcome::Unconfirmed => if cfg!(feature = "mut_clear_claim_after_failed_delete") { ClaimFate::Clear } else { ClaimFate::Keep },
+        _ => ClaimFate::Clear,
+    }
+}
+
+pub fn claim_fate(o: DeleteOutcome) -> (r: ClaimFate)
+    ensures
+        r == claim_fate_spec(o),
+{
+    match o {
+        DeleteOutcome::Unconfirmed => if cfg!(feature = "mut_clear_claim_after_failed_delete") { ClaimFate::Clear } else { ClaimFate::Keep },
+        _ => ClaimFate::Clear,
+    }
+}
+
+/// Safety: a cleared claim has no DELETE of its pack open.
+pub proof fn lemma_a_claim_is_cleared_only_if_no_delete_is_open(o: DeleteOutcome)
+    requires
+        claim_fate_spec(o) == ClaimFate::Clear,
+    ensures
+        o != DeleteOutcome::Unconfirmed,
+{
+}
+
+/// Liveness partner: a claim whose DELETE was confirmed, or never sent, is cleared (it is not kept for ever), and a kept claim is exactly one
+/// whose DELETE is open (the next pass reclaims the pack under its own claim).
+pub proof fn lemma_a_settled_claim_is_cleared(o: DeleteOutcome)
+    ensures
+        o != DeleteOutcome::Unconfirmed ==> claim_fate_spec(o) == ClaimFate::Clear,
+        claim_fate_spec(o) == ClaimFate::Keep ==> o == DeleteOutcome::Unconfirmed,
+{
+}
+
 /// Whether a pass takes the prefix's collector lease: only to claim a pack. The lease is a conditional PUT that CREATES `{prefix}/gc.lease`
 /// when absent, so taking it for a prefix that has nothing to claim resurrects a prefix its purge removed after the pass listed it
 /// (a lone 1-byte object no later pass or purge ever looks at).

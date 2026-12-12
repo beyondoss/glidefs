@@ -132,6 +132,10 @@ mut_scratch_markers_kept_after_drop = ["glidefs-kernels/mut_scratch_markers_kept
 mut_scratch_token_shared = ["glidefs-kernels/mut_scratch_token_shared"]
 mut_drops_older_claim = ["glidefs-kernels/mut_drops_older_claim"]
 mut_clears_stale_claim = ["glidefs-kernels/mut_clears_stale_claim"]
+mut_batch_includes_released = ["glidefs-kernels/mut_batch_includes_released"]
+mut_batch_drops_a_decision = ["glidefs-kernels/mut_batch_drops_a_decision"]
+# A pack whose bulk DELETE failed or is unconfirmed has its own claim removed anyway (a late DELETE then races a writer that reuses the key).
+mut_clear_claim_after_failed_delete = ["glidefs-kernels/mut_clear_claim_after_failed_delete"]
 # Origin's layered bless and layer collection: no marker, no claim, no second read (glidefs only).
 mut_g14_today = []
 mut_gc_claim_delete_uncounted = []

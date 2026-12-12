@@ -23,6 +23,8 @@ mut_attempts_retries_permanent	-	kernels	-
 mut_attempts_unbounded	-	kernels	-
 mut_backoff_unbounded	-	kernels	-
 mut_backoff_uncapped	-	kernels	-
+mut_batch_drops_a_decision	y	kernels	-
+mut_batch_includes_released	y	kernels	-
 mut_bless_drain_claimed_only	claimed	kernels	GATES-1
 mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
@@ -40,6 +42,7 @@ mut_cache_serves_unchecked	-	kernels	-
 mut_child_live_before_recheck	y	kernels	-
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_own_landed_refused	y	kernels	-
+mut_clear_claim_after_failed_delete	y	kernels	-
 mut_classify_ignores_suffix	y	kernels	-
 mut_clears_stale_claim	-	kernels	-
 mut_closed_marker_removed_early	y	glidefs:test_a_closed_marker_is_removed_only_when_older_than_the_request_bound	-

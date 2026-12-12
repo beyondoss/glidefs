@@ -704,9 +704,11 @@ conditional PUT and seeded from the clock, so tokens never repeat):
   List     every *.pack and *.pack.*.mk under chunks/
   Scan 1   snapshots, then manifests (gc_liveness::scan_after): picks the unnamed packs; gc_liveness::gc_action decides
            Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Claim
-  Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector
+  Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector. The claim,
+           marker-listing and dead-marker-delete steps of different packs share nothing and run `CLAIM_CONCURRENCY` (16) wide;
+           each step still starts only if the lease window allows it (gc_liveness::may_act)
   Markers  list the pack's markers; a marker whose holder cannot publish (its manifest carries a newer fence token, or the holder
-           is a volume with no manifest whose definition HEAD answered 404; gc_liveness::marker_reclaimable) is removed, any other
+           is a volume with no manifest whose definition HEAD answered 404; gc_liveness::marker_reclaimable) is removed (one bulk DELETE per pack, `delete_reclaimable_markers`), any other
            blocks. The holder's kind is the kernel's call (gc_liveness::holder_of, from the name the marker carries): a volume (an
            admitted export name, has `export.json`), a base (`bases/{name}`) or a bless scratch cache (`bless-oci-{name}`,
            `bless-erofs-{name}`); a base and a scratch have no definition, so no manifest there is "not published yet", never "gone",
@@ -718,8 +720,26 @@ conditional PUT and seeded from the clock, so tokens never repeat):
            base or scratch`, `Markers with an unknown holder name`). Any other name shape is Unknown and blocks. The definition is tri-state (gc_liveness::Def: Found | Absent | Unknown): only a 404 is Absent, any other HEAD
            error (503, timeout, reset) is Unknown, never reclaims, and is counted (`Markers blocked unknown` in the GC report)
   Scan 2   snapshots, then manifests again, after the claim and the marker listing
-  Delete   gc_liveness::delete_decision: only if the own claim stands, no marker blocks, no root names the pack and every root was
-           read; then the collector drops its own claim (gc_liveness::claim_removable: only the owner removes a claim)
+  Delete   gc_liveness::delete_decision per pack: Delete only if the own claim stands, no marker blocks, no root names the pack and
+           every root was read. The Delete decisions are then sent together: gc_liveness::batch_keys picks exactly the packs decided
+           Delete (Verus: the output is the Delete decisions in order, no Release key, none dropped), one S3 DeleteObjects request per
+           1000 keys (`ContentStore::delete_decided_packs`), with per-key results. the batches (at most 1000 keys, one request each) go one
+           after another and gc_liveness::may_act is read before each is sent: past the lease window every Delete in it is Released
+           and nothing is sent. A pack the store did not confirm gone (a 404
+           is gone) stays in the store, is counted (`Pack deletes failed`), logged at error and never counted as deleted; the next
+           pass reclaims it under a fresh claim. Then the collector drops its own claims in one more bulk request
+           (`clear_own_claims`; gc_liveness::claim_removable: only the owner removes a claim). The claim key ends in the pass's
+           token and `claim_pack` returned Ok only after it created that key with the token as its body (or read the same body from
+           a retried PUT), so the owner is known without a GET. A claim the store did not confirm gone stays for good (the next pass
+           has a new token) and is counted (`Claims undeleted`). A pack whose DELETE failed or is unconfirmed (a per-key error, a
+           timeout, a 5xx) KEEPS its claim (`Claims kept`): the request may still land, and the claim stands until the DELETE has
+           definitely finished, so no writer reuses the key meanwhile. The rule is the kernel `gc_liveness::claim_fate` (Verus:
+           a cleared claim has no DELETE open): only a confirmed DELETE, or one never sent (decided Release, past the lease window,
+           or the circuit breaker open: `Deletes not sent`, nothing in flight), clears it. Keys the store has not confirmed gone are
+           held in `ContentStore::unconfirmed_deletes` (observability only: never retried blindly, a late retry could delete a re-uploaded pack).
+           Per reclaimed pack: PUT claim + LIST markers + 2/1000 bulk DELETEs (it was PUT, LIST, GET, DELETE, DELETE, one pack at
+           a time). The batch is only a grouping of decisions already made: a collector's decision and its DELETE are separate
+           events in the model, so Theorem G is unchanged.
 ```
 
 The lease is `{token} {expires_ms}` (a 15-minute TTL), taken only when a pack is to be claimed (`lease_needed`: its CREATE would resurrect a prefix a purge removed after the pass listed it). The token is `max(last + 1, now_ms << 16)` (`next_token`, Verus `thm_a_token_after_a_deletion_exceeds_every_earlier_token`, axiom `T-rate`: under 2^16 tokens a millisecond), so it rises while the lease stands and also exceeds every token issued before a lease that was deleted: tokens never repeat, so no pass's `clear_own_claim` removes another's claim. A pass starts each claim and each delete only if it ends (60 s budget) before its lease expires (`may_act`); otherwise it skips it (`claims_expired`, warn) and the pack waits for the next pass. A prefix that holds nothing but `gc.lease` (a pass deleted the last pack, or a purge stranded it) loses it only once the lease expired plus a 5-minute margin (`lone_lease_reapable`, `thm_a_lease_a_pass_may_act_on_is_never_reaped`: any `--grace-period`, `0` included): one LIST of at most two keys, only for a prefix with no chunk objects. Until then it is counted (`leases_waiting`). The delete is unconditional (`object_store` has no conditional delete), which is safe: one that races a pass that took the lease since removes a lease whose token the next one still exceeds (clock seed). A create writes its definition or first object before anything else, so a prefix a create has begun lists more than the lease and keeps it. A failed list, read or delete is counted (`leases_unreaped`), logged at error, and retried next pass. An older version's `{token}`-only lease has expired.
