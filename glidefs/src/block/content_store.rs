@@ -435,7 +435,9 @@ impl ContentStoreError {
         use glidefs_kernels::manifest_publish::Failure;
         match self {
             ContentStoreError::ManifestFenced { .. } => Some(Failure::Fenced),
-            ContentStoreError::ManifestGone(_) => Some(Failure::Gone),
+            // A refused conditional PUT over a key that then read absent: a concurrent delete won (`put_json_guarded`). Retrying would re-create
+            // what a purge removed, so it ends the writer as a purged manifest does, never as a transient error.
+            ContentStoreError::ManifestGone(_) | ContentStoreError::DeletedDuringPut(_) => Some(Failure::Gone),
             ContentStoreError::PreconditionFailed(_) => Some(Failure::Conflict),
             ContentStoreError::ManifestUnversioned(_) => Some(Failure::Unversioned),
             ContentStoreError::ManifestRaced(_) => Some(Failure::Raced),
