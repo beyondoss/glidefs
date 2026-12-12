@@ -42,6 +42,11 @@
 //!   [`lemma_a_refused_writer_exits_by_re_attaching`] (the Conflict, Fenced, Gone and Refuse verdicts: a writer that re-attaches reads the
 //!   current version and its next publish lands, under FA-no-interleave), [`lemma_an_unchanged_entry_is_served`] (cache).
 //!
+//! * [`json_fate`] / [`reread_after`]: a small JSON object's PUT (`put_json_guarded`) that failed is followed by a re-read unless the error is definite;
+//!   the key holds the bytes sent -> `Done`; a refusal over other bytes -> `Conflict`; a refusal with the key gone -> `Deleted` (a concurrent DELETE
+//!   won: not re-created); an error with nothing proving it landed -> `Failed`. Mutants `mut_json_foreign_refusal_done`, `mut_json_deleted_is_conflict`,
+//!   `mut_json_definite_rereads`.
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_m1_today` (an absent object is overwritten, as `put_manifest(None)`
 //! was), `mut_m5_today` (an unversioned object is overwritten), `mut_m2_today` (the writer never adopts its own landed PUT: the retry wedges),
 //! `mut_adopt_foreign` (a conflict adopts another writer's version), `mut_ambiguous_not_landed` (an errored PUT that landed is reported failed), `mut_cache_serves_unchecked` (a cached manifest is served without
@@ -268,6 +273,121 @@ pub proof fn lemma_an_errored_put_that_landed_is_owned(w: World, id: int, conten
             let lost = publish(w, id, content, e1, true);
             lost.head is Some && lost.head->0.content == content && landing_spec(Some(lost.head->0.content), content) == Landing::Landed
         }),
+{
+}
+
+// ---- A small JSON object's PUT (an export definition, an index entry) ----
+
+/// How a conditional PUT of a small JSON object failed (`put_json_guarded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutErr {
+    /// The store refused on the condition (`AlreadyExists`, `Precondition`): its own earlier attempt may have landed (the client re-sends after a
+    /// 5xx), another writer may hold the key, or a delete may have won (S3 answers an `If-None-Match` PUT with a 409 when a concurrent DELETE
+    /// succeeded first).
+    Refused,
+    /// Neither success nor a refusal (a 5xx that outlasted the client's retries, a timeout, a reset): the PUT may have landed.
+    Ambiguous,
+    /// A definite error no landed write could have produced (403, a malformed request): nothing to read.
+    Definite,
+}
+
+/// Whether a failed PUT is followed by a re-read of the key.
+pub open spec fn reread_after_spec(e: PutErr) -> bool {
+    match e {
+        PutErr::Refused | PutErr::Ambiguous => true,
+        PutErr::Definite => cfg!(feature = "mut_json_definite_rereads"),
+    }
+}
+
+pub fn reread_after(e: PutErr) -> (b: bool)
+    ensures
+        b == reread_after_spec(e),
+{
+    match e {
+        PutErr::Refused | PutErr::Ambiguous => true,
+        PutErr::Definite => cfg!(feature = "mut_json_definite_rereads"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonFate {
+    /// The key holds the bytes sent: the PUT took effect, the caller's write stands.
+    Done,
+    /// The key holds another writer's bytes (a refusal): nothing was replaced.
+    Conflict,
+    /// The key is not there after a refusal: a concurrent DELETE won. Nothing is written and the key is not re-created.
+    Deleted,
+    /// Nothing proves the PUT landed: the original error stands.
+    Failed,
+}
+
+pub open spec fn json_fate_spec(e: PutErr, store: Option<Seq<u8>>, ours: Seq<u8>) -> JsonFate {
+    match e {
+        PutErr::Definite => JsonFate::Failed,
+        _ => match landing_spec(store, ours) {
+            Landing::Landed => JsonFate::Done,
+            Landing::NotLanded => match e {
+                PutErr::Refused => match store {
+                    None => if cfg!(feature = "mut_json_deleted_is_conflict") { JsonFate::Conflict } else { JsonFate::Deleted },
+                    Some(_) => if cfg!(feature = "mut_json_foreign_refusal_done") { JsonFate::Done } else { JsonFate::Conflict },
+                },
+                _ => JsonFate::Failed,
+            },
+        },
+    }
+}
+
+/// The re-read of a failed JSON PUT decides, by the bytes (`on_ambiguous`'s rule): `store` is what the key holds now (None: not there).
+pub fn json_fate(e: PutErr, store: Option<&[u8]>, ours: &[u8]) -> (r: JsonFate)
+    ensures
+        r == json_fate_spec(e, opt_view(store), ours@),
+{
+    match e {
+        PutErr::Definite => JsonFate::Failed,
+        _ => match on_ambiguous(store, ours) {
+            Landing::Landed => JsonFate::Done,
+            Landing::NotLanded => match e {
+                PutErr::Refused => match store {
+                    None => if cfg!(feature = "mut_json_deleted_is_conflict") { JsonFate::Conflict } else { JsonFate::Deleted },
+                    Some(_) => if cfg!(feature = "mut_json_foreign_refusal_done") { JsonFate::Done } else { JsonFate::Conflict },
+                },
+                _ => JsonFate::Failed,
+            },
+        },
+    }
+}
+
+/// A failed JSON PUT is reported done only when the key holds exactly the bytes sent.
+pub proof fn thm_a_json_put_is_done_only_when_the_key_holds_its_bytes(e: PutErr, store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        json_fate_spec(e, store, ours) is Done ==> store == Some(ours) && !(e is Definite),
+{
+}
+
+/// Another writer's bytes under a refusal are a conflict, and a key that is gone is a concurrent delete: never a retry, never a recreate.
+pub proof fn thm_a_refusal_is_a_conflict_over_other_bytes_and_a_delete_over_none(store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        store is None ==> json_fate_spec(PutErr::Refused, store, ours) is Deleted,
+        store is Some && store != Some(ours) ==> json_fate_spec(PutErr::Refused, store, ours) is Conflict,
+{
+}
+
+/// A definite error is never re-read and never reported landed.
+pub proof fn thm_a_definite_error_is_not_read_back(store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        !reread_after_spec(PutErr::Definite),
+        json_fate_spec(PutErr::Definite, store, ours) is Failed,
+{
+}
+
+/// Liveness partner: a PUT that landed (the key holds the bytes sent) is the caller's, whether the client reported a refusal (its re-send met
+/// its own write) or an error; the caller is not left with a conflict for its own write.
+pub proof fn lemma_a_landed_json_put_is_done(e: PutErr, ours: Seq<u8>)
+    requires
+        !(e is Definite),
+    ensures
+        reread_after_spec(e),
+        json_fate_spec(e, Some(ours), ours) is Done,
 {
 }
 
@@ -977,6 +1097,626 @@ pub proof fn lemma_an_abandoned_writer_exits_by_re_attaching(w: World, id: int, 
             let after = publish(read, id, content, etag, false);
             !read.ws[id].gone && after.head is Some && after.head->0.content == content
         }),
+{
+}
+
+// ---- K7: the head register's conflict rows (F1: one SlotLost per attach, a second equal-token commit is a live peer) ----
+//
+// Design v5.1 s4.3. The inputs are plain data: the head the store holds now (`stored`, a fresh read), the head this writer sent (`ours`), the
+// token it holds (`held`, 0 is the unfenced 0/0 holder), `v_own` (the version this writer last wrote or adopted, F2 `Owned`) and `v_a` (the
+// version it adopted at its attach or create, never moved by its own later writes). A `HeadView` is a head reduced to the fields the rows read:
+// `ver` makes the bytes (so the ETag) unique within an incarnation; `man` is the manifest's digest; `rest` digests every other field
+// (def, indexed, cut_hw, life), so two views are equal iff the head bytes are.
+//
+// Kernel-ahead-of-wiring: `on_conflict` above is still the production decision at `ContentStore::publish_manifest` (it holds an ETag and the
+// manifest bytes, not a head register). `head_on_conflict` is its replacement for the head register; the wiring PR deletes `on_conflict`,
+// `conflict_spec`, `Resolution`, `Failure`, `Ending` and the rows of the old model that name them (clean break, no dual path).
+
+/// A head, as far as the conflict rows read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadView {
+    pub inc: u128,
+    pub ver: u64,
+    pub tok: u128,
+    pub published: u64,
+    pub man: u128,
+    pub rest: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadResolution {
+    /// The store holds the bytes this writer sent: the PUT landed, its reply was lost. `V_own := stored`.
+    Adopt,
+    /// The head is absent or another incarnation's (a purge, or a re-created name): abandon.
+    Gone,
+    /// A strictly newer non-zero-held token owns the head: abandon.
+    Fenced,
+    /// A token the writer cannot name its own (held 0 below the store, or a store token below the held one): halt.
+    Conflict,
+    /// Only `def`, `indexed` or `cut_hw` moved (published and manifest equal V_own's): `V_own := stored`, re-run the step on it.
+    Rebase,
+    /// Exactly the one foreign commit a dead predecessor's in-flight CAS on `V_a` can land: rebuild from the stored head, re-stage
+    /// `restage_plan`. `V_own := stored`; `V_a` does not move.
+    SlotLost,
+    /// Any other equal-token foreign commit: a live second writer. Halt loudly, merge nothing.
+    LivePeer,
+}
+
+/// The one foreign commit on `V_a`: this process has written nothing since its attach, and the head is one version and one slot past `V_a`.
+pub open spec fn one_commit_on_v_a(s: HeadView, v_own: HeadView, v_a: HeadView) -> bool {
+    &&& v_own == v_a
+    &&& s.ver == v_a.ver + 1
+    &&& s.published == v_a.published + 1
+}
+
+pub open spec fn rebase_shape(s: HeadView, v_own: HeadView) -> bool {
+    if cfg!(feature = "mut_rebase_when_manifest_moved") {
+        s.published == v_own.published
+    } else {
+        s.published == v_own.published && s.man == v_own.man
+    }
+}
+
+pub open spec fn slot_lost_shape(s: HeadView, held: u128, v_own: HeadView, v_a: HeadView) -> bool {
+    if cfg!(feature = "mut_slot_lost_unbounded") {
+        true
+    } else {
+        one_commit_on_v_a(s, v_own, v_a)
+    }
+}
+
+/// The rows of s4.3, in order.
+pub open spec fn head_conflict_spec(stored: Option<HeadView>, ours: HeadView, held: u128, v_own: HeadView, v_a: HeadView) -> HeadResolution {
+    match stored {
+        None => HeadResolution::Gone,
+        Some(s) => if s == ours {
+            HeadResolution::Adopt
+        } else if s.inc != ours.inc {
+            HeadResolution::Gone
+        } else if held != 0 && s.tok > held {
+            HeadResolution::Fenced
+        } else if s.tok != held || (cfg!(feature = "mut_zero_held_conflict_halts") && held == 0) {
+            // `mut_zero_held_conflict_halts` is origin/main's `on_conflict`: an unfenced (held 0) writer cannot name its own lineage, so every
+            // foreign commit under it is a Conflict, ahead of the Rebase and SlotLost rows.
+            HeadResolution::Conflict
+        } else if rebase_shape(s, v_own) {
+            HeadResolution::Rebase
+        } else if slot_lost_shape(s, held, v_own, v_a) {
+            HeadResolution::SlotLost
+        } else {
+            HeadResolution::LivePeer
+        },
+    }
+}
+
+fn head_eq(a: &HeadView, b: &HeadView) -> (r: bool)
+    ensures
+        r == (*a == *b),
+{
+    a.inc == b.inc && a.ver == b.ver && a.tok == b.tok && a.published == b.published && a.man == b.man && a.rest == b.rest
+}
+
+fn one_commit_on_v_a_exec(s: &HeadView, v_own: &HeadView, v_a: &HeadView) -> (r: bool)
+    ensures
+        r == one_commit_on_v_a(*s, *v_own, *v_a),
+{
+    head_eq(v_own, v_a) && v_a.ver != u64::MAX && s.ver == v_a.ver + 1 && v_a.published != u64::MAX && s.published == v_a.published + 1
+}
+
+pub fn head_on_conflict(stored: Option<HeadView>, ours: HeadView, held: u128, v_own: HeadView, v_a: HeadView) -> (r: HeadResolution)
+    ensures
+        r == head_conflict_spec(stored, ours, held, v_own, v_a),
+{
+    match stored {
+        None => HeadResolution::Gone,
+        Some(s) => {
+            if head_eq(&s, &ours) {
+                HeadResolution::Adopt
+            } else if s.inc != ours.inc {
+                HeadResolution::Gone
+            } else if held != 0 && s.tok > held {
+                HeadResolution::Fenced
+            } else if s.tok != held || (cfg!(feature = "mut_zero_held_conflict_halts") && held == 0) {
+                HeadResolution::Conflict
+            } else if if cfg!(feature = "mut_rebase_when_manifest_moved") {
+                s.published == v_own.published
+            } else {
+                s.published == v_own.published && s.man == v_own.man
+            } {
+                HeadResolution::Rebase
+            } else if if cfg!(feature = "mut_slot_lost_unbounded") {
+                true
+            } else {
+                one_commit_on_v_a_exec(&s, &v_own, &v_a)
+            } {
+                HeadResolution::SlotLost
+            } else {
+                HeadResolution::LivePeer
+            }
+        },
+    }
+}
+
+/// How a refused publish ends the writer's work (a `Adopt`, `Rebase` or `SlotLost` is not a failure: the flush goes on, after a re-stage for
+/// the last).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadFailure {
+    Fenced,
+    Gone,
+    Conflict,
+    LivePeer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadEnding {
+    /// Another holder owns the volume or it is gone: drop the dirty blocks, end the drain, stop the scheduler.
+    Abandon,
+    /// Nothing proves the writer superseded: stop, keep the dirty blocks on the SSD, surface the error.
+    Halt,
+    /// Halt, and also count `glidefs_same_token_live_peer_total{volume}` and raise the alert: two live writers on one name (F1).
+    HaltLoud,
+}
+
+pub open spec fn head_failure_of(r: HeadResolution) -> Option<HeadFailure> {
+    match r {
+        HeadResolution::Adopt | HeadResolution::Rebase => None,
+        HeadResolution::SlotLost => if cfg!(feature = "mut_slot_lost_abandons") { Some(HeadFailure::Fenced) } else { None },
+        HeadResolution::Fenced => Some(HeadFailure::Fenced),
+        HeadResolution::Gone => Some(HeadFailure::Gone),
+        HeadResolution::Conflict => Some(HeadFailure::Conflict),
+        HeadResolution::LivePeer => Some(HeadFailure::LivePeer),
+    }
+}
+
+pub fn head_failure_of_resolution(r: HeadResolution) -> (f: Option<HeadFailure>)
+    ensures
+        f == head_failure_of(r),
+{
+    match r {
+        HeadResolution::Adopt | HeadResolution::Rebase => None,
+        HeadResolution::SlotLost => if cfg!(feature = "mut_slot_lost_abandons") { Some(HeadFailure::Fenced) } else { None },
+        HeadResolution::Fenced => Some(HeadFailure::Fenced),
+        HeadResolution::Gone => Some(HeadFailure::Gone),
+        HeadResolution::Conflict => Some(HeadFailure::Conflict),
+        HeadResolution::LivePeer => Some(HeadFailure::LivePeer),
+    }
+}
+
+pub open spec fn head_ending_spec(f: HeadFailure) -> HeadEnding {
+    match f {
+        HeadFailure::Fenced | HeadFailure::Gone => HeadEnding::Abandon,
+        HeadFailure::Conflict => HeadEnding::Halt,
+        HeadFailure::LivePeer => if cfg!(feature = "mut_live_peer_silent") { HeadEnding::Halt } else { HeadEnding::HaltLoud },
+    }
+}
+
+pub fn head_ending_of(f: HeadFailure) -> (e: HeadEnding)
+    ensures
+        e == head_ending_spec(f),
+{
+    match f {
+        HeadFailure::Fenced | HeadFailure::Gone => HeadEnding::Abandon,
+        HeadFailure::Conflict => HeadEnding::Halt,
+        HeadFailure::LivePeer => if cfg!(feature = "mut_live_peer_silent") { HeadEnding::Halt } else { HeadEnding::HaltLoud },
+    }
+}
+
+/// An `Adopt` is the store holding the bytes this writer sent, nothing else.
+pub proof fn thm_a_head_adopt_is_only_our_bytes(stored: Option<HeadView>, ours: HeadView, held: u128, v_own: HeadView, v_a: HeadView)
+    ensures
+        head_conflict_spec(stored, ours, held, v_own, v_a) == HeadResolution::Adopt ==> stored == Some(ours),
+{
+}
+
+/// Kept (s4.3: "today's proven arms"): only a purge or re-created name, or a newer token under a held non-zero token, abandons.
+pub proof fn thm_only_a_foreign_newer_token_or_a_purge_abandons_head(
+    stored: Option<HeadView>,
+    ours: HeadView,
+    held: u128,
+    v_own: HeadView,
+    v_a: HeadView,
+)
+    ensures
+        ({
+            let r = head_conflict_spec(stored, ours, held, v_own, v_a);
+            head_failure_of(r) is Some && head_ending_spec(head_failure_of(r)->0) == HeadEnding::Abandon ==> stored is None
+                || stored->0.inc != ours.inc || (held != 0 && stored->0.tok > held)
+        }),
+{
+}
+
+/// F1: a SlotLost is exactly one foreign commit on `V_a` under the writer's own token, and this process has written nothing since its attach.
+pub proof fn thm_slot_lost_only_on_one_commit_over_v_a(stored: Option<HeadView>, ours: HeadView, held: u128, v_own: HeadView, v_a: HeadView)
+    ensures
+        head_conflict_spec(stored, ours, held, v_own, v_a) == HeadResolution::SlotLost ==> stored is Some && ({
+            let s = stored->0;
+            &&& s.inc == ours.inc
+            &&& s != ours
+            &&& s.tok == held
+            &&& v_own == v_a
+            &&& s.ver == v_a.ver + 1
+            &&& s.published == v_a.published + 1
+        }),
+{
+}
+
+/// F1: a second equal-token foreign commit halts, loudly: this process wrote since its attach (`v_own != v_a`) or the head is not exactly one
+/// version and one slot past `V_a`, and published or the manifest moved.
+pub proof fn thm_a_second_equal_token_commit_halts(stored: HeadView, ours: HeadView, held: u128, v_own: HeadView, v_a: HeadView)
+    requires
+        stored != ours,
+        stored.inc == ours.inc,
+        stored.tok == held,
+        stored.published != v_own.published || stored.man != v_own.man,
+        !one_commit_on_v_a(stored, v_own, v_a),
+    ensures
+        ({
+            let r = head_conflict_spec(Some(stored), ours, held, v_own, v_a);
+            &&& r == HeadResolution::LivePeer
+            &&& head_failure_of(r) == Some(HeadFailure::LivePeer)
+            &&& head_ending_spec(HeadFailure::LivePeer) == HeadEnding::HaltLoud
+        }),
+{
+}
+
+/// A live peer is never merged silently: its ending carries the metric and the alert.
+pub proof fn thm_a_live_peer_halts_loudly()
+    ensures
+        head_ending_spec(HeadFailure::LivePeer) == HeadEnding::HaltLoud,
+        head_failure_of(HeadResolution::LivePeer) == Some(HeadFailure::LivePeer),
+{
+}
+
+/// A rebase moves nothing the manifest names: published and the manifest equal `V_own`'s (only def, indexed or cut_hw moved).
+pub proof fn thm_a_rebase_keeps_published_and_manifest(stored: Option<HeadView>, ours: HeadView, held: u128, v_own: HeadView, v_a: HeadView)
+    ensures
+        head_conflict_spec(stored, ours, held, v_own, v_a) == HeadResolution::Rebase ==> stored is Some && stored->0.published
+            == v_own.published && stored->0.man == v_own.man && stored->0.tok == held && stored->0.inc == ours.inc,
+{
+}
+
+/// A SlotLost, an Adopt and a Rebase are no failure: the writer goes on (the flush re-stages after a SlotLost); only the four refusals end it.
+pub proof fn thm_slot_lost_is_not_a_failure()
+    ensures
+        head_failure_of(HeadResolution::SlotLost) is None,
+        head_failure_of(HeadResolution::Adopt) is None,
+        head_failure_of(HeadResolution::Rebase) is None,
+{
+}
+
+/// Liveness partner of Conflict, LivePeer and the abandons under 0/0 (M10): the one foreign commit a dead predecessor's in-flight CAS on `V_a`
+/// lands (this process wrote nothing since its attach), under the writer's own token whatever it is, 0 included, is a SlotLost: the restarted
+/// writer rebuilds and commits, it is not halted.
+pub proof fn lemma_a_dead_predecessors_commit_is_slot_lost(stored: HeadView, ours: HeadView, held: u128, v_a: HeadView)
+    requires
+        stored != ours,
+        stored.inc == ours.inc,
+        stored.tok == held,
+        stored.published != v_a.published,
+        stored.ver == v_a.ver + 1,
+        stored.published == v_a.published + 1,
+    ensures
+        head_conflict_spec(Some(stored), ours, held, v_a, v_a) == HeadResolution::SlotLost,
+{
+}
+
+// -- At most one SlotLost per attach: the writer's (V_own, V_a) over every event --
+
+/// What the writer holds across one attach, and how many SlotLosts it has taken.
+pub struct HeadWriter {
+    pub v_own: HeadView,
+    pub v_a: HeadView,
+    pub lost: int,
+}
+
+pub open spec fn head_attach(v: HeadView) -> HeadWriter {
+    HeadWriter { v_own: v, v_a: v, lost: 0 }
+}
+
+pub enum HeadEvent {
+    /// This writer's own CAS landed (or an ambiguous one re-read as landed): `V_own := c`, a later version.
+    Commit { c: HeadView },
+    /// A refused or ambiguous CAS, resolved by the rows above against the stored head `s` (a later version than `V_own`: the head only moves
+    /// forward and a refusal means it is not `V_own`).
+    Conflict { s: HeadView, ours: HeadView, held: u128 },
+}
+
+pub open spec fn head_step(w: HeadWriter, e: HeadEvent) -> HeadWriter {
+    match e {
+        HeadEvent::Commit { c } => HeadWriter { v_own: c, ..w },
+        HeadEvent::Conflict { s, ours, held } => match head_conflict_spec(Some(s), ours, held, w.v_own, w.v_a) {
+            HeadResolution::Adopt | HeadResolution::Rebase => HeadWriter { v_own: s, ..w },
+            HeadResolution::SlotLost => HeadWriter { v_own: s, lost: w.lost + 1, ..w },
+            _ => w,
+        },
+    }
+}
+
+pub open spec fn head_event_ok(w: HeadWriter, e: HeadEvent) -> bool {
+    match e {
+        HeadEvent::Commit { c } => c.ver > w.v_own.ver,
+        HeadEvent::Conflict { s, ours, held } => s.ver > w.v_own.ver,
+    }
+}
+
+pub open spec fn head_writer_inv(w: HeadWriter) -> bool {
+    &&& 0 <= w.lost <= 1
+    &&& w.v_a.ver <= w.v_own.ver
+    &&& w.lost == 1 ==> w.v_a.ver < w.v_own.ver
+}
+
+pub proof fn lemma_attach_starts_the_invariant(v: HeadView)
+    ensures
+        head_writer_inv(head_attach(v)),
+{
+}
+
+/// The bound (F1, s4.3): over every event of every writer, at most one SlotLost per attach, and once one is taken `V_own` is past `V_a`, so no
+/// later conflict can be a SlotLost.
+pub proof fn lemma_at_most_one_slot_lost_per_attach(w: HeadWriter, e: HeadEvent)
+    requires
+        head_writer_inv(w),
+        head_event_ok(w, e),
+    ensures
+        head_writer_inv(head_step(w, e)),
+{
+    match e {
+        HeadEvent::Commit { c } => {
+            // `V_own` moves to a later version; `lost` does not move.
+            assert(c.ver > w.v_own.ver && w.v_a.ver <= w.v_own.ver);
+            assert(head_writer_inv(head_step(w, e)));
+        },
+        HeadEvent::Conflict { s, ours, held } => {
+            let r = head_conflict_spec(Some(s), ours, held, w.v_own, w.v_a);
+            if r == HeadResolution::SlotLost {
+                // The only row that adds to `lost` demands `V_own == V_a`: a writer that already took a SlotLost has `V_a.ver < V_own.ver`
+                // (inv), so it has `lost == 0` here, and the new `V_own = s` is one version past `V_a`.
+                assert(one_commit_on_v_a(s, w.v_own, w.v_a));
+                assert(w.v_own == w.v_a);
+                assert(w.lost == 0);
+                assert(s.ver == w.v_a.ver + 1);
+            } else if r == HeadResolution::Adopt || r == HeadResolution::Rebase {
+                // `V_own := s`, a later version than `V_own`: the gap above `V_a` only grows; `lost` does not move.
+                assert(s.ver > w.v_own.ver);
+            }
+            assert(head_writer_inv(head_step(w, e)));
+        },
+    }
+}
+
+/// Liveness partner of the bound and of SlotLost (a plain bound, no fairness): after a SlotLost, the writer's next foreign commit under its own
+/// token is never a SlotLost and never a Conflict. It is a Rebase when published and the manifest are as `V_own` left them (the commit lands),
+/// and a LivePeer otherwise (the writer halts loudly). Both arms.
+pub proof fn lemma_a_lost_slot_commits_or_halts(w: HeadWriter, s: HeadView, ours: HeadView, held: u128)
+    requires
+        head_writer_inv(w),
+        w.lost == 1,
+        s != ours,
+        s.inc == ours.inc,
+        s.tok == held,
+    ensures
+        head_conflict_spec(Some(s), ours, held, w.v_own, w.v_a) == (if s.published == w.v_own.published && s.man == w.v_own.man {
+            HeadResolution::Rebase
+        } else {
+            HeadResolution::LivePeer
+        }),
+{
+    // `lost == 1` puts `V_a` strictly below `V_own`, so no foreign commit is the one on `V_a`.
+    assert(w.v_own != w.v_a);
+    assert(!one_commit_on_v_a(s, w.v_own, w.v_a));
+}
+
+/// Liveness partner of Conflict: a halt for a token the writer cannot name its own is reached only through a token that is not the writer's.
+/// A foreign commit under the writer's own token, whatever `V_own` and `V_a` are, is a Rebase, a SlotLost or a LivePeer, never a Conflict.
+pub proof fn lemma_a_own_token_commit_is_never_a_conflict(stored: HeadView, ours: HeadView, held: u128, v_own: HeadView, v_a: HeadView)
+    requires
+        stored != ours,
+        stored.inc == ours.inc,
+        stored.tok == held,
+    ensures
+        head_conflict_spec(Some(stored), ours, held, v_own, v_a) != HeadResolution::Conflict,
+{
+}
+
+// ---- restage_plan: which blocks a SlotLost re-stages ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockState {
+    /// Named by the stored head, or never ours.
+    Clean,
+    /// On the SSD, not yet uploaded (or uploaded under a ref the head does not name).
+    Dirty,
+    /// On the SSD, an upload in flight or done and unnamed.
+    Syncing,
+}
+
+/// One block of the writer's in-memory manifest. `key` is the pack key its current ref names (an injective u128 digest of the key), `None` when
+/// it has not been uploaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalBlock {
+    pub block: u64,
+    pub state: BlockState,
+    pub key: Option<u128>,
+}
+
+pub open spec fn names_spec(stored: Seq<u128>, key: Option<u128>) -> bool {
+    match key {
+        Some(k) => stored.contains(k),
+        None => false,
+    }
+}
+
+/// A block is re-staged iff it is local (Dirty or Syncing: on the SSD, from `manifest_cover`) and the stored head does not name its key.
+pub open spec fn restage_spec(stored: Seq<u128>, b: LocalBlock) -> bool {
+    if cfg!(feature = "mut_restage_everything") {
+        true
+    } else {
+        match b.state {
+            BlockState::Clean => false,
+            BlockState::Dirty => !names_spec(stored, b.key) && !(cfg!(feature = "mut_slot_lost_keeps_old_keys") && b.key is Some),
+            BlockState::Syncing => !cfg!(feature = "mut_restage_skips_syncing") && !names_spec(stored, b.key) && !(cfg!(
+                feature = "mut_slot_lost_keeps_old_keys",
+            ) && b.key is Some),
+        }
+    }
+}
+
+/// `b` is the block of some local block that `restage_spec` selects.
+pub open spec fn restaged_from(local: Seq<LocalBlock>, stored: Seq<u128>, b: u64) -> bool {
+    exists|i: int| 0 <= i < local.len() && #[trigger] local[i].block == b && restage_spec(stored, local[i])
+}
+
+pub open spec fn sorted_strict(s: Seq<u128>) -> bool {
+    forall|i: int, j: int| 0 <= i < j < s.len() ==> s[i] < s[j]
+}
+
+fn contains_sorted(s: &[u128], k: u128) -> (r: bool)
+    requires
+        sorted_strict(s@),
+    ensures
+        r == s@.contains(k),
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = s.len();
+    while lo < hi
+        invariant
+            0 <= lo <= hi <= s.len(),
+            sorted_strict(s@),
+            forall|i: int| 0 <= i < lo ==> s@[i] < k,
+            forall|i: int| hi <= i < s.len() ==> s@[i] > k,
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        if s[mid] == k {
+            assert(s@.contains(k));
+            return true;
+        } else if s[mid] < k {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    assert(!s@.contains(k)) by {
+        assert forall|i: int| 0 <= i < s.len() implies s@[i] != k by {
+            if i < lo {
+            } else {
+                assert(hi <= i);
+            }
+        }
+    }
+    false
+}
+
+fn restage_one(stored: &[u128], b: &LocalBlock) -> (r: bool)
+    requires
+        sorted_strict(stored@),
+    ensures
+        r == restage_spec(stored@, *b),
+{
+    if cfg!(feature = "mut_restage_everything") {
+        return true;
+    }
+    let named = match b.key {
+        Some(k) => contains_sorted(stored, k),
+        None => false,
+    };
+    match b.state {
+        BlockState::Clean => false,
+        BlockState::Dirty | BlockState::Syncing => {
+            let skipped = cfg!(feature = "mut_restage_skips_syncing") && matches!(b.state, BlockState::Syncing);
+            let keeps_old_key = cfg!(feature = "mut_slot_lost_keeps_old_keys") && b.key.is_some();
+            !(skipped || named || keeps_old_key)
+        },
+    }
+}
+
+/// The blocks a SlotLost re-stages. `stored_keys`: the pack keys the stored head's manifest names, strictly ascending. `local`: every block of
+/// the in-memory manifest. Returns the blocks to re-stage, in `local` order.
+pub fn restage_plan(stored_keys: &[u128], local: &[LocalBlock]) -> (out: Vec<u64>)
+    requires
+        sorted_strict(stored_keys@),
+    ensures
+        forall|j: int| 0 <= j < out.len() ==> #[trigger] restaged_from(local@, stored_keys@, out@[j]),
+        forall|i: int| 0 <= i < local.len() && restage_spec(stored_keys@, #[trigger] local@[i]) ==> out@.contains(local@[i].block),
+{
+    let mut out: Vec<u64> = Vec::new();
+    let ghost mut src: Seq<int> = Seq::empty();
+    let mut i: usize = 0;
+    while i < local.len()
+        invariant
+            0 <= i <= local.len(),
+            sorted_strict(stored_keys@),
+            src.len() == out.len(),
+            forall|j: int| 0 <= j < out.len() ==> 0 <= #[trigger] src[j] < i && local@[src[j]].block == out@[j] && restage_spec(
+                stored_keys@,
+                local@[src[j]],
+            ),
+            forall|k: int| 0 <= k < i && restage_spec(stored_keys@, #[trigger] local@[k]) ==> out@.contains(local@[k].block),
+        decreases local.len() - i,
+    {
+        if restage_one(stored_keys, &local[i]) {
+            let ghost old = out@;
+            out.push(local[i].block);
+            proof {
+                src = src.push(i as int);
+                assert forall|k: int| 0 <= k < i + 1 && restage_spec(stored_keys@, #[trigger] local@[k]) implies out@.contains(
+                    local@[k].block,
+                ) by {
+                    if k < i {
+                        assert(old.contains(local@[k].block));
+                        let idx = choose|idx: int| 0 <= idx < old.len() && old[idx] == local@[k].block;
+                        assert(out@[idx] == local@[k].block);
+                    } else {
+                        assert(out@[out.len() - 1] == local@[i as int].block);
+                    }
+                }
+            }
+        } else {
+            proof {
+                assert forall|k: int| 0 <= k < i + 1 && restage_spec(stored_keys@, #[trigger] local@[k]) implies out@.contains(
+                    local@[k].block,
+                ) by {
+                    if k == i {
+                        assert(!restage_spec(stored_keys@, local@[i as int]));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    proof {
+        assert forall|j: int| 0 <= j < out.len() implies #[trigger] restaged_from(local@, stored_keys@, out@[j]) by {
+            let w = src[j];
+            assert(0 <= w < local.len() && local@[w].block == out@[j] && restage_spec(stored_keys@, local@[w]));
+        }
+    }
+    out
+}
+
+/// Every block `restage_plan` returns is local: Dirty or Syncing, so on the SSD (manifest_cover: eviction needs the stored head to name the
+/// block, so none of them was evicted).
+pub proof fn thm_a_restaged_block_is_still_local(stored: Seq<u128>, b: LocalBlock)
+    ensures
+        restage_spec(stored, b) ==> b.state == BlockState::Dirty || b.state == BlockState::Syncing,
+{
+}
+
+/// No acked write is lost by a rebuild: every local block that is not Clean is either named by the stored head or re-staged, never neither
+/// (a Syncing block and a block uploaded under a key the head does not name are re-staged too).
+pub proof fn thm_restage_leaves_no_local_block_unaccounted(stored: Seq<u128>, b: LocalBlock)
+    requires
+        b.state != BlockState::Clean,
+    ensures
+        names_spec(stored, b.key) || restage_spec(stored, b),
+{
+}
+
+/// A block whose ref the stored head names keeps it (its key is published): it is never re-staged.
+pub proof fn thm_a_named_block_is_not_restaged(stored: Seq<u128>, b: LocalBlock)
+    requires
+        names_spec(stored, b.key),
+    ensures
+        !restage_spec(stored, b),
 {
 }
 

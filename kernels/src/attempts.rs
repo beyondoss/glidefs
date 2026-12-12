@@ -44,14 +44,14 @@ pub enum Site {
     /// `cli::gc::remove_own_claim`: the collector's delete of its own layer or blob claim failed; then the claim is counted and left (only the
     /// owner's token may remove it, so a later pass cannot).
     ClaimRelease,
+    /// `storage_compatibility::run_probes`: the re-read of the scratch key after a rejected write failed in a way a retry can cure; then the probe
+    /// refuses with the read's error (`store_probe::reread_verdict`).
+    ProbeReread,
     /// `ContentStore::stream_chunk_pack`: the HEAD after the claims listing found the pack gone (a collector deleted it between our upload and
     /// the listing); the writer uploads it again, then gives up with `PackMissing`.
     PackReupload,
     /// `ContentStore::upload_pack`'s single PUT: a create-only PUT answered `AlreadyExists` and the HEAD found the key absent (`pack_put`); then an error.
     PackCreate,
-    /// `ExportRouter::promote_snapshot_to_base`: a create-only PUT of the base, or the index entry's create-only write, was refused or answered ambiguously and
-    /// the re-read sent the plan round again (`promote_plan` `PutBase` -> `ReadBase` -> `PutBase`, `IndexCas` -> `ReadIndex` -> `IndexCas`); then an error.
-    PromoteRound,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -65,9 +65,9 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::ProbeReread => 3,
         Site::PackReupload => 3,
         Site::PackCreate => 3,
-        Site::PromoteRound => 4,
     }
 }
 
@@ -87,9 +87,9 @@ pub fn bound(s: Site) -> (n: u32)
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::ProbeReread => 3,
         Site::PackReupload => 3,
         Site::PackCreate => 3,
-        Site::PromoteRound => 4,
     }
 }
 

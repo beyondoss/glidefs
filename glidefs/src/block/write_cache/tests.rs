@@ -714,6 +714,19 @@ impl object_store::ObjectStore for LostReplyStore {
 /// the writer still holds the old ETag; pass 2 has new bytes (B2). Its `If-Match` PUT is refused, the re-read finds B1 under the writer's
 /// OWN token, and the publish rebases onto it (`manifest_publish::Resolution::Rebase`): the writer is not fenced, drops nothing, and B2
 /// lands with every block. Red under `mut_own_conflict_ends_the_drain`, which reads it as a conflict that fences the owner.
+/// A publish that found its key deleted under it ends the writer; it is never retried (retrying re-creates what a purge removed).
+/// A plain store error stays transient.
+#[test]
+fn a_delete_that_won_a_publish_abandons_the_writer_and_is_never_retried() {
+    use glidefs_kernels::manifest_publish::Ending;
+    let deleted = CacheError::ContentStore(crate::block::content_store::ContentStoreError::DeletedDuringPut("m".into()));
+    assert_eq!(deleted.publish_ending(), Some(Ending::Abandon));
+    let gone = CacheError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone("m".into()));
+    assert_eq!(gone.publish_ending(), Some(Ending::Abandon));
+    let transient = CacheError::ContentStore(crate::block::content_store::ContentStoreError::PurgeIncomplete("x"));
+    assert!(transient.publish_ending().is_none());
+}
+
 #[tokio::test]
 async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     let store = Arc::new(LostReplyStore {

@@ -2598,10 +2598,10 @@ pub open spec fn purge_refused(f: Fam) -> bool {
     f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Snap || f == Fam::Tomb || f == Fam::IncTomb
 }
 
-/// Mutation `mut_purge_deletes_snapshot_object`: the gate admits a snapshot object.
+/// Mutation `mut_purge_deletes_snapshot_object`: the gate admits a snapshot object (the object, its tomb, the incarnation tomb).
 #[cfg(feature = "mut_purge_deletes_snapshot_object")]
 pub open spec fn purge_refused(f: Fam) -> bool {
-    f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Tomb || f == Fam::IncTomb
+    f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk
 }
 
 /// `/exports/`
@@ -2684,7 +2684,7 @@ fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
     match f {
-        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Tomb | Fam::IncTomb => true,
+        Fam::Pack | Fam::Spill | Fam::Chunk => true,
         _ => false,
     }
 }

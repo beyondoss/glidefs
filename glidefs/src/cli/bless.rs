@@ -77,7 +77,8 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
 /// Delete a bless scratch cache's manifest (idempotent). A failure is a root left in the pool that pins the packs the bless uploaded:
 /// counted, and it fails a bless that succeeded (`failloud::settle`); running the bless again removes it.
 async fn drop_scratch_manifest<T>(content_store: &ContentStore, db_path: &str, device_name: &str, outcome: Result<T>) -> Result<T> {
-    let cleanup = content_store.delete_manifest(db_path, device_name).await.map_err(anyhow::Error::from);
+    // The scratch's manifest, and the markers of its uploads its own store still holds (its token is nobody's to supersede).
+    let cleanup = content_store.end_scratch(db_path, device_name).await.map_err(anyhow::Error::from);
     crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, device_name)
 }
 
@@ -345,6 +346,7 @@ pub async fn run_bless_oci(
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
+    crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -615,6 +617,7 @@ pub async fn run_bless_oci_erofs(
         device_size,
         block_size: BLOCK_SIZE as usize,
     })?);
+    crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         device_size, BLOCK_SIZE,
@@ -1357,6 +1360,44 @@ mod tests {
         fail.heal();
         drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(())).await.unwrap();
         assert!(!cs.head_manifest("bless-oci-x").await.unwrap(), "removed once the store heals");
+    }
+
+    /// A live bless is fenced against a newer bless of the same base (row `gfs-bless-scratch-flush-fence`). Both write the scratch manifest
+    /// `manifests/bless-oci-{name}` under their own bless token (`install_scratch_token`). The newer bless's manifest is the stamp that makes
+    /// the older one's markers reclaimable (`marker_reclaimable`), so the older bless must not be able to commit after it: its flush's manifest
+    /// publish is `Fenced` (`Abandon`), its drain fails, and `run_bless_oci` never reaches `publish_base`, so no live base names a pack the
+    /// collector may then delete. Red under `mut_scratch_token_shared` (two blesses share a token, so the publish is a conflict that `Halt`s, not a fence).
+    #[tokio::test]
+    async fn a_bless_superseded_by_a_newer_one_cannot_publish_its_flush() {
+        use crate::block::pack_index_cache::PackIndexCache;
+        use crate::block::write_cache::{WriteCache, WriteCacheConfig};
+        use glidefs_kernels::manifest_publish::Ending;
+
+        let store = Arc::new(InMemory::new());
+        let cs = Arc::new(ContentStore::new(store.clone(), "test"));
+        let device_size = 4 * 1024 * 1024u64;
+        let mut flushers = Vec::new();
+        for bless_token in [5u64, 6] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let cache = WriteCache::open_fresh_active(WriteCacheConfig {
+                cache_dir: temp.path().to_path_buf(),
+                device_name: "bless-oci-img".into(),
+                device_size,
+                block_size: BLOCK_SIZE as usize,
+            })
+            .unwrap();
+            let (g, l) = glidefs_kernels::gc_liveness::scratch_token(bless_token);
+            cache.install_held_token(g, l).unwrap();
+            let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK_SIZE)));
+            let pic = Arc::new(PackIndexCache::open(temp.path()).await.unwrap());
+            cache.write(0, &vec![bless_token as u8; BLOCK_SIZE as usize]).unwrap();
+            flushers.push((temp, cache, vm, pic));
+        }
+        let (_, newer, newer_vm, newer_pic) = &flushers[1];
+        newer.flush_to_s3(&cs, newer_pic, newer_vm).await.expect("the newer bless publishes its scratch manifest");
+        let (_, older, older_vm, older_pic) = &flushers[0];
+        let err = older.flush_to_s3(&cs, older_pic, older_vm).await.expect_err("the older bless is fenced by the newer one's manifest");
+        assert_eq!(err.publish_ending(), Some(Ending::Abandon), "fenced: its drain ends, nothing it uploaded is ever named: {err:?}");
     }
 
     /// A sidecar that does not land fails the bless.
