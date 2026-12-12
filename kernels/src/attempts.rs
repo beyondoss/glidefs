@@ -47,6 +47,8 @@ pub enum Site {
     /// `storage_compatibility::run_probes`: the re-read of the scratch key after a rejected write failed in a way a retry can cure; then the probe
     /// refuses with the read's error (`store_probe::reread_verdict`).
     ProbeReread,
+    /// `ContentStore::upload_pack`'s single PUT: a create-only PUT answered `AlreadyExists` and the HEAD found the key absent (`pack_put`); then an error.
+    PackCreate,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -61,6 +63,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
         Site::ProbeReread => 3,
+        Site::PackCreate => 3,
     }
 }
 
@@ -81,6 +84,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
         Site::ProbeReread => 3,
+        Site::PackCreate => 3,
     }
 }
 
