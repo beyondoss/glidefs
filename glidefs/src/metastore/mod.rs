@@ -25,7 +25,9 @@ mod s3_stub_tests;
 
 pub use objects::{CondDelete, CreateOnlyMultipart};
 #[cfg(any(test, feature = "test-utils"))]
-pub use objects::StoreCondDelete;
+pub mod test_utils;
+#[cfg(any(test, feature = "test-utils"))]
+pub use test_utils::StoreCondDelete;
 
 use async_trait::async_trait;
 use bytes::Bytes;

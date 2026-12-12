@@ -30,27 +30,6 @@ impl CondDelete for S3Delete {
     }
 }
 
-/// Test-only conditional DELETE over any `ObjectStore`: HEAD, compare the ETag, DELETE. It is not atomic (a writer between the HEAD and the DELETE is
-/// lost), which is why production never builds it: the server passes S3's `If-Match` DELETE.
-#[cfg(any(test, feature = "test-utils"))]
-pub struct StoreCondDelete(pub Arc<dyn ObjectStore>);
-
-#[cfg(any(test, feature = "test-utils"))]
-#[async_trait]
-impl CondDelete for StoreCondDelete {
-    async fn delete_if_match(&self, key: &Path, etag: &str) -> std::result::Result<bool, String> {
-        match self.0.head(key).await {
-            Err(Error::NotFound { .. }) => Ok(true),
-            Err(e) => Err(e.to_string()),
-            Ok(meta) if meta.e_tag.as_deref() == Some(etag) => match self.0.delete(key).await {
-                Ok(()) | Err(Error::NotFound { .. }) => Ok(true),
-                Err(e) => Err(e.to_string()),
-            },
-            Ok(_) => Ok(false),
-        }
-    }
-}
-
 /// The create-only multipart completion of an object store (clause C1-mp, DESIGN-v5.1 s3.4), which `object_store` has no call for: upload
 /// `body` as a one-part multipart upload and complete it with `If-None-Match: *`. `Ok(true)` the object was created, `Ok(false)` the key
 /// already holds an object (412) and the upload was aborted; `Err` ambiguous, or a refusal of the request itself (`returned 501` and the like).
@@ -233,7 +212,7 @@ mod cap_tests {
     #[tokio::test]
     async fn a_value_over_the_backends_cap_is_refused_before_the_store_sees_it() {
         let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let ms = ObjectMetaStore::new(Arc::clone(&inner), Arc::new(StoreCondDelete(Arc::clone(&inner))), Path::from("base"));
+        let ms = ObjectMetaStore::new(Arc::clone(&inner), Arc::new(crate::metastore::test_utils::StoreCondDelete(Arc::clone(&inner))), Path::from("base"));
         assert_eq!(ms.max_value_bytes(), OBJECT_MAX_VALUE_BYTES);
         let over = Bytes::from(vec![7u8; OBJECT_MAX_VALUE_BYTES + 1]);
         assert!(matches!(ms.create("h/0000/over", over.clone()).await, Err(Failure::Refused(_))), "an oversized create is refused");
