@@ -314,7 +314,14 @@ where
         .with_timeout(request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
     let builder = aws_builder(url, options, client_options);
     let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
-    Ok(Some(S3Delete::new(Arc::new(builder.build()?), region)))
+    Ok(Some(S3Delete::new(Arc::new(builder.build()?), region, request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT))))
+}
+
+static CONDITIONAL_DELETE_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Conditional DELETE tries that got no answer within the request timeout (`glidefs_conditional_delete_timeouts_total`).
+pub fn conditional_delete_timeouts() -> u64 {
+    CONDITIONAL_DELETE_TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// DeleteObject conditioned by `If-Match`, which `object_store` (0.12) has no call for (the same as instd's `state_backup::S3Delete`, which can
@@ -330,8 +337,11 @@ pub struct S3Delete {
 
 impl S3Delete {
     /// `region` is the one the store was built with (`us-east-1` when it names none).
-    pub fn new(store: Arc<object_store::aws::AmazonS3>, region: Option<String>) -> Self {
-        Self { store, region: region.unwrap_or_else(|| "us-east-1".into()), http: reqwest::Client::new() }
+    /// `timeout` bounds every request, the value the store's own client uses (`parse_url_opts_retry`: `request_timeout`, default
+    /// [`DEFAULT_REQUEST_TIMEOUT`]): a DELETE that never answers is a try with no answer, counted in [`conditional_delete_timeouts`] and repeated.
+    pub fn new(store: Arc<object_store::aws::AmazonS3>, region: Option<String>, timeout: Duration) -> Self {
+        let http = reqwest::Client::builder().timeout(timeout).build().expect("a reqwest client with a timeout builds");
+        Self { store, region: region.unwrap_or_else(|| "us-east-1".into()), http }
     }
 
     /// The signed request: `DELETE <url>` with `If-Match: <etag>`.
@@ -393,7 +403,12 @@ impl S3Delete {
             .headers(parts.headers)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    CONDITIONAL_DELETE_TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                e.to_string()
+            })?;
         Ok(match resp.status().as_u16() {
             200 | 204 | 404 => Ok(true),
             412 => Ok(false),
@@ -820,7 +835,7 @@ mod slack_tests {
             .with_secret_access_key("secret")
             .build()
             .unwrap();
-        S3Delete::new(Arc::new(store), Some("eu-west-1".into()))
+        S3Delete::new(Arc::new(store), Some("eu-west-1".into()), Duration::from_secs(30))
     }
 
     /// The conditional DELETE leaves an object a newer writer replaced (412) and removes the one at the version it read; a gone object is
@@ -867,6 +882,38 @@ mod slack_tests {
         fake.asked.lock().unwrap().clear();
         assert!(d.delete_if_match(&key, "\"v9\"").await.is_err());
         assert_eq!(fake.asked.lock().unwrap().len(), 1, "a 409 is a racing writer, not a throttle: one try");
+    }
+
+    /// A DELETE that never answers is a try with no answer: it times out, is repeated `bound(ConditionalDelete)` times, counted, and the call
+    /// ends in an error (the purge books it owed) within the bound. Red under `mut_attempts_unbounded` and when `send` has no timeout (hangs).
+    #[tokio::test]
+    async fn a_conditional_delete_that_never_answers_ends_as_an_error_within_the_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = Arc::clone(&held);
+        tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                socks.push(sock); // accepted, never answered
+            }
+        });
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_region("eu-west-1")
+            .with_bucket_name("bk")
+            .with_endpoint(format!("http://{addr}"))
+            .with_allow_http(true)
+            .with_access_key_id("AKIDEXAMPLE")
+            .with_secret_access_key("secret")
+            .build()
+            .unwrap();
+        let d = S3Delete::new(Arc::new(store), Some("eu-west-1".into()), Duration::from_millis(100));
+        let before = conditional_delete_timeouts();
+        let r = tokio::time::timeout(Duration::from_secs(30), d.delete_if_match(&Path::from("heads/vol"), "\"v1\"")).await.expect("the call ends within the bound");
+        assert!(r.is_err());
+        let tries = glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::ConditionalDelete);
+        assert!(conditional_delete_timeouts() - before >= u64::from(tries), "every try timed out and was counted");
     }
 
     /// A fake S3 for the multipart protocol on one key: `POST ?uploads` answers an upload id, `PUT ?partNumber` an ETag, `POST ?uploadId`
