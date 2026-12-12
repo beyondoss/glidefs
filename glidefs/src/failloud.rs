@@ -34,9 +34,11 @@ pub enum Leak {
     HostMount,
     /// A volume head commit that did not land while the head stood unmoved (a store outage): the commit is refused visibly and the flush retries.
     HeadCommitLost,
+    /// A bless ran past `SCRATCH_MARKER_TTL_MS` and was refused its publish: the packs it uploaded are unreferenced until the collector takes them.
+    BlessExpired,
 }
 
-const KINDS: [(Leak, &str); 8] = [
+const KINDS: [(Leak, &str); 9] = [
     (Leak::ScratchManifest, "scratch_manifest"),
     (Leak::PendingMarker, "pending_marker"),
     (Leak::OciMarker, "oci_marker"),
@@ -45,6 +47,7 @@ const KINDS: [(Leak, &str); 8] = [
     (Leak::ProbeObject, "probe_object"),
     (Leak::HostMount, "host_mount"),
     (Leak::HeadCommitLost, "head_commit_lost"),
+    (Leak::BlessExpired, "bless_expired"),
 ];
 
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];

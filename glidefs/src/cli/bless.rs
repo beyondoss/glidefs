@@ -452,6 +452,7 @@ pub async fn run_bless_oci(
     // ext4 can't reorder it into a contiguous prefix the way EROFS does. ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
+    crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
     let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
@@ -711,6 +712,7 @@ pub async fn run_bless_oci_erofs(
     // --- Save manifest as base ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
+    crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
     let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 

@@ -815,7 +815,7 @@ pub fn marker_reclaimable(stamp: Option<(u64, u64)>, holder: Holder, def: Def, t
 
 /// How long a bless scratch cache may run (ms), counted from its token's time (a bless token is `now_ms << 16 | n`, `next_token`). A bless takes its
 /// token once and never renews it, so this is the bound on its life: past it the bless refuses to publish ([`scratch_marker_expired`], checked by
-/// `drain_for_bless`), and the collector may reclaim its markers [`REAP_MARGIN_MS`] later ([`marker_reclaimable_at`]).
+/// `ExportRouter::bless_may_publish`, immediately before the manifest PUT), and the collector may reclaim its markers [`REAP_MARGIN_MS`] later ([`marker_reclaimable_at`]).
 pub const SCRATCH_MARKER_TTL_MS: u64 = 86_400_000;
 
 /// A bless scratch cache's token is older than [`SCRATCH_MARKER_TTL_MS`]: its bless may no longer publish. Red under `mut_scratch_reclaim_unexpired`.
@@ -869,6 +869,40 @@ pub proof fn lemma_a_dead_scratch_marker_is_reclaimed(def: Def, token: (u64, u64
         now_ms >= token.0 / 65536 + SCRATCH_MARKER_TTL_MS as int + REAP_MARGIN_MS as int,
     ensures
         marker_reclaimable_at_spec(None, Holder::Scratch, def, token, now_ms),
+{
+}
+
+/// How old a `Creating` head's last write must be before the collector reclaims it (ms): a create goes `Live` (or is rolled back) within seconds,
+/// so a head still `Creating` after a lease and the clock allowance is one whose creator died, or whose rollback delete failed and was forgotten with
+/// its process. It names the packs its manifest copied and so pins them as a root until it is deleted.
+pub const CREATING_REAP_MS: u64 = LEASE_TTL_MS + REAP_MARGIN_MS;
+
+/// Whether a head is a stale `Creating` one: `creating` (its `life`), and `age_ms` since the store last wrote it. Red under `mut_creating_reaped_early`.
+pub open spec fn creating_head_reapable_spec(creating: bool, age_ms: int) -> bool {
+    creating && (age_ms >= CREATING_REAP_MS as int || cfg!(feature = "mut_creating_reaped_early"))
+}
+
+pub fn creating_head_reapable(creating: bool, age_ms: u64) -> (r: bool)
+    ensures
+        r == creating_head_reapable_spec(creating, age_ms as int),
+{
+    creating && (age_ms >= CREATING_REAP_MS || cfg!(feature = "mut_creating_reaped_early"))
+}
+
+/// Safety: a `Live` or `Purging` head is never reaped, and a `Creating` one only after [`CREATING_REAP_MS`]. Red under `mut_creating_reaped_early`.
+pub proof fn thm_a_head_is_reaped_only_when_creating_and_stale(creating: bool, age_ms: int)
+    ensures
+        !creating ==> !creating_head_reapable_spec(creating, age_ms),
+        creating_head_reapable_spec(creating, age_ms) ==> age_ms >= CREATING_REAP_MS as int,
+{
+}
+
+/// Liveness partner: a `Creating` head older than the threshold is reaped (a forgotten failed rollback stops pinning its packs).
+pub proof fn lemma_a_stale_creating_head_is_reaped(age_ms: int)
+    requires
+        age_ms >= CREATING_REAP_MS as int,
+    ensures
+        creating_head_reapable_spec(true, age_ms),
 {
 }
 

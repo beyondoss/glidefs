@@ -3805,6 +3805,7 @@ impl ExportRouter {
             .read()
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
+        Self::bless_may_publish(name, &cache)?;
         Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data).await?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
@@ -4561,17 +4562,27 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         // A base's packs are `chunks/` packs, never a volume's `p/` packs (layout v5.1 s1).
         cache.write_base_packs();
-        Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await?;
-        // A bless takes its token once and never renews it; the collector reclaims its markers once the token is `SCRATCH_MARKER_TTL_MS` old
-        // (`marker_reclaimable_at`). A bless that outlived that must not publish a base naming packs the collector may have deleted: it fails visibly.
-        let token = cache.held_token().0;
-        if glidefs_kernels::gc_liveness::scratch_marker_expired(token, crate::block::lease::now_ms()) {
-            return Err(RouterError::Manifest(format!(
-                "bless of '{name}' ran longer than {} ms: the collector may have reclaimed its markers, so it is not published; run it again",
-                glidefs_kernels::gc_liveness::SCRATCH_MARKER_TTL_MS
-            )));
+        Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await
+    }
+
+    /// The step that decides a bless may publish its base, run immediately before the manifest PUT (the three callers: the router's OCI bless and
+    /// the CLI's two). A bless takes its token once and never renews it; the collector reclaims its markers once the token is
+    /// `SCRATCH_MARKER_TTL_MS` old (`marker_reclaimable_at`), after which the packs it uploaded may be gone. One that outlived the TTL publishes
+    /// nothing and fails visibly (counted: `failloud` `bless_expired`); the kernel's `scratch_marker_expired` decides, here as in the collector.
+    pub(crate) fn bless_may_publish(name: &str, cache: &WriteCache<Active>) -> Result<(), RouterError> {
+        Self::bless_may_publish_at(name, cache.held_token().0, crate::block::lease::now_ms())
+    }
+
+    pub(crate) fn bless_may_publish_at(name: &str, token: u64, now_ms: u64) -> Result<(), RouterError> {
+        if !glidefs_kernels::gc_liveness::scratch_marker_expired(token, now_ms) {
+            return Ok(());
         }
-        Ok(())
+        let why = format!(
+            "bless of '{name}' ran longer than {} ms: the collector may have reclaimed its markers, so it is not published; run it again",
+            glidefs_kernels::gc_liveness::SCRATCH_MARKER_TTL_MS
+        );
+        crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
+        Err(RouterError::Manifest(why))
     }
 
     /// Flush a cache to the store pass by pass until `ends` (a kernel: `detach::drained` for a detach, `export_lifecycle::bless_drained` for the
@@ -9608,6 +9619,21 @@ mod tests {
         }
     }
 
+    /// A bless that drains in time and crosses `SCRATCH_MARKER_TTL_MS` before its manifest PUT is refused at the publish step, loudly and counted:
+    /// the collector may have reclaimed its markers. Red under `mut_scratch_reclaim_unexpired` (every bless reads as expired).
+    #[test]
+    fn a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused() {
+        use crate::failloud::{Leak, count};
+        let ttl = glidefs_kernels::gc_liveness::SCRATCH_MARKER_TTL_MS;
+        let born = 1_000_000_000u64;
+        let token = (born << 16) | 1;
+        assert!(ExportRouter::bless_may_publish_at("img", token, born + ttl - 1).is_ok(), "still inside the TTL at the publish");
+        let before = count(Leak::BlessExpired);
+        let refused = ExportRouter::bless_may_publish_at("img", token, born + ttl);
+        assert!(matches!(refused, Err(RouterError::Manifest(ref m)) if m.contains("ran longer")), "{refused:?}");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the refusal is counted");
+    }
+
     /// An object store whose head reads take a few milliseconds, so a task that holds something across a head read is overtaken by the others.
     #[derive(Debug)]
     struct SlowHeadReads {
@@ -10118,6 +10144,37 @@ mod tests {
         router.save_export(&fork_child_config()).await.unwrap();
         router.purge_export("child", 0, 0).await.unwrap();
         assert_eq!(store.keys().await, before, "nothing of the fork is left after the retry and the purge");
+    }
+
+    /// A fork fails, its rollback delete fails, and the process restarts: the in-memory owed list is gone, and the child's `Creating` head pins its
+    /// packs as a GC root. The collector reclaims it once it is stale (`gc_liveness::creating_head_reapable`): not before. Red under
+    /// `mut_creating_reaped_early` (a young `Creating` head, whose create may still be running, is deleted).
+    #[tokio::test]
+    async fn a_failed_forks_forgotten_creating_head_is_reaped_once_stale() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        store.land_then_fail.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(1, Ordering::SeqCst);
+        store.fail_child_deletes.store(100, Ordering::SeqCst); // the rollback cannot delete
+        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        assert!(matches!(failed, Err(RouterError::ForkRollbackFailed { .. })), "{failed:?}");
+        assert_eq!(router.owed_fork_children(), 1);
+        // The restart: a new process on the same store knows nothing of the owed child.
+        drop(router);
+        store.fail_child_deletes.store(0, Ordering::SeqCst);
+        let temp2 = TempDir::new().unwrap();
+        let restarted = create_test_router_on(&temp2, store.clone()).await;
+        assert_eq!(restarted.owed_fork_children(), 0, "the owed list died with the process");
+        assert!(store.keys().await.contains(&child_head_key()), "the child's head still pins its packs");
+
+        let cs = ContentStore::new(store.clone(), "test/exports/src");
+        let now = chrono::Utc::now();
+        let young = crate::cli::gc::reap_stale_creating_heads_at(&cs, now).await;
+        assert_eq!(young, (0, 0), "a Creating head inside the margin may be a create still running");
+        assert!(store.keys().await.contains(&child_head_key()));
+        let stale = now + chrono::Duration::milliseconds(glidefs_kernels::gc_liveness::CREATING_REAP_MS as i64);
+        assert_eq!(crate::cli::gc::reap_stale_creating_heads_at(&cs, stale).await, (1, 0));
+        assert_eq!(store.keys().await, before, "the stale child head is reclaimed");
     }
 
     /// A rollback that cannot read the child (to compare it with what it sent) is `ForkRollbackFailed`, never a quiet success

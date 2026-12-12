@@ -2,8 +2,8 @@
 //! collector still holds an unchecked decision to delete), and a marker whose holder cannot publish is reclaimed when a newer holder took the
 //! volume or the store answered the volume's definition absent. Red under `mut_clears_stale_claim` and `mut_marker_never_reclaimed`.
 use glidefs_kernels::gc_liveness::{
-    claim_removable, holder_of, marker_reclaimable, marker_reclaimable_at, scratch_marker_expired, stamp_source, Def, Holder, StampSource, REAP_MARGIN_MS,
-    SCRATCH_MARKER_TTL_MS,
+    claim_removable, creating_head_reapable, holder_of, marker_reclaimable, marker_reclaimable_at, scratch_marker_expired, stamp_source, Def, Holder, StampSource, REAP_MARGIN_MS,
+    SCRATCH_MARKER_TTL_MS, CREATING_REAP_MS,
 };
 
 #[test]
@@ -105,4 +105,13 @@ fn a_holders_stamp_is_read_where_it_is_kept() {
     assert_eq!(stamp_source(holder_of(b"bless-oci-img")), StampSource::Nowhere);
     assert_eq!(stamp_source(holder_of(b"bless-erofs-img")), StampSource::Nowhere);
     assert_eq!(stamp_source(holder_of(b"layers/x/y")), StampSource::Nowhere);
+}
+
+/// Red under `mut_creating_reaped_early`: only a `Creating` head older than a lease plus the margin is reaped; a `Live` one never.
+#[test]
+fn only_a_stale_creating_head_is_reaped() {
+    assert!(!creating_head_reapable(true, 0));
+    assert!(!creating_head_reapable(true, CREATING_REAP_MS - 1));
+    assert!(creating_head_reapable(true, CREATING_REAP_MS));
+    assert!(!creating_head_reapable(false, CREATING_REAP_MS * 100), "a Live or Purging head is never reaped");
 }

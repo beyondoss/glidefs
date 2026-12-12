@@ -520,6 +520,20 @@ impl HeadRegister {
         self.delete_at(&key_of(name), &r.etag, expected_inc).await
     }
 
+    /// The collector's delete of a stale `Creating` head: the head at `name` must still be the one the collector judged (the same incarnation and
+    /// version, `Creating`), and the delete is conditional on that version, so a create that went `Live` since, or a name created anew, is left.
+    /// `Ok(false)`: not the head judged, or another version stands.
+    pub async fn reap_creating(&self, name: &str, inc: u128, ver: u64) -> Result<bool> {
+        check_name(name)?;
+        let Some(r) = self.read(name).await? else { return Ok(false) };
+        let h = r.head();
+        if h.life != Life::Creating || h.inc != inc || h.ver != ver {
+            return Ok(false);
+        }
+        hk::delete_fresh(&r.fresh, inc, h.tok).map_err(Error::Refused)?;
+        self.delete_at(&key_of(name), &r.etag, inc).await
+    }
+
     /// `delete_if` at `etag`. An ambiguous answer is read again and decided by `head_kernel::reread`: absent is deleted; another incarnation stands
     /// (`false`, left); the same incarnation at the same etag means the delete did not apply, so it is tried again (bounded); at another etag, left.
     async fn delete_at(&self, key: &str, etag: &str, inc: u128) -> Result<bool> {

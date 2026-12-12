@@ -233,6 +233,7 @@ mut_unknown_reads_absent = []
 # A bless scratch cache's marker with no manifest yet reads reclaimable: the pack its bless is about to publish is deleted.
 mut_scratch_marker_reclaimable = []
 mut_scratch_reclaim_unexpired = []
+mut_creating_reaped_early = []
 mut_holder_stamp_all_heads = []
 # A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
 mut_scratch_markers_kept_after_drop = []

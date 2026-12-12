@@ -239,12 +239,17 @@ struct GcStats {
     index_unreadable: usize,
     /// Orphaned index entries whose conditional delete failed: left, retried next pass.
     index_deletes_failed: usize,
+    /// Stale `Creating` heads deleted (a failed fork's child whose rollback was lost), and those that could not be read or deleted (retried next pass).
+    creating_heads_reaped: usize,
+    creating_heads_failed: usize,
 }
 
 impl GcStats {
     fn merge(&mut self, other: GcStats) {
         self.prefixes_scanned += other.prefixes_scanned;
         self.manifests_scanned += other.manifests_scanned;
+        self.creating_heads_reaped += other.creating_heads_reaped;
+        self.creating_heads_failed += other.creating_heads_failed;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
         self.markers_held_unpublished += other.markers_held_unpublished;
@@ -368,6 +373,7 @@ pub async fn run_gc(
     }
     println!("Prefixes scanned:        {}", stats.prefixes_scanned);
     println!("Manifests scanned:       {}", stats.manifests_scanned);
+    println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
@@ -1254,6 +1260,13 @@ async fn reconcile_chunk_packs(
         }
     }
 
+    // A fork child head left `Creating` by a failed rollback pins the packs its manifest names as a root: stale ones go before the scan.
+    if !dry_run {
+        let (reaped, failed) = reap_stale_creating_heads_at(content_store, Utc::now()).await;
+        stats.creating_heads_reaped += reaped;
+        stats.creating_heads_failed += failed;
+    }
+
     // First scan: which unnamed packs are worth claiming. Snapshots then manifests, in the kernel's order; a root that cannot be read ends
     // the scans and the pass is incomplete.
     let (complete, _) = scan_roots(content_store, &mut packs, &mut stats).await;
@@ -1794,6 +1807,47 @@ async fn scan_manifests(
         }
     }
     scan_heads(content_store, packs, stats).await
+}
+
+/// Delete every head still `Creating` after `CREATING_REAP_MS` (`gc_liveness::creating_head_reapable`: its create died or its rollback delete failed
+/// and was forgotten with its process; a live create is `Live` or rolled back in seconds). The delete is conditional on the version judged
+/// (`HeadRegister::reap_creating`). A head that cannot be read or deleted is counted and left for the next pass; it stays a root meanwhile.
+pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, now: DateTime<Utc>) -> (usize, usize) {
+    let (mut reaped, mut failed) = (0, 0);
+    let Ok(heads) = content_store.heads() else { return (0, 0) };
+    let store = std::sync::Arc::clone(content_store.object_store());
+    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
+    let mut list = store.list(Some(&prefix));
+    while let Some(entry) = list.next().await {
+        let Ok(meta) = entry else { return (reaped, failed + 1) };
+        let age_ms = (now - meta.last_modified).num_milliseconds().max(0) as u64;
+        // Only a head old enough could be reaped: the others are not read.
+        if !gc_liveness::creating_head_reapable(true, age_ms) {
+            continue;
+        }
+        let Some(name) = meta.location.filename().map(str::to_string) else { continue };
+        match heads.read(&name).await {
+            Ok(Some(r)) if gc_liveness::creating_head_reapable(r.head().life == crate::head::HeadLife::Creating, age_ms) => {
+                match heads.reap_creating(&name, r.head().inc, r.head().ver).await {
+                    Ok(true) => {
+                        warn!(volume = %name, age_ms, "deleted a stale Creating head (its create died or its rollback was lost)");
+                        reaped += 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        warn!(volume = %name, error = %e, "a stale Creating head could not be deleted: retried next pass");
+                        failed += 1;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(volume = %name, error = %e, "a head could not be read to judge it: retried next pass");
+                failed += 1;
+            }
+        }
+    }
+    (reaped, failed)
 }
 
 /// Every volume's manifest is its head's (`h/{h}/{vol}`, DESIGN-v5.1 s2): each head is a root, and the `chunks/` packs its manifest names are live.
