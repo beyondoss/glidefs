@@ -3703,8 +3703,9 @@ mod tests {
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        // Scan 1 reads the manifest, then the claims, then scan 2 reads it again: the circuit opens right after that read.
-        *faulty.open_circuit_after_get.lock().unwrap() = Some(("manifests/".into(), 2, Arc::clone(&cb)));
+        // The pass reads the copy epoch before scan 2 and again after its last read (Theorem H): the circuit opens right after the second read,
+        // before any delete is sent.
+        *faulty.open_circuit_after_get.lock().unwrap() = Some(("copy.epoch".into(), 2, Arc::clone(&cb)));
         let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
         #[derive(Clone)]
         struct Sink(Arc<Mutex<Vec<u8>>>);

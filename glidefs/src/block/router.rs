@@ -1633,8 +1633,8 @@ impl ExportRouter {
                             })?;
                             *volume_manifest.write() = vm;
                             cache.set_manifest_seen(ManifestSeen::read(true, etag));
-                    // The process that held this head may have died between landing a cut and moving the copy epoch (`gc_hop::unfenced_on_open`).
-                    content_store.opened_on_existing_head();
+                            // The holder this head was seized from may have died between landing a cut and moving the copy epoch.
+                            content_store.opened_on_existing_head();
                         }
                         Ok(None) => {
                             // Manifest vanished mid-seize; hold it as absent so the next attempt creates it (create-only).
@@ -2568,6 +2568,8 @@ impl ExportRouter {
                     })?;
                     let volume_manifest = Arc::new(parking_lot::RwLock::new(vm));
                     cache.set_manifest_seen(ManifestSeen::read(true, etag));
+                    // The process that held this head may have died between landing a cut and moving the copy epoch (`gc_hop::unfenced_on_open`).
+                    content_store.opened_on_existing_head();
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
