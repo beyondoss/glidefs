@@ -206,7 +206,7 @@ async fn gc_cost_pass() {
         let mut state = new_gc_state_for_test();
         store.reset();
         let t0 = tokio::time::Instant::now();
-        let stats = gc_orchestrate(&dynstore, "db", &mut state, Duration::ZERO, 10_000_000, false, None).await.unwrap();
+        let stats = gc_orchestrate(&dynstore, "db", &mut state, Duration::ZERO, 10_000_000, false, None, None).await.unwrap();
         let secs = t0.elapsed().as_secs_f64();
         assert_eq!(stats.packs_deleted, dead, "every dead pack reclaimed in the pass (grace 0)");
         let (list, get, head, put, del, bulk) = (store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.verb("DELETE_BULK"));

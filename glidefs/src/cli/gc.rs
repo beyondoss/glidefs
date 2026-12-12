@@ -355,6 +355,15 @@ pub async fn run_gc(
         Some(settings.storage.request_timeout()),
     )?;
     let db_path = path_from_url.to_string();
+    // The head register's store: the daemon's `[metastore]`, opened (and, on DynamoDB, paired) before anything is judged against it.
+    let metastore = crate::metastore::open(
+        &settings.metastore.clone().unwrap_or_default(),
+        &url.parse()?,
+        settings.cloud_provider_env_vars(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )
+    .await?;
 
     if let Some(base) = abandon_bless {
         let removed = abandon_bless_markers(&object_store, &db_path, &base).await?;
@@ -373,6 +382,7 @@ pub async fn run_gc(
         max_deletes,
         dry_run,
         index_delete.as_ref(),
+        Some(&metastore),
     )
     .await?;
 
@@ -448,6 +458,7 @@ async fn gc_orchestrate(
     max_deletes: usize,
     dry_run: bool,
     index_delete: Option<&crate::parse_object_store::S3Delete>,
+    metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
 ) -> Result<GcStats> {
     let prefixes = discover_s3_prefixes(&**object_store, db_path).await?;
     info!(count = prefixes.len(), "discovered S3 prefixes");
@@ -460,8 +471,9 @@ async fn gc_orchestrate(
             let store = Arc::clone(object_store);
             let budget = Arc::clone(&budget);
             let state_ref = &*state;
+            let meta = metastore.cloned();
             async move {
-                let content_store = ContentStore::new(store, prefix);
+                let content_store = ContentStore::new(store, prefix).with_metastore(meta);
                 reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run).await
             }
         })
@@ -1980,20 +1992,26 @@ async fn scan_manifests(
 pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, now: DateTime<Utc>) -> (usize, usize) {
     let (mut reaped, mut failed) = (0, 0);
     let Ok(heads) = content_store.heads() else { return (0, 0) };
-    let store = std::sync::Arc::clone(content_store.object_store());
-    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
-    let mut list = store.list(Some(&prefix));
-    while let Some(entry) = list.next().await {
-        let Ok(meta) = entry else { return (reaped, failed + 1) };
-        let age_ms = (now - meta.last_modified).num_milliseconds().max(0) as u64;
-        // Only a head old enough could be reaped: the others are not read.
-        if !gc_liveness::creating_head_reapable(true, age_ms) {
-            continue;
+    let names = match heads.names().await {
+        Ok(n) => n,
+        Err(e) => {
+            warn!(error = %e, "the heads could not be listed to find stale Creating ones: retried next pass");
+            return (reaped, failed + 1);
         }
-        let Some(name) = meta.location.filename().map(str::to_string) else { continue };
+    };
+    // The metadata store keeps no write time (DynamoDB has none), so a head's age is the time since this process first read it `Creating` at this
+    // (inc, ver): never younger than the truth, so a head is reaped late and never early.
+    static FIRST_SEEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<(String, u128, u64), DateTime<Utc>>>> = std::sync::LazyLock::new(Default::default);
+    for name in names {
         match heads.read(&name).await {
-            Ok(Some(r)) if gc_liveness::creating_head_reapable(r.head().life == crate::head::HeadLife::Creating, age_ms) => {
-                match heads.reap_creating(&name, r.head().inc, r.head().ver).await {
+            Ok(Some(r)) if r.head().life == crate::head::HeadLife::Creating => {
+                let (inc, ver) = (r.head().inc, r.head().ver);
+                let first = *FIRST_SEEN.lock().entry((format!("{}/{name}", content_store.base_path()), inc, ver)).or_insert(now);
+                let age_ms = (now - first).num_milliseconds().max(0) as u64;
+                if !gc_liveness::creating_head_reapable(true, age_ms) {
+                    continue;
+                }
+                match heads.reap_creating(&name, inc, ver).await {
                     Ok(true) => {
                         warn!(volume = %name, age_ms, "deleted a stale Creating head (its create died or its rollback was lost)");
                         reaped += 1;
@@ -2016,26 +2034,33 @@ pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, n
 }
 
 /// Every volume's manifest is its head's (`h/{h}/{vol}`, DESIGN-v5.1 s2): each head is a root, and the `chunks/` packs its manifest names are live.
+/// The heads are listed and read through the head register (the daemon's metadata store, S3 Standard or DynamoDB), never from the object store.
 /// `false`: a head could not be listed, read or decoded (the pass is incomplete and keeps every pack).
 async fn scan_heads(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
 ) -> bool {
-    let store = std::sync::Arc::clone(content_store.object_store());
-    let prefix = ObjectPath::from(format!("{}/h/", content_store.base_path()));
-    let mut list = store.list(Some(&prefix));
-    while let Some(entry) = list.next().await {
+    let heads = match content_store.heads() {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("the head register is unavailable: {e}");
+            stats.manifest_errors += 1;
+            return false;
+        }
+    };
+    let names = match heads.names().await {
+        Ok(n) => n,
+        Err(e) => {
+            warn!("failed to list heads: {e}");
+            stats.manifest_errors += 1;
+            return false;
+        }
+    };
+    for name in names {
         let outcome: Result<Option<Vec<(u32, PackId)>>> = async {
-            let meta = entry.map_err(|e| anyhow::anyhow!("failed to list heads: {}", e))?;
-            let response = match store.get(&meta.location).await {
-                Ok(r) => r,
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(anyhow::anyhow!("failed to fetch head {}: {}", meta.location, e)),
-            };
-            let bytes = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read head {} bytes: {}", meta.location, e))?;
-            let (_, body) = crate::head::decode(meta.location.as_ref(), &bytes).map_err(|e| anyhow::anyhow!("corrupt head {}: {}", meta.location, e))?;
-            let vm = VolumeManifest::deserialize(&body.manifest).map_err(|e| anyhow::anyhow!("failed to parse the manifest of head {}: {}", meta.location, e))?;
+            let Some(read) = heads.read(&name).await.map_err(|e| anyhow::anyhow!("failed to read head {name}: {e}"))? else { return Ok(None) };
+            let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| anyhow::anyhow!("failed to parse the manifest of head {name}: {e}"))?;
             Ok(Some(vm.chunk_packs()))
         }
         .await;
@@ -2140,6 +2165,14 @@ fn parse_duration(s: &str) -> Result<Duration> {
 #[allow(dead_code)]
 /// Run GC reconciliation on a single content store prefix.
 /// Exposed for integration testing.
+/// The root scan of the heads alone: whether it completed, and how many heads it read.
+pub(crate) async fn scan_heads_for_test(content_store: &ContentStore) -> (bool, usize) {
+    let mut packs = HashMap::new();
+    let mut stats = GcStats::default();
+    let complete = scan_heads(content_store, &mut packs, &mut stats).await;
+    (complete, stats.manifests_scanned)
+}
+
 pub async fn reconcile_prefix_for_test(
     content_store: &ContentStore,
     state: &mut GcState,
@@ -4675,6 +4708,7 @@ mod tests {
             Duration::ZERO, // zero grace → eligible immediately
             2,              // global budget across all 3 prefixes
             false,
+            None,
             None,
         )
         .await
