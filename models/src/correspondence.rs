@@ -26,6 +26,9 @@ pub enum Site {
     GcDeletePack,
     GcClearClaim,
     GcPassFails,
+    GcEpochGet,
+    GcRelistList,
+    GcReread,
     // writer
     WrMarkerPut,
     WrPackPut,
@@ -34,12 +37,14 @@ pub enum Site {
     WrMultipartComplete,
     WrClaimsList,
     WrUploadVerdict,
+    WrPackHead,
     WrMarkerRelease,
     WrManifestGet,
     WrManifestPut,
     WrMarkerConfirm,
     WrFenced,
     WrJobDone,
+    WrFlushLock,
     // fork
     ForkSourceGet,
     ForkChildPut,
@@ -49,6 +54,9 @@ pub enum Site {
     // cut
     CutSourceGet,
     CutSnapshotPut,
+    CutFlushLock,
+    CutEpochPut,
+    CutTakeBack,
     // purge
     PurgeManifest,
     PurgeSnapshot,
@@ -67,6 +75,7 @@ const GC: &str = "glidefs/src/cli/gc.rs";
 const CS: &str = "glidefs/src/block/content_store.rs";
 const RT: &str = "glidefs/src/block/router.rs";
 const GL: &str = "kernels/src/gc_liveness.rs";
+const FL: &str = "glidefs/src/block/write_cache/flush.rs";
 
 macro_rules! s {
     ($what:expr, $file:expr, $anchor:expr) => {
@@ -96,19 +105,24 @@ pub fn info(s: Site) -> SiteInfo {
         GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_chunk_pack(chunk_idx, pack_id).await?"),
         GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claim(chunk_idx, pack_id, token).await {"),
         GcPassFails => s!("collector: an I/O error ends the pass (`?`)", GC, "let (token, expires_ms) = if leased { acquire_lease(content_store.object_store(), &lease_key, now_ms()).await? }"),
+        GcEpochGet => s!("collector: read the copy epoch (before the second scan's first LIST, and again after its last read)", GC, "match content_store.copy_epoch().await {"),
+        GcRelistList => s!("collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows)", GC, "let listed = match list_manifests(content_store).await {"),
+        GcReread => s!("collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread)", GC, "read_manifest(&store, &location, &name).await.map(|r| (name, r))"),
         WrMarkerPut => s!("writer: PUT the pending-publish marker before the first byte of the pack", CS, "let marker = self.put_marker(chunk_idx, id, owner).await?;"),
         WrPackPut => s!("writer: PUT the pack, create-only", CS, "let result = self.object_store.put_opts(path, payload.clone(), opts.clone()).await;"),
         WrPackProbe => s!("writer: \"already exists\": HEAD the key, then pack_put::after_exists decides (stored, create again, fail)", CS, "match after_exists(probe, failed) {"),
         WrMultipartStart => s!("writer: a large pack starts a multipart upload (nothing visible)", CS, ".put_multipart_opts(path, PutMultipartOptions::default())"),
         WrMultipartComplete => s!("writer: the multipart completion is the step that makes the pack appear", CS, "let finish_result = writer.finish().await;"),
         WrClaimsList => s!("writer: LIST the claims standing on the pack key", CS, "let claim = match self.claims_standing(chunk_idx, id).await {"),
-        WrUploadVerdict => s!("writer: proceed, fresh id or give up (gc_liveness::upload_verdict)", CS, "match upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS) {"),
+        WrUploadVerdict => s!("writer: proceed, fresh id or give up (gc_liveness::upload_verdict)", CS, "let verdict = upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS);"),
+        WrPackHead => s!("writer: HEAD the pack after the claims listing; gc_liveness::head_verdict decides (commit, upload again, give up)", CS, "match head_verdict(present, absent) {"),
         WrMarkerRelease => s!("writer: DELETE its marker (a failed upload, a claimed key)", CS, "async fn release_marker(&self, marker: ObjectPath) {"),
         WrManifestGet => s!("writer: GET the head manifest it last wrote or adopted (model: the stored head)", CS, "pub async fn get_manifest("),
         WrManifestPut => s!("writer: PUT the manifest naming the pack, If-Match the version read", CS, "pub async fn put_manifest(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>)"),
         WrMarkerConfirm => s!("writer: the markers go once the manifest naming the pack is published", CS, "PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock())"),
         WrFenced => s!("writer: a manifest stamped by a newer holder fences this writer out (axiom E-fence)", GL, "Axiom `E-fence`"),
         WrJobDone => s!("writer: a flush that was not acked is abandoned; the next one starts afresh", CS, "pub async fn stream_chunk_pack("),
+        WrFlushLock => s!("writer: the manifest commit runs under the volume's flush lock", FL, "pub async fn sync_manifest("),
         ForkSourceGet => s!("fork: GET the source manifest or snapshot, remembering its version", RT, "let fork_source = match snapshot_sequence {"),
         ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "cache.publish_live_capturing(&content_store, &volume_manifest, &mut sent).await"),
         ForkRecheck => s!("fork: read the source again (HEAD; model: GET)", RT, "content_store.head_fork_source(fork_source).await"),
@@ -116,6 +130,9 @@ pub fn info(s: Site) -> SiteInfo {
         ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
         CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn put_snapshot("),
         CutSnapshotPut => s!("cut: PUT the snapshot manifest, create-only; no collector claim is consulted", CS, "pub async fn put_snapshot("),
+        CutFlushLock => s!("cut: the cut holds its head's flush lock from its read to its epoch bump", FL, "The cut's one hold of the lock"),
+        CutEpochPut => s!("cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token)", CS, "pub async fn note_copy(&self)"),
+        CutTakeBack => s!("cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged", CS, "pub async fn take_back_snapshot("),
         PurgeManifest => s!("purge: DELETE the volume's manifest, first", RT, "cs.delete_manifest(&self.db_path, name).await"),
         PurgeSnapshot => s!("purge: DELETE a snapshot manifest at once", RT, "cs.delete_all_snapshots(&self.db_path, name).await"),
         PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
@@ -133,9 +150,9 @@ pub const ALL: &[Site] = &{
     [
         GcListChunks, GcScanAfter, GcListSnapshots, GcGetSnapshot, GcListManifests, GcGetManifest, GcScanIncomplete,
         GcAction, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
-        GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
-        WrMultipartComplete, WrClaimsList, WrUploadVerdict, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm, WrFenced,
-        WrJobDone, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, PurgeManifest,
+        GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, GcEpochGet, GcRelistList, GcReread, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
+        WrMultipartComplete, WrClaimsList, WrUploadVerdict, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm, WrFenced,
+        WrJobDone, WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
         PurgeSnapshot, PurgeDef,
     ]
 };
