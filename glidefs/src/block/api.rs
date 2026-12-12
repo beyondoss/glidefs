@@ -3494,7 +3494,9 @@ mod tests {
         assert!(!temp_a.path().join("vol1.cache").exists(), "the zombie's local cache file is gone");
 
         let keys: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
-        let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && k.contains("vol1")).collect();
+        // A pack the zombie uploaded before its publish was refused is garbage by the slot rule (no root names it, its incarnation has no head):
+        // a purge deletes no pack (D13) and the `p/` collector reclaims it. Every other key family of the volume stays gone.
+        let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && !k.contains("/p/") && k.contains("vol1")).collect();
         assert!(named.is_empty(), "no key of the purged volume is re-created: {named:?}");
         let resp = request(&purger, Method::GET, "/api/resolve/vol1", None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
