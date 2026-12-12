@@ -517,9 +517,11 @@ impl From<crate::head::Error> for ContentStoreError {
             H::HaltConflict | H::Refused(crate::head::Refusal::Fenced) => Self::ManifestFenced { generation: 0, lease_revision: 0 },
             H::Gone | H::NotFound => Self::ManifestGone("head".to_string()),
             H::Raced => Self::ManifestRaced("head".to_string()),
-            H::LivePeer | H::SlotLost(_) | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
+            H::LivePeer | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
             H::Store(f) => Self::HeadStore(f.to_string()),
             H::Corrupt { key, why } => Self::Undecodable(format!("head {key}: {why}")),
+            // `HeadHandle::commit` is the only call that returns it, and `WriteCache::commit_head` takes it before this conversion.
+            H::SlotLost(_) => Self::HeadRefused("a slot-lost commit reached a caller that does not restage".to_string()),
             H::Refused(r) => Self::HeadRefused(format!("{r:?}")),
         }
     }

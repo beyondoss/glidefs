@@ -104,8 +104,13 @@ pub enum CacheError {
     /// The head moved by one foreign commit while this writer's pack sat at the slot after it (`manifest_publish::on_conflict` `SlotLost`): the
     /// manifest was rebuilt from the stored head and `restaged` blocks will be uploaded again at the next slot. Not a publish ending: the flush
     /// retries (s4.3).
-    #[error("the head moved by one foreign commit: rebuilt from it, {restaged} block(s) re-staged at the next slot")]
-    SlotLost { restaged: usize },
+    #[error("the head moved by one foreign commit: rebuilt from it, {} block(s) re-staged at the next slot", restage.len())]
+    SlotLost { restage: Vec<u64> },
+
+    /// A `SlotLost` whose stored head could not be read as a manifest: the head handle adopted it but the in-memory manifest was not rebuilt, so
+    /// nothing may commit on it. Never retried in place; the writer is fenced and re-attaching reads the head again.
+    #[error("the head moved by one foreign commit and its manifest is unreadable: {0}")]
+    SlotLostUnreadable(String),
 
     #[error("Volume manifest error: {0}")]
     VolumeManifest(#[from] crate::block::volume_manifest::VolumeManifestError),

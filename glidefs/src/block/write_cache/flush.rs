@@ -637,6 +637,7 @@ impl WriteCache<Active> {
         let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, refs.iter().map(|(_, r)| r));
         match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut: false, keys }).await {
             Ok(done) => {
+                self.inner.staged_keys.lock().clear();
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
                 // Every commit is one slot (`published' = published + 1`): the next pack is named after it, under the token the head holds.
                 *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: done.published, tok: done.tok });
@@ -646,22 +647,22 @@ impl WriteCache<Active> {
             }
             // One foreign commit on the attach version (`head_kernel::on_conflict`, `SlotLost`): the head adopted it. This pass's packs sit at a slot the
             // head has passed, so they cannot be named (`may_name`); rebuild from the stored head and re-stage (s4.3).
-            Err(crate::head::Error::SlotLost(stored)) => Err(self.restage_after_slot_lost(&handle, volume_manifest, &stored).await),
+            Err(crate::head::Error::SlotLost(stored)) => Err(self.restage_after_slot_lost(volume_manifest, &stored)),
             Err(e) => Err(CacheError::ContentStore(e.into())),
         }
     }
 
     /// `SlotLost` (s4.3): rebuild the in-memory manifest from the stored head (it carries the one foreign commit: the dead predecessor's last
-    /// flush, whose acknowledged writes are kept), name the next pack at the slot after it, and give the blocks `restage_plan` returns back to
-    /// the flush. Every block this writer holds that is not Clean is on the SSD (`manifest_cover`: eviction needs the stored head to name the
-    /// block), so none is lost: the failed pass's give-back (`requeue_claimed`) makes the claimed ones DIRTY and the next pass uploads them at
-    /// the new slot. No commit of this writer has landed since its attach (`SlotLost` is that case only), so no block of it has a key the
-    /// stored head could name: the plan's input has none (`key: None`) and re-stages every Dirty and Syncing block.
+    /// flush, whose acknowledged writes are kept), name the next pack at the slot after it, and re-stage exactly the blocks
+    /// `manifest_publish::restage_plan` returns: the failed pass gives those back to the flush (`flush_dirty_inner` requeues the plan, nothing
+    /// else) and the next pass uploads them at the new slot. Every block this writer holds that is not Clean is on the SSD (`manifest_cover`:
+    /// eviction needs the stored head to name the block), so none is lost. A block's key is the pack its data was last uploaded in and no commit
+    /// has named (`staged_keys`); one the stored head names is durable and is not re-staged.
     ///
-    /// Returns the error the failed commit ends in: [`CacheError::SlotLost`], or the reason the stored head could not be rebuilt.
-    async fn restage_after_slot_lost(
+    /// Returns the error the failed commit ends in: [`CacheError::SlotLost`] with the plan, or, when the stored head cannot be read as a
+    /// manifest, [`CacheError::SlotLostUnreadable`] with the writer fenced (the head handle has adopted it and the manifest is not rebuilt).
+    fn restage_after_slot_lost(
         &self,
-        handle: &crate::head::HeadHandle,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         stored: &crate::head::Read,
     ) -> CacheError {
@@ -669,29 +670,36 @@ impl WriteCache<Active> {
         use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
         let stored_vm = match crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest) {
             Ok(vm) => vm,
-            Err(e) => return e.into(),
+            Err(e) => {
+                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                tracing::error!(export = %self.inner.export_name, error = %e, "SlotLost: the stored head's manifest is unreadable; the writer is fenced");
+                return CacheError::SlotLostUnreadable(e.to_string());
+            }
         };
         let mut stored_keys: Vec<u128> = stored_vm.all_pack_ids().iter().map(|(_, r)| r.cache_key()).collect();
         stored_keys.sort_unstable();
         stored_keys.dedup();
-        let local: Vec<LocalBlock> = self
-            .inner
-            .state_map
-            .iter_with_state(SparseBlockState::DIRTY)
-            .map(|b| LocalBlock { block: b as u64, state: BlockState::Dirty, key: None })
-            .chain(self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).map(|b| LocalBlock { block: b as u64, state: BlockState::Syncing, key: None }))
-            .collect();
-        let restaged = restage_plan(&stored_keys, &local).len();
-        let (head, _) = handle.current().await;
+        let local: Vec<LocalBlock> = {
+            let staged = self.inner.staged_keys.lock();
+            let mk = |b: usize, state| LocalBlock { block: b as u64, state, key: staged.get(&b).copied() };
+            self.inner
+                .state_map
+                .iter_with_state(SparseBlockState::DIRTY)
+                .map(|b| mk(b, BlockState::Dirty))
+                .chain(self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).map(|b| mk(b, BlockState::Syncing)))
+                .collect()
+        };
+        let restage = restage_plan(&stored_keys, &local);
+        let head = stored.head();
         *volume_manifest.write() = stored_vm;
         *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: head.published, tok: head.tok });
         warn!(
             export = %self.inner.export_name,
             published = head.published,
-            restaged,
+            restaged = restage.len(),
             "the head moved by one foreign commit: rebuilt the manifest from it, this pass's packs are unnamed, its blocks are re-staged at the next slot"
         );
-        CacheError::SlotLost { restaged }
+        CacheError::SlotLost { restage }
     }
 
     /// Whether the in-memory manifest names packs the stored one does not (a flush appended them and its PUT failed, or a compaction replaced
@@ -1575,7 +1583,16 @@ impl WriteCache<Active> {
             .await;
 
         if let Err(flush_err) = &result {
-            let (recovered, stranded) = self.requeue_claimed(&snapshot);
+            // A `SlotLost` gives back exactly the blocks `restage_plan` returned; a block the stored head names stays as the pass left it
+            // (SYNCING, with the flushing file) and the next pass's flushing-file recovery settles it. Any other failure gives back every claim.
+            let give_back: Vec<usize> = match flush_err {
+                CacheError::SlotLost { restage } => {
+                    let plan: std::collections::HashSet<u64> = restage.iter().copied().collect();
+                    snapshot.iter().copied().filter(|b| plan.contains(&(*b as u64))).collect()
+                }
+                _ => snapshot.clone(),
+            };
+            let (recovered, stranded) = self.requeue_claimed(&give_back);
             if !stranded.is_empty() {
                 // Both the upload failed and the SSD copy of these blocks failed: their data exists only in the flushing file. They stay
                 // SYNCING and the flushing file stays, owned by the cache (`flush_kernel::Event::Stranded`: a stranded block never leaves
@@ -2031,6 +2048,13 @@ impl WriteCache<Active> {
 
             // The pack's name: the volume's next slot and the content id of its blocks (`PackSlot::name`, `pack_window::may_name`).
             let pack_ref = self.name_pack(crate::block::pack::content_pack_id(&blocks_for_pack))?;
+            {
+                let key = pack_ref.cache_key();
+                let mut staged = self.inner.staged_keys.lock();
+                for &b in &packed_indices {
+                    staged.insert(b, key);
+                }
+            }
 
             // Per-export dedup: if this exact pack is already in the manifest
             // (same content → same pack_id), skip upload entirely.
@@ -2141,6 +2165,7 @@ impl WriteCache<Active> {
                     Err(
                         e @ (CacheError::Fenced { .. }
                         | CacheError::SlotLost { .. }
+                        | CacheError::SlotLostUnreadable(_)
                         | CacheError::ContentStore(
                             crate::block::content_store::ContentStoreError::PreconditionFailed(_)
                             | crate::block::content_store::ContentStoreError::ManifestGone(_)
