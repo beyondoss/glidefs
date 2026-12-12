@@ -17,6 +17,7 @@ use glidefs_kernels::marker_release;
 use glidefs_kernels::gc_liveness::{head_verdict, upload_verdict, HeadVerdict, Slot, UploadVerdict};
 use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
 use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
+use super::pack_ref::PackRef;
 use super::volume_manifest::VolumeManifest;
 use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_s3_key};
 
@@ -207,7 +208,7 @@ impl PublishOwner {
 
 /// The `(chunk, pack)` pairs a manifest about to be published names (the markers its publish releases). A manifest this store cannot decode
 /// is never published: an empty set would release no marker and the bytes would be one a reader refuses.
-fn named_packs(data: &[u8]) -> Result<Vec<(u32, u64)>, ContentStoreError> {
+fn named_packs(data: &[u8]) -> Result<Vec<(u32, PackRef)>, ContentStoreError> {
     VolumeManifest::deserialize(data).map(|vm| vm.all_pack_ids()).map_err(|e| ContentStoreError::Undecodable(e.to_string()))
 }
 
@@ -1680,13 +1681,10 @@ impl ContentStore {
     pub async fn head_chunk_pack(
         &self,
         chunk_idx: u32,
-        pack_id: super::pack::PackId,
+        pack: PackRef,
     ) -> Result<bool, ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
+        let key = pack.key(&self.base_path, chunk_idx);
         let path = ObjectPath::from(key);
         let result = self.object_store.head(&path).await;
         self.record_s3_result(&result);
@@ -1822,6 +1820,50 @@ impl ContentStore {
         }
     }
 
+    /// Upload a pack named `name`: a `p/` ref goes to its slot key (`put_volume_pack`), a `chunks/` ref (a base image's pack) through the
+    /// marker and claim protocol (`stream_chunk_pack`), which may name the pack under a fresh id if a collector had claimed the key. Returns
+    /// the ref the pack is stored under.
+    pub async fn put_pack(
+        &self,
+        name: PackRef,
+        chunk_idx: u32,
+        blocks: Vec<(super::block_map::Blake3Hash, u32, bytes::Bytes)>,
+        chunk_size: u32,
+        owner: &PublishOwner,
+    ) -> Result<(PackRef, Vec<super::pack::PackIndexEntry>), ContentStoreError> {
+        match name {
+            PackRef::Vol { .. } => Ok((name, self.put_volume_pack(name, &blocks, chunk_size).await?)),
+            PackRef::Chunk(id) => {
+                let (id, entries) = self.stream_chunk_pack(chunk_idx, id, blocks, chunk_size, owner).await?;
+                Ok((PackRef::Chunk(id), entries))
+            }
+        }
+    }
+
+    /// Upload a volume's pack at `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` (layout v5.1, s3): `name` is the ref `PackSlot::name` returned for these
+    /// blocks. No marker and no claim: the slot rule keeps the key (a collector deletes it only when no root names it and it is not pending),
+    /// and the key holds one byte string, so a create-only `AlreadyExists` is the same pack (`upload_pack` verifies it with a HEAD).
+    ///
+    /// Returns the index entries for `PackIndexCache`.
+    #[instrument(skip(self, blocks), fields(%name, block_count = blocks.len()))]
+    pub async fn put_volume_pack(
+        &self,
+        name: PackRef,
+        blocks: &[(super::block_map::Blake3Hash, u32, bytes::Bytes)],
+        chunk_size: u32,
+    ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
+        self.check_circuit()?;
+        if !matches!(name, PackRef::Vol { .. }) {
+            return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                store: "pack-put",
+                source: format!("{name}: a volume pack is named by a p/ ref").into(),
+            }));
+        }
+        debug_assert_eq!(name.cid(), super::pack::content_pack_id(blocks), "the key's cid is the pack's content id");
+        let path = ObjectPath::from(name.key(&self.base_path, 0));
+        self.upload_pack(blocks, chunk_size, &path).await
+    }
+
     /// Whether the pack is stored: a HEAD. An answer that is not a 404 is an error, never "absent".
     async fn pack_present(&self, path: &ObjectPath) -> Result<bool, ContentStoreError> {
         let r = self.object_store.head(path).await;
@@ -1955,18 +1997,15 @@ impl ContentStore {
     /// Fetch a single compressed block from a chunk pack via S3 range request.
     ///
     /// S3 key: `{base_path}/chunks/{chunk_idx:04}/{pack_id:016x}.pack`
-    #[instrument(skip(self), fields(chunk_idx, pack_id, offset, comp_length))]
+    #[instrument(skip(self), fields(chunk_idx, %pack, offset, comp_length))]
     pub async fn get_chunk_block(
         &self,
         chunk_idx: u32,
-        pack_id: super::pack::PackId,
+        pack: PackRef,
         offset: u32,
         comp_length: u32,
     ) -> Result<bytes::Bytes, ContentStoreError> {
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
+        let key = pack.key(&self.base_path, chunk_idx);
         self.get_range_from_key(&key, offset, comp_length).await
     }
 
@@ -1981,18 +2020,15 @@ impl ContentStore {
     /// instead of the previous fixed 896 KB — a ~56× reduction.
     ///
     /// S3 key: `{base_path}/chunks/{chunk_idx:04}/{pack_id:016x}.pack`
-    #[instrument(skip(self), fields(chunk_idx, pack_id))]
+    #[instrument(skip(self), fields(chunk_idx, %pack))]
     pub async fn get_pack_index(
         &self,
         chunk_idx: u32,
-        pack_id: super::pack::PackId,
+        pack: PackRef,
     ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
         use super::pack::{PACK_INDEX_ENTRY_SIZE, TRAILER_SIZE, parse_pack_index};
 
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
+        let key = pack.key(&self.base_path, chunk_idx);
 
         // Phase 1: small suffix read sized for typical packs (≤500 blocks).
         // 500 × 28 + 8 = 14,008 bytes. Round up to 16 KB for alignment.
@@ -2270,13 +2306,14 @@ impl ContentStore {
     /// A manifest is in the store: remove the markers of the packs it names (`named`: every `(chunk, pack)` of the manifest as it was
     /// serialized). A marker whose pack the manifest does not name (an upload that finished after the manifest was serialized, a
     /// compaction's pack) stays for the publish that does. A marker that cannot be removed now goes back for the next publish.
-    pub async fn end_publish(&self, mut ticket: PublishTicket, named: &[(u32, u64)]) {
+    pub async fn end_publish(&self, mut ticket: PublishTicket, named: &[(u32, PackRef)]) {
         self.settle_takebacks().await;
         self.retry_stranded_markers().await;
         if ticket.keys.is_empty() {
             return;
         }
-        let named: std::collections::HashSet<(u32, u64)> = named.iter().copied().collect();
+        // Only a `chunks/` pack has a marker; a `p/` pack is kept by the slot rule, not by a marker (layout v5.1, s4).
+        let named: std::collections::HashSet<(u32, u64)> = named.iter().filter_map(|&(c, r)| matches!(r, PackRef::Chunk(_)).then_some((c, r.cid()))).collect();
         // `marker_release::should_delete`: only a marker whose pack the published manifest names is released by this publish.
         let (done, keep): (Vec<_>, Vec<_>) =
             std::mem::take(&mut ticket.keys).into_iter().partition(|(_, c, p)| marker_release::should_delete(named.contains(&(*c, *p))));
@@ -2302,13 +2339,10 @@ impl ContentStore {
     pub async fn delete_chunk_pack(
         &self,
         chunk_idx: u32,
-        pack_id: super::pack::PackId,
+        pack: PackRef,
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/chunks/{:04}/{:016x}.pack",
-            self.base_path, chunk_idx, pack_id
-        );
+        let key = pack.key(&self.base_path, chunk_idx);
         let path = ObjectPath::from(key);
         let result = self.object_store.delete(&path).await;
         self.record_s3_result(&result);
@@ -2413,7 +2447,7 @@ mod tests {
         cs.seed_manifest("v", held.serialize().unwrap()).await.unwrap();
         let seen = ManifestSeen::read(true, cs.get_manifest("v").await.unwrap().unwrap().1);
         let mut newer = held.clone();
-        newer.append_pack(0, 0xAB, None);
+        newer.append_pack(0, PackRef::Chunk(0xAB), None);
         let err = cs.publish_manifest("v", newer.serialize().unwrap(), &seen, token).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::ManifestRaced(_)), "{err:?}");
         assert_eq!(store.updates.load(Ordering::SeqCst), glidefs_kernels::attempts::bound(Site::ManifestRebase), "PUTs before it gave up");
@@ -2453,7 +2487,7 @@ mod tests {
         pack(&cs, 0xa2).await;
         assert_eq!(markers(&store), 2);
         let ticket = cs.begin_publish();
-        cs.end_publish(ticket, &[(0, 0xa1)]).await;
+        cs.end_publish(ticket, &[(0, PackRef::Chunk(0xa1))]).await;
         assert_eq!(markers(&store), 1, "only the named pack's marker is deleted");
         assert_eq!(cs.pending_markers.lock().len(), 1, "the unnamed one is still pending");
         assert_eq!(cs.pending_markers.lock()[0].2, 0xa2);
@@ -2462,7 +2496,7 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         pack(&cs, 0xb1).await;
         let ticket = cs.begin_publish();
-        cs.end_publish(ticket, &[(0, 0xb1)]).await;
+        cs.end_publish(ticket, &[(0, PackRef::Chunk(0xb1))]).await;
         assert_eq!(markers(&store), 1, "the marker was not deleted");
         assert_eq!(cs.pending_markers.lock().len(), 1, "an unconfirmed delete leaves the marker pending");
     }
@@ -2645,7 +2679,7 @@ mod tests {
         }
     }
 
-    /// A purge deletes no pack (`glidefs_kernels::purge_gate::thm_the_keys_a_purge_deletes_are_not_packs`): the keys `ContentStore` writes a pack
+    /// A purge deletes no pack (the refusal of `glidefs_kernels::purge_gate::purge_gate`): the keys `ContentStore` writes a pack
     /// under are the keys the gate refuses, and purging a disk leaves its pool's packs in the store.
     #[tokio::test]
     async fn a_purge_leaves_every_pack_in_the_store() {
@@ -2738,7 +2772,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_manifest_idempotent() {
-        let store = test_store("test-bucket");
+        // The purge gate admits `{db}/exports/{pool}/manifests/{name}`: the store's base is that shape in production.
+        let store = test_store("test/exports/pool");
         let name = "vm-to-delete";
         let data = b"manifest data".to_vec();
 
@@ -2802,7 +2837,7 @@ mod tests {
         let err = store.seed_manifest("test", vec![1]).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::CircuitOpen), "put_manifest should fail: {err}");
 
-        let err = store.get_chunk_block(0, 1234u64, 0, 10).await.unwrap_err();
+        let err = store.get_chunk_block(0, PackRef::Chunk(1234u64), 0, 10).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::CircuitOpen), "get_chunk_block should fail: {err}");
     }
 
@@ -2877,7 +2912,7 @@ mod tests {
         // The manifest is rewritten after the fork read it: the version differs.
         let read = cs.get_manifest_object("src").await.unwrap().unwrap();
         let mut changed = VolumeManifest::new(1024 * 1024, 4096);
-        changed.append_pack(0, 0xAB, None);
+        changed.append_pack(0, PackRef::Chunk(0xAB), None);
         cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
         let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
         assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceChanged), "a rewritten source");
@@ -2922,13 +2957,13 @@ mod tests {
         assert!(entries.windows(2).all(|w| w[0].chunk_offset < w[1].chunk_offset));
 
         // Read back via suffix-based index parse (the S3 cold-read path).
-        let index_entries = store.get_pack_index(0, pack_id).await.unwrap();
+        let index_entries = store.get_pack_index(0, PackRef::Chunk(pack_id)).await.unwrap();
         assert_eq!(index_entries.len(), 3);
 
         // Verify each block decompresses to original data.
         for entry in &index_entries {
             let compressed = store
-                .get_chunk_block(0, pack_id, entry.offset, entry.comp_length)
+                .get_chunk_block(0, PackRef::Chunk(pack_id), entry.offset, entry.comp_length)
                 .await
                 .unwrap();
             let decompressed = lz4_decompress(&compressed)
@@ -2958,7 +2993,7 @@ mod tests {
 
         // Verify via range read
         let block = store
-            .get_chunk_block(3, pack_id, 0, data.len() as u32)
+            .get_chunk_block(3, PackRef::Chunk(pack_id), 0, data.len() as u32)
             .await
             .expect("get_chunk_block should succeed");
 
@@ -3027,7 +3062,7 @@ mod tests {
         // Read back via suffix-based index parse — this was the bug:
         // old MAX_BLOCKS=1024 would fail with "suffix too small for index"
         let index_entries = store
-            .get_pack_index(0, pack_id)
+            .get_pack_index(0, PackRef::Chunk(pack_id))
             .await
             .expect("get_pack_index should handle >1024-block packs");
         assert_eq!(index_entries.len(), block_count as usize);
@@ -3039,7 +3074,7 @@ mod tests {
                 .find(|e| e.chunk_offset == check_offset)
                 .unwrap_or_else(|| panic!("no entry for chunk_offset {check_offset}"));
             let compressed = store
-                .get_chunk_block(0, pack_id, entry.offset, entry.comp_length)
+                .get_chunk_block(0, PackRef::Chunk(pack_id), entry.offset, entry.comp_length)
                 .await
                 .unwrap();
             let decompressed =
@@ -3108,7 +3143,7 @@ mod tests {
     /// Another writer's version is a conflict, never adopted and never replaced (`mut_adopt_foreign`).
     #[tokio::test]
     async fn a_foreign_version_is_a_conflict_not_adopted() {
-        let store = test_store("db");
+        let store = test_store("db/exports/pool");
         let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         let theirs = manifest_at(1, 7);
         store.publish_manifest("vol", theirs.clone(), &seen, 0).await.unwrap();
@@ -3509,12 +3544,12 @@ mod tests {
         assert_eq!(marker_count(), 1, "the upload left its marker");
         let before = count(Leak::PendingMarker);
         let ticket = store.begin_publish();
-        store.end_publish(ticket, &[(3, pack)]).await;
+        store.end_publish(ticket, &[(3, PackRef::Chunk(pack))]).await;
         assert!(count(Leak::PendingMarker) > before, "a failed marker delete is counted");
         assert_eq!(marker_count(), 1, "and the marker stays");
         fail.heal();
         let ticket = store.begin_publish();
-        store.end_publish(ticket, &[(3, pack)]).await;
+        store.end_publish(ticket, &[(3, PackRef::Chunk(pack))]).await;
         assert_eq!(marker_count(), 0, "the next publish naming the pack removes it");
     }
 

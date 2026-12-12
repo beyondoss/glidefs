@@ -1421,7 +1421,7 @@ async fn reconcile_chunk_packs(
         }
         let result: Result<bool> = async {
             if decision == FinalAction::Delete {
-                content_store.delete_chunk_pack(chunk_idx, pack_id).await?;
+                content_store.delete_chunk_pack(chunk_idx, crate::block::pack_ref::PackRef::Chunk(pack_id)).await?;
             }
             Ok(decision == FinalAction::Delete)
         }
@@ -1702,7 +1702,7 @@ async fn scan_manifests(
                     .await
                     .map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
                 match VolumeManifest::deserialize(&data) {
-                    Ok(vm) => Ok(Some(vm.all_pack_ids())),
+                    Ok(vm) => Ok(Some(vm.chunk_packs())),
                     Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
                 }
             }
@@ -1755,7 +1755,7 @@ async fn scan_snapshots(
                     .await
                     .map_err(|e| anyhow::anyhow!("failed to read snapshot manifest {} bytes: {}", path, e))?;
                 let vm = VolumeManifest::deserialize(&data).map_err(|e| anyhow::anyhow!("corrupt snapshot manifest {}: {}", path, e))?;
-                Ok(Some(vm.all_pack_ids()))
+                Ok(Some(vm.chunk_packs()))
             }
         })
         .buffer_unordered(16);
@@ -1930,6 +1930,7 @@ impl GcTestReport {
 
 #[cfg(test)]
 mod tests {
+    use crate::block::pack_ref::PackRef;
     /// The sweep's delete spares an entry written again since it was read (a recreated volume's cut reaching the same sequence), and
     /// removes one that is unchanged (the in-memory stand-in for the conditional DELETE).
     #[tokio::test]
@@ -2078,7 +2079,7 @@ mod tests {
 
         // Create a VolumeManifest referencing only pack_a
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.append_pack(chunk_idx, pack_a, None);
+        vm.append_pack(chunk_idx, PackRef::Chunk(pack_a), None);
         content_store
             .put_manifest("vm1", vm.serialize().unwrap(), None)
             .await
@@ -2130,12 +2131,12 @@ mod tests {
             content_store.put_chunk_pack(chunk_idx, pack, vec![0u8; 100]).await.unwrap();
         }
         let mut parent = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        parent.append_pack(chunk_idx, shared, None);
-        parent.append_pack(chunk_idx, parent_only, None);
+        parent.append_pack(chunk_idx, PackRef::Chunk(shared), None);
+        parent.append_pack(chunk_idx, PackRef::Chunk(parent_only), None);
         content_store.put_manifest("snapshot-disk", parent.serialize().unwrap(), None).await.unwrap();
         // The fork: the child's manifest is the snapshot disk's, then the child names only what it keeps.
         let mut child = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        child.append_pack(chunk_idx, shared, None);
+        child.append_pack(chunk_idx, PackRef::Chunk(shared), None);
         content_store.put_manifest("child", child.serialize().unwrap(), None).await.unwrap();
 
         // The snapshot disk is deleted (a purge removes its manifest, never a pack), then the collector runs with no grace.
@@ -2144,8 +2145,8 @@ mod tests {
         let report = reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
 
         assert_eq!(report.packs_deleted(), 1, "only the pack no manifest names is reclaimed");
-        assert!(content_store.head_chunk_pack(chunk_idx, shared).await.unwrap(), "the child's pack is still readable");
-        assert!(!content_store.head_chunk_pack(chunk_idx, parent_only).await.unwrap());
+        assert!(content_store.head_chunk_pack(chunk_idx, PackRef::Chunk(shared)).await.unwrap(), "the child's pack is still readable");
+        assert!(!content_store.head_chunk_pack(chunk_idx, PackRef::Chunk(parent_only)).await.unwrap());
     }
 
     /// A clone of a snapshot keeps every pack the snapshot named after its source is deleted: the source's manifest and snapshots go (a purge
@@ -2164,14 +2165,14 @@ mod tests {
         }
         // The source's snapshot 1 names `captured`; the source then wrote `later` (live manifest only); snapshot 2 names `other_snapshot`.
         let mut at_cut = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        at_cut.append_pack(chunk_idx, captured, None);
+        at_cut.append_pack(chunk_idx, PackRef::Chunk(captured), None);
         content_store.put_snapshot("source", 1, at_cut.serialize().unwrap()).await.unwrap();
         let mut at_cut_2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        at_cut_2.append_pack(chunk_idx, other_snapshot, None);
+        at_cut_2.append_pack(chunk_idx, PackRef::Chunk(other_snapshot), None);
         content_store.put_snapshot("source", 2, at_cut_2.serialize().unwrap()).await.unwrap();
         let mut live = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        live.append_pack(chunk_idx, captured, None);
-        live.append_pack(chunk_idx, later, None);
+        live.append_pack(chunk_idx, PackRef::Chunk(captured), None);
+        live.append_pack(chunk_idx, PackRef::Chunk(later), None);
         content_store.put_manifest("source", live.serialize().unwrap(), None).await.unwrap();
         // The fork of snapshot 1: the child's manifest is the snapshot's.
         content_store.put_manifest("clone", at_cut.serialize().unwrap(), None).await.unwrap();
@@ -2183,10 +2184,10 @@ mod tests {
         let mut state = new_gc_state_for_test();
         for _ in 0..2 {
             reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
-            assert!(content_store.head_chunk_pack(chunk_idx, captured).await.unwrap(), "the clone's pack is still readable");
+            assert!(content_store.head_chunk_pack(chunk_idx, PackRef::Chunk(captured)).await.unwrap(), "the clone's pack is still readable");
         }
         for gone in [later, other_snapshot, nobody] {
-            assert!(!content_store.head_chunk_pack(chunk_idx, gone).await.unwrap(), "a pack nothing names is reclaimed");
+            assert!(!content_store.head_chunk_pack(chunk_idx, PackRef::Chunk(gone)).await.unwrap(), "a pack nothing names is reclaimed");
         }
     }
 
@@ -2596,7 +2597,7 @@ mod tests {
 
         // Now update manifest to reference the pack -> it's live again.
         let mut vm2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm2.append_pack(chunk_idx, pack_id, None);
+        vm2.append_pack(chunk_idx, PackRef::Chunk(pack_id), None);
         content_store
             .put_manifest("vm1", vm2.serialize().unwrap(), None)
             .await
@@ -2643,8 +2644,8 @@ mod tests {
 
         // Manifest references pack_0a in chunk 0 and pack_5a in chunk 5.
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.append_pack(0, pack_0a, None);
-        vm.append_pack(5, pack_5a, None);
+        vm.append_pack(0, PackRef::Chunk(pack_0a), None);
+        vm.append_pack(5, PackRef::Chunk(pack_5a), None);
         content_store
             .put_manifest("vm1", vm.serialize().unwrap(), None)
             .await
@@ -2690,7 +2691,7 @@ mod tests {
 
         // Main manifest references only pack_main.
         let mut vm_main = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm_main.append_pack(chunk_idx, pack_main, None);
+        vm_main.append_pack(chunk_idx, PackRef::Chunk(pack_main), None);
         content_store
             .put_manifest("vm1", vm_main.serialize().unwrap(), None)
             .await
@@ -2698,7 +2699,7 @@ mod tests {
 
         // Snapshot references pack_snap (keeping it alive).
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm_snap.append_pack(chunk_idx, pack_snap, None);
+        vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap), None);
         content_store
             .put_snapshot("vm1", 1, vm_snap.serialize().unwrap())
             .await
@@ -3021,7 +3022,7 @@ mod tests {
 
         // Live manifest references only pack_main.
         let mut vm_main = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm_main.append_pack(chunk_idx, pack_main, None);
+        vm_main.append_pack(chunk_idx, PackRef::Chunk(pack_main), None);
         content_store
             .put_manifest("vm1", vm_main.serialize().unwrap(), None)
             .await
@@ -3029,7 +3030,7 @@ mod tests {
 
         // Snapshot references pack_snap_only (the only thing keeping it alive).
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm_snap.append_pack(chunk_idx, pack_snap_only, None);
+        vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap_only), None);
         content_store
             .put_snapshot("vm1", 1, vm_snap.serialize().unwrap())
             .await
@@ -3117,7 +3118,7 @@ mod tests {
         assert_eq!(report.packs_deleted(), 0, "a pack with a live holder's marker is not deleted, at any grace");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
         // The manifest naming it is published: the marker goes with it, the manifest keeps the pack.
-        vm.append_pack(0, pack, None);
+        vm.append_pack(0, PackRef::Chunk(pack), None);
         cs.put_manifest_published("vm1", vm.serialize().unwrap(), None).await.unwrap();
         assert!(cs.list_markers(0, pack).await.unwrap().is_empty());
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
@@ -3738,7 +3739,7 @@ mod tests {
         let pack: PackId = 0x3030303030303030;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        snap.append_pack(0, pack, None);
+        snap.append_pack(0, PackRef::Chunk(pack), None);
         cs.put_snapshot("vm1", 1, snap.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
         inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
@@ -3756,7 +3757,7 @@ mod tests {
         let pack: PackId = 0x4040404040404040;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.append_pack(0, pack, None);
+        vm.append_pack(0, PackRef::Chunk(pack), None);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
         faulty.fail_on_get("test/exports/vm1/manifests/vm1");
         let mut state = new_gc_state_for_test();
@@ -3779,7 +3780,7 @@ mod tests {
         let pack: PackId = 0x5050505050505050;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        vm.append_pack(0, pack, None);
+        vm.append_pack(0, PackRef::Chunk(pack), None);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
         cs.put_snapshot("vm1", 1, vm.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
@@ -3822,9 +3823,9 @@ mod tests {
 
         // Base manifest references A, B, C
         let mut base_vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        base_vm.append_pack(chunk_idx, pack_a, None);
-        base_vm.append_pack(chunk_idx, pack_b, None);
-        base_vm.append_pack(chunk_idx, pack_c, None);
+        base_vm.append_pack(chunk_idx, PackRef::Chunk(pack_a), None);
+        base_vm.append_pack(chunk_idx, PackRef::Chunk(pack_b), None);
+        base_vm.append_pack(chunk_idx, PackRef::Chunk(pack_c), None);
         content_store
             .put_manifest("bases/ubuntu", base_vm.serialize().unwrap(), None)
             .await
@@ -3832,7 +3833,7 @@ mod tests {
 
         // Fork manifest references A, B, C + D
         let mut fork_vm = base_vm.clone();
-        fork_vm.append_pack(chunk_idx, pack_d, None);
+        fork_vm.append_pack(chunk_idx, PackRef::Chunk(pack_d), None);
         content_store
             .put_manifest("fork-1", fork_vm.serialize().unwrap(), None)
             .await
@@ -3906,7 +3907,7 @@ mod tests {
 
         // Base manifest references base_pack
         let mut base_vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        base_vm.append_pack(chunk_idx, base_pack, None);
+        base_vm.append_pack(chunk_idx, PackRef::Chunk(base_pack), None);
         content_store
             .put_manifest("bases/ubuntu", base_vm.serialize().unwrap(), None)
             .await
@@ -3914,7 +3915,7 @@ mod tests {
 
         // Fork manifest references base_pack + fork_pack
         let mut fork_vm = base_vm.clone();
-        fork_vm.append_pack(chunk_idx, fork_pack, None);
+        fork_vm.append_pack(chunk_idx, PackRef::Chunk(fork_pack), None);
         content_store
             .put_manifest("fork-1", fork_vm.serialize().unwrap(), None)
             .await
@@ -3940,7 +3941,7 @@ mod tests {
         for name in &manifest_names {
             if let Ok(Some((data, _))) = content_store.get_manifest(name).await {
                 let vm = VolumeManifest::deserialize(&data).unwrap();
-                for (cidx, pid) in vm.all_pack_ids() {
+                for (cidx, pid) in vm.chunk_packs() {
                     assert!(
                         surviving_packs.contains(&(cidx, pid)),
                         "manifest '{}' references pack ({}, {:016x}) which was deleted by GC",
