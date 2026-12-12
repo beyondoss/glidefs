@@ -307,6 +307,8 @@ mut_m404_is_lineage_lost = ["glidefs-kernels/mut_m404_is_lineage_lost"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
 mut_ddb_eventual_read = []
+mut_create_ungated = []
+mut_resolve_ungated = []
 mut_ddb_list_stops_at_first_page = []
 # The metadata store's value bound (`MetaStore::max_value_bytes`) is not enforced: an oversized head body reaches the store instead of being refused.
 mut_metastore_cap_ignored = []

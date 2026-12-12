@@ -381,6 +381,10 @@ impl HeadRegister {
     /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
     pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes) -> Result<Created> {
         check_name(name)?;
+        // CE-D1: a create is a grant: no write reaches a table that is not the paired one.
+        if !cfg!(feature = "mut_create_ungated") {
+            self.store.before_grant().await?;
+        }
         let key = key_of(name);
         let draw = rand::random::<u128>();
         let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), Manifest::Inline(content_id(&manifest))).map_err(Error::Refused)?;
@@ -633,6 +637,10 @@ impl HeadHandle {
 
     /// Settle an unanswered commit now ([`Self::settle`]), so the slot the writer names its next packs at is the head's. Returns the head the writer holds.
     pub async fn resolve(&self, held: u128) -> Result<Head> {
+        // CE-D1: the wake resolve is a grant: a restored table refuses here, before the adopt that every later commit builds on.
+        if !cfg!(feature = "mut_resolve_ungated") {
+            self.store.before_grant().await?;
+        }
         let mut st = self.st.lock().await;
         self.settle(&mut st, held).await?;
         Ok(*st.v_own.head())

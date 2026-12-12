@@ -113,8 +113,10 @@ pub trait MetaStore: Send + Sync {
     /// The largest value this backend takes (a larger one is [`Failure::Refused`], never truncated). A head whose body is larger than it must
     /// spill its manifest, or its commit fails visibly.
     fn max_value_bytes(&self) -> usize;
-    /// Called before a grant of an EXISTING head (attach, seize, the wake resolve): a backend whose table identity can change under a running
-    /// process (DynamoDB: a same-name restore, CE-D1) validates it here and refuses the grant when it is not the paired one. S3: nothing.
+    /// Called before every GRANT: `HeadRegister::create`, `attach`/`attach_on` (each loop try) and `HeadHandle::resolve` (the wake resolve). A commit
+    /// by a writer that already holds a head through one of those is NOT gated: its CAS names the exact version and incarnation it holds, so it
+    /// either fails or matches that state. A backend whose table identity can change under a running
+    /// process (DynamoDB: a same-name restore, CE-D1) validates it here and refuses the grant (before any write) when it is not the paired one. S3: nothing.
     async fn before_grant(&self) -> Result<()> {
         Ok(())
     }
