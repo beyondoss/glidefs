@@ -184,6 +184,8 @@ mut_w1_today = []
 # Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
 # A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
 mut_g1_today = []
+# A pack writer commits without the HEAD after its claims listing (a collector's delete between its upload and the listing loses the pack).
+mut_skip_post_claim_head = []
 # The delete ignores the markers listed after its claim.
 mut_delete_ignores_marker = []
 # The delete proceeds whether or not the collector's claim was won.

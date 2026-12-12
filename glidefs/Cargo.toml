@@ -96,6 +96,7 @@ mut_drop_counts_inflight_registration = ["glidefs-kernels/mut_drop_counts_inflig
 mut_gc_reclaims_named = ["glidefs-kernels/mut_gc_reclaims_named"]
 mut_gc_ignores_manifests = ["glidefs-kernels/mut_gc_ignores_manifests"]
 mut_g1_today = ["glidefs-kernels/mut_g1_today"]
+mut_skip_post_claim_head = ["glidefs-kernels/mut_skip_post_claim_head"]
 mut_delete_ignores_marker = ["glidefs-kernels/mut_delete_ignores_marker"]
 mut_delete_without_claim = ["glidefs-kernels/mut_delete_without_claim"]
 mut_marker_never_reclaimed = ["glidefs-kernels/mut_marker_never_reclaimed"]
