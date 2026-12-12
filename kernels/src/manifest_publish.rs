@@ -42,6 +42,11 @@
 //!   [`lemma_a_refused_writer_exits_by_re_attaching`] (the Conflict, Fenced, Gone and Refuse verdicts: a writer that re-attaches reads the
 //!   current version and its next publish lands, under FA-no-interleave), [`lemma_an_unchanged_entry_is_served`] (cache).
 //!
+//! * [`json_fate`] / [`reread_after`]: a small JSON object's PUT (`put_json_guarded`) that failed is followed by a re-read unless the error is definite;
+//!   the key holds the bytes sent -> `Done`; a refusal over other bytes -> `Conflict`; a refusal with the key gone -> `Deleted` (a concurrent DELETE
+//!   won: not re-created); an error with nothing proving it landed -> `Failed`. Mutants `mut_json_foreign_refusal_done`, `mut_json_deleted_is_conflict`,
+//!   `mut_json_definite_rereads`.
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_m1_today` (an absent object is overwritten, as `put_manifest(None)`
 //! was), `mut_m5_today` (an unversioned object is overwritten), `mut_m2_today` (the writer never adopts its own landed PUT: the retry wedges),
 //! `mut_adopt_foreign` (a conflict adopts another writer's version), `mut_ambiguous_not_landed` (an errored PUT that landed is reported failed), `mut_cache_serves_unchecked` (a cached manifest is served without
@@ -268,6 +273,121 @@ pub proof fn lemma_an_errored_put_that_landed_is_owned(w: World, id: int, conten
             let lost = publish(w, id, content, e1, true);
             lost.head is Some && lost.head->0.content == content && landing_spec(Some(lost.head->0.content), content) == Landing::Landed
         }),
+{
+}
+
+// ---- A small JSON object's PUT (an export definition, an index entry) ----
+
+/// How a conditional PUT of a small JSON object failed (`put_json_guarded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutErr {
+    /// The store refused on the condition (`AlreadyExists`, `Precondition`): its own earlier attempt may have landed (the client re-sends after a
+    /// 5xx), another writer may hold the key, or a delete may have won (S3 answers an `If-None-Match` PUT with a 409 when a concurrent DELETE
+    /// succeeded first).
+    Refused,
+    /// Neither success nor a refusal (a 5xx that outlasted the client's retries, a timeout, a reset): the PUT may have landed.
+    Ambiguous,
+    /// A definite error no landed write could have produced (403, a malformed request): nothing to read.
+    Definite,
+}
+
+/// Whether a failed PUT is followed by a re-read of the key.
+pub open spec fn reread_after_spec(e: PutErr) -> bool {
+    match e {
+        PutErr::Refused | PutErr::Ambiguous => true,
+        PutErr::Definite => cfg!(feature = "mut_json_definite_rereads"),
+    }
+}
+
+pub fn reread_after(e: PutErr) -> (b: bool)
+    ensures
+        b == reread_after_spec(e),
+{
+    match e {
+        PutErr::Refused | PutErr::Ambiguous => true,
+        PutErr::Definite => cfg!(feature = "mut_json_definite_rereads"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonFate {
+    /// The key holds the bytes sent: the PUT took effect, the caller's write stands.
+    Done,
+    /// The key holds another writer's bytes (a refusal): nothing was replaced.
+    Conflict,
+    /// The key is not there after a refusal: a concurrent DELETE won. Nothing is written and the key is not re-created.
+    Deleted,
+    /// Nothing proves the PUT landed: the original error stands.
+    Failed,
+}
+
+pub open spec fn json_fate_spec(e: PutErr, store: Option<Seq<u8>>, ours: Seq<u8>) -> JsonFate {
+    match e {
+        PutErr::Definite => JsonFate::Failed,
+        _ => match landing_spec(store, ours) {
+            Landing::Landed => JsonFate::Done,
+            Landing::NotLanded => match e {
+                PutErr::Refused => match store {
+                    None => if cfg!(feature = "mut_json_deleted_is_conflict") { JsonFate::Conflict } else { JsonFate::Deleted },
+                    Some(_) => if cfg!(feature = "mut_json_foreign_refusal_done") { JsonFate::Done } else { JsonFate::Conflict },
+                },
+                _ => JsonFate::Failed,
+            },
+        },
+    }
+}
+
+/// The re-read of a failed JSON PUT decides, by the bytes (`on_ambiguous`'s rule): `store` is what the key holds now (None: not there).
+pub fn json_fate(e: PutErr, store: Option<&[u8]>, ours: &[u8]) -> (r: JsonFate)
+    ensures
+        r == json_fate_spec(e, opt_view(store), ours@),
+{
+    match e {
+        PutErr::Definite => JsonFate::Failed,
+        _ => match on_ambiguous(store, ours) {
+            Landing::Landed => JsonFate::Done,
+            Landing::NotLanded => match e {
+                PutErr::Refused => match store {
+                    None => if cfg!(feature = "mut_json_deleted_is_conflict") { JsonFate::Conflict } else { JsonFate::Deleted },
+                    Some(_) => if cfg!(feature = "mut_json_foreign_refusal_done") { JsonFate::Done } else { JsonFate::Conflict },
+                },
+                _ => JsonFate::Failed,
+            },
+        },
+    }
+}
+
+/// A failed JSON PUT is reported done only when the key holds exactly the bytes sent.
+pub proof fn thm_a_json_put_is_done_only_when_the_key_holds_its_bytes(e: PutErr, store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        json_fate_spec(e, store, ours) is Done ==> store == Some(ours) && !(e is Definite),
+{
+}
+
+/// Another writer's bytes under a refusal are a conflict, and a key that is gone is a concurrent delete: never a retry, never a recreate.
+pub proof fn thm_a_refusal_is_a_conflict_over_other_bytes_and_a_delete_over_none(store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        store is None ==> json_fate_spec(PutErr::Refused, store, ours) is Deleted,
+        store is Some && store != Some(ours) ==> json_fate_spec(PutErr::Refused, store, ours) is Conflict,
+{
+}
+
+/// A definite error is never re-read and never reported landed.
+pub proof fn thm_a_definite_error_is_not_read_back(store: Option<Seq<u8>>, ours: Seq<u8>)
+    ensures
+        !reread_after_spec(PutErr::Definite),
+        json_fate_spec(PutErr::Definite, store, ours) is Failed,
+{
+}
+
+/// Liveness partner: a PUT that landed (the key holds the bytes sent) is the caller's, whether the client reported a refusal (its re-send met
+/// its own write) or an error; the caller is not left with a conflict for its own write.
+pub proof fn lemma_a_landed_json_put_is_done(e: PutErr, ours: Seq<u8>)
+    requires
+        !(e is Definite),
+    ensures
+        reread_after_spec(e),
+        json_fate_spec(e, Some(ours), ours) is Done,
 {
 }
 

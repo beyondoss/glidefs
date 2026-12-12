@@ -257,10 +257,22 @@ mut_snapshot_refuses_identical = []
 mut_s11_probe_create_only = []
 # A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
 mut_probe_unreachable_is_unsupported = []
-# A matching update whose re-send was rejected after it landed reads as a rejection (the probe refuses a store that is fine): Verus red on `store_probe::thm_a_landed_update_whose_response_was_lost_passes`; kernels test `a_landed_matching_update_passes`.
+# A matching update that landed (its re-send was rejected) reads as a rejection: Verus red on `store_probe::thm_a_landed_update_whose_response_was_lost_passes`; kernels test `a_landed_matching_update_passes`; glidefs `a_matching_update_that_landed_and_was_resent_passes`.
 mut_probe_landed_match_rejected = []
-# A matching update that the store rejected and whose key holds other bytes is accepted: Verus red on `store_probe::thm_only_the_stores_own_update_is_accepted_after_a_rejection`; kernels test `a_foreign_key_after_a_rejection_is_not_accepted`.
+# A create-only or stale write the store applied reads as a rejection (a store that applies every write and answers 412 passes): Verus red on `store_probe::thm_an_applied_create_or_stale_write_is_unsupported`; kernels test `a_store_that_applies_a_rejected_write_is_unsupported`; glidefs `a_store_that_applies_every_write_and_answers_412_is_unsupported`.
+mut_probe_applied_write_rejected = []
+# Any readable key after a rejected matching update is accepted: Verus red on `store_probe::thm_a_write_is_accepted_iff_the_key_shows_it_applied`; kernels test `a_foreign_key_after_a_rejection_is_not_accepted`; glidefs `a_refused_matching_update_over_other_bytes_is_unsupported`.
 mut_probe_foreign_match_accepted = []
+# A scratch key refused for good (403) is waited out: Verus red on `store_probe::thm_an_unreadable_scratch_key_refuses_at_once`; kernels test `an_unreadable_scratch_key_refuses_at_once`; glidefs `a_403_on_the_scratch_reread_fails_at_once`.
+mut_probe_unreadable_retries = []
+# The re-read of the scratch key never gives up: Verus red on `store_probe::thm_a_failing_reread_gives_up_after_its_bound`; kernels test `a_failing_reread_gives_up`; glidefs `a_scratch_key_that_keeps_failing_is_refused_after_its_bound`.
+mut_probe_reread_unbounded = []
+# A refusal over another writer's bytes is reported done: Verus red on `manifest_publish::thm_a_json_put_is_done_only_when_the_key_holds_its_bytes`; kernels test `a_refusal_over_other_bytes_is_a_conflict`; glidefs `a_foreign_write_after_a_refusal_is_a_conflict`.
+mut_json_foreign_refusal_done = []
+# A refusal with the key gone is a plain conflict (a concurrent delete is not named): Verus red on `manifest_publish::thm_a_refusal_is_a_conflict_over_other_bytes_and_a_delete_over_none`; kernels test `a_refusal_with_the_key_gone_is_a_delete`; glidefs `a_create_refused_with_the_key_deleted_is_reported_deleted`.
+mut_json_deleted_is_conflict = []
+# A definite error (403) is followed by a re-read: Verus red on `manifest_publish::thm_a_definite_error_is_not_read_back`; kernels test `a_definite_error_is_not_read_back`; glidefs `a_definite_put_error_is_not_read_back`.
+mut_json_definite_rereads = []
 # Today's multipart upload ends: only a failed part aborts; a failed stream, a dropped future (cancel, panic) leaves the upload and its billed parts: Verus red on `multipart_abort::thm_an_ended_upload_is_completed_or_aborted`; glidefs `pack::tests::a_failed_stream_aborts_the_upload`, `a_cancelled_upload_is_aborted`.
 mut_mp_open_not_aborted = []
 # A failed `complete` leaves the upload (it may not have landed): same theorem; glidefs `pack::tests::a_failed_complete_aborts_the_upload`.

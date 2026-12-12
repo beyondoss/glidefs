@@ -68,6 +68,11 @@ pub enum ContentStoreError {
     #[error("snapshot {0} is already published with other bytes")]
     SnapshotConflict(String),
 
+    /// A conditional PUT of a small JSON object was refused and the key then read absent: a concurrent DELETE won (S3 answers a create-only PUT
+    /// with a 409 in that case). Nothing was written and the key was not re-created.
+    #[error("{0} was deleted while it was being written: nothing written, not re-created")]
+    DeletedDuringPut(String),
+
     #[error("purge incomplete: {0}")]
     PurgeIncomplete(&'static str),
 }
@@ -318,13 +323,14 @@ pub fn fork_manifest(obj: StoreObject<Arc<VolumeManifest>>) -> VolumeManifest {
 /// PUT a small JSON object of the store (an export definition, an image or snapshot index entry) create-or-If-Match: HEAD the key, then
 /// `manifest_publish::publish_mode` picks create-only (absent), `If-Match` (at an ETag) or a refusal (no ETag to name). A writer that raced
 /// this one makes the PUT fail with [`ContentStoreError::PreconditionFailed`]; nothing it wrote is replaced unread. A refusal whose re-read
-/// finds exactly the bytes sent is the caller's own landed write (the client re-sent after a 5xx): `Ok`.
+/// finds exactly the bytes sent is the caller's own landed write (the client re-sent after a 5xx): `Ok`; a refusal over a key that reads absent is a
+/// concurrent delete ([`ContentStoreError::DeletedDuringPut`]); a 5xx that may have landed is read back too (`manifest_publish::json_fate`).
 pub async fn put_json_guarded(
     store: &dyn ObjectStore,
     path: &ObjectPath,
     json: Vec<u8>,
 ) -> Result<(), ContentStoreError> {
-    use glidefs_kernels::manifest_publish::{Landing, Mode, on_ambiguous, publish_mode};
+    use glidefs_kernels::manifest_publish::{JsonFate, Mode, PutErr, json_fate, publish_mode, reread_after};
     let seen = match store.head(path).await {
         Ok(meta) => ManifestSeen::read(true, meta.e_tag),
         Err(object_store::Error::NotFound { .. }) => ManifestSeen::Absent,
@@ -337,23 +343,44 @@ pub async fn put_json_guarded(
         Mode::Overwrite => PutOptions::default(),
     };
     let json = bytes::Bytes::from(json);
-    match store.put_opts(path, PutPayload::from(json.clone()), opts).await {
-        Ok(_) => Ok(()),
-        // The client re-sends a PUT after a 5xx; when the first attempt had landed the re-send meets its own write (`AlreadyExists` for a
-        // create-only PUT, `Precondition` for an If-Match one). The bytes decide (`on_ambiguous`): the key holds what was sent -> done; any
-        // other bytes or none -> the conflict stands, and a failed re-read surfaces as the read's error.
-        Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
-            let stored = match store.get(path).await {
-                Ok(got) => Some(got.bytes().await?),
-                Err(object_store::Error::NotFound { .. }) => None,
-                Err(reread) => return Err(reread.into()),
-            };
-            match on_ambiguous(stored.as_deref(), &json) {
-                Landing::Landed => Ok(()),
-                Landing::NotLanded => Err(e.into()),
+    let e = match store.put_opts(path, PutPayload::from(json.clone()), opts).await {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    // The client re-sends a PUT after a 5xx; when the first attempt had landed the re-send meets its own write (`AlreadyExists` for a
+    // create-only PUT, `Precondition` for an If-Match one), and a 5xx that outlasts the retries may have landed too. The kernel decides
+    // which errors are read back (`reread_after`) and, from the key's bytes, what the failure means (`json_fate`).
+    let kind = match &e {
+        object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. } => PutErr::Refused,
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. }
+        | object_store::Error::NotSupported { .. }
+        | object_store::Error::InvalidPath { .. } => PutErr::Definite,
+        _ => PutErr::Ambiguous,
+    };
+    let stored = if reread_after(kind) {
+        match store.get(path).await {
+            Ok(got) => Some(got.bytes().await?),
+            Err(object_store::Error::NotFound { .. }) => None,
+            // The key cannot be read: whether the PUT landed is unknown, so the original failure stands (and says so).
+            Err(reread) => {
+                tracing::warn!(path = %path, error = %e, %reread, "JSON PUT failed and the re-read failed: whether it landed is unknown");
+                return Err(e.into());
             }
         }
-        Err(e) => Err(e.into()),
+    } else {
+        None
+    };
+    match json_fate(kind, stored.as_deref(), &json) {
+        JsonFate::Done => {
+            tracing::warn!(path = %path, error = %e, "JSON PUT was refused or errored but landed; adopted");
+            Ok(())
+        }
+        JsonFate::Conflict => Err(e.into()),
+        // S3 answers a create-only PUT with a 409 when a concurrent DELETE succeeded first, and a refused key that reads absent was deleted
+        // after the refusal: nothing is written and the key is not re-created (a purge's delete is not undone by a late save).
+        JsonFate::Deleted => Err(ContentStoreError::DeletedDuringPut(path.to_string())),
+        JsonFate::Failed => Err(e.into()),
     }
 }
 
@@ -3092,8 +3119,11 @@ mod tests {
         put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await.unwrap_err();
         assert!(matches!(put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await, Err(ContentStoreError::PreconditionFailed(_))));
         arm(&raw.effect_then_err);
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.unwrap_err();
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("the guarded retry replaces the version it reads");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("a 5xx whose PUT landed is read back and adopted (`json_fate`)");
+        arm(&raw.err_before);
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.unwrap_err();
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"a\":1}", "a 5xx that did not land is an error and writes nothing");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.expect("the guarded retry replaces the version it reads");
     }
 
     /// A guarded PUT whose first attempt landed and whose client re-send answered `AlreadyExists` (create-only) or `Precondition` (If-Match) is
@@ -3282,5 +3312,99 @@ mod tests {
         assert_eq!(markers(&fault).await, 0, "the owed marker is gone after the next publish: nothing is left to pin the pack");
         assert_eq!(store.stranded_marker_count(), 0);
         assert_eq!(owed_markers(), 0, "and the gauge drains with it");
+    }
+
+    /// An object store scripted for `put_json_guarded`: another writer's bytes land between the HEAD and the PUT (`racer`), or the PUT is
+    /// refused with a given error and nothing is applied (`refuse`). Counts the body reads (`get`, not `head`).
+    #[derive(Debug)]
+    struct JsonFault {
+        inner: InMemory,
+        racer: std::sync::atomic::AtomicBool,
+        refuse: std::sync::Mutex<Option<object_store::Error>>,
+        body_reads: std::sync::atomic::AtomicU32,
+    }
+    impl JsonFault {
+        fn new() -> Self {
+            Self { inner: InMemory::new(), racer: false.into(), refuse: std::sync::Mutex::new(None), body_reads: 0.into() }
+        }
+    }
+    impl std::fmt::Display for JsonFault {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "JsonFault")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for JsonFault {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
+            if let Some(e) = self.refuse.lock().unwrap().take() {
+                return Err(e);
+            }
+            if self.racer.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.inner.put(l, PutPayload::from_static(b"{\"theirs\":1}")).await?;
+            }
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
+            if !o.head {
+                self.body_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// Another writer's bytes under a refusal stay a conflict, for create-only and If-Match, and are never replaced
+    /// (`mut_json_foreign_refusal_done`; the reviewer's wrong implementation "any refusal is Ok" fails here).
+    #[tokio::test]
+    async fn a_foreign_write_after_a_refusal_is_a_conflict() {
+        let raw = JsonFault::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        raw.racer.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::PreconditionFailed(_))), "create-only: {r:?}");
+        raw.racer.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = put_json_guarded(&raw, &path, b"{\"a\":2}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::PreconditionFailed(_))), "if-match: {r:?}");
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"theirs\":1}");
+    }
+
+    /// A create-only PUT refused while the key reads absent lost to a concurrent DELETE (S3's 409): reported as that, nothing written, not
+    /// re-created (`mut_json_deleted_is_conflict`).
+    #[tokio::test]
+    async fn a_create_refused_with_the_key_deleted_is_reported_deleted() {
+        let raw = JsonFault::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        *raw.refuse.lock().unwrap() = Some(object_store::Error::AlreadyExists { path: path.to_string(), source: "409 ConditionalRequestConflict".into() });
+        let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::DeletedDuringPut(_))), "{r:?}");
+        assert!(matches!(raw.get(&path).await, Err(object_store::Error::NotFound { .. })), "the deleted key is not re-created");
+    }
+
+    /// A definite error (403) is returned as it is and the key is never read back (`mut_json_definite_rereads`).
+    #[tokio::test]
+    async fn a_definite_put_error_is_not_read_back() {
+        let raw = JsonFault::new();
+        let path = ObjectPath::from("db/exports/vol/export.json");
+        *raw.refuse.lock().unwrap() = Some(object_store::Error::PermissionDenied { path: path.to_string(), source: "403 AccessDenied".into() });
+        let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::ObjectStore(object_store::Error::PermissionDenied { .. }))), "{r:?}");
+        assert_eq!(raw.body_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

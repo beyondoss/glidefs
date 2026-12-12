@@ -44,6 +44,9 @@ pub enum Site {
     /// `cli::gc::remove_own_claim`: the collector's delete of its own layer or blob claim failed; then the claim is counted and left (only the
     /// owner's token may remove it, so a later pass cannot).
     ClaimRelease,
+    /// `storage_compatibility::run_probes`: the re-read of the scratch key after a rejected write failed in a way a retry can cure; then the probe
+    /// refuses with the read's error (`store_probe::reread_verdict`).
+    ProbeReread,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -57,6 +60,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::ProbeReread => 3,
     }
 }
 
@@ -76,6 +80,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::ProbeReread => 3,
     }
 }
 
