@@ -525,6 +525,11 @@ path = "tests/fio_verify.rs"
 required-features = ["fio-bench"]
 
 [[test]]
+name = "ublk_add_bench"
+path = "tests/ublk_add_bench.rs"
+required-features = ["ublk", "test-utils"]
+
+[[test]]
 name = "zc_glidefs"
 path = "tests/zc_glidefs.rs"
 required-features = ["ublk", "test-utils"]
