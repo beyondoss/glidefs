@@ -1334,3 +1334,18 @@ pub fn tag_of_a_cut(only_p1: bool) -> Gc {
     ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
+
+/// The cut that is not safe: a fork C of V lands after the pass's LIST of the manifests (V drops the pack), and C is then cut into S
+/// (after the pass's LIST of the snapshots) and drops the pack. The pass's second scan reads C before the drop and sees no snapshot: the
+/// pack is named by S alone. A re-LIST of the manifests cannot find S; only a cut's own mark can (`gc_hop`'s copy epoch).
+pub fn fork_then_cut(only_p1: bool) -> Gc {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Collector::new(1),
+        Forker::new(Key::manifest(1), 2),                        // 1: fork V -> C
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]),              // 2: V drops the pack
+        Cutter::new(2, 1).after(1),                              // 3: cut C -> S
+        Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1),     // 4: C drops the pack (it waits for the cut's lock)
+    ];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+}
