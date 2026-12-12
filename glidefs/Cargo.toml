@@ -336,6 +336,14 @@ mut_absent_head_refuses_fork = ["glidefs-kernels/mut_absent_head_refuses_fork"]
 mut_cut_reports_without_recheck = ["glidefs-kernels/mut_cut_reports_without_recheck"]
 mut_cut_recheck_on_ver = ["glidefs-kernels/mut_cut_recheck_on_ver"]
 
+# `promote_plan` mutants (kernels/Cargo.toml).
+mut_promote_indexes_before_recheck = ["glidefs-kernels/mut_promote_indexes_before_recheck"]
+mut_promote_rollback_ignores_etag = ["glidefs-kernels/mut_promote_rollback_ignores_etag"]
+mut_existing_base_indexed_unchecked = ["glidefs-kernels/mut_existing_base_indexed_unchecked"]
+mut_index_refusal_keeps_base = ["glidefs-kernels/mut_index_refusal_keeps_base"]
+mut_tag_replaces_base_entry = ["glidefs-kernels/mut_tag_replaces_base_entry"]
+mut_promote_nonce_random = ["glidefs-kernels/mut_promote_nonce_random"]
+
 [dependencies]
 glidefs-kernels = { path = "../kernels" }
 console-subscriber = { version = "0.5", optional = true }

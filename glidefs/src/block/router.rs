@@ -712,6 +712,8 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
+    unindexed_bases: AtomicU64,
     /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
     #[cfg(any(test, feature = "test-utils"))]
     create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
@@ -1083,6 +1085,7 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            unindexed_bases: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-utils"))]
             create_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
@@ -3095,8 +3098,8 @@ impl ExportRouter {
         };
 
         let manifest_name = format!("bases/{}", base_name);
-        let snapshot_bytes = content_store
-            .get_snapshot(name, sequence)
+        let (snapshot_bytes, version) = content_store
+            .get_snapshot_versioned(name, sequence)
             .await
             .map_err(RouterError::ContentStore)?
             .ok_or_else(|| {
@@ -3104,55 +3107,114 @@ impl ExportRouter {
                     "snapshot {sequence} of '{name}' not found — snapshot before promoting"
                 ))
             })?;
-        let existing = content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?;
-        match glidefs_kernels::promote_base::promote_verdict(existing.as_ref().map(|(b, _)| b.as_slice()), &snapshot_bytes) {
-            glidefs_kernels::promote_base::Promote::Conflict => {
-                return Err(RouterError::BaseConflict(base_name.to_string()));
+        // The decisions are `promote_plan::step` (read, PUT, recheck, index, rollback); this loop performs the action it names and feeds back the reply.
+        use glidefs_kernels::promote_plan::{Act, Ev, Found, Guard, Idx, IxOut, Nonce, Outcome, Ph, PutOut, step};
+        let idx_of = |entry: Option<ImageEntry>| match entry {
+            None => Idx::Absent,
+            Some(e) if e.pool == pool && e.manifest == manifest_name => Idx::Base,
+            Some(_) => Idx::Other,
+        };
+        let present = Some(version.clone());
+        let (mut ph, mut act) = step(Ph::Start, Ev::Source(fork_source_read(version.as_deref(), &present)));
+        let outcome = loop {
+            let ev = match act {
+                Act::Done(o) => break o,
+                Act::PutBase => {
+                    // Create-only: no base was there at the last read, and one another writer created since is not replaced
+                    // (`manifest_publish::publish_mode` for an absent object).
+                    match content_store.publish_manifest(&manifest_name, snapshot_bytes.clone(), &ManifestSeen::Absent, 0).await {
+                        Ok(_) => Ev::Put(PutOut::Landed),
+                        Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => Ev::Put(PutOut::Refused),
+                        Err(e) => return Err(RouterError::ContentStore(e)),
+                    }
+                }
+                Act::ReadBase => {
+                    let existing = content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?;
+                    match existing {
+                        None => Ev::Read(None),
+                        Some((bytes, _)) => {
+                            let same = glidefs_kernels::promote_base::promote_verdict(Some(bytes.as_slice()), &snapshot_bytes) == glidefs_kernels::promote_base::Promote::AlreadyThere;
+                            let idx = idx_of(self.load_image_entry(base_name).await?);
+                            // Today's base carries no attempt nonce (the trailer arrives with the metastore wiring): a base with the snapshot's
+                            // bytes is read as ours, as `promote_verdict`'s `AlreadyThere` always did.
+                            Ev::Read(Some(Found { same_manifest: same, nonce: Nonce::Ours, idx }))
+                        }
+                    }
+                }
+                Act::ReadSource => {
+                    let now = content_store.head_fork_source(ForkSource::Snapshot(name, sequence)).await.map_err(RouterError::ContentStore)?;
+                    Ev::Recheck(fork_source_read(version.as_deref(), &now))
+                }
+                Act::IndexCas => match self.index_image(base_name, &pool, &manifest_name).await {
+                    Ok(()) => Ev::Ix(IxOut::Created),
+                    Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
+                    Err(e) => return Err(e),
+                },
+                Act::ReadIndex => Ev::IxRead(idx_of(self.load_image_entry(base_name).await?)),
+                Act::Delete(o, guard) => {
+                    // The kernel deletes the base this attempt wrote, at the ETag of its PUT. Today's store has no delete-if and today's base has no
+                    // nonce, so a delete could remove an identical base another promote of the snapshot just wrote: the base stays, unindexed and
+                    // unreachable by any fork, and is counted (`glidefs_unindexed_bases_total`). A retry finds the same bytes and resumes.
+                    debug_assert!(guard == Guard::IfEtag);
+                    self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
+                    error!(export = %name, base = %base_name, outcome = ?o, "a refused promote left its base unindexed: it pins the packs it names until a retry indexes it or an operator removes it");
+                    break o;
+                }
+                Act::Stay => return Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}': the plan took an event it does not expect in {ph:?}"))),
+            };
+            (ph, act) = step(ph, ev);
+        };
+        match outcome {
+            Outcome::Promoted => {
+                info!(export = %name, sequence, base = %base_name, "promoted snapshot to base manifest");
+                Ok(true)
             }
-            glidefs_kernels::promote_base::Promote::AlreadyThere => {
-                debug!(export = %name, base = %base_name, "promote: base already holds this snapshot, skipping");
-                // Ensure the logical image index points at the existing base, so
-                // `image:<base_name>` resolves even if the entry predates indexing.
-                self.index_image(base_name, &pool, &manifest_name).await?;
-                return Ok(false);
+            Outcome::AlreadyThere => {
+                debug!(export = %name, base = %base_name, "promote: base already holds this snapshot and is indexed, skipping");
+                Ok(false)
             }
-            glidefs_kernels::promote_base::Promote::Publish => {}
+            Outcome::Conflict | Outcome::Held | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
+            Outcome::SourceRefused(why) => Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' refused: {why:?}"))),
         }
-        // Create-only: no base was there at the read above, and one another writer created since is not replaced (`manifest_publish::publish_mode`
-        // for an absent object); losing that race is a conflict, never an overwrite.
-        match content_store.publish_manifest(&manifest_name, snapshot_bytes, &ManifestSeen::Absent, 0).await {
-            Ok(_) => {}
-            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                return Err(RouterError::BaseConflict(base_name.to_string()));
-            }
-            Err(e) => return Err(RouterError::ContentStore(e)),
-        }
-        // Register the blessed base in the logical image index so it is forkable
-        // by `from: "image:<base_name>"` from any node.
-        self.index_image(base_name, &pool, &manifest_name).await?;
-        info!(
-            export = %name,
-            sequence,
-            base = %base_name,
-            "promoted snapshot to base manifest"
-        );
-        Ok(true)
     }
 
     /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
     async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
+        use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
         let entry = ImageEntry {
             name: name.to_string(),
             pool: pool.to_string(),
             manifest: manifest.to_string(),
         };
-        let saved = self.save_image_entry(&entry).await.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"));
+        // The entry never changes kind and a base entry is never replaced (`promote_plan::index_plan`): a base promoted or blessed under a name a tag's
+        // entry holds is refused, not written over it.
+        let kind_of = |m: &str| if m.starts_with("bases/") { Kind::Base } else { Kind::Tag };
+        let existing = self.load_image_entry(name).await?;
+        let (ek, same) = match &existing {
+            None => (None, false),
+            Some(e) => (Some(kind_of(&e.manifest)), e.pool == pool && e.manifest == manifest),
+        };
+        let saved = match index_plan(kind_of(manifest), same, ek) {
+            IxPlan::Same => Ok(()),
+            IxPlan::Refuse => Err(RouterError::BaseConflict(name.to_string())),
+            IxPlan::Create => {
+                let json = serde_json::to_vec(&entry)?;
+                crate::block::content_store::put_json_create(self.object_store.as_ref(), &self.index_image_path(name), json).await.map_err(RouterError::from)
+            }
+            IxPlan::Replace => self.save_image_entry(&entry).await,
+        };
+        let saved = saved.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"));
         if cfg!(feature = "mut_oci9_today") {
             // Today (`router.rs:2640`): the failure is only logged and the base is published.
             return Ok(());
         }
         saved
+    }
+
+    /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
+    pub fn unindexed_bases(&self) -> u64 {
+        self.unindexed_bases.load(Ordering::Relaxed)
     }
 
     /// Check if a manifest exists in S3 (HEAD request, no data transfer).

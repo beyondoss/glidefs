@@ -89,6 +89,7 @@ mut_dv4_today	claimed	kernels	GATES-1
 mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
+mut_existing_base_indexed_unchecked	y	kernels	-
 mut_expired_cut_writes	y	glidefs:test_an_expired_owned_cut_writes_nothing	-
 mut_export_leaves_before_the_final_sync	y	kernels	-
 mut_f10_today	-	glidefs:test_replay_fails_on_an_io_error_instead_of_dropping_the_rest	-
@@ -135,6 +136,7 @@ mut_h_partial_revival_ok	-	kernels	-
 mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
+mut_index_refusal_keeps_base	y	kernels	-
 mut_index_skips_listed	claimed	kernels	GATES-1
 mut_keep_omits_clock_skew	y	kernels	-
 mut_legacy_retries_any_error	y	kernels	-
@@ -161,11 +163,15 @@ mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	kernels	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
+mut_promote_indexes_before_recheck	y	kernels	-
 mut_promote_no_recheck	y	kernels	-
+mut_promote_nonce_random	y	kernels	-
+mut_promote_rollback_ignores_etag	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_tag_fork_skips_recheck	y	kernels	-
+mut_tag_replaces_base_entry	y	kernels	-
 mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-

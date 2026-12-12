@@ -537,6 +537,14 @@ mut_absent_head_refuses_fork = []
 mut_cut_reports_without_recheck = []
 mut_cut_recheck_on_ver = []
 
+# promote_plan (K5): `kernels/tests/promote_plan.rs` and Verus red under each.
+mut_promote_indexes_before_recheck = []
+mut_promote_rollback_ignores_etag = []
+mut_existing_base_indexed_unchecked = []
+mut_index_refusal_keeps_base = []
+mut_tag_replaces_base_entry = []
+mut_promote_nonce_random = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

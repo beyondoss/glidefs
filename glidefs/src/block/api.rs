@@ -1684,6 +1684,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
+                let _ = writeln!(output, "# HELP glidefs_unindexed_bases_total Bases a refused promote left unindexed: unreachable by any fork, still a GC root");
+                let _ = writeln!(output, "# TYPE glidefs_unindexed_bases_total counter");
+                let _ = writeln!(output, "glidefs_unindexed_bases_total {}", router.unindexed_bases());
                 let _ = writeln!(output, "# HELP glidefs_owed_cleanups Cleanups of failed creates and purges the store would not take after its retries: each is replayed until it lands (alert: > 0 for 15m)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_cleanups gauge");
                 let _ = writeln!(output, "glidefs_owed_cleanups {}", router.owed_cleanups());
