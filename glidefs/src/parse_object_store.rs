@@ -435,7 +435,7 @@ impl S3Delete {
         if status != 200 {
             return Err(format!("UploadPart returned {status}"));
         }
-        let etag = headers.get(http::header::ETAG).and_then(|v| v.to_str().ok()).ok_or("UploadPart answered no ETag")?.to_string();
+        let etag = headers.get(http::header::ETAG).ok_or("UploadPart answered no ETag")?.to_str().map_err(|_| "UploadPart answered an ETag that is not text")?.to_string();
         let complete = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
         // Mutation: the completion is unconditional, as the packs' is today.
         let cond: &[(&'static str, &str)] = if cfg!(feature = "mut_multipart_probe_unconditional") { &[] } else { &[("if-none-match", "*")] };

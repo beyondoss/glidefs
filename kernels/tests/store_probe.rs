@@ -121,3 +121,62 @@ fn a_store_that_answers_wrongly_is_unsupported() {
         assert_eq!(probe_step(s, r, false, false), Step::Unsupported, "{s:?} {r:?}");
     }
 }
+
+use glidefs_kernels::attempts::{bound, Next, Site};
+use glidefs_kernels::store_probe::{after_rejection, reads_back, reread_verdict, Scratch};
+
+/// A matching update whose first attempt landed and whose re-send was rejected (red under `mut_probe_landed_match_rejected`).
+#[test]
+fn a_landed_matching_update_passes() {
+    assert_eq!(probe_step(ProbeState::NeedMatch, after_rejection(ProbeState::NeedMatch, Scratch::Updated), false, false), Step::Pass);
+}
+
+/// A store that applies a create-only or stale write and answers 412 is unsupported (red under `mut_probe_applied_write_rejected`).
+#[test]
+fn a_store_that_applies_a_rejected_write_is_unsupported() {
+    for s in [ProbeState::NeedCreate, ProbeState::NeedStale] {
+        assert_eq!(probe_step(s, after_rejection(s, Scratch::ShouldFail), false, false), Step::Unsupported, "{s:?}");
+        assert_eq!(probe_step(s, after_rejection(s, Scratch::Initial), false, false), Step::Continue(if s == ProbeState::NeedCreate { ProbeState::NeedStale } else { ProbeState::NeedMatch }));
+    }
+}
+
+/// A rejection over unchanged or other bytes stays a rejection at the match step (red under `mut_probe_foreign_match_accepted`).
+#[test]
+fn a_foreign_key_after_a_rejection_is_not_accepted() {
+    for k in [Scratch::Initial, Scratch::ShouldFail, Scratch::Foreign] {
+        assert_eq!(probe_step(ProbeState::NeedMatch, after_rejection(ProbeState::NeedMatch, k), false, false), Step::Unsupported, "{k:?}");
+    }
+}
+
+/// A key refused for good is refused at once (red under `mut_probe_unreadable_retries`); a key that is gone or failed once is retried.
+#[test]
+fn an_unreadable_scratch_key_refuses_at_once() {
+    for s in STATES.into_iter().filter(|s| reads_back(*s)) {
+        assert_eq!(probe_step(s, after_rejection(s, Scratch::Unreadable), false, false), Step::Unverifiable, "{s:?}");
+        assert_eq!(probe_step(s, after_rejection(s, Scratch::Gone), false, false), Step::Retry);
+        assert_eq!(probe_step(s, after_rejection(s, Scratch::Transient), false, false), Step::Retry);
+    }
+}
+
+/// A read that fails every time is read `bound` times, then given up on (red under `mut_probe_reread_unbounded`).
+#[test]
+fn a_failing_reread_gives_up() {
+    let b = bound(Site::ProbeReread);
+    for failed in 1..b {
+        assert_eq!(reread_verdict(failed), Next::Again, "{failed}");
+    }
+    assert_eq!(reread_verdict(b), Next::GiveUp);
+    assert_eq!(reread_verdict(b + 5), Next::GiveUp);
+}
+
+/// A rejected conditional DELETE or multipart completion reads nothing back: the key it leaves (gone after the matching delete, or another key)
+/// is never read as a retry (`thm_a_rejected_delete_or_completion_needs_no_readback`).
+#[test]
+fn a_rejected_delete_or_completion_is_believed() {
+    for s in [ProbeState::NeedDeleteStale, ProbeState::NeedDeleteMatch, ProbeState::NeedMpCreate, ProbeState::NeedMpDuplicate] {
+        assert!(!reads_back(s), "{s:?}");
+        for k in [Scratch::Initial, Scratch::ShouldFail, Scratch::Updated, Scratch::Foreign, Scratch::Gone, Scratch::Transient, Scratch::Unreadable] {
+            assert_eq!(after_rejection(s, k), Reply::Rejected, "{s:?} {k:?}");
+        }
+    }
+}

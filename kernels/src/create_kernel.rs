@@ -21,7 +21,15 @@
 //! [`thm_a_rollback_deletes_only_its_own_incarnation`]. Liveness partners: [`lemma_a_snapshot_create_goes_live`] (a source that still names reaches `GoLive`),
 //! [`lemma_a_creating_head_is_completed_or_rolled_back`] (with the fresh read, never `NeedSource`), [`lemma_a_refused_child_is_deleted`].
 //!
-//! Mutations (Verus red and `kernels/tests/create_kernel.rs` red): `mut_child_live_before_recheck`, `mut_rollback_ignores_inc`, `mut_attach_serves_creating`, `mut_create_retry_adopts_other`.
+//! [`lemma_a_an_existing_head_is_adopted_and_decided`] is the liveness partner of the `Put::Exists` branch (`Adopt`): the put is not retried and the head found
+//! is decided.
+//!
+//! Typestate: [`step`] `requires inv(req, ph)`: a phase that carries a witness is legal only with the witness the request needs (a `Created` phase of a
+//! snapshot with a `NotNeeded` witness is not a state of any attempt). Every phase [`step`] returns satisfies
+//! it ([`thm_a_child_is_live_only_after_its_recheck`]), so a caller that starts at `Ph::Start` and feeds back the phase it was given is always legal.
+//!
+//! Mutations (Verus red and `kernels/tests/create_kernel.rs` red): `mut_child_live_before_recheck`, `mut_rollback_ignores_inc`, `mut_attach_serves_creating`,
+//! `mut_exists_retries_put` (liveness: a head at the name is adopted, not put again), `mut_create_retry_adopts_other`.
 
 #[cfg(verus_only)]
 use crate::copy_verdict::copy_spec;
@@ -148,7 +156,7 @@ pub open spec fn step_spec(req: Req, ph: Ph, ev: Ev) -> (Ph, Act) {
         } else {
             (Ph::Created { w: Witness::NotNeeded }, Act::GoLive)
         },
-        (Ph::Start, Ev::Put(Put::Exists)) => (Ph::Start, Act::Adopt),
+        (Ph::Start, Ev::Put(Put::Exists)) => if cfg!(feature = "mut_exists_retries_put") { (Ph::Start, Act::PutCreate) } else { (Ph::Start, Act::Adopt) },
         (Ph::Created { w }, Ev::Recheck(r)) => if !needs_recheck(req) {
             (ph, Act::Stay)
         } else {
@@ -164,6 +172,8 @@ pub open spec fn step_spec(req: Req, ph: Ph, ev: Ev) -> (Ph, Act) {
 }
 
 pub fn step(req: Req, ph: Ph, ev: Ev) -> (r: (Ph, Act))
+    requires
+        inv(req, ph),
     ensures
         r == step_spec(req, ph, ev),
 {
@@ -184,7 +194,7 @@ pub fn step(req: Req, ph: Ph, ev: Ev) -> (r: (Ph, Act))
         } else {
             (Ph::Created { w: Witness::NotNeeded }, Act::GoLive)
         },
-        (Ph::Start, Ev::Put(Put::Exists)) => (Ph::Start, Act::Adopt),
+        (Ph::Start, Ev::Put(Put::Exists)) => if cfg!(feature = "mut_exists_retries_put") { (Ph::Start, Act::PutCreate) } else { (Ph::Start, Act::Adopt) },
         (Ph::Created { w }, Ev::Recheck(r)) => if !need {
             (ph, Act::Stay)
         } else {
@@ -397,6 +407,19 @@ pub proof fn lemma_a_snapshot_create_goes_live(r: SourceRead, r2: SourceRead)
         step_spec(Req::Snapshot, Ph::Start, Ev::First(r)).1 == Act::PutCreate,
         step_spec(Req::Snapshot, Ph::Start, Ev::Put(Put::Created)).1 == Act::ReadRecheck,
         step_spec(Req::Snapshot, step_spec(Req::Snapshot, Ph::Start, Ev::Put(Put::Created)).0, Ev::Recheck(r2)).1 == Act::GoLive,
+{
+}
+
+/// A create whose put found a head at the name (`Put::Exists`) takes no further put: the machine answers `Adopt` and leaves the phase at `Start`, and the
+/// head it adopts is decided by `creating_on_attach` with the fresh read, never left undecided: Live is served, Purging is `Gone`, a Creating head is
+/// completed or rolled back (never `NeedSource` once the read is in hand, never served). So the `Exists` branch ends: one read of the head, one decision.
+pub proof fn lemma_a_an_existing_head_is_adopted_and_decided(req: Req, head: HeadView, r: SourceRead)
+    ensures
+        step_spec(req, Ph::Start, Ev::Put(Put::Exists)) == (Ph::Start, Act::Adopt),
+        !(attach_spec(head, Some(r)) is NeedSource),
+        head.life == HLife::Creating ==> (attach_spec(head, Some(r)) is Complete || attach_spec(head, Some(r)) is Rollback),
+        head.life == HLife::Live ==> attach_spec(head, Some(r)) == Attach::Serve,
+        head.life == HLife::Purging ==> attach_spec(head, Some(r)) == Attach::Gone,
 {
 }
 

@@ -4,18 +4,14 @@
 bound	glidefs/src/block/content_store.rs	stream_chunk_pack	limit_const	1	gap	GAPS:A14	known: 12-11 audit A14 (GAPS.md)
 bound	glidefs/src/block/live_count.rs	stored_bytes_exact	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..ENSURE_ROUNDS {
 bound	glidefs/src/block/ublk/numa.rs	numa_node_for_path	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..4 {
-bound	glidefs/src/cli/gc.rs	acquire_lease	for_bound	1	gap	GAPS:B7	known: 12-11 audit B7 (GAPS.md)
 bound	glidefs/src/cli/server.rs	serve_with_router_inner	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..REGISTER_CONCURRENCY {
 bound	glidefs/src/handoff/fault.rs	pause#1	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..1200 {
 bound	glidefs/src/oci/boot_set.rs	resolve_real	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..40 {
 bound	glidefs/src/oci/sandbox/cgroup.rs	drop	for_bound	1	ok	-	visible: metric the 50 x 20ms wait for the cgroup to empty ends in fail_cgroup("remove"): a cgroup that stayed is counted and logged as leaked
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..2 {
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd_async	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..2 {
-effect	glidefs/src/block/content_store.rs	clear_own_claim	store_delete	1	gap	GFSB-2	deletes the key ending in the pass's own token only when the claim's body (read first) names that owner (claim_removable(owner, token)); no other pass writes or deletes that key; NotFound is done, any other error (a read or delete failure, or a body that is not this pass's) is returned and reconcile_chunk_packs counts it (claims_undeleted) and logs at error; the claim then stays
 effect	glidefs/src/block/content_store.rs	delete_all_snapshots	store_delete	5	gap	GFSB-2	every key passes purge_gate (a purge deletes no pack) and the purge_tally/purge_verdict kernels fold every list, delete and refusal: only an all-clear tally is Ok, else PurgeIncomplete is returned and the retry runs it again
-effect	glidefs/src/block/content_store.rs	delete_chunk_pack	store_delete	1	gap	GFSB-2	its only production caller is reconcile_chunk_packs, after gc_liveness::delete_decision == Delete (own claim stands, no marker blocks, a second full scan names nothing); NotFound is done, any other error is returned and the pack is left for the next pass
 effect	glidefs/src/block/content_store.rs	delete_manifest	store_delete	1	gap	GAPS:A1	known: 12-11 audit A1 (GAPS.md)
-effect	glidefs/src/block/content_store.rs	delete_marker	store_delete	1	gap	GFSB-2	its only caller deletes the keys markers_block returned as reclaimable (marker_reclaimable: holder superseded or volume gone, so it can never publish); NotFound is done, any other error is counted (markers_undeleted) and warned, the marker stays and keeps the pack for a later pass
 effect	glidefs/src/block/content_store.rs	delete_snapshot	store_delete	2	gap	GFSB-2	the manifest goes first, then the owner markers snapshot_owner::markers_to_delete names for that sequence (mut_delete_keeps_markers, mut_delete_one_owner); a crash between them leaves a marker the owner still lists and a retry clears; NotFound is done, any other error is returned to the router
 effect	glidefs/src/block/content_store.rs	gc_closed_owners	store_delete	1	gap	GFSB-2	closed_marker_removable(age, bound) decides each key; the only caller (WriteCache::close_owner) holds the flush lock across put_owner_closed and this sweep, so a re-close cannot land between the listing and the delete; NotFound is done, any other error is returned to close_owner
 effect	glidefs/src/block/content_store.rs	put_boot_set	store_put	1	gap	GAPS:A8	known: 12-11 audit A8 (GAPS.md)
@@ -40,7 +36,6 @@ effect	glidefs/src/block/router.rs	readiness_check	fs_remove	1	ok	-	removes the 
 effect	glidefs/src/block/router.rs	readiness_check	fs_write	1	gap	UNREVIEWED	found by the gate, not yet read: tokio::fs::write(&probe, b"ok").await.is_ok()
 effect	glidefs/src/block/router.rs	remove_export	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: purge_result = self.purge_s3_state(name, pool, cs).await;
 effect	glidefs/src/block/router.rs	remove_file_if_exists	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::remove_file(path)
-effect	glidefs/src/block/router.rs	run_bless_oci_task	store_delete	1	gap	GAPS:A9	known: 12-11 audit A9 (GAPS.md)
 effect	glidefs/src/block/server.rs	start	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(path);
 effect	glidefs/src/block/ublk/teardown.rs	step	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.ops.delete(self.dev_id) {
 effect	glidefs/src/block/wal.rs	upgrade_to_v2_locked	fs_rename	1	gap	GAPS:A19	known: 12-11 audit A19 (GAPS.md)
@@ -49,7 +44,6 @@ effect	glidefs/src/block/write_cache/flush.rs	rotate_data_file_inner	fs_rename	2
 effect	glidefs/src/block/write_cache/inner.rs	finish_copy_back	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: match std::fs::remove_file(flushing_path) {
 effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_remove	1	gap	GAPS:A18	known: 12-11 audit A18 (GAPS.md)
 effect	glidefs/src/block/write_cache/inner.rs	save_block_states	fs_rename	1	gap	GAPS:A18	known: 12-11 audit A18 (GAPS.md)
-effect	glidefs/src/cli/bless.rs	drop_scratch_manifest	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = content_store.delete_manifest(db_path, device_name).aw
 effect	glidefs/src/cli/gc.rs	abandon_bless_markers	store_delete	3	gap	GFSB-1	operator-run after asserting no bless or collector runs; deletes only keys listed under this base's marker and claim prefixes (and the base's own .mk); a delete error is returned with ? and the rerun is idempotent (list then delete)
 effect	glidefs/src/cli/gc.rs	delete_index_entry	store_delete	1	gap	GFSB-1	S3 DeleteObject with If-Match on the etag the sweep read (S3Delete::delete_if_match): a replaced entry is a 412 and is left; a store with no conditional DELETE returns Err and the entry is left; the HEAD-then-delete path is cfg(test) on an in-memory store with no concurrent writer
 effect	glidefs/src/cli/gc.rs	delete_layer_subtree	store_delete	1	gap	GFSB-1	called only after gc_liveness::delete_decision == Delete (own claim, no pending marker, descriptors read again); NotFound is a delete already done, any other error is returned and aborts the pass, and the rerun lists what is left (idempotent)
@@ -149,7 +143,7 @@ failloud	glidefs/src/block/write_cache/read.rs	prefetch_data_blocks	log_only	1	o
 failloud	glidefs/src/block/write_trace.rs	finish	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.flush()
 failloud	glidefs/src/block/write_trace.rs	record	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = w.write_all(&buf)
 failloud	glidefs/src/cli/gc.rs	parse_marker_token	ok_discard	1	ok	-	pure conversion or best-effort hint read (no store/fs mutation); an unreadable value takes the documented default
-failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	4	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
+failloud	glidefs/src/cli/gc.rs	reconcile_chunk_packs	log_only	3	ok	-	visible: metric GcStats.claims_failed/markers_unreadable, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	reconcile_oci_blobs	log_only	1	ok	-	visible: metric GcStats.claims_failed, counted and printed in the gc report
 failloud	glidefs/src/cli/gc.rs	settle_lease	log_only	1	ok	-	visible: error log plus metric GcStats.leases_unreaped (printed in the gc report); the lone lease stays and the next pass retries
 failloud	glidefs/src/cli/gc.rs	snapshot_manifest_state	log_only	1	ok	-	visible: metric GcStats.index_unreadable, the sweep counts every entry this returns Unknown for (warned with the key); Unknown is never swept
@@ -193,7 +187,6 @@ failloud	glidefs/src/block/ublk/device_map.rs	remove_stray_tmps	let_discard	1	ga
 failloud	glidefs/src/block/ublk/device_map.rs	write_file	let_discard	1	ok	-	visible: error the write error that caused the cleanup is returned (inspect_err); a temp file that could not be removed is a stray `<map>.<pid>.<n>.tmp` swept at the next start (remove_stray_tmps)
 failloud	glidefs/src/block/ublk/device_map.rs	write_loop	is_ok_bool	1	ok	-	visible: metric glidefs_ublk_device_map_write_failures_total counts every failed write (note_failure) and give-up logs ERROR; res.is_ok() only feeds written_after
 effect	glidefs/src/block/pack_index_cache.rs	open_with_sizes	fs_remove	1	gap	UNREVIEWED	retires the legacy foyer_pack_index_v2 dir at open: NotFound is fine, any other error is returned; no kernel, no lock; not yet reviewed
-effect	glidefs/src/cli/gc.rs	reconcile_chunk_packs	store_delete	2	gap	GFSB-1	the dead-marker delete is the marker_reclaimable kernel's verdict, a failure is counted (markers_undeleted); the pack delete runs only on gc_liveness::delete_decision == Delete after own claim (claim_pack), marker listing and a second scan; a failure leaves the pack for the next pass
 failloud	glidefs/src/block/api.rs	unwind_unsaved	log_only	1	ok	-	visible: metric glidefs_unsaved_unwind_failures_total; logged at error, the intent stays and the sweep finishes the unwind (glidefs_unsaved_unwind_pending)
 failloud	glidefs/src/block/content_store.rs	put_claim	log_only	2	ok	-	visible: error the unreadable body is logged at error and is a ClaimPut::StandingUnread, which claim_fate refuses: the caller counts claims_failed and token_collisions and logs at error, and the claim is left
 

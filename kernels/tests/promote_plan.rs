@@ -14,14 +14,14 @@ fn tombed() -> SourceRead {
 
 /// Walk the plan to the recheck and return the phase after the base PUT.
 fn based() -> Ph {
-    let (ph, act) = step(Ph::Start, Ev::Put(PutOut::Landed));
+    let (ph, act) = step(start(), Ev::Put(PutOut::Landed));
     assert_eq!(act, Act::ReadSource);
     ph
 }
 
 #[test]
 fn a_promote_of_a_live_source_is_indexed() {
-    assert_eq!(step(Ph::Start, Ev::Source(live())), (Ph::Start, Act::PutBase));
+    assert_eq!(step(start(), Ev::Source(live())), (start(), Act::PutBase));
     let (ph, act) = step(based(), Ev::Recheck(live()));
     assert_eq!(act, Act::IndexCas);
     assert_eq!(step(ph, Ev::Ix(IxOut::Created)), (Ph::Finished, Act::Done(Outcome::Promoted)));
@@ -34,7 +34,7 @@ fn a_promote_of_a_live_source_is_indexed() {
 /// `mut_promote_indexes_before_recheck`: the index is not written before the recheck committed.
 #[test]
 fn a_base_is_not_indexed_before_its_recheck() {
-    assert_ne!(step(Ph::Start, Ev::Put(PutOut::Landed)).1, Act::IndexCas);
+    assert_ne!(step(start(), Ev::Put(PutOut::Landed)).1, Act::IndexCas);
     // An index outcome before the recheck takes nothing.
     assert_eq!(step(based(), Ev::Ix(IxOut::Created)).1, Act::Stay);
     // A refused recheck deletes the base this attempt wrote and reports the source.
@@ -56,14 +56,14 @@ fn a_rollback_deletes_only_at_the_etag_of_its_own_put() {
 #[test]
 fn an_unindexed_base_found_is_rechecked_before_it_is_indexed() {
     let ours = Found { same_manifest: true, nonce: Nonce::Ours, idx: Idx::Absent };
-    let (ph, act) = step(Ph::Start, Ev::Read(Some(ours)));
+    let (ph, act) = step(start(), Ev::Read(Some(ours)));
     assert_eq!(act, Act::ReadSource);
     assert_eq!(step(ph, Ev::Recheck(live())).1, Act::IndexCas);
     let held = Found { idx: Idx::Other, ..ours };
-    assert_eq!(step(Ph::Start, Ev::Read(Some(held))).1, Act::ReadSource);
-    assert_eq!(step(Ph::Start, Ev::Read(Some(Found { nonce: Nonce::Foreign, ..ours }))).1, Act::Done(Outcome::Held));
-    assert_eq!(step(Ph::Start, Ev::Read(Some(Found { idx: Idx::Base, ..ours }))).1, Act::Done(Outcome::AlreadyThere));
-    assert_eq!(step(Ph::Start, Ev::Read(Some(Found { same_manifest: false, ..ours }))).1, Act::Done(Outcome::Conflict));
+    assert_eq!(step(start(), Ev::Read(Some(held))).1, Act::ReadSource);
+    assert_eq!(step(start(), Ev::Read(Some(Found { nonce: Nonce::Foreign, ..ours }))).1, Act::Done(Outcome::Held));
+    assert_eq!(step(start(), Ev::Read(Some(Found { idx: Idx::Base, ..ours }))).1, Act::Done(Outcome::AlreadyThere));
+    assert_eq!(step(start(), Ev::Read(Some(Found { same_manifest: false, ..ours }))).1, Act::Done(Outcome::Conflict));
 }
 
 /// `mut_index_refusal_keeps_base`: an index entry held by another kind refuses and removes the base this attempt wrote.
@@ -100,4 +100,46 @@ fn a_retry_with_the_same_request_id_has_the_same_nonce() {
     // No stable request id: a fresh nonce per attempt.
     assert_eq!(pick_nonce(None, 0xabc, 111), 111);
     assert_eq!(owner_of(111, 222), Nonce::Foreign);
+}
+
+/// `mut_promote_retries_forever` (liveness, `thm_a_every_retry_spends_a_try`): each of the four retry loops ends with `Done(Exhausted)` after `TRIES` rounds.
+#[test]
+fn every_retry_loop_gives_up_after_its_tries() {
+    // put -> (refused | ambiguous) -> read -> absent -> put ...
+    for first in [PutOut::Refused, PutOut::Ambiguous] {
+        let (mut ph, mut act) = step(start(), Ev::Put(first));
+        let mut rounds = 0;
+        while !matches!(act, Act::Done(_)) {
+            assert!(rounds <= 2 * TRIES as usize + 2, "the put/read loop never gave up");
+            (ph, act) = match act {
+                Act::ReadBase => step(ph, Ev::Read(None)),
+                Act::PutBase => step(ph, Ev::Put(first)),
+                other => panic!("{other:?}"),
+            };
+            rounds += 1;
+        }
+        assert_eq!(act, Act::Done(Outcome::Exhausted));
+        assert_eq!(ph, Ph::Finished);
+    }
+    // index write -> ambiguous -> read -> absent -> index write ...
+    let (committed, _) = step(based(), Ev::Recheck(live()));
+    for first in [Ev::Ix(IxOut::Ambiguous), Ev::Ix(IxOut::Held(Idx::Absent)), Ev::IxRead(Idx::Absent)] {
+        let (mut ph, mut act) = step(committed, first);
+        let mut rounds = 0;
+        while !matches!(act, Act::Done(_)) {
+            assert!(rounds <= 2 * TRIES as usize + 2, "the index loop never gave up");
+            (ph, act) = match act {
+                Act::ReadIndex => step(ph, Ev::IxRead(Idx::Absent)),
+                Act::IndexCas => step(ph, Ev::Ix(IxOut::Ambiguous)),
+                other => panic!("{other:?}"),
+            };
+            rounds += 1;
+        }
+        assert_eq!(act, Act::Done(Outcome::Exhausted));
+        assert_eq!(ph, Ph::Finished);
+    }
+    // One ambiguous answer does not end the attempt: a landed PUT after it goes on to the recheck.
+    let (ph, act) = step(start(), Ev::Put(PutOut::Ambiguous));
+    assert_eq!(act, Act::ReadBase);
+    assert_eq!(step(ph, Ev::Put(PutOut::Landed)).1, Act::ReadSource);
 }

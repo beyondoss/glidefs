@@ -96,4 +96,20 @@ fn a_retry_adopts_only_a_head_with_its_own_definition() {
     assert_eq!(retry_of(HLife::Live, false), Retry::Other, "another writer's volume is refused");
     assert_eq!(retry_of(HLife::Creating, false), Retry::Other);
     assert_eq!(retry_of(HLife::Purging, true), Retry::Other, "a head being purged is not adopted");
+/// `mut_exists_retries_put` (liveness, `lemma_a_an_existing_head_is_adopted_and_decided`): a put that found a head at the name adopts it, and the head found is
+/// decided: never put again, never left for want of a decision.
+#[test]
+fn a_head_at_the_name_is_adopted_and_decided() {
+    for req in [Req::Blank, Req::Base, Req::Snapshot, Req::Tag] {
+        assert_eq!(step(req, Ph::Start, Ev::Put(Put::Exists)), (Ph::Start, Act::Adopt));
+        for life in [HLife::Creating, HLife::Live, HLife::Purging] {
+            let a = creating_on_attach(HeadView { inc: INC, life, req }, Some(live()));
+            assert_ne!(a, Attach::NeedSource);
+            match life {
+                HLife::Creating => assert!(matches!(a, Attach::Complete | Attach::Rollback(_))),
+                HLife::Live => assert_eq!(a, Attach::Serve),
+                HLife::Purging => assert_eq!(a, Attach::Gone),
+            }
+        }
+    }
 }
