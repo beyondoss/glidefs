@@ -49,6 +49,9 @@ pub enum Site {
     PackReupload,
     /// `ContentStore::upload_pack`'s single PUT: a create-only PUT answered `AlreadyExists` and the HEAD found the key absent (`pack_put`); then an error.
     PackCreate,
+    /// `ExportRouter::promote_snapshot_to_base`: a create-only PUT of the base, or the index entry's create-only write, was refused or answered ambiguously and
+    /// the re-read sent the plan round again (`promote_plan` `PutBase` -> `ReadBase` -> `PutBase`, `IndexCas` -> `ReadIndex` -> `IndexCas`); then an error.
+    PromoteRound,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -64,6 +67,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::ClaimRelease => 3,
         Site::PackReupload => 3,
         Site::PackCreate => 3,
+        Site::PromoteRound => 4,
     }
 }
 
@@ -85,6 +89,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::ClaimRelease => 3,
         Site::PackReupload => 3,
         Site::PackCreate => 3,
+        Site::PromoteRound => 4,
     }
 }
 
