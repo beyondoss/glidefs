@@ -8464,6 +8464,28 @@ mod tests {
         assert!(moved < published, "the epoch moved after the head: {:?}", store.puts());
     }
 
+    /// Pins why the owed bump may live in memory (gc_hop `lemma_a_root_the_epoch_never_covered_is_owed`): a cut lands its snapshot only after
+    /// its flush committed the head under the same lock, so at the landing (and at any crash before the bump) the STORED head names every
+    /// pack the snapshot names. Nothing but a head publish (which `fence_before_publish` gates on the owed bump) can drop one, so a snapshot
+    /// the epoch never covered cannot lose a pack to a stale pass or a fork before the reopened writer's first publish.
+    #[tokio::test]
+    async fn a_landed_snapshots_packs_are_all_named_by_the_stored_head() {
+        let temp = TempDir::new().unwrap();
+        let (router, _store) = copy_setup(&temp).await;
+        router.get_handler("src").await.unwrap().write(4096, &[0xBB; 4096], false).await.unwrap();
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        let cs = Arc::clone(&router.exports.get("src").unwrap().content_store);
+        let head = cs.heads().unwrap().read("src").await.unwrap().expect("the head stands");
+        let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&head.body.manifest).unwrap();
+        let snapshot = cs.get_snapshot_object("src", snap.sequence).await.unwrap().expect("the snapshot landed");
+        let named: Vec<_> = stored.all_pack_ids().iter().map(|p| format!("{p:?}")).collect();
+        let cut = snapshot.get().all_pack_ids();
+        assert!(!cut.is_empty());
+        for p in cut {
+            assert!(named.contains(&format!("{p:?}")), "snapshot names {p:?}, which the stored head does not");
+        }
+    }
+
     /// A tag of the live manifest whose epoch cannot move is taken back: the call fails and no tag is left for a fork to name.
     #[tokio::test]
     async fn a_live_tag_whose_epoch_cannot_move_is_taken_back() {
