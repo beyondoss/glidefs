@@ -136,9 +136,11 @@ enum Op {
     Resize,
     /// Delete of a snapshot (its object, then its index entry).
     DeleteSnapshot,
+    /// W4 purge: the snapshots, the head's claim (`Purging`, token MAX) and its conditional delete, then the definition. A redelivered purge finishes it.
+    Purge,
 }
 
-pub const OPS: [Op; 9] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::ForkOfBase, Op::DeleteSnapshot, Op::Attach, Op::FlushCommit, Op::Resize];
+pub const OPS: [Op; 10] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::ForkOfBase, Op::DeleteSnapshot, Op::Attach, Op::FlushCommit, Op::Resize, Op::Purge];
 
 struct Fixture {
     snap: u64,
@@ -192,11 +194,33 @@ async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
             a.drain_export(VOL).await.map_err(|e| format!("first flush: {e}"))
         }
         Op::Resize => a.resize_export(VOL, 0.02).await.map_err(|e| format!("first resize: {e}")),
+        Op::Purge => {
+            let i = a.get_export_info(VOL).await.ok_or("the volume is not attached")?;
+            a.purge_export(VOL, i.generation, i.lease_revision).await.map_err(|e| format!("first purge: {e}"))
+        }
     }
+}
+
+/// A purge's recovery has no volume to attach first: the head is `Live`, claimed or gone, and a redelivered purge (the same incarnation, the
+/// token the first run held) must end it. Whatever prefix the crash left, the head and the definition end absent and the name is creatable again.
+async fn recover_purge(b: &ExportRouter, store: &Arc<dyn ObjectStore>) -> Check {
+    let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+    let live = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.is_some();
+    if live {
+        // The purge is redelivered at the token the first run held ((1, 0): the volume's create).
+        b.purge_export(VOL, 1, 0).await.map_err(|e| format!("retry purge: {e}"))?;
+    }
+    ensure(cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.is_none(), || "the head stands after the purge".into())?;
+    b.create_export(export(VOL, None), false, None, None).await.map_err(|e| format!("create after the purge: {e}"))?;
+    let got = reads(b, VOL).await?;
+    ensure(got.iter().all(|x| *x == 0), || "a volume created over a purged name reads the purged bytes".into())
 }
 
 /// What a node that finds the store at prefix k must see, and the retry. `k == n` is the finished operation.
 async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fixture, k: usize, n: usize) -> Check {
+    if matches!(op, Op::Purge) {
+        return recover_purge(b, store).await;
+    }
     b.create_export(export(VOL, None), false, None, None).await.map_err(|e| format!("attach: {e}"))?;
     let before = reads(b, VOL).await?;
     ensure(before.iter().all(|x| *x == OLD) || before.iter().all(|x| *x == NEW), || "the volume reads torn bytes after the crash".into())?;
@@ -277,6 +301,7 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
             ensure(vm.size == (0.02 * 1_073_741_824.0) as u64, || format!("the head's manifest is {} bytes after the retried resize", vm.size))?;
             b.resize_export(VOL, 0.02).await.map_err(|e| format!("second retry resize: {e}"))
         }
+        Op::Purge => unreachable!("handled above"),
         Op::DeleteSnapshot => {
             b.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("retry delete: {e}"))?;
             let left = b.list_export_snapshots(VOL).await.map_err(|e| e.to_string())?;
@@ -331,10 +356,11 @@ replays! {
     attach_replays_at_every_prefix: Op::Attach,
     flush_commit_replays_at_every_prefix: Op::FlushCommit,
     resize_replays_at_every_prefix: Op::Resize,
+    purge_replays_at_every_prefix: Op::Purge,
 }
 
 /// The table covers every op: adding an `Op` without a replay is a compile error in `drive`/`recover`; this keeps the count honest.
 #[test]
 fn every_wired_op_has_a_replay() {
-    assert_eq!(OPS.len(), 9);
+    assert_eq!(OPS.len(), 10);
 }

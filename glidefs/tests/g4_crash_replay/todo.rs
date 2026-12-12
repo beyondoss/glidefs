@@ -17,7 +17,7 @@ fn todo_w4_cut_recheck() {
 }
 #[test]
 fn todo_w4_purge() {
-    todo("W4", "purge_plan with the incarnation tomb", "fast DELETE-if ambiguous; after claim before inc-tomb PUT; inc-tomb PUT ambiguous; after head delete; redelivered with an old inc");
+    todo("W4", "purge_plan with the incarnation tomb (the claim, the head delete and the redelivery are replayed by `purge_replays_at_every_prefix`)", "after claim before inc-tomb PUT; inc-tomb PUT ambiguous; redelivered with an old inc");
 }
 #[test]
 fn todo_w5_gc_pass() {
