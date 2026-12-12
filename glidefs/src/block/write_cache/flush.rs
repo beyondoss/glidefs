@@ -589,24 +589,47 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        match self.commit_head(content_store, volume_manifest).await {
+        match self.commit_head(content_store, volume_manifest, false).await {
             Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
-            other => other,
+            other => other.map(|_| ()),
         }
     }
 
+    /// The cut's final commit (`W-cut`, DESIGN-v5.1 s7.1): a commit of the live manifest that sets `cut_hw`, made even when no block is dirty
+    /// (CE-11). Returns its slot, the `published` the head holds after it; that slot, and nothing else, names the cut
+    /// (`head_kernel::cut_slot`). Callers hold `flush_lock`.
+    async fn commit_cut(
+        &self,
+        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+    ) -> Result<u64, CacheError> {
+        // Mutant `mut_hop_snapshot_before_head`: the cut commits nothing here; it names the slot its late commit will take.
+        if cfg!(feature = "mut_hop_snapshot_before_head") {
+            return Ok(self.inner.pack_slot.lock().as_ref().map_or(0, |s| s.published) + 1);
+        }
+        match self.commit_head(content_store, volume_manifest, true).await {
+            Ok(Some(done)) => Ok(done.published),
+            Ok(None) => Err(CacheError::NoHead),
+            Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `Ok(None)`: nothing was committed (a cache that holds no head and writes a base image).
     async fn commit_head(
         &self,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-    ) -> Result<(), CacheError> {
+        cut: bool,
+    ) -> Result<Option<crate::head::Committed>, CacheError> {
         let Some(handle) = self.head_handle() else {
             // A cache that writes a base image (bless, OCI import) holds no head: its packs are `chunks/` packs and its manifest is published once,
             // by the caller, as the base (create-only). Nothing to commit; the in-memory manifest is the truth the caller reads.
             if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
                 let epoch = volume_manifest.read().pack_epoch.0;
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
-                return Ok(());
+                return Ok(None);
             }
             // A writer fenced at its attach holds no head: it is refused as a fenced writer is, not as one that forgot to attach.
             return Err(if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
@@ -617,7 +640,7 @@ impl WriteCache<Active> {
         };
         // Mutant `mut_hop_snapshot_before_head`: a cut's flush commits nothing; the cut commits after its snapshot lands.
         if cfg!(feature = "mut_hop_snapshot_before_head") && DEFER_HEAD_COMMIT.load(Ordering::SeqCst) {
-            return Ok(());
+            return Ok(None);
         }
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
@@ -635,14 +658,14 @@ impl WriteCache<Active> {
         );
         let (head, _) = handle.current().await;
         let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, refs.iter().map(|(_, r)| r));
-        match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut: false, keys }).await {
+        match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut, keys }).await {
             Ok(done) => {
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
                 // Every commit is one slot (`published' = published + 1`): the next pack is named after it, under the token the head holds.
                 *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: done.published, tok: done.tok });
                 let named: Vec<_> = named;
                 content_store.end_publish(ticket, &named).await;
-                Ok(())
+                Ok(Some(done))
             }
             Err(e) => Err(CacheError::ContentStore(e.into())),
         }
@@ -2436,7 +2459,11 @@ impl WriteCache<Active> {
             .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
             .await;
         DEFER_HEAD_COMMIT.store(false, Ordering::SeqCst);
-        let (stats, seq_cutpoint) = flushed?;
+        let (stats, wal_cutpoint) = flushed?;
+        // The cut's final commit (W-cut), made even when no block was dirty. Its slot names everything the cut writes; the WAL counter
+        // names nothing in the store (DESIGN-v5.2-delta T2.2a).
+        let published = self.commit_cut(&hold, content_store, volume_manifest).await?;
+        let seq_cutpoint = glidefs_kernels::head_kernel::cut_slot(published, wal_cutpoint);
 
         let manifest_bytes = volume_manifest.read().serialize()?;
         let manifest_etag = match self.head_handle() {
@@ -2527,13 +2554,6 @@ impl WriteCache<Active> {
             .gc_closed_owners(&self.inner.export_name, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
             .await?;
         Ok(())
-    }
-
-    /// Raise the write counter above every sequence the export has cut (`cuts`, from the store): the seed a node with no local state file needs
-    /// (`glidefs_kernels::seq_counter::seeded_value`).
-    pub fn seed_sequence(&self, cuts: &[u64]) {
-        let seed = glidefs_kernels::seq_counter::seeded_value(self.inner.sequence.current(), cuts);
-        self.inner.sequence.advance_to(seed);
     }
 
     /// What `owner` cut of this export: one entry per owner marker, with whether its manifest exists.
