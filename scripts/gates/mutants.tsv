@@ -1,5 +1,4 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
-# rust `-` and verus `claimed` are tracked gaps (ref = GAPS:C2 audit row, GATES-1 = promote claimed Verus mutants to the sweep); the tracked set only shrinks. Row order = mutant name.
 mut_a_taken_id_is_fatal	y	kernels	-
 mut_absent_after_conflict_is_ok	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
@@ -396,15 +395,6 @@ mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	-
-mut_ddb_condition_drops_inc	y	kernels	-
-mut_ddb_table_missing_is_absent	y	kernels	-
-mut_ddb_limit_ignores_key	y	kernels	-
-mut_pair_ignores_table_identity	y	kernels	-
-mut_pair_ignores_backend	y	kernels	-
-mut_gate_reuses_stale_validation	y	kernels	-
-mut_ddb_probe_skips_ttl	y	kernels	-
-mut_ddb_probe_skips_protection	y	kernels	-
-mut_m404_is_lineage_lost	y	kernels	-
 mut_ddb_condition_drops_inc	y	kernels	-
 mut_ddb_table_missing_is_absent	y	kernels	-
 mut_ddb_limit_ignores_key	y	kernels	-
