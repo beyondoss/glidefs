@@ -643,6 +643,23 @@ mut_compaction_dead_entries_zero = []
 # A pack the result carries is released with the rest of the old list: Verus red on `compaction_kernel::released`; `a_result_that_reuses_an_old_pack_id_releases_nothing_of_it`.
 mut_compaction_released_keeps_result = []
 
+# key_map: an insert that stores nothing: `kernels/tests/key_map.rs`.
+mut_keymap_insert_drops = []
+
+# gc_pass (K9): `kernels/tests/gc_pass.rs`, red under each; Verus red where the proof ties the decision to what the pass read (`licensed`).
+# `mut_dead_ignores_named`: a pack is deleted though a head or manifest this pass read names it.
+mut_dead_ignores_named = []
+# `mut_snapshot_removed_while_record_open`: a persistent snapshot is removed while a pass record open when it was first seen so is still open.
+mut_snapshot_removed_while_record_open = []
+# `mut_tomb_before_object`: a snapshot tomb is deleted while the snapshot object is still listed.
+mut_tomb_before_object = []
+# `mut_inc_tomb_with_snapshots_left`: an incarnation tomb is deleted while a key of that incarnation is still listed.
+mut_inc_tomb_with_snapshots_left = []
+# `mut_pass_decides_without_own_record`: a lost own record still counts as the recheck (no Verus claim: `rec_checked` is a flag the pass sets, not a spec of the read).
+mut_pass_decides_without_own_record = []
+# `mut_pass_ignores_snapshots`: the packs a snapshot names are not read as named (red in `kernels/tests/gc_pass.rs` and in the v5.1 model's hop chain; no Verus claim).
+mut_pass_ignores_snapshots = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"

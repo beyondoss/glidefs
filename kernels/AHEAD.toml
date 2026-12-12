@@ -40,3 +40,15 @@ fn = "promote_plan::owner_of"
 tracker = "G3-K5"
 wired_by = "G3 promote wiring (base trailer nonce, MetaStore delete_if)"
 since = "2026-12-11"
+
+[[ahead]]
+fn = "gc_pass"
+tracker = "gfs-gc-pass-wiring"
+wired_by = "the lane that replaces run_gc's scan with gc_pass::Gc (production loop)"
+since = "2026-12-12"
+
+[[ahead]]
+fn = "key_map"
+tracker = "gfs-gc-pass-wiring"
+wired_by = "gc_pass wiring (key_map is gc_pass's set type)"
+since = "2026-12-12"
