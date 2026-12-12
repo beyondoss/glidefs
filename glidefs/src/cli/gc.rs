@@ -3574,7 +3574,7 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3434343434343434;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
-        let other = now_ms() << 16;
+        let other = (now_ms() - 60_000) << 16; // a live pass (its lease window is 15 min), not the token this pass takes
         cs.claim_pack(0, pack, other).await.unwrap();
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();

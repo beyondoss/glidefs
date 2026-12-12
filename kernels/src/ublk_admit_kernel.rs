@@ -487,6 +487,7 @@ pub open spec fn queues_request_ok_spec(q: u16) -> bool {
 
 /// Whether an export may ask for `q` ublk queues.
 #[cfg(not(feature = "mut_queues_unbounded"))]
+#[allow(clippy::manual_range_contains)] // verus! exec code: Verus does not reason about Range::contains
 pub fn queues_request_ok(q: u16) -> (r: bool)
     ensures
         r == queues_request_ok_spec(q),

@@ -283,6 +283,7 @@ mut_purge_prefix_unchecked	claimed	kernels	GATES-1
 mut_purge_refuses_clean	claimed	kernels	GATES-1
 mut_purge_refuses_d_keys	y	kernels	-
 mut_purge_refuses_manifest	y	kernels	-
+mut_purge_shape_omits_owners	y	kernels	-
 mut_purging_reopens	y	kernels	head_kernel
 mut_pw_higher_tok_reads_dead	y	kernels	-
 mut_pw_pending_ignores_inc	y	kernels	-
