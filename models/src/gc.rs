@@ -1,7 +1,7 @@
 //! Today's pack GC and the processes that race it, each a state machine whose every I/O is one call (`harness.rs`).
 //!
 //! Every decision is a call into `glidefs_kernels::gc_liveness` (`scan_after`, `gc_action`, `delete_decision`, `marker_reclaimable`,
-//! `upload_verdict`, `fork_verdict`), the functions `cli::gc` and the content store run. The collector reads its roots as production does:
+//! `upload_verdict`, and `copy_verdict::copy_verdict` for a fork's recheck), the functions `cli::gc` and the content store run. The collector reads its roots as production does:
 //! a LIST (pages, each its own step), then one GET per listed key in any order, in `scan_after`'s order, then a second scan after the
 //! claims. What the kernels do not decide (the order of calls, which key is read when) is the actor's, and `correspondence.rs` names the
 //! production line each step stands for.
@@ -19,8 +19,9 @@ use crate::recorder::Note;
 use crate::store::{Body, Class, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store};
 use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
 use glidefs_kernels::gc_liveness::{
-    self as gcl, Def, FinalAction, ForkVerdict, GcAction, HeadVerdict, Kind, Root, Slot as ClaimSlot, UploadVerdict,
+    self as gcl, Def, FinalAction, GcAction, HeadVerdict, Holder, Kind, Root, Slot as ClaimSlot, UploadVerdict,
 };
+use glidefs_kernels::copy_verdict::{self, Head, Phase, SObs, Sameness, SourceRead, Via};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn bit(p: u8) -> PackSet {
@@ -321,9 +322,12 @@ impl Forker {
                     Reply::Got { etag, .. } => (true, *etag == self.read),
                     _ => (false, false),
                 };
-                match gcl::fork_verdict(found, same) {
-                    ForkVerdict::Commit => Forker { ok: true, ..self.done() },
-                    ForkVerdict::Rollback => self.at(Fpc::Rollback { etag: self.put }),
+                // The read production builds (`content_store::fork_source_read`): today's layout has no tomb, and the source's head is live.
+                let s = if found { SObs::Present { sameness: if same { Sameness::Same } else { Sameness::Differs } } } else { SObs::Absent };
+                let read = SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } };
+                match copy_verdict::copy_verdict(Via::Snapshot, Phase::Recheck, read) {
+                    copy_verdict::Verdict::Commit => Forker { ok: true, ..self.done() },
+                    copy_verdict::Verdict::Refuse(_) => self.at(Fpc::Rollback { etag: self.put }),
                 }
             }
             (Fpc::Rollback { .. }, _) => self.done(),
@@ -580,7 +584,7 @@ impl Mb {
     fn on_reply(&mut self, reply: Option<&Reply>) {
         let verdict = |me: &mut Mb, stamp: Option<(u64, u64)>, def: Def| {
             let k = me.keys[me.j];
-            if gcl::marker_reclaimable(stamp, def, (u64::from(k.c), 0)) {
+            if gcl::marker_reclaimable(stamp, Holder::Volume, def, (u64::from(k.c), 0)) {
                 me.reclaim.push(k);
             } else {
                 me.blocking = true;
