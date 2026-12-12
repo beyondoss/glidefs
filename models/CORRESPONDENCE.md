@@ -5,53 +5,53 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 
 | step | what it stands for | production site |
 |---|---|---|
-| `GcListChunks` | collector: LIST chunks/ (packs and markers, one listing), pages | `glidefs/src/cli/gc.rs:936` |
-| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_liveness::scan_after) | `glidefs/src/cli/gc.rs:1617` |
-| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:1907` |
-| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:1916` |
-| `GcListManifests` | collector: LIST manifests/, pages | `glidefs/src/cli/gc.rs:1859` |
-| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:1638` |
-| `GcScanIncomplete` | collector: a root that cannot be read ends the scans, the pass is incomplete | `glidefs/src/cli/gc.rs:1726` |
-| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1330` |
-| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:1768` |
-| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:1774` |
-| `GcMarkerDefGet` | collector: read the holder volume's definition (HEAD; model: GET) | `glidefs/src/cli/gc.rs:1789` |
-| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable) | `glidefs/src/cli/gc.rs:1796` |
-| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1391` |
-| `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:2096` |
-| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1405` |
-| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1468` |
-| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1476` |
-| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:1485` |
-| `GcPassFails` | collector: an I/O error ends the pass (`?`) | `glidefs/src/cli/gc.rs:1375` |
-| `GcEpochGet` | collector: read the copy epoch (before the second scan's first LIST, and again after its last read) | `glidefs/src/cli/gc.rs:1433` |
-| `GcRelistList` | collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows) | `glidefs/src/cli/gc.rs:1682` |
-| `GcReread` | collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread) | `glidefs/src/cli/gc.rs:1710` |
-| `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:1695` |
-| `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:1814` |
-| `WrPackProbe` | writer: "already exists": HEAD the key, then pack_put::after_exists decides (stored, create again, fail) | `glidefs/src/block/content_store.rs:1830` |
-| `WrMultipartStart` | writer: a large pack starts a multipart upload (nothing visible) | `glidefs/src/block/content_store.rs:1863` |
-| `WrMultipartComplete` | writer: the multipart completion is the step that makes the pack appear | `glidefs/src/block/content_store.rs:1881` |
-| `WrClaimsList` | writer: LIST the claims standing on the pack key | `glidefs/src/block/content_store.rs:1710` |
-| `WrUploadVerdict` | writer: proceed, fresh id or give up (gc_liveness::upload_verdict) | `glidefs/src/block/content_store.rs:1717` |
-| `WrPackHead` | writer: HEAD the pack after the claims listing; gc_liveness::head_verdict decides (commit, upload again, give up) | `glidefs/src/block/content_store.rs:1729` |
-| `WrMarkerRelease` | writer: DELETE its marker (a failed upload, a claimed key) | `glidefs/src/block/content_store.rs:2006` |
-| `WrManifestGet` | writer: GET the head manifest it last wrote or adopted (model: the stored head) | `glidefs/src/block/content_store.rs:815` |
-| `WrManifestPut` | writer: PUT the manifest naming the pack, If-Match the version read | `glidefs/src/block/content_store.rs:754` |
-| `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2271` |
+| `GcListChunks` | collector: LIST chunks/ (packs and markers, one listing), pages | `glidefs/src/cli/gc.rs:963` |
+| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_liveness::scan_after) | `glidefs/src/cli/gc.rs:1656` |
+| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:1958` |
+| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:1967` |
+| `GcListManifests` | collector: LIST manifests/, pages | `glidefs/src/cli/gc.rs:1910` |
+| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:1677` |
+| `GcScanIncomplete` | collector: a root that cannot be read ends the scans, the pass is incomplete | `glidefs/src/cli/gc.rs:1765` |
+| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1306` |
+| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:1809` |
+| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:1814` |
+| `GcMarkerDefGet` | collector: read the holder volume's definition (HEAD; model: GET) | `glidefs/src/cli/gc.rs:1833` |
+| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable) | `glidefs/src/cli/gc.rs:1847` |
+| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1370` |
+| `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:2186` |
+| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1383` |
+| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1454` |
+| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1471` |
+| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:1507` |
+| `GcPassFails` | collector: an I/O error ends the pass (`?`) | `glidefs/src/cli/gc.rs:1351` |
+| `GcEpochGet` | collector: read the copy epoch (before the second scan's first LIST, and again after its last read) | `glidefs/src/cli/gc.rs:1418` |
+| `GcRelistList` | collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows) | `glidefs/src/cli/gc.rs:1721` |
+| `GcReread` | collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread) | `glidefs/src/cli/gc.rs:1749` |
+| `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:1785` |
+| `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:1904` |
+| `WrPackProbe` | writer: "already exists": HEAD the key, then pack_put::after_exists decides (stored, create again, fail) | `glidefs/src/block/content_store.rs:1920` |
+| `WrMultipartStart` | writer: a large pack starts a multipart upload (nothing visible) | `glidefs/src/block/content_store.rs:1953` |
+| `WrMultipartComplete` | writer: the multipart completion is the step that makes the pack appear | `glidefs/src/block/content_store.rs:1971` |
+| `WrClaimsList` | writer: LIST the claims standing on the pack key | `glidefs/src/block/content_store.rs:1800` |
+| `WrUploadVerdict` | writer: proceed, fresh id or give up (gc_liveness::upload_verdict) | `glidefs/src/block/content_store.rs:1807` |
+| `WrPackHead` | writer: HEAD the pack after the claims listing; gc_liveness::head_verdict decides (commit, upload again, give up) | `glidefs/src/block/content_store.rs:1819` |
+| `WrMarkerRelease` | writer: DELETE its marker (a failed upload, a claimed key) | `glidefs/src/block/content_store.rs:2096` |
+| `WrManifestGet` | writer: GET the head manifest it last wrote or adopted (model: the stored head) | `glidefs/src/block/content_store.rs:899` |
+| `WrManifestPut` | writer: PUT the manifest naming the pack, If-Match the version read | `glidefs/src/block/content_store.rs:838` |
+| `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2475` |
 | `WrFenced` | writer: a manifest stamped by a newer holder fences this writer out (axiom E-fence) | `kernels/src/gc_liveness.rs:13` |
-| `WrJobDone` | writer: a flush that was not acked is abandoned; the next one starts afresh | `glidefs/src/block/content_store.rs:1679` |
-| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2222` |
-| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2456` |
-| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2443` |
-| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2460` |
-| `ForkVerdict` | fork: commit only if the source is found at the version read (gc_liveness::fork_verdict) | `glidefs/src/block/content_store.rs:299` |
-| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2084` |
-| `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:842` |
-| `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:842` |
-| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to its epoch bump | `glidefs/src/block/write_cache/flush.rs:2364` |
-| `CutEpochPut` | cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token) | `glidefs/src/block/content_store.rs:2146` |
-| `CutTakeBack` | cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged | `glidefs/src/block/content_store.rs:2105` |
-| `PurgeManifest` | purge: DELETE the volume's manifest, first | `glidefs/src/block/router.rs:1832` |
-| `PurgeSnapshot` | purge: DELETE a snapshot manifest at once | `glidefs/src/block/router.rs:1836` |
-| `PurgeDef` | purge: DELETE the export definition, last (the retry handle) | `glidefs/src/block/router.rs:1847` |
+| `WrJobDone` | writer: a flush that was not acked is abandoned; the next one starts afresh | `glidefs/src/block/content_store.rs:1769` |
+| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2223` |
+| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2484` |
+| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2471` |
+| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2488` |
+| `ForkVerdict` | fork: commit only if the source is found at the version read (copy_verdict::copy_verdict) | `glidefs/src/block/content_store.rs:336` |
+| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2108` |
+| `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:926` |
+| `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:926` |
+| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to its epoch bump | `glidefs/src/block/write_cache/flush.rs:2365` |
+| `CutEpochPut` | cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token) | `glidefs/src/block/content_store.rs:2288` |
+| `CutTakeBack` | cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged | `glidefs/src/block/content_store.rs:2195` |
+| `PurgeManifest` | purge: DELETE the volume's manifest, first | `glidefs/src/block/router.rs:1856` |
+| `PurgeSnapshot` | purge: DELETE a snapshot manifest at once | `glidefs/src/block/router.rs:1860` |
+| `PurgeDef` | purge: DELETE the export definition, last (the retry handle) | `glidefs/src/block/router.rs:1871` |
