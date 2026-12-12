@@ -47,10 +47,10 @@ use tracing::{error, warn};
 
 use super::block_map::Blake3Hash;
 
-use glidefs_kernels::pack_layout as layout;
+use glidefs_kernels::pack_layout;
 
-pub const PACK_MAGIC: &[u8; 4] = &layout::MAGIC;
-pub const PACK_VERSION: u16 = layout::VERSION;
+pub const PACK_MAGIC: &[u8; 4] = &pack_layout::MAGIC;
+pub const PACK_VERSION: u16 = pack_layout::VERSION;
 /// Default flush threshold: 1 chunk worth of dirty blocks triggers a flush.
 /// 128 MiB chunk / 128 KiB block = 1024 blocks.
 pub const DEFAULT_FLUSH_THRESHOLD: usize = 1024;
@@ -58,7 +58,7 @@ pub const PACK_HEADER_SIZE: usize = 16;
 /// Index entry size (28 bytes with chunk_offset).
 pub const PACK_INDEX_ENTRY_SIZE: usize = 28;
 /// Trailer magic identifying footer-indexed packs.
-pub const TRAILER_MAGIC: &[u8; 4] = &layout::TRAILER_MAGIC;
+pub const TRAILER_MAGIC: &[u8; 4] = &pack_layout::TRAILER_MAGIC;
 /// Trailer size: block_count (2) + reserved (2) + magic (4).
 pub const TRAILER_SIZE: usize = 8;
 
@@ -86,8 +86,8 @@ pub fn new_pack_id() -> PackId {
 /// compaction paths already ensure this).
 pub fn content_pack_id(blocks: &[(super::block_map::Blake3Hash, u32, bytes::Bytes)]) -> PackId {
     let mut hasher = blake3::Hasher::new();
-    // The GLPK format version is the domain (s3.3): `layout::thm_cids_of_different_format_versions_never_collide`.
-    hasher.update(&layout::cid_domain(PACK_VERSION));
+    // The GLPK format version is the domain (s3.3): `pack_layout::thm_cids_of_different_format_versions_never_collide`.
+    hasher.update(&pack_layout::cid_domain(PACK_VERSION));
     for (hash, chunk_offset, compressed) in blocks {
         hasher.update(&chunk_offset.to_le_bytes());
         hasher.update(hash.as_bytes());
@@ -128,7 +128,7 @@ pub struct PackIndex {
 
 /// The 16-byte header of a v3 pack. The one definition both upload paths use (s3.3: the small and the multipart path write the same bytes).
 fn pack_header(block_count: u16, chunk_size: u32) -> [u8; PACK_HEADER_SIZE] {
-    layout::header(block_count, chunk_size)
+    pack_layout::header(block_count, chunk_size)
 }
 
 /// The index entries of blocks laid out back to back after the header, given `(hash, chunk_offset, compressed length)` in file order.
@@ -149,9 +149,9 @@ fn pack_entries(blocks: impl Iterator<Item = (Blake3Hash, u32, usize)>) -> io::R
 fn pack_footer(entries: &[PackIndexEntry], block_count: u16) -> Vec<u8> {
     let mut buf = Vec::with_capacity(entries.len() * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE);
     for entry in entries {
-        buf.extend_from_slice(&layout::entry(&entry.hash.0, entry.chunk_offset, entry.offset, entry.comp_length));
+        buf.extend_from_slice(&pack_layout::entry(&entry.hash.0, entry.chunk_offset, entry.offset, entry.comp_length));
     }
-    buf.extend_from_slice(&layout::trailer(block_count));
+    buf.extend_from_slice(&pack_layout::trailer(block_count));
     buf
 }
 
