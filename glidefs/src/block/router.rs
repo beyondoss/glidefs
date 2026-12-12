@@ -3108,15 +3108,40 @@ impl ExportRouter {
                 ))
             })?;
         // The decisions are `promote_plan::step` (read, PUT, recheck, index, rollback); this loop performs the action it names and feeds back the reply.
-        use glidefs_kernels::promote_plan::{Act, Ev, Found, Guard, Idx, IxOut, Nonce, Outcome, Ph, PutOut, step};
+        use glidefs_kernels::promote_plan::{Act, Ev, Found, Guard, Idx, IxOut, Outcome, PutOut, owner_of, pick_nonce, start, step};
         let idx_of = |entry: Option<ImageEntry>| match entry {
             None => Idx::Absent,
             Some(e) if e.pool == pool && e.manifest == manifest_name => Idx::Base,
             Some(_) => Idx::Other,
         };
+        // The base is the snapshot's manifest stamped with this attempt's nonce (`promote_plan`: only the attempt whose nonce a base carries indexes or deletes
+        // it). The request's stable identity is the snapshot and the base name (the promote is idempotent for them), so the nonce is derived from the
+        // pool, the base name and the sequence (`pick_nonce` `Some`): a retry after a failure or a crash finds its own base and resumes, while a base
+        // another writer put (a bless, a promote of another snapshot, a manifest that merely has the same content) carries another nonce and is never adopted.
+        // Sameness of two bases is the manifests with the nonce cleared.
+        let derived = {
+            let mut h = blake3::Hasher::new();
+            h.update(b"promote\0");
+            h.update(pool.as_bytes());
+            h.update(b"\0");
+            h.update(base_name.as_bytes());
+            h.update(b"\0");
+            h.update(&sequence.to_le_bytes());
+            let d = h.finalize();
+            u128::from_le_bytes(d.as_bytes()[..16].try_into().expect("16 bytes of a 32-byte digest")).max(1)
+        };
+        let attempt = pick_nonce(Some(u128::from(sequence)), derived, rand::random::<u128>().max(1));
+        let promote_manifest_error = |what: &str, e: crate::block::volume_manifest::VolumeManifestError| RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}': {what}: {e}"));
+        let stamped = |bytes: &[u8], writer: u128| -> Result<Vec<u8>, crate::block::volume_manifest::VolumeManifestError> {
+            let mut vm = VolumeManifest::deserialize(bytes)?;
+            vm.writer = writer;
+            vm.serialize()
+        };
+        let sent = stamped(&snapshot_bytes, attempt).map_err(|e| promote_manifest_error("the snapshot's manifest does not decode", e))?;
+        let snapshot_plain = stamped(&snapshot_bytes, 0).map_err(|e| promote_manifest_error("the snapshot's manifest does not decode", e))?;
         let present = Some(version.clone());
         let mut pre_existing = false;
-        let (mut ph, mut act) = step(Ph::Start, Ev::Source(fork_source_read(version.as_deref(), &present)));
+        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present)));
         let outcome = loop {
             let ev = match act {
                 Act::Done(o) => break o,
@@ -3129,7 +3154,7 @@ impl ExportRouter {
                         pre_existing = true;
                         Ev::Put(PutOut::Refused)
                     } else {
-                        match content_store.publish_manifest(&manifest_name, snapshot_bytes.clone(), &ManifestSeen::Absent, 0).await {
+                        match content_store.publish_manifest(&manifest_name, sent.clone(), &ManifestSeen::Absent, 0).await {
                             Ok(_) => Ev::Put(PutOut::Landed),
                             Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
                                 pre_existing = true;
@@ -3144,11 +3169,19 @@ impl ExportRouter {
                     match existing {
                         None => Ev::Read(None),
                         Some((bytes, _)) => {
-                            let same = glidefs_kernels::promote_base::promote_verdict(Some(bytes.as_slice()), &snapshot_bytes) == glidefs_kernels::promote_base::Promote::AlreadyThere;
+                            // A base that does not decode is another manifest (a conflict), and one with the snapshot's content under another nonce is
+                            // another attempt's: never adopted as ours, never deleted by us.
+                            let (plain, writer) = match VolumeManifest::deserialize(&bytes) {
+                                Ok(mut vm) => {
+                                    let writer = vm.writer;
+                                    vm.writer = 0;
+                                    (vm.serialize().ok(), writer)
+                                }
+                                Err(_) => (None, 0),
+                            };
+                            let same = plain.as_deref().is_some_and(|p| glidefs_kernels::promote_base::promote_verdict(Some(p), &snapshot_plain) == glidefs_kernels::promote_base::Promote::AlreadyThere);
                             let idx = idx_of(self.load_image_entry(base_name).await?);
-                            // Today's base carries no attempt nonce (the trailer arrives with the metastore wiring): a base with the snapshot's
-                            // bytes is read as ours, as `promote_verdict`'s `AlreadyThere` always did.
-                            Ev::Read(Some(Found { same_manifest: same, nonce: Nonce::Ours, idx }))
+                            Ev::Read(Some(Found { same_manifest: same, nonce: owner_of(writer, attempt), idx }))
                         }
                     }
                 }
@@ -3163,12 +3196,21 @@ impl ExportRouter {
                 },
                 Act::ReadIndex => Ev::IxRead(idx_of(self.load_image_entry(base_name).await?)),
                 Act::Delete(o, guard) => {
-                    // The kernel deletes the base this attempt wrote, at the ETag of its PUT. Today's store has no delete-if and today's base has no
-                    // nonce, so a delete could remove an identical base another promote of the snapshot just wrote: the base stays, unindexed and
-                    // unreachable by any fork, and is counted (`glidefs_unindexed_bases_total`). A retry finds the same bytes and resumes.
+                    // The kernel deletes the base this attempt wrote. The store has no delete-if, so the delete is read-compare-delete on the bytes this
+                    // attempt PUT (`settle_child`, `object_owner::child_rollback`): they carry this attempt's random nonce, so equal bytes are ours and
+                    // other bytes are another promote's and stay. A delete that cannot finish leaves the base unindexed (it pins its packs, unreachable by
+                    // any fork): counted (`glidefs_unindexed_bases_total`), logged, and the promote fails with the cause.
                     debug_assert!(guard == Guard::IfEtag);
-                    self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
-                    error!(export = %name, base = %base_name, outcome = ?o, "a refused promote left its base unindexed: it pins the packs it names until a retry indexes it or an operator removes it");
+                    // The nonce is the request's, so a concurrent promote of the same snapshot to the same name carries it too: a base the image index
+                    // already names is never deleted (an entry naming a deleted base is an image nobody can fork).
+                    if idx_of(self.load_image_entry(base_name).await?) == Idx::Base {
+                        break o;
+                    }
+                    if let Err(failed) = self.settle_child(&content_store, &manifest_name, &sent).await {
+                        self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
+                        error!(export = %name, base = %base_name, outcome = ?o, rollback = %failed, "a refused promote could not delete its base: it pins the packs it names until an operator removes it");
+                        return Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' ended {o:?}, and its base could not be removed: {failed}")));
+                    }
                     break o;
                 }
                 Act::Stay => return Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}': the plan took an event it does not expect in {ph:?}"))),
@@ -3187,6 +3229,10 @@ impl ExportRouter {
             }
             Outcome::Conflict | Outcome::Held | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
             Outcome::SourceRefused(why) => Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' refused: {why:?}"))),
+            Outcome::Exhausted => {
+                error!(export = %name, sequence, base = %base_name, "a promote gave up: the store kept answering ambiguously; a base it wrote may remain unindexed");
+                Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: the store kept answering ambiguously")))
+            }
         }
     }
 
@@ -7736,10 +7782,10 @@ mod tests {
         assert_eq!((after.pool, after.manifest), (before.pool, before.manifest), "the tag's entry was replaced by the base's");
     }
 
-    /// A promote whose index write is refused leaves its base unindexed and counted (today's store has no delete-if), and a promote of the same
-    /// snapshot under a free name, or a retry once the name is free, is indexed.
+    /// A promote whose index write is refused (a tag holds the name) deletes the base it wrote (the kernel's `Delete`), and a promote of the same
+    /// snapshot under a free name is indexed.
     #[tokio::test]
-    async fn a_refused_promote_leaves_an_unindexed_base_that_a_retry_indexes() {
+    async fn a_refused_promote_deletes_its_base_and_a_free_name_is_promoted() {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
@@ -7748,13 +7794,34 @@ mod tests {
         let snap = router.snapshot_export("composed", None).await.unwrap();
         router.tag_export("composed", "img").await.unwrap();
         assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img").await.is_err());
-        assert_eq!(router.unindexed_bases(), 1, "the refused promote's base is counted");
-        assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays: today's store cannot delete it safely");
+        assert_eq!(router.unindexed_bases(), 0, "the delete finished: nothing is left unindexed");
+        assert!(!router.head_manifest("composed", "bases/img").await.unwrap(), "the refused promote's base is deleted (`promote_plan::Act::Delete`)");
         assert!(router.load_image_entry("img").await.unwrap().unwrap().manifest == "img");
         // Another snapshot name is free: it is promoted and indexed as a base.
         assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img2").await.unwrap());
         let entry = router.load_image_entry("img2").await.unwrap().unwrap();
         assert_eq!(entry.manifest, "bases/img2");
+    }
+
+    /// `promote_plan::Nonce`: a base at the name that holds the snapshot's content but carries another attempt's nonce is never adopted, indexed or
+    /// deleted by this promote (it answers 409 and the base stays), while the same request's own base is resumed (the OCI-9 retry above).
+    #[tokio::test]
+    async fn a_promote_never_adopts_an_identical_base_another_writer_put() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "orig").await.unwrap());
+        // Another writer's base: the same manifest under a name the image index does not name, written with the first promote's nonce.
+        let cs = ContentStore::new(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "composed"));
+        let (bytes, _) = cs.get_manifest("bases/orig").await.unwrap().unwrap();
+        cs.seed_manifest("bases/other", bytes.clone()).await.unwrap();
+        let refused = router.promote_snapshot_to_base("composed", snap.sequence, "other").await;
+        assert!(matches!(refused, Err(RouterError::BaseConflict(_))), "got {refused:?}");
+        assert!(router.load_image_entry("other").await.unwrap().is_none(), "the foreign base is not indexed");
+        assert_eq!(cs.get_manifest("bases/other").await.unwrap().unwrap().0, bytes, "the foreign base is not deleted or replaced");
     }
 
     #[tokio::test]

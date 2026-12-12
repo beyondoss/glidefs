@@ -553,6 +553,8 @@ mut_existing_base_indexed_unchecked = []
 mut_index_refusal_keeps_base = []
 mut_tag_replaces_base_entry = []
 mut_promote_nonce_random = []
+# An attempt's retry loops never give up (liveness: a store that keeps answering ambiguously keeps the promote looping for ever).
+mut_promote_retries_forever = []
 
 # `head_kernel` (the per-volume head register, DESIGN-v5.1 s2). Each is red in Verus (`--verify-module head_kernel`) and in `kernels/tests/` (head_kernel.rs, head_kernel_compile_fail.rs), calling the real kernel.
 mut_claim_admitted_on_creating = []

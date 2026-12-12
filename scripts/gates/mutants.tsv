@@ -168,6 +168,7 @@ mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_a
 mut_promote_indexes_before_recheck	y	kernels	-
 mut_promote_no_recheck	y	kernels	-
 mut_promote_nonce_random	y	kernels	-
+mut_promote_retries_forever	y	kernels	-
 mut_promote_rollback_ignores_etag	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
