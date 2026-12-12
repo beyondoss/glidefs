@@ -53,3 +53,9 @@ fn = "purge_plan"
 tracker = "gfs-purge-plan-wiring"
 wired_by = "W4 (layout-v51 cut/tag/purge wiring)"
 since = "2026-12-12"
+
+[[ahead]]
+fn = "key_grammar::vol_name_ok"
+tracker = "gfs-name-collides-unwired"
+wired_by = "G3 key grammar wiring lane (a volume name placed first below P or D exists only in the new layout; main places a name under a fixed tag: manifest.rs:8-30, gc.rs:1654)"
+since = "2026-12-11"
