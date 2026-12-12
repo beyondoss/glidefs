@@ -594,8 +594,10 @@ impl WriteCache<Active> {
                 *self.inner.manifest_seen.lock() = now;
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
                 // Every commit is one slot (`published' = published + 1`): the next pack is named after it.
+                // The commit's sync stamped the held token (it was at least the stored one), so the head holds it now.
                 if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
                     slot.published += 1;
+                    slot.tok = held;
                 }
                 content_store.end_publish(ticket, &named).await;
                 Ok(())

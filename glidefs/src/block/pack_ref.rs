@@ -102,6 +102,9 @@ pub struct PackSlot {
     pub inc: u128,
     /// V_own's `published`: the slot a new pack is named at is `published + 1` (`pack_window::may_name`).
     pub published: u64,
+    /// The token the head holds, as the head register read or wrote it (V_own's `tok`): the `pred.tok` of `may_name`. A writer whose held
+    /// token is not this one (fenced off the head, or ahead of a seize that has not landed) names nothing.
+    pub tok: u128,
 }
 
 impl PackSlot {
@@ -111,7 +114,12 @@ impl PackSlot {
     pub fn name(&self, vol: &str, held: u128, cid: PackId) -> Option<PackRef> {
         use glidefs_kernels::pack_window::{HeadX, PackX, may_name_exec};
         let seq = self.published.checked_add(1)?;
-        let pred = HeadX { vol: vol.as_bytes(), inc: self.inc, tok: held, published: self.published };
+        // A mutant that reads the held token as the head's: the check `held == pred.tok` is then a tautology (tracker gfs-w2-pack-tok-tautology).
+        #[cfg(not(feature = "mut_pack_name_passes_held"))]
+        let head_tok = self.tok;
+        #[cfg(feature = "mut_pack_name_passes_held")]
+        let head_tok = held;
+        let pred = HeadX { vol: vol.as_bytes(), inc: self.inc, tok: head_tok, published: self.published };
         let k = PackX { fam: Fam::Pack, vol: vol.as_bytes(), inc: self.inc, tok: held, seq };
         may_name_exec(pred, held, k).then(|| PackRef::vol(vol, self.inc, held, seq, cid))
     }
@@ -170,6 +178,16 @@ mod tests {
         assert_eq!((p.inc, p.tok, p.seq, p.cid, p.h), (7, 9, 3, 0xabc, vol_h("vm-1")));
         assert_eq!(r, PackRef::vol("vm-1", 7, 9, 3, 0xabc));
         assert_ne!(r, PackRef::vol("vm-1", 7, 10, 3, 0xabc));
+    }
+
+    /// The token the writer holds must be the one the head holds: a writer fenced off the head (lower) or ahead of its seize (higher) names
+    /// nothing. `mut_pack_name_passes_held` passes the held token as the head's and goes red here.
+    #[test]
+    fn a_writer_whose_token_is_not_the_heads_names_nothing() {
+        let slot = PackSlot { inc: 7, published: 4, tok: 9 };
+        assert_eq!(slot.name("v", 9, 1), Some(PackRef::vol("v", 7, 9, 5, 1)));
+        assert_eq!(slot.name("v", 8, 1), None, "held below the head's token: fenced");
+        assert_eq!(slot.name("v", 10, 1), None, "held above the head's token: the seize has not landed");
     }
 
     #[test]
