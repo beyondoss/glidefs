@@ -163,7 +163,6 @@ mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_a
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
-mut_swap_ignores_pending	y	kernels	-
 mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
@@ -248,6 +247,7 @@ mut_w3_latches_an_equal_token	-	kernels	-
 mut_w3_sync_fences_its_own_token	claimed	kernels	GATES-1
 mut_w3_sync_stamps_held_always	claimed	kernels	GATES-1
 mut_w3_zero_held_never_latches	claimed	kernels	GATES-1
+mut_wait_never_gives_up	y	kernels	-
 mut_write_keeps_syncing	y	glidefs:a_write_to_a_syncing_block_makes_it_dirty	-
 mut_writer_stops_early	-	kernels	-
 mut_x10_stale_zero_copied	claimed	kernels	GATES-1

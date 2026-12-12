@@ -531,7 +531,7 @@ impl HandoffCoordinator {
         if let Some(r) = self.revival_seam() {
             return r;
         }
-        // Swapped once no register is running (`ublk_reserve_kernel::swap_may_run`); a register that reserved in the previous server would otherwise
+        // Swapped once no register is running (`ublk_reserve_kernel::wait_step`); a register or teardown that reserved in the previous server would otherwise
         // be dropped with it, stranding its delete and leaving its device unnamed.
         let fresh = crate::block::ublk::UblkServer::new().with_cache_dir(self.router.cache_dir_path().to_path_buf());
         drop(self.router.replace_ublk_server_idle(fresh).await?);

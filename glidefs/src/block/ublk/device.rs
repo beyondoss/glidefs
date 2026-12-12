@@ -75,6 +75,11 @@ const DATA_FILE_FD_INDEX: u32 = 1;
 // Kernel feature detection
 // ---------------------------------------------------------------------------
 
+/// A register panicked: the kernel device it was building may be up. The caller deletes the device it published in `placed`, loudly.
+#[derive(Debug, thiserror::Error)]
+#[error("ublk register panicked")]
+pub struct RegisterPanicked;
+
 /// Kernel ublk capabilities detected at startup.
 #[derive(Debug, Clone)]
 pub struct KernelFeatures {
@@ -208,6 +213,21 @@ impl UblkDevice {
         preferred_node: Option<usize>,
         pool: &super::worker_pool::WorkerPool,
     ) -> anyhow::Result<Self> {
+        Self::register_placed(handler, nr_queues, export_name, features, preferred_id, preferred_node, pool, None).await
+    }
+
+    /// [`Self::register`] that publishes the kernel device id into `placed` the moment the kernel has one (before queues, `START_DEV`), so a caller
+    /// whose future panics or is cancelled can still find and delete the device.
+    pub async fn register_placed(
+        handler: Arc<BlockHandler>,
+        nr_queues: u16,
+        export_name: String,
+        features: &KernelFeatures,
+        preferred_id: Option<i32>,
+        preferred_node: Option<usize>,
+        pool: &super::worker_pool::WorkerPool,
+        placed: Option<Arc<std::sync::atomic::AtomicI32>>,
+    ) -> anyhow::Result<Self> {
         Self::register_inner(
             handler,
             nr_queues,
@@ -217,6 +237,7 @@ impl UblkDevice {
             preferred_id,
             preferred_node,
             pool,
+            placed,
         )
         .await
     }
@@ -236,6 +257,23 @@ impl UblkDevice {
         preferred_node: Option<usize>,
         pool: &super::worker_pool::WorkerPool,
     ) -> anyhow::Result<Self> {
+        Self::recover_placed(dev_id, handler, nr_queues, export_name, features, preferred_node, pool, None).await
+    }
+
+    /// [`Self::recover`] with the device id published into `placed` (the id is known up front).
+    pub async fn recover_placed(
+        dev_id: i32,
+        handler: Arc<BlockHandler>,
+        nr_queues: u16,
+        export_name: String,
+        features: &KernelFeatures,
+        preferred_node: Option<usize>,
+        pool: &super::worker_pool::WorkerPool,
+        placed: Option<Arc<std::sync::atomic::AtomicI32>>,
+    ) -> anyhow::Result<Self> {
+        if let Some(p) = &placed {
+            p.store(dev_id, Ordering::Release);
+        }
         // Control-plane: tell the kernel we're taking over. This is
         // synchronous w.r.t. the kernel mutex, so we go through
         // spawn_blocking to keep the async runtime responsive.
@@ -260,6 +298,7 @@ impl UblkDevice {
             None,
             preferred_node,
             pool,
+            placed,
         )
         .await
     }
@@ -282,6 +321,7 @@ impl UblkDevice {
         preferred_id: Option<i32>,
         preferred_node: Option<usize>,
         pool: &super::worker_pool::WorkerPool,
+        placed: Option<Arc<std::sync::atomic::AtomicI32>>,
     ) -> anyhow::Result<Self> {
         let dev_size = handler.device_size();
         #[allow(clippy::cast_possible_truncation)]
@@ -437,6 +477,9 @@ impl UblkDevice {
                     other => other.map_err(|e| anyhow::anyhow!("ublk ctrl build failed: {e:?}")),
                 }?;
                 timings.ctrl_build_us = t.elapsed().as_micros();
+                if let Some(p) = &placed {
+                    p.store(i32::try_from(ctrl.dev_info().dev_id).unwrap_or(-1), Ordering::Release);
+                }
 
                 let tgt_init = move |d: &mut UblkDev| {
                     d.tgt.dev_size = dev_size;
@@ -589,7 +632,9 @@ impl UblkDevice {
 
                 Ok((dev_id, dev_path, dev, actual_nr_queues, timings))
             })
-            .await?;
+            .await
+            // A panic in the control-plane thread leaves the kernel device wherever it was: say so, typed, so the caller deletes it by id.
+            .map_err(|e| if e.is_panic() { anyhow::Error::new(RegisterPanicked) } else { anyhow::Error::new(e) })?;
 
         let (dev_id_assigned, dev_path, dev, actual_nr_queues, timings) = outcome?;
         if actual_nr_queues != nr_queues {

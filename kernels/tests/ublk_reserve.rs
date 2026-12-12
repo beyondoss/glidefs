@@ -1,11 +1,11 @@
 //! `glidefs_kernels::ublk_reserve_kernel` as the server calls it; each test is red under the `mut_*` feature named in its doc
 //! (`cargo test -p glidefs-kernels --features mut_x --test ublk_reserve`).
 //!
-//! `ur7` explores every interleaving of two adds, a delete, one recovery and one swap of the server on one name, and every success or failure of each
+//! `ur7` explores every interleaving of two adds, a delete (and its teardown), one recovery and one swap of the server on one name, and every success or failure of each
 //! register. A plain exhaustive search (this repo has no Stateright). Every transition is a call to the production kernel; the model owns only the
 //! scheduling and the reservation tokens, never a decision.
 
-use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, swap_may_run};
+use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, wait_step, WaitStep, WAIT_DEADLINE_MS};
 use std::collections::HashSet;
 
 const NEED: u64 = 1;
@@ -45,6 +45,7 @@ fn ur3_a_failed_register_releases_only_its_own_reservation() {
 #[test]
 fn ur4_a_delete_waits_for_a_pending_name() {
     assert_eq!(delete_action(Entry::Pending), Delete::Wait);
+    assert_eq!(delete_action(Entry::Closing), Delete::Wait);
     assert_eq!(delete_action(Entry::Live), Delete::Take);
     assert_eq!(delete_action(Entry::Absent), Delete::Nothing);
 }
@@ -57,12 +58,16 @@ fn ur5_a_recovery_inserts_only_over_an_absent_name() {
     assert!(!recover_may_insert(Entry::Live));
 }
 
-/// `mut_swap_ignores_pending`: the server is swapped only with no reservation pending.
+/// `mut_wait_never_gives_up`: a delete or a swap waiting for a register or a teardown proceeds with nothing in the way, waits below the deadline and gives up
+/// (loudly, by the caller) at it.
 #[test]
-fn ur6_the_server_is_swapped_only_when_idle() {
-    assert!(swap_may_run(0));
-    assert!(!swap_may_run(1));
-    assert!(!swap_may_run(7));
+fn ur6_a_wait_is_bounded() {
+    assert_eq!(wait_step(0, 0, WAIT_DEADLINE_MS), WaitStep::Proceed);
+    assert_eq!(wait_step(0, WAIT_DEADLINE_MS * 2, WAIT_DEADLINE_MS), WaitStep::Proceed);
+    assert_eq!(wait_step(1, 0, WAIT_DEADLINE_MS), WaitStep::Wait);
+    assert_eq!(wait_step(3, WAIT_DEADLINE_MS - 1, WAIT_DEADLINE_MS), WaitStep::Wait);
+    assert_eq!(wait_step(1, WAIT_DEADLINE_MS, WAIT_DEADLINE_MS), WaitStep::GiveUp);
+    assert_eq!(wait_step(1, WAIT_DEADLINE_MS * 9, WAIT_DEADLINE_MS), WaitStep::GiveUp);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -85,7 +90,7 @@ impl Add {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct S {
-    /// 0 Absent, 1 Pending, 2 Live (the kernel's `Entry` has no `Hash`).
+    /// 0 Absent, 1 Pending, 2 Live, 3 Closing (the kernel's `Entry` has no `Hash`).
     entry: u8,
     /// The token of the `Pending` entry: 1 or 2 for the add that minted it, 0 for none.
     owner: u8,
@@ -100,7 +105,7 @@ struct S {
 }
 
 fn ent(e: u8) -> Entry {
-    [Entry::Absent, Entry::Pending, Entry::Live][usize::from(e)]
+    [Entry::Absent, Entry::Pending, Entry::Live, Entry::Closing][usize::from(e)]
 }
 
 fn next(s: &S) -> Vec<S> {
@@ -158,14 +163,21 @@ fn next(s: &S) -> Vec<S> {
                 out.push(n);
             }
             Delete::Take => {
-                n.entry = 0;
-                n.held -= NEED;
-                n.devices -= 1;
-                n.del_done = true;
+                // The device leaves the table and its teardown starts: the name is `Closing` and keeps its slots until the teardown ends.
+                n.entry = 3;
                 out.push(n);
             }
             Delete::Wait => {} // blocked until the commit settles the entry
         }
+    }
+    if s.entry == 3 {
+        // The teardown ends: the device is gone, the slots are free, the delete returns.
+        let mut n = *s;
+        n.entry = 0;
+        n.held -= NEED;
+        n.devices -= 1;
+        n.del_done = true;
+        out.push(n);
     }
     if !s.recovered {
         // A recovery brings a QUIESCED device back for the name, but only over an absent one.
@@ -180,8 +192,8 @@ fn next(s: &S) -> Vec<S> {
     }
     if !s.swapped {
         // The server is replaced (handoff cutover, shutdown, revival), only with no reservation pending. A live device is quiesced with it.
-        let pending = u64::from(s.entry == 1);
-        if swap_may_run(pending) {
+        let blockers = u64::from(s.entry == 1 || s.entry == 3);
+        if wait_step(blockers, 0, WAIT_DEADLINE_MS) == WaitStep::Proceed {
             let mut n = *s;
             n.swapped = true;
             n.devices -= u8::from(s.entry == 2);

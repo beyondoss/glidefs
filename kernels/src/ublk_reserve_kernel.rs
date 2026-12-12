@@ -19,16 +19,16 @@
 //! * [`thm_a_failed_register_releases_its_reservation`]: a failed register under `Pending` is `Release`, its slots leave the held count (`held_after`),
 //!   and the entry is `Absent` again; a failed register under any other entry changes nothing (it never frees another device's slots).
 //! * [`thm_no_name_stays_pending`]: settling a register's own reservation (either outcome) leaves the entry non-`Pending`; `recover_may_insert` is true exactly
-//!   for an `Absent` name (a recovery never lands on a reservation); `swap_may_run` is true exactly with no reservation pending. Liveness: an absent name accepts
-//!   a recovery, and a server with nothing pending may be swapped.
+//!   for an `Absent` name (a recovery never lands on a reservation)). Liveness: an absent name accepts a recovery.
+//! * [`thm_a_wait_is_bounded`]: a delete or a server swap waiting for a register or a teardown (`wait_step`) proceeds with nothing in the way, waits below
+//!   `WAIT_DEADLINE_MS`, and fails loudly at it: no wait is unbounded and none gives up early.
 //! * [`thm_held_slots_never_exceed_capacity`]: from `held <= capacity`, a grant, a publish and a release each leave `held <= capacity`.
 //! * [`thm_a_delete_never_passes_a_pending_name`]: `delete_action` is `Wait` exactly for `Pending`, `Take` exactly for `Live`; liveness: `settle` always
 //!   leaves the entry non-`Pending`, so the wait ends.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and `tests/ublk_reserve.rs` fail):
 //! `mut_register_under_no_reservation` (a successful register is published whatever the entry), `mut_publish_under_other_reservation` (another add's
-//! reservation counts as the register's own), `mut_recover_ignores_reservation` (a recovery inserts over a reservation), `mut_swap_ignores_pending` (the
-//! server is swapped under a running register), `mut_failed_register_keeps_slots` (a failed register
+//! reservation counts as the register's own), `mut_recover_ignores_reservation` (a recovery inserts over a reservation), `mut_wait_never_gives_up` (a delete or swap waits for ever), `mut_failed_register_keeps_slots` (a failed register
 //! keeps its reservation), `mut_delete_ignores_pending` (a delete finding `Pending` reports nothing to do, so the device is published after it).
 
 use vstd::prelude::*;
@@ -44,6 +44,8 @@ pub enum Entry {
     Pending,
     /// A published device.
     Live,
+    /// A device taken out of the table whose teardown is still running (`STOP_DEV`, `DEL_DEV`): the name is not free until it ends.
+    Closing,
 }
 
 /// The answer to a reservation request.
@@ -181,7 +183,7 @@ pub enum Delete {
     Nothing,
     /// A live device: take it and tear it down.
     Take,
-    /// A register is running: wait for its commit, then look again.
+    /// A register is running, or a teardown: wait for it to end, then look again (bounded by [`wait_step`]).
     Wait,
 }
 
@@ -190,6 +192,7 @@ pub open spec fn delete_spec(entry: Entry) -> Delete {
         Entry::Absent => Delete::Nothing,
         Entry::Live => Delete::Take,
         Entry::Pending => Delete::Wait,
+        Entry::Closing => Delete::Wait,
     }
 }
 
@@ -202,6 +205,7 @@ pub fn delete_action(entry: Entry) -> (r: Delete)
         Entry::Absent => Delete::Nothing,
         Entry::Live => Delete::Take,
         Entry::Pending => Delete::Wait,
+        Entry::Closing => Delete::Wait,
     }
 }
 
@@ -236,23 +240,56 @@ pub fn recover_may_insert(entry: Entry) -> (r: bool)
     match entry { Entry::Live => false, _ => true }
 }
 
-/// Whether the router may swap the whole server out (handoff cutover, shutdown, revival): only when no register is running, since a register owns a share of
-/// the server's worker pool.
-#[cfg(not(feature = "mut_swap_ignores_pending"))]
-pub fn swap_may_run(pending: u64) -> (r: bool)
-    ensures
-        r == (pending == 0),
-{
-    pending == 0
+/// Longest a delete or a server swap waits for a register or a teardown to end, in ms.
+pub const WAIT_DEADLINE_MS: u64 = 60000;
+
+/// What a waiter does next.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum WaitStep {
+    /// Nothing is in the way: go on.
+    Proceed,
+    /// Something is in the way and the deadline is not reached: wait for the next commit.
+    Wait,
+    /// Something is still in the way at the deadline: fail loudly (an error, never a hang or a silent go-on).
+    GiveUp,
 }
 
-/// Mutation: the server is swapped under running registers.
-#[cfg(feature = "mut_swap_ignores_pending")]
-pub fn swap_may_run(pending: u64) -> (r: bool)
+pub open spec fn wait_step_spec(blockers: u64, elapsed_ms: u64, deadline_ms: u64) -> WaitStep {
+    if blockers == 0 {
+        WaitStep::Proceed
+    } else if elapsed_ms < deadline_ms {
+        WaitStep::Wait
+    } else {
+        WaitStep::GiveUp
+    }
+}
+
+/// `blockers`: registers running (for a swap: all of them; for a delete: 1 when the name is `Pending` or `Closing`, else 0).
+#[cfg(not(feature = "mut_wait_never_gives_up"))]
+pub fn wait_step(blockers: u64, elapsed_ms: u64, deadline_ms: u64) -> (r: WaitStep)
     ensures
-        r == (pending == 0),
+        r == wait_step_spec(blockers, elapsed_ms, deadline_ms),
 {
-    true
+    if blockers == 0 {
+        WaitStep::Proceed
+    } else if elapsed_ms < deadline_ms {
+        WaitStep::Wait
+    } else {
+        WaitStep::GiveUp
+    }
+}
+
+/// Mutation: a waiter never gives up.
+#[cfg(feature = "mut_wait_never_gives_up")]
+pub fn wait_step(blockers: u64, elapsed_ms: u64, deadline_ms: u64) -> (r: WaitStep)
+    ensures
+        r == wait_step_spec(blockers, elapsed_ms, deadline_ms),
+{
+    if blockers == 0 {
+        WaitStep::Proceed
+    } else {
+        WaitStep::Wait
+    }
 }
 
 pub proof fn thm_a_name_is_reserved_only_when_absent_and_its_slots_fit(entry: Entry, held: u64, need: u64, capacity: u64)
@@ -296,7 +333,6 @@ pub proof fn thm_no_name_stays_pending(entry: Entry, own: bool, registered: bool
         entry == Entry::Pending && own ==> entry_after(entry, settle_spec(entry, own, registered)) != Entry::Pending,
         recover_may_insert_spec(entry) ==> entry == Entry::Absent,
         entry == Entry::Absent ==> recover_may_insert_spec(entry),
-        swap_may_run_spec(pending) <==> pending == 0,
 {
 }
 
@@ -304,8 +340,14 @@ pub open spec fn recover_may_insert_spec(entry: Entry) -> bool {
     entry == Entry::Absent
 }
 
-pub open spec fn swap_may_run_spec(pending: u64) -> bool {
-    pending == 0
+/// Every wait ends: with nothing in the way it proceeds, with something in the way it waits only below the deadline and gives up at it (so the time left,
+/// `deadline - elapsed`, is a ranking that falls to the loud failure), and a waiter never gives up with nothing in the way.
+pub proof fn thm_a_wait_is_bounded(blockers: u64, elapsed_ms: u64, deadline_ms: u64)
+    ensures
+        blockers == 0 ==> wait_step_spec(blockers, elapsed_ms, deadline_ms) == WaitStep::Proceed,
+        blockers > 0 && elapsed_ms < deadline_ms ==> wait_step_spec(blockers, elapsed_ms, deadline_ms) == WaitStep::Wait,
+        blockers > 0 && elapsed_ms >= deadline_ms ==> wait_step_spec(blockers, elapsed_ms, deadline_ms) == WaitStep::GiveUp,
+{
 }
 
 pub proof fn thm_held_slots_never_exceed_capacity(entry: Entry, own: bool, held: u64, need: u64, capacity: u64, registered: bool)
@@ -323,7 +365,7 @@ pub proof fn thm_held_slots_never_exceed_capacity(entry: Entry, own: bool, held:
 
 pub proof fn thm_a_delete_never_passes_a_pending_name(entry: Entry, own: bool, registered: bool)
     ensures
-        delete_spec(entry) == Delete::Wait <==> entry == Entry::Pending,
+        delete_spec(entry) == Delete::Wait <==> (entry == Entry::Pending || entry == Entry::Closing),
         delete_spec(entry) == Delete::Take <==> entry == Entry::Live,
         // Liveness partner: whatever a settle does, a `Pending` entry does not stay `Pending`, so a waiting delete is released.
         entry == Entry::Pending && own ==> entry_after(entry, settle_spec(entry, own, registered)) != Entry::Pending,
