@@ -127,6 +127,7 @@ pub open spec fn settle_spec(entry: Entry, own: bool, registered: bool) -> Settl
 
 /// `entry`: what the table holds for the name at commit; `own`: that entry is `Pending` under this register's own token; `registered`: the kernel device is up.
 #[cfg(not(any(feature = "mut_register_under_no_reservation", feature = "mut_failed_register_keeps_slots", feature = "mut_publish_under_other_reservation")))]
+#[allow(clippy::collapsible_else_if)] // verus! exec code: keep the form Verus verifies
 pub fn settle(entry: Entry, own: bool, registered: bool) -> (r: Settle)
     ensures
         r == settle_spec(entry, own, registered),
@@ -246,6 +247,7 @@ pub fn delete_action(entry: Entry) -> (r: Delete)
 /// Whether a recovery (a restart's scan, a handoff successor's takeover) may insert a device it brought back for a name: only over an absent name. A name
 /// with a device is already served; a name with a reservation has a register running that will publish its own.
 #[cfg(not(feature = "mut_recover_ignores_reservation"))]
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 pub fn recover_may_insert(entry: Entry) -> (r: bool)
     ensures
         r == (entry == Entry::Absent),

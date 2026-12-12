@@ -152,6 +152,7 @@ mut_h_succeeded_reopens	-	kernels	-
 mut_purge_refuses_manifest	y	kernels	-
 mut_purge_gate_family_set_drifts	y	kernels	-
 mut_purge_refuses_d_keys	y	kernels	-
+mut_purge_shape_omits_owners	y	kernels	-
 mut_pw_higher_tok_reads_dead	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1

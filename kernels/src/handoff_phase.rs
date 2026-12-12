@@ -528,6 +528,7 @@ pub open spec fn abort_spec(f: Failed, reaped: bool) -> Abort {
 
 /// The predecessor's answer to a failure after the freeze, given whether the successor was killed and reaped. Every failure path of
 /// `run_protocol` takes it; the production code reopens the gates and revives exactly as it says.
+#[allow(clippy::if_same_then_else)] // verus! exec code: branches kept separate to mirror the spec
 pub fn abort_verdict(f: Failed, reaped: bool) -> (r: Abort)
     ensures
         r == abort_spec(f, reaped),

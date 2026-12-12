@@ -176,6 +176,7 @@ pub open spec fn scan_verdict_spec(name: Seq<u8>, state: u32, placed: bool, regi
 
 /// `placed`: the run-dir JSON names an export and the router has a handler for it; `registered`: that export already has a device.
 #[cfg(not(feature = "mut_scan_ignores_ownership"))]
+#[allow(clippy::if_same_then_else)] // verus! exec code: branches kept separate to mirror the spec
 pub fn scan_verdict(name: &[u8], state: u32, placed: bool, registered: bool) -> (r: Scan)
     ensures
         r == scan_verdict_spec(name@, state, placed, registered),
@@ -382,6 +383,7 @@ pub open spec fn add_id_after_spec(res: i32, asked_id: i32) -> AddId {
 }
 
 /// `res`: the `ADD_DEV` result; `asked_id`: the id it asked for (`-1`: any).
+#[allow(clippy::if_same_then_else)] // verus! exec code: branches kept separate to mirror the spec
 pub fn add_id_after(res: i32, asked_id: i32) -> (r: AddId)
     ensures
         r == add_id_after_spec(res, asked_id),
