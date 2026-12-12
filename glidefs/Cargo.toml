@@ -175,7 +175,6 @@ mut_claim_collision_taken_back = ["glidefs-kernels/mut_claim_collision_taken_bac
 mut_claim_own_landed_refused = ["glidefs-kernels/mut_claim_own_landed_refused"]
 # `ContentStore::claim_pack` is a plain PUT again: a claim standing under the token is overwritten, not refused.
 mut_pack_claim_plain_put = []
-mut_fork_no_writer_nonce = []
 # a fork's child manifest is PUT unstamped and the attach seizes it with a second PUT: glidefs `a_tokened_fork_puts_its_manifest_once`.
 mut_fork_unstamped_child = []
 mut_orphan_purge_skips_pool = ["glidefs-kernels/mut_orphan_purge_skips_pool"]

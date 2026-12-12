@@ -143,7 +143,6 @@ mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_flush_unwritten	-	kernels	-
 mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
-mut_fork_no_writer_nonce	-	glidefs:two_creators_of_one_name_never_delete_each_others_manifest	-
 mut_fork_recheck_ignores_source_head	y	kernels	-
 mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-

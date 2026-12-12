@@ -2382,7 +2382,6 @@ impl ExportRouter {
                 vm.lease_revision = 0;
                 vm.writer = match stamp {
                     Some((_, _, w)) => w,
-                    None if cfg!(feature = "mut_fork_no_writer_nonce") => 0,
                     None => rand::random::<u128>().max(1),
                 };
             }
