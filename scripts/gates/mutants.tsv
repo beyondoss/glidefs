@@ -218,6 +218,8 @@ mut_metastore_deleted_is_exists	y	kernels	-
 mut_metastore_other_is_rejected	y	kernels	-
 mut_metastore_retries	-	glidefs:a_conditional_write_that_applied_then_answered_5xx_is_ambiguous	-
 mut_ddb_eventual_read	-	glidefs:the_dynamodb_requests_are_consistent_reads	-
+mut_create_ungated	-	glidefs:a_create_on_a_restored_table_is_refused_with_no_write	-
+mut_resolve_ungated	-	glidefs:a_resolve_on_a_restored_table_is_refused_with_no_write	-
 mut_ddb_list_stops_at_first_page	-	glidefs:a_dynamodb_list_follows_every_page	-
 mut_move_forgets_syncing	claimed	kernels	GATES-1
 mut_mp_abort_never_gives_up	-	kernels	-
