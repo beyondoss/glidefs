@@ -308,6 +308,12 @@ mut_worker_panic_forgiven	-	glidefs:a_worker_that_panicked_fails_the_shutdown	-
 mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
 mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-
 mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
+mut_slot_lost_unbounded	y	kernels	-
+mut_zero_held_conflict_halts	y	kernels	-
+mut_live_peer_silent	y	kernels	-
+mut_restage_skips_syncing	y	kernels	-
+mut_slot_lost_keeps_old_keys	y	kernels	-
+mut_restage_everything	y	kernels	-
 mut_scratch_marker_reclaimable	y	glidefs:test_a_bless_scratchs_marker_blocks_the_delete_of_a_pack_marked_dead_before_it	-
 mut_scratch_markers_kept_after_drop	y	glidefs:test_a_scratchs_end_releases_the_markers_its_store_holds	-
 mut_scratch_token_shared	y	glidefs:test_two_blesses_of_a_name_write_different_scratch_markers	-
