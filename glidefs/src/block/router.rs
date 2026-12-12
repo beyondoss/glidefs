@@ -9448,7 +9448,8 @@ mod tests {
         async fn keys(&self) -> std::collections::BTreeSet<String> {
             use futures::TryStreamExt;
             let all: Vec<object_store::ObjectMeta> = self.inner.list(None).try_collect().await.unwrap();
-            all.into_iter().map(|m| m.location.to_string()).collect()
+            // `copy.epoch` is the prefix's copy counter (Theorem H), not part of any child: it outlives the fork and its purge.
+            all.into_iter().map(|m| m.location.to_string()).filter(|k| !k.ends_with("/copy.epoch")).collect()
         }
     }
 

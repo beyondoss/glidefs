@@ -4357,9 +4357,9 @@ mod tests {
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
         // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
-        // snapshot's manifest after the child is PUT: the source is served from the cache with no HEAD of its own), 2 PUTs (the child
-        // manifest, the definition), 0 LISTs.
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 2, 0), "{}", store.table());
+        // snapshot's manifest after the child is PUT: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
+        // manifest, the copy epoch (Theorem H), the definition), 0 LISTs.
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -4438,7 +4438,7 @@ mod tests {
         eprintln!("== TOKENED FORK requests ==\n{}", store.table());
         eprintln!("TOKENED FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
         assert_eq!(store.count("PUT", "/manifests/box1"), 1, "the child manifest is PUT once:\n{}", store.table());
-        assert_eq!(store.total("PUT"), 2, "the child manifest and the definition:\n{}", store.table());
+        assert_eq!(store.total("PUT"), 3, "the child manifest, the copy epoch and the definition:\n{}", store.table());
 
         // The one PUT carries the caller's token and the attempt's nonce, as the seize would have written them.
         let stored = object_store::ObjectStore::get(&store.inner, &object_store::path::Path::from("test/exports/base/manifests/box1")).await.unwrap().bytes().await.unwrap();
