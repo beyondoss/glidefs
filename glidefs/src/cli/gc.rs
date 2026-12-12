@@ -27,6 +27,8 @@ use crate::block::volume_manifest::VolumeManifest;
 use crate::config::Settings;
 use crate::parse_object_store::parse_url_opts;
 
+mod pass;
+
 // ---------------------------------------------------------------------------
 // GC State (persisted between runs for grace period tracking)
 // ---------------------------------------------------------------------------
@@ -253,6 +255,22 @@ struct GcStats {
     creating_heads_failed: usize,
     /// Prefixes the total-wipe guard refused (no head, yet packs or snapshots): nothing in them was judged or deleted, and the run exits non-zero.
     total_wipe_refused: usize,
+    // The v5.1 `p/` pass (`gc_pass::Gc`, `gc/pass.rs`): passes that ended with a verdict, passes that did not (nothing deleted by them), and what the
+    // last pass of each pool found and removed.
+    passes_done: usize,
+    pass_no_verdict: usize,
+    pass_own_record_lost: usize,
+    /// Passes refused because the pool still holds an old-layout `snapshots/` object (a root class the pass cannot read).
+    pass_legacy_snapshots_refused: usize,
+    pass_candidates: usize,
+    pass_heads: usize,
+    pass_packs_deleted: usize,
+    pass_snapshots_removed: usize,
+    pass_tombs_removed: usize,
+    pass_deletes_failed: usize,
+    pass_snapshots_waiting: usize,
+    /// Keys of a licensed delete the run's `--max-deletes` budget refused (left for the next run).
+    pass_budget_denied: usize,
 }
 
 impl GcStats {
@@ -304,6 +322,18 @@ impl GcStats {
         self.index_orphans_deleted += other.index_orphans_deleted;
         self.index_unreadable += other.index_unreadable;
         self.index_deletes_failed += other.index_deletes_failed;
+        self.passes_done += other.passes_done;
+        self.pass_no_verdict += other.pass_no_verdict;
+        self.pass_own_record_lost += other.pass_own_record_lost;
+        self.pass_legacy_snapshots_refused += other.pass_legacy_snapshots_refused;
+        self.pass_candidates += other.pass_candidates;
+        self.pass_heads += other.pass_heads;
+        self.pass_packs_deleted += other.pass_packs_deleted;
+        self.pass_snapshots_removed += other.pass_snapshots_removed;
+        self.pass_tombs_removed += other.pass_tombs_removed;
+        self.pass_deletes_failed += other.pass_deletes_failed;
+        self.pass_snapshots_waiting += other.pass_snapshots_waiting;
+        self.pass_budget_denied += other.pass_budget_denied;
     }
 }
 
@@ -319,6 +349,8 @@ pub async fn run_gc(
     state_file: PathBuf,
     abandon_bless: Option<String>,
     pool_drained: Vec<String>,
+    collector_id: Option<String>,
+    quarantine: Vec<String>,
 ) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -375,6 +407,10 @@ pub async fn run_gc(
         return Ok(());
     }
 
+    // The `p/` collector's identity (DESIGN-v5.1 s5.1): configured, stable across restarts; the boot nonce is this process's.
+    let collector_id = collector_id.context("--collector-id is required: it names this collector's pass records (P/gc.pass/{id}/), stable across restarts")?;
+    let collector = pass::Collector::new(&collector_id, quarantine)?;
+
     // Load GC state
     let mut state = GcState::load(&state_file)?;
 
@@ -388,6 +424,7 @@ pub async fn run_gc(
         index_delete.as_ref(),
         Some(&metastore),
         &pool_drained,
+        &collector,
     )
     .await?;
 
@@ -403,6 +440,13 @@ pub async fn run_gc(
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
     println!("Total-wipe refusals:     {}", stats.total_wipe_refused);
+    println!("p/ passes with a verdict: {}", stats.passes_done);
+    println!("p/ passes with none:     {} (own record lost: {}, old-layout snapshots in the pool: {})", stats.pass_no_verdict, stats.pass_own_record_lost, stats.pass_legacy_snapshots_refused);
+    println!("p/ candidates listed:    {}", stats.pass_candidates);
+    println!("p/ heads read:           {}", stats.pass_heads);
+    println!("p/ packs deleted:        {}", stats.pass_packs_deleted);
+    println!("p/ deletes failed:       {} (budget denied: {})", stats.pass_deletes_failed, stats.pass_budget_denied);
+    println!("s/ snapshots removed:    {} (waiting on an open pass record: {}), tombs removed: {}", stats.pass_snapshots_removed, stats.pass_snapshots_waiting, stats.pass_tombs_removed);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
@@ -444,6 +488,9 @@ pub async fn run_gc(
     if stats.total_wipe_refused > 0 {
         anyhow::bail!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused);
     }
+    if stats.pass_no_verdict > 0 {
+        anyhow::bail!("{} p/ pass(es) had no verdict (a read or listing failed, the own record was lost, or the pool holds old-layout snapshots): nothing was deleted by them", stats.pass_no_verdict);
+    }
     Ok(())
 }
 
@@ -469,6 +516,7 @@ async fn gc_orchestrate(
     index_delete: Option<&crate::parse_object_store::S3Delete>,
     metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
     pool_drained: &[String],
+    collector: &pass::Collector,
 ) -> Result<GcStats> {
     let prefixes = discover_s3_prefixes(&**object_store, db_path).await?;
     info!(count = prefixes.len(), "discovered S3 prefixes");
@@ -485,7 +533,7 @@ async fn gc_orchestrate(
             let drained = prefix.rsplit_once("/exports/").is_some_and(|(_, pool)| pool_drained.iter().any(|d| d == pool));
             async move {
                 let content_store = ContentStore::new(store, prefix).with_metastore(meta);
-                reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run, drained).await
+                reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run, drained, collector).await
             }
         })
         .buffer_unordered(16)
@@ -1198,12 +1246,18 @@ async fn reconcile_prefix(
     budget: &AtomicUsize,
     dry_run: bool,
     pool_drained: bool,
+    collector: &pass::Collector,
 ) -> Result<(GcStateDelta, GcStats)> {
-    // The guard runs before every phase of the pool (the Creating reaper, the packs, the oci blobs): a refusal stops them all.
+    // The guard runs before every phase of the pool (the `p/` pass, the Creating reaper, the `chunks/` packs, the oci blobs): a refusal stops them all.
     if let Some(stats) = total_wipe_refusal(content_store, pool_drained).await {
         return Ok((GcStateDelta::default(), stats));
     }
+    // `p/` and `m/` (a volume's packs and DynamoDB spills) are collected by the `gc_pass` state machine (s9.2); `chunks/` (base and layer packs,
+    // s9.5) by the collector below.
+    let mut pass_stats = GcStats::default();
+    pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut pass_stats).await;
     let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run).await?;
+    stats.merge(pass_stats);
     let (blob_delta, blob_stats) = reconcile_oci_blobs(content_store.object_store(), content_store.base_path(), state, grace_period, budget, dry_run).await?;
     delta.merge(blob_delta);
     stats.merge(blob_stats);
@@ -2297,6 +2351,7 @@ pub async fn reconcile_prefix_bare_for_test(
     pool_drained: bool,
 ) -> Result<GcTestReport> {
     let budget = AtomicUsize::new(max_deletes);
+    let collector = pass::Collector::new("test-collector", Vec::new())?;
     let (delta, stats) = reconcile_prefix(
         content_store,
         state,
@@ -2304,6 +2359,7 @@ pub async fn reconcile_prefix_bare_for_test(
         &budget,
         dry_run,
         pool_drained,
+        &collector,
     )
     .await?;
     state.apply_delta(delta);
@@ -2342,6 +2398,13 @@ pub struct GcTestReport {
 impl GcTestReport {
     pub fn total_wipe_refused(&self) -> usize {
         self.stats.total_wipe_refused
+    }
+    /// Passes of the `p/` collector that had no verdict.
+    pub fn pass_no_verdict(&self) -> usize {
+        self.stats.pass_no_verdict
+    }
+    pub fn pass_packs_deleted(&self) -> usize {
+        self.stats.pass_packs_deleted
     }
     pub fn manifests_scanned(&self) -> usize {
         self.stats.manifests_scanned
@@ -2448,6 +2511,14 @@ impl GcTestReport {
 
 #[cfg(test)]
 mod hop_tests;
+#[cfg(test)]
+mod pass_tests;
+
+/// The collector the tests that call `gc_orchestrate` run as.
+#[cfg(test)]
+fn test_collector() -> pass::Collector {
+    pass::Collector::new("test-collector", Vec::new()).unwrap()
+}
 #[cfg(test)]
 #[path = "gc_cost_test.rs"]
 mod gc_cost;
@@ -2727,7 +2798,7 @@ mod tests {
             ObjectPath::from("register"),
         ));
         let mut state = GcState::default();
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&empty), &[]).await.unwrap();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&empty), &[], &test_collector()).await.unwrap();
         assert_eq!(stats.total_wipe_refused, 1);
         assert_eq!(
             (stats.packs_deleted, stats.oci_blobs_deleted, stats.layers_deleted, stats.index_entries_checked, stats.creating_heads_reaped),
@@ -2737,7 +2808,7 @@ mod tests {
         assert_eq!(all_keys(&s3).await, before, "the store is untouched");
 
         // A pool named drained, whose register is empty: released.
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&empty), &["vm1".to_string()]).await.unwrap();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&empty), &["vm1".to_string()], &test_collector()).await.unwrap();
         assert_eq!(stats.total_wipe_refused, 0);
         assert_eq!((stats.packs_deleted, stats.oci_blobs_deleted), (1, 1), "the drained pool's pack and unnamed blob are reclaimed");
     }
@@ -2790,7 +2861,7 @@ mod tests {
         s3.put(&ObjectPath::from("test/index/snapshots/vm9@1.json"), vec![1u8].into()).await.unwrap();
         let down: Arc<dyn crate::metastore::MetaStore> = Arc::new(Down);
         let mut state = GcState::default();
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&down), &[]).await.unwrap();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&down), &[], &test_collector()).await.unwrap();
         assert_eq!(stats.total_wipe_refused, 1, "counted as a refusal (run_gc bails on it: non-zero exit)");
         assert_eq!((stats.packs_deleted, stats.layers_deleted, stats.index_entries_checked), (0, 0, 0), "no phase ran");
     }
@@ -2811,7 +2882,7 @@ mod tests {
             .await
             .unwrap();
         let mut state = GcState::default();
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, None, &["vm1".to_string()]).await.unwrap();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, None, &["vm1".to_string()], &test_collector()).await.unwrap();
         assert_eq!((stats.total_wipe_refused, stats.packs_deleted, stats.live_packs), (0, 0, 1));
     }
 
@@ -5013,6 +5084,7 @@ mod tests {
             None,
             None,
             &[],
+            &test_collector(),
         )
         .await
         .unwrap();

@@ -121,6 +121,20 @@ mut_tomb_before_object = ["glidefs-kernels/mut_tomb_before_object"]
 mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots_left"]
 mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
 mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
+mut_pass_margin_ignored = ["glidefs-kernels/mut_pass_margin_ignored"]
+# The production `p/` pass (`cli/gc/pass.rs`, `cli/gc/pass_tests.rs`): each is red in the named test.
+# The collector does not turn the s5.2 margin on: the first pass of a run deletes.
+mut_gc_pass_margin_off = []
+# A dry run sends the data DELETEs.
+mut_gc_pass_dry_run_deletes = []
+# `--max-deletes` caps nothing.
+mut_gc_pass_budget_ignored = []
+# A base's names are not read.
+mut_gc_pass_base_unread = []
+# The old-layout `snapshots/` root class is not checked at the `s/` LIST.
+mut_gc_pass_legacy_snapshots_unchecked = []
+# A failed LIST is answered with an empty page.
+mut_gc_pass_list_error_is_empty = []
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
 mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
