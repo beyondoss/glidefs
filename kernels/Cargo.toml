@@ -42,6 +42,19 @@ mut_ambiguous_not_landed = []
 mut_own_conflict_ends_the_drain = []
 mut_cache_serves_unchecked = []
 
+# manifest_publish (K7, head register conflict rows, design v5.1 s4.3, F1)
+# SlotLost on every equal-token foreign commit (v5's rule): `a_second_equal_token_commit_is_a_live_peer`.
+mut_slot_lost_unbounded = []
+# origin/main's `on_conflict` for an unfenced writer: every foreign commit under held == 0 is a Conflict, ahead of Rebase and SlotLost (liveness red): `a_dead_predecessors_commit_is_slot_lost_at_zero_held`.
+mut_zero_held_conflict_halts = []
+# A LivePeer halts without the metric and the alert: `a_live_peer_halts_loudly`.
+mut_live_peer_silent = []
+# restage_plan leaves a Syncing block unnamed by the stored head behind: `restage_covers_every_unnamed_local_block`.
+mut_restage_skips_syncing = []
+# restage_plan keeps an uploaded block's old key although the stored head does not name it: `restage_covers_every_unnamed_local_block`.
+mut_slot_lost_keeps_old_keys = []
+# restage_plan re-stages every block, Clean and named ones too: `restage_covers_every_unnamed_local_block`.
+mut_restage_everything = []
 # purge_plan (K8, design v5.1 s8, F4)
 # The head is deleted right after the claim: `a_slow_purge_deletes_the_head_last`.
 mut_head_deleted_first = []
