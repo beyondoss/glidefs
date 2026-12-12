@@ -2908,6 +2908,11 @@ pub open spec fn name_manifests() -> Seq<u8> {
     seq![109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8]
 }
 
+/// `bases` (the literal directory a promote's base manifest lives in: `manifests/bases/{name}`)
+pub open spec fn word_bases() -> Seq<u8> {
+    seq![98u8, 97u8, 115u8, 101u8, 115u8]
+}
+
 /// `chunks`
 pub open spec fn name_chunks() -> Seq<u8> {
     seq![99u8, 104u8, 117u8, 110u8, 107u8, 115u8]
@@ -3127,8 +3132,23 @@ pub open spec fn owner_tree(t: Seq<u8>) -> bool {
     false
 }
 
+/// `t` is the literal directory a promote's base manifest lives in (`manifests/bases/{name}`).
+#[cfg(not(feature = "mut_shape_drops_manifest_bases"))]
+pub open spec fn base_tree(t: Seq<u8>) -> bool {
+    t =~= word_bases()
+}
+
+/// Mutation `mut_shape_drops_manifest_bases`: the shape gate leaves out `manifests/bases/{name}`, so a purge refuses a refused promote's own base
+/// (no refusal changes: only `thm_the_keys_a_purge_deletes_today_are_allowed` falls).
+#[cfg(feature = "mut_shape_drops_manifest_bases")]
+pub open spec fn base_tree(t: Seq<u8>) -> bool {
+    false
+}
+
 /// The segments of a key under `{db}/` (`sg = split(key after "{db}/")`) that a purge deletes today, and no others:
 /// * `exports/{pool}/manifests/{name}` (`ContentStore::delete_manifest`),
+/// * `exports/{pool}/manifests/bases/{name}` (a refused promote's own base: `ExportRouter::settle_child` -> `ContentStore::delete_manifest`, router.rs
+///   `Act::Delete`; the literal word `bases`, then exactly one non-empty segment),
 /// * `exports/{pool}/snapshots/{name}/{seq}` and `exports/{pool}/snapshot-owners/{name}/{owner}[/{closed}]` (`delete_all_snapshots`),
 /// * `exports/{name}/export.json` (`delete_export_definition`),
 /// * `index/images/{name}.json` (`delete_own_image_entry`) and `index/snapshots/{name}@{seq}.json` (`delete_snapshot_index_entries`, the gc sweep).
@@ -3137,6 +3157,7 @@ pub open spec fn shape_segs(sg: Seq<Seq<u8>>) -> bool {
     let n = sg.len();
     (n == 3 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= word_export_json())
         || (n == 4 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && sg[3].len() > 0)
+        || (n == 5 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && base_tree(sg[3]) && sg[4].len() > 0)
         || ((n == 5 || n == 6) && sg[0] =~= word_exports() && sg[1].len() > 0
             && (sg[2] =~= word_snapshots() || owner_tree(sg[2]))
             && sg[3].len() > 0 && sg[4].len() > 0 && (n == 5 || sg[5].len() > 0))
@@ -3215,6 +3236,34 @@ proof fn lemma_allow_manifest(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>)
     assert(split(t1) =~= seq![word_exports(), pool, name_manifests(), name]);
 }
 
+/// `exports/{pool}/manifests/bases/{name}` is allowed: it reads as a manifest (no family the gate refuses) and has the base shape.
+#[verifier::spinoff_prover]
+proof fn lemma_allow_base(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>)
+    requires no_slash(pool), pool.len() > 0, no_slash(name), name.len() > 0,
+    ensures purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + word_bases() + seq![47u8] + name)),
+{
+    lemma_words_no_slash();
+    lemma_lits();
+    let rel = lit_manifests() + word_bases() + seq![47u8] + name;
+    assert(starts_with(rel, lit_manifests())) by { assert(rel.subrange(0, 10) =~= lit_manifests()); }
+    assert(rel.len() > 10);
+    lemma_legacy_not_refused(db, pool, rel);
+    let pre = db + seq![47u8];
+    let key = pool_key(db, pool, rel);
+    let t4 = word_bases() + seq![47u8] + name;
+    let t3 = name_manifests() + seq![47u8] + t4;
+    let t2 = pool + seq![47u8] + t3;
+    let t1 = word_exports() + seq![47u8] + t2;
+    assert(key.skip(db.len() as int + 1) =~= t1);
+    assert(starts_with(key, pre)) by { assert(key.subrange(0, pre.len() as int) =~= pre); }
+    lemma_split_cons(word_exports(), t2);
+    lemma_split_cons(pool, t3);
+    lemma_split_cons(name_manifests(), t4);
+    lemma_split_cons(word_bases(), name);
+    lemma_split_one(name);
+    assert(split(t1) =~= seq![word_exports(), pool, name_manifests(), word_bases(), name]);
+}
+
 /// `exports/{name}/export.json` is allowed.
 #[verifier::spinoff_prover]
 proof fn lemma_allow_definition(db: Seq<u8>, name: Seq<u8>)
@@ -3291,6 +3340,7 @@ pub proof fn thm_the_keys_a_purge_deletes_today_are_allowed(db: Seq<u8>, pool: S
     requires no_slash(pool), pool.len() > 0, no_slash(name), name.len() > 0, listed_rest(rest),
     ensures
         purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + name)),
+        purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + word_bases() + seq![47u8] + name)),
         purge_allowed_spec(db, pool_key(db, pool, word_snapshots() + seq![47u8] + name + seq![47u8] + rest)),
         purge_allowed_spec(db, pool_key(db, pool, word_snapshot_owners() + seq![47u8] + name + seq![47u8] + rest)),
         purge_allowed_spec(db, pool_key(db, name, word_export_json())),
@@ -3300,6 +3350,7 @@ pub proof fn thm_the_keys_a_purge_deletes_today_are_allowed(db: Seq<u8>, pool: S
     lemma_words_no_slash();
     thm_the_legacy_purge_keys_are_not_refused(db, pool, name, rest);
     lemma_allow_manifest(db, pool, name);
+    lemma_allow_base(db, pool, name);
     lemma_shape_tree(db, pool, name, rest, word_snapshots());
     lemma_shape_tree(db, pool, name, rest, word_snapshot_owners());
     lemma_allow_definition(db, name);
@@ -3355,6 +3406,13 @@ proof fn lemma_shape_tree(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u
     }
 }
 
+/// `is_refused` over bytes: `key` is a refused family's key (a pack, spill, chunk or snapshot object), whatever its shape.
+pub fn purge_family_refused(db: &[u8], key: &[u8]) -> (r: bool)
+    ensures r == is_refused(db@, key@),
+{
+    !purge_allowed_impl(db, key)
+}
+
 /// `shape_ok` over bytes.
 #[verifier::spinoff_prover]
 fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
@@ -3396,6 +3454,7 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     let export_json: [u8; 11] = [101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 46u8, 106u8, 115u8, 111u8, 110u8];
     let manifests: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
     let json: [u8; 5] = [46u8, 106u8, 115u8, 111u8, 110u8];
+    let bases: [u8; 5] = [98u8, 97u8, 115u8, 101u8, 115u8];
     #[cfg(feature = "mut_purge_deletes_snapshot_object")]
     let s_lit: [u8; 1] = [115u8];
     proof {
@@ -3409,6 +3468,7 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
         assert(export_json@ =~= word_export_json());
         assert(manifests@ =~= name_manifests());
         assert(json@ =~= lit_json());
+        assert(bases@ =~= word_bases());
         assert(rest@ =~= key@.skip(db@.len() as int + 1));
     }
     let n = g.n;
@@ -3442,7 +3502,13 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
         let w2o = seg_is(rest, g.st[2], g.en[2], owners.as_slice());
         #[cfg(feature = "mut_purge_shape_omits_owners")]
         let w2o = false;
-        w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5])
+        let w2m = seg_is(rest, g.st[2], g.en[2], manifests.as_slice());
+        #[cfg(not(feature = "mut_shape_drops_manifest_bases"))]
+        let w3b = seg_is(rest, g.st[3], g.en[3], bases.as_slice());
+        #[cfg(feature = "mut_shape_drops_manifest_bases")]
+        let w3b = false;
+        (w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5]))
+            || (n == 5 && w0e && g.st[1] < g.en[1] && w2m && w3b && g.st[4] < g.en[4])
     } else {
         false
     };

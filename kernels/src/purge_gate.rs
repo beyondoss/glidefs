@@ -86,12 +86,24 @@ impl PurgeTarget {
 /// `{db}/exports/` carries. The grammar reads such a key as `/exports/...`, so a refused family's key is refused there too and a purge key
 /// is admitted; the target keeps the key as the store names it.
 pub fn purge_gate(db: &str, key: &str) -> Option<PurgeTarget> {
-    let allowed = if db.is_empty() && !key.starts_with('/') {
-        crate::key_grammar::purge_allowed(db.as_bytes(), format!("/{key}").as_bytes())
-    } else {
-        crate::key_grammar::purge_allowed(db.as_bytes(), key.as_bytes())
-    };
+    let allowed = with_grammar_key(db, key, |k| crate::key_grammar::purge_allowed(db.as_bytes(), k));
     if allowed { Some(PurgeTarget { key: key.to_string() }) } else { None }
+}
+
+/// Runs `f` on `key` as the grammar reads it: a bucket-root store's (empty `db`) unslashed key gains the leading `/` the grammar's `{db}/exports/`
+/// carries. The one place that normalization lives; [`purge_gate`] and [`purge_refusal`] both go through it.
+fn with_grammar_key<R>(db: &str, key: &str, f: impl FnOnce(&[u8]) -> R) -> R {
+    if db.is_empty() && !key.starts_with('/') { f(format!("/{key}").as_bytes()) } else { f(key.as_bytes()) }
+}
+
+/// Why [`purge_gate`] refused `key`: a refused family's key names its family first (a pack, spill, chunk or snapshot object), else the key is
+/// outside every shape a purge deletes.
+pub fn purge_refusal(db: &str, key: &str) -> &'static str {
+    if with_grammar_key(db, key, |k| crate::key_grammar::purge_family_refused(db.as_bytes(), k)) {
+        "it is a key of a refused family (a pack, spill, chunk or snapshot object)"
+    } else {
+        "not a shape a purge deletes"
+    }
 }
 
 #[cfg(test)]
@@ -108,6 +120,16 @@ mod tests {
         assert!(purge_gate("db", "db/exports/vol/export.json").is_some());
         assert!(purge_gate("db", "db/index/snapshots/vol@1").is_some());
         assert!(purge_gate("db", "db/index/images/vol.json").is_some());
+        // A promote's base (`manifests/bases/{name}`) is the one two-segment manifest a purge deletes; no deeper or shallower key is.
+        assert!(purge_gate("db", "db/exports/vol/manifests/bases/x").is_some());
+        // (`manifests/bases` is a manifest NAMED `bases`: the one-segment shape, admitted as on main.)
+        assert!(purge_gate("db", "db/exports/vol/manifests/bases").is_some());
+        for refused in ["db/exports/vol/manifests/bases/", "db/exports/vol/manifests/bases/x/y", "db/exports/vol/manifests/other/x"] {
+            assert!(purge_gate("db", refused).is_none(), "{refused}");
+        }
+        assert_eq!(purge_refusal("db", "db/exports/vol/manifests/bases/x/y"), "not a shape a purge deletes");
+        assert_ne!(purge_refusal("db", "db/exports/vol/chunks/0001/00000000000000ab.pack"), "not a shape a purge deletes", "a pack names its family");
+        assert_ne!(purge_refusal("db", "db/exports/pool/s/00ab/vol/0123456789abcdef0123456789abcdef/00000000000000000007"), "not a shape a purge deletes");
         // A volume named `chunks` has its definition at `{db}/exports/chunks/export.json`, which is no pack's key.
         assert!(purge_gate("db", "db/exports/chunks/export.json").is_some());
         // A store at a bucket's root has an empty `db`: its keys carry no leading slash, and the gate reads them the same way.
@@ -115,6 +137,9 @@ mod tests {
         assert!(purge_gate("", "exports/vol/manifests/vol").is_some());
         assert!(purge_gate("", "index/images/vol.json").is_some());
         assert!(purge_gate("", "exports/vol/chunks/0001/00000000000000ab.pack").is_none());
+        // A bucket-root store's refused pack key names its family, as a `db`-rooted one does.
+        assert_ne!(purge_refusal("", "exports/vol/chunks/0001/00000000000000ab.pack"), "not a shape a purge deletes");
+        assert_eq!(purge_refusal("", "exports/vol/manifests/bases/x/y"), "not a shape a purge deletes");
         // The new layout's keys (`key_grammar`): a pack, a spill and the snapshot objects (the object, its tomb, the incarnation tomb) are refused.
         let (h, inc, tok, seq) = ("00ab", "0123456789abcdef0123456789abcdef", "00000000000000000000000000000005", "00000000000000000007");
         for refused in [

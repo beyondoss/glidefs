@@ -38,8 +38,8 @@ pub enum ContentStoreError {
     #[error("a landed copy is not covered by the copy epoch and the epoch cannot be moved: {0}")]
     CopyUnfenced(String),
 
-    #[error("purge refused to delete {0}: it is a pack's key")]
-    PurgeRefused(String),
+    #[error("purge refused to delete {0}: {1}")]
+    PurgeRefused(String, &'static str),
 
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
@@ -315,17 +315,7 @@ pub enum ForkSource<'a> {
     Snapshot(&'a str, u64),
 }
 
-/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
-/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
-/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed.
-pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> glidefs_kernels::copy_verdict::SourceRead {
-    use glidefs_kernels::copy_verdict::{Head, SObs, SourceRead, sameness};
-    let s = match now {
-        None => SObs::Absent,
-        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
-    };
-    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
-}
+pub use glidefs_kernels::copy_verdict::fork_source_read;
 
 /// The recheck of a fork of a manifest (a base or a volume): `copy_verdict::copy_verdict` over [`fork_source_read`].
 pub fn fork_source_verdict(
@@ -867,7 +857,7 @@ impl ContentStore {
     pub async fn delete_manifest(&self, db: &str, name: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or(ContentStoreError::PurgeRefused(key))?;
+        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or_else(|| ContentStoreError::PurgeRefused(key.clone(), glidefs_kernels::purge_gate::purge_refusal(db, &key)))?;
         let path = ObjectPath::from(target.key());
         let result = self.object_store.delete(&path).await;
         self.record_s3_result(&result);
