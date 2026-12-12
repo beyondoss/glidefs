@@ -875,6 +875,39 @@ pub proof fn lemma_a_dead_scratch_marker_is_reclaimed(def: Def, token: (u64, u64
 {
 }
 
+/// A bless's claim on its base name (`promote_base::Slot::Claimed`, `bases/{name}`) may be reaped when its bless is dead: the same instant the collector
+/// may reclaim the scratch's markers ([`marker_reclaimable_at`]): the token is a TTL plus [`REAP_MARGIN_MS`] old. The collector deletes the claim BEFORE it
+/// reclaims a marker, so a base PUT that lands later (`If-Match` on the claim) is refused by the store: safety does not rest on this clock, only the
+/// liveness of a crashed bless's name and packs does (a collector whose clock runs ahead reaps a live bless's claim: that bless fails visibly at its
+/// publish and reruns).
+pub open spec fn claim_reapable_spec(bless_token: int, now_ms: int) -> bool {
+    scratch_marker_expired_spec(bless_token, now_ms - REAP_MARGIN_MS as int)
+}
+
+pub fn claim_reapable(bless_token: u64, now_ms: u64) -> (r: bool)
+    ensures
+        r == claim_reapable_spec(bless_token as int, now_ms as int),
+{
+    now_ms >= REAP_MARGIN_MS && scratch_marker_expired(bless_token, now_ms - REAP_MARGIN_MS)
+}
+
+/// A scratch's marker with no manifest is reclaimable exactly when its claim is reapable: one predicate, two uses (the sweep of stale claims, and the
+/// reap-before-reclaim of a marker).
+pub proof fn lemma_a_scratch_marker_is_reclaimed_exactly_when_its_claim_is_reapable(def: Def, token: (u64, u64), now_ms: int)
+    ensures
+        marker_reclaimable_at_spec(None, Holder::Scratch, def, token, now_ms) == claim_reapable_spec(token.0 as int, now_ms),
+{
+}
+
+/// Liveness: the claim of a bless past its TTL and the margin is reapable (a crashed bless's name is freed).
+pub proof fn lemma_a_dead_blesss_claim_is_reapable(token: int, now_ms: int)
+    requires
+        now_ms >= token / 65536 + SCRATCH_MARKER_TTL_MS as int + REAP_MARGIN_MS as int,
+    ensures
+        claim_reapable_spec(token, now_ms),
+{
+}
+
 /// How old a `Creating` head's last write must be before the collector reclaims it (ms): a create goes `Live` (or is rolled back) within seconds,
 /// so a head still `Creating` after a lease and the clock allowance is one whose creator died, or whose rollback delete failed and was forgotten with
 /// its process. It names the packs its manifest copied and so pins them as a root until it is deleted.

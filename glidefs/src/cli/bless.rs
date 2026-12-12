@@ -347,6 +347,9 @@ pub async fn run_bless_oci(
     let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
     crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
+    // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
+    // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
+    content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -619,6 +622,9 @@ pub async fn run_bless_oci_erofs(
         block_size: BLOCK_SIZE as usize,
     })?);
     crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
+    // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
+    // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
+    content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         device_size, BLOCK_SIZE,

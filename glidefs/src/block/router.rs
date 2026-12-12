@@ -3694,7 +3694,7 @@ impl ExportRouter {
         // cleanup still runs on that exit and removes the scratch manifest: the error says so.
         let cleanup = cs.end_scratch(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
             RouterError::Manifest(format!(
-                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} or release its markers (they pin the bless's packs): {e}; \
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name}, drop its claim or release its markers (they pin the bless's packs): {e}; \
                  a second bless of '{name}' answers BaseConflict and removes it"
             ))
         });
@@ -3764,6 +3764,12 @@ impl ExportRouter {
             block_size: self.block_size,
         })?);
         crate::block::lease::install_scratch_token(&self.object_store, &self.db_path, name, &cache).await.map_err(|e| RouterError::Manifest(e.to_string()))?;
+        // The name is claimed before anything is uploaded (`ContentStore::claim_base`): the base is published `If-Match` on the claim and the
+        // collector deletes it before it reclaims this scratch's markers, so a late PUT is refused. `end_scratch` drops it.
+        content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| match e {
+            crate::block::content_store::ContentStoreError::BaseClaimed(_) => RouterError::BaseConflict(name.to_string()),
+            e => RouterError::ContentStore(e),
+        })?;
         // Bless is offline + write-once/read-many: use the highest zstd level.
         cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 

@@ -178,9 +178,9 @@ impl Collector {
             Body::Head { packs, inc, tok, published, .. } => {
                 Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs), spill: None }
             }
-            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs), spill: None },
+            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs) },
             Body::Rec => Dec::Record,
-            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs), spill: None },
+            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs) },
             _ => {
                 let _ = key;
                 Dec::Undecodable

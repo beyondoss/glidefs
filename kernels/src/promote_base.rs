@@ -158,4 +158,224 @@ pub proof fn lemma_a_conflict_ends_by_naming_a_free_base(snapshot: Seq<u8>)
 {
 }
 
+// ---- A scratch bless claims its name ----
+//
+// A bless scratch's packs are held by markers the collector reclaims once the bless is dead (`gc_liveness::marker_reclaimable_at`: a token a TTL and a
+// margin old). A PUT that landed after that, naming a pack the collector then deleted, is the one thing a clock cannot exclude: a request's latency is
+// the store's. So the bless does not publish with a create-only PUT into a free name. It first PUTs a CLAIM at `bases/{name}` (a placeholder, create-only,
+// carrying its scratch token), and publishes its base with `If-Match` on that claim. The collector deletes the claim, `If-Match` on the version it read,
+// BEFORE it reclaims the scratch's markers (`reap_verdict`): a PUT that lands after is refused by the store, whatever its latency. A name holding a
+// claim is taken, like a name holding a base.
+//
+// * [`thm_a_scratch_publish_writes_only_over_its_own_claim`]: a scratch's bless writes only as `IfMatchClaim`, and only when the name holds its own claim.
+// * [`thm_a_reaped_claim_refuses_the_late_put`]: once the claim is gone (the name is free) a scratch's bless writes nothing.
+// * [`thm_a_name_with_a_claim_is_taken`]: a claim is written only into a free name and resumed only by the token that wrote it.
+// * [`thm_the_reaper_never_deletes_a_base`]: the reaper deletes a claim of the token named, never a base and never another bless's claim.
+// Liveness partners: [`lemma_a_free_name_is_claimed`], [`lemma_a_refused_late_put_ends_by_a_rerun`], [`lemma_a_dead_blesss_claim_is_reaped`].
+//
+// Mutation (`--features mut_bless_put_plain` must go red): the bless's publish is a plain PUT, not `If-Match` on its claim.
+
+/// What `bases/{name}` holds, as a bless sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// No object.
+    Free,
+    /// A bless's claim, carrying that bless's scratch token.
+    Claimed(u64),
+    /// A base; `same`: its content equals the manifest this bless would publish (`bless_verdict` is `AlreadyThere`).
+    Base { same: bool },
+}
+
+/// How a bless publishes into the slot it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Put {
+    /// A bless with no scratch (`ours` is `None`): PUT only if the name is still free.
+    CreateOnly,
+    /// A scratch's bless: PUT only if the claim it holds is still the version read.
+    IfMatchClaim,
+    /// Mutant only: a PUT over whatever is there.
+    Overwrite,
+    /// The base is already there.
+    AlreadyThere,
+    /// Another writer holds the name (a base with other content, another bless's claim): nothing is written.
+    Conflict,
+    /// A scratch's claim is gone (the collector reaped it): nothing is written, and the bless fails visibly.
+    Refused,
+}
+
+/// `ours`: the scratch token of a bless that claimed the name (`None`: a bless with no scratch, whose packs no collector reclaims by time).
+pub open spec fn bless_put_spec(slot: Slot, ours: Option<u64>) -> Put {
+    match slot {
+        Slot::Base { same } => if same { Put::AlreadyThere } else { Put::Conflict },
+        Slot::Free => match ours {
+            None => Put::CreateOnly,
+            Some(_) => Put::Refused,
+        },
+        Slot::Claimed(t) => match ours {
+            Some(o) => if o == t {
+                if cfg!(feature = "mut_bless_put_plain") { Put::Overwrite } else { Put::IfMatchClaim }
+            } else {
+                Put::Conflict
+            },
+            None => Put::Conflict,
+        },
+    }
+}
+
+pub fn bless_put(slot: Slot, ours: Option<u64>) -> (r: Put)
+    ensures
+        r == bless_put_spec(slot, ours),
+{
+    match slot {
+        Slot::Base { same } => if same { Put::AlreadyThere } else { Put::Conflict },
+        Slot::Free => match ours {
+            None => Put::CreateOnly,
+            Some(_) => Put::Refused,
+        },
+        Slot::Claimed(t) => match ours {
+            Some(o) => if o == t {
+                if cfg!(feature = "mut_bless_put_plain") { Put::Overwrite } else { Put::IfMatchClaim }
+            } else {
+                Put::Conflict
+            },
+            None => Put::Conflict,
+        },
+    }
+}
+
+/// A verdict that writes the name.
+pub open spec fn put_writes(p: Put) -> bool {
+    p == Put::CreateOnly || p == Put::IfMatchClaim || p == Put::Overwrite
+}
+
+/// A scratch's bless writes the name only as an `If-Match` on its own claim: the store refuses that PUT once the claim is deleted, whenever it lands.
+/// Red under `mut_bless_put_plain`.
+pub proof fn thm_a_scratch_publish_writes_only_over_its_own_claim(slot: Slot, token: u64)
+    ensures
+        put_writes(bless_put_spec(slot, Some(token))) ==> (bless_put_spec(slot, Some(token)) == Put::IfMatchClaim && slot == Slot::Claimed(token)),
+{
+}
+
+/// A scratch whose claim is gone writes nothing: a PUT already in flight carries `If-Match` (above), a new one is not started.
+pub proof fn thm_a_reaped_claim_refuses_the_late_put(token: u64)
+    ensures
+        bless_put_spec(Slot::Free, Some(token)) == Put::Refused,
+        !put_writes(bless_put_spec(Slot::Free, Some(token))),
+{
+}
+
+/// A bless with no scratch publishes as before (OCI-8): create-only into a free name, never over a claim or another base.
+pub proof fn thm_a_plain_bless_never_writes_over_a_claim_or_a_base(slot: Slot)
+    ensures
+        put_writes(bless_put_spec(slot, None)) ==> slot == Slot::Free,
+{
+}
+
+/// What a bless does at its start with the name's slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// PUT the claim create-only.
+    Create,
+    /// The claim is this bless's own (a retry after a lost answer): nothing to write.
+    Resume,
+    /// Another bless's claim holds the name.
+    Taken,
+    /// A base stands: this bless needs no claim, because it can never write the name (`bless_put_spec` over a base is `AlreadyThere` or `Conflict`);
+    /// a rerun of a bless that already published is a no-op, as before.
+    Settled,
+}
+
+pub open spec fn claim_spec(slot: Slot, token: u64) -> Claim {
+    match slot {
+        Slot::Free => Claim::Create,
+        Slot::Claimed(t) => if t == token { Claim::Resume } else { Claim::Taken },
+        Slot::Base { .. } => Claim::Settled,
+    }
+}
+
+pub fn claim_verdict(slot: Slot, token: u64) -> (r: Claim)
+    ensures
+        r == claim_spec(slot, token),
+{
+    match slot {
+        Slot::Free => Claim::Create,
+        Slot::Claimed(t) => if t == token { Claim::Resume } else { Claim::Taken },
+        Slot::Base { .. } => Claim::Settled,
+    }
+}
+
+/// A name holding another bless's claim is taken: a claim is written only into a free name and resumed only by the token that wrote it.
+pub proof fn thm_a_name_with_a_claim_is_taken(slot: Slot, token: u64, other: u64)
+    requires
+        other != token,
+    ensures
+        claim_spec(slot, token) == Claim::Create ==> slot == Slot::Free,
+        claim_spec(slot, token) == Claim::Resume ==> slot == Slot::Claimed(token),
+        claim_spec(Slot::Claimed(other), token) == Claim::Taken,
+{
+}
+
+/// A bless that finds a base takes no claim and writes nothing: it is `AlreadyThere` or `Conflict`, as OCI-8 has it.
+pub proof fn thm_a_bless_over_a_base_takes_no_claim_and_writes_nothing(same: bool, token: u64, ours: Option<u64>)
+    ensures
+        claim_spec(Slot::Base { same }, token) == Claim::Settled,
+        !put_writes(bless_put_spec(Slot::Base { same }, ours)),
+{
+}
+
+/// Liveness: a free name is claimed (no fairness needed).
+pub proof fn lemma_a_free_name_is_claimed(token: u64)
+    ensures
+        claim_spec(Slot::Free, token) == Claim::Create,
+{
+}
+
+/// Liveness: a bless refused because its claim was reaped leaves the name free, so a rerun (a fresh token) claims it.
+pub proof fn lemma_a_refused_late_put_ends_by_a_rerun(token: u64, rerun: u64)
+    ensures
+        bless_put_spec(Slot::Free, Some(token)) == Put::Refused,
+        claim_spec(Slot::Free, rerun) == Claim::Create,
+{
+}
+
+/// What the collector does with the slot of a scratch whose markers it is about to reclaim (`token`: the scratch's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reap {
+    /// DELETE the claim, `If-Match` on the version read.
+    Delete,
+    /// Nothing of this scratch's is there.
+    Leave,
+}
+
+pub open spec fn reap_spec(slot: Slot, token: u64) -> Reap {
+    match slot {
+        Slot::Claimed(t) => if t == token { Reap::Delete } else { Reap::Leave },
+        _ => Reap::Leave,
+    }
+}
+
+pub fn reap_verdict(slot: Slot, token: u64) -> (r: Reap)
+    ensures
+        r == reap_spec(slot, token),
+{
+    match slot {
+        Slot::Claimed(t) => if t == token { Reap::Delete } else { Reap::Leave },
+        _ => Reap::Leave,
+    }
+}
+
+/// The reaper deletes only the claim of the token it was given: never a base, never another bless's claim.
+pub proof fn thm_the_reaper_never_deletes_a_base(slot: Slot, token: u64)
+    ensures
+        reap_spec(slot, token) == Reap::Delete ==> slot == Slot::Claimed(token),
+{
+}
+
+/// Liveness: a dead bless's claim (the reaper is given its token) is deleted.
+pub proof fn lemma_a_dead_blesss_claim_is_reaped(token: u64)
+    ensures
+        reap_spec(Slot::Claimed(token), token) == Reap::Delete,
+{
+}
+
 } // verus!

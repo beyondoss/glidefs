@@ -251,6 +251,10 @@ struct GcStats {
     /// Stale `Creating` heads deleted (a failed fork's child whose rollback was lost), and those that could not be read or deleted (retried next pass).
     creating_heads_reaped: usize,
     creating_heads_failed: usize,
+    /// Bless claims on a base name deleted because their bless is dead (`gc_liveness::claim_reapable`), and those that could not be deleted: the
+    /// scratch's markers stay (its packs are kept) and the claim is retried next pass.
+    base_claims_reaped: usize,
+    base_claims_failed: usize,
 }
 
 impl GcStats {
@@ -259,13 +263,15 @@ impl GcStats {
         self.manifests_scanned += other.manifests_scanned;
         self.creating_heads_reaped += other.creating_heads_reaped;
         self.creating_heads_failed += other.creating_heads_failed;
+        self.base_claims_reaped += other.base_claims_reaped;
+        self.claims_failed += other.claims_failed;
         self.manifest_errors += other.manifest_errors;
         self.markers_unknown += other.markers_unknown;
         self.markers_held_unpublished += other.markers_held_unpublished;
         self.markers_unknown_holder += other.markers_unknown_holder;
         self.markers_unreadable += other.markers_unreadable;
         self.markers_undeleted += other.markers_undeleted;
-        self.claims_failed += other.claims_failed;
+        self.base_claims_failed += other.base_claims_failed;
         self.leases_taken += other.leases_taken;
         self.leases_reaped += other.leases_reaped;
         self.leases_waiting += other.leases_waiting;
@@ -387,6 +393,7 @@ pub async fn run_gc(
     println!("Prefixes scanned:        {}", stats.prefixes_scanned);
     println!("Manifests scanned:       {}", stats.manifests_scanned);
     println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
+    println!("Dead bless claims:       {} reaped, {} failed", stats.base_claims_reaped, stats.base_claims_failed);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
     println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
@@ -1041,7 +1048,19 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
         }
         let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
         let mut stream = store.list(Some(&chunks));
+        // The claim of the base's bless (`bases/{base}` holding `base_trailer::claim_bytes`) goes FIRST, before any marker: a late base PUT must be
+        // refused before the packs can go. An object there that is not a claim (a published base) stays.
         let mut keys = Vec::new();
+        let claim = ObjectPath::from(format!("{prefix}/manifests/bases/{base}"));
+        match store.get(&claim).await {
+            Ok(r) => {
+                if crate::block::base_trailer::claim_token(&r.bytes().await?).is_some() {
+                    keys.push(claim);
+                }
+            }
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
         while let Some(meta) = stream.next().await {
             let key = meta?.location;
             let name = key.to_string();
@@ -1282,6 +1301,9 @@ async fn reconcile_chunk_packs(
         let (reaped, failed) = reap_stale_creating_heads_at(content_store, Utc::now()).await;
         stats.creating_heads_reaped += reaped;
         stats.creating_heads_failed += failed;
+        let (reaped, failed) = reap_stale_base_claims_at(content_store, now_ms()).await;
+        stats.base_claims_reaped += reaped;
+        stats.base_claims_failed += failed;
     }
 
     // First scan: which unnamed packs are worth claiming. Snapshots then manifests, in the kernel's order; a root that cannot be read ends
@@ -1305,7 +1327,7 @@ async fn reconcile_chunk_packs(
         };
         // A marker blocks unless its holder was superseded or its volume is gone; only unnamed packs with markers are looked into.
         let blocked = if marked_packs.contains(&(chunk_idx, pack_id)) && !listed.in_manifest && !listed.in_snapshot {
-            match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
+            match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats, false).await {
                 Ok((blocking, _)) => blocking,
                 Err(e) => {
                     stats.markers_unreadable += 1;
@@ -1391,7 +1413,7 @@ async fn reconcile_chunk_packs(
                     false
                 }
             };
-            let blocking = match markers_block(content_store, db, chunk_idx, pack_id, &mut stats).await {
+            let blocking = match markers_block(content_store, db, chunk_idx, pack_id, &mut stats, true).await {
                 Ok((blocking, reclaim)) => {
                     for key in content_store.delete_reclaimable_markers(&reclaim).await {
                         stats.markers_undeleted += 1;
@@ -1694,6 +1716,10 @@ async fn read_manifest(
     };
     let etag = response.meta.e_tag.clone();
     let data = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
+    // A bless's claim on a base name names no pack: a root with nothing in it (it must be read, or the relist would take it for unread for ever).
+    if crate::block::base_trailer::claim_token(&data).is_some() {
+        return Ok(Some((etag, Vec::new())));
+    }
     match VolumeManifest::deserialize(&data) {
         Ok(vm) => Ok(Some((etag, vm.chunk_packs()))),
         Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
@@ -1810,12 +1836,17 @@ fn classify_chunk_key(rel: &str) -> Option<ChunkKey> {
 
 /// Whether a marker on the pack blocks its deletion, and the markers that do not (their holder cannot publish: a newer fence token holds
 /// the volume, or the volume is gone): `gc_liveness::marker_reclaimable` decides each.
+///
+/// `reap`: this call will delete the markers it returns (the claim step), so a scratch's marker it judges reclaimable is reclaimable only once the
+/// scratch's claim on its base name is deleted (`ContentStore::drop_base_claim`): a base PUT that lands after is refused by the store, so what the
+/// pack's deletion follows can never be named by a late base. A claim that cannot be deleted keeps the marker (counted, retried next pass).
 async fn markers_block(
     content_store: &ContentStore,
     db: &str,
     chunk_idx: u32,
     pack_id: PackId,
     stats: &mut GcStats,
+    reap: bool,
 ) -> Result<(bool, Vec<ObjectPath>)> {
     let mut blocking = false;
     let mut reclaim = Vec::new();
@@ -1873,7 +1904,20 @@ async fn markers_block(
                     stats.markers_unknown += 1;
                     warn!(volume, chunk_idx, pack_id, "marker kept: the volume's definition could not be read (not a 404)");
                 }
-                !unparsed && gc_liveness::marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())
+                let reclaimable = !unparsed && gc_liveness::marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms());
+                if reclaimable && reap && holder == Holder::Scratch && let Some(base) = scratch_base_of(&volume) {
+                    // The claim goes before the marker. The scratch's token (`scratch_token`, its `.0`) is the claim's.
+                    match content_store.drop_base_claim(&format!("bases/{base}"), generation).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            stats.base_claims_failed += 1;
+                            warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the dead bless's claim on its base name could not be deleted");
+                            false
+                        }
+                    }
+                } else {
+                    reclaimable
+                }
             }
             None => false,
         };
@@ -1972,6 +2016,52 @@ async fn scan_manifests(
         }
     }
     scan_heads(content_store, packs, stats).await
+}
+
+/// The base a bless scratch cache's holder name is for (`bless-oci-{base}`, `bless-erofs-{base}`).
+fn scratch_base_of(holder: &str) -> Option<&str> {
+    holder.strip_prefix("bless-oci-").or_else(|| holder.strip_prefix("bless-erofs-"))
+}
+
+/// Delete every bless claim on a base name whose bless is dead (`gc_liveness::claim_reapable`: its token a TTL and a margin old). A crashed bless leaves
+/// its claim (the bless that ran to its end dropped it), and with no pack of its own uploaded no marker would ever lead the collector to it. The delete is
+/// `If-Match` on the version read (`ContentStore::drop_base_claim`), so a base published over it is never touched. A claim that cannot be read or
+/// deleted is counted and left for the next pass: the name stays held, and its packs stay marked.
+pub(crate) async fn reap_stale_base_claims_at(content_store: &ContentStore, now_ms: u64) -> (usize, usize) {
+    let (mut reaped, mut failed) = (0, 0);
+    let prefix_str = format!("{}/manifests/bases/", content_store.base_path());
+    let store = std::sync::Arc::clone(content_store.object_store());
+    let mut list = store.list(Some(&ObjectPath::from(prefix_str.clone())));
+    while let Some(entry) = list.next().await {
+        let Ok(meta) = entry else { return (reaped, failed + 1) };
+        // Only an object the size of a claim could be one: the others are not read.
+        if !crate::block::base_trailer::is_claim_size(meta.size as usize) {
+            continue;
+        }
+        let Some(base) = meta.location.as_ref().strip_prefix(&prefix_str).map(str::to_string) else { continue };
+        let name = format!("bases/{base}");
+        match content_store.get_bless_slot(&name).await {
+            Ok(Some((bytes, _))) => match crate::block::base_trailer::claim_token(&bytes) {
+                Some(token) if gc_liveness::claim_reapable(token, now_ms) => match content_store.drop_base_claim(&name, token).await {
+                    Ok(()) => {
+                        warn!(base, token, "deleted the claim of a dead bless (its bless crashed, or ran past the scratch TTL)");
+                        reaped += 1;
+                    }
+                    Err(e) => {
+                        warn!(base, error = %e, "a dead bless's claim could not be deleted: retried next pass");
+                        failed += 1;
+                    }
+                },
+                _ => {}
+            },
+            Ok(None) => {}
+            Err(e) => {
+                warn!(base, error = %e, "a base claim could not be read to judge it: retried next pass");
+                failed += 1;
+            }
+        }
+    }
+    (reaped, failed)
 }
 
 /// Delete every head still `Creating` after `CREATING_REAP_MS` (`gc_liveness::creating_head_reapable`: its create died or its rollback delete failed
@@ -3602,7 +3692,7 @@ mod tests {
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays: an unparsable manifest is not 'no manifest'");
         // The marker's own verdict (the incomplete scan above holds the pack before it is asked): blocking, nothing to reclaim.
         let mut stats = GcStats::default();
-        let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats).await.unwrap();
+        let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats, false).await.unwrap();
         assert!(blocking && reclaim.is_empty(), "an unparsable holder manifest blocks and its marker is not reclaimed");
     }
 
@@ -4015,6 +4105,110 @@ mod tests {
         assert!(packs.contains(&(0, live)), "a bless that may still publish keeps its pack");
         assert!(!packs.contains(&(0, dead)), "a crashed bless's pack stops being pinned");
         assert_eq!(cs.list_markers(0, live).await.unwrap().len(), 1);
+    }
+
+    /// The reap order that closes the late base PUT: a dead bless's claim on its base name is deleted BEFORE its marker is reclaimed and its pack
+    /// deleted, so the PUT the bless may still have in flight (`If-Match` on the claim) is refused. A live bless's claim, marker and pack stay. A claim
+    /// that cannot be deleted keeps the marker and the pack (fail closed, counted).
+    #[tokio::test]
+    async fn a_dead_blesss_claim_is_deleted_before_its_marker_and_a_live_one_is_left() {
+        use crate::block::content_store::PublishOwner;
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let (live, dead): (PackId, PackId) = (0x5a5a5a5a5a5a5a5a, 0x5b5b5b5b5b5b5b5b);
+        let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
+        let (g_live, l) = gc_liveness::scratch_token(((now_ms() - 60_000) << 16) | 1);
+        let (g_dead, _) = gc_liveness::scratch_token(((now_ms() - ttl - 60_000) << 16) | 1);
+        cs.claim_base("bases/live", g_live).await.unwrap();
+        cs.claim_base("bases/dead", g_dead).await.unwrap();
+        cs.stream_chunk_pack(0, live, one_block_pack(25), 4096, &PublishOwner::new("bless-oci-live", g_live, l)).await.unwrap();
+        cs.stream_chunk_pack(0, dead, one_block_pack(26), 4096, &PublishOwner::new("bless-oci-dead", g_dead, l)).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let mut deleted = 0;
+        for _ in 0..3 {
+            deleted += reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap().packs_deleted();
+        }
+        assert_eq!(deleted, 1, "only the dead bless's pack is collected");
+        assert!(cs.get_bless_slot("bases/dead").await.unwrap().is_none(), "the dead bless's claim was deleted with its marker");
+        assert!(cs.get_bless_slot("bases/live").await.unwrap().is_some(), "a live bless keeps its claim");
+        assert_eq!(cs.list_markers(0, live).await.unwrap().len(), 1);
+        // The late PUT of the dead bless, were it still in flight, is refused: its claim is gone.
+        assert!(cs.publish_base_as("bases/dead", VolumeManifest::new(1 << 20, 4096).serialize().unwrap(), Some(g_dead)).await.is_err());
+        assert!(cs.get_manifest("bases/dead").await.unwrap().is_none());
+    }
+
+    /// A claim the collector cannot delete (its conditional DELETE fails) keeps the dead bless's marker and pack, counted: the claim goes first or
+    /// nothing does.
+    #[tokio::test]
+    async fn a_claim_that_cannot_be_deleted_keeps_the_marker_and_the_pack() {
+        use crate::block::content_store::PublishOwner;
+        struct NoDelete;
+        #[async_trait::async_trait]
+        impl crate::metastore::CondDelete for NoDelete {
+            async fn delete_if_match(&self, _: &ObjectPath, _: &str) -> std::result::Result<bool, String> {
+                Err("the store refused".into())
+            }
+        }
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_cond_delete(Some(Arc::new(NoDelete)));
+        let dead: PackId = 0x5c5c5c5c5c5c5c5c;
+        let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
+        let (g_dead, l) = gc_liveness::scratch_token(((now_ms() - ttl - 60_000) << 16) | 1);
+        cs.claim_base("bases/dead", g_dead).await.unwrap();
+        cs.stream_chunk_pack(0, dead, one_block_pack(27), 4096, &PublishOwner::new("bless-oci-dead", g_dead, l)).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        for _ in 0..3 {
+            let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+            assert_eq!(report.packs_deleted(), 0, "the pack goes only after the claim");
+        }
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, dead)));
+        assert_eq!(cs.list_markers(0, dead).await.unwrap().len(), 1, "the marker stays while its claim stands");
+        assert!(cs.get_bless_slot("bases/dead").await.unwrap().is_some());
+        assert_eq!(reap_stale_base_claims_at(&cs, now_ms()).await, (0, 1), "the sweep counts it too");
+    }
+
+    /// A crashed bless that uploaded nothing leaves a claim and no marker: the sweep deletes it once the bless is dead (`claim_reapable`) and leaves a
+    /// live bless's, and a published base is never touched.
+    #[tokio::test]
+    async fn the_sweep_reaps_a_dead_blesss_claim_and_nothing_else() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
+        let dead = ((now_ms() - ttl - 60_000) << 16) | 1;
+        let live = ((now_ms() - 60_000) << 16) | 2;
+        let just_inside = ((now_ms() - gc_liveness::SCRATCH_MARKER_TTL_MS - 1_000) << 16) | 3;
+        cs.claim_base("bases/dead", dead).await.unwrap();
+        cs.claim_base("bases/live", live).await.unwrap();
+        cs.claim_base("bases/inside", just_inside).await.unwrap();
+        cs.claim_base("bases/pub", live).await.unwrap();
+        cs.publish_base_as("bases/pub", VolumeManifest::new(1 << 20, 4096).serialize().unwrap(), Some(live)).await.unwrap();
+        assert_eq!(reap_stale_base_claims_at(&cs, now_ms()).await, (1, 0));
+        assert!(cs.get_bless_slot("bases/dead").await.unwrap().is_none());
+        assert!(cs.get_bless_slot("bases/live").await.unwrap().is_some());
+        assert!(cs.get_bless_slot("bases/inside").await.unwrap().is_some(), "past the TTL but inside the margin: its bless may still publish");
+        assert!(cs.get_manifest("bases/pub").await.unwrap().is_some());
+        assert_eq!(reap_stale_base_claims_at(&cs, now_ms()).await, (0, 0), "idempotent");
+    }
+
+    /// A claim is a root that names nothing: the collector's scans read it (no parse error, no endless relist) and keep every pack a base names.
+    #[tokio::test]
+    async fn a_claim_does_not_stop_a_pass() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let pack: PackId = 0x5d5d5d5d5d5d5d5d;
+        cs.claim_base("bases/pending", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
+        cs.stream_chunk_pack(0, pack, one_block_pack(28), 4096, &owner("bases/real", 1)).await.unwrap();
+        let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        vm.append_pack(0, crate::block::pack_ref::PackRef::Chunk(pack), None);
+        cs.put_manifest("bases/real", vm.serialize().unwrap(), None).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        for _ in 0..3 {
+            let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+            assert_eq!(report.manifest_errors(), 0, "a claim is not an unparsable manifest");
+            assert_eq!(report.packs_deleted(), 0);
+        }
+        assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)), "the base's pack is kept");
+        assert!(cs.get_bless_slot("bases/pending").await.unwrap().is_some(), "a live bless's claim is not touched");
     }
 
     /// The scratch holder's own end releases its markers: a bless that failed after its uploads (a pack no manifest names, its marker pending in
