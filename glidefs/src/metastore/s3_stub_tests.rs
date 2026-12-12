@@ -3,8 +3,8 @@
 //! absent (ConditionalRequestConflict), a 403. The metastore client makes one attempt per call, so none of these is read as a refusal of a
 //! write that applied. Red under `mut_metastore_retries` (the default retry policy).
 use bytes::Bytes;
-use glidefs::metastore::objects::ObjectMetaStore;
-use glidefs::metastore::{Cas, Created, Failure, MetaStore};
+use crate::metastore::objects::ObjectMetaStore;
+use crate::metastore::{Cas, Created, Failure, MetaStore};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -166,6 +166,6 @@ async fn a_403_is_refused_and_the_probe_exits_at_once() {
     *mode.lock().unwrap() = Mode::Forbidden;
     assert!(matches!(m.create("k", Bytes::from_static(b"one")).await, Err(Failure::Refused(_))));
     let q = std::time::Duration::from_millis(1);
-    let r = tokio::time::timeout(std::time::Duration::from_secs(10), glidefs::metastore::probe::startup(&m, "dir", q, q)).await;
+    let r = tokio::time::timeout(std::time::Duration::from_secs(10), crate::metastore::probe::startup(&m, "dir", q, q)).await;
     assert!(matches!(r, Ok(Err(_))), "the probe must fail closed at once: {r:?}");
 }

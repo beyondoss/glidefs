@@ -20,6 +20,8 @@
 //! runs the conformance suite on the production types; [`probe`] runs the clauses against the configured backend at startup.
 pub mod objects;
 pub mod probe;
+#[cfg(test)]
+mod s3_stub_tests;
 
 pub use objects::CondDelete;
 
