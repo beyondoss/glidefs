@@ -5,9 +5,10 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_verdict, cached_source_serves, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
-use glidefs_kernels::gc_liveness::ForkVerdict;
+use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
+use glidefs_kernels::create_kernel;
 use crate::block::flush_scheduler::flush_scheduler;
 use crate::block::handler::BlockHandler;
 use crate::block::pack_index_cache::PackIndexCache;
@@ -94,8 +95,9 @@ async fn publish_tag(
                     return Err(e.into());
                 }
             };
-            // A snapshot is create-only and never rewritten: found is the version it read.
-            if glidefs_kernels::gc_liveness::fork_verdict(recheck.is_some(), true) == glidefs_kernels::gc_liveness::ForkVerdict::Rollback {
+            // A snapshot is create-only and never rewritten: found is the version it read (`copy_verdict::copy_verdict`, `Phase::Recheck`).
+            let read = recheck.as_ref().and_then(|v| v.as_deref());
+            if crate::block::content_store::fork_source_verdict(read, &recheck) != glidefs_kernels::copy_verdict::Verdict::Commit {
                 content_store.take_back_tag(tag).await;
                 return Err(RouterError::Manifest(format!("snapshot {sequence} of '{name}' was deleted while it was being tagged '{tag}'")));
             }
@@ -165,6 +167,11 @@ pub enum RouterError {
     /// is evicted: one retry reads the store.
     #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
     ForkSourceChanged { name: String, source_name: String, cached: bool },
+
+    /// A fork of a snapshot into the name of the volume the snapshot was cut from (restore in place) would rewrite the live head with an older
+    /// state. Refused (D29): no production state does it, and allowing it widens the hop-chain proof. A restore forks to a new name.
+    #[error("restore in place refused: '{0}' cannot be forked from its own snapshot; fork it to a new name")]
+    RestoreInPlace(String),
 
     /// A resize holds the export (`export_lifecycle::lifecycle_gate`): create, attach, detach, purge and promote of it wait for the resize to end.
     #[error("Export '{0}' is being resized")]
@@ -751,6 +758,8 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
+    unindexed_bases: AtomicU64,
     /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
     #[cfg(any(test, feature = "test-utils"))]
     create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
@@ -787,7 +796,11 @@ pub struct ExportRouter {
 
     /// ublk device manager (Linux + ublk feature only).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    ublk_server: tokio::sync::Mutex<crate::block::ublk::UblkServer>,
+    ublk_server: Arc<tokio::sync::Mutex<crate::block::ublk::UblkServer>>,
+    /// Woken after every ublk commit (the table changed): what a delete waiting for a pending name, and a server swap waiting for idle, wait on. Held
+    /// here, not in the server, so a swap cannot strand its waiters.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    ublk_settled: Arc<tokio::sync::Notify>,
 
     /// Memory-bounded cache for deserialized volume manifests — both
     /// blessed bases (`b:{s3_prefix}:{name}`) and versioned snapshots
@@ -1031,6 +1044,10 @@ async fn run_flush_supervisor(
     .await;
 }
 
+/// The longest a server swap waits for running ublk registers to commit before it fails loudly.
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+pub(crate) const UBLK_SWAP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(glidefs_kernels::ublk_reserve_kernel::WAIT_DEADLINE_MS);
+
 impl ExportRouter {
     /// Create a new export router.
     pub async fn new(config: RouterConfig) -> Result<Self, RouterError> {
@@ -1084,12 +1101,12 @@ impl ExportRouter {
                 .with_dead_conn_timeout(config.nbd_dead_conn_timeout),
         );
         #[cfg(all(target_os = "linux", feature = "ublk"))]
-        let ublk_server = tokio::sync::Mutex::new(
+        let ublk_server = Arc::new(tokio::sync::Mutex::new(
             crate::block::ublk::UblkServer::new()
                 .with_nr_queues(config.ublk_nr_queues)
                 .with_max_devices(config.ublk_max_devices)
                 .with_cache_dir(config.cache_dir.clone()),
-        );
+        ));
 
         let (owed_journal, owed, unreadable) = crate::block::owed::Journal::open(&config.cache_dir);
         for (file, why) in &unreadable {
@@ -1122,6 +1139,7 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            unindexed_bases: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-utils"))]
             create_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
@@ -1140,6 +1158,8 @@ impl ExportRouter {
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
             ublk_server,
+            #[cfg(all(target_os = "linux", feature = "ublk"))]
+            ublk_settled: Arc::new(tokio::sync::Notify::new()),
             manifest_cache,
             bless_tasks: RwLock::new(HashMap::new()),
             profile_tasks: RwLock::new(HashMap::new()),
@@ -2195,6 +2215,10 @@ impl ExportRouter {
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
+        // D29: refused before anything is read or written, whether or not the export is attached here.
+        if snapshot_sequence.is_some() && manifest_name == Some(name.as_str()) {
+            return Err(RouterError::RestoreInPlace(name));
+        }
         // A pool is one path segment: `purge_gate`'s proofs (a purge's keys are never a pack's) take `{db}/exports/{pool}` with a slash-free pool.
         if let Some(pool) = &config.s3_prefix
             && (pool.is_empty() || pool.contains('/'))
@@ -2450,7 +2474,7 @@ impl ExportRouter {
             let sent = (manifest_name != name).then_some(sent);
             // The collector scans the snapshots, then the manifests: a child manifest in the store before its source goes is seen by the
             // manifest scan. The fork commits only if its source is still found at the version it read; else the child is deleted and
-            // the fork fails (`gc_liveness::fork_verdict`).
+            // the fork fails (`copy_verdict::copy_verdict`).
             // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the source in place with a copy that
             // names the same packs: there is no second object to race, and the "child" must never be rolled back (it is the volume).
             if let Some(sent) = &sent {
@@ -2467,9 +2491,16 @@ impl ExportRouter {
                 };
                 let cached = manifest_cache_hit == Some(true);
                 // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
-                if fork_source_verdict(source_version.as_deref(), &recheck) == ForkVerdict::Rollback
-                    || (cached && !cached_source_serves(source_version.as_deref(), &recheck))
-                {
+                // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
+                // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
+                let refused = if snapshot_sequence.is_some() {
+                    let read = fork_source_read(source_version.as_deref(), &recheck);
+                    let (_, act) = create_kernel::step(create_kernel::Req::Snapshot, create_kernel::Ph::Created { w: create_kernel::Witness::None }, create_kernel::Ev::Recheck(read));
+                    act != create_kernel::Act::GoLive
+                } else {
+                    fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
+                };
+                if refused || (cached && !cached_source_serves(source_version.as_deref(), &recheck)) {
                     // Evict the stale entry so the retry reads the store.
                     if let (true, Some(key)) = (cached, &source_cache_key) {
                         self.manifest_cache.remove(key);
@@ -3134,8 +3165,8 @@ impl ExportRouter {
         };
 
         let manifest_name = format!("bases/{}", base_name);
-        let snapshot_bytes = content_store
-            .get_snapshot(name, sequence)
+        let (snapshot_bytes, version) = content_store
+            .get_snapshot_versioned(name, sequence)
             .await
             .map_err(RouterError::ContentStore)?
             .ok_or_else(|| {
@@ -3143,66 +3174,172 @@ impl ExportRouter {
                     "snapshot {sequence} of '{name}' not found — snapshot before promoting"
                 ))
             })?;
-        let existing = content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?;
-        match glidefs_kernels::promote_base::promote_verdict(existing.as_ref().map(|(b, _)| b.as_slice()), &snapshot_bytes) {
-            glidefs_kernels::promote_base::Promote::Conflict => {
-                return Err(RouterError::BaseConflict(base_name.to_string()));
-            }
-            glidefs_kernels::promote_base::Promote::AlreadyThere => {
-                debug!(export = %name, base = %base_name, "promote: base already holds this snapshot, skipping");
-                // Ensure the logical image index points at the existing base, so
-                // `image:<base_name>` resolves even if the entry predates indexing.
-                self.index_image(base_name, &pool, &manifest_name).await?;
-                return Ok(false);
-            }
-            glidefs_kernels::promote_base::Promote::Publish => {}
-        }
-        // Create-only: no base was there at the read above, and one another writer created since is not replaced (`manifest_publish::publish_mode`
-        // for an absent object); losing that race is a conflict, never an overwrite.
-        match content_store.publish_manifest(&manifest_name, snapshot_bytes.clone(), &ManifestSeen::Absent, 0).await {
-            Ok(_) => {}
-            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
-                return Err(RouterError::BaseConflict(base_name.to_string()));
-            }
-            Err(e) => return Err(RouterError::ContentStore(e)),
-        }
-        // A copy like a fork (`gc_hop`, Theorem H): the base is in the store (a collector's re-LIST of the manifests finds it), and the snapshot
-        // it was copied from is read again; a snapshot deleted in between takes the base back.
-        let recheck = match content_store.head_fork_source(crate::block::content_store::ForkSource::Snapshot(name, sequence)).await {
-            Ok(head) => head,
-            Err(e) => return Err(self.rollback_fork_child(&content_store, &manifest_name, &snapshot_bytes, e.into()).await),
+        // The decisions are `promote_plan::step` (read, PUT, recheck, index, rollback); this loop performs the action it names and feeds back the reply.
+        use glidefs_kernels::promote_plan::{Act, Ev, Found, Guard, Idx, IxOut, Outcome, PutOut, owner_of, pick_nonce, start, step};
+        let idx_of = |entry: Option<ImageEntry>| match entry {
+            None => Idx::Absent,
+            Some(e) if e.pool == pool && e.manifest == manifest_name => Idx::Base,
+            Some(_) => Idx::Other,
         };
-        // A snapshot is create-only and never rewritten: found is the version it read.
-        if glidefs_kernels::gc_liveness::fork_verdict(recheck.is_some(), true) == glidefs_kernels::gc_liveness::ForkVerdict::Rollback {
-            let gone = RouterError::Manifest(format!("snapshot {sequence} of '{name}' was deleted while it was being promoted"));
-            return Err(self.rollback_fork_child(&content_store, &manifest_name, &snapshot_bytes, gone).await);
+        // The base is the snapshot's manifest stamped with this attempt's nonce (`promote_plan`: only the attempt whose nonce a base carries indexes or deletes
+        // it). The request's stable identity is the snapshot and the base name (the promote is idempotent for them), so the nonce is derived from the
+        // pool, the base name and the sequence (`pick_nonce` `Some`): a retry after a failure or a crash finds its own base and resumes, while a base
+        // another writer put (a bless, a promote of another snapshot, a manifest that merely has the same content) carries another nonce and is never adopted.
+        // Sameness of two bases is the manifests with the nonce cleared.
+        let derived = {
+            let mut h = blake3::Hasher::new();
+            h.update(b"promote\0");
+            h.update(pool.as_bytes());
+            h.update(b"\0");
+            h.update(base_name.as_bytes());
+            h.update(b"\0");
+            h.update(&sequence.to_le_bytes());
+            let d = h.finalize();
+            u128::from_le_bytes(d.as_bytes()[..16].try_into().expect("16 bytes of a 32-byte digest")).max(1)
+        };
+        let attempt = pick_nonce(Some(u128::from(sequence)), derived, rand::random::<u128>().max(1));
+        let promote_manifest_error = |what: &str, e: crate::block::volume_manifest::VolumeManifestError| RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}': {what}: {e}"));
+        let stamped = |bytes: &[u8], writer: u128| -> Result<Vec<u8>, crate::block::volume_manifest::VolumeManifestError> {
+            let mut vm = VolumeManifest::deserialize(bytes)?;
+            vm.writer = writer;
+            vm.serialize()
+        };
+        let sent = stamped(&snapshot_bytes, attempt).map_err(|e| promote_manifest_error("the snapshot's manifest does not decode", e))?;
+        let snapshot_plain = stamped(&snapshot_bytes, 0).map_err(|e| promote_manifest_error("the snapshot's manifest does not decode", e))?;
+        let present = Some(version.clone());
+        let mut pre_existing = false;
+        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present)));
+        let outcome = loop {
+            let ev = match act {
+                Act::Done(o) => break o,
+                Act::PutBase => {
+                    // Create-only: no base was there at the last read, and one another writer created since is not replaced
+                    // (`manifest_publish::publish_mode` for an absent object).
+                    // A base already at the name is the create-only PUT's refusal: `publish_manifest` would read byte-identical bytes as its
+                    // own landed PUT (`on_conflict` `Adopt`), and today's base has no nonce to tell a retry from another promoter.
+                    if content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?.is_some() {
+                        pre_existing = true;
+                        Ev::Put(PutOut::Refused)
+                    } else {
+                        match content_store.publish_manifest(&manifest_name, sent.clone(), &ManifestSeen::Absent, 0).await {
+                            Ok(_) => Ev::Put(PutOut::Landed),
+                            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
+                                pre_existing = true;
+                                Ev::Put(PutOut::Refused)
+                            }
+                            Err(e) => return Err(RouterError::ContentStore(e)),
+                        }
+                    }
+                }
+                Act::ReadBase => {
+                    let existing = content_store.get_manifest(&manifest_name).await.map_err(RouterError::ContentStore)?;
+                    match existing {
+                        None => Ev::Read(None),
+                        Some((bytes, _)) => {
+                            // A base that does not decode is another manifest (a conflict), and one with the snapshot's content under another nonce is
+                            // another attempt's: never adopted as ours, never deleted by us.
+                            let (plain, writer) = match VolumeManifest::deserialize(&bytes) {
+                                Ok(mut vm) => {
+                                    let writer = vm.writer;
+                                    vm.writer = 0;
+                                    (vm.serialize().ok(), writer)
+                                }
+                                Err(_) => (None, 0),
+                            };
+                            let same = plain.as_deref().is_some_and(|p| glidefs_kernels::promote_base::promote_verdict(Some(p), &snapshot_plain) == glidefs_kernels::promote_base::Promote::AlreadyThere);
+                            let idx = idx_of(self.load_image_entry(base_name).await?);
+                            Ev::Read(Some(Found { same_manifest: same, nonce: owner_of(writer, attempt), idx }))
+                        }
+                    }
+                }
+                Act::ReadSource => {
+                    let now = content_store.head_fork_source(ForkSource::Snapshot(name, sequence)).await.map_err(RouterError::ContentStore)?;
+                    Ev::Recheck(fork_source_read(version.as_deref(), &now))
+                }
+                Act::IndexCas => match self.index_image(base_name, &pool, &manifest_name).await {
+                    Ok(()) => Ev::Ix(IxOut::Created),
+                    Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
+                    Err(e) => return Err(e),
+                },
+                Act::ReadIndex => Ev::IxRead(idx_of(self.load_image_entry(base_name).await?)),
+                Act::Delete(o, guard) => {
+                    // The kernel deletes the base this attempt wrote. The store has no delete-if, so the delete is read-compare-delete on the bytes this
+                    // attempt PUT (`settle_child`, `object_owner::child_rollback`): they carry this attempt's random nonce, so equal bytes are ours and
+                    // other bytes are another promote's and stay. A delete that cannot finish leaves the base unindexed (it pins its packs, unreachable by
+                    // any fork): counted (`glidefs_unindexed_bases_total`), logged, and the promote fails with the cause.
+                    debug_assert!(guard == Guard::IfEtag);
+                    // The nonce is the request's, so a concurrent promote of the same snapshot to the same name carries it too: a base the image index
+                    // already names is never deleted (an entry naming a deleted base is an image nobody can fork).
+                    if idx_of(self.load_image_entry(base_name).await?) == Idx::Base {
+                        break o;
+                    }
+                    if let Err(failed) = self.settle_child(&content_store, &manifest_name, &sent).await {
+                        self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
+                        error!(export = %name, base = %base_name, outcome = ?o, rollback = %failed, "a refused promote could not delete its base: it pins the packs it names until an operator removes it");
+                        return Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' ended {o:?}, and its base could not be removed: {failed}")));
+                    }
+                    break o;
+                }
+                Act::Stay => return Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}': the plan took an event it does not expect in {ph:?}"))),
+            };
+            (ph, act) = step(ph, ev);
+        };
+        match outcome {
+            Outcome::Promoted => {
+                info!(export = %name, sequence, base = %base_name, "promoted snapshot to base manifest");
+                // `Ok(false)`: the base's bytes were already there (a retry that only registered it).
+                Ok(!pre_existing)
+            }
+            Outcome::AlreadyThere => {
+                debug!(export = %name, base = %base_name, "promote: base already holds this snapshot and is indexed, skipping");
+                Ok(false)
+            }
+            Outcome::Conflict | Outcome::Held | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
+            Outcome::SourceRefused(why) => Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' refused: {why:?}"))),
+            Outcome::Exhausted => {
+                error!(export = %name, sequence, base = %base_name, "a promote gave up: the store kept answering ambiguously; a base it wrote may remain unindexed");
+                Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: the store kept answering ambiguously")))
+            }
         }
-        // Register the blessed base in the logical image index so it is forkable
-        // by `from: "image:<base_name>"` from any node.
-        self.index_image(base_name, &pool, &manifest_name).await?;
-        info!(
-            export = %name,
-            sequence,
-            base = %base_name,
-            "promoted snapshot to base manifest"
-        );
-        Ok(true)
     }
 
     /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
     async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
+        use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
         let entry = ImageEntry {
             name: name.to_string(),
             pool: pool.to_string(),
             manifest: manifest.to_string(),
         };
-        let saved = self.save_image_entry(&entry).await.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"));
+        // The entry never changes kind and a base entry is never replaced (`promote_plan::index_plan`): a base promoted or blessed under a name a tag's
+        // entry holds is refused, not written over it.
+        let kind_of = |m: &str| if m.starts_with("bases/") { Kind::Base } else { Kind::Tag };
+        let existing = self.load_image_entry(name).await?;
+        let (ek, same) = match &existing {
+            None => (None, false),
+            Some(e) => (Some(kind_of(&e.manifest)), e.pool == pool && e.manifest == manifest),
+        };
+        let saved = match index_plan(kind_of(manifest), same, ek) {
+            IxPlan::Same => Ok(()),
+            IxPlan::Refuse => Err(RouterError::BaseConflict(name.to_string())),
+            IxPlan::Create => {
+                let json = serde_json::to_vec(&entry)?;
+                crate::block::content_store::put_json_create(self.object_store.as_ref(), &self.index_image_path(name), json).await.map_err(RouterError::from)
+            }
+            IxPlan::Replace => self.save_image_entry(&entry).await,
+        };
+        let saved = saved.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"));
         if cfg!(feature = "mut_oci9_today") {
             // Today (`router.rs:2640`): the failure is only logged and the base is published.
             return Ok(());
         }
         saved
+    }
+
+    /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
+    pub fn unindexed_bases(&self) -> u64 {
+        self.unindexed_bases.load(Ordering::Relaxed)
     }
 
     /// Check if a manifest exists in S3 (HEAD request, no data transfer).
@@ -3495,11 +3632,19 @@ impl ExportRouter {
         credentials: oci_registry::Credentials,
         insecure: bool,
     ) -> Result<(), RouterError> {
-        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure).await;
+        // The bless's own store: the scratch's pending markers live in it, so its end releases them (`ContentStore::end_scratch`).
+        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        if let Some(sem) = &self.upload_semaphore {
+            cs = cs.with_upload_semaphore(Arc::clone(sem));
+        }
+        if let Some(sem) = &self.download_semaphore {
+            cs = cs.with_download_semaphore(Arc::clone(sem));
+        }
+        let cs = Arc::new(cs);
+        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure, Arc::clone(&cs)).await;
         // The scratch cache's manifest `manifests/bless-oci-{name}` is no root once the base is published, and a failed bless must not pin
         // the packs it uploaded: removed on every exit (idempotent).
-        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if cfg!(feature = "mut_oci3_today") {
             // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
             return outcome;
@@ -3507,9 +3652,9 @@ impl ExportRouter {
         // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
         // (`failloud::settle`). The base is published by then, so a rerun answers `BaseConflict` (a bless draws a fresh uuid); its own
         // cleanup still runs on that exit and removes the scratch manifest: the error says so.
-        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
+        let cleanup = cs.end_scratch(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
             RouterError::Manifest(format!(
-                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} (it pins the bless's packs): {e}; \
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} or release its markers (they pin the bless's packs): {e}; \
                  a second bless of '{name}' answers BaseConflict and removes it"
             ))
         });
@@ -3523,6 +3668,7 @@ impl ExportRouter {
         oci_image: &str,
         credentials: oci_registry::Credentials,
         insecure: bool,
+        content_store: Arc<ContentStore>,
     ) -> Result<(), RouterError> {
         use crate::block::handler::BlockHandler;
         use crate::block::metrics::ExportMetrics;
@@ -3577,6 +3723,7 @@ impl ExportRouter {
             device_size,
             block_size: self.block_size,
         })?);
+        crate::block::lease::install_scratch_token(&self.object_store, &self.db_path, name, &cache).await.map_err(|e| RouterError::Manifest(e.to_string()))?;
         // Bless is offline + write-once/read-many: use the highest zstd level.
         cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -3587,17 +3734,6 @@ impl ExportRouter {
             block_size_u32,
         )));
 
-        // Build ContentStore reusing router's shared infra.
-        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base)
-            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-        if let Some(sem) = &self.upload_semaphore {
-            cs = cs.with_upload_semaphore(Arc::clone(sem));
-        }
-        if let Some(sem) = &self.download_semaphore {
-            cs = cs.with_download_semaphore(Arc::clone(sem));
-        }
-        let content_store = Arc::new(cs);
 
         let metrics = Arc::new(ExportMetrics::new());
         let flush_notify = Arc::new(Notify::const_new());
@@ -3924,44 +4060,192 @@ impl ExportRouter {
                     .await
                     .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
                 let queues = self.exports.get(name).and_then(|e| e.value().ublk_queues);
-                let t_lock = Instant::now();
-                let (path, flush, lock_wait_ms, add_device_ms) = {
-                    let mut ublk = self.ublk_server.lock().await;
-                    let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
-                    let t_add = Instant::now();
-                    let path = ublk.add_device(name, handler, queues).await.map_err(|e| {
-                        match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
-                            Some(c) => RouterError::DeviceCapacity {
-                                name: name.to_string(),
-                                held: c.held,
-                                need: c.need,
-                                capacity: c.capacity,
-                            },
-                            None => RouterError::Io(std::io::Error::other(e)),
-                        }
-                    })?;
-                    (path, ublk.flush(), lock_wait_ms, t_add.elapsed().as_millis() as u64)
-                };
-                // The device map names this device before the caller is told it exists, written with the mutex dropped.
-                if let Err(e) = flush.wait().await {
-                    // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
-                    let device = self.ublk_server.lock().await.take_device(name);
-                    let mut msg = e.to_string();
-                    if let Some(device) = device
-                        && let Err(u) = crate::block::ublk::unregister_device(name, device).await
-                    {
-                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
-                        error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
-                        msg = format!("{msg}; and taking the device down failed: {u}");
-                    }
-                    return Err(RouterError::Io(std::io::Error::other(msg)));
-                }
-                info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
-                info!(export = %name, path = %path.display(), "ublk device registered");
-                Ok(())
+                // The whole add runs in its own task: a caller that gives up (a dropped request) must not strand a reservation, which a delete of
+                // the name would wait on for ever.
+                let router = Arc::clone(self);
+                let name = name.to_string();
+                tokio::spawn(async move { router.register_ublk(&name, handler, queues).await })
+                    .await
+                    .map_err(|e| RouterError::Io(std::io::Error::other(format!("ublk register task failed: {e}"))))?
             }
             _ => Ok(()), // unknown transport, no device to register
         }
+    }
+
+    /// Add a ublk device in three steps so the slow kernel work runs outside the `ublk_server` lock (`ublk_reserve_kernel`): reserve (slots and
+    /// the name, under the lock), register (`ADD_DEV`..`START_DEV`, no lock), commit (under the lock, then the device-map flush with it dropped).
+    /// A failed register gives its reservation back under the lock and returns the error it always did.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn register_ublk(&self, name: &str, handler: Arc<BlockHandler>, queues: Option<u16>) -> Result<(), RouterError> {
+        let t_lock = Instant::now();
+        let reservation = {
+            let mut ublk = self.ublk_server.lock().await;
+            ublk.reserve_device(name, handler, queues, &self.ublk_settled).await
+        }
+        .map_err(|e| match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+            Some(c) => RouterError::DeviceCapacity { name: name.to_string(), held: c.held, need: c.need, capacity: c.capacity },
+            None => RouterError::Io(std::io::Error::other(e)),
+        })?;
+        let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
+        let t_add = Instant::now();
+        // A panic in the register tears its kernel device down and fails loud (`register_caught`); the reservation is settled either way.
+        let built = reservation.register_caught().await;
+        let add_device_ms = t_add.elapsed().as_millis() as u64;
+        let (committed, flush) = {
+            let mut ublk = self.ublk_server.lock().await;
+            (ublk.commit_device(&reservation, built), ublk.flush())
+        };
+        // The table changed under the lock: wake the deletes and swaps waiting on a pending name.
+        self.ublk_settled.notify_waiters();
+        let path = match committed {
+            Ok(crate::block::ublk::Committed::Published(path)) => path,
+            Ok(crate::block::ublk::Committed::TearDown(device)) => {
+                // Nothing reserved the device any more (the server was replaced under the register): it must not stay up unnamed.
+                return Err(match crate::block::ublk::unregister_device(name, device).await {
+                    Ok(()) => RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation and was taken down"))),
+                    Err(u) => {
+                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation, and taking it down failed: {u}")))
+                    }
+                });
+            }
+            Err(e) => {
+                return Err(match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+                    Some(c) => RouterError::DeviceCapacity { name: name.to_string(), held: c.held, need: c.need, capacity: c.capacity },
+                    None => RouterError::Io(std::io::Error::other(e)),
+                });
+            }
+        };
+        // The device map names this device before the caller is told it exists, written with the mutex dropped.
+        if let Err(e) = flush.wait().await {
+            // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
+            let mut msg = e.to_string();
+            let taken = self.take_ublk_device(name).await;
+            let device = match taken {
+                Ok(device) => device,
+                Err(w) => {
+                    msg = format!("{msg}; and the device could not be taken down: {w}");
+                    None
+                }
+            };
+            if let Some(device) = device {
+                let unregistered = self.unregister_closing(name, device).await;
+                if let Err(u) = unregistered {
+                    crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
+                    msg = format!("{msg}; and taking the device down failed: {u}");
+                }
+            }
+            return Err(RouterError::Io(std::io::Error::other(msg)));
+        }
+        info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
+        info!(export = %name, path = %path.display(), "ublk device registered");
+        Ok(())
+    }
+
+    /// Take the named ublk device out of the table. A name whose register is running, or whose device another call is tearing down, is waited
+    /// for, not skipped, for at most [`UBLK_SWAP_DEADLINE`] (`ublk_reserve_kernel::wait_step`): when this returns `Ok`, no device for the name is
+    /// coming up behind it. The caller must end the teardown it is handed with [`Self::unregister_closing`].
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn take_ublk_device(&self, name: &str) -> Result<Option<crate::block::ublk::device::UblkDevice>, RouterError> {
+        Ok(self.take_ublk_device_flush(name, UBLK_SWAP_DEADLINE).await?.0)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn take_ublk_device_flush(
+        &self,
+        name: &str,
+        within: std::time::Duration,
+    ) -> Result<(Option<crate::block::ublk::device::UblkDevice>, crate::block::ublk::Flush), RouterError> {
+        use crate::block::ublk::Taken;
+        use glidefs_kernels::ublk_reserve_kernel::{wait_step, WaitStep};
+        let start = tokio::time::Instant::now();
+        loop {
+            let mut ublk = self.ublk_server.lock().await;
+            match ublk.take_or_wait(name) {
+                Taken::Device(d) => return Ok((Some(d), ublk.flush())),
+                Taken::Gone => return Ok((None, ublk.flush())),
+                Taken::Wait => {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    match wait_step(1, elapsed_ms, within.as_millis() as u64) {
+                        WaitStep::GiveUp => {
+                            return Err(RouterError::Io(std::io::Error::other(format!(
+                                "ublk device '{name}' is still being created or torn down after {}s; retry the removal",
+                                within.as_secs()
+                            ))));
+                        }
+                        WaitStep::Proceed | WaitStep::Wait => {}
+                    }
+                    // Created while the lock is held, so the settle's wake-up cannot be missed.
+                    let woken = self.ublk_settled.notified();
+                    drop(ublk);
+                    match tokio::time::timeout_at(start + within, woken).await {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tear down a device `take_ublk_device` handed out, in a task of its own so a caller that gives up cannot leave the name `Closing` for
+    /// ever; then let the name be created again and wake the waiters. The name is released whether the teardown succeeded or went to the
+    /// background teardown (which owns the device's queue slots; `ublk_owed` keeps the removal owed).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn unregister_closing(&self, name: &str, device: crate::block::ublk::device::UblkDevice) -> anyhow::Result<()> {
+        let (server, settled, owned) = (Arc::clone(&self.ublk_server), Arc::clone(&self.ublk_settled), name.to_string());
+        tokio::spawn(async move {
+            let done = crate::block::ublk::unregister_device(&owned, device).await;
+            server.lock().await.finish_teardown(&owned);
+            settled.notify_waiters();
+            done
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ublk teardown task failed: {e}"))?
+    }
+
+    /// Swap the `UblkServer` for `new` once nothing blocks it (`ublk_reserve_kernel::wait_step`): no register running (they share the server's worker pool
+    /// and hold reservations in its table) and no device being torn down (its queues hold pool slots). Waits for the settles, each of which wakes it, for at
+    /// most [`UBLK_SWAP_DEADLINE`]; a blocker that never ends is an error, not a hang. Returns the old server.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) async fn replace_ublk_server_idle(&self, new: crate::block::ublk::UblkServer) -> Result<crate::block::ublk::UblkServer, RouterError> {
+        self.replace_ublk_server_within(new, UBLK_SWAP_DEADLINE).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) async fn replace_ublk_server_within(
+        &self,
+        new: crate::block::ublk::UblkServer,
+        within: std::time::Duration,
+    ) -> Result<crate::block::ublk::UblkServer, RouterError> {
+        use glidefs_kernels::ublk_reserve_kernel::{wait_step, WaitStep};
+        let start = tokio::time::Instant::now();
+        loop {
+            let mut ublk = self.ublk_server.lock().await;
+            let blockers = ublk.blockers();
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            match wait_step(blockers, elapsed_ms, within.as_millis() as u64) {
+                WaitStep::Proceed => return Ok(std::mem::replace(&mut *ublk, new)),
+                WaitStep::GiveUp => {
+                    return Err(RouterError::Io(std::io::Error::other(format!(
+                        "ublk server not swapped: {blockers} register(s) or teardown(s) still running after {}s",
+                        within.as_secs()
+                    ))));
+                }
+                WaitStep::Wait => {
+                    let woken = self.ublk_settled.notified();
+                    drop(ublk);
+                    match tokio::time::timeout_at(start + within, woken).await {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::replace_ublk_server_idle`] with a default server (shutdown, handoff cutover): what the caller takes is the old server.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) async fn take_ublk_server_idle(&self) -> Result<crate::block::ublk::UblkServer, RouterError> {
+        self.replace_ublk_server_idle(crate::block::ublk::UblkServer::default()).await
     }
 
     /// Remove a kernel block device for an export (idempotent).
@@ -3987,10 +4271,7 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             "ublk" => {
                 // Phase 1: take the device under the lock (microseconds).
-                let (device, flush) = {
-                    let mut ublk = self.ublk_server.lock().await;
-                    (ublk.take_device(name), ublk.flush())
-                };
+                let (device, flush) = self.take_ublk_device_flush(name, UBLK_SWAP_DEADLINE).await?;
                 // Nothing taken (an earlier call removed it): nothing to wait for. A device map that cannot be written must not hold a retry
                 // of a device that is already gone.
                 let Some(device) = device else {
@@ -4010,7 +4291,7 @@ impl ExportRouter {
                 // concurrent DELETEs reach this point in parallel and
                 // each waits on its own device's STOP_DEV drain rather
                 // than serializing on the UblkServer mutex.
-                if let Err(e) = crate::block::ublk::unregister_device(name, device).await {
+                if let Err(e) = self.unregister_closing(name, device).await {
                     // The teardown continues in the background; the retry must not find "nothing taken" and report the device gone.
                     self.owe_ublk_teardown(name, dev_id);
                     return Err(RouterError::Io(std::io::Error::other(e)));
@@ -4079,9 +4360,12 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             {
                 info!("Shutting down ublk devices...");
-                let ublk = {
-                    let mut guard = self.ublk_server.lock().await;
-                    std::mem::take(&mut *guard)
+                let ublk = match self.take_ublk_server_idle().await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        error!("ublk device shutdown refused: {e}");
+                        return Err(e);
+                    }
                 };
                 let ublk_result = ublk.shutdown().await;
                 if let Err(e) = ublk_result {
@@ -7587,6 +7871,22 @@ mod tests {
         }
     }
 
+    /// D29: a fork of a snapshot into the volume's own name is refused, attached or not, and nothing is written; a fork to a new name works.
+    #[tokio::test]
+    async fn test_restore_in_place_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let snap = router.snapshot_export("vol1", None).await.unwrap();
+        let before = router.get_export_info("vol1").await.unwrap().size;
+        let r = router.create_export(test_export_config("vol1"), false, Some("vol1"), Some(snap.sequence)).await;
+        assert!(matches!(r, Err(RouterError::RestoreInPlace(ref n)) if n == "vol1"), "{r:?}");
+        assert_eq!(router.get_export_info("vol1").await.unwrap().size, before, "the volume is untouched");
+        let mut fork = test_export_config("vol2");
+        fork.s3_prefix = Some("vol1".to_string()); // the source's pool, as the API gives a fork
+        router.create_export(fork, false, Some("vol1"), Some(snap.sequence)).await.expect("a restore to a new name");
+    }
+
     #[tokio::test]
     async fn test_fork_from_snapshot() {
         let temp_dir = TempDir::new().unwrap();
@@ -7960,6 +8260,68 @@ mod tests {
             Ok(r) => assert_eq!(r.sequence, seq),
         }
         assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel2")), "a tag of a vanished snapshot is still in the store");
+    }
+
+    /// CE-7a: a promote to a name a tag's index entry holds is refused (409) and the entry still names the tag. Before `promote_plan::index_plan`,
+    /// `index_image` wrote the base's entry over the tag's, so `image:img` forked the base and the tag was unreachable.
+    #[tokio::test]
+    async fn a_promote_never_replaces_a_tags_index_entry() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        router.tag_export("composed", "img").await.unwrap();
+        let before = router.load_image_entry("img").await.unwrap().unwrap();
+        assert_eq!(before.manifest, "img", "the tag's entry names the tag");
+
+        let promoted = router.promote_snapshot_to_base("composed", snap.sequence, "img").await;
+        assert!(matches!(promoted, Err(RouterError::BaseConflict(_))), "the promote is refused: {promoted:?}");
+        let after = router.load_image_entry("img").await.unwrap().unwrap();
+        assert_eq!((after.pool, after.manifest), (before.pool, before.manifest), "the tag's entry was replaced by the base's");
+    }
+
+    /// A promote whose index write is refused (a tag holds the name) deletes the base it wrote (the kernel's `Delete`), and a promote of the same
+    /// snapshot under a free name is indexed.
+    #[tokio::test]
+    async fn a_refused_promote_deletes_its_base_and_a_free_name_is_promoted() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        router.tag_export("composed", "img").await.unwrap();
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img").await.is_err());
+        assert_eq!(router.unindexed_bases(), 0, "the delete finished: nothing is left unindexed");
+        assert!(!router.head_manifest("composed", "bases/img").await.unwrap(), "the refused promote's base is deleted (`promote_plan::Act::Delete`)");
+        assert!(router.load_image_entry("img").await.unwrap().unwrap().manifest == "img");
+        // Another snapshot name is free: it is promoted and indexed as a base.
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img2").await.unwrap());
+        let entry = router.load_image_entry("img2").await.unwrap().unwrap();
+        assert_eq!(entry.manifest, "bases/img2");
+    }
+
+    /// `promote_plan::Nonce`: a base at the name that holds the snapshot's content but carries another attempt's nonce is never adopted, indexed or
+    /// deleted by this promote (it answers 409 and the base stays), while the same request's own base is resumed (the OCI-9 retry above).
+    #[tokio::test]
+    async fn a_promote_never_adopts_an_identical_base_another_writer_put() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("composed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("composed").await.unwrap();
+        handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
+        let snap = router.snapshot_export("composed", None).await.unwrap();
+        assert!(router.promote_snapshot_to_base("composed", snap.sequence, "orig").await.unwrap());
+        // Another writer's base: the same manifest under a name the image index does not name, written with the first promote's nonce.
+        let cs = ContentStore::new(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "composed"));
+        let (bytes, _) = cs.get_manifest("bases/orig").await.unwrap().unwrap();
+        cs.seed_manifest("bases/other", bytes.clone()).await.unwrap();
+        let refused = router.promote_snapshot_to_base("composed", snap.sequence, "other").await;
+        assert!(matches!(refused, Err(RouterError::BaseConflict(_))), "got {refused:?}");
+        assert!(router.load_image_entry("other").await.unwrap().is_none(), "the foreign base is not indexed");
+        assert_eq!(cs.get_manifest("bases/other").await.unwrap().unwrap().0, bytes, "the foreign base is not deleted or replaced");
     }
 
     #[tokio::test]
@@ -10040,5 +10402,173 @@ mod tests {
         fail.heal();
         run(&cs, &data).await.expect("the rerun publishes the same content (AlreadyThere) and removes the scratch manifest");
         assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "no scratch manifest is left");
+    }
+
+    /// The router-level protocol of `ublk_reserve_kernel`, with the register replaced by the `RegisterFault` seam (no kernel device needed): a register
+    /// that fails releases its reservation (slots, name, counter); a second add of the name is refused at once; a delete of the name waits for the
+    /// commit; a delete or server swap waits for idle (or for a device being torn down) and fails loudly at its deadline; a dropped reservation is released.
+    /// Red under `mut_failed_register_keeps_slots`, `mut_delete_ignores_pending`, `mut_wait_never_gives_up`.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    mod ublk_reserve {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        async fn router_with_export(temp: &TempDir, name: &str) -> Arc<ExportRouter> {
+            let router = Arc::new(create_test_router(temp).await);
+            router.create_export(test_export_config(name), false, None, None).await.unwrap();
+            router
+        }
+
+        async fn until(mut ok: impl FnMut() -> bool) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(tokio::time::Instant::now() < deadline, "condition not reached in 10s");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn pending(router: &ExportRouter) -> usize {
+            router.ublk_server.lock().await.pending_count()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_failed_register_releases_and_a_delete_waits_for_it() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "a").await;
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(1, Relaxed);
+            let releases = crate::block::ublk::RESERVATION_RELEASES.load(Relaxed);
+
+            let r1 = Arc::clone(&router);
+            let add = tokio::spawn(async move { r1.register_device("a", "ublk").await });
+            until(|| router.ublk_server.try_lock().map(|u| u.pending_count() == 1).unwrap_or(false)).await;
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 1, "the reservation counts its slots at once");
+
+            // A second add of the name is refused at once, not queued behind the first.
+            let second = tokio::time::timeout(Duration::from_secs(5), router.register_device("a", "ublk")).await.expect("refused at once");
+            assert!(second.unwrap_err().to_string().contains("being registered"), "a second add of a pending name is refused");
+            assert!(router.get_device_path("a").await.is_none(), "a pending name has no device path");
+
+            // A delete of the name waits for the register to settle.
+            let r2 = Arc::clone(&router);
+            let mut del = tokio::spawn(async move { r2.take_ublk_device("a").await.expect("woken before the deadline").is_none() });
+            assert!(tokio::time::timeout(Duration::from_millis(200), &mut del).await.is_err(), "a delete passed a pending name");
+
+            fault.gate.add_permits(1);
+            let err = add.await.unwrap().unwrap_err();
+            assert!(err.to_string().contains("injected register failure"), "the creator gets the register's own error: {err}");
+            assert!(tokio::time::timeout(Duration::from_secs(5), del).await.expect("woken by the commit").unwrap(), "nothing left to take");
+            assert_eq!(pending(&router).await, 0, "the reservation is gone");
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 0, "its slots are back");
+            assert!(crate::block::ublk::RESERVATION_RELEASES.load(Relaxed) > releases, "the release is counted");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_panicking_register_is_a_failed_register() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "p").await;
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(2, Relaxed);
+            fault.gate.add_permits(1);
+            let err = router.register_device("p", "ublk").await.unwrap_err();
+            assert!(err.to_string().contains("panicked"), "{err}");
+            assert_eq!(pending(&router).await, 0, "the reservation is released");
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_the_server_is_swapped_only_when_idle() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "s").await;
+            // Idle: swapped at once.
+            drop(router.replace_ublk_server_idle(crate::block::ublk::UblkServer::new()).await.expect("idle swap"));
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(1, Relaxed);
+            let r1 = Arc::clone(&router);
+            let add = tokio::spawn(async move { r1.register_device("s", "ublk").await });
+            until(|| router.ublk_server.try_lock().map(|u| u.pending_count() == 1).unwrap_or(false)).await;
+
+            // A swap with a register running waits, and fails loudly at its deadline.
+            let err = router
+                .replace_ublk_server_within(crate::block::ublk::UblkServer::new(), Duration::from_millis(150))
+                .await
+                .err()
+                .expect("a swap under a running register fails at its deadline");
+            assert!(err.to_string().contains("still running"), "{err}");
+            assert_eq!(pending(&router).await, 1, "the failed swap left the server and its reservation alone");
+
+            // And proceeds once the register commits.
+            let r2 = Arc::clone(&router);
+            let mut swap = tokio::spawn(async move { r2.replace_ublk_server_idle(crate::block::ublk::UblkServer::new()).await.map(drop) });
+            assert!(tokio::time::timeout(Duration::from_millis(150), &mut swap).await.is_err(), "swapped under a running register");
+            fault.gate.add_permits(1);
+            add.await.unwrap().unwrap_err();
+            tokio::time::timeout(Duration::from_secs(5), swap).await.expect("woken by the commit").unwrap().expect("swap");
+        }
+
+        /// A reservation dropped without a settle (the register's future was cancelled) gives its name and slots back: the next operation on the
+        /// table reaps it, and a waiting delete is woken.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_dropped_reservation_releases_its_name() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "d").await;
+            let handler = router.get_handler("d").await.unwrap();
+            let abandoned = crate::block::ublk::RESERVATIONS_ABANDONED.load(Relaxed);
+            let reservation = router.ublk_server.lock().await.reserve_device("d", Arc::clone(&handler), None, &router.ublk_settled).await.unwrap();
+            assert_eq!(pending(&router).await, 1);
+
+            let r2 = Arc::clone(&router);
+            let del = tokio::spawn(async move { r2.take_ublk_device("d").await.expect("woken before the deadline").is_none() });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!del.is_finished(), "a delete passed a pending name");
+
+            drop(reservation);
+            assert!(tokio::time::timeout(Duration::from_secs(5), del).await.expect("woken by the drop").unwrap(), "nothing left to take");
+            assert_eq!(router.ublk_server.lock().await.blockers(), 0, "the name is released");
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 0, "its slots are back");
+            assert!(crate::block::ublk::RESERVATIONS_ABANDONED.load(Relaxed) > abandoned, "the abandonment is counted");
+            let again = router.ublk_server.lock().await.reserve_device("d", handler, None, &router.ublk_settled).await;
+            assert!(again.is_ok(), "the name can be reserved again");
+        }
+
+        /// A delete of a name whose register never settles waits at most its deadline, then fails loudly (no hang), and leaves the reservation.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_delete_waits_a_bounded_time() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "w").await;
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(1, Relaxed);
+            let r1 = Arc::clone(&router);
+            let add = tokio::spawn(async move { r1.register_device("w", "ublk").await });
+            until(|| router.ublk_server.try_lock().map(|u| u.pending_count() == 1).unwrap_or(false)).await;
+
+            let err = router.take_ublk_device_flush("w", Duration::from_millis(150)).await.err().expect("a delete under a stuck register gives up");
+            assert!(err.to_string().contains("still being created or torn down"), "{err}");
+            assert_eq!(pending(&router).await, 1, "the reservation is untouched");
+            fault.gate.add_permits(1);
+            add.await.unwrap().unwrap_err();
+        }
+
+        /// A name whose device is being torn down is not created until the teardown ends: the create is refused, a delete waits, and both go
+        /// ahead when `finish_teardown` runs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_closing_name_is_not_created_until_its_teardown_ends() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "c").await;
+            let handler = router.get_handler("c").await.unwrap();
+            router.ublk_server.lock().await.mark_closing("c");
+
+            let refused = router.ublk_server.lock().await.reserve_device("c", Arc::clone(&handler), None, &router.ublk_settled).await;
+            assert!(refused.err().expect("refused").to_string().contains("being torn down"));
+            let err = router.take_ublk_device_flush("c", Duration::from_millis(150)).await.err().expect("a delete waits, then gives up");
+            assert!(err.to_string().contains("still being created or torn down"), "{err}");
+            assert_eq!(router.ublk_server.lock().await.blockers(), 1, "a teardown blocks a swap");
+
+            router.ublk_server.lock().await.finish_teardown("c");
+            assert!(router.take_ublk_device("c").await.unwrap().is_none(), "nothing left to take");
+            let ok = router.ublk_server.lock().await.reserve_device("c", handler, None, &router.ublk_settled).await;
+            assert!(ok.is_ok(), "the name is free once the teardown ended");
+        }
     }
 }

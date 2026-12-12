@@ -749,6 +749,8 @@ async fn create_or_attach_volume(
         Err(e @ RouterError::LineageLost { .. }) => {
             error_response(StatusCode::GONE, &format!("lineage_lost: {e}"))
         }
+        // 409: restore in place is refused (D29); the caller forks the snapshot to a new name.
+        Err(e @ RouterError::RestoreInPlace(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 404: the volume's manifest is not in the store. Typed, so a client never reads the text of a 500.
         Err(e @ RouterError::ManifestMissing(_)) => {
             error_response(StatusCode::NOT_FOUND, &format!("{MANIFEST_MISSING_PREFIX} {e}"))
@@ -1689,6 +1691,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
+                let _ = writeln!(output, "# HELP glidefs_unindexed_bases_total Bases a refused promote left unindexed: unreachable by any fork, still a GC root");
+                let _ = writeln!(output, "# TYPE glidefs_unindexed_bases_total counter");
+                let _ = writeln!(output, "glidefs_unindexed_bases_total {}", router.unindexed_bases());
                 let _ = writeln!(output, "# HELP glidefs_owed_cleanups Cleanups of failed creates and purges the store would not take after its retries: each is replayed until it lands (alert: > 0 for 15m)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_cleanups gauge");
                 let _ = writeln!(output, "glidefs_owed_cleanups {}", router.owed_cleanups());
@@ -1846,6 +1851,8 @@ where
                         ("glidefs_ublk_del_sync_total", "ublk devices deleted with the synchronous DEL_DEV (a kernel without DEL_DEV_ASYNC)", crate::block::ublk::teardown::DEL_SYNC.load(Ordering::Relaxed)),
                         ("glidefs_ublk_del_release_probe_failed_total", "Release polls (GET_DEV_INFO after DEL_DEV_ASYNC) that failed with an error other than the device being gone or still present; the step fails and is retried", crate::block::ublk::teardown::DEL_RELEASE_PROBE_FAILED.load(Ordering::Relaxed)),
                         ("glidefs_ublk_del_unreleased_total", "DEL_DEV_ASYNC commands the kernel took whose device was not released within the wait (the step failed, the device keeps its slots and is retried)", crate::block::ublk::teardown::DEL_NOT_RELEASED.load(Ordering::Relaxed)),
+                        ("glidefs_ublk_reservation_releases_total", "ublk reservations given back because their register failed (the creator got the error; the name and slots are free again)", crate::block::ublk::RESERVATION_RELEASES.load(Ordering::Relaxed)),
+                        ("glidefs_ublk_reservations_abandoned_total", "ublk reservations dropped without a settle (a register whose task was cancelled); the next table operation released the name", crate::block::ublk::RESERVATIONS_ABANDONED.load(Ordering::Relaxed)),
                     ] {
                         let _ = writeln!(output, "# HELP {name} {help}");
                         let _ = writeln!(output, "# TYPE {name} counter");

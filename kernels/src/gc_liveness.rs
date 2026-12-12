@@ -25,7 +25,7 @@
 //!   nobody removes its claim, so no writer revives the key meanwhile and its late delete finds nothing named. The collector lease only
 //!   makes tokens unique and orders work (liveness); safety does not read it.
 //! * **Forks.** A fork reads its source, PUTs the child manifest, and re-reads the source; it commits only if the source is still found at
-//!   the version it read ([`fork_verdict`]), else rolls the child back. Snapshots scanned first, manifests last. (G reads a class in one
+//!   the version it read ([`copy_verdict::copy_verdict`]), else rolls the child back. Snapshots scanned first, manifests last. (G reads a class in one
 //!   event; a fork child that is itself copied, a cut and a snapshot delete are Theorem H's.)
 //! * **Fail closed.** A root that cannot be read makes the scan incomplete: nothing is deleted.
 //!
@@ -41,16 +41,22 @@
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_g1_today` (a writer uses a claimed key), `mut_skip_post_claim_head` (a pack writer commits without the HEAD after its claims listing),
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
-//! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_token_restarts` (a token after a deleted lease restarts), `mut_claims_past_expiry`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
+//! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck` (now in `copy_verdict`), `mut_g3_manifests_first`,
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_token_restarts` (a token after a deleted lease restarts), `mut_claims_past_expiry`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_scratch_marker_reclaimable` (a bless scratch cache's marker with no manifest yet reads reclaimable: [`lemma_a_holder_with_no_definition_never_reclaims_an_unpublished_marker`]), `mut_unknown_reads_absent` (a definition HEAD
 //! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
 #[cfg(verus_only)]
 use crate::pack_liveness::verdict_spec;
+use crate::manifest_names::{export_name_admitted, starts_with_exec};
+#[cfg(verus_only)]
+use crate::manifest_names::{bless_erofs, bless_oci, name_char, name_ok_spec, starts_with};
 #[cfg(verus_only)]
 use crate::attempts::next_spec;
 use crate::attempts::Site;
 use crate::pack_liveness::{pack_verdict, Verdict};
+#[cfg(verus_only)]
+use crate::copy_verdict::{copy_spec, Head, Phase, SObs, Sameness, SourceRead, Verdict as CopyVerdict, Via};
+use vstd::slice::slice_subrange;
 use vstd::prelude::*;
 
 verus! {
@@ -92,13 +98,6 @@ pub enum UploadVerdict {
     FreshId,
     /// Every id tried was claimed.
     GiveUp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkVerdict {
-    Commit,
-    /// The source changed or vanished between the fork's read and its child's PUT: delete the child, fail the fork.
-    Rollback,
 }
 
 /// The second look, after the claim and the marker listing.
@@ -263,6 +262,145 @@ pub fn claim_removable(owner: u64, who: u64, after_own_delete: bool) -> (r: bool
         || (cfg!(feature = "mut_clears_stale_claim") && owner < who && after_own_delete)
 }
 
+/// The pack keys one bulk DELETE removes, from a pass's final decisions `(chunk, pack, decision)`: exactly the packs decided `Delete`, in
+/// order. No `Release` key is ever sent (a pack a marker or a root still holds), and no `Delete` key is left out (it would be claimed, decided
+/// and then silently kept). The batch is only the grouping of decisions already made: each pack's decision rests on its own claim and the
+/// second scan, as when it was one DELETE per pack (a collector's decision and its DELETE are separate events: `Ev::GDelete`).
+/// Mutants: `mut_batch_includes_released` (every key goes), `mut_batch_drops_a_decision` (the first `Delete` is not sent).
+pub fn batch_keys(decisions: &[(u32, u64, FinalAction)]) -> (keys: Vec<(u32, u64)>)
+    ensures
+        keys@ == delete_keys_spec(decisions@),
+{
+    let mut keys: Vec<(u32, u64)> = Vec::new();
+    let mut skipped = false;
+    let mut i = 0;
+    while i < decisions.len()
+        invariant
+            0 <= i <= decisions.len(),
+            keys@ == delete_keys_spec(decisions@.take(i as int)),
+        decreases decisions.len() - i,
+    {
+        let (chunk, pack, decision) = decisions[i];
+        let send = match decision {
+            FinalAction::Delete => {
+                if cfg!(feature = "mut_batch_drops_a_decision") && !skipped {
+                    skipped = true;
+                    false
+                } else {
+                    true
+                }
+            },
+            FinalAction::Release => cfg!(feature = "mut_batch_includes_released"),
+        };
+        proof {
+            let t = decisions@.take(i as int + 1);
+            assert(t.drop_last() =~= decisions@.take(i as int));
+            assert(t.last() == decisions@[i as int]);
+        }
+        if send {
+            keys.push((chunk, pack));
+        }
+        i += 1;
+    }
+    assert(decisions@.take(decisions.len() as int) =~= decisions@);
+    keys
+}
+
+/// The keys of the `Delete` decisions, in order: what `batch_keys` returns, and so the whole of the claim that a batch is exactly the
+/// packs decided `Delete`, none decided `Release`, none dropped.
+pub open spec fn delete_keys_spec(ds: Seq<(u32, u64, FinalAction)>) -> Seq<(u32, u64)>
+    decreases ds.len(),
+{
+    if ds.len() == 0 {
+        Seq::empty()
+    } else {
+        let rest = delete_keys_spec(ds.drop_last());
+        let last = ds.last();
+        if last.2 == FinalAction::Delete {
+            rest.push((last.0, last.1))
+        } else {
+            rest
+        }
+    }
+}
+
+/// The most keys one bulk DELETE request carries (S3 `DeleteObjects`; `object_store` splits a longer batch into requests of this size).
+pub const DELETE_BATCH: usize = 1000;
+
+/// Requests a batch of `n` keys takes.
+pub open spec fn batch_requests_spec(n: nat) -> nat {
+    (n + 999) / 1000
+}
+
+/// Liveness partner of [`batch_keys`]: a batch of `n` decided deletes is sent in `ceil(n / 1000)` requests: bounded, enough to carry every key
+/// (`requests * 1000 >= n`), none when there is nothing to send, at least one when there is, and never more requests than keys (a batch costs
+/// no more than the per-pack DELETEs it replaces).
+pub proof fn lemma_every_decided_delete_is_sent_in_bounded_requests(n: nat)
+    ensures
+        batch_requests_spec(n) * 1000 >= n,
+        n == 0 ==> batch_requests_spec(n) == 0,
+        n > 0 ==> batch_requests_spec(n) >= 1,
+        batch_requests_spec(n) <= n,
+{
+}
+
+/// What became of the pack DELETE of a pack the collector holds its own claim on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// No DELETE of this pack is in flight: it was decided `Release`, or its `Delete` was never sent (the lease window, the circuit breaker).
+    NotSent,
+    /// The store confirmed the pack gone (a 404 counts).
+    Confirmed,
+    /// The DELETE was sent and the store did not confirm it (a per-key error, a timeout, a 5xx): the request may still apply later.
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimFate {
+    /// The collector removes its own claim.
+    Clear,
+    /// The claim stays standing: a DELETE that may still land keeps the key retired for writers.
+    Keep,
+}
+
+/// The fate of the collector's own claim once its bulk DELETE has been tried. The claim is what stops a writer reusing the key (`upload_verdict`):
+/// it may be dropped only when no DELETE of the pack can still apply (`Ev::GClear` follows `Ev::GDelete`, never an open one). Mutant
+/// `mut_clear_claim_after_failed_delete`: an unconfirmed DELETE clears the claim, and a late DELETE then deletes a pack a writer re-uploaded under the key.
+pub open spec fn claim_fate_spec(o: DeleteOutcome) -> ClaimFate {
+    match o {
+        DeleteOutcome::Unconfirmed => if cfg!(feature = "mut_clear_claim_after_failed_delete") { ClaimFate::Clear } else { ClaimFate::Keep },
+        _ => ClaimFate::Clear,
+    }
+}
+
+pub fn claim_fate(o: DeleteOutcome) -> (r: ClaimFate)
+    ensures
+        r == claim_fate_spec(o),
+{
+    match o {
+        DeleteOutcome::Unconfirmed => if cfg!(feature = "mut_clear_claim_after_failed_delete") { ClaimFate::Clear } else { ClaimFate::Keep },
+        _ => ClaimFate::Clear,
+    }
+}
+
+/// Safety: a cleared claim has no DELETE of its pack open.
+pub proof fn lemma_a_claim_is_cleared_only_if_no_delete_is_open(o: DeleteOutcome)
+    requires
+        claim_fate_spec(o) == ClaimFate::Clear,
+    ensures
+        o != DeleteOutcome::Unconfirmed,
+{
+}
+
+/// Liveness partner: a claim whose DELETE was confirmed, or never sent, is cleared (it is not kept for ever), and a kept claim is exactly one
+/// whose DELETE is open (the next pass reclaims the pack under its own claim).
+pub proof fn lemma_a_settled_claim_is_cleared(o: DeleteOutcome)
+    ensures
+        o != DeleteOutcome::Unconfirmed ==> claim_fate_spec(o) == ClaimFate::Clear,
+        claim_fate_spec(o) == ClaimFate::Keep ==> o == DeleteOutcome::Unconfirmed,
+{
+}
+
 /// Whether a pass takes the prefix's collector lease: only to claim a pack. The lease is a conditional PUT that CREATES `{prefix}/gc.lease`
 /// when absent, so taking it for a prefix that has nothing to claim resurrects a prefix its purge removed after the pass listed it
 /// (a lone 1-byte object no later pass or purge ever looks at).
@@ -301,6 +439,8 @@ pub const LEASE_TTL_MS: u64 = 900_000;
 pub const CLAIM_BUDGET_MS: u64 = 60_000;
 /// How long past its expiry a lone lease waits before it is deleted (ms): the clock-skew allowance between collectors.
 pub const REAP_MARGIN_MS: u64 = 300_000;
+/// How many times a lease take retries a lost conditional PUT before it gives up loudly (another taker advanced the lease each time).
+pub const LEASE_ATTEMPTS: u32 = 16;
 /// A token is `now_ms << 16` at least: the low 16 bits count the tokens one millisecond issues.
 pub const TOKEN_SHIFT: u64 = 65536;
 
@@ -420,6 +560,52 @@ pub proof fn lemma_a_lone_expired_lease_is_reaped(now_ms: int, expires_ms: int)
 {
 }
 
+/// Whether a collector removes a claim an EARLIER pass left on a pack key (a claim kept because its pack DELETE was unconfirmed, or a crashed
+/// pass's). Two conditions, both required. (1) The pack is confirmed gone (this pass's DELETE was confirmed, or the listing no longer has it):
+/// a claim on a pack that stands still retires the key for writers, and removing it would let a writer overwrite a pack a late DELETE can hit.
+/// (2) The claim's pass can no longer act: a token is `issue_ms << 16` at least ([`next_token_spec`]), so `token / 65536` is no earlier than
+/// the pass's lease take (never later than the claim's write), a pass starts a step only before its lease expires ([`may_act_spec`], at most
+/// `LEASE_TTL_MS` after the take), and the clock allowance is [`REAP_MARGIN_MS`]: 900000 + 300000 ms past the token's time no decision of that
+/// pass is open, so no late DELETE can land on a key a writer then reuses. Mutants `mut_reap_claim_pack_present` (removed while its pack still
+/// exists) and `mut_reap_claim_unexpired` (removed while its pass may still act).
+pub open spec fn stale_claim_reapable_spec(pack_gone: bool, claim_token: int, now_ms: int) -> bool {
+    (pack_gone || cfg!(feature = "mut_reap_claim_pack_present"))
+        && (now_ms >= claim_token / 65536 + 1200000 || cfg!(feature = "mut_reap_claim_unexpired"))
+}
+
+pub fn stale_claim_reapable(pack_gone: bool, claim_token: u64, now_ms: u64) -> (r: bool)
+    ensures
+        r == stale_claim_reapable_spec(pack_gone, claim_token as int, now_ms as int),
+{
+    (pack_gone || cfg!(feature = "mut_reap_claim_pack_present"))
+        && (now_ms >= claim_token / 65536 + 1200000 || cfg!(feature = "mut_reap_claim_unexpired"))
+}
+
+/// The refusal: a claim on a pack that still stands is never removed.
+pub proof fn thm_a_claim_on_a_standing_pack_is_never_reaped(claim_token: int, now_ms: int)
+    ensures
+        !stale_claim_reapable_spec(false, claim_token, now_ms),
+{
+}
+
+/// The refusal: a claim whose pass may still act (its lease window, plus the margin) is never removed.
+pub proof fn thm_a_claim_of_a_pass_that_may_act_is_never_reaped(pack_gone: bool, claim_token: int, now_ms: int)
+    requires
+        now_ms < claim_token / 65536 + 1200000,
+    ensures
+        !stale_claim_reapable_spec(pack_gone, claim_token, now_ms),
+{
+}
+
+/// Liveness partner: a claim on a gone pack is removed once its pass's lease window and the margin have passed, so none leaks for ever.
+pub proof fn lemma_a_stale_claim_of_a_gone_pack_is_reaped(claim_token: int, now_ms: int)
+    requires
+        now_ms >= claim_token / 65536 + 1200000,
+    ensures
+        stale_claim_reapable_spec(true, claim_token, now_ms),
+{
+}
+
 /// A kept pack's dead mark is void: any root (manifest or snapshot) that names it restarts its grace.
 pub open spec fn revive_spec(in_manifest: bool, in_snapshot: bool, marked: bool) -> bool {
     marked && (in_manifest || in_snapshot)
@@ -510,61 +696,186 @@ pub enum Def {
     Unknown,
 }
 
-/// A marker whose holder cannot publish: `stamp`: the (generation, lease) the volume's manifest carries now (`None`: no manifest);
-/// `def`: what the store said about the volume's definition; `token`: the (generation, lease) the marker was made under.
-/// Newer holder, or the volume gone (no manifest and the definition ANSWERED absent). A definition the store did not answer for
-/// ([`Def::Unknown`]) is never "gone": the marker stays and blocks.
-pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> bool {
-    if cfg!(feature = "mut_marker_never_reclaimed") {
+/// What kind of holder a marker's owner name is (`PublishOwner::volume`). The names production writes markers under, all of them
+/// (`ContentStore::stream_chunk_pack` callers): an export's name (`WriteCache::publish_owner`: `export_name`, an admitted name, so it has
+/// `exports/{name}/export.json`); a base `bases/{name}` (`cli::bless::run_bless*`, `store_ext4_stream`); a bless scratch cache
+/// `bless-oci-{name}` or `bless-erofs-{name}` (`WriteCacheConfig::device_name` of `cli::bless` and `ExportRouter::run_bless_oci_task`, whose
+/// flush owns the markers). A base and a scratch have no definition: no manifest there means "not published yet", never "gone".
+/// Any other shape is [`Holder::Unknown`] and fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    Volume,
+    Base,
+    Scratch,
+    Unknown,
+}
+
+/// `bases/`
+pub open spec fn bases_prefix() -> Seq<u8> {
+    seq![98u8, 97u8, 115u8, 101u8, 115u8, 47u8]
+}
+
+/// The grammar: `bases/{admitted}` is a base, `bless-oci-{admitted}` and `bless-erofs-{admitted}` are scratch caches, an admitted name is a
+/// volume (an admitted name never starts with a scratch prefix, `lemma_an_admitted_name_is_never_a_scratch_key`), anything else is unknown.
+pub open spec fn holder_spec(n: Seq<u8>) -> Holder {
+    if starts_with(n, bases_prefix()) {
+        if name_ok_spec(n.subrange(6, n.len() as int)) { Holder::Base } else { Holder::Unknown }
+    } else if starts_with(n, bless_oci()) {
+        if name_ok_spec(n.subrange(10, n.len() as int)) { Holder::Scratch } else { Holder::Unknown }
+    } else if starts_with(n, bless_erofs()) {
+        if name_ok_spec(n.subrange(12, n.len() as int)) { Holder::Scratch } else { Holder::Unknown }
+    } else if name_ok_spec(n) {
+        Holder::Volume
+    } else {
+        Holder::Unknown
+    }
+}
+
+pub fn holder_of(n: &[u8]) -> (h: Holder)
+    ensures
+        h == holder_spec(n@),
+{
+    let bases: [u8; 6] = [98, 97, 115, 101, 115, 47];
+    let oci: [u8; 10] = [98, 108, 101, 115, 115, 45, 111, 99, 105, 45];
+    let erofs: [u8; 12] = [98, 108, 101, 115, 115, 45, 101, 114, 111, 102, 115, 45];
+    proof {
+        assert(bases@ =~= bases_prefix());
+        assert(oci@ =~= bless_oci());
+        assert(erofs@ =~= bless_erofs());
+    }
+    if starts_with_exec(n, &bases) {
+        if export_name_admitted(slice_subrange(n, 6, n.len())) { Holder::Base } else { Holder::Unknown }
+    } else if starts_with_exec(n, &oci) {
+        if export_name_admitted(slice_subrange(n, 10, n.len())) { Holder::Scratch } else { Holder::Unknown }
+    } else if starts_with_exec(n, &erofs) {
+        if export_name_admitted(slice_subrange(n, 12, n.len())) { Holder::Scratch } else { Holder::Unknown }
+    } else if export_name_admitted(n) {
+        Holder::Volume
+    } else {
+        Holder::Unknown
+    }
+}
+
+/// Axiom `E-fence`, per holder kind, as the ground truth the collector's decision must respect: whether the holder may still publish a
+/// manifest naming the pack its marker guards. A newer fence token on its manifest ends it (any kind). With no manifest: a volume may unless
+/// its definition ANSWERED absent (the volume is purged); a base, a bless scratch cache and an unknown shape may (they have not published yet).
+pub open spec fn can_publish_spec(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> bool {
+    match stamp {
+        Some(s) => !(s.0 > token.0 || (s.0 == token.0 && s.1 > token.1)),
+        None => match holder {
+            Holder::Volume => def != Def::Absent,
+            _ => true,
+        },
+    }
+}
+
+/// A marker whose holder cannot publish: `stamp`: the (generation, lease) the holder's manifest carries now (`None`: no manifest);
+/// `holder`: its kind ([`holder_of`]); `def`: what the store said about a [`Holder::Volume`]'s definition (read for a volume only; any
+/// value for another kind); `token`: the (generation, lease) the marker was made under.
+/// Newer holder (any known kind), or a volume that is gone (no manifest and the definition ANSWERED absent). A definition the store did not
+/// answer for ([`Def::Unknown`]) is never "gone": the marker stays and blocks. A base or a scratch with no manifest has not published yet
+/// (it has no definition to be gone from): its marker blocks. An unknown shape blocks always.
+pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> bool {
+    if cfg!(feature = "mut_marker_never_reclaimed") || holder == Holder::Unknown {
         false
     } else {
         match stamp {
             Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
-            None => match def {
-                Def::Absent => true,
-                Def::Found => false,
-                Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+            None => match holder {
+                Holder::Volume => match def {
+                    Def::Absent => true,
+                    Def::Found => false,
+                    Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+                },
+                Holder::Scratch => cfg!(feature = "mut_scratch_marker_reclaimable"),
+                _ => false,
             },
         }
     }
 }
 
-pub fn marker_reclaimable(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> (r: bool)
+pub fn marker_reclaimable(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> (r: bool)
     ensures
-        r == marker_reclaimable_spec(stamp, def, token),
+        r == marker_reclaimable_spec(stamp, holder, def, token),
 {
-    if cfg!(feature = "mut_marker_never_reclaimed") {
+    if cfg!(feature = "mut_marker_never_reclaimed") || matches!(holder, Holder::Unknown) {
         false
     } else {
         match stamp {
             Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
-            None => match def {
-                Def::Absent => true,
-                Def::Found => false,
-                Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+            None => match holder {
+                Holder::Volume => match def {
+                    Def::Absent => true,
+                    Def::Found => false,
+                    Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+                },
+                Holder::Scratch => cfg!(feature = "mut_scratch_marker_reclaimable"),
+                _ => false,
             },
         }
     }
 }
 
-/// After the child manifest is PUT: the source object was found, at the version the fork read.
-pub open spec fn fork_verdict_spec(found: bool, same_version: bool) -> ForkVerdict {
-    if (found && same_version) || cfg!(feature = "mut_g3_no_recheck") {
-        ForkVerdict::Commit
-    } else {
-        ForkVerdict::Rollback
-    }
+/// Whether a bless's end releases the markers its own store still holds (pending after its last publish, or owed after a failed delete).
+/// A bless scratch cache ends with its manifest deleted and never publishes again, and its token is no other holder's to supersede: its
+/// markers would block for ever, so its own end releases them. A volume's or a base's pending markers are the next publish's.
+pub open spec fn scratch_end_releases_spec(holder: Holder) -> bool {
+    if cfg!(feature = "mut_scratch_markers_kept_after_drop") { false } else { holder == Holder::Scratch }
 }
 
-pub fn fork_verdict(found: bool, same_version: bool) -> (v: ForkVerdict)
+pub fn scratch_end_releases(holder: Holder) -> (r: bool)
     ensures
-        v == fork_verdict_spec(found, same_version),
+        r == scratch_end_releases_spec(holder),
 {
-    if (found && same_version) || cfg!(feature = "mut_g3_no_recheck") {
-        ForkVerdict::Commit
-    } else {
-        ForkVerdict::Rollback
-    }
+    if cfg!(feature = "mut_scratch_markers_kept_after_drop") { false } else { matches!(holder, Holder::Scratch) }
+}
+
+/// Liveness partner of the scratch's "no manifest is not published yet" refusal: the scratch's own end releases its markers.
+pub proof fn lemma_a_scratchs_own_end_releases_its_markers()
+    ensures
+        scratch_end_releases_spec(Holder::Scratch),
+        !scratch_end_releases_spec(Holder::Volume),
+        !scratch_end_releases_spec(Holder::Base),
+        !scratch_end_releases_spec(Holder::Unknown),
+{
+}
+
+/// The fence token a bless scratch cache holds: the bless's own token (a rising counter per base name, `acquire_lease`), so two blesses of
+/// one name write different marker keys and publish under different fences, and a later bless supersedes a crashed one's markers.
+pub open spec fn scratch_token_spec(bless_token: u64) -> (u64, u64) {
+    if cfg!(feature = "mut_scratch_token_shared") { (0, 0) } else { (bless_token, 0) }
+}
+
+pub fn scratch_token(bless_token: u64) -> (r: (u64, u64))
+    ensures
+        r == scratch_token_spec(bless_token),
+{
+    if cfg!(feature = "mut_scratch_token_shared") { (0, 0) } else { (bless_token, 0) }
+}
+
+/// Two blesses with different tokens hold different scratch tokens (so a marker key, which carries the token, is one bless's): red under
+/// `mut_scratch_token_shared`.
+pub proof fn lemma_two_blesses_never_share_a_scratch_token(a: u64, b: u64)
+    requires
+        a != b,
+    ensures
+        scratch_token_spec(a) != scratch_token_spec(b),
+{
+}
+
+/// The fork's recheck as the model takes it: the source read after the child's PUT, as `copy_verdict` decides it (no tomb or head is modelled: the pack
+/// protocol here concerns S's presence and version; `copy_verdict`'s theorems cover the rest).
+pub open spec fn fork_recheck(found: bool, same_version: bool) -> CopyVerdict {
+    copy_spec(
+        Via::Snapshot,
+        Phase::Recheck,
+        SourceRead {
+            s_inc: 0,
+            s: if found { SObs::Present { sameness: if same_version { Sameness::Same } else { Sameness::Differs } } } else { SObs::Absent },
+            tomb: false,
+            head: Head::Present { inc: 0, purging: false },
+        },
+    )
 }
 
 // ---- The model: one pack, the roots that may name it, markers, one fork, two collectors, writers ----
@@ -637,6 +948,9 @@ pub struct PS {
     pub rl: int,
     pub dm: int,
     pub rm: int,
+    /// Writers whose marker was reclaimed though they can still publish (the E-fence axiom broken: a reclaim the holder's kind does not
+    /// allow). Always 0 under the kernel; a reclaim of a live scratch's marker makes it 1 (`mut_scratch_marker_reclaimable`).
+    pub ow: int,
     /// Every collector's pass, by token (any number; a token with no entry is a collector not yet started).
     pub cols: Map<int, Col>,
 }
@@ -652,7 +966,7 @@ pub enum Ev {
     WPublish,
     WRelease,
     WAbandon { from: Ph },
-    WFence { from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64) },
+    WFence { from: Ph, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64) },
     WUnname,
     SrcDrop,
     /// The source object is rewritten (a new version), still naming the pack or not.
@@ -698,6 +1012,7 @@ pub open spec fn init_state(kind: Kind, src_snap: bool) -> PS {
         rl: 0,
         dm: 0,
         rm: 0,
+        ow: 0,
         cols: Map::empty(),
     }
 }
@@ -799,8 +1114,10 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         } else {
             s
         },
-        Ev::WFence { from, stamp, def, token } => if marker_reclaimable_spec(stamp, def, token) && count(s, from) > 0 {
-            PS { rm: s.rm + 1, ..take(s, from) }
+        // The collector reclaims the marker on the kernel's word. The writer is gone (its marker is `rm`) only if it truly cannot publish
+        // (`can_publish_spec`, axiom E-fence per holder kind); one that still can, is `ow`: it publishes with no marker standing.
+        Ev::WFence { from, stamp, holder, def, token } => if marker_reclaimable_spec(stamp, holder, def, token) && count(s, from) > 0 {
+            PS { rm: s.rm + 1, ow: if can_publish_spec(stamp, holder, def, token) { s.ow + 1 } else { s.ow }, ..take(s, from) }
         } else {
             s
         },
@@ -819,7 +1136,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
             s
         },
         Ev::ForkRecheck => if s.fork == ForkSt::Put {
-            if fork_verdict_spec(s.sfound, s.sv == s.rv) == ForkVerdict::Commit {
+            if fork_recheck(s.sfound, s.sv == s.rv) == CopyVerdict::Commit {
                 PS { child: true, fork: ForkSt::Idle, ..s }
             } else {
                 PS { fork: ForkSt::Idle, ..s }
@@ -947,7 +1264,7 @@ pub open spec fn inv(s: PS) -> bool {
     && (s.snp ==> s.exists) && (s.src ==> s.sfound) && s.rv <= s.sv
     && (s.fork != ForkSt::Idle && s.sfound && s.sv == s.rv ==> s.src)
     && (s.fork == ForkSt::Put ==> (s.exists || !s.src))
-    && s.pm >= 0 && s.pu >= 0 && s.pv >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0
+    && s.pm >= 0 && s.pu >= 0 && s.pv >= 0 && s.pb >= 0 && s.rl >= 0 && s.dm >= 0 && s.rm >= 0 && s.ow == 0
     && (forall|w: int| #[trigger] col_inv(s, col(s, w)))
 }
 
@@ -1038,13 +1355,15 @@ proof fn ev_wabandon(s: PS, from: Ph)
     }
 }
 
-proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64))
+proof fn ev_wfence(s: PS, from: Ph, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64))
     requires
         inv(s),
     ensures
-        inv(step(s, Ev::WFence { from, stamp, def, token })),
+        inv(step(s, Ev::WFence { from, stamp, holder, def, token })),
 {
-    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, def, token }), col(step(s, Ev::WFence { from, stamp, def, token }), w)) by {
+    // E-fence per kind, checked here (not through the lemma) so the invariant itself goes red when the decision reclaims a live holder's marker.
+    assert(marker_reclaimable_spec(stamp, holder, def, token) ==> !can_publish_spec(stamp, holder, def, token));
+    assert forall|w: int| #[trigger] col_inv(step(s, Ev::WFence { from, stamp, holder, def, token }), col(step(s, Ev::WFence { from, stamp, holder, def, token }), w)) by {
         assert(col_inv(s, col(s, w)));
     }
 }
@@ -1288,7 +1607,7 @@ pub proof fn lemma_every_event_keeps_the_invariant(s: PS, e: Ev)
         Ev::WPublish => ev_wpublish(s),
         Ev::WRelease => ev_wrelease(s),
         Ev::WAbandon { from } => ev_wabandon(s, from),
-        Ev::WFence { from, stamp, def, token } => ev_wfence(s, from, stamp, def, token),
+        Ev::WFence { from, stamp, holder, def, token } => ev_wfence(s, from, stamp, holder, def, token),
         Ev::WUnname => ev_wunname(s),
         Ev::SrcDrop => ev_srcdrop(s),
         Ev::SrcRewrite { keep } => ev_srcrewrite(s, keep),
@@ -1374,20 +1693,67 @@ pub proof fn lemma_a_complete_scan_never_holds(in_manifest: bool, in_snapshot: b
 
 /// Liveness partner of `Wait` (a blocked pack) and of the delete's refusal on a marker: a marker whose holder is superseded, or whose
 /// volume is gone, is reclaimable: the next claim's listing removes it and does not block.
-pub proof fn lemma_a_superseded_marker_is_reclaimable(sgen: u64, slease: u64, tgen: u64, tlease: u64, def: Def)
+pub proof fn lemma_a_superseded_marker_is_reclaimable(sgen: u64, slease: u64, tgen: u64, tlease: u64, holder: Holder, def: Def)
     ensures
-        sgen > tgen ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
-        sgen == tgen && slease > tlease ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
-        marker_reclaimable_spec(None, Def::Absent, (tgen, tlease)),
-        !marker_reclaimable_spec(None, Def::Found, (tgen, tlease)),
+        holder != Holder::Unknown && sgen > tgen ==> marker_reclaimable_spec(Some((sgen, slease)), holder, def, (tgen, tlease)),
+        holder != Holder::Unknown && sgen == tgen && slease > tlease ==> marker_reclaimable_spec(Some((sgen, slease)), holder, def, (tgen, tlease)),
+        marker_reclaimable_spec(None, Holder::Volume, Def::Absent, (tgen, tlease)),
+        !marker_reclaimable_spec(None, Holder::Volume, Def::Found, (tgen, tlease)),
 {
+}
+
+/// Safety (the bless scratch's marker): a marker whose holder has no definition (a base, a bless scratch cache) is never reclaimable while
+/// its manifest is absent, whatever the definition read says and whatever the token: the holder has not published yet, and the pack its
+/// marker guards may be named by the manifest it is about to publish. An unknown shape blocks whether or not a manifest stands. Red under
+/// `mut_scratch_marker_reclaimable`.
+pub proof fn lemma_a_holder_with_no_definition_never_reclaims_an_unpublished_marker(holder: Holder, def: Def, token: (u64, u64))
+    requires
+        holder != Holder::Volume,
+    ensures
+        !marker_reclaimable_spec(None, holder, def, token),
+        holder == Holder::Unknown ==> forall|stamp: Option<(u64, u64)>| !marker_reclaimable_spec(stamp, holder, def, token),
+{
+}
+
+/// `E-fence` per kind: a marker the collector reclaims belongs to a holder that cannot publish. This is what ties the reclaim decision to
+/// safety in the model (`step` of `WFence`): red under `mut_scratch_marker_reclaimable` (a scratch with no manifest is reclaimed and may
+/// publish) and `mut_unknown_reads_absent` (a volume whose definition the store did not answer is reclaimed and may publish).
+pub proof fn lemma_a_reclaimable_marker_has_no_live_publisher(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64))
+    ensures
+        marker_reclaimable_spec(stamp, holder, def, token) ==> !can_publish_spec(stamp, holder, def, token),
+{
+}
+
+/// The grammar of holder names, and its completeness (the liveness partner of the unknown-shape refusal): every name production writes
+/// markers under is a known kind. An admitted export name is a volume, and only an admitted name is; `bases/{admitted}` is a base;
+/// `bless-oci-{admitted}` and `bless-erofs-{admitted}` are scratch caches.
+pub proof fn lemma_every_production_holder_name_has_a_known_kind(n: Seq<u8>, rest: Seq<u8>)
+    ensures
+        name_ok_spec(n) ==> holder_spec(n) == Holder::Volume,
+        holder_spec(n) == Holder::Volume ==> name_ok_spec(n),
+        name_ok_spec(rest) ==> holder_spec(bases_prefix() + rest) == Holder::Base,
+        name_ok_spec(rest) ==> holder_spec(bless_oci() + rest) == Holder::Scratch,
+        name_ok_spec(rest) ==> holder_spec(bless_erofs() + rest) == Holder::Scratch,
+{
+    assert((bases_prefix() + rest).subrange(0, 6) =~= bases_prefix());
+    assert((bless_oci() + rest).subrange(0, 10) =~= bless_oci());
+    assert((bless_erofs() + rest).subrange(0, 12) =~= bless_erofs());
+    assert((bases_prefix() + rest).subrange(6, (bases_prefix() + rest).len() as int) =~= rest);
+    assert((bless_oci() + rest).subrange(10, (bless_oci() + rest).len() as int) =~= rest);
+    assert((bless_erofs() + rest).subrange(12, (bless_erofs() + rest).len() as int) =~= rest);
+    if name_ok_spec(n) {
+        if starts_with(n, bases_prefix()) {
+            assert(n[5] == 47u8);
+            assert(!name_char(n[5]));
+        }
+    }
 }
 
 /// Safety partner of the tri-state: a volume with no manifest whose definition the store did not answer for keeps its marker, whatever
 /// the token. Red under `mut_unknown_reads_absent`.
 pub proof fn lemma_an_unanswered_definition_never_reclaims_a_marker(token: (u64, u64))
     ensures
-        !marker_reclaimable_spec(None, Def::Unknown, token),
+        !marker_reclaimable_spec(None, Holder::Volume, Def::Unknown, token),
 {
 }
 
@@ -1511,8 +1877,8 @@ pub open spec fn writers_finish(s: PS) -> bool {
 /// Fairness axiom `successor_arrives`: a holder that died is superseded (a newer fence token on its volume, a later bless of its base,
 /// which stamps a higher token into the base manifest) or its volume is gone. A bless that crashed and is never retried and whose base
 /// is never removed is outside this axiom: its markers stay until an operator abandons the base (`glidefs gc --abandon-bless`).
-pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> bool {
-    marker_reclaimable_spec(stamp, def, token)
+pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> bool {
+    marker_reclaimable_spec(stamp, holder, def, token)
 }
 
 pub open spec fn markers(s: PS) -> int {
@@ -1521,7 +1887,7 @@ pub open spec fn markers(s: PS) -> int {
 
 /// Liveness: every marker leaves. A live writer's marker goes at its release after it publishes; a dead writer's marker, once its holder
 /// is superseded or gone, becomes reclaimable and the next marker listing removes it.
-pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, def: Def, token: (u64, u64), large: bool, w: int)
+pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), large: bool, w: int)
     requires
         inv(s),
         writers_finish(s),
@@ -1531,8 +1897,8 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
         s.kind == Kind::Pack && s.pm > 0 ==> step(s, Ev::WUp).pm == s.pm - 1,
         s.kind == Kind::Pack && s.pu > 0 ==> step(s, Ev::WCheck { large }).pu == s.pu - 1,
         s.kind == Kind::Blob && s.pm > 0 ==> step(s, Ev::WCheck { large }).pm == s.pm - 1,
-        (s.dm > 0 && successor_arrives(stamp, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).dm == s.dm - 1
-            && step(s, Ev::WFence { from: Ph::Dm, stamp, def, token }).rm == s.rm + 1,
+        (s.dm > 0 && successor_arrives(stamp, holder, def, token)) ==> step(s, Ev::WFence { from: Ph::Dm, stamp, holder, def, token }).dm == s.dm - 1
+            && step(s, Ev::WFence { from: Ph::Dm, stamp, holder, def, token }).rm == s.rm + 1,
         col(s, w).gp == Gp::Claimed ==> step(s, Ev::GList { w }).rm == 0,
 {
 }
@@ -1540,7 +1906,7 @@ pub proof fn lemma_every_marker_is_eventually_removed(s: PS, stamp: Option<(u64,
 /// Liveness partner of `Rollback` (a validator's completeness): a fork whose source is found at the version it read commits.
 pub proof fn lemma_a_fork_of_an_unchanged_source_commits()
     ensures
-        fork_verdict_spec(true, true) == ForkVerdict::Commit,
+        fork_recheck(true, true) == CopyVerdict::Commit,
 {
 }
 

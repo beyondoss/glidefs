@@ -126,7 +126,7 @@ pub fn info(s: Site) -> SiteInfo {
         ForkSourceGet => s!("fork: GET the source manifest or snapshot, remembering its version", RT, "let fork_source = match snapshot_sequence {"),
         ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "cache.publish_live_capturing(&content_store, &volume_manifest, &mut sent).await"),
         ForkRecheck => s!("fork: read the source again (HEAD; model: GET)", RT, "content_store.head_fork_source(fork_source).await"),
-        ForkVerdict => s!("fork: commit only if the source is found at the version read (gc_liveness::fork_verdict)", CS, "glidefs_kernels::gc_liveness::fork_verdict(found, same)"),
+        ForkVerdict => s!("fork: commit only if the source is found at the version read (copy_verdict::copy_verdict)", CS, "copy_verdict(Via::Snapshot, Phase::Recheck, fork_source_read(read_version, now))"),
         ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
         CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn put_snapshot("),
         CutSnapshotPut => s!("cut: PUT the snapshot manifest, create-only; no collector claim is consulted", CS, "pub async fn put_snapshot("),

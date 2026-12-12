@@ -41,6 +41,35 @@ mut_ambiguous_not_landed = []
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
 mut_cache_serves_unchecked = []
+
+# manifest_publish (K7, head register conflict rows, design v5.1 s4.3, F1)
+# SlotLost on every equal-token foreign commit (v5's rule): `a_second_equal_token_commit_is_a_live_peer`.
+mut_slot_lost_unbounded = []
+# origin/main's `on_conflict` for an unfenced writer: every foreign commit under held == 0 is a Conflict, ahead of Rebase and SlotLost (liveness red): `a_dead_predecessors_commit_is_slot_lost_at_zero_held`.
+mut_zero_held_conflict_halts = []
+# A LivePeer halts without the metric and the alert: `a_live_peer_halts_loudly`.
+mut_live_peer_silent = []
+# restage_plan leaves a Syncing block unnamed by the stored head behind: `restage_covers_every_unnamed_local_block`.
+mut_restage_skips_syncing = []
+# restage_plan keeps an uploaded block's old key although the stored head does not name it: `restage_covers_every_unnamed_local_block`.
+mut_slot_lost_keeps_old_keys = []
+# restage_plan re-stages every block, Clean and named ones too: `restage_covers_every_unnamed_local_block`.
+mut_restage_everything = []
+# purge_plan (K8, design v5.1 s8, F4)
+# The head is deleted right after the claim: `a_slow_purge_deletes_the_head_last`.
+mut_head_deleted_first = []
+# The slow path skips the incarnation tomb before the head delete: `a_slow_purge_puts_the_inc_tomb_before_the_head_delete`.
+mut_head_deleted_before_inc_tomb = []
+# A purge of an absent head claims (writes): `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
+mut_purge_absent_creates_head = []
+# A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
+mut_fast_path_with_cut_hw = []
+# A purge of one incarnation admits another's head: `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
+mut_purge_plan_ignores_inc = []
+# The index is deleted by a cut_hw range, not by LIST: `the_index_is_deleted_by_list`.
+mut_ix_deleted_by_cut_hw_range = []
+# The image-index entry (keyed by name only) is deleted although it names another incarnation: `a_stalled_purge_does_not_delete_a_recreated_incarnations_image_entry`.
+mut_image_delete_ignores_inc = []
 # A create-only 409 with an absent re-read is retried: it re-creates a volume a purge just deleted (`a_create_only_409_with_an_absent_object_is_a_purge_not_a_retry`).
 mut_create_conflict_retries = []
 mut_halt_without_fence = []
@@ -201,10 +230,22 @@ mut_delete_without_claim = []
 mut_marker_never_reclaimed = []
 # A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
 mut_unknown_reads_absent = []
+# A bless scratch cache's marker with no manifest yet reads reclaimable: the pack its bless is about to publish is deleted.
+mut_scratch_marker_reclaimable = []
+# A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
+mut_scratch_markers_kept_after_drop = []
+# Every bless scratch cache holds the same token (0, 0): two blesses of one name share marker keys and one removes the other's.
+mut_scratch_token_shared = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.
 mut_clears_stale_claim = []
+# The bulk DELETE of a pass's decisions also sends the packs decided `Release` (a pack a marker or a root holds): Verus red on `gc_liveness::batch_keys`; `kernels/tests/gc_batch.rs`.
+mut_batch_includes_released = []
+# The bulk DELETE leaves out the first pack decided `Delete` (claimed, decided, then silently kept): Verus red on `gc_liveness::batch_keys`; `kernels/tests/gc_batch.rs`.
+mut_batch_drops_a_decision = []
+# A pack whose bulk DELETE was sent and not confirmed has its own claim cleared (a late DELETE then races a writer that reuses the key): Verus red on `gc_liveness::lemma_a_claim_is_cleared_only_if_no_delete_is_open`; `kernels/tests/gc_batch.rs`.
+mut_clear_claim_after_failed_delete = []
 # The delete ignores a snapshot that names the pack.
 mut_delete_ignores_snapshots = []
 # Purge-index (`purge_index`): the entry of each listed snapshot goes with it, entry before manifest.
@@ -242,6 +283,8 @@ mut_never_claims = []
 mut_lease_always = []
 # The lone-lease reaper (`lone_lease_reapable`): deletes a lease beside other objects / another collector's unexpired lease / never deletes a lone lease. glidefs `test_a_lone_lease_*`.
 mut_reap_not_lone = []
+mut_reap_claim_pack_present = []
+mut_reap_claim_unexpired = []
 mut_reap_unexpired = []
 mut_lone_lease_kept = []
 # A token issued after the lease was deleted restarts at 1 (tokens repeat) / a pass claims or deletes after its lease expired.
@@ -249,8 +292,6 @@ mut_token_restarts = []
 mut_claims_past_expiry = []
 # Only a manifest revives a dead mark; a snapshot-named pack keeps its old mark.
 mut_g2_today = []
-# A fork commits without re-reading its source.
-mut_g3_no_recheck = []
 # A pass scans the manifests before the snapshots.
 mut_g3_manifests_first = []
 # gc_hop: a pass trusts its second scan whatever copy landed during it (today): Verus red in `gc_hop::thm_h_no_live_pack_is_deleted`; glidefs `gfs_gc_hop_chain` and kernels `gc_hop::epoch`.
@@ -286,6 +327,22 @@ mut_snapshot_refuses_identical = []
 mut_s11_probe_create_only = []
 # A store that does not answer is called unsupported (the liveness partner): Verus red on `store_probe::thm_an_unreachable_store_is_waited_out`.
 mut_probe_unreachable_is_unsupported = []
+# A matching update that landed (its re-send was rejected) reads as a rejection: Verus red on `store_probe::thm_a_landed_update_whose_response_was_lost_passes`; kernels test `a_landed_matching_update_passes`; glidefs `a_matching_update_that_landed_and_was_resent_passes`.
+mut_probe_landed_match_rejected = []
+# A create-only or stale write the store applied reads as a rejection (a store that applies every write and answers 412 passes): Verus red on `store_probe::thm_an_applied_create_or_stale_write_is_unsupported`; kernels test `a_store_that_applies_a_rejected_write_is_unsupported`; glidefs `a_store_that_applies_every_write_and_answers_412_is_unsupported`.
+mut_probe_applied_write_rejected = []
+# Any readable key after a rejected matching update is accepted: Verus red on `store_probe::thm_a_write_is_accepted_iff_the_key_shows_it_applied`; kernels test `a_foreign_key_after_a_rejection_is_not_accepted`; glidefs `a_refused_matching_update_over_other_bytes_is_unsupported`.
+mut_probe_foreign_match_accepted = []
+# A scratch key refused for good (403) is waited out: Verus red on `store_probe::thm_an_unreadable_scratch_key_refuses_at_once`; kernels test `an_unreadable_scratch_key_refuses_at_once`; glidefs `a_403_on_the_scratch_reread_fails_at_once`.
+mut_probe_unreadable_retries = []
+# The re-read of the scratch key never gives up: Verus red on `store_probe::thm_a_failing_reread_gives_up_after_its_bound`; kernels test `a_failing_reread_gives_up`; glidefs `a_scratch_key_that_keeps_failing_is_refused_after_its_bound`.
+mut_probe_reread_unbounded = []
+# A refusal over another writer's bytes is reported done: Verus red on `manifest_publish::thm_a_json_put_is_done_only_when_the_key_holds_its_bytes`; kernels test `a_refusal_over_other_bytes_is_a_conflict`; glidefs `a_foreign_write_after_a_refusal_is_a_conflict`.
+mut_json_foreign_refusal_done = []
+# A refusal with the key gone is a plain conflict (a concurrent delete is not named): Verus red on `manifest_publish::thm_a_refusal_is_a_conflict_over_other_bytes_and_a_delete_over_none`; kernels test `a_refusal_with_the_key_gone_is_a_delete`; glidefs `a_create_refused_with_the_key_deleted_is_reported_deleted`.
+mut_json_deleted_is_conflict = []
+# A definite error (403) is followed by a re-read: Verus red on `manifest_publish::thm_a_definite_error_is_not_read_back`; kernels test `a_definite_error_is_not_read_back`; glidefs `a_definite_put_error_is_not_read_back`.
+mut_json_definite_rereads = []
 # Today's multipart upload ends: only a failed part aborts; a failed stream, a dropped future (cancel, panic) leaves the upload and its billed parts: Verus red on `multipart_abort::thm_an_ended_upload_is_completed_or_aborted`; glidefs `pack::tests::a_failed_stream_aborts_the_upload`, `a_cancelled_upload_is_aborted`.
 mut_mp_open_not_aborted = []
 # A failed `complete` leaves the upload (it may not have landed): same theorem; glidefs `pack::tests::a_failed_complete_aborts_the_upload`.
@@ -369,6 +426,13 @@ mut_async_delete_counts_as_deleted = []
 mut_reissue_delete_on_retry = []
 # ublk_admit_kernel: an export may ask for any positive number of queues: `device_kernels.rs` ua7 and the API's 400 test.
 mut_queues_unbounded = []
+# ublk_reserve_kernel: a built device is published with no reservation (mut_register_under_no_reservation) / under another add's (mut_publish_under_other_reservation) / a failed register keeps its reservation / a delete passes a pending name / a recovery inserts over a reservation / a delete or swap waits for ever: `ublk_reserve.rs` ur2..ur6.
+mut_register_under_no_reservation = []
+mut_failed_register_keeps_slots = []
+mut_delete_ignores_pending = []
+mut_publish_under_other_reservation = []
+mut_recover_ignores_reservation = []
+mut_wait_never_gives_up = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 mut_legacy_retries_any_error = []
@@ -555,6 +619,66 @@ mut_zc4_slot_wait_ignores_deadline = []
 mut_zc5_clean_wait_ignores_deadline = []
 # The wait on a CLEAN block proceeds past it at the deadline: Verus red on `backfill_kernel::clean_wait`.
 mut_zc6_clean_wait_proceeds_at_deadline = []
+
+# copy_verdict (K6): `kernels/tests/copy_verdict.rs` and Verus red under each.
+# A fork commits without re-reading its source.
+mut_g3_no_recheck = []
+mut_promote_no_recheck = []
+mut_tag_fork_skips_recheck = []
+mut_fork_ignores_tomb = []
+mut_fork_ignores_inc_tomb = []
+mut_fork_recheck_ignores_source_head = []
+mut_absent_head_refuses_fork = []
+mut_cut_reports_without_recheck = []
+mut_cut_recheck_on_ver = []
+# `key_grammar` (K2): a purge deletes a snapshot object (the gate admits `s/{h}/{vol}/{inc}/{seq}`): Verus red on `key_grammar::purge_allowed`;
+# `kernels/tests/key_grammar.rs`.
+mut_purge_deletes_snapshot_object = []
+# `key_grammar` (K2): the parser ignores a key's suffix (`.tomb` reads as a snapshot): Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_classify_ignores_suffix = []
+# `key_grammar` (K2): the incarnation is dropped from a parsed key (two incarnations' keys read alike): Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_nonce_dropped_from_key = []
+# `key_grammar` (K2): the incarnation tomb `s/{h}/{vol}/{inc}.purged` reads as a snapshot: Verus red on `key_grammar::parse_segs`;
+# `kernels/tests/key_grammar.rs`.
+mut_inc_tomb_parses_as_snapshot = []
+# K2 key_grammar: the purge gate admits a key the grammar does not know (it is an allowlist): `thm_a_key_the_grammar_does_not_know_is_refused`; test `kernels/tests/key_grammar.rs`.
+mut_purge_admits_foreign = []
+# K2 key_grammar: the purge gate refuses a manifest, a key today's purge deletes (the liveness partner of the refusals): Verus red on `thm_the_legacy_purge_keys_are_not_refused`, `thm_the_keys_a_purge_deletes_today_are_allowed`; test `kernels/tests/key_grammar.rs`.
+mut_purge_refuses_manifest = []
+# K3 pack_window: a key above the head's token is not pending: `thm_pending_fails_closed_above_head`, `thm_a_commit_names_only_pending_keys`; test `kernels/tests/pack_window.rs`.
+mut_pw_higher_tok_reads_dead = []
+# K3 pack_window: a head of another incarnation still holds the key: `lemma_a_pack_of_another_incarnation_is_dead`; test `kernels/tests/pack_window.rs`.
+mut_pw_pending_ignores_inc = []
+# K3 pack_window: dead ignores pending: `thm_dead_means_unnamed_and_not_pending`; test `kernels/tests/pack_window.rs`.
+mut_delete_pending = []
+# K3 pack_window: no head keeps every key (liveness partner): `lemma_a_dead_pack_is_reclaimed`; test `kernels/tests/pack_window.rs`.
+mut_absent_head_reads_pending = []
+# K3 pack_window: the slot at `published` is released: `thm_the_slot_at_published_is_pending`; test `kernels/tests/pack_window.rs`.
+mut_pending_gt = []
+# K3 pack_window: a holder above the head's token may name: `thm_may_name_is_the_next_slot_of_the_held_token`; test `kernels/tests/pack_window.rs`.
+mut_may_name_any_tok = []
+
+# promote_plan (K5): `kernels/tests/promote_plan.rs` and Verus red under each.
+mut_promote_indexes_before_recheck = []
+mut_promote_rollback_ignores_etag = []
+mut_existing_base_indexed_unchecked = []
+mut_index_refusal_keeps_base = []
+mut_tag_replaces_base_entry = []
+mut_promote_nonce_random = []
+# An attempt's retry loops never give up (liveness: a store that keeps answering ambiguously keeps the promote looping for ever).
+mut_promote_retries_forever = []
+# create_kernel (K4): `kernels/tests/create_kernel.rs` and Verus red under each.
+# A snapshot create goes Live as soon as its Creating head is put, without the recheck.
+mut_child_live_before_recheck = []
+# A refused create deletes any Creating head at the name, not only its own incarnation's.
+mut_rollback_ignores_inc = []
+# A reader of a Creating head serves it.
+mut_attach_serves_creating = []
+# A create whose put found a head at the name puts again instead of adopting it (liveness: the create never terminates against an existing head).
+mut_exists_retries_put = []
+
 
 # `head_kernel` (the per-volume head register, DESIGN-v5.1 s2). Each is red in Verus (`--verify-module head_kernel`) and in `kernels/tests/` (head_kernel.rs, head_kernel_compile_fail.rs), calling the real kernel.
 mut_claim_admitted_on_creating = []

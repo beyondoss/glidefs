@@ -29,7 +29,7 @@ production runs, not a copy of it.
 
 The pack GC and the processes racing it: writer (marker, pack, claims check, HEAD, flush lock, manifest commit, drop), forker, cutter
 (flush lock, snapshot, epoch bump, take-back), purger and N collectors. Every decision is a call into `glidefs_kernels::gc_liveness`
-(`scan_after`, `gc_action`, `delete_decision`, `marker_reclaimable`, `upload_verdict`, `head_verdict`, `fork_verdict`, `claim_removable`)
+(`scan_after`, `gc_action`, `delete_decision`, `marker_reclaimable`, `upload_verdict`, `head_verdict`, `copy_verdict`, `claim_removable`)
 or `glidefs_kernels::gc_hop` (Theorem H: `epoch_stable`, `epoch_token`, `relist_next`, `needs_reread`). A mutant of a kernel (`--features
 glidefs-kernels/mut_x`) is a mutant of the model: `tests/gc_mutants.rs` shows `mut_hop_no_relist` (fork chains), `mut_hop_today` (a cut
 of a fresh clone) and `mut_g3_no_recheck` go red.

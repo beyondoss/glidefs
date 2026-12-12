@@ -46,11 +46,38 @@
 //! during its second scan: P(trusted) = exp(-L*T) for a cut rate L and a scan of T seconds.
 
 #[cfg(verus_only)]
-use crate::gc_liveness::{delete_decision_spec, fork_verdict_spec, scan_after_spec, FinalAction, ForkVerdict, Kind};
+use crate::copy_verdict::{copy_spec, Head, Phase, SObs, Sameness, SourceRead, Verdict, Via};
+#[cfg(verus_only)]
+use crate::gc_liveness::{delete_decision_spec, scan_after_spec, FinalAction, Kind};
 use crate::gc_liveness::Root;
 use vstd::prelude::*;
 
 verus! {
+
+/// What a copy's recheck of its source decides (a fork, a snapshot's tag, a promote): `copy_verdict::copy_spec` over the fresh read of today's
+/// layout (no tomb, a live head of the source's incarnation; `content_store::fork_source_read`). `mut_g3_no_recheck` makes it commit anyway.
+pub enum ForkVerdict {
+    Commit,
+    Rollback,
+}
+
+pub open spec fn fork_verdict_spec(found: bool, same: bool) -> ForkVerdict {
+    let read = SourceRead {
+        s_inc: 0,
+        s: if found {
+            SObs::Present { sameness: if same { Sameness::Same } else { Sameness::Differs } }
+        } else {
+            SObs::Absent
+        },
+        tomb: false,
+        head: Head::Present { inc: 0, purging: false },
+    };
+    if copy_spec(Via::Snapshot, Phase::Recheck, read) == Verdict::Commit {
+        ForkVerdict::Commit
+    } else {
+        ForkVerdict::Rollback
+    }
+}
 
 /// A root object: does it name the pack, at which version (every write takes a new one). Its class is its key's ([`is_snap`]).
 pub struct Rt {
