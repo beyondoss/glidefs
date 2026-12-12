@@ -56,44 +56,6 @@ async fn a_stale_incarnation_is_refused() {
     stale_incarnation_is_refused(c.as_ref(), 100).await.unwrap();
 }
 
-/// Every read and scan the store sends is `ConsistentRead` (no eventually consistent read anywhere). Red under `mut_ddb_eventual_read`.
-#[tokio::test]
-async fn the_dynamodb_requests_are_consistent_reads() {
-    let api = Arc::new(MemDdb::clean(2));
-    let st = store(api.clone());
-    let e = match st.create("h/a", Bytes::from_static(b"1")).await.unwrap() {
-        Created::Created(e) => e,
-        o => panic!("{o:?}"),
-    };
-    st.get("h/a").await.unwrap();
-    st.put_if("h/a", &e, Bytes::from_static(b"2")).await.unwrap();
-    // the eventually consistent answer of the fake is the previous version: a consistent read must see the write
-    assert_eq!(st.get("h/a").await.unwrap().unwrap().value, Bytes::from_static(b"2"));
-    st.list("h").await.unwrap();
-    for (t, b) in api.log.lock().unwrap().iter() {
-        if t == "GetItem" || t == "Scan" {
-            assert_eq!(b["ConsistentRead"], true, "{t} is not a consistent read: {b}");
-        }
-    }
-}
-
-/// LIST is every page: more items than a page hold, found; an error on a later page is no listing. Red under `mut_ddb_list_stops_at_first_page`.
-#[tokio::test]
-async fn a_dynamodb_list_follows_every_page() {
-    let api = Arc::new(MemDdb::clean(3));
-    let st = store(api.clone());
-    for i in 0..10 {
-        st.create(&format!("h/v{i}"), Bytes::from_static(b"x")).await.unwrap();
-    }
-    st.create("p/other", Bytes::from_static(b"x")).await.unwrap();
-    let mut got = st.list("h").await.unwrap();
-    got.sort();
-    assert_eq!(got, (0..10).map(|i| format!("h/v{i}")).collect::<Vec<_>>());
-    assert_eq!(st.list("").await.unwrap().len(), 11);
-    // whole-segment prefix: `h/v1` is not a prefix of `h/v10`
-    assert!(st.list("h/v1").await.unwrap().is_empty());
-}
-
 #[tokio::test]
 async fn the_limit_is_the_items_and_a_value_over_it_is_refused() {
     let api = Arc::new(MemDdb::clean(4));

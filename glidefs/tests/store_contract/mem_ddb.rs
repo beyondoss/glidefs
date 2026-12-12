@@ -2,7 +2,7 @@
 //! `ConsistentRead`, a paginated Scan with a filter, DescribeTable, DescribeTimeToLive), plus seeded faults and the table-level events a
 //! restore causes. The backend under test is the production `DdbMetaStore`; only the transport is this.
 use async_trait::async_trait;
-use glidefs::metastore::dynamo::DdbApi;
+use super::DdbApi; // the parent names the trait: the crate's own tests and the contract tests are two crates
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
