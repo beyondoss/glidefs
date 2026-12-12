@@ -4467,7 +4467,8 @@ mod tests {
             (0, 1),
             "its own live lease is counted, not deleted, at grace 0"
         );
-        assert_eq!(all_keys(&s3).await, ["test/exports/vm1/gc.lease"]);
+        let pool: Vec<String> = all_keys(&s3).await.into_iter().filter(|k| k.starts_with("test/")).collect();
+        assert_eq!(pool, ["test/exports/vm1/gc.lease"], "the pool's prefix holds the lease alone (the head is in the register)");
     }
 
     /// Review B1 and B2 with two collectors: A takes the lease; B takes it after (moving it) and the lease is then deleted (the reaper's
