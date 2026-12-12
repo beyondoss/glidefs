@@ -442,20 +442,27 @@ impl HeadRegister {
         }
     }
 
-    /// One write on a fresh read (`W-claim`, `W-promote`): the step on the read, the CAS on the read's version. A refused CAS is read again and
-    /// the step re-run, bounded: a fresh predecessor owns no manifest, so a stale one is only a refusal.
-    async fn fresh_write(&self, name: &str, expect: Option<&str>, event: impl Fn(&Head) -> FreshEvent) -> Result<(Owned, String, Body)> {
+    /// One write on a fresh read (`W-claim`, `W-promote`): the step on the read, the CAS on the read's version. `on` is a read the caller made and
+    /// decided on: the step and the CAS use it, with no second GET, and the write is that one attempt, never read again. A head that moved since
+    /// is a refused CAS (a 412 on the read's etag), so the decision is only ever applied to the version it was made on: [`Error::Raced`] for the
+    /// caller to decide again, or [`Error::NotFound`] when the key is gone. With no `on`, a refused CAS is read again and the step re-run,
+    /// bounded: a fresh predecessor owns no manifest, so a stale one is only a refusal.
+    async fn fresh_write(&self, name: &str, on: Option<Read>, event: impl Fn(&Head) -> FreshEvent) -> Result<(Owned, String, Body)> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
+        let decided = on.is_some();
+        let mut on = on;
         loop {
-            let io = Io::new(&*self.store, &key, vec![], Body::default());
-            let Some(f) = io.read().await? else { return Err(Error::NotFound) };
-            let r = io.last_read(&f)?;
-            // A caller that decided on a version writes on that version only: another is a lost race, for the caller to decide again.
-            if expect.is_some_and(|e| e != r.etag) {
-                return Err(Error::Raced);
-            }
+            let (f, r) = match on.take() {
+                Some(r) => (r.fresh.clone(), r),
+                None => {
+                    let io = Io::new(&*self.store, &key, vec![], Body::default());
+                    let Some(f) = io.read().await? else { return Err(Error::NotFound) };
+                    let r = io.last_read(&f)?;
+                    (f, r)
+                }
+            };
             let c = hk::step_fresh(&f, &event(f.head())).map_err(Error::Refused)?;
             let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
             match hk::write(&io, &c).await? {
@@ -463,9 +470,9 @@ impl HeadRegister {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key, why: "an applied write left no etag" })?;
                     return Ok((o, etag, r.body));
                 }
-                Written::Refused(_) => {
-                    if expect.is_some() {
-                        return Err(Error::Raced);
+                Written::Refused(stored) => {
+                    if decided {
+                        return Err(if stored.is_none() { Error::NotFound } else { Error::Raced });
                     }
                     tries += 1;
                     if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
@@ -489,10 +496,11 @@ impl HeadRegister {
         Ok(Claim { key: key_of(name), owned: o, etag })
     }
 
-    /// [`Self::claim`] on the version the caller decided on (`etag`): the head has moved since ([`Error::Raced`]) means the decision is stale. One
-    /// attempt, never re-read: the caller reads the holder again.
-    pub async fn claim_at(&self, name: &str, etag: &str) -> Result<Claim> {
-        let (o, etag, _) = self.fresh_write(name, Some(etag), |h| FreshEvent::Claim { inc: h.inc }).await?;
+    /// [`Self::claim`] on the read the caller decided on (`on`, from [`Self::read`]): no second GET. The head has moved since ([`Error::Raced`])
+    /// means the decision is stale: the CAS on the read's etag is refused and nothing is written. One attempt, never re-read: the caller reads
+    /// the holder again.
+    pub async fn claim_at(&self, name: &str, on: Read) -> Result<Claim> {
+        let (o, etag, _) = self.fresh_write(name, Some(on), |h| FreshEvent::Claim { inc: h.inc }).await?;
         Ok(Claim { key: key_of(name), owned: o, etag })
     }
 

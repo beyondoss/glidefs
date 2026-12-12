@@ -6,7 +6,7 @@
 //! are replies; anything else (a transport error, a timeout, a 5xx, a 503 SlowDown) is [`Failure::Ambiguous`], whatever `object_store`'s own
 //! retries did before it (C10).
 use super::{Cas, Created, Failure, MetaStore, OBJECT_MAX_VALUE_BYTES, Result, Versioned, ambiguous, check_value, parse_key, parse_prefix};
-use crate::parse_object_store::{S3Delete, parse_url_opts_retry, s3_conditional_delete};
+use crate::parse_object_store::{S3Delete, SharedHttp, parse_url_opts_retry_on, s3_conditional_delete_on};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -66,8 +66,10 @@ impl ObjectMetaStore {
         // One attempt per call: object_store's own retry resends a conditional write after a 5xx, and a write that had landed then answers
         // 412 (or 409), which reads as "not applied". Mutation: the default policy.
         let retry = (!cfg!(feature = "mut_metastore_retries")).then(|| object_store::RetryConfig { max_retries: 0, ..Default::default() });
-        let (store, base) = parse_url_opts_retry(url, options.clone(), connect_timeout, request_timeout, retry)?;
-        let cd = s3_conditional_delete(url, options, connect_timeout, request_timeout)?
+        // One HTTP client for the reads and writes and the conditional DELETE: one connection pool, one set of client options.
+        let http = SharedHttp::default();
+        let (store, base) = parse_url_opts_retry_on(url, options.clone(), connect_timeout, request_timeout, retry, http.clone())?;
+        let cd = s3_conditional_delete_on(url, options, connect_timeout, request_timeout, http)?
             .ok_or_else(|| anyhow::anyhow!("the metadata store needs a conditional DELETE: {url} is not an S3 URL"))?;
         Ok(Self::new(Arc::from(store), Arc::new(cd), base))
     }

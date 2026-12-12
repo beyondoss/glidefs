@@ -1704,6 +1704,14 @@ where
                 let _ = writeln!(output, "# HELP glidefs_owed_attempts_total Replays of owed cleanups attempted (a rate that stays up is a store that will not take the delete)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_attempts_total counter");
                 let _ = writeln!(output, "glidefs_owed_attempts_total {}", router.owed_attempts_total());
+                let _ = writeln!(output, "# HELP glidefs_conditional_delete_timeouts_total Conditional DELETE tries (head and index deletes) that got no answer within the request timeout");
+                let _ = writeln!(output, "# TYPE glidefs_conditional_delete_timeouts_total counter");
+                let _ = writeln!(output, "glidefs_conditional_delete_timeouts_total {}", crate::parse_object_store::conditional_delete_timeouts());
+                let _ = writeln!(output, "# HELP glidefs_owed_purge_failures_total Purges that failed and were booked owed, by error kind");
+                let _ = writeln!(output, "# TYPE glidefs_owed_purge_failures_total counter");
+                for (kind, n) in router.owed_purge_failures() {
+                    let _ = writeln!(output, "glidefs_owed_purge_failures_total{{kind=\"{kind}\"}} {n}");
+                }
                 let _ = writeln!(output, "# HELP glidefs_owed_oldest_age_seconds Age of the oldest owed cleanup, 0 when none (alert: > 3600)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_oldest_age_seconds gauge");
                 let _ = writeln!(output, "glidefs_owed_oldest_age_seconds {}", router.owed_oldest_age_secs());

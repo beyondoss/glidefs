@@ -2,10 +2,10 @@
 //! `mut_attempts_unbounded`, `mut_attempts_retries_permanent` and `mut_backoff_uncapped`
 //! (`cargo test -p glidefs-kernels --features mut_x --test attempts`).
 
-use glidefs_kernels::attempts::{backoff_after, bound, next_try, zc_refused_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
+use glidefs_kernels::attempts::{status_is_transient, backoff_after, bound, next_try, zc_refused_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 
-const SITES: [Site; 12] =
-    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease, Site::PackCreate, Site::PackReupload, Site::ProbeReread];
+const SITES: [Site; 13] =
+    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease, Site::PackCreate, Site::PackReupload, Site::ProbeReread, Site::ConditionalDelete];
 
 /// The loop every site runs: try, on a retryable failure ask the kernel, stop on `GiveUp`. A loop whose every try fails makes exactly `bound`
 /// tries (the liveness lemma, run). Capped at `bound + 2` so a mutant that never gives up fails the test instead of hanging it.
@@ -31,7 +31,7 @@ fn a_failing_loop_gives_up_after_exactly_its_bound() {
 #[test]
 fn the_bounds_are_the_ones_the_loops_had() {
     let got: Vec<u32> = SITES.iter().map(|s| bound(*s)).collect();
-    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8, 3, 3, 3, 3]);
+    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8, 3, 3, 3, 3, 6]);
 }
 
 /// A failure no retry cures costs no second try, at any count.
@@ -83,5 +83,14 @@ fn a_zero_copy_write_is_refused_at_most_once_per_block_and_never_given_up_on_for
             assert_eq!(zc_refused_next(held, blocks - held + 1, blocks), Next::GiveUp, "{blocks} blocks, {held} held");
         }
         assert_eq!(zc_refused_next(blocks + 1, 0, blocks), Next::GiveUp);
+    }
+}
+
+/// Only a throttle or a server fault is a failure a repeat can cure: a 412 (a newer writer) and a 409 (a racing conditional write) are answers
+/// about the object and are never repeated. Red under `mut_attempts_retries_permanent` only for the loop; this pins the classification.
+#[test]
+fn only_a_server_fault_or_throttle_is_transient() {
+    for status in 100..=599u16 {
+        assert_eq!(status_is_transient(status), matches!(status, 500 | 502 | 503 | 504), "{status}");
     }
 }

@@ -578,7 +578,8 @@ pub struct Withheld {
 /// What `admit_mutation` read of a volume's holder record.
 struct HolderRead {
     stored: glidefs_kernels::export_lifecycle::Stored,
-    etag: Option<String>,
+    /// The head as read (its version and body): a purge's claim is made on exactly this read (`HeadRegister::claim_at`), with no second GET.
+    read: Option<crate::head::Read>,
     manifest: Option<VolumeManifest>,
     cs: Option<Arc<ContentStore>>,
 }
@@ -802,6 +803,8 @@ pub struct ExportRouter {
     owed_journal_failures: AtomicU64,
     /// Replays of owed cleanups attempted (`glidefs_owed_attempts_total`).
     owed_attempts: AtomicU64,
+    /// Purges that failed and were booked owed, by error kind (`glidefs_owed_purge_failures_total{kind}`).
+    owed_purge_kinds: parking_lot::Mutex<HashMap<&'static str, u64>>,
 
     /// NBD kernel device manager (Linux only).
     #[cfg(target_os = "linux")]
@@ -1183,6 +1186,7 @@ impl ExportRouter {
             owed_journal,
             owed_journal_failures: AtomicU64::new(unreadable.len() as u64),
             owed_attempts: AtomicU64::new(0),
+            owed_purge_kinds: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -1821,7 +1825,7 @@ impl ExportRouter {
                 // `Raced`, loud, and the redelivered purge decides again.
                 None => match heads.read(name).await.map_err(map_err)? {
                     None => return Ok(()),
-                    Some(r) => match heads.claim_at(name, &r.etag).await {
+                    Some(r) => match heads.claim_at(name, r).await {
                         Ok(c) => Some(c),
                         Err(crate::head::Error::NotFound) => return Ok(()),
                         // Not `Live` (a create that never went live): nothing to claim, the head is deleted clean below.
@@ -4832,28 +4836,28 @@ impl ExportRouter {
                     };
                     match orphan_purge(read) {
                         OrphanPurge::SweepPool => cs,
-                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: None },
-                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
+                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, read: None, manifest: None, cs: None },
+                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
                     }
                 }
-                Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
+                Err(_) => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
             },
         };
         // The holder record is the volume's head (DESIGN-v5.1 s2): its token, and the manifest it holds inline.
         let heads = match cs.heads() {
             Ok(h) => h,
-            Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+            Err(_) => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
         };
         match heads.read(name).await {
             Ok(Some(read)) => match VolumeManifest::deserialize(&read.body.manifest) {
                 Ok(m) => {
                     let tok = read.head().tok;
-                    HolderRead { stored: Stored::Token { generation: (tok >> 64) as u64, lease_revision: tok as u64 }, etag: Some(read.etag), manifest: Some(m), cs: Some(cs) }
+                    HolderRead { stored: Stored::Token { generation: (tok >> 64) as u64, lease_revision: tok as u64 }, read: Some(read), manifest: Some(m), cs: Some(cs) }
                 }
-                Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+                Err(_) => HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
             },
-            Ok(None) => HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: Some(cs) },
-            Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+            Ok(None) => HolderRead { stored: Stored::Unfenced, read: None, manifest: None, cs: Some(cs) },
+            Err(_) => HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
         }
     }
 
@@ -4912,8 +4916,8 @@ impl ExportRouter {
                     // before it fails its commit. A head that is not `Live` (a create that never went live) has nothing to claim: the purge
                     // deletes it clean. An absent head has nothing to stamp.
                     let heads = cs.heads()?;
-                    let Some(etag) = held.etag else { return Ok(()) };
-                    match heads.claim_at(name, &etag).await {
+                    let Some(read) = held.read else { return Ok(()) };
+                    match heads.claim_at(name, read).await {
                         Ok(claim) => {
                             self.purge_claims.lock().insert(name.to_string(), claim);
                             return Ok(());
@@ -5328,6 +5332,29 @@ impl ExportRouter {
         }
     }
 
+    /// The class of a failed purge's error, for the log and `glidefs_owed_purge_failures_total{kind}`.
+    fn purge_error_kind(e: &RouterError) -> &'static str {
+        use crate::block::content_store::ContentStoreError as C;
+        match e {
+            RouterError::ContentStore(C::ManifestRaced(_)) => "head_raced",
+            RouterError::ContentStore(C::HeadStore(_)) => "head_store",
+            RouterError::ContentStore(C::ManifestGone(_)) => "head_gone",
+            RouterError::ContentStore(C::PreconditionFailed(_)) => "precondition",
+            RouterError::ContentStore(C::ObjectStore(_)) => "content_object_store",
+            RouterError::ContentStore(C::CircuitOpen) => "circuit_open",
+            RouterError::ContentStore(_) => "content_store_other",
+            RouterError::ObjectStore(_) => "object_store",
+            _ => "io",
+        }
+    }
+
+    /// Purge failures booked owed, by error kind (`glidefs_owed_purge_failures_total`).
+    pub fn owed_purge_failures(&self) -> Vec<(&'static str, u64)> {
+        let mut v: Vec<_> = self.owed_purge_kinds.lock().iter().map(|(k, n)| (*k, *n)).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Cleanups still owed (`glidefs_owed_cleanups`).
     pub fn owed_cleanups(&self) -> usize {
         self.owed.lock().len()
@@ -5624,7 +5651,13 @@ impl ExportRouter {
         match &purged {
             Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
             // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
-            Err(RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_)) => self.book(c, Owed::Failed),
+            Err(e @ (RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_))) => {
+                let kind = Self::purge_error_kind(e);
+                let attempt = self.owed.lock().get(&c.key()).map_or(1, |o| o.attempts + 2);
+                *self.owed_purge_kinds.lock().entry(kind).or_default() += 1;
+                warn!(export = name, kind, attempt, error = %e, "a purge failed and is owed to the sweep");
+                self.book(c, Owed::Failed)
+            }
             // Refused before it touched the store (fenced, draining, invalid): nothing is owed.
             Err(_) => {}
         }
