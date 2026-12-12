@@ -121,6 +121,7 @@ mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
+mut_family_name_forgets_ix	y	verus-only	thm_no_volume_name_collides_with_a_family is spec-only: vol_name_ok has no exec twin and no production caller
 mut_flush_unwritten	-	kernels	-
 mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
@@ -148,6 +149,9 @@ mut_h_opens_before_revive	-	kernels	-
 mut_h_partial_revival_ok	-	kernels	-
 mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
+mut_purge_refuses_manifest	y	kernels	-
+mut_purge_gate_family_set_drifts	y	kernels	-
+mut_purge_refuses_d_keys	y	kernels	-
 mut_pw_higher_tok_reads_dead	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
@@ -198,11 +202,15 @@ mut_probe_foreign_match_accepted	y	kernels	-
 mut_probe_landed_match_rejected	y	kernels	-
 mut_probe_reread_unbounded	y	kernels	-
 mut_probe_unreadable_retries	y	kernels	-
+mut_reap_claim_pack_present	y	kernels	-
+mut_reap_claim_unexpired	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
 mut_release_before_late_register_returns	y	kernels	-
+mut_reserve_grants_a_taken_name	y	kernels	-
+mut_reserve_overcommits	y	kernels	-
 mut_rollback_ignores_inc	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_tag_fork_skips_recheck	y	kernels	-

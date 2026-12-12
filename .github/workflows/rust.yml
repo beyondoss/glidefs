@@ -6,9 +6,10 @@ on:
   pull_request:
     branches: ["main"]
 
-# A new push to a PR cancels that PR's older run; main and tags always run to the end.
+# A new push to a PR cancels that PR's older run. A push to main or a tag runs to the end: its group is its own commit, because one group
+# holds one running and one pending run and cancels the older pending one, which is every main run but the last when we merge often.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -50,6 +51,19 @@ jobs:
         run: cargo test -p ext4 -p oci-registry -p oci-distribution --verbose
       - name: Test (glidefs)
         run: cargo test -p glidefs --features test-utils --verbose
+
+  models:
+    name: Stateright models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      # The models drive the real kernels. `bug_repro_*` tests pass while today's collector still loses the pack they name.
+      - name: Test (glidefs-models)
+        run: cargo test -p glidefs-models --profile ci
 
   vm-init:
     name: VM profiling initramfs

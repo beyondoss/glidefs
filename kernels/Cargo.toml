@@ -156,6 +156,12 @@ mut_keep_omits_clock_skew = []
 
 # The purge gate admits every key, a pack's included: Verus red on `purge_gate::not_a_pack`.
 mut_purge_gate_admits_packs = []
+# key_grammar::purge_allowed: a key under `{db}/` but not under `{db}/exports/` (an index entry, an image) is refused (mut_purge_refuses_d_keys): Verus red on `purge_allowed_impl`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_refuses_d_keys = []
+# key_grammar::is_refused_fam (exec only): the gate refuses a manifest the spec set does not; Verus red on its `ensures r == purge_refused(f)`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_gate_family_set_drifts = []
+# key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
+mut_family_name_forgets_ix = []
 
 # The purge keeps the disk's own image-index entry: Verus red on `purge_gate::image_entry_goes`; glidefs
 # `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` and `purge_gate::tests::only_the_disks_own_image_entry_goes`.
@@ -283,6 +289,8 @@ mut_never_claims = []
 mut_lease_always = []
 # The lone-lease reaper (`lone_lease_reapable`): deletes a lease beside other objects / another collector's unexpired lease / never deletes a lone lease. glidefs `test_a_lone_lease_*`.
 mut_reap_not_lone = []
+mut_reap_claim_pack_present = []
+mut_reap_claim_unexpired = []
 mut_reap_unexpired = []
 mut_lone_lease_kept = []
 # A token issued after the lease was deleted restarts at 1 (tokens repeat) / a pass claims or deletes after its lease expired.
@@ -415,6 +423,9 @@ mut_wait_never_gives_up = []
 mut_wait_ignores_deadline = []
 # ublk_reserve_kernel: the name of a register its caller gave up on is released while the register still runs: `ublk_reserve.rs` ur8.
 mut_release_before_late_register_returns = []
+# ublk_reserve_kernel::reserve: a taken name is granted again (mut_reserve_grants_a_taken_name) / a grant overruns the pool (mut_reserve_overcommits): Verus red on `reserve`, `ublk_reserve.rs` ur1.
+mut_reserve_grants_a_taken_name = []
+mut_reserve_overcommits = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 mut_legacy_retries_any_error = []
@@ -627,6 +638,8 @@ mut_nonce_dropped_from_key = []
 mut_inc_tomb_parses_as_snapshot = []
 # K2 key_grammar: the purge gate admits a key the grammar does not know (it is an allowlist): `thm_a_key_the_grammar_does_not_know_is_refused`; test `kernels/tests/key_grammar.rs`.
 mut_purge_admits_foreign = []
+# K2 key_grammar: the purge gate refuses a manifest, a key today's purge deletes (the liveness partner of the refusals): Verus red on `thm_the_legacy_purge_keys_are_not_refused`, `thm_the_keys_a_purge_deletes_today_are_allowed`; test `kernels/tests/key_grammar.rs`.
+mut_purge_refuses_manifest = []
 # K3 pack_window: a key above the head's token is not pending: `thm_pending_fails_closed_above_head`, `thm_a_commit_names_only_pending_keys`; test `kernels/tests/pack_window.rs`.
 mut_pw_higher_tok_reads_dead = []
 # K3 pack_window: a head of another incarnation still holds the key: `lemma_a_pack_of_another_incarnation_is_dead`; test `kernels/tests/pack_window.rs`.
