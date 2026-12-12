@@ -13,6 +13,7 @@ mut_async_delete_counts_as_deleted	y	kernels	-
 mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	kernels	-
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
+mut_attach_serves_creating	y	kernels	-
 mut_attach_stamp_unconditional	claimed	glidefs:test_an_attach_stamp_cannot_overwrite_a_purge_claim	GATES-1
 mut_attempts_off_by_one	-	kernels	-
 mut_attempts_retries_permanent	-	kernels	-
@@ -33,6 +34,7 @@ mut_c2_purge_keeps_strand	-	kernels	-
 mut_c2_resume_done	-	kernels	-
 mut_c2_today	claimed	kernels	GATES-1
 mut_cache_serves_unchecked	-	kernels	-
+mut_child_live_before_recheck	y	kernels	-
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_own_landed_refused	y	kernels	-
 mut_clears_stale_claim	-	kernels	-
@@ -164,6 +166,7 @@ mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_a
 mut_promote_no_recheck	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_rollback_ignores_inc	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_tag_fork_skips_recheck	y	kernels	-
 mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
