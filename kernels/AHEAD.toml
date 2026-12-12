@@ -4,3 +4,15 @@
 # tracker = "QUEUE row id"
 # wired_by = "lane/PR that will wire it"
 # since = "YYYY-MM-DD"
+
+[[ahead]]
+fn = "key_grammar::build"
+tracker = "gfs-key-grammar-wiring"
+wired_by = "G3 key grammar wiring lane"
+since = "2026-12-11"
+
+[[ahead]]
+fn = "key_grammar::parse"
+tracker = "gfs-key-grammar-wiring"
+wired_by = "G3 key grammar wiring lane"
+since = "2026-12-11"
