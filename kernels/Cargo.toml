@@ -598,12 +598,10 @@ vstd = "=0.0.0-2026-11-01-0251"
 [dev-dependencies]
 # The liveness model (tests/gc_hop_live.rs) drives the production kernels under every interleaving of the pass and the forks.
 stateright = "0.31"
+trybuild = "1"
 
 [package.metadata.verus]
 verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
-
-[dev-dependencies]
-trybuild = "1"
