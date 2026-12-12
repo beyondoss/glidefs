@@ -3057,7 +3057,14 @@ pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
     sg.len() <= 6 && sg.len() >= 1 && !(sg[0] =~= word_exports()) && !(sg[0] =~= word_index())
 }
 
-#[cfg(not(feature = "mut_purge_admits_foreign"))]
+/// Mutation `mut_purge_deletes_snapshot_object`: a snapshot object of the new layout (`exports/{pool}/s/...`) is admitted too (with the
+/// family denylist, which the mutant also opens: the two layers refuse it independently).
+#[cfg(all(feature = "mut_purge_deletes_snapshot_object", not(feature = "mut_purge_admits_foreign")))]
+pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
+    sg.len() >= 3 && sg.len() <= 6 && sg[0] =~= word_exports() && sg[2] =~= lit_s()
+}
+
+#[cfg(not(any(feature = "mut_purge_admits_foreign", feature = "mut_purge_deletes_snapshot_object")))]
 pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
     false
 }
@@ -3331,7 +3338,11 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     let export_json: [u8; 11] = [101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 46u8, 106u8, 115u8, 111u8, 110u8];
     let manifests: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
     let json: [u8; 5] = [46u8, 106u8, 115u8, 111u8, 110u8];
+    #[cfg(feature = "mut_purge_deletes_snapshot_object")]
+    let s_lit: [u8; 1] = [115u8];
     proof {
+        #[cfg(feature = "mut_purge_deletes_snapshot_object")]
+        assert(s_lit@ =~= lit_s());
         assert(exports@ =~= word_exports());
         assert(index@ =~= word_index());
         assert(images@ =~= word_images());
@@ -3376,7 +3387,9 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     };
     #[cfg(feature = "mut_purge_admits_foreign")]
     let r = clean || (!w0e && !w0i);
-    #[cfg(not(feature = "mut_purge_admits_foreign"))]
+    #[cfg(all(feature = "mut_purge_deletes_snapshot_object", not(feature = "mut_purge_admits_foreign")))]
+    let r = clean || (n >= 3 && w0e && seg_is(rest, g.st[2], g.en[2], s_lit.as_slice()));
+    #[cfg(not(any(feature = "mut_purge_admits_foreign", feature = "mut_purge_deletes_snapshot_object")))]
     let r = clean;
     proof {
         assert(r == shape_segs(split(rest@)));
