@@ -760,7 +760,11 @@ pub struct ExportRouter {
 
     /// ublk device manager (Linux + ublk feature only).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    ublk_server: tokio::sync::Mutex<crate::block::ublk::UblkServer>,
+    ublk_server: Arc<tokio::sync::Mutex<crate::block::ublk::UblkServer>>,
+    /// Woken after every ublk commit (the table changed): what a delete waiting for a pending name, and a server swap waiting for idle, wait on. Held
+    /// here, not in the server, so a swap cannot strand its waiters.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    ublk_settled: Arc<tokio::sync::Notify>,
 
     /// Memory-bounded cache for deserialized volume manifests — both
     /// blessed bases (`b:{s3_prefix}:{name}`) and versioned snapshots
@@ -1007,6 +1011,9 @@ async fn run_flush_supervisor(
 fn promote_gave_up(name: &str, sequence: u64, base_name: &str, why: &str) -> RouterError {
     RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: {why}"))
 }
+/// The longest a server swap waits for running ublk registers to commit before it fails loudly.
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+pub(crate) const UBLK_SWAP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(glidefs_kernels::ublk_reserve_kernel::WAIT_DEADLINE_MS);
 
 impl ExportRouter {
     /// The store's conditional DELETE (`parse_object_store::s3_conditional_delete`), which the promote rollback needs.
@@ -1067,12 +1074,12 @@ impl ExportRouter {
                 .with_dead_conn_timeout(config.nbd_dead_conn_timeout),
         );
         #[cfg(all(target_os = "linux", feature = "ublk"))]
-        let ublk_server = tokio::sync::Mutex::new(
+        let ublk_server = Arc::new(tokio::sync::Mutex::new(
             crate::block::ublk::UblkServer::new()
                 .with_nr_queues(config.ublk_nr_queues)
                 .with_max_devices(config.ublk_max_devices)
                 .with_cache_dir(config.cache_dir.clone()),
-        );
+        ));
 
         let (owed_journal, owed, unreadable) = crate::block::owed::Journal::open(&config.cache_dir);
         for (file, why) in &unreadable {
@@ -1130,6 +1137,8 @@ impl ExportRouter {
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
             ublk_server,
+            #[cfg(all(target_os = "linux", feature = "ublk"))]
+            ublk_settled: Arc::new(tokio::sync::Notify::new()),
             manifest_cache,
             bless_tasks: RwLock::new(HashMap::new()),
             profile_tasks: RwLock::new(HashMap::new()),
@@ -4023,44 +4032,192 @@ impl ExportRouter {
                     .await
                     .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
                 let queues = self.exports.get(name).and_then(|e| e.value().ublk_queues);
-                let t_lock = Instant::now();
-                let (path, flush, lock_wait_ms, add_device_ms) = {
-                    let mut ublk = self.ublk_server.lock().await;
-                    let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
-                    let t_add = Instant::now();
-                    let path = ublk.add_device(name, handler, queues).await.map_err(|e| {
-                        match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
-                            Some(c) => RouterError::DeviceCapacity {
-                                name: name.to_string(),
-                                held: c.held,
-                                need: c.need,
-                                capacity: c.capacity,
-                            },
-                            None => RouterError::Io(std::io::Error::other(e)),
-                        }
-                    })?;
-                    (path, ublk.flush(), lock_wait_ms, t_add.elapsed().as_millis() as u64)
-                };
-                // The device map names this device before the caller is told it exists, written with the mutex dropped.
-                if let Err(e) = flush.wait().await {
-                    // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
-                    let device = self.ublk_server.lock().await.take_device(name);
-                    let mut msg = e.to_string();
-                    if let Some(device) = device
-                        && let Err(u) = crate::block::ublk::unregister_device(name, device).await
-                    {
-                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
-                        error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
-                        msg = format!("{msg}; and taking the device down failed: {u}");
-                    }
-                    return Err(RouterError::Io(std::io::Error::other(msg)));
-                }
-                info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
-                info!(export = %name, path = %path.display(), "ublk device registered");
-                Ok(())
+                // The whole add runs in its own task: a caller that gives up (a dropped request) must not strand a reservation, which a delete of
+                // the name would wait on for ever.
+                let router = Arc::clone(self);
+                let name = name.to_string();
+                tokio::spawn(async move { router.register_ublk(&name, handler, queues).await })
+                    .await
+                    .map_err(|e| RouterError::Io(std::io::Error::other(format!("ublk register task failed: {e}"))))?
             }
             _ => Ok(()), // unknown transport, no device to register
         }
+    }
+
+    /// Add a ublk device in three steps so the slow kernel work runs outside the `ublk_server` lock (`ublk_reserve_kernel`): reserve (slots and
+    /// the name, under the lock), register (`ADD_DEV`..`START_DEV`, no lock), commit (under the lock, then the device-map flush with it dropped).
+    /// A failed register gives its reservation back under the lock and returns the error it always did.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn register_ublk(&self, name: &str, handler: Arc<BlockHandler>, queues: Option<u16>) -> Result<(), RouterError> {
+        let t_lock = Instant::now();
+        let reservation = {
+            let mut ublk = self.ublk_server.lock().await;
+            ublk.reserve_device(name, handler, queues, &self.ublk_settled).await
+        }
+        .map_err(|e| match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+            Some(c) => RouterError::DeviceCapacity { name: name.to_string(), held: c.held, need: c.need, capacity: c.capacity },
+            None => RouterError::Io(std::io::Error::other(e)),
+        })?;
+        let lock_wait_ms = t_lock.elapsed().as_millis() as u64;
+        let t_add = Instant::now();
+        // A panic in the register tears its kernel device down and fails loud (`register_caught`); the reservation is settled either way.
+        let built = reservation.register_caught().await;
+        let add_device_ms = t_add.elapsed().as_millis() as u64;
+        let (committed, flush) = {
+            let mut ublk = self.ublk_server.lock().await;
+            (ublk.commit_device(&reservation, built), ublk.flush())
+        };
+        // The table changed under the lock: wake the deletes and swaps waiting on a pending name.
+        self.ublk_settled.notify_waiters();
+        let path = match committed {
+            Ok(crate::block::ublk::Committed::Published(path)) => path,
+            Ok(crate::block::ublk::Committed::TearDown(device)) => {
+                // Nothing reserved the device any more (the server was replaced under the register): it must not stay up unnamed.
+                return Err(match crate::block::ublk::unregister_device(name, device).await {
+                    Ok(()) => RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation and was taken down"))),
+                    Err(u) => {
+                        crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        RouterError::Io(std::io::Error::other(format!("ublk device for export '{name}' lost its reservation, and taking it down failed: {u}")))
+                    }
+                });
+            }
+            Err(e) => {
+                return Err(match e.downcast_ref::<crate::block::ublk::DeviceCapacity>() {
+                    Some(c) => RouterError::DeviceCapacity { name: name.to_string(), held: c.held, need: c.need, capacity: c.capacity },
+                    None => RouterError::Io(std::io::Error::other(e)),
+                });
+            }
+        };
+        // The device map names this device before the caller is told it exists, written with the mutex dropped.
+        if let Err(e) = flush.wait().await {
+            // Not on disk, so the caller is not told the device exists: take it down again (best effort; the failure is the error).
+            let mut msg = e.to_string();
+            let taken = self.take_ublk_device(name).await;
+            let device = match taken {
+                Ok(device) => device,
+                Err(w) => {
+                    msg = format!("{msg}; and the device could not be taken down: {w}");
+                    None
+                }
+            };
+            if let Some(device) = device {
+                let unregistered = self.unregister_closing(name, device).await;
+                if let Err(u) = unregistered {
+                    crate::block::device_map::UNREGISTER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    error!(export = %name, write_error = %e, unregister_error = %u, "ublk device could not be taken down after its map write failed: the device is leaked");
+                    msg = format!("{msg}; and taking the device down failed: {u}");
+                }
+            }
+            return Err(RouterError::Io(std::io::Error::other(msg)));
+        }
+        info!(target: "glidefs.timing", export = %name, lock_wait_ms, add_device_ms, flushed_ms = t_lock.elapsed().as_millis() as u64, "ublk register timing");
+        info!(export = %name, path = %path.display(), "ublk device registered");
+        Ok(())
+    }
+
+    /// Take the named ublk device out of the table. A name whose register is running, or whose device another call is tearing down, is waited
+    /// for, not skipped, for at most [`UBLK_SWAP_DEADLINE`] (`ublk_reserve_kernel::wait_step`): when this returns `Ok`, no device for the name is
+    /// coming up behind it. The caller must end the teardown it is handed with [`Self::unregister_closing`].
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn take_ublk_device(&self, name: &str) -> Result<Option<crate::block::ublk::device::UblkDevice>, RouterError> {
+        Ok(self.take_ublk_device_flush(name, UBLK_SWAP_DEADLINE).await?.0)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn take_ublk_device_flush(
+        &self,
+        name: &str,
+        within: std::time::Duration,
+    ) -> Result<(Option<crate::block::ublk::device::UblkDevice>, crate::block::ublk::Flush), RouterError> {
+        use crate::block::ublk::Taken;
+        use glidefs_kernels::ublk_reserve_kernel::{wait_step, WaitStep};
+        let start = tokio::time::Instant::now();
+        loop {
+            let mut ublk = self.ublk_server.lock().await;
+            match ublk.take_or_wait(name) {
+                Taken::Device(d) => return Ok((Some(d), ublk.flush())),
+                Taken::Gone => return Ok((None, ublk.flush())),
+                Taken::Wait => {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    match wait_step(1, elapsed_ms, within.as_millis() as u64) {
+                        WaitStep::GiveUp => {
+                            return Err(RouterError::Io(std::io::Error::other(format!(
+                                "ublk device '{name}' is still being created or torn down after {}s; retry the removal",
+                                within.as_secs()
+                            ))));
+                        }
+                        WaitStep::Proceed | WaitStep::Wait => {}
+                    }
+                    // Created while the lock is held, so the settle's wake-up cannot be missed.
+                    let woken = self.ublk_settled.notified();
+                    drop(ublk);
+                    match tokio::time::timeout_at(start + within, woken).await {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tear down a device `take_ublk_device` handed out, in a task of its own so a caller that gives up cannot leave the name `Closing` for
+    /// ever; then let the name be created again and wake the waiters. The name is released whether the teardown succeeded or went to the
+    /// background teardown (which owns the device's queue slots; `ublk_owed` keeps the removal owed).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn unregister_closing(&self, name: &str, device: crate::block::ublk::device::UblkDevice) -> anyhow::Result<()> {
+        let (server, settled, owned) = (Arc::clone(&self.ublk_server), Arc::clone(&self.ublk_settled), name.to_string());
+        tokio::spawn(async move {
+            let done = crate::block::ublk::unregister_device(&owned, device).await;
+            server.lock().await.finish_teardown(&owned);
+            settled.notify_waiters();
+            done
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ublk teardown task failed: {e}"))?
+    }
+
+    /// Swap the `UblkServer` for `new` once nothing blocks it (`ublk_reserve_kernel::wait_step`): no register running (they share the server's worker pool
+    /// and hold reservations in its table) and no device being torn down (its queues hold pool slots). Waits for the settles, each of which wakes it, for at
+    /// most [`UBLK_SWAP_DEADLINE`]; a blocker that never ends is an error, not a hang. Returns the old server.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) async fn replace_ublk_server_idle(&self, new: crate::block::ublk::UblkServer) -> Result<crate::block::ublk::UblkServer, RouterError> {
+        self.replace_ublk_server_within(new, UBLK_SWAP_DEADLINE).await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) async fn replace_ublk_server_within(
+        &self,
+        new: crate::block::ublk::UblkServer,
+        within: std::time::Duration,
+    ) -> Result<crate::block::ublk::UblkServer, RouterError> {
+        use glidefs_kernels::ublk_reserve_kernel::{wait_step, WaitStep};
+        let start = tokio::time::Instant::now();
+        loop {
+            let mut ublk = self.ublk_server.lock().await;
+            let blockers = ublk.blockers();
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            match wait_step(blockers, elapsed_ms, within.as_millis() as u64) {
+                WaitStep::Proceed => return Ok(std::mem::replace(&mut *ublk, new)),
+                WaitStep::GiveUp => {
+                    return Err(RouterError::Io(std::io::Error::other(format!(
+                        "ublk server not swapped: {blockers} register(s) or teardown(s) still running after {}s",
+                        within.as_secs()
+                    ))));
+                }
+                WaitStep::Wait => {
+                    let woken = self.ublk_settled.notified();
+                    drop(ublk);
+                    match tokio::time::timeout_at(start + within, woken).await {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::replace_ublk_server_idle`] with a default server (shutdown, handoff cutover): what the caller takes is the old server.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub(crate) async fn take_ublk_server_idle(&self) -> Result<crate::block::ublk::UblkServer, RouterError> {
+        self.replace_ublk_server_idle(crate::block::ublk::UblkServer::default()).await
     }
 
     /// Remove a kernel block device for an export (idempotent).
@@ -4086,10 +4243,7 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             "ublk" => {
                 // Phase 1: take the device under the lock (microseconds).
-                let (device, flush) = {
-                    let mut ublk = self.ublk_server.lock().await;
-                    (ublk.take_device(name), ublk.flush())
-                };
+                let (device, flush) = self.take_ublk_device_flush(name, UBLK_SWAP_DEADLINE).await?;
                 // Nothing taken (an earlier call removed it): nothing to wait for. A device map that cannot be written must not hold a retry
                 // of a device that is already gone.
                 let Some(device) = device else {
@@ -4109,7 +4263,7 @@ impl ExportRouter {
                 // concurrent DELETEs reach this point in parallel and
                 // each waits on its own device's STOP_DEV drain rather
                 // than serializing on the UblkServer mutex.
-                if let Err(e) = crate::block::ublk::unregister_device(name, device).await {
+                if let Err(e) = self.unregister_closing(name, device).await {
                     // The teardown continues in the background; the retry must not find "nothing taken" and report the device gone.
                     self.owe_ublk_teardown(name, dev_id);
                     return Err(RouterError::Io(std::io::Error::other(e)));
@@ -4178,9 +4332,12 @@ impl ExportRouter {
             #[cfg(feature = "ublk")]
             {
                 info!("Shutting down ublk devices...");
-                let ublk = {
-                    let mut guard = self.ublk_server.lock().await;
-                    std::mem::take(&mut *guard)
+                let ublk = match self.take_ublk_server_idle().await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        error!("ublk device shutdown refused: {e}");
+                        return Err(e);
+                    }
                 };
                 let ublk_result = ublk.shutdown().await;
                 if let Err(e) = ublk_result {
@@ -9971,5 +10128,173 @@ mod tests {
         fail.heal();
         run(&cs, &data).await.expect("the rerun publishes the same content (AlreadyThere) and removes the scratch manifest");
         assert!(!cs.head_manifest("bless-oci-img").await.unwrap(), "no scratch manifest is left");
+    }
+
+    /// The router-level protocol of `ublk_reserve_kernel`, with the register replaced by the `RegisterFault` seam (no kernel device needed): a register
+    /// that fails releases its reservation (slots, name, counter); a second add of the name is refused at once; a delete of the name waits for the
+    /// commit; a delete or server swap waits for idle (or for a device being torn down) and fails loudly at its deadline; a dropped reservation is released.
+    /// Red under `mut_failed_register_keeps_slots`, `mut_delete_ignores_pending`, `mut_wait_never_gives_up`.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    mod ublk_reserve {
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        async fn router_with_export(temp: &TempDir, name: &str) -> Arc<ExportRouter> {
+            let router = Arc::new(create_test_router(temp).await);
+            router.create_export(test_export_config(name), false, None, None).await.unwrap();
+            router
+        }
+
+        async fn until(mut ok: impl FnMut() -> bool) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(tokio::time::Instant::now() < deadline, "condition not reached in 10s");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn pending(router: &ExportRouter) -> usize {
+            router.ublk_server.lock().await.pending_count()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_failed_register_releases_and_a_delete_waits_for_it() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "a").await;
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(1, Relaxed);
+            let releases = crate::block::ublk::RESERVATION_RELEASES.load(Relaxed);
+
+            let r1 = Arc::clone(&router);
+            let add = tokio::spawn(async move { r1.register_device("a", "ublk").await });
+            until(|| router.ublk_server.try_lock().map(|u| u.pending_count() == 1).unwrap_or(false)).await;
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 1, "the reservation counts its slots at once");
+
+            // A second add of the name is refused at once, not queued behind the first.
+            let second = tokio::time::timeout(Duration::from_secs(5), router.register_device("a", "ublk")).await.expect("refused at once");
+            assert!(second.unwrap_err().to_string().contains("being registered"), "a second add of a pending name is refused");
+            assert!(router.get_device_path("a").await.is_none(), "a pending name has no device path");
+
+            // A delete of the name waits for the register to settle.
+            let r2 = Arc::clone(&router);
+            let mut del = tokio::spawn(async move { r2.take_ublk_device("a").await.expect("woken before the deadline").is_none() });
+            assert!(tokio::time::timeout(Duration::from_millis(200), &mut del).await.is_err(), "a delete passed a pending name");
+
+            fault.gate.add_permits(1);
+            let err = add.await.unwrap().unwrap_err();
+            assert!(err.to_string().contains("injected register failure"), "the creator gets the register's own error: {err}");
+            assert!(tokio::time::timeout(Duration::from_secs(5), del).await.expect("woken by the commit").unwrap(), "nothing left to take");
+            assert_eq!(pending(&router).await, 0, "the reservation is gone");
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 0, "its slots are back");
+            assert!(crate::block::ublk::RESERVATION_RELEASES.load(Relaxed) > releases, "the release is counted");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_panicking_register_is_a_failed_register() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "p").await;
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(2, Relaxed);
+            fault.gate.add_permits(1);
+            let err = router.register_device("p", "ublk").await.unwrap_err();
+            assert!(err.to_string().contains("panicked"), "{err}");
+            assert_eq!(pending(&router).await, 0, "the reservation is released");
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_the_server_is_swapped_only_when_idle() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "s").await;
+            // Idle: swapped at once.
+            drop(router.replace_ublk_server_idle(crate::block::ublk::UblkServer::new()).await.expect("idle swap"));
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(1, Relaxed);
+            let r1 = Arc::clone(&router);
+            let add = tokio::spawn(async move { r1.register_device("s", "ublk").await });
+            until(|| router.ublk_server.try_lock().map(|u| u.pending_count() == 1).unwrap_or(false)).await;
+
+            // A swap with a register running waits, and fails loudly at its deadline.
+            let err = router
+                .replace_ublk_server_within(crate::block::ublk::UblkServer::new(), Duration::from_millis(150))
+                .await
+                .err()
+                .expect("a swap under a running register fails at its deadline");
+            assert!(err.to_string().contains("still running"), "{err}");
+            assert_eq!(pending(&router).await, 1, "the failed swap left the server and its reservation alone");
+
+            // And proceeds once the register commits.
+            let r2 = Arc::clone(&router);
+            let mut swap = tokio::spawn(async move { r2.replace_ublk_server_idle(crate::block::ublk::UblkServer::new()).await.map(drop) });
+            assert!(tokio::time::timeout(Duration::from_millis(150), &mut swap).await.is_err(), "swapped under a running register");
+            fault.gate.add_permits(1);
+            add.await.unwrap().unwrap_err();
+            tokio::time::timeout(Duration::from_secs(5), swap).await.expect("woken by the commit").unwrap().expect("swap");
+        }
+
+        /// A reservation dropped without a settle (the register's future was cancelled) gives its name and slots back: the next operation on the
+        /// table reaps it, and a waiting delete is woken.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_dropped_reservation_releases_its_name() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "d").await;
+            let handler = router.get_handler("d").await.unwrap();
+            let abandoned = crate::block::ublk::RESERVATIONS_ABANDONED.load(Relaxed);
+            let reservation = router.ublk_server.lock().await.reserve_device("d", Arc::clone(&handler), None, &router.ublk_settled).await.unwrap();
+            assert_eq!(pending(&router).await, 1);
+
+            let r2 = Arc::clone(&router);
+            let del = tokio::spawn(async move { r2.take_ublk_device("d").await.expect("woken before the deadline").is_none() });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!del.is_finished(), "a delete passed a pending name");
+
+            drop(reservation);
+            assert!(tokio::time::timeout(Duration::from_secs(5), del).await.expect("woken by the drop").unwrap(), "nothing left to take");
+            assert_eq!(router.ublk_server.lock().await.blockers(), 0, "the name is released");
+            assert_eq!(router.ublk_server.lock().await.queues_held(), 0, "its slots are back");
+            assert!(crate::block::ublk::RESERVATIONS_ABANDONED.load(Relaxed) > abandoned, "the abandonment is counted");
+            let again = router.ublk_server.lock().await.reserve_device("d", handler, None, &router.ublk_settled).await;
+            assert!(again.is_ok(), "the name can be reserved again");
+        }
+
+        /// A delete of a name whose register never settles waits at most its deadline, then fails loudly (no hang), and leaves the reservation.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_delete_waits_a_bounded_time() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "w").await;
+            let fault = router.ublk_server.lock().await.register_fault();
+            fault.mode.store(1, Relaxed);
+            let r1 = Arc::clone(&router);
+            let add = tokio::spawn(async move { r1.register_device("w", "ublk").await });
+            until(|| router.ublk_server.try_lock().map(|u| u.pending_count() == 1).unwrap_or(false)).await;
+
+            let err = router.take_ublk_device_flush("w", Duration::from_millis(150)).await.err().expect("a delete under a stuck register gives up");
+            assert!(err.to_string().contains("still being created or torn down"), "{err}");
+            assert_eq!(pending(&router).await, 1, "the reservation is untouched");
+            fault.gate.add_permits(1);
+            add.await.unwrap().unwrap_err();
+        }
+
+        /// A name whose device is being torn down is not created until the teardown ends: the create is refused, a delete waits, and both go
+        /// ahead when `finish_teardown` runs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ublk_reserve_a_closing_name_is_not_created_until_its_teardown_ends() {
+            let temp = TempDir::new().unwrap();
+            let router = router_with_export(&temp, "c").await;
+            let handler = router.get_handler("c").await.unwrap();
+            router.ublk_server.lock().await.mark_closing("c");
+
+            let refused = router.ublk_server.lock().await.reserve_device("c", Arc::clone(&handler), None, &router.ublk_settled).await;
+            assert!(refused.err().expect("refused").to_string().contains("being torn down"));
+            let err = router.take_ublk_device_flush("c", Duration::from_millis(150)).await.err().expect("a delete waits, then gives up");
+            assert!(err.to_string().contains("still being created or torn down"), "{err}");
+            assert_eq!(router.ublk_server.lock().await.blockers(), 1, "a teardown blocks a swap");
+
+            router.ublk_server.lock().await.finish_teardown("c");
+            assert!(router.take_ublk_device("c").await.unwrap().is_none(), "nothing left to take");
+            let ok = router.ublk_server.lock().await.reserve_device("c", handler, None, &router.ublk_settled).await;
+            assert!(ok.is_ok(), "the name is free once the teardown ended");
+        }
     }
 }

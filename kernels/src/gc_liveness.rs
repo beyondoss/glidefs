@@ -557,6 +557,52 @@ pub proof fn lemma_a_lone_expired_lease_is_reaped(now_ms: int, expires_ms: int)
 {
 }
 
+/// Whether a collector removes a claim an EARLIER pass left on a pack key (a claim kept because its pack DELETE was unconfirmed, or a crashed
+/// pass's). Two conditions, both required. (1) The pack is confirmed gone (this pass's DELETE was confirmed, or the listing no longer has it):
+/// a claim on a pack that stands still retires the key for writers, and removing it would let a writer overwrite a pack a late DELETE can hit.
+/// (2) The claim's pass can no longer act: a token is `issue_ms << 16` at least ([`next_token_spec`]), so `token / 65536` is no earlier than
+/// the pass's lease take (never later than the claim's write), a pass starts a step only before its lease expires ([`may_act_spec`], at most
+/// `LEASE_TTL_MS` after the take), and the clock allowance is [`REAP_MARGIN_MS`]: 900000 + 300000 ms past the token's time no decision of that
+/// pass is open, so no late DELETE can land on a key a writer then reuses. Mutants `mut_reap_claim_pack_present` (removed while its pack still
+/// exists) and `mut_reap_claim_unexpired` (removed while its pass may still act).
+pub open spec fn stale_claim_reapable_spec(pack_gone: bool, claim_token: int, now_ms: int) -> bool {
+    (pack_gone || cfg!(feature = "mut_reap_claim_pack_present"))
+        && (now_ms >= claim_token / 65536 + 1200000 || cfg!(feature = "mut_reap_claim_unexpired"))
+}
+
+pub fn stale_claim_reapable(pack_gone: bool, claim_token: u64, now_ms: u64) -> (r: bool)
+    ensures
+        r == stale_claim_reapable_spec(pack_gone, claim_token as int, now_ms as int),
+{
+    (pack_gone || cfg!(feature = "mut_reap_claim_pack_present"))
+        && (now_ms >= claim_token / 65536 + 1200000 || cfg!(feature = "mut_reap_claim_unexpired"))
+}
+
+/// The refusal: a claim on a pack that still stands is never removed.
+pub proof fn thm_a_claim_on_a_standing_pack_is_never_reaped(claim_token: int, now_ms: int)
+    ensures
+        !stale_claim_reapable_spec(false, claim_token, now_ms),
+{
+}
+
+/// The refusal: a claim whose pass may still act (its lease window, plus the margin) is never removed.
+pub proof fn thm_a_claim_of_a_pass_that_may_act_is_never_reaped(pack_gone: bool, claim_token: int, now_ms: int)
+    requires
+        now_ms < claim_token / 65536 + 1200000,
+    ensures
+        !stale_claim_reapable_spec(pack_gone, claim_token, now_ms),
+{
+}
+
+/// Liveness partner: a claim on a gone pack is removed once its pass's lease window and the margin have passed, so none leaks for ever.
+pub proof fn lemma_a_stale_claim_of_a_gone_pack_is_reaped(claim_token: int, now_ms: int)
+    requires
+        now_ms >= claim_token / 65536 + 1200000,
+    ensures
+        stale_claim_reapable_spec(true, claim_token, now_ms),
+{
+}
+
 /// A kept pack's dead mark is void: any root (manifest or snapshot) that names it restarts its grace.
 pub open spec fn revive_spec(in_manifest: bool, in_snapshot: bool, marked: bool) -> bool {
     marked && (in_manifest || in_snapshot)
