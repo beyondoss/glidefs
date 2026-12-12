@@ -1,5 +1,6 @@
 //! The correspondence table is checked: every anchor is still on its production line, and `models/CORRESPONDENCE.md` is what the table
 //! renders. `UPDATE_CORRESPONDENCE=1` rewrites the doc.
+#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::correspondence;
 
 #[test]

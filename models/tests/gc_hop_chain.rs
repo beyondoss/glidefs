@@ -3,18 +3,23 @@
 //! `bug_repro_*` is a test that PASSES while the bug exists: it asserts the checker finds the counterexample, prints the trace, and
 //! fails the day today's collector stops losing the pack (then it is deleted, and `controls_*` and the v5 models take over).
 //! The controls show the harness is not simply red: the same collector with the same writers and no chain loses nothing.
+#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::gc::{self, Collector, Forker, Job, Writer};
-use glidefs_models::harness::Bounds;
+use glidefs_models::harness::{Act, Bounds};
 use glidefs_models::store::{Key, Store};
 use stateright::{Checker, Model, Path};
 
+fn label(a: &Act) -> String {
+    match a {
+        Act::Step(_, _, l) | Act::Land(_, _, _, l) | Act::Timeout(_, l) | Act::Drop(_, l) => l.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
 const P1: &str = "P1 no pack a root names is deleted";
 
-fn trace<M: Model>(p: Path<M::State, M::Action>) -> Vec<String>
-where
-    M::Action: std::fmt::Debug,
-{
-    p.into_actions().iter().enumerate().map(|(i, a)| format!("{:>2}. {a:?}", i + 1)).collect()
+fn trace(p: Path<<gc::Gc as Model>::State, Act>) -> Vec<String> {
+    p.into_actions().iter().enumerate().map(|(i, a)| format!("{:>2}. {}", i + 1, label(a))).collect()
 }
 
 #[test]
@@ -23,14 +28,14 @@ fn bug_repro_todays_gc_deletes_a_pack_a_clone_of_a_clone_names_expected_red_toda
     let c = m.checker().threads(8).spawn_bfs().join();
     let found = c.discovery(P1).expect("today's collector loses the pack: the harness must find the hop chain (V4-REVIEW s2)");
     println!("states: {} unique, {} generated", c.unique_state_count(), c.state_count());
-    let steps = trace::<gc::Gc>(found);
+    let steps = trace(found);
     println!("COUNTEREXAMPLE ({} steps) of `{P1}`:", steps.len());
     for l in &steps {
         println!("{l}");
     }
     // Only the data-loss property is red: nothing else in the harness is falsely broken by the same schedule.
     for other in ["P2 no acked write is lost", "P3 at most one live writer per token", "P5 counters are monotone"] {
-        assert!(c.discovery(other).is_none(), "{other} is violated: {:?}", c.discovery(other).map(trace::<gc::Gc>));
+        assert!(c.discovery(other).is_none(), "{other} is violated: {:?}", c.discovery(other).map(trace));
     }
 }
 
@@ -41,7 +46,7 @@ fn bug_repro_two_evacuations_through_snapshots_delete_a_pack_instd_names_expecte
     let c = gc::evacuation_chain(true).checker().threads(8).spawn_bfs().join();
     println!("evacuation chain: {} unique states, {} generated", c.unique_state_count(), c.state_count());
     let found = c.discovery(P1).expect("two evacuations, one in each scan, lose the pack (V4-REVIEW s2)");
-    let steps = trace::<gc::Gc>(found);
+    let steps = trace(found);
     println!("COUNTEREXAMPLE ({} steps) of `{P1}`:", steps.len());
     for l in &steps {
         println!("{l}");
@@ -55,7 +60,7 @@ fn bug_repro_a_cut_still_in_flight_when_the_volume_drops_the_pack_expected_red_t
     let c = gc::cut_in_flight(true).checker().threads(8).spawn_bfs().join();
     println!("cut in flight: {} unique states, {} generated", c.unique_state_count(), c.state_count());
     let found = c.discovery(P1).expect("a cut in flight loses the pack");
-    let steps = trace::<gc::Gc>(found);
+    let steps = trace(found);
     println!("COUNTEREXAMPLE ({} steps) of `{P1}`:", steps.len());
     for l in &steps {
         println!("{l}");
@@ -67,7 +72,7 @@ fn a_single_evacuation_loses_nothing() {
     let c = gc::evacuation(false).checker().threads(8).spawn_bfs().join();
     println!("one evacuation: {} unique states", c.unique_state_count());
     for (name, p) in c.discoveries() {
-        panic!("{name} is violated: {:?}", trace::<gc::Gc>(p));
+        panic!("{name} is violated: {:?}", trace(p));
     }
 }
 
@@ -84,6 +89,6 @@ fn controls_a_collector_with_no_chain_loses_nothing() {
     let c = m.checker().threads(8).spawn_bfs().join();
     println!("control: {} unique states", c.unique_state_count());
     for (name, p) in c.discoveries() {
-        panic!("{name} is violated: {:?}", trace::<gc::Gc>(p));
+        panic!("{name} is violated: {:?}", trace(p));
     }
 }

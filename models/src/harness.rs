@@ -150,10 +150,10 @@ pub enum Act {
     /// Request `0` lands; `1` picks the answer a LIST allows; `2`: the reply is lost on its way back (the caller learns "ambiguous").
     /// When it lands with its caller still waiting, the caller sees the reply in the same step: handing a reply over changes nothing
     /// anyone else can see, so a later hand-over is indistinguishable from the caller's next step coming later.
-    Land(u16, usize, bool),
+    Land(u16, usize, bool, String),
     /// The caller gives up on a call that has not landed (C10): it may still land later, or be dropped.
-    Timeout(u16),
-    Drop(u16),
+    Timeout(u16, String),
+    Drop(u16, String),
     Kill(usize),
     Restart(usize),
 }
@@ -276,16 +276,23 @@ impl<A: Actor> Model for GcModel<A> {
         }
         for (&id, r) in &w.reqs {
             let n = self.answers(&w.store, r).len();
+            let who = r.by.map_or("(caller gone)".to_string(), |i| w.slots[i].actor.name());
+            let phase = match (&r.op, &r.open) {
+                (Op::ListPage { token: None, .. }, None) => "LIST begins",
+                (Op::ListPage { .. }, _) => "LIST page answers",
+                _ => "lands",
+            };
+            let what = format!("store: {who}: {} {phase}", r.op.short());
             for c in 0..n {
-                out.push(Act::Land(id, c, false));
+                out.push(Act::Land(id, c, false, what.clone()));
                 let beginning = matches!(&r.op, Op::ListPage { token: None, .. }) && r.open.is_none();
                 if r.by.is_some() && w.timeouts_left > 0 && !beginning {
-                    out.push(Act::Land(id, c, true));
+                    out.push(Act::Land(id, c, true, format!("{what}, THE REPLY IS LOST")));
                 }
             }
             match r.by {
-                Some(_) if w.timeouts_left > 0 => out.push(Act::Timeout(id)),
-                None => out.push(Act::Drop(id)),
+                Some(_) if w.timeouts_left > 0 => out.push(Act::Timeout(id, format!("store: {who}: gives up on {}", r.op.short()))),
+                None => out.push(Act::Drop(id, format!("store: {} is never applied", r.op.short()))),
                 _ => {}
             }
         }
@@ -308,16 +315,16 @@ impl<A: Actor> Model for GcModel<A> {
                     }
                 }
             }
-            Act::Land(id, c, lost) => {
+            Act::Land(id, c, lost, _) => {
                 // A LIST's first page lands in two steps: it begins, then it answers.
-                if let Op::ListPage { prefix, token: None } = &w.reqs.get(&id)?.op {
-                    if w.reqs[&id].open.is_none() {
-                        let (store, open) = w.store.open_list(*prefix);
-                        n.store = store;
-                        n.reqs.get_mut(&id)?.open = Some(open);
-                        n.settle(&before);
-                        return Some(n);
-                    }
+                if let Op::ListPage { prefix, token: None } = &w.reqs.get(&id)?.op
+                    && w.reqs[&id].open.is_none()
+                {
+                    let (store, open) = w.store.open_list(*prefix);
+                    n.store = store;
+                    n.reqs.get_mut(&id)?.open = Some(open);
+                    n.settle(&before);
+                    return Some(n);
                 }
                 let r = n.reqs.remove(&id)?;
                 let (store, reply) = if r.open.is_some() {
@@ -344,7 +351,7 @@ impl<A: Actor> Model for GcModel<A> {
                     n.slots[i].phase = Phase::Idle;
                 }
             }
-            Act::Timeout(id) => {
+            Act::Timeout(id, _) => {
                 n.timeouts_left = n.timeouts_left.checked_sub(1)?;
                 let r = n.reqs.get_mut(&id)?;
                 let i = r.by.take()?;
@@ -352,7 +359,7 @@ impl<A: Actor> Model for GcModel<A> {
                 n.slots[i].actor = n.slots[i].actor.on_ambiguous(&op);
                 n.slots[i].phase = Phase::Idle;
             }
-            Act::Drop(id) => {
+            Act::Drop(id, _) => {
                 if n.reqs.get(&id)?.by.is_some() {
                     return None;
                 }

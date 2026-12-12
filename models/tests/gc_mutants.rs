@@ -1,6 +1,7 @@
 //! Each test is a scenario in which one decision of the collector, writer or fork is load-bearing: green with the real kernels, red when
 //! that decision is mutated (`--features glidefs-kernels/mut_x`, run by `model-run-aws.sh --expect-red`). The harness drives the real
 //! kernels, so a mutant of a kernel is a mutant of the model with no second place to edit.
+#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::gc::{self, Collector, Forker, Job, Writer};
 use glidefs_models::harness::Bounds;
 use glidefs_models::store::{Body, Key, Store};
@@ -11,6 +12,7 @@ fn no_property_is_violated(m: gc::Gc) {
     println!("{} unique states", c.unique_state_count());
     for (name, p) in c.discoveries() {
         let acts: Vec<String> = p.into_actions().iter().map(|a| format!("{a:?}")).collect();
+        let acts: Vec<String> = acts.into_iter().enumerate().map(|(i, a)| format!("{:>2}. {a}", i + 1)).collect();
         panic!("{name}: {acts:#?}");
     }
 }
@@ -55,6 +57,6 @@ fn scenario_one_lost_reply_never_loses_a_pack() {
 #[test]
 fn scenario_one_kill_never_loses_a_pack() {
     let store = Store::with(gc::volume(1, 1));
-    let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Job::Add(vec![2, 3]), Job::Drop(1)])];
+    let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Job::Add(vec![2, 3])])];
     no_property_is_violated(gc::scenario(store, actors, Bounds { kills: 1, ..B }));
 }

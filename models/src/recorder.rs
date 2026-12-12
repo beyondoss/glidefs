@@ -37,10 +37,10 @@ pub struct Recorder {
 impl Recorder {
     /// A request landed.
     pub fn landed(&mut self, before: &Store, op: &Op, reply: &Reply, _after: &Store) {
-        if let (Op::Put { key, .. }, Reply::PutOk { etag }) = (op, reply) {
-            if *etag <= before.last_etag(key) {
-                self.violations |= P5;
-            }
+        if let (Op::Put { key, .. }, Reply::PutOk { etag }) = (op, reply)
+            && *etag <= before.last_etag(key)
+        {
+            self.violations |= P5;
         }
     }
 

@@ -1,4 +1,5 @@
 //! The harness itself: ambiguity, restarts and the liveness hook, on a world small enough to enumerate.
+#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::gc::{self, Collector, Job, Role, Writer};
 use glidefs_models::harness::{Actor, Bounds, Phase};
 use glidefs_models::store::{Body, Key, Store};

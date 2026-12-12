@@ -190,11 +190,11 @@ pub enum Reply {
 /// The store.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Store {
-    /// key -> (object, the epoch it was written in).
+    /// key -> (object, the epoch the key last came into being: set when it was absent, kept by an overwrite).
     objs: BTreeMap<Key, (Obj, u32)>,
     /// key -> the last etag issued for it, kept across a delete: one etag, one version, ever (C5, C15).
     vers: BTreeMap<Key, u32>,
-    /// Counts LIST starts only: a write is "before a LIST" iff its epoch is below the LIST's start. (A global write clock would make
+    /// Counts LIST starts only: a key is "there before a LIST" iff its epoch is below the LIST's start. (A global write clock would make
     /// every interleaving of the same writes a different state.)
     epoch: u32,
     mpus: BTreeMap<u8, (Key, Body)>,
@@ -244,7 +244,9 @@ impl Store {
     fn write(&mut self, key: Key, body: Body) -> u32 {
         let etag = self.last_etag(&key) + 1;
         self.vers.insert(key, etag);
-        self.objs.insert(key, (Obj { etag, body }, self.epoch));
+        // An overwrite keeps the key present: it never leaves a LIST that was running (only a delete does).
+        let born = self.objs.get(&key).map_or(self.epoch, |(_, b)| *b);
+        self.objs.insert(key, (Obj { etag, body }, born));
         etag
     }
 
@@ -300,14 +302,14 @@ impl Store {
         (s, open)
     }
 
-    /// C8: the pages a LIST step may return. A key under the prefix when the LIST began that is present now, never rewritten, MUST be
-    /// returned; a key written since, or deleted since (a ghost), MAY be.
+    /// C8: the pages a LIST step may return. A key under the prefix when the LIST began that is present now and was never absent since
+    /// (overwrites do not count) MUST be returned; a key created since, deleted since (a ghost) or re-created since MAY be.
     pub fn pages(&self, prefix: Prefix, start: u32, after: Option<Key>, start_keys: &[Key], page: usize) -> Vec<Reply> {
         let past = |k: &Key| after.is_none_or(|a| *k > a);
         let mut must = BTreeSet::new();
         let mut may = BTreeSet::new();
-        for (k, (_, written)) in self.objs.iter().filter(|(k, _)| prefix.covers(k) && past(k)) {
-            if *written < start { must.insert(*k) } else { may.insert(*k) };
+        for (k, (_, born)) in self.objs.iter().filter(|(k, _)| prefix.covers(k) && past(k)) {
+            if *born < start { must.insert(*k) } else { may.insert(*k) };
         }
         for k in start_keys.iter().filter(|k| past(k) && !self.objs.contains_key(k)) {
             may.insert(*k);
@@ -345,6 +347,71 @@ impl Store {
 pub struct Open {
     pub start: u32,
     pub keys: Vec<Key>,
+}
+
+impl Key {
+    /// The key as a trace prints it.
+    pub fn short(&self) -> String {
+        let n = match self.class {
+            Class::Chunk => "pack",
+            Class::Claim => "claim",
+            Class::Def => "def",
+            Class::Manifest => "manifest",
+            Class::Marker => "marker",
+            Class::Snapshot => "snapshot",
+        };
+        match self.class {
+            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def => format!("{n}/{}", self.a),
+            Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
+            Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),
+        }
+    }
+}
+
+fn packs_short(p: PackSet) -> String {
+    let v: Vec<String> = (0..16u8).filter(|i| p >> i & 1 == 1).map(|i| format!("P{i}")).collect();
+    format!("{{{}}}", v.join(","))
+}
+
+impl Body {
+    pub fn short(&self) -> String {
+        match self {
+            Body::Pack => "pack".into(),
+            Body::Claim => "claim".into(),
+            Body::Marker => "marker".into(),
+            Body::Def => "def".into(),
+            Body::Manifest { packs, fence } => format!("manifest{}@g{fence}", packs_short(*packs)),
+            Body::Snapshot { packs } => format!("snapshot{}", packs_short(*packs)),
+        }
+    }
+}
+
+impl Op {
+    /// The call as a trace prints it.
+    pub fn short(&self) -> String {
+        match self {
+            Op::Put { key, body, cond } => format!(
+                "PUT {} {}{}",
+                key.short(),
+                body.short(),
+                match cond {
+                    Cond::Overwrite => String::new(),
+                    Cond::Create => " (create-only)".into(),
+                    Cond::IfMatch(e) => format!(" (if-match v{e})"),
+                }
+            ),
+            Op::Get { key } => format!("GET {}", key.short()),
+            Op::Delete { key } => format!("DELETE {}", key.short()),
+            Op::DeleteIfMatch { key, etag } => format!("DELETE {} (if-match v{etag})", key.short()),
+            Op::MpuStart { key, .. } => format!("MPU-START {}", key.short()),
+            Op::MpuComplete { id } => format!("MPU-COMPLETE #{id}"),
+            Op::ListPage { prefix, token } => {
+                let p = if prefix.wide { "chunks/".to_string() } else { Key { class: prefix.class, a: prefix.a.unwrap_or(0), b: 0, c: 0 }.short() };
+                let p = if prefix.a.is_some() || prefix.wide { p } else { p.split('/').next().unwrap_or("").to_string() + "/" };
+                format!("LIST {p}{}", if token.is_some() { " (next page)" } else { "" })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -412,6 +479,22 @@ mod tests {
     }
 
     #[test]
+    fn an_overwritten_key_is_present_throughout_and_never_omitted() {
+        let s = Store::with([(Key::manifest(1), Body::Def)]);
+        let first = s.outcomes(&Op::ListPage { prefix: Prefix::class(Class::Manifest), token: None }, 1);
+        let s = first[0].0.clone();
+        let (open_store, open) = s.open_list(Prefix::class(Class::Manifest));
+        let (s, _) = one(&open_store, put(Key::manifest(1), Body::Pack, Cond::Overwrite));
+        let pages = s.pages(Prefix::class(Class::Manifest), open.start, None, &open.keys, 10);
+        assert_eq!(pages, vec![Reply::Listed { keys: vec![Key::manifest(1)], next: None }], "a rewrite keeps the key in the listing");
+        // Deleted and created again, it may be omitted.
+        let (s, _) = one(&s, Op::Delete { key: Key::manifest(1) });
+        let (s, _) = one(&s, put(Key::manifest(1), Body::Def, Cond::Create));
+        let pages = s.pages(Prefix::class(Class::Manifest), open.start, None, &open.keys, 10);
+        assert_eq!(pages.len(), 2);
+    }
+
+    #[test]
     fn a_multipart_object_appears_only_at_its_completion() {
         let s = Store::default();
         let (s, r) = one(&s, Op::MpuStart { key: Key::chunk(7), body: Body::Pack });
@@ -422,70 +505,5 @@ mod tests {
         assert!(s.get(&Key::chunk(7)).is_some());
         let (_, r) = one(&s, Op::MpuComplete { id });
         assert_eq!(r, Reply::Refused);
-    }
-}
-
-impl Key {
-    /// The key as a trace prints it.
-    pub fn short(&self) -> String {
-        let n = match self.class {
-            Class::Chunk => "pack",
-            Class::Claim => "claim",
-            Class::Def => "def",
-            Class::Manifest => "manifest",
-            Class::Marker => "marker",
-            Class::Snapshot => "snapshot",
-        };
-        match self.class {
-            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def => format!("{n}/{}", self.a),
-            Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
-            Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),
-        }
-    }
-}
-
-fn packs_short(p: PackSet) -> String {
-    let v: Vec<String> = (0..16u8).filter(|i| p >> i & 1 == 1).map(|i| format!("P{i}")).collect();
-    format!("{{{}}}", v.join(","))
-}
-
-impl Body {
-    pub fn short(&self) -> String {
-        match self {
-            Body::Pack => "pack".into(),
-            Body::Claim => "claim".into(),
-            Body::Marker => "marker".into(),
-            Body::Def => "def".into(),
-            Body::Manifest { packs, fence } => format!("manifest{}@g{fence}", packs_short(*packs)),
-            Body::Snapshot { packs } => format!("snapshot{}", packs_short(*packs)),
-        }
-    }
-}
-
-impl Op {
-    /// The call as a trace prints it.
-    pub fn short(&self) -> String {
-        match self {
-            Op::Put { key, body, cond } => format!(
-                "PUT {} {}{}",
-                key.short(),
-                body.short(),
-                match cond {
-                    Cond::Overwrite => String::new(),
-                    Cond::Create => " (create-only)".into(),
-                    Cond::IfMatch(e) => format!(" (if-match v{e})"),
-                }
-            ),
-            Op::Get { key } => format!("GET {}", key.short()),
-            Op::Delete { key } => format!("DELETE {}", key.short()),
-            Op::DeleteIfMatch { key, etag } => format!("DELETE {} (if-match v{etag})", key.short()),
-            Op::MpuStart { key, .. } => format!("MPU-START {}", key.short()),
-            Op::MpuComplete { id } => format!("MPU-COMPLETE #{id}"),
-            Op::ListPage { prefix, token } => {
-                let p = if prefix.wide { "chunks/".to_string() } else { Key { class: prefix.class, a: prefix.a.unwrap_or(0), b: 0, c: 0 }.short() };
-                let p = if prefix.a.is_some() || prefix.wide { p } else { p.split('/').next().unwrap_or("").to_string() + "/" };
-                format!("LIST {p}{}", if token.is_some() { " (next page)" } else { "" })
-            }
-        }
     }
 }
