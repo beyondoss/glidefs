@@ -17,6 +17,7 @@
 // under the License.
 
 use object_store::ClientOptions;
+use object_store::client::{HttpClient, HttpConnector, HttpErrorKind, ReqwestConnector};
 
 /// The object-store client's request timeout when none is configured. `glidefs_kernels::snapshot_owner::STORE_WRITE_SLACK_SECS` is at least
 /// the slack's request-timeout terms (`slack_tests`).
@@ -216,6 +217,24 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
+    parse_url_opts_retry_on(url, options, connect_timeout, request_timeout, retry, SharedHttp::default())
+}
+
+/// [`parse_url_opts_retry`] with an S3 store's HTTP client named: the one `http` holds, so a [`s3_conditional_delete_on`] built on the same
+/// `http` sends over this store's connection pool.
+pub fn parse_url_opts_retry_on<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+    retry: Option<object_store::RetryConfig>,
+    http: SharedHttp,
+) -> Result<(Box<dyn ObjectStore>, Path), object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
     let (scheme, path) = ObjectStoreScheme::parse(url)?;
     let path = Path::parse(path)?;
 
@@ -236,7 +255,7 @@ where
         ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()),
         ObjectStoreScheme::Memory => Box::new(InMemory::new()),
         ObjectStoreScheme::AmazonS3 => {
-            let builder = aws_builder(url, options, client_options);
+            let builder = aws_builder(url, options, client_options, http);
             Box::new(match retry {
                 Some(r) => builder.with_retry(r),
                 None => builder,
@@ -278,14 +297,14 @@ where
     Ok((store, path))
 }
 
-fn aws_builder<I, K, V>(url: &Url, options: I, client_options: ClientOptions) -> object_store::aws::AmazonS3Builder
+fn aws_builder<I, K, V>(url: &Url, options: I, client_options: ClientOptions, http: SharedHttp) -> object_store::aws::AmazonS3Builder
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: Into<String>,
 {
     options.into_iter().fold(
-        object_store::aws::AmazonS3Builder::new().with_url(url.to_string()).with_client_options(client_options),
+        object_store::aws::AmazonS3Builder::new().with_url(url.to_string()).with_client_options(client_options).with_http_connector(http),
         |builder, (key, value)| match key.as_ref().parse() {
             Ok(k) => builder.with_config(k, value),
             Err(_) => builder,
@@ -305,6 +324,22 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
+    s3_conditional_delete_on(url, options, connect_timeout, request_timeout, SharedHttp::default())
+}
+
+/// [`s3_conditional_delete`] sending over the HTTP client `http` holds (see [`SharedHttp`]).
+pub fn s3_conditional_delete_on<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+    http: SharedHttp,
+) -> Result<Option<S3Delete>, object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
     let (scheme, _) = ObjectStoreScheme::parse(url)?;
     if !matches!(scheme, ObjectStoreScheme::AmazonS3) {
         return Ok(None);
@@ -312,9 +347,37 @@ where
     let client_options = ClientOptions::default()
         .with_connect_timeout(connect_timeout.unwrap_or(Duration::from_secs(10)))
         .with_timeout(request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
-    let builder = aws_builder(url, options, client_options);
+    let builder = aws_builder(url, options, client_options, http.clone());
     let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
-    Ok(Some(S3Delete::new(Arc::new(builder.build()?), region, request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT))))
+    let store = Arc::new(builder.build()?);
+    // `build` has asked the connector for the client: the store's own, now shared.
+    let client = http.client().ok_or_else(|| object_store::Error::Generic { store: "S3", source: "the store built no HTTP client".into() })?;
+    Ok(Some(S3Delete::new(store, region, client)))
+}
+
+/// The HTTP client of an S3 store, held so a [`S3Delete`] can send over it. `object_store` asks its connector for the client once, with the
+/// [`ClientOptions`] of the store being built (timeouts, HTTP/1 only, shuffled addresses, no compression); this connector builds it the same way
+/// and keeps it, and every store built on the same `SharedHttp` gets that one client. Stores built on one `SharedHttp` must carry the same
+/// client options: the first build's win.
+#[derive(Clone, Debug, Default)]
+pub struct SharedHttp(Arc<std::sync::OnceLock<HttpClient>>);
+
+impl SharedHttp {
+    /// The client, once a store has been built on this.
+    pub fn client(&self) -> Option<HttpClient> {
+        self.0.get().cloned()
+    }
+}
+
+impl HttpConnector for SharedHttp {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        if let Some(c) = self.0.get() {
+            return Ok(c.clone());
+        }
+        let c = ReqwestConnector::default().connect(options)?;
+        // A concurrent first build keeps the winner's client: both are built from the same options.
+        Ok(self.0.get_or_init(|| c).clone())
+    }
 }
 
 static CONDITIONAL_DELETE_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -332,15 +395,15 @@ pub fn conditional_delete_timeouts() -> u64 {
 pub struct S3Delete {
     store: Arc<object_store::aws::AmazonS3>,
     region: String,
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 impl S3Delete {
-    /// `region` is the one the store was built with (`us-east-1` when it names none).
-    /// `timeout` bounds every request, the value the store's own client uses (`parse_url_opts_retry`: `request_timeout`, default
-    /// [`DEFAULT_REQUEST_TIMEOUT`]): a DELETE that never answers is a try with no answer, counted in [`conditional_delete_timeouts`] and repeated.
-    pub fn new(store: Arc<object_store::aws::AmazonS3>, region: Option<String>, timeout: Duration) -> Self {
-        let http = reqwest::Client::builder().timeout(timeout).build().expect("a reqwest client with a timeout builds");
+    /// `region` is the one the store was built with (`us-east-1` when it names none). `http` is the store's own client (`SharedHttp`): its
+    /// connection pool and its client options, so a request here is one `object_store` would send. Its timeout (the store's `request_timeout`,
+    /// default [`DEFAULT_REQUEST_TIMEOUT`]) bounds every request: a DELETE that never answers is a try with no answer, counted in
+    /// [`conditional_delete_timeouts`] and repeated.
+    pub fn new(store: Arc<object_store::aws::AmazonS3>, region: Option<String>, http: HttpClient) -> Self {
         Self { store, region: region.unwrap_or_else(|| "us-east-1".into()), http }
     }
 
@@ -396,19 +459,12 @@ impl S3Delete {
     async fn delete_if_match_once(&self, key: &Path, etag: &str) -> Result<Result<bool, u16>, String> {
         let credential = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
         let req = self.request(&self.object_url(key).await?, etag, &credential)?;
-        let (parts, _) = req.into_parts();
-        let resp = self
-            .http
-            .request(parts.method, parts.uri.to_string())
-            .headers(parts.headers)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    CONDITIONAL_DELETE_TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                e.to_string()
-            })?;
+        let resp = self.http.execute(req).await.map_err(|e| {
+            if e.kind() == HttpErrorKind::Timeout {
+                CONDITIONAL_DELETE_TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            e.to_string()
+        })?;
         Ok(match resp.status().as_u16() {
             200 | 204 | 404 => Ok(true),
             412 => Ok(false),
@@ -442,11 +498,10 @@ impl S3Delete {
             req.headers_mut().insert(*k, http::HeaderValue::from_str(v).map_err(|e| e.to_string())?);
         }
         object_store::aws::AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut req, None);
-        let (parts, body) = req.into_parts();
-        let body = body.as_bytes().map(|b| b.to_vec()).unwrap_or_default();
-        let resp = self.http.request(parts.method, parts.uri.to_string()).headers(parts.headers).body(body).send().await.map_err(|e| e.to_string())?;
-        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
-        Ok((status, headers, resp.text().await.map_err(|e| e.to_string())?))
+        let resp = self.http.execute(req).await.map_err(|e| e.to_string())?;
+        let (parts, body) = resp.into_parts();
+        let text = String::from_utf8(body.bytes().await.map_err(|e| e.to_string())?.to_vec()).map_err(|e| e.to_string())?;
+        Ok((parts.status.as_u16(), parts.headers, text))
     }
 
     /// Create `key` with `body` as a one-part multipart upload completed with `If-None-Match: *` (clause C1-mp): `Ok(true)` created, `Ok(false)`
@@ -826,16 +881,18 @@ mod slack_tests {
     }
 
     fn s3_at(endpoint: &str) -> S3Delete {
+        let http = SharedHttp::default();
         let store = object_store::aws::AmazonS3Builder::new()
             .with_region("eu-west-1")
             .with_bucket_name("bk")
             .with_endpoint(endpoint)
-            .with_allow_http(true)
+            .with_client_options(ClientOptions::default().with_allow_http(true).with_timeout(Duration::from_secs(30)))
+            .with_http_connector(http.clone())
             .with_access_key_id("AKIDEXAMPLE")
             .with_secret_access_key("secret")
             .build()
             .unwrap();
-        S3Delete::new(Arc::new(store), Some("eu-west-1".into()), Duration::from_secs(30))
+        S3Delete::new(Arc::new(store), Some("eu-west-1".into()), http.client().expect("the store built a client"))
     }
 
     /// The conditional DELETE leaves an object a newer writer replaced (412) and removes the one at the version it read; a gone object is
@@ -899,16 +956,18 @@ mod slack_tests {
                 socks.push(sock); // accepted, never answered
             }
         });
+        let http = SharedHttp::default();
         let store = object_store::aws::AmazonS3Builder::new()
             .with_region("eu-west-1")
             .with_bucket_name("bk")
             .with_endpoint(format!("http://{addr}"))
-            .with_allow_http(true)
+            .with_client_options(ClientOptions::default().with_allow_http(true).with_timeout(Duration::from_millis(100)))
+            .with_http_connector(http.clone())
             .with_access_key_id("AKIDEXAMPLE")
             .with_secret_access_key("secret")
             .build()
             .unwrap();
-        let d = S3Delete::new(Arc::new(store), Some("eu-west-1".into()), Duration::from_millis(100));
+        let d = S3Delete::new(Arc::new(store), Some("eu-west-1".into()), http.client().expect("the store built a client"));
         let before = conditional_delete_timeouts();
         let r = tokio::time::timeout(Duration::from_secs(30), d.delete_if_match(&Path::from("heads/vol"), "\"v1\"")).await.expect("the call ends within the bound");
         assert!(r.is_err());

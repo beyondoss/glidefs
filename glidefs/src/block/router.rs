@@ -538,7 +538,8 @@ pub struct Withheld {
 /// What `admit_mutation` read of a volume's holder record.
 struct HolderRead {
     stored: glidefs_kernels::export_lifecycle::Stored,
-    etag: Option<String>,
+    /// The head as read (its version and body): a purge's claim is made on exactly this read (`HeadRegister::claim_at`), with no second GET.
+    read: Option<crate::head::Read>,
     manifest: Option<VolumeManifest>,
     cs: Option<Arc<ContentStore>>,
 }
@@ -1784,7 +1785,7 @@ impl ExportRouter {
                 // `Raced`, loud, and the redelivered purge decides again.
                 None => match heads.read(name).await.map_err(map_err)? {
                     None => return Ok(()),
-                    Some(r) => match heads.claim_at(name, &r.etag).await {
+                    Some(r) => match heads.claim_at(name, r).await {
                         Ok(c) => Some(c),
                         Err(crate::head::Error::NotFound) => return Ok(()),
                         // Not `Live` (a create that never went live): nothing to claim, the head is deleted clean below.
@@ -4704,28 +4705,28 @@ impl ExportRouter {
                     };
                     match orphan_purge(read) {
                         OrphanPurge::SweepPool => cs,
-                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: None },
-                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
+                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, read: None, manifest: None, cs: None },
+                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
                     }
                 }
-                Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
+                Err(_) => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
             },
         };
         // The holder record is the volume's head (DESIGN-v5.1 s2): its token, and the manifest it holds inline.
         let heads = match cs.heads() {
             Ok(h) => h,
-            Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+            Err(_) => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
         };
         match heads.read(name).await {
             Ok(Some(read)) => match VolumeManifest::deserialize(&read.body.manifest) {
                 Ok(m) => {
                     let tok = read.head().tok;
-                    HolderRead { stored: Stored::Token { generation: (tok >> 64) as u64, lease_revision: tok as u64 }, etag: Some(read.etag), manifest: Some(m), cs: Some(cs) }
+                    HolderRead { stored: Stored::Token { generation: (tok >> 64) as u64, lease_revision: tok as u64 }, read: Some(read), manifest: Some(m), cs: Some(cs) }
                 }
-                Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+                Err(_) => HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
             },
-            Ok(None) => HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: Some(cs) },
-            Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+            Ok(None) => HolderRead { stored: Stored::Unfenced, read: None, manifest: None, cs: Some(cs) },
+            Err(_) => HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
         }
     }
 
@@ -4784,8 +4785,8 @@ impl ExportRouter {
                     // before it fails its commit. A head that is not `Live` (a create that never went live) has nothing to claim: the purge
                     // deletes it clean. An absent head has nothing to stamp.
                     let heads = cs.heads()?;
-                    let Some(etag) = held.etag else { return Ok(()) };
-                    match heads.claim_at(name, &etag).await {
+                    let Some(read) = held.read else { return Ok(()) };
+                    match heads.claim_at(name, read).await {
                         Ok(claim) => {
                             self.purge_claims.lock().insert(name.to_string(), claim);
                             return Ok(());

@@ -15,6 +15,8 @@ struct Mem {
     lose: Mutex<bool>,
     /// Every write is lost until cleared: a store outage.
     outage: Mutex<bool>,
+    /// GETs served.
+    gets: Mutex<u64>,
 }
 
 impl Mem {
@@ -83,6 +85,7 @@ impl MetaStore for Mem {
         Ok(r)
     }
     async fn get(&self, key: &str) -> metastore::Result<Option<Versioned>> {
+        *self.gets.lock().unwrap() += 1;
         Ok(self.objs.lock().unwrap().get(key).map(|(v, e)| Versioned { value: v.clone(), etag: e.to_string() }))
     }
     async fn list(&self, prefix: &str) -> metastore::Result<Vec<String>> {
@@ -278,6 +281,32 @@ async fn a_claim_of_another_incarnation_is_refused_and_writes_nothing() {
     assert!(matches!(r.claim("vol", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
     let h = r.read("vol").await.unwrap().unwrap();
     assert_eq!((h.head().life, h.head().ver), (Life::Live, ver));
+}
+
+/// `claim_at` claims on the read it is given, with no GET of its own; a head that moved since is a refused CAS (`Raced`) that writes nothing, and
+/// a head that is gone is `NotFound`.
+#[tokio::test]
+async fn claim_at_uses_the_callers_read_and_a_moved_head_is_raced() {
+    let (r, m) = reg();
+    let a = created(&r, "vol", 10).await;
+    let read = r.read("vol").await.unwrap().unwrap();
+    let before = *m.gets.lock().unwrap();
+    let claim = r.claim_at("vol", read.clone()).await.unwrap();
+    assert_eq!(*m.gets.lock().unwrap(), before, "the claim read nothing");
+    assert_eq!(claim.head().tok, hk::TOK_MAX);
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Purging);
+    // The head moved since the read (a seize stamped it): the CAS on the old etag is refused and the newer head stands.
+    let b = created(&r, "other", 10).await;
+    let stale = r.read("other").await.unwrap().unwrap();
+    let _ = r.attach("other", 11).await.unwrap();
+    let now = r.read("other").await.unwrap().unwrap();
+    assert_ne!(stale.etag, now.etag);
+    assert!(matches!(r.claim_at("other", stale).await, Err(Error::Raced)));
+    assert_eq!(r.read("other").await.unwrap().unwrap(), now, "a refused claim writes nothing");
+    // Deleted since the read: the key is gone.
+    assert!(r.delete_claimed(&claim, claim.head().inc, 0).await.unwrap());
+    assert!(matches!(r.claim_at("vol", read).await, Err(Error::NotFound)));
+    drop((a, b));
 }
 
 #[tokio::test]
