@@ -23,6 +23,8 @@ mut_attempts_retries_permanent	-	kernels	-
 mut_attempts_unbounded	-	kernels	-
 mut_backoff_unbounded	-	kernels	-
 mut_backoff_uncapped	-	kernels	-
+mut_batch_drops_a_decision	y	kernels	-
+mut_batch_includes_released	y	kernels	-
 mut_bless_drain_claimed_only	claimed	kernels	GATES-1
 mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
@@ -40,6 +42,7 @@ mut_cache_serves_unchecked	-	kernels	-
 mut_child_live_before_recheck	y	kernels	-
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_own_landed_refused	y	kernels	-
+mut_clear_claim_after_failed_delete	y	kernels	-
 mut_classify_ignores_suffix	y	kernels	-
 mut_clears_stale_claim	-	kernels	-
 mut_closed_marker_removed_early	y	glidefs:test_a_closed_marker_is_removed_only_when_older_than_the_request_bound	-
@@ -72,6 +75,7 @@ mut_d_gc_start_while_running	-	kernels	-
 mut_del_before_removed	-	kernels	-
 mut_del_mode_ignores_support	y	kernels	-
 mut_delete_ignores_marker	-	kernels	-
+mut_delete_ignores_pending	y	kernels	-
 mut_delete_ignores_snapshots	-	glidefs:test_the_delete_decision_needs_every_condition	-
 mut_delete_keeps_markers	-	kernels	-
 mut_delete_one_owner	-	kernels	-
@@ -112,10 +116,12 @@ mut_f19_today	-	glidefs:test_a_crash_after_a_rotation_and_before_a_checkpoint_re
 mut_f2_today	claimed	glidefs:test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands	GATES-1
 mut_f3_today	-	glidefs:test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded	-
 mut_f6_today	-	glidefs:a_wal_that_fails_to_open_is_refused	-
+mut_failed_register_keeps_slots	y	kernels	-
 mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
+mut_family_name_forgets_ix	y	verus-only	thm_no_volume_name_collides_with_a_family is spec-only: vol_name_ok has no exec twin and no production caller
 mut_flush_unwritten	-	kernels	-
 mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
@@ -143,6 +149,9 @@ mut_h_opens_before_revive	-	kernels	-
 mut_h_partial_revival_ok	-	kernels	-
 mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
+mut_purge_refuses_manifest	y	kernels	-
+mut_purge_gate_family_set_drifts	y	kernels	-
+mut_purge_refuses_d_keys	y	kernels	-
 mut_pw_higher_tok_reads_dead	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
@@ -177,6 +186,7 @@ mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	kernels	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
+mut_publish_under_other_reservation	y	kernels	-
 mut_promote_indexes_before_recheck	y	kernels	-
 mut_promote_no_recheck	y	kernels	-
 mut_promote_nonce_random	y	kernels	-
@@ -192,8 +202,14 @@ mut_probe_foreign_match_accepted	y	kernels	-
 mut_probe_landed_match_rejected	y	kernels	-
 mut_probe_reread_unbounded	y	kernels	-
 mut_probe_unreadable_retries	y	kernels	-
+mut_reap_claim_pack_present	y	kernels	-
+mut_reap_claim_unexpired	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_recover_ignores_reservation	y	kernels	-
+mut_register_under_no_reservation	y	kernels	-
+mut_reserve_grants_a_taken_name	y	kernels	-
+mut_reserve_overcommits	y	kernels	-
 mut_rollback_ignores_inc	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_tag_fork_skips_recheck	y	kernels	-
@@ -283,6 +299,7 @@ mut_w3_latches_an_equal_token	-	kernels	-
 mut_w3_sync_fences_its_own_token	claimed	kernels	GATES-1
 mut_w3_sync_stamps_held_always	claimed	kernels	GATES-1
 mut_w3_zero_held_never_latches	claimed	kernels	GATES-1
+mut_wait_never_gives_up	y	kernels	-
 mut_write_keeps_syncing	y	glidefs:a_write_to_a_syncing_block_makes_it_dirty	-
 mut_writer_stops_early	-	kernels	-
 mut_x10_stale_zero_copied	claimed	kernels	GATES-1

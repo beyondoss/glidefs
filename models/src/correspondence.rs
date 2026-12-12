@@ -1,0 +1,172 @@
+//! Each actor step is the production call it stands for. Every [`Move`](crate::harness::Move) names its [`Site`]; [`info`] says which
+//! production line that is. The doc `models/CORRESPONDENCE.md` is generated from this table (`UPDATE_CORRESPONDENCE=1 cargo test -p
+//! glidefs-models --test correspondence`), and the test fails when a site's anchor text is gone from its file or a line moved, so the
+//! table cannot go stale unseen. A decision site names the kernel function the model calls and production calls.
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Site {
+    // collector
+    GcListChunks,
+    GcScanAfter,
+    GcListSnapshots,
+    GcGetSnapshot,
+    GcListManifests,
+    GcGetManifest,
+    GcScanIncomplete,
+    GcAction,
+    GcMarkersList,
+    GcMarkerStampGet,
+    GcMarkerDefGet,
+    GcMarkerReclaimable,
+    GcClaimPut,
+    GcClaimTakeBack,
+    GcReclaimMarkerDelete,
+    GcDeleteDecision,
+    GcDeletePack,
+    GcClearClaim,
+    GcPassFails,
+    // writer
+    WrMarkerPut,
+    WrPackPut,
+    WrPackProbe,
+    WrMultipartStart,
+    WrMultipartComplete,
+    WrClaimsList,
+    WrUploadVerdict,
+    WrPackHead,
+    WrMarkerRelease,
+    WrManifestGet,
+    WrManifestPut,
+    WrMarkerConfirm,
+    WrFenced,
+    WrJobDone,
+    WrFlushLock,
+    // fork
+    ForkSourceGet,
+    ForkChildPut,
+    ForkRecheck,
+    ForkVerdict,
+    ForkRollback,
+    // cut
+    CutSourceGet,
+    CutSnapshotPut,
+    CutFlushLock,
+    // purge
+    PurgeManifest,
+    PurgeSnapshot,
+    PurgeDef,
+}
+
+pub struct SiteInfo {
+    pub what: &'static str,
+    /// Path from the repository root.
+    pub file: &'static str,
+    /// Text that appears on the production line (the first occurrence in the file is the line).
+    pub anchor: &'static str,
+}
+
+const GC: &str = "glidefs/src/cli/gc.rs";
+const CS: &str = "glidefs/src/block/content_store.rs";
+const RT: &str = "glidefs/src/block/router.rs";
+const GL: &str = "kernels/src/gc_liveness.rs";
+const FL: &str = "glidefs/src/block/write_cache/flush.rs";
+
+macro_rules! s {
+    ($what:expr, $file:expr, $anchor:expr) => {
+        SiteInfo { what: $what, file: $file, anchor: $anchor }
+    };
+}
+
+pub fn info(s: Site) -> SiteInfo {
+    use Site::*;
+    match s {
+        GcListChunks => s!("collector: LIST chunks/ (packs and markers, one listing), pages", GC, "let mut stream = content_store.object_store().list(Some(&chunks_prefix));"),
+        GcScanAfter => s!("collector: the next root class to scan, from the kernel (gc_liveness::scan_after)", GC, "while let Some(root) = gc_liveness::scan_after(gc_liveness::Kind::Pack, prev) {"),
+        GcListSnapshots => s!("collector: LIST snapshots/, pages", GC, ".list(Some(&snap_prefix))"),
+        GcGetSnapshot => s!("collector: GET one listed snapshot (16 wide, any order)", GC, "failed to fetch snapshot manifest {}"),
+        GcListManifests => s!("collector: LIST manifests/, pages", GC, ".list(Some(&manifests_prefix))"),
+        GcGetManifest => s!("collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped", GC, "manifest disappeared during GC"),
+        GcScanIncomplete => s!("collector: a root that cannot be read ends the scans, the pass is incomplete", GC, "stats.manifest_errors += 1;"),
+        GcAction => s!("collector: the first-scan decision for a listed pack (gc_liveness::gc_action)", GC, "let action = gc_liveness::gc_action("),
+        GcMarkersList => s!("collector: LIST the markers on one pack key (markers_block)", GC, "content_store.list_markers(chunk_idx, pack_id).await?"),
+        GcMarkerStampGet => s!("collector: GET the marker holder's volume manifest for its fence stamp", GC, "content_store.get_manifest(&volume).await?"),
+        GcMarkerDefGet => s!("collector: read the holder volume's definition (HEAD; model: GET)", GC, "definition_of(content_store.object_store().head(&def).await)"),
+        GcMarkerReclaimable => s!("collector: may this marker be removed (gc_liveness::marker_reclaimable)", GC, "gc_liveness::marker_reclaimable(stamp, definition"),
+        GcClaimPut => s!("collector: PUT its own claim, create-only", GC, "content_store.claim_pack(chunk_idx, pack_id, token).await"),
+        GcClaimTakeBack => s!("collector: a claim PUT that errored may have landed: DELETE it", CS, "self.take_back(&path, \"pack claim\").await;"),
+        GcReclaimMarkerDelete => s!("collector: DELETE a reclaimable marker", GC, "content_store.delete_marker(&key).await"),
+        GcDeleteDecision => s!("collector: delete or release after the second scan (gc_liveness::delete_decision)", GC, "gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)"),
+        GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_chunk_pack(chunk_idx, pack_id).await?"),
+        GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claim(chunk_idx, pack_id, token).await {"),
+        GcPassFails => s!("collector: an I/O error ends the pass (`?`)", GC, "let (token, expires_ms) = if leased { acquire_lease(content_store.object_store(), &lease_key, now_ms()).await? }"),
+        WrMarkerPut => s!("writer: PUT the pending-publish marker before the first byte of the pack", CS, "let marker = self.put_marker(chunk_idx, id, owner).await?;"),
+        WrPackPut => s!("writer: PUT the pack, create-only", CS, "let result = self.object_store.put_opts(path, payload.clone(), opts.clone()).await;"),
+        WrPackProbe => s!("writer: \"already exists\": HEAD the key, then pack_put::after_exists decides (stored, create again, fail)", CS, "match after_exists(probe, failed) {"),
+        WrMultipartStart => s!("writer: a large pack starts a multipart upload (nothing visible)", CS, ".put_multipart_opts(path, PutMultipartOptions::default())"),
+        WrMultipartComplete => s!("writer: the multipart completion is the step that makes the pack appear", CS, "let finish_result = writer.finish().await;"),
+        WrClaimsList => s!("writer: LIST the claims standing on the pack key", CS, "let claim = match self.claims_standing(chunk_idx, id).await {"),
+        WrUploadVerdict => s!("writer: proceed, fresh id or give up (gc_liveness::upload_verdict)", CS, "let verdict = upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS);"),
+        WrPackHead => s!("writer: HEAD the pack after the claims listing; gc_liveness::head_verdict decides (commit, upload again, give up)", CS, "match head_verdict(present, absent) {"),
+        WrMarkerRelease => s!("writer: DELETE its marker (a failed upload, a claimed key)", CS, "async fn release_marker(&self, marker: ObjectPath) {"),
+        WrManifestGet => s!("writer: GET the head manifest it last wrote or adopted (model: the stored head)", CS, "pub async fn get_manifest("),
+        WrManifestPut => s!("writer: PUT the manifest naming the pack, If-Match the version read", CS, "pub async fn put_manifest(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>)"),
+        WrMarkerConfirm => s!("writer: the markers go once the manifest naming the pack is published", CS, "PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock())"),
+        WrFenced => s!("writer: a manifest stamped by a newer holder fences this writer out (axiom E-fence)", GL, "Axiom `E-fence`"),
+        WrJobDone => s!("writer: a flush that was not acked is abandoned; the next one starts afresh", CS, "pub async fn stream_chunk_pack("),
+        WrFlushLock => s!("writer: the manifest commit runs under the volume's flush lock", FL, "pub async fn sync_manifest("),
+        ForkSourceGet => s!("fork: GET the source manifest or snapshot, remembering its version", RT, "let fork_source = match snapshot_sequence {"),
+        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "cache.publish_live_capturing(&content_store, &volume_manifest, &mut sent).await"),
+        ForkRecheck => s!("fork: read the source again (HEAD; model: GET)", RT, "content_store.head_fork_source(fork_source).await"),
+        ForkVerdict => s!("fork: commit only if the source is found at the version read (gc_liveness::fork_verdict)", CS, "glidefs_kernels::gc_liveness::fork_verdict(found, same)"),
+        ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
+        CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn put_snapshot("),
+        CutSnapshotPut => s!("cut: PUT the snapshot manifest, create-only; no collector claim is consulted", CS, "pub async fn put_snapshot("),
+        CutFlushLock => s!("cut: the cut holds its head's flush lock from its read to its landing", FL, "The cut's one hold of the lock"),
+        PurgeManifest => s!("purge: DELETE the volume's manifest, first", RT, "cs.delete_manifest(&self.db_path, name).await"),
+        PurgeSnapshot => s!("purge: DELETE a snapshot manifest at once", RT, "cs.delete_all_snapshots(&self.db_path, name).await"),
+        PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
+    }
+}
+
+impl Site {
+    pub fn id(&self) -> String {
+        format!("{self:?}")
+    }
+}
+
+pub const ALL: &[Site] = &{
+    use Site::*;
+    [
+        GcListChunks, GcScanAfter, GcListSnapshots, GcGetSnapshot, GcListManifests, GcGetManifest, GcScanIncomplete,
+        GcAction, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
+        GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
+        WrMultipartComplete, WrClaimsList, WrUploadVerdict, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm, WrFenced,
+        WrJobDone, WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, PurgeManifest,
+        PurgeSnapshot, PurgeDef,
+    ]
+};
+
+/// The repository root (the models crate is `<root>/models`).
+pub fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// The 1-based line of the first line of `file` that contains `anchor`.
+pub fn line_of(file: &str, anchor: &str) -> Option<usize> {
+    let text = std::fs::read_to_string(root().join(file)).ok()?;
+    text.lines().position(|l| l.contains(anchor)).map(|i| i + 1)
+}
+
+/// The generated doc.
+pub fn render() -> Result<String, String> {
+    let mut out = String::from(
+        "# Model correspondence\n\nGenerated by `UPDATE_CORRESPONDENCE=1 cargo test -p glidefs-models --test correspondence`; the test fails when this file\nis stale or an anchor is gone. Each row: a step an actor takes in the models (`models/src/gc.rs`) -> the production call it stands for.\n\n| step | what it stands for | production site |\n|---|---|---|\n",
+    );
+    for s in ALL {
+        let i = info(*s);
+        let line = line_of(i.file, i.anchor).ok_or_else(|| format!("{}: anchor `{}` is not in {}", s.id(), i.anchor, i.file))?;
+        out.push_str(&format!("| `{}` | {} | `{}:{}` |\n", s.id(), i.what, i.file, line));
+    }
+    Ok(out)
+}

@@ -18,7 +18,8 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red; each is also red in `kernels/tests/key_grammar.rs`):
 //! `mut_purge_gate_admits_packs`, `mut_purge_deletes_snapshot_object` (the gate), `mut_classify_ignores_suffix` (`.tomb` reads as a snapshot),
-//! `mut_nonce_dropped_from_key` (two incarnations' keys read alike), `mut_inc_tomb_parses_as_snapshot`.
+//! `mut_nonce_dropped_from_key` (two incarnations' keys read alike), `mut_inc_tomb_parses_as_snapshot`, `mut_purge_refuses_manifest` (the gate refuses a
+//! manifest, which today's purge deletes).
 
 use vstd::prelude::*;
 
@@ -2593,7 +2594,7 @@ pub fn build(p: &[u8], d: &[u8], a: &KeyArgs) -> (out: Vec<u8>)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// A purge deletes no pack, spill or snapshot object (D13): the families only GC removes.
-#[cfg(not(feature = "mut_purge_deletes_snapshot_object"))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest")))]
 pub open spec fn purge_refused(f: Fam) -> bool {
     f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Snap || f == Fam::Tomb || f == Fam::IncTomb
 }
@@ -2602,6 +2603,12 @@ pub open spec fn purge_refused(f: Fam) -> bool {
 #[cfg(feature = "mut_purge_deletes_snapshot_object")]
 pub open spec fn purge_refused(f: Fam) -> bool {
     f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk
+}
+
+/// Mutation `mut_purge_refuses_manifest`: the gate also refuses a manifest, which today's purge deletes (the liveness partner of the refusals).
+#[cfg(feature = "mut_purge_refuses_manifest")]
+pub open spec fn purge_refused(f: Fam) -> bool {
+    f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Snap || f == Fam::Tomb || f == Fam::IncTomb || f == Fam::Manifest
 }
 
 /// `/exports/`
@@ -2669,12 +2676,34 @@ pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
     true
 }
 
-#[cfg(not(feature = "mut_purge_deletes_snapshot_object"))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest", feature = "mut_purge_gate_family_set_drifts")))]
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
     match f {
         Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb => true,
+        _ => false,
+    }
+}
+
+#[cfg(feature = "mut_purge_refuses_manifest")]
+fn is_refused_fam(f: Fam) -> (r: bool)
+    ensures r == purge_refused(f),
+{
+    match f {
+        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb | Fam::Manifest => true,
+        _ => false,
+    }
+}
+
+/// Mutation `mut_purge_gate_family_set_drifts`: the gate's family match refuses a manifest while `purge_refused` (the set the theorem
+/// `thm_the_keys_a_purge_deletes_are_not_packs_or_snapshots` equates the gate with) does not.
+#[cfg(feature = "mut_purge_gate_family_set_drifts")]
+fn is_refused_fam(f: Fam) -> (r: bool)
+    ensures r == purge_refused(f),
+{
+    match f {
+        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb | Fam::Manifest => true,
         _ => false,
     }
 }
@@ -2703,7 +2732,10 @@ fn purge_allowed_impl(db: &[u8], key: &[u8]) -> (r: bool)
                 assert(key@.subrange(db@.len() as int, db@.len() as int + 9) =~= lit_exports());
             }
         }
+        #[cfg(not(feature = "mut_purge_refuses_d_keys"))]
         return true;
+        #[cfg(feature = "mut_purge_refuses_d_keys")]
+        return false;
     }
     let start = db.len() + 9;
     let i = seg_end(key, start);
@@ -2884,9 +2916,17 @@ pub open spec fn name_chunks() -> Seq<u8> {
 
 /// A name that is the first segment of some family's key (s1: "h", "m", "p", "s", "so", "manifests", "index", "chunks", "gc.pass",
 /// "gc.lease", "store.pair", and the `D` side's "ix").
+#[cfg(not(feature = "mut_family_name_forgets_ix"))]
 pub open spec fn family_name(s: Seq<u8>) -> bool {
     s =~= lit_h() || s =~= lit_m() || s =~= lit_p() || s =~= lit_s() || s =~= lit_so() || s =~= name_manifests() || s =~= lit_index()
         || s =~= name_chunks() || s =~= lit_gc_pass() || s =~= lit_gc_lease() || s =~= lit_store_pair() || s =~= lit_ix()
+}
+
+/// Mutation `mut_family_name_forgets_ix`: `ix` (the `D` side's index tree) is a free volume name.
+#[cfg(feature = "mut_family_name_forgets_ix")]
+pub open spec fn family_name(s: Seq<u8>) -> bool {
+    s =~= lit_h() || s =~= lit_m() || s =~= lit_p() || s =~= lit_s() || s =~= lit_so() || s =~= name_manifests() || s =~= lit_index()
+        || s =~= name_chunks() || s =~= lit_gc_pass() || s =~= lit_gc_lease() || s =~= lit_store_pair()
 }
 
 /// A volume name: `manifest_names`' rules (the character set, no sidecar or scratch shape) and no family's name.

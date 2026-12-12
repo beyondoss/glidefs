@@ -51,6 +51,19 @@ jobs:
       - name: Test (glidefs)
         run: cargo test -p glidefs --features test-utils --verbose
 
+  models:
+    name: Stateright models
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      # The models drive the real kernels. `bug_repro_*` tests pass while today's collector still loses the pack they name.
+      - name: Test (glidefs-models)
+        run: cargo test -p glidefs-models --profile ci
+
   vm-init:
     name: VM profiling initramfs
     runs-on: ubuntu-latest
@@ -337,6 +350,8 @@ jobs:
         run: uname -r
       - name: zc_glidefs (${{ matrix.transport }})
         run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features ublk,test-utils --test zc_glidefs -- --nocapture
+      - name: ublk reserve/register/commit (router, ${{ matrix.transport }})
+        run: cargo test -p glidefs --features ublk,test-utils --lib ublk_reserve_
       - name: Kernel logs (on failure)
         if: failure()
         run: sudo dmesg --color=never | tail -200
