@@ -359,8 +359,31 @@ impl S3Delete {
         Ok(url)
     }
 
-    /// Delete `key` only if it is still at `etag`: `Ok(true)` removed or already gone, `Ok(false)` replaced since.
+    /// Delete `key` only if it is still at `etag`: `Ok(true)` removed or already gone, `Ok(false)` replaced since. This call bypasses `object_store`'s
+    /// retry, so a 5xx (S3's 503 SlowDown on a hot prefix) or a transport error is sent again here, signed afresh, after a jittered doubling wait,
+    /// `attempts::Site::ConditionalDelete` times at most. Safe to repeat: a delete that applied answers 404 (done). A 412 or any other status is final.
     pub async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
+        use glidefs_kernels::attempts::{BACKOFF_START_MS, Next, Site, backoff_after, next_try, status_is_transient};
+        let mut failed = 0u32;
+        let mut wait = BACKOFF_START_MS;
+        loop {
+            let (transient, err) = match self.delete_if_match_once(key, etag).await {
+                Ok(Ok(done)) => return Ok(done),
+                Ok(Err(status)) => (status_is_transient(status), format!("conditional DELETE returned {status}")),
+                Err(e) => (true, e),
+            };
+            failed += 1;
+            if next_try(Site::ConditionalDelete, failed, transient) == Next::GiveUp {
+                return Err(err);
+            }
+            let jitter = rand::random::<u64>() % (wait / 2 + 1);
+            tokio::time::sleep(Duration::from_millis(wait - jitter)).await;
+            wait = backoff_after(wait);
+        }
+    }
+
+    /// One conditional DELETE: `Ok(Ok(done))` the answer, `Ok(Err(status))` a status that is not an answer, `Err` no answer.
+    async fn delete_if_match_once(&self, key: &Path, etag: &str) -> Result<Result<bool, u16>, String> {
         let credential = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
         let req = self.request(&self.object_url(key).await?, etag, &credential)?;
         let (parts, _) = req.into_parts();
@@ -371,11 +394,11 @@ impl S3Delete {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        match resp.status().as_u16() {
+        Ok(match resp.status().as_u16() {
             200 | 204 | 404 => Ok(true),
             412 => Ok(false),
-            s => Err(format!("conditional DELETE returned {s}")),
-        }
+            s => Err(s),
+        })
     }
 }
 
@@ -742,6 +765,8 @@ mod slack_tests {
         pub struct Fake {
             pub etag: Mutex<Option<String>>,
             pub asked: Mutex<Vec<Option<String>>>,
+            /// How many of the next DELETEs answer `status` before the object is consulted.
+            pub fail: Mutex<(u32, u16)>,
         }
         pub async fn serve(fake: Arc<Fake>) -> std::net::SocketAddr {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -756,8 +781,13 @@ mod slack_tests {
                             async move {
                                 let want = req.headers().get("if-match").map(|v| v.to_str().unwrap().to_string());
                                 fake.asked.lock().unwrap().push(want.clone());
+                                let injected = {
+                                    let mut f = fake.fail.lock().unwrap();
+                                    if f.0 > 0 { f.0 -= 1; Some(f.1) } else { None }
+                                };
                                 let mut cur = fake.etag.lock().unwrap();
                                 let status = match (&*cur, want) {
+                                    _ if injected.is_some() => injected.unwrap(),
                                     (None, _) => 404,
                                     (Some(c), Some(w)) if *c != w => 412,
                                     _ => {
@@ -797,7 +827,7 @@ mod slack_tests {
     /// a finished delete. Red under `mut_sweep_ignores_version`, which sends no `If-Match`.
     #[tokio::test]
     async fn the_conditional_delete_leaves_a_replaced_object() {
-        let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default() });
+        let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default(), fail: Default::default() });
         let addr = fake_s3::serve(Arc::clone(&fake)).await;
         let d = s3_at(&format!("http://{addr}"));
         let key = Path::from("index/snapshots/vol@1.json");
@@ -807,6 +837,36 @@ mod slack_tests {
         assert!(fake.etag.lock().unwrap().is_none(), "the current version is removed");
         assert!(d.delete_if_match(&key, "\"v2\"").await.unwrap(), "a repeat finds it gone");
         assert!(fake.asked.lock().unwrap().iter().all(|h| h.is_some()), "every DELETE carried If-Match");
+    }
+
+    /// A conditional DELETE answered 503 (SlowDown) is sent again and lands when the store recovers; a 412 is never repeated, and a store that
+    /// keeps throttling gets exactly `bound(ConditionalDelete)` tries. Red under `mut_attempts_unbounded` (it never gives up) and when the
+    /// retry is removed (the first 503 is the answer).
+    #[tokio::test]
+    async fn a_throttled_conditional_delete_is_sent_again_and_a_412_is_not() {
+        let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default(), fail: std::sync::Mutex::new((3, 503)) });
+        let addr = fake_s3::serve(Arc::clone(&fake)).await;
+        let d = s3_at(&format!("http://{addr}"));
+        let key = Path::from("heads/vol");
+        assert!(d.delete_if_match(&key, "\"v2\"").await.unwrap(), "lands after three 503s");
+        assert_eq!(fake.asked.lock().unwrap().len(), 4);
+        assert!(fake.etag.lock().unwrap().is_none());
+
+        *fake.etag.lock().unwrap() = Some("\"v9\"".into());
+        fake.asked.lock().unwrap().clear();
+        assert!(!d.delete_if_match(&key, "\"v2\"").await.unwrap());
+        assert_eq!(fake.asked.lock().unwrap().len(), 1, "a 412 is a newer writer's answer: one try");
+
+        *fake.fail.lock().unwrap() = (1000, 503);
+        fake.asked.lock().unwrap().clear();
+        let err = d.delete_if_match(&key, "\"v9\"").await.unwrap_err();
+        assert!(err.contains("503"), "{err}");
+        assert_eq!(fake.asked.lock().unwrap().len() as u32, glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::ConditionalDelete));
+
+        *fake.fail.lock().unwrap() = (1000, 409);
+        fake.asked.lock().unwrap().clear();
+        assert!(d.delete_if_match(&key, "\"v9\"").await.is_err());
+        assert_eq!(fake.asked.lock().unwrap().len(), 1, "a 409 is a racing writer, not a throttle: one try");
     }
 
     /// A fake S3 for the multipart protocol on one key: `POST ?uploads` answers an upload id, `PUT ?partNumber` an ETag, `POST ?uploadId`
