@@ -5662,3 +5662,46 @@ async fn a_materialization_takes_its_steps_in_the_kernels_order() {
     assert!(matches!(claim.advance(MEv::Claim), Err(CacheError::MaterializationOrder)), "a claim after the fetch pins a stale pre-image");
     claim.advance(MEv::Land).unwrap();
 }
+
+/// A volume's flush names its pack `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` (layout v5.1, s3.1): the key parses back through `key_grammar`, the
+/// manifest it publishes names that ref, and the next flush is the next slot.
+#[tokio::test]
+async fn a_flush_names_its_pack_at_the_next_slot_of_the_held_token() {
+    use crate::block::pack_ref::{PackRef, PackSlot};
+    use glidefs_kernels::key_grammar::{Fam, parse};
+    let h = V2Harness::new().await;
+    h.cache.install_held_token(3, 2).unwrap();
+    h.cache.set_pack_slot(PackSlot { inc: 7, published: 4 });
+    let tok = crate::block::fence::compose_token(3, 2);
+    h.cache.write(0, b"first").unwrap();
+    h.flush().await;
+    h.cache.write(4096, b"second").unwrap();
+    h.flush().await;
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 2);
+    for (pack, seq) in packs.iter().zip([5u64, 6]) {
+        let PackRef::Vol { src, seq: s, .. } = pack else { panic!("a volume pack is a p/ ref: {pack}") };
+        assert_eq!((&*src.vol, src.inc, src.tok, *s), ("test", 7, tok, seq));
+        let key = pack.key("test-bucket", 0);
+        let parsed = parse(b"test-bucket", b"db", key.as_bytes());
+        assert!(matches!(parsed.fam, Fam::Pack), "{key}");
+        assert!(h.content_store.head_chunk_pack(0, *pack).await.unwrap(), "the pack is stored at {key}");
+    }
+}
+
+/// With no V_own to name a pack under, a flush uploads nothing and says so.
+#[tokio::test]
+async fn a_flush_without_a_pack_slot_fails_loudly_and_uploads_nothing() {
+    let store = Arc::new(InMemory::new());
+    let h = V2Harness::with_store(1024 * 1024, 4096, store.clone()).await;
+    *h.cache.inner.pack_slot.lock() = None;
+    h.cache.write(0, b"x").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::NoPackSlot) => {}
+        other => panic!("expected NoPackSlot, got {other:?}"),
+    }
+    use futures::TryStreamExt;
+    use object_store::ObjectStore as _;
+    let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
+}

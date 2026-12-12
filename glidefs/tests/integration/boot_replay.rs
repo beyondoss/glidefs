@@ -1376,13 +1376,13 @@ async fn packs_are_positional_by_construction() {
     let pack_ids = vm.read().chunk_pack_ids(0).map(|p| p.to_vec()).unwrap();
     assert!(pack_ids.len() >= 2);
     let blocks_per_chunk = vm.read().blocks_per_chunk();
-    let res = compact_chunk(0, &pack_ids, blocks_per_chunk, &content_store, &pic, &vm, &clean, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    let res = compact_chunk(0, &pack_ids, blocks_per_chunk, &content_store, &pic, &vm, &clean, &glidefs::block::write_cache::compact::test_namer("test"))
         .await
         .unwrap();
 
     // The compacted pack's offsets are MONOTONIC in chunk_offset — positional,
     // regardless of write/access order. There is no way to front-load a boot set.
-    let mut entries = pic.get_entries(res.new_pack_id).await.expect("index").to_vec();
+    let mut entries = pic.get_entries(res.new_pack.expect("a compacted chunk has a new pack")).await.expect("index").to_vec();
     entries.sort_by_key(|e| e.chunk_offset);
     let mut prev = 0u32;
     for e in &entries {

@@ -361,7 +361,7 @@ pub async fn flush_scheduler(
                         &pack_index_cache,
                         &volume_manifest,
                         &clean_cache,
-                        &cache.publish_owner(),
+                        &|cid| cache.name_pack(cid),
                     )
                     .await
                     {
@@ -369,7 +369,7 @@ pub async fn flush_scheduler(
                             for r in &compaction_results {
                                 info!(
                                     chunk_idx = r.chunk_idx,
-                                    new_pack_id = r.new_pack_id,
+                                    new_pack = ?r.new_pack,
                                     live_blocks = r.live_blocks,
                                     new_pack_bytes = r.new_pack_size,
                                     old_packs = r.old_pack_ids.len(),

@@ -404,7 +404,7 @@ async fn test_manifest_consistency_after_partial_drain() {
             // Small packs (< 5 MB) go through put_opts instead of
             // put_multipart_opts. Apply the same crash counter for
             // chunk pack uploads so failure injection works for both paths.
-            if location.as_ref().contains("chunks/") {
+            if (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/")) {
                 let count = self.put_count.fetch_add(1, Ordering::SeqCst);
                 if count >= self.puts_before_crash.load(Ordering::SeqCst) {
                     self.crashed.store(true, Ordering::SeqCst);
