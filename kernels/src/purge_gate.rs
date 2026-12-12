@@ -81,8 +81,17 @@ impl PurgeTarget {
 }
 
 /// The one mint: `Some` only for the keys today's deleters name (a manifest, snapshots and owner markers, a definition, an image-index and a snapshot-index entry; `db` is the store's `db_path`); every other key, an unknown one included, is refused.
+///
+/// A store rooted at a bucket (an empty `db`) names its keys `exports/...`: an object-store path drops the leading `/` that the grammar's
+/// `{db}/exports/` carries. The grammar reads such a key as `/exports/...`, so a refused family's key is refused there too and a purge key
+/// is admitted; the target keeps the key as the store names it.
 pub fn purge_gate(db: &str, key: &str) -> Option<PurgeTarget> {
-    if crate::key_grammar::purge_allowed(db.as_bytes(), key.as_bytes()) { Some(PurgeTarget { key: key.to_string() }) } else { None }
+    let allowed = if db.is_empty() && !key.starts_with('/') {
+        crate::key_grammar::purge_allowed(db.as_bytes(), format!("/{key}").as_bytes())
+    } else {
+        crate::key_grammar::purge_allowed(db.as_bytes(), key.as_bytes())
+    };
+    if allowed { Some(PurgeTarget { key: key.to_string() }) } else { None }
 }
 
 #[cfg(test)]
@@ -101,6 +110,11 @@ mod tests {
         assert!(purge_gate("db", "db/index/images/vol.json").is_some());
         // A volume named `chunks` has its definition at `{db}/exports/chunks/export.json`, which is no pack's key.
         assert!(purge_gate("db", "db/exports/chunks/export.json").is_some());
+        // A store at a bucket's root has an empty `db`: its keys carry no leading slash, and the gate reads them the same way.
+        assert!(purge_gate("", "exports/vol/export.json").is_some());
+        assert!(purge_gate("", "exports/vol/manifests/vol").is_some());
+        assert!(purge_gate("", "index/images/vol.json").is_some());
+        assert!(purge_gate("", "exports/vol/chunks/0001/00000000000000ab.pack").is_none());
         // The new layout's keys (`key_grammar`): a pack, a spill and the snapshot objects (the object, its tomb, the incarnation tomb) are refused.
         let (h, inc, tok, seq) = ("00ab", "0123456789abcdef0123456789abcdef", "00000000000000000000000000000005", "00000000000000000007");
         for refused in [
