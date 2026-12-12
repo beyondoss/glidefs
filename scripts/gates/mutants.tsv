@@ -277,6 +277,11 @@ mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_nbd_shutdown_forgives_map_removal	-	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
 mut_pressure_timeout_uncounted	-	glidefs:a_pressure_flush_that_times_out_is_counted	-
+mut_compaction_drops_newest	y	kernels	-
+mut_compaction_dead_entries_zero	y	kernels	-
+mut_compaction_released_keeps_result	y	kernels	-
+mut_compaction_swap_drops_tail	y	kernels	-
+mut_compaction_swap_needs_exact_list	y	kernels	-
 mut_worker_panic_forgiven	-	glidefs:a_worker_that_panicked_fails_the_shutdown	-
 mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
 mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-
