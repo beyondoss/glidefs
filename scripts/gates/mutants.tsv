@@ -195,6 +195,8 @@ mut_probe_foreign_match_accepted	y	kernels	-
 mut_probe_landed_match_rejected	y	kernels	-
 mut_probe_reread_unbounded	y	kernels	-
 mut_probe_unreadable_retries	y	kernels	-
+mut_reap_claim_pack_present	y	kernels	-
+mut_reap_claim_unexpired	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_rollback_ignores_inc	y	kernels	-
