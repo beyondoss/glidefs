@@ -435,7 +435,10 @@ impl DdbMetaStore {
                 self.create_pk(&self.pair_pk(), bytes.clone()).await.map_err(|e| PairError::Unknown(e.to_string()))?;
                 self.s3.create(PAIR_S3_KEY, bytes).await.map_err(|e| PairError::Unknown(e.to_string()))?;
             }
-            km::PairAct::Refuse => {}
+            // Not both absent over an empty head store: a sentinel exists (check_pair says which), or heads exist (an S3 pool's heads, CE-I). Never
+            // silently: the operator reads this, and `repair` is the act for a restored table.
+            km::PairAct::Refuse if matches!((s3, item), (Rec::Is(_), Rec::Is(_))) => {}
+            km::PairAct::Refuse => return Err(PairError::Refused(format!("first pairing refused: sentinels {s3:?} / {item:?}, head store empty: {h_empty}"))),
         }
         self.check_pair().await
     }

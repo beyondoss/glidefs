@@ -485,6 +485,7 @@ mod live_tests {
                 // C13: an item over the limit is refused visibly, never truncated
                 assert!(matches!(store.create("big", bytes::Bytes::from(vec![1u8; 401 * 1024])).await, Err(glidefs::metastore::Failure::Refused(_))));
                 // the table clauses, the pairing (both copies; the S3 copy is in memory here) and a grant, against the real table
+                clean(&counted, &table, &run).await.unwrap_or_else(|e| panic!("{e}")); // the first pairing needs an empty head store
                 store.check_table().await.unwrap_or_else(|e| panic!("{e}"));
                 store.pair().await.unwrap_or_else(|e| panic!("{e}"));
                 store.before_grant().await.unwrap();

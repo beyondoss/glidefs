@@ -138,8 +138,9 @@ async fn an_s3_pool_sentinel_or_a_non_empty_head_store_refuses_the_first_pairing
     let api = Arc::new(MemDdb::clean(7));
     let st = store(api);
     st.create("h/a", Bytes::from_static(b"x")).await.unwrap();
-    // heads exist: the first pairing is refused (CE-I), so the check stays unpaired
-    st.pair().await.unwrap_err();
+    // heads exist: the first pairing is refused (CE-I) with a reason, so the check stays unpaired
+    assert!(st.pair().await.unwrap_err().to_string().contains("first pairing refused"));
+    assert!(st.check_pair().await.is_err());
 }
 
 /// CE-D1: a process that runs ACROSS a same-name restore refuses its next grant, at once and for ever (until re-paired).
