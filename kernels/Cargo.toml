@@ -192,6 +192,8 @@ mut_delete_without_claim = []
 mut_marker_never_reclaimed = []
 # A definition HEAD that errored (not a 404) reads as "volume gone": its markers are reclaimed (the live volume's packs follow).
 mut_unknown_reads_absent = []
+# A bless scratch cache's marker with no manifest yet reads reclaimable: the pack its bless is about to publish is deleted.
+mut_scratch_marker_reclaimable = []
 # A newer collector drops an older collector's claim.
 mut_drops_older_claim = []
 # A newer collector drops an older collector's claim after its own delete (the proposed reclaim of a crashed collector's claims): unsafe.

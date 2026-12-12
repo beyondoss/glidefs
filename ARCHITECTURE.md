@@ -687,9 +687,14 @@ conditional PUT and seeded from the clock, so tokens never repeat):
   Scan 1   snapshots, then manifests (gc_liveness::scan_after): picks the unnamed packs; gc_liveness::gc_action decides
            Hold (a root unreadable) | Keep (named; revive voids the dead mark) | Mark | Wait | Claim
   Claim    PUT {pack}.pack.claim.{token}: the collector's OWN key, so it never contends with another collector
-  Markers  list the pack's markers; a marker whose holder cannot publish (the volume manifest carries a newer fence token, or the
-           volume has no manifest and its definition HEAD answered 404; gc_liveness::marker_reclaimable) is removed, any other
-           blocks. The definition is tri-state (gc_liveness::Def: Found | Absent | Unknown): only a 404 is Absent, any other HEAD
+  Markers  list the pack's markers; a marker whose holder cannot publish (its manifest carries a newer fence token, or the holder
+           is a volume with no manifest whose definition HEAD answered 404; gc_liveness::marker_reclaimable) is removed, any other
+           blocks. The holder's kind is the kernel's call (gc_liveness::holder_of, from the name the marker carries): a volume (an
+           admitted export name, has `export.json`), a base (`bases/{name}`) or a bless scratch cache (`bless-oci-{name}`,
+           `bless-erofs-{name}`); a base and a scratch have no definition, so no manifest there is "not published yet", never "gone",
+           and their marker blocks until the manifest carries a newer token (a scratch's markers are released by its publish, or
+           by `glidefs gc --abandon-bless {base}`, which removes the base's and its scratch caches' markers). Any other name shape
+           is Unknown and blocks. The definition is tri-state (gc_liveness::Def: Found | Absent | Unknown): only a 404 is Absent, any other HEAD
            error (503, timeout, reset) is Unknown, never reclaims, and is counted (`Markers blocked unknown` in the GC report)
   Scan 2   snapshots, then manifests again, after the claim and the marker listing
   Delete   gc_liveness::delete_decision: only if the own claim stands, no marker blocks, no root names the pack and every root was

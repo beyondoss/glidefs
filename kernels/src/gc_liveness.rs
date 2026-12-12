@@ -37,12 +37,16 @@
 //! `mut_delete_ignores_marker`, `mut_delete_without_claim`, `mut_delete_ignores_snapshots`, `mut_drops_older_claim` (a newer collector
 //! drops an older collector's claim), `mut_clears_stale_claim` (it drops it after its own delete: the proposed reclaim of a crashed
 //! collector's claims), `mut_g2_today` (exec body only), `mut_g3_no_recheck`, `mut_g3_manifests_first`,
-//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_token_restarts` (a token after a deleted lease restarts), `mut_claims_past_expiry`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_unknown_reads_absent` (a definition HEAD
+//! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_token_restarts` (a token after a deleted lease restarts), `mut_claims_past_expiry`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_scratch_marker_reclaimable` (a bless scratch cache's marker with no manifest yet reads reclaimable: [`lemma_a_holder_with_no_definition_never_reclaims_an_unpublished_marker`]), `mut_unknown_reads_absent` (a definition HEAD
 //! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
 #[cfg(verus_only)]
 use crate::pack_liveness::verdict_spec;
+use crate::manifest_names::{export_name_admitted, starts_with_exec};
+#[cfg(verus_only)]
+use crate::manifest_names::{bless_erofs, bless_oci, name_char, name_ok_spec, starts_with};
 use crate::pack_liveness::{pack_verdict, Verdict};
+use vstd::slice::slice_subrange;
 use vstd::prelude::*;
 
 verus! {
@@ -463,38 +467,108 @@ pub enum Def {
     Unknown,
 }
 
-/// A marker whose holder cannot publish: `stamp`: the (generation, lease) the volume's manifest carries now (`None`: no manifest);
-/// `def`: what the store said about the volume's definition; `token`: the (generation, lease) the marker was made under.
-/// Newer holder, or the volume gone (no manifest and the definition ANSWERED absent). A definition the store did not answer for
-/// ([`Def::Unknown`]) is never "gone": the marker stays and blocks.
-pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> bool {
-    if cfg!(feature = "mut_marker_never_reclaimed") {
+/// What kind of holder a marker's owner name is (`PublishOwner::volume`). The names production writes markers under, all of them
+/// (`ContentStore::stream_chunk_pack` callers): an export's name (`WriteCache::publish_owner`: `export_name`, an admitted name, so it has
+/// `exports/{name}/export.json`); a base `bases/{name}` (`cli::bless::run_bless*`, `store_ext4_stream`); a bless scratch cache
+/// `bless-oci-{name}` or `bless-erofs-{name}` (`WriteCacheConfig::device_name` of `cli::bless` and `ExportRouter::run_bless_oci_task`, whose
+/// flush owns the markers). A base and a scratch have no definition: no manifest there means "not published yet", never "gone".
+/// Any other shape is [`Holder::Unknown`] and fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    Volume,
+    Base,
+    Scratch,
+    Unknown,
+}
+
+/// `bases/`
+pub open spec fn bases_prefix() -> Seq<u8> {
+    seq![98u8, 97u8, 115u8, 101u8, 115u8, 47u8]
+}
+
+/// The grammar: `bases/{admitted}` is a base, `bless-oci-{admitted}` and `bless-erofs-{admitted}` are scratch caches, an admitted name is a
+/// volume (an admitted name never starts with a scratch prefix, `lemma_an_admitted_name_is_never_a_scratch_key`), anything else is unknown.
+pub open spec fn holder_spec(n: Seq<u8>) -> Holder {
+    if starts_with(n, bases_prefix()) {
+        if name_ok_spec(n.subrange(6, n.len() as int)) { Holder::Base } else { Holder::Unknown }
+    } else if starts_with(n, bless_oci()) {
+        if name_ok_spec(n.subrange(10, n.len() as int)) { Holder::Scratch } else { Holder::Unknown }
+    } else if starts_with(n, bless_erofs()) {
+        if name_ok_spec(n.subrange(12, n.len() as int)) { Holder::Scratch } else { Holder::Unknown }
+    } else if name_ok_spec(n) {
+        Holder::Volume
+    } else {
+        Holder::Unknown
+    }
+}
+
+pub fn holder_of(n: &[u8]) -> (h: Holder)
+    ensures
+        h == holder_spec(n@),
+{
+    let bases: [u8; 6] = [98, 97, 115, 101, 115, 47];
+    let oci: [u8; 10] = [98, 108, 101, 115, 115, 45, 111, 99, 105, 45];
+    let erofs: [u8; 12] = [98, 108, 101, 115, 115, 45, 101, 114, 111, 102, 115, 45];
+    proof {
+        assert(bases@ =~= bases_prefix());
+        assert(oci@ =~= bless_oci());
+        assert(erofs@ =~= bless_erofs());
+    }
+    if starts_with_exec(n, &bases) {
+        if export_name_admitted(slice_subrange(n, 6, n.len())) { Holder::Base } else { Holder::Unknown }
+    } else if starts_with_exec(n, &oci) {
+        if export_name_admitted(slice_subrange(n, 10, n.len())) { Holder::Scratch } else { Holder::Unknown }
+    } else if starts_with_exec(n, &erofs) {
+        if export_name_admitted(slice_subrange(n, 12, n.len())) { Holder::Scratch } else { Holder::Unknown }
+    } else if export_name_admitted(n) {
+        Holder::Volume
+    } else {
+        Holder::Unknown
+    }
+}
+
+/// A marker whose holder cannot publish: `stamp`: the (generation, lease) the holder's manifest carries now (`None`: no manifest);
+/// `holder`: its kind ([`holder_of`]); `def`: what the store said about a [`Holder::Volume`]'s definition (read for a volume only; any
+/// value for another kind); `token`: the (generation, lease) the marker was made under.
+/// Newer holder (any known kind), or a volume that is gone (no manifest and the definition ANSWERED absent). A definition the store did not
+/// answer for ([`Def::Unknown`]) is never "gone": the marker stays and blocks. A base or a scratch with no manifest has not published yet
+/// (it has no definition to be gone from): its marker blocks. An unknown shape blocks always.
+pub open spec fn marker_reclaimable_spec(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> bool {
+    if cfg!(feature = "mut_marker_never_reclaimed") || holder == Holder::Unknown {
         false
     } else {
         match stamp {
             Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
-            None => match def {
-                Def::Absent => true,
-                Def::Found => false,
-                Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+            None => match holder {
+                Holder::Volume => match def {
+                    Def::Absent => true,
+                    Def::Found => false,
+                    Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+                },
+                Holder::Scratch => cfg!(feature = "mut_scratch_marker_reclaimable"),
+                _ => false,
             },
         }
     }
 }
 
-pub fn marker_reclaimable(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> (r: bool)
+pub fn marker_reclaimable(stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64)) -> (r: bool)
     ensures
-        r == marker_reclaimable_spec(stamp, def, token),
+        r == marker_reclaimable_spec(stamp, holder, def, token),
 {
-    if cfg!(feature = "mut_marker_never_reclaimed") {
+    if cfg!(feature = "mut_marker_never_reclaimed") || matches!(holder, Holder::Unknown) {
         false
     } else {
         match stamp {
             Some(s) => s.0 > token.0 || (s.0 == token.0 && s.1 > token.1),
-            None => match def {
-                Def::Absent => true,
-                Def::Found => false,
-                Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+            None => match holder {
+                Holder::Volume => match def {
+                    Def::Absent => true,
+                    Def::Found => false,
+                    Def::Unknown => cfg!(feature = "mut_unknown_reads_absent"),
+                },
+                Holder::Scratch => cfg!(feature = "mut_scratch_marker_reclaimable"),
+                _ => false,
             },
         }
     }
@@ -708,7 +782,7 @@ pub open spec fn step(s: PS, e: Ev) -> PS {
         } else {
             s
         },
-        Ev::WFence { from, stamp, def, token } => if marker_reclaimable_spec(stamp, def, token) && count(s, from) > 0 {
+        Ev::WFence { from, stamp, def, token } => if marker_reclaimable_spec(stamp, Holder::Volume, def, token) && count(s, from) > 0 {
             PS { rm: s.rm + 1, ..take(s, from) }
         } else {
             s
@@ -1259,20 +1333,58 @@ pub proof fn lemma_a_complete_scan_never_holds(in_manifest: bool, in_snapshot: b
 
 /// Liveness partner of `Wait` (a blocked pack) and of the delete's refusal on a marker: a marker whose holder is superseded, or whose
 /// volume is gone, is reclaimable: the next claim's listing removes it and does not block.
-pub proof fn lemma_a_superseded_marker_is_reclaimable(sgen: u64, slease: u64, tgen: u64, tlease: u64, def: Def)
+pub proof fn lemma_a_superseded_marker_is_reclaimable(sgen: u64, slease: u64, tgen: u64, tlease: u64, holder: Holder, def: Def)
     ensures
-        sgen > tgen ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
-        sgen == tgen && slease > tlease ==> marker_reclaimable_spec(Some((sgen, slease)), def, (tgen, tlease)),
-        marker_reclaimable_spec(None, Def::Absent, (tgen, tlease)),
-        !marker_reclaimable_spec(None, Def::Found, (tgen, tlease)),
+        holder != Holder::Unknown && sgen > tgen ==> marker_reclaimable_spec(Some((sgen, slease)), holder, def, (tgen, tlease)),
+        holder != Holder::Unknown && sgen == tgen && slease > tlease ==> marker_reclaimable_spec(Some((sgen, slease)), holder, def, (tgen, tlease)),
+        marker_reclaimable_spec(None, Holder::Volume, Def::Absent, (tgen, tlease)),
+        !marker_reclaimable_spec(None, Holder::Volume, Def::Found, (tgen, tlease)),
 {
+}
+
+/// Safety (the bless scratch's marker): a marker whose holder has no definition (a base, a bless scratch cache) is never reclaimable while
+/// its manifest is absent, whatever the definition read says and whatever the token: the holder has not published yet, and the pack its
+/// marker guards may be named by the manifest it is about to publish. An unknown shape blocks whether or not a manifest stands. Red under
+/// `mut_scratch_marker_reclaimable`.
+pub proof fn lemma_a_holder_with_no_definition_never_reclaims_an_unpublished_marker(holder: Holder, def: Def, token: (u64, u64))
+    requires
+        holder != Holder::Volume,
+    ensures
+        !marker_reclaimable_spec(None, holder, def, token),
+        holder == Holder::Unknown ==> forall|stamp: Option<(u64, u64)>| !marker_reclaimable_spec(stamp, holder, def, token),
+{
+}
+
+/// The grammar of holder names, and its completeness (the liveness partner of the unknown-shape refusal): every name production writes
+/// markers under is a known kind. An admitted export name is a volume, and only an admitted name is; `bases/{admitted}` is a base;
+/// `bless-oci-{admitted}` and `bless-erofs-{admitted}` are scratch caches.
+pub proof fn lemma_every_production_holder_name_has_a_known_kind(n: Seq<u8>, rest: Seq<u8>)
+    ensures
+        name_ok_spec(n) ==> holder_spec(n) == Holder::Volume,
+        holder_spec(n) == Holder::Volume ==> name_ok_spec(n),
+        name_ok_spec(rest) ==> holder_spec(bases_prefix() + rest) == Holder::Base,
+        name_ok_spec(rest) ==> holder_spec(bless_oci() + rest) == Holder::Scratch,
+        name_ok_spec(rest) ==> holder_spec(bless_erofs() + rest) == Holder::Scratch,
+{
+    assert((bases_prefix() + rest).subrange(0, 6) =~= bases_prefix());
+    assert((bless_oci() + rest).subrange(0, 10) =~= bless_oci());
+    assert((bless_erofs() + rest).subrange(0, 12) =~= bless_erofs());
+    assert((bases_prefix() + rest).subrange(6, (bases_prefix() + rest).len() as int) =~= rest);
+    assert((bless_oci() + rest).subrange(10, (bless_oci() + rest).len() as int) =~= rest);
+    assert((bless_erofs() + rest).subrange(12, (bless_erofs() + rest).len() as int) =~= rest);
+    if name_ok_spec(n) {
+        if starts_with(n, bases_prefix()) {
+            assert(n[5] == 47u8);
+            assert(!name_char(n[5]));
+        }
+    }
 }
 
 /// Safety partner of the tri-state: a volume with no manifest whose definition the store did not answer for keeps its marker, whatever
 /// the token. Red under `mut_unknown_reads_absent`.
 pub proof fn lemma_an_unanswered_definition_never_reclaims_a_marker(token: (u64, u64))
     ensures
-        !marker_reclaimable_spec(None, Def::Unknown, token),
+        !marker_reclaimable_spec(None, Holder::Volume, Def::Unknown, token),
 {
 }
 
@@ -1383,7 +1495,7 @@ pub open spec fn writers_finish(s: PS) -> bool {
 /// which stamps a higher token into the base manifest) or its volume is gone. A bless that crashed and is never retried and whose base
 /// is never removed is outside this axiom: its markers stay until an operator abandons the base (`glidefs gc --abandon-bless`).
 pub open spec fn successor_arrives(stamp: Option<(u64, u64)>, def: Def, token: (u64, u64)) -> bool {
-    marker_reclaimable_spec(stamp, def, token)
+    marker_reclaimable_spec(stamp, Holder::Volume, def, token)
 }
 
 pub open spec fn markers(s: PS) -> int {
