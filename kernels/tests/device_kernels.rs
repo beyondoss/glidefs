@@ -4,7 +4,7 @@
 use glidefs_kernels::backfill_kernel::{Probe, SlotWait, ZC_SLOT_WAIT_DEADLINE_MS as D, clean_wait, needs_backfill};
 use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
 use glidefs_kernels::device_map_kernel::{Load, covered, load_verdict, needs_write, written_after};
-use glidefs_kernels::ublk_ctrl_kernel::{OWNER_MARK, Add, AddId, Ctrl, Scan, add_id_after, add_verdict, ctrl_verdict, legacy_retry, scan_verdict};
+use glidefs_kernels::ublk_ctrl_kernel::{OWNER_MARK, reclaim_verdict, Add, AddId, Ctrl, Scan, add_id_after, add_verdict, ctrl_verdict, legacy_retry, scan_verdict};
 
 const QUIESCED: u32 = 2;
 const G: u64 = OWNER_MARK;
@@ -81,6 +81,22 @@ fn the_scan_never_touches_a_device_without_glidefss_mark() {
         }
     }
     assert_eq!(add_verdict(0, QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Register);
+}
+
+#[test]
+fn the_owner_mark_spells_glidefs() {
+    assert_eq!(OWNER_MARK.to_le_bytes(), *b"glidefs\0");
+}
+
+#[test]
+fn the_sweep_rechecks_the_device_before_it_deletes_it() {
+    assert!(reclaim_verdict(G, 0, false, false), "a marked DEAD device another process left");
+    assert!(reclaim_verdict(G, QUIESCED, false, false));
+    assert!(!reclaim_verdict(0, 0, false, false), "the id was reused by a foreign device");
+    assert!(!reclaim_verdict(0, QUIESCED, false, true));
+    assert!(!reclaim_verdict(G, 1, false, false), "the id now has a serving device");
+    assert!(!reclaim_verdict(G, 0, true, false), "this process's own add is building a device at the id");
+    assert!(reclaim_verdict(G, QUIESCED, true, true), "this process's recovery failed: the device is to be cleared");
 }
 
 #[test]

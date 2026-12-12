@@ -24,7 +24,7 @@
 //! * [`thm_a_taken_id_is_replaced_by_any_id_once`] (liveness: a taken id is replaced)
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv4_today` (the recorded export is never compared),
-//! `mut_scan_unmarked_is_owned` (a device with no marker is taken for glidefs's), `mut_scan_skips_dead` (the scan skips a non-QUIESCED device: a DEAD one is never reclaimed), `mut_scan_ignores_ownership` (the scan judges a device on its recorded export alone: a foreign or serving device is killed or recovered),
+//! `mut_reclaim_skips_recheck` (the sweep deletes the probed id without a fresh look), `mut_scan_unmarked_is_owned` (a device with no marker is taken for glidefs's), `mut_scan_skips_dead` (the scan skips a non-QUIESCED device: a DEAD one is never reclaimed), `mut_scan_ignores_ownership` (the scan judges a device on its recorded export alone: a foreign or serving device is killed or recovered),
 //! `mut_dv10_today` (`-EBUSY` is success), `mut_legacy_retries_any_error` (every failure is retried with the legacy opcode),
 //! `mut_a_taken_id_is_fatal` (a taken id fails the add), `mut_any_id_failure_asks_again` (every failure asks again, forever).
 
@@ -42,7 +42,7 @@ pub const QUIESCED: u32 = 2;
 /// `glidefs\0` read as a little-endian `u64`. The kernel keeps `dev_info` from `ADD_DEV` and returns it from `GET_DEV_INFO` in every state (the field is "for
 /// ublksrv internal use, invisible to ublk driver", `linux/ublk_cmd.h`), so a device glidefs added carries it from its `ADD_DEV` on, DEAD or not, with or
 /// without a run-dir JSON. A device any other consumer added has some other value, in practice `0`.
-pub const OWNER_MARK: u64 = 0x0073_6664_6564_696c;
+pub const OWNER_MARK: u64 = 0x0073_6665_6469_6c67;
 
 /// A device is glidefs's only when it carries [`OWNER_MARK`]: the device's name is not a signal (a control handle opened by id has no name, so every device
 /// reads as `none`), and neither is a missing marker.
@@ -265,6 +265,45 @@ pub proof fn thm_a_scan_reclaims_every_unheld_glidefs_device_and_touches_no_othe
             ==> scan_verdict_spec(mark, state, placed, registered) == Scan::Kill,
         (owned_spec(mark) && state == QUIESCED && placed && !registered)
             ==> scan_verdict_spec(mark, state, placed, registered) == Scan::Recover,
+{
+}
+
+/// The sweep's re-check, run on a fresh `GET_DEV_INFO` immediately before `STOP_DEV`/`DEL_DEV`: a device id the scan chose to reclaim may since have been
+/// freed and reused. `mark`, `state`: the device now at that id; `ours_now`: its `ublksrv_pid` is this process (an add of ours is building it);
+/// `failed_recover`: this process recovered it and the recovery failed, so a pid that is ours is expected.
+pub open spec fn reclaim_verdict_spec(mark: u64, state: u32, ours_now: bool, failed_recover: bool) -> bool {
+    owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover)
+}
+
+#[cfg(not(feature = "mut_reclaim_skips_recheck"))]
+pub fn reclaim_verdict(mark: u64, state: u32, ours_now: bool, failed_recover: bool) -> (r: bool)
+    ensures
+        r == reclaim_verdict_spec(mark, state, ours_now, failed_recover),
+        r ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover),
+{
+    owned(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover)
+}
+
+/// Mutation: the sweep deletes the id it probed without looking again.
+#[cfg(feature = "mut_reclaim_skips_recheck")]
+pub fn reclaim_verdict(mark: u64, state: u32, ours_now: bool, failed_recover: bool) -> (r: bool)
+    ensures
+        r == reclaim_verdict_spec(mark, state, ours_now, failed_recover),
+        r ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover),
+{
+    true
+}
+
+pub proof fn thm_a_reclaim_deletes_only_a_device_that_is_still_glidefss_and_not_being_built_by_this_process(
+    mark: u64,
+    state: u32,
+    ours_now: bool,
+    failed_recover: bool,
+)
+    ensures
+        reclaim_verdict_spec(mark, state, ours_now, failed_recover) ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover),
+        // Liveness partner: a marked DEAD or QUIESCED device another process left is reclaimed.
+        (owned_spec(mark) && (state == DEAD || state == QUIESCED) && !ours_now) ==> reclaim_verdict_spec(mark, state, ours_now, failed_recover),
 {
 }
 

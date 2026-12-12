@@ -62,6 +62,10 @@ pub static SCAN_RECLAIM_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Devices the startup scan found without glidefs's ownership mark and left alone (never stopped or deleted). Each is a `warn` log.
 pub static SCAN_SKIPPED_UNOWNED: AtomicU64 = AtomicU64::new(0);
 
+/// Reclaims the sweep dropped because the device at the id was no longer the one the scan chose (reused by another program, now serving, or being built by
+/// this process): `reclaim_verdict` refused it. Each is a `warn` log; nothing was stopped or deleted.
+pub static SCAN_RECLAIM_CHANGED: AtomicU64 = AtomicU64::new(0);
+
 /// Default number of I/O queues per device.
 const DEFAULT_NR_QUEUES: u16 = 1;
 
@@ -893,7 +897,8 @@ impl UblkServer {
         // the calling task anyway (`get_handler` isn't required to be
         // Send/Sync).
         let mut to_recover: Vec<(i32, String, Arc<BlockHandler>, u16)> = Vec::new();
-        let mut orphans_to_kill: Vec<i32> = Vec::new();
+        // (dev id, whether this process's recovery of it failed)
+        let mut orphans_to_kill: Vec<(i32, bool)> = Vec::new();
         for p in probed {
             use glidefs_kernels::ublk_ctrl_kernel::{scan_verdict, Scan};
             // A device is placed when its JSON records an export that has a handler.
@@ -920,7 +925,7 @@ impl UblkServer {
                         dev_id = p.dev_id, state = p.state, export = ?p.export_name,
                         "leftover glidefs device is DEAD or has no export or handler to recover onto; queuing for reclaim"
                     );
-                    orphans_to_kill.push(p.dev_id);
+                    orphans_to_kill.push((p.dev_id, false));
                 }
                 Scan::Recover => {
                     // `scan_verdict` answers Recover only for a placed device (thm_a_scan_reclaims_every_unheld_glidefs_device_and_touches_no_other).
@@ -988,7 +993,7 @@ impl UblkServer {
                     self.devices.insert(name, dev);
                     recovered += 1;
                 }
-                Err(dev_id) => orphans_to_kill.push(dev_id),
+                Err(dev_id) => orphans_to_kill.push((dev_id, true)),
             }
         }
 
@@ -1023,7 +1028,7 @@ impl UblkServer {
             tokio::task::spawn(async move {
                 use futures::stream::{self, StreamExt};
                 let deleted = stream::iter(orphans_to_kill)
-                    .map(|dev_id| async move {
+                    .map(|(dev_id, failed_recover)| async move {
                         tokio::task::spawn_blocking(move || {
                             let ctrl = match ublk_core::ctrl::UblkCtrl::new_simple(dev_id) {
                                 Ok(c) => c,
@@ -1033,6 +1038,14 @@ impl UblkServer {
                                     return 0usize;
                                 }
                             };
+                            // The id was chosen at probe time and may have been freed and reused since: `new_simple` has just read the device at
+                            // that id afresh, and `reclaim_verdict` judges that device, not the probed one.
+                            let ours_now = ctrl.dev_info().ublksrv_pid == std::process::id() as i32;
+                            if !glidefs_kernels::ublk_ctrl_kernel::reclaim_verdict(ctrl.dev_info().ublksrv_flags, u32::from(ctrl.dev_info().state), ours_now, failed_recover) {
+                                SCAN_RECLAIM_CHANGED.fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(dev_id, state = ctrl.dev_info().state, mark = ctrl.dev_info().ublksrv_flags, ours_now, "the ublk device at a reclaim id changed since the scan; left alone");
+                                return 0usize;
+                            }
                             // STOP first (a DEAD or already stopped device has nothing to stop: a failure here is not the end, the
                             // delete below says whether the device went), then DEL.
                             if let Err(e) = ctrl.kill_dev() {

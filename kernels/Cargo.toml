@@ -404,6 +404,8 @@ mut_scan_ignores_ownership = []
 mut_scan_skips_dead = []
 # A device with no ownership marker (the old `none` name, which every device read as) is taken for glidefs's: Verus red and `the_scan_never_touches_a_device_without_glidefss_mark`.
 mut_scan_unmarked_is_owned = []
+# The sweep deletes the id the scan probed without re-reading the device: Verus red and `the_sweep_rechecks_the_device_before_it_deletes_it`.
+mut_reclaim_skips_recheck = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
 mut_admit_ignores_need = []
 mut_del_before_removed = []
