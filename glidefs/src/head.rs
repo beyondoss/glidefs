@@ -602,6 +602,8 @@ impl HeadHandle {
         self.settle(&mut st, req.held).await?;
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
+        // Whether any re-read showed a head other than this writer's own version: a foreign write, a lost race.
+        let mut moved = false;
         loop {
             let man = Body { def: st.body.def.clone(), manifest: req.manifest.clone() };
             let ev = OwnedEvent::Commit {
@@ -642,6 +644,7 @@ impl HeadHandle {
                         Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost => {
                             let (Some(f), Some(o)) = (stored, v.adopted) else { return Err(Error::Gone) };
                             let r = io.last_read(&f)?;
+                            moved |= f.head().ver != st.v_own.head().ver;
                             Self::adopted(&mut st, o, &r);
                             if v.conflict == Conflict::SlotLost {
                                 return Err(Error::SlotLost(Box::new(r)));
@@ -652,6 +655,12 @@ impl HeadHandle {
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
+                                // The head still stands at this writer's own version: no one raced it, the PUT simply did not land (a store that
+                                // answers every PUT with an error). That is a store outage, a transient error the flush retries with backoff,
+                                // not a lost race, which ends the writer (`Halt`).
+                                if !moved {
+                                    return Err(Error::Store(Failure::Ambiguous("the commit did not land and the head did not move".into())));
+                                }
                                 return Err(Error::Raced);
                             }
                         }

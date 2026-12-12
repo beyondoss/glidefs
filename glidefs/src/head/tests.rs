@@ -13,6 +13,8 @@ struct Mem {
     apply_then_lose: Mutex<bool>,
     /// The next write is lost: not applied, answers ambiguous.
     lose: Mutex<bool>,
+    /// Every write is lost until cleared: a store outage.
+    outage: Mutex<bool>,
 }
 
 impl Mem {
@@ -22,7 +24,7 @@ impl Mem {
         *n
     }
     fn faulted(&self, applied: bool) -> Option<Failure> {
-        if std::mem::take(&mut *self.lose.lock().unwrap()) && !applied {
+        if (std::mem::take(&mut *self.lose.lock().unwrap()) || *self.outage.lock().unwrap()) && !applied {
             return Some(Failure::Ambiguous("lost".into()));
         }
         None
@@ -191,6 +193,19 @@ async fn a_commit_whose_reply_is_lost_landed() {
     assert_eq!(c.published, 3);
     let stored = r.read("vol").await.unwrap().unwrap();
     assert_eq!((stored.head().published, stored.body.manifest), (3, b("m3")));
+}
+
+/// A store that answers every write with an error is an outage, not a lost race: the commit fails as a transient store error (the flush retries with
+/// backoff), never `Raced` (which ends the writer), and the writer commits once the store heals.
+#[tokio::test]
+async fn a_commit_that_never_lands_with_the_head_unmoved_is_a_store_error_not_a_race() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    *m.outage.lock().unwrap() = true;
+    let e = h.commit(commit("m1", 10)).await.unwrap_err();
+    assert!(matches!(e, Error::Store(Failure::Ambiguous(_))), "{e:?}");
+    *m.outage.lock().unwrap() = false;
+    assert_eq!(h.commit(commit("m1", 10)).await.unwrap().published, 1);
 }
 
 #[tokio::test]
