@@ -30,7 +30,7 @@ use vstd::prelude::*;
 verus! {
 
 /// The head record a pass read: the numbers `pack_window` decides over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HeadRec {
     pub inc: u128,
     pub tok: u128,
@@ -38,6 +38,7 @@ pub struct HeadRec {
 }
 
 /// What a GET decoded to (the production decoders: `manifest_decode`, the head codec).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Dec {
     /// A head: its numbers and every pack key it names.
     Head { rec: HeadRec, names: Vec<Vec<u8>> },
@@ -52,7 +53,7 @@ pub enum Dec {
 }
 
 /// How a create-only PUT of the pass record ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PutEnd {
     Applied,
     Exists,
@@ -62,11 +63,13 @@ pub enum PutEnd {
 }
 
 /// One key of a listing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Listed {
     pub key: Vec<u8>,
 }
 
 /// What the store answered (or the operator's start).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Obs {
     /// Begin a pass. `quarantine`: root keys the operator declared lost (s5.4). `pool_drained`: the operator input of s9.2.
     Start { quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize },
@@ -82,7 +85,7 @@ pub enum Obs {
 }
 
 /// What a delete is for (the caller needs it only for metrics; the kernel's guarantees are per kind).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DelKind {
     /// The own records of earlier boots (process start).
     Stale,
@@ -94,7 +97,7 @@ pub enum DelKind {
     Record,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reason {
     /// An observation that does not belong to the phase, or a key the request did not name.
     Protocol,
@@ -113,7 +116,7 @@ pub enum Reason {
     TotalWipe,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Report {
     pub candidates: usize,
     pub heads: usize,
@@ -127,6 +130,7 @@ pub struct Report {
     pub snapshots_waiting: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Next {
     /// Create-only PUT of the pass record.
     PutCreate { key: Vec<u8> },
@@ -139,7 +143,7 @@ pub enum Next {
 }
 
 /// Where a pass is. `usize` fields index the vector the phase walks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ph {
     Idle,
     /// HEAD `store.pair`.
@@ -172,12 +176,14 @@ pub enum Ph {
     Dead,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Hold {
     pub vol: Vec<u8>,
     /// `None`: every incarnation of the volume.
     pub inc: Option<u128>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Gc {
     pub p: Vec<u8>,
     pub d: Vec<u8>,
@@ -1046,7 +1052,7 @@ impl Gc {
 
     /// Snapshots (s9.4), orphan tombs and incarnation tombs.
     fn decide_snapshots(&mut self) -> (n: Next) {
-        let mut gen: Option<usize> = None;
+        let mut agen: Option<usize> = None;
         let mut i: usize = 0;
         while i < self.snap_keys.len()
             invariant i <= self.snap_keys.len(), self.tomb_set.wf(), self.inc_set.wf(), self.rec_now.wf(), self.a_gen.wf(),
@@ -1089,12 +1095,12 @@ impl Gc {
                     },
                     None => {
                         // First seen persistent: remember the records open now (their end is the earliest removal).
-                        let g = match gen {
+                        let g = match agen {
                             Some(g) => g,
                             None => {
                                 let g = self.a_gens.len();
                                 self.a_gens.push(bytes_vec(&self.rec_keys));
-                                gen = Some(g);
+                                agen = Some(g);
                                 g
                             },
                         };

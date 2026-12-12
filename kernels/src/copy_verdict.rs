@@ -34,7 +34,7 @@ use vstd::prelude::*;
 verus! {
 
 /// What the copy is of: a snapshot named by a fork, a tag (resolved to its snapshot first), or a promote of a snapshot to a base.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Via {
     Snapshot,
     Tag,
@@ -42,14 +42,14 @@ pub enum Via {
 }
 
 /// The first source read, or the recheck after the copy's object is in the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Phase {
     First,
     Recheck,
 }
 
 /// Whether S's version now is the version first read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sameness {
     Same,
     Differs,
@@ -58,14 +58,14 @@ pub enum Sameness {
 }
 
 /// The snapshot object as the fresh read found it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SObs {
     Absent,
     Present { sameness: Sameness },
 }
 
 /// The source volume's head as the fresh read found it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Head {
     Present { inc: u128, purging: bool },
     /// No head; `inc_tomb`: the volume's incarnation tomb is present (read only here).
@@ -73,7 +73,7 @@ pub enum Head {
 }
 
 /// One fresh read of a copy's source: built from this call's store replies, never from a cache (the bytes of S may be cached; its presence not).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceRead {
     /// The incarnation S's id names.
     pub s_inc: u128,
@@ -83,7 +83,7 @@ pub struct SourceRead {
     pub head: Head,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Why {
     /// S is not there.
     SourceGone,
@@ -105,7 +105,7 @@ pub enum Why {
     CutHeadMoved,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verdict {
     Commit,
     Refuse(Why),
@@ -271,7 +271,7 @@ pub fn sameness(first: Option<&[u8]>, now: Option<&[u8]>) -> (s: Sameness)
 // ---- The cut's recheck ----
 
 /// What the cut committed (W-cut): its incarnation, the published count and manifest after it, and the head's version it produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CutCommit {
     pub inc: u128,
     pub published: u64,
@@ -279,7 +279,7 @@ pub struct CutCommit {
     pub ver: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CutHead {
     Absent,
     Present { inc: u128, purging: bool, published: u64, man: u128, ver: u64 },

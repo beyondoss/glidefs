@@ -93,6 +93,14 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn writer_token(&self) -> Option<(u8, u8)> {
         None
     }
+    /// This actor cuts snapshots (layout v5.1): a snapshot object is a root a pack is owed to only once its cut has passed its recheck
+    /// (`committed_snapshot`), because only then is its id reported, so only then can a fork or a tag name it.
+    fn cuts_snapshots(&self) -> bool {
+        false
+    }
+    fn committed_snapshot(&self) -> Option<u8> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -181,12 +189,22 @@ impl<A: Actor> World<A> {
         self.reqs.values().fold(live, |acc, r| acc | op_names(&r.op))
     }
 
-    /// The packs the committed roots name: every snapshot, every manifest but a fork child that has not passed its recheck.
+    /// The packs the committed roots name: every head (a fork child that has not passed its recheck is not committed) and every snapshot
+    /// (in a world whose actors cut snapshots, only a snapshot whose cut passed its recheck and that nothing tombed).
     pub fn committed_named(&self) -> PackSet {
+        use crate::store::Class;
         let provisional: Vec<u8> = self.slots.iter().filter_map(|s| s.actor.provisional()).collect();
+        let cuts = self.slots.iter().any(|s| s.actor.cuts_snapshots());
         self.store
             .iter()
-            .filter(|(k, _)| !(k.class == crate::store::Class::Manifest && provisional.contains(&k.a)))
+            .filter(|(k, _)| !(matches!(k.class, Class::Manifest | Class::Head) && provisional.contains(&k.a)))
+            .filter(|(k, _)| {
+                k.class != Class::Snapshot
+                    || !cuts
+                        || (self.slots.iter().any(|s| s.actor.committed_snapshot() == Some(k.a))
+                            && self.store.get(&crate::store::Key::tomb(k.a)).is_none()
+                            && self.store.get(&crate::store::Key::inc_tomb(k.a)).is_none())
+            })
             .fold(0, |acc, (_, o)| acc | o.body.names())
     }
 

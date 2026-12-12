@@ -35,6 +35,17 @@ pub enum Class {
     Marker,
     /// `snapshots/{name}`
     Snapshot,
+    // --- layout v5.1 (`v51.rs`) ---
+    /// `h/{h}/{vol}`: a volume's head register.
+    Head,
+    /// `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`
+    Pack,
+    /// `s/{h}/{vol}/{inc}/{seq}.tomb`
+    Tomb,
+    /// `s/{h}/{vol}/{inc}.purged`
+    IncTomb,
+    /// `gc.pass/{collector}/{boot}/{pass}`
+    Rec,
 }
 
 /// A key: its class, then the fields its name carries, so byte order is `(class, a, b, c)`.
@@ -88,6 +99,22 @@ impl Key {
     pub const fn def(vol: u8) -> Key {
         Key { class: Class::Def, a: vol, b: 0, c: 0 }
     }
+    pub const fn head(vol: u8) -> Key {
+        Key { class: Class::Head, a: vol, b: 0, c: 0 }
+    }
+    pub const fn pack(pack: u8) -> Key {
+        Key { class: Class::Pack, a: pack, b: 0, c: 0 }
+    }
+    pub const fn tomb(snap: u8) -> Key {
+        Key { class: Class::Tomb, a: snap, b: 0, c: 0 }
+    }
+    pub const fn inc_tomb(vol: u8) -> Key {
+        Key { class: Class::IncTomb, a: vol, b: 0, c: 0 }
+    }
+    /// A pass record: collector `a`, boot `b`, pass `c`.
+    pub const fn rec(collector: u8, boot: u8, pass: u8) -> Key {
+        Key { class: Class::Rec, a: collector, b: boot, c: pass }
+    }
 }
 
 /// A LIST prefix: a class, and optionally the pack or name that follows it (`chunks/{pack}.pack.`).
@@ -95,7 +122,7 @@ impl Key {
 pub struct Prefix {
     pub class: Class,
     pub a: Option<u8>,
-    /// The whole of `chunks/`: packs, claims and markers.
+    /// The whole family: `chunks/` (packs, claims and markers) for `Chunk`, `s/` (snapshots, tombs and incarnation tombs) for `Snapshot`.
     pub wide: bool,
 }
 
@@ -110,8 +137,19 @@ impl Prefix {
     pub const fn chunks() -> Prefix {
         Prefix { class: Class::Chunk, a: None, wide: true }
     }
+    /// `s/`: snapshots, their tombs and the incarnation tombs, one LIST.
+    pub const fn snaps() -> Prefix {
+        Prefix { class: Class::Snapshot, a: None, wide: true }
+    }
     fn covers(&self, k: &Key) -> bool {
-        let in_class = if self.wide { matches!(k.class, Class::Chunk | Class::Claim | Class::Marker) } else { k.class == self.class };
+        let in_class = if self.wide {
+            match self.class {
+                Class::Snapshot => matches!(k.class, Class::Snapshot | Class::Tomb | Class::IncTomb),
+                _ => matches!(k.class, Class::Chunk | Class::Claim | Class::Marker),
+            }
+        } else {
+            k.class == self.class
+        };
         in_class && self.a.is_none_or(|a| a == k.a)
     }
 }
@@ -126,13 +164,21 @@ pub enum Body {
     /// A volume manifest: the packs it names and the fence generation of its holder.
     Manifest { packs: PackSet, fence: u8 },
     Snapshot { packs: PackSet },
+    /// A v5.1 head: the packs it names, its incarnation, token (`PURGING` = the purge claim), published count and whether it is still Creating.
+    Head { packs: PackSet, inc: u8, tok: u8, published: u8, creating: bool },
+    Tomb,
+    IncTomb,
+    Rec,
 }
+
+/// The token of a Purging head (`u128::MAX` in the layout).
+pub const PURGING: u8 = u8::MAX;
 
 impl Body {
     /// The packs a root names (`VolumeManifest::all_pack_ids`).
     pub fn names(&self) -> PackSet {
         match self {
-            Body::Manifest { packs, .. } | Body::Snapshot { packs } => *packs,
+            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } => *packs,
             _ => 0,
         }
     }
@@ -234,7 +280,7 @@ impl Store {
     }
 
     pub fn has_pack(&self, p: u8) -> bool {
-        self.objs.contains_key(&Key::chunk(p))
+        self.objs.contains_key(&Key::chunk(p)) || self.objs.contains_key(&Key::pack(p))
     }
 
     pub fn has_marker_for(&self, p: u8) -> bool {
@@ -359,9 +405,15 @@ impl Key {
             Class::Manifest => "manifest",
             Class::Marker => "marker",
             Class::Snapshot => "snapshot",
+            Class::Head => "head",
+            Class::Pack => "p",
+            Class::Tomb => "tomb",
+            Class::IncTomb => "inc-tomb",
+            Class::Rec => "pass-record",
         };
         match self.class {
-            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def => format!("{n}/{}", self.a),
+            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb => format!("{n}/{}", self.a),
+            Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
             Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),
         }
@@ -382,6 +434,12 @@ impl Body {
             Body::Def => "def".into(),
             Body::Manifest { packs, fence } => format!("manifest{}@g{fence}", packs_short(*packs)),
             Body::Snapshot { packs } => format!("snapshot{}", packs_short(*packs)),
+            Body::Head { packs, inc, tok, published, creating } => {
+                format!("head{}@i{inc}.t{}.p{published}{}", packs_short(*packs), if *tok == PURGING { "MAX".to_string() } else { tok.to_string() }, if *creating { " creating" } else { "" })
+            }
+            Body::Tomb => "tomb".into(),
+            Body::IncTomb => "inc-tomb".into(),
+            Body::Rec => "record".into(),
         }
     }
 }
@@ -406,7 +464,7 @@ impl Op {
             Op::MpuStart { key, .. } => format!("MPU-START {}", key.short()),
             Op::MpuComplete { id } => format!("MPU-COMPLETE #{id}"),
             Op::ListPage { prefix, token } => {
-                let p = if prefix.wide { "chunks/".to_string() } else { Key { class: prefix.class, a: prefix.a.unwrap_or(0), b: 0, c: 0 }.short() };
+                let p = if prefix.wide { (if prefix.class == Class::Snapshot { "s/" } else { "chunks/" }).to_string() } else { Key { class: prefix.class, a: prefix.a.unwrap_or(0), b: 0, c: 0 }.short() };
                 let p = if prefix.a.is_some() || prefix.wide { p } else { p.split('/').next().unwrap_or("").to_string() + "/" };
                 format!("LIST {p}{}", if token.is_some() { " (next page)" } else { "" })
             }

@@ -53,6 +53,27 @@ pub enum Site {
     PurgeManifest,
     PurgeSnapshot,
     PurgeDef,
+    // layout v5.1 (`v51.rs`)
+    V51RecordPut,
+    V51List,
+    V51Get,
+    V51Delete,
+    V51WriterGet,
+    V51WriterCommit,
+    V51CutHead,
+    V51CutCommit,
+    V51CutSnapshotPut,
+    V51CutTomb,
+    V51ForkSnapshotGet,
+    V51ForkTombGet,
+    V51ForkHeadGet,
+    V51ForkChildPut,
+    V51ForkLive,
+    V51ForkRollback,
+    V51PurgeGet,
+    V51PurgeClaim,
+    V51PurgeIncTomb,
+    V51PurgeHead,
 }
 
 pub struct SiteInfo {
@@ -67,6 +88,9 @@ const GC: &str = "glidefs/src/cli/gc.rs";
 const CS: &str = "glidefs/src/block/content_store.rs";
 const RT: &str = "glidefs/src/block/router.rs";
 const GL: &str = "kernels/src/gc_liveness.rs";
+const GP: &str = "kernels/src/gc_pass.rs";
+const HK: &str = "kernels/src/head_kernel.rs";
+const CV: &str = "kernels/src/copy_verdict.rs";
 
 macro_rules! s {
     ($what:expr, $file:expr, $anchor:expr) => {
@@ -118,6 +142,26 @@ pub fn info(s: Site) -> SiteInfo {
         CutSnapshotPut => s!("cut: PUT the snapshot manifest, create-only; no collector claim is consulted", CS, "pub async fn put_snapshot("),
         PurgeManifest => s!("purge: DELETE the volume's manifest, first", RT, "cs.delete_manifest(&self.db_path, name).await"),
         PurgeSnapshot => s!("purge: DELETE a snapshot manifest at once", RT, "cs.delete_all_snapshots(&self.db_path, name).await"),
+        V51RecordPut => s!("v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`)", GP, "Next::PutCreate { key }"),
+        V51List => s!("v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`)", GP, "Next::List { prefix, continuation: None }"),
+        V51Get => s!("v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`)", GP, "Next::Get { key }"),
+        V51Delete => s!("v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE)", GP, "Next::Delete { kind: DelKind::Pack, keys }"),
+        V51WriterGet => s!("v5.1 writer: GET the head it commits over (Owned head)", HK, "pub fn step_owned"),
+        V51WriterCommit => s!("v5.1 writer: the head CAS that drops packs (published + 1)", HK, "pub fn step_owned"),
+        V51CutHead => s!("v5.1 cut: GET the head (W-cut's predecessor, then the recheck read)", CV, "pub fn cut_recheck"),
+        V51CutCommit => s!("v5.1 cut: W-cut, an empty commit with its own `published`", HK, "pub fn step_owned"),
+        V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs", CV, "pub struct CutCommit"),
+        V51CutTomb => s!("v5.1 cut: a refused recheck tombs the snapshot", CV, "pub fn cut_recheck"),
+        V51ForkSnapshotGet => s!("v5.1 fork: the source snapshot, first read and recheck (version compared)", CV, "pub fn sameness"),
+        V51ForkTombGet => s!("v5.1 fork: the source snapshot's tomb, first read and recheck", CV, "pub struct SourceRead"),
+        V51ForkHeadGet => s!("v5.1 fork: the source volume's head, then its incarnation tomb when absent", CV, "pub enum Head"),
+        V51ForkChildPut => s!("v5.1 fork: PUT the child head, Creating, create-only, naming the snapshot's packs", CV, "pub fn copy_verdict"),
+        V51ForkLive => s!("v5.1 fork: W-live, the child head CAS to Live after a passed recheck", CV, "pub fn copy_verdict"),
+        V51ForkRollback => s!("v5.1 fork: delete the child head it PUT after a refused recheck", CV, "pub fn copy_verdict"),
+        V51PurgeGet => s!("v5.1 purge: GET the head", HK, "pub fn step_fresh"),
+        V51PurgeClaim => s!("v5.1 purge: the claim, a head CAS to Purging (token MAX)", HK, "pub fn step_fresh"),
+        V51PurgeIncTomb => s!("v5.1 purge: the incarnation tomb, create-only, before the head goes", GP, "Fam::IncTomb"),
+        V51PurgeHead => s!("v5.1 purge: DELETE the head if it is still the claim", HK, "pub fn step_fresh"),
         PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
     }
 }
@@ -136,7 +180,9 @@ pub const ALL: &[Site] = &{
         GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
         WrMultipartComplete, WrClaimsList, WrUploadVerdict, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm, WrFenced,
         WrJobDone, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, PurgeManifest,
-        PurgeSnapshot, PurgeDef,
+        PurgeSnapshot, PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51CutHead, V51CutCommit,
+        V51CutSnapshotPut, V51CutTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
+        V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead,
     ]
 };
 

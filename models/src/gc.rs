@@ -17,9 +17,10 @@ use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Class, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store};
+use glidefs_kernels::copy_verdict::{self as cv, Head as CvHead, Phase as CvPhase, SObs, Sameness, SourceRead, Verdict as CvVerdict, Via};
 use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
 use glidefs_kernels::gc_liveness::{
-    self as gcl, Def, FinalAction, ForkVerdict, GcAction, Kind, Root, Slot as ClaimSlot, UploadVerdict,
+    self as gcl, Def, FinalAction, GcAction, Kind, Root, Slot as ClaimSlot, UploadVerdict,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -302,9 +303,12 @@ impl Forker {
                     Reply::Got { etag, .. } => (true, *etag == self.read),
                     _ => (false, false),
                 };
-                match gcl::fork_verdict(found, same) {
-                    ForkVerdict::Commit => Forker { ok: true, ..self.done() },
-                    ForkVerdict::Rollback => self.at(Fpc::Rollback { etag: self.put }),
+                // Today's recheck compares the source's version only (`copy_verdict` with no tomb and a live source head).
+                let s = if found { SObs::Present { sameness: if same { Sameness::Same } else { Sameness::Differs } } } else { SObs::Absent };
+                let read = SourceRead { s_inc: 0, s, tomb: false, head: CvHead::Present { inc: 0, purging: false } };
+                match cv::copy_verdict(Via::Snapshot, CvPhase::Recheck, read) {
+                    CvVerdict::Commit => Forker { ok: true, ..self.done() },
+                    CvVerdict::Refuse(_) => self.at(Fpc::Rollback { etag: self.put }),
                 }
             }
             (Fpc::Rollback { .. }, _) => self.done(),

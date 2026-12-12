@@ -1,0 +1,760 @@
+//! The layout v5.1 world (`DESIGN-v5.1.txt` s1-s9): heads `h/`, packs `p/`, snapshots, tombs and incarnation tombs under `s/`, pass records, and the
+//! processes that race the collector. The collector is `glidefs_kernels::gc_pass::Gc`: this file only turns a store reply into an `Obs` and a
+//! `Next` into one store call; it holds no set and decides nothing. Fork and cut decide with `copy_verdict`.
+//!
+//! The model's keys are small integers; [`real`] and [`model`] map them to the layout's key text (`key_grammar::build` and `parse`), which is
+//! what the kernel reads. Volume `v` is the byte `b'0' + v` with incarnation `v` (one incarnation per volume), snapshot `n` is the first cut
+//! of volume `n`, pack `p` is slot `p + 1` of volume 1's token 1.
+//!
+//! Abstractions (each over-approximates the production schedules, never under):
+//! * a bulk DELETE of up to 1000 keys is one DELETE per key, in the kernel's order, each its own step (`Op::Delete`);
+//! * a process reads and writes through single-key calls and one LIST page per step, as in `gc.rs`;
+//! * a writer drops packs through a head CAS (`published + 1`); the Add path (`may_name`, `head_kernel`) is not modelled here.
+use crate::correspondence::Site;
+use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
+use crate::recorder::Note;
+use crate::store::{Body, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store, PURGING};
+use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via};
+use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
+use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
+
+pub const P: &[u8] = b"db/exports/pool";
+pub const D: &[u8] = b"db";
+const COLLECTOR: &[u8] = b"coll1";
+
+fn vol_name(v: u8) -> [u8; 1] {
+    [b'0' + v]
+}
+
+fn bit(p: u8) -> PackSet {
+    1 << p
+}
+
+fn packs_of(p: PackSet) -> Vec<u8> {
+    (0..16u8).filter(|i| p >> i & 1 == 1).collect()
+}
+
+/// The text of a model key.
+pub fn real(k: &Key) -> Vec<u8> {
+    use crate::store::Class::*;
+    let vol_of = |v: u8| vol_name(v);
+    let a = |fam, h: u8, vol: &[u8], inc: u128, tok: u128, seq: u64, cid: u64, x: &[u8]| {
+        build(P, D, &KeyArgs { fam, h: u16::from(h), vol, inc, tok, seq, cid, x })
+    };
+    match k.class {
+        Head => a(Fam::Head, k.a, &vol_of(k.a), 0, 0, 0, 0, b""),
+        // Pack `p` is volume 1's, incarnation 1, token 1, slot p + 1.
+        Pack => a(Fam::Pack, 1, &vol_of(1), 1, 1, u64::from(k.a) + 1, 0, b""),
+        Snapshot => a(Fam::Snap, k.a, &vol_of(k.a), u128::from(k.a), 0, 1, 0, b""),
+        Tomb => a(Fam::Tomb, k.a, &vol_of(k.a), u128::from(k.a), 0, 1, 0, b""),
+        IncTomb => a(Fam::IncTomb, k.a, &vol_of(k.a), u128::from(k.a), 0, 0, 0, b""),
+        Rec => a(Fam::GcPass, 0, b"", u128::from(k.b), 0, u64::from(k.c), 0, COLLECTOR),
+        // `P/store.pair`.
+        Def => a(Fam::StorePair, 0, b"", 0, 0, 0, 0, b""),
+        other => panic!("{other:?} is not a v5.1 key"),
+    }
+}
+
+/// The model key of a text the kernel names.
+pub fn model(text: &[u8]) -> Option<Key> {
+    let r = parse(P, D, text);
+    let vol = |r: &glidefs_kernels::key_grammar::Parsed| text.get(r.vol.a..r.vol.b).and_then(|v| v.first()).map(|b| b - b'0');
+    Some(match r.fam {
+        Fam::Head => Key::head(vol(&r)?),
+        Fam::Pack => Key::pack(u8::try_from(r.seq).ok()?.checked_sub(1)?),
+        Fam::Snap => Key::snapshot(vol(&r)?),
+        Fam::Tomb => Key::tomb(vol(&r)?),
+        Fam::IncTomb => Key::inc_tomb(vol(&r)?),
+        Fam::GcPass => Key::rec(1, u8::try_from(r.inc).ok()?, u8::try_from(r.seq).ok()?),
+        Fam::StorePair => Key::def(0),
+        _ => return None,
+    })
+}
+
+fn prefix_of(text: &[u8]) -> Prefix {
+    let mut p = P.to_vec();
+    p.push(b'/');
+    let rest = text.strip_prefix(p.as_slice()).expect("a prefix under the pool");
+    match rest {
+        b"p/" => Prefix::class(crate::store::Class::Pack),
+        b"m/" => Prefix::class(crate::store::Class::Chunk),
+        b"h/" => Prefix::class(crate::store::Class::Head),
+        b"s/" => Prefix::snaps(),
+        b"manifests/" => Prefix::class(crate::store::Class::Manifest),
+        b"gc.pass/" => Prefix::class(crate::store::Class::Rec),
+        b"gc.pass/coll1/" => Prefix::of(crate::store::Class::Rec, 1),
+        other => panic!("the model has no prefix {}", String::from_utf8_lossy(other)),
+    }
+}
+
+fn names_of(packs: PackSet) -> Vec<Vec<u8>> {
+    packs_of(packs).into_iter().map(|p| real(&Key::pack(p))).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Collector: the kernel, driven
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Collector {
+    gc: gp::Gc,
+    boot: u128,
+    next: Option<Next>,
+    /// The store's token of the LIST in flight (the kernel's continuation is an opaque marker).
+    tok: Option<ListToken>,
+    /// A bulk delete in progress: the keys not yet sent, the one in flight, the keys that failed.
+    del: Option<(Vec<Vec<u8>>, usize, Vec<Vec<u8>>)>,
+    pub verdict: Option<String>,
+    pub deleted: Vec<Vec<u8>>,
+    pool_drained: bool,
+    /// Test-only: a second pass of the same process (restart keeps the record of the first).
+    quarantine: Vec<Vec<u8>>,
+}
+
+impl Collector {
+    pub fn new(boot: u8) -> Role {
+        Role::Collector(Collector::fresh(u128::from(boot), vec![], false))
+    }
+
+    pub fn with(boot: u8, quarantine: Vec<Key>, pool_drained: bool) -> Role {
+        Role::Collector(Collector::fresh(u128::from(boot), quarantine.iter().map(real).collect(), pool_drained))
+    }
+
+    fn fresh(boot: u128, quarantine: Vec<Vec<u8>>, pool_drained: bool) -> Collector {
+        let mut gc = gp::Gc::new(P, D, COLLECTOR, boot);
+        let next = gc.step(Obs::Start { quarantine: quarantine.clone(), pool_drained, buckets: 4 });
+        Collector { gc, boot, next: Some(next), tok: None, del: None, verdict: None, deleted: vec![], pool_drained, quarantine }
+    }
+
+    fn finish(&self, n: &Next) -> Option<String> {
+        match n {
+            Next::Done { report } => Some(format!("done {report:?}")),
+            Next::NoVerdict { reason } => Some(format!("no verdict {reason:?}")),
+            _ => None,
+        }
+    }
+
+    fn feed(&self, obs: Obs) -> Collector {
+        let mut c = self.clone();
+        let n = c.gc.step(obs);
+        c.verdict = self.finish(&n);
+        c.next = if c.verdict.is_some() { None } else { Some(n) };
+        c.tok = None;
+        c
+    }
+
+    fn moves(&self) -> Vec<Move<Collector>> {
+        if let Some((keys, i, _)) = &self.del {
+            let k = model(&keys[*i]).expect("a delete names a model key");
+            return vec![Move::call(Site::V51Delete, Op::Delete { key: k }, self.clone())];
+        }
+        let Some(n) = &self.next else { return vec![] };
+        match n {
+            Next::PutCreate { key } => {
+                let k = model(key).expect("a record key");
+                vec![Move::call(Site::V51RecordPut, Op::Put { key: k, body: Body::Rec, cond: Cond::Create }, self.clone())]
+            }
+            Next::List { prefix, continuation } => {
+                let token = if continuation.is_some() { self.tok.clone() } else { None };
+                vec![Move::call(Site::V51List, Op::ListPage { prefix: prefix_of(prefix), token }, self.clone())]
+            }
+            Next::Get { key } | Next::Head { key } => {
+                let k = model(key).expect("a key the model holds");
+                vec![Move::call(Site::V51Get, Op::Get { key: k }, self.clone())]
+            }
+            Next::Delete { keys, .. } => {
+                let mut c = self.clone();
+                c.del = Some((keys.clone(), 0, vec![]));
+                vec![Move::local(Site::V51Delete, format!("delete {} keys", keys.len()), c)]
+            }
+            Next::Done { .. } | Next::NoVerdict { .. } => vec![],
+        }
+    }
+
+    fn dec_of(key: &Key, body: &Body) -> Dec {
+        match body {
+            Body::Head { packs, inc, tok, published, .. } => {
+                Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs) }
+            }
+            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs) },
+            Body::Rec => Dec::Record,
+            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs) },
+            _ => {
+                let _ = key;
+                Dec::Undecodable
+            }
+        }
+    }
+
+    fn on_reply(&self, op: &Op, reply: &Reply) -> Collector {
+        if let Some((keys, i, failed)) = &self.del {
+            let mut c = self.clone();
+            c.deleted.push(keys[*i].clone());
+            return c.after_delete(keys.clone(), *i, failed.clone());
+        }
+        match (op, reply) {
+            (Op::Put { key, .. }, Reply::PutOk { .. }) => self.feed(Obs::Put { key: real(key), end: PutEnd::Applied }),
+            (Op::Put { key, .. }, _) => self.feed(Obs::Put { key: real(key), end: PutEnd::Exists }),
+            (Op::Get { key }, Reply::Got { body, .. }) => self.feed(Obs::Got { key: real(key), dec: Collector::dec_of(key, body) }),
+            (Op::Get { key }, Reply::NotFound) => self.feed(Obs::NotFound { key: real(key) }),
+            (Op::ListPage { .. }, Reply::Listed { keys, next }) => {
+                let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("a LIST page answers a LIST") };
+                let mut c = self.feed(Obs::Page {
+                    prefix: prefix.clone(),
+                    keys: keys.iter().map(|k| Listed { key: real(k) }).collect(),
+                    next: next.as_ref().map(|_| vec![1u8]),
+                });
+                c.tok = next.clone();
+                c
+            }
+            (op, reply) => panic!("a reply the collector does not expect: {op:?} {reply:?}"),
+        }
+    }
+
+    fn after_delete(mut self, keys: Vec<Vec<u8>>, i: usize, failed: Vec<Vec<u8>>) -> Collector {
+        if i + 1 < keys.len() {
+            self.del = Some((keys, i + 1, failed));
+            self
+        } else {
+            self.del = None;
+            self.feed(Obs::Deleted { failed })
+        }
+    }
+
+    fn on_ambiguous(&self, op: &Op) -> Collector {
+        if let Some((keys, i, failed)) = &self.del {
+            let mut failed = failed.clone();
+            failed.push(keys[*i].clone());
+            return self.clone().after_delete(keys.clone(), *i, failed);
+        }
+        match op {
+            Op::Put { key, .. } => self.feed(Obs::Put { key: real(key), end: PutEnd::Ambiguous }),
+            Op::Get { key } => self.feed(Obs::GetErr { key: real(key) }),
+            Op::ListPage { .. } => {
+                let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("an ambiguous LIST") };
+                self.feed(Obs::ListErr { prefix: prefix.clone() })
+            }
+            other => panic!("an ambiguous {other:?}"),
+        }
+    }
+
+    fn restart(&self) -> Collector {
+        Collector::fresh(self.boot + 1, self.quarantine.clone(), self.pool_drained)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Writer: a commit that drops packs
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Wpc {
+    Get,
+    Put { etag: u32, body: Body },
+    Done,
+}
+
+/// The guest overwrote the blocks of `drop` and flushed: a commit of `vol`'s head that no longer names them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Writer {
+    after: Option<usize>,
+    vol: u8,
+    drop: PackSet,
+    pc: Wpc,
+}
+
+impl Writer {
+    pub fn new(vol: u8, drop: PackSet) -> Role {
+        Role::Writer(Writer { after: None, vol, drop, pc: Wpc::Get })
+    }
+    fn moves(&self) -> Vec<Move<Writer>> {
+        match &self.pc {
+            Wpc::Get => vec![Move::call(Site::V51WriterGet, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Wpc::Put { etag, body } => {
+                vec![Move::call(Site::V51WriterCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())]
+            }
+            Wpc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Writer> {
+        let done = |note| Reacted { to: Writer { pc: Wpc::Done, ..self.clone() }, note };
+        match (&self.pc, reply) {
+            (Wpc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
+                if *tok == PURGING || *creating {
+                    return done(None);
+                }
+                let target = packs & !self.drop;
+                if target == *packs {
+                    return done(None);
+                }
+                let body = Body::Head { packs: target, inc: *inc, tok: *tok, published: published + 1, creating: false };
+                Reacted::from(Writer { pc: Wpc::Put { etag: *etag, body }, ..self.clone() })
+            }
+            (Wpc::Get, _) => done(None),
+            (Wpc::Put { .. }, Reply::PutOk { .. }) => done(Some(Note::Dropped { vol: self.vol, packs: self.drop })),
+            // Refused: the head moved; read it again.
+            (Wpc::Put { .. }, _) => Reacted::from(Writer { pc: Wpc::Get, ..self.clone() }),
+            (Wpc::Done, _) => Reacted::from(self.clone()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Cutter: W-cut, the snapshot PUT, the recheck (`copy_verdict::cut_recheck`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Cpc {
+    Get,
+    Cut { etag: u32, body: Body },
+    Put,
+    Recheck,
+    Tomb,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Cutter {
+    after: Option<usize>,
+    vol: u8,
+    pc: Cpc,
+    /// What the cut commit published: `(inc, published, packs)`.
+    commit: Option<(u8, u8, PackSet)>,
+    ok: bool,
+}
+
+impl Cutter {
+    pub fn new(vol: u8) -> Role {
+        Role::Cutter(Cutter { after: None, vol, pc: Cpc::Get, commit: None, ok: false })
+    }
+    fn at(&self, pc: Cpc) -> Cutter {
+        Cutter { pc, ..self.clone() }
+    }
+    fn moves(&self) -> Vec<Move<Cutter>> {
+        match &self.pc {
+            Cpc::Get | Cpc::Recheck => vec![Move::call(Site::V51CutHead, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Cpc::Cut { etag, body } => vec![Move::call(Site::V51CutCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())],
+            Cpc::Put => {
+                let packs = self.commit.map_or(0, |c| c.2);
+                vec![Move::call(Site::V51CutSnapshotPut, Op::Put { key: Key::snapshot(self.vol), body: Body::Snapshot { packs }, cond: Cond::Create }, self.clone())]
+            }
+            Cpc::Tomb => vec![Move::call(Site::V51CutTomb, Op::Put { key: Key::tomb(self.vol), body: Body::Tomb, cond: Cond::Create }, self.clone())],
+            Cpc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Cutter {
+        match (&self.pc, reply) {
+            (Cpc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
+                if *tok == PURGING || *creating {
+                    return self.at(Cpc::Done);
+                }
+                // W-cut: an empty commit when nothing is dirty, so every cut has its own `published` (s7.1).
+                let body = Body::Head { packs: *packs, inc: *inc, tok: *tok, published: published + 1, creating: false };
+                Cutter { commit: Some((*inc, published + 1, *packs)), pc: Cpc::Cut { etag: *etag, body }, ..self.clone() }
+            }
+            (Cpc::Get, _) => self.at(Cpc::Done),
+            (Cpc::Cut { .. }, Reply::PutOk { .. }) => self.at(Cpc::Put),
+            (Cpc::Cut { .. }, _) => self.at(Cpc::Done),
+            (Cpc::Put, Reply::PutOk { .. }) => self.at(Cpc::Recheck),
+            (Cpc::Put, _) => self.at(Cpc::Done),
+            (Cpc::Recheck, r) => {
+                let (inc0, published0, packs0) = self.commit.expect("a cut commit");
+                let head = match r {
+                    Reply::Got { body: Body::Head { packs, inc, tok, published, .. }, .. } => CutHead::Present {
+                        inc: u128::from(*inc),
+                        purging: *tok == PURGING,
+                        published: u64::from(*published),
+                        man: u128::from(*packs),
+                        ver: 0,
+                    },
+                    _ => CutHead::Absent,
+                };
+                let commit = CutCommit { inc: u128::from(inc0), published: u64::from(published0), man: u128::from(packs0), ver: 0 };
+                match cv::cut_recheck(commit, head) {
+                    Verdict::Commit => Cutter { ok: true, ..self.at(Cpc::Done) },
+                    Verdict::Refuse(_) => self.at(Cpc::Tomb),
+                }
+            }
+            (Cpc::Tomb, _) => self.at(Cpc::Done),
+            (Cpc::Done, _) => self.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Forker: a child from a snapshot (s6, `copy_verdict`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Rd {
+    Snap,
+    Tomb,
+    Head,
+    IncTomb,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Fpc {
+    Read(Phase, Rd),
+    Put,
+    Live { etag: u32 },
+    Rollback { etag: u32 },
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Forker {
+    after: Option<usize>,
+    /// The snapshot (and its volume) forked from, and the child volume.
+    snap: u8,
+    child: u8,
+    pc: Fpc,
+    ok: bool,
+    first_etag: Option<u32>,
+    packs: PackSet,
+    /// This read of the source, as the replies built it.
+    s: SObs,
+    tomb: bool,
+    put_etag: Option<u32>,
+}
+
+impl Forker {
+    pub fn new(snap: u8, child: u8) -> Role {
+        Role::Forker(Forker {
+            after: None,
+            snap,
+            child,
+            pc: Fpc::Read(Phase::First, Rd::Snap),
+            ok: false,
+            first_etag: None,
+            packs: 0,
+            s: SObs::Absent,
+            tomb: false,
+            put_etag: None,
+        })
+    }
+    fn at(&self, pc: Fpc) -> Forker {
+        Forker { pc, ..self.clone() }
+    }
+    fn child_head(&self, creating: bool) -> Body {
+        Body::Head { packs: self.packs, inc: self.child, tok: 1, published: 1, creating }
+    }
+    fn moves(&self) -> Vec<Move<Forker>> {
+        let s = self.clone();
+        match &self.pc {
+            Fpc::Read(_, Rd::Snap) => vec![Move::call(Site::V51ForkSnapshotGet, Op::Get { key: Key::snapshot(self.snap) }, s)],
+            Fpc::Read(_, Rd::Tomb) => vec![Move::call(Site::V51ForkTombGet, Op::Get { key: Key::tomb(self.snap) }, s)],
+            Fpc::Read(_, Rd::Head) => vec![Move::call(Site::V51ForkHeadGet, Op::Get { key: Key::head(self.snap) }, s)],
+            Fpc::Read(_, Rd::IncTomb) => vec![Move::call(Site::V51ForkHeadGet, Op::Get { key: Key::inc_tomb(self.snap) }, s)],
+            Fpc::Put => vec![Move::call(Site::V51ForkChildPut, Op::Put { key: Key::head(self.child), body: self.child_head(true), cond: Cond::Create }, s)],
+            Fpc::Live { etag } => vec![Move::call(Site::V51ForkLive, Op::Put { key: Key::head(self.child), body: self.child_head(false), cond: Cond::IfMatch(*etag) }, s)],
+            Fpc::Rollback { etag } => vec![Move::call(Site::V51ForkRollback, Op::DeleteIfMatch { key: Key::head(self.child), etag: *etag }, s)],
+            Fpc::Done => vec![],
+        }
+    }
+    fn verdict(&self, phase: Phase, head: CvHead) -> Verdict {
+        cv::copy_verdict(Via::Snapshot, phase, SourceRead { s_inc: u128::from(self.snap), s: self.s, tomb: self.tomb, head })
+    }
+    fn on_reply(&self, reply: &Reply) -> Forker {
+        match &self.pc {
+            Fpc::Read(ph, Rd::Snap) => {
+                let (s, packs, etag) = match reply {
+                    Reply::Got { etag, body } => {
+                        let sameness = if *ph == Phase::Recheck { cv::sameness(self.first_etag.map(|e| e.to_le_bytes()).as_ref().map(|b| b.as_slice()), Some(&etag.to_le_bytes())) } else { cv::Sameness::Same };
+                        (SObs::Present { sameness }, body.names(), Some(*etag))
+                    }
+                    _ => (SObs::Absent, 0, None),
+                };
+                let first_etag = if *ph == Phase::First { etag } else { self.first_etag };
+                Forker { s, first_etag, packs: if *ph == Phase::First { packs } else { self.packs }, pc: Fpc::Read(*ph, Rd::Tomb), ..self.clone() }
+            }
+            Fpc::Read(ph, Rd::Tomb) => Forker { tomb: matches!(reply, Reply::Got { .. }), pc: Fpc::Read(*ph, Rd::Head), ..self.clone() },
+            Fpc::Read(ph, Rd::Head) => match reply {
+                Reply::Got { body: Body::Head { inc, tok, .. }, .. } => {
+                    let head = CvHead::Present { inc: u128::from(*inc), purging: *tok == PURGING };
+                    self.decide(*ph, head)
+                }
+                // No head: the incarnation tomb says whether the volume was purged (D24).
+                _ => Forker { pc: Fpc::Read(*ph, Rd::IncTomb), ..self.clone() },
+            },
+            Fpc::Read(ph, Rd::IncTomb) => self.decide(*ph, CvHead::Absent { inc_tomb: matches!(reply, Reply::Got { .. }) }),
+            Fpc::Put => match reply {
+                Reply::PutOk { etag } => Forker { pc: Fpc::Read(Phase::Recheck, Rd::Snap), put_etag: Some(*etag), ..self.clone() },
+                _ => self.at(Fpc::Done),
+            },
+            Fpc::Live { .. } => Forker { ok: matches!(reply, Reply::PutOk { .. }), ..self.at(Fpc::Done) },
+            Fpc::Rollback { .. } => self.at(Fpc::Done),
+            Fpc::Done => self.clone(),
+        }
+    }
+    fn decide(&self, ph: Phase, head: CvHead) -> Forker {
+        match (ph, self.verdict(ph, head)) {
+            (Phase::First, Verdict::Commit) => self.at(Fpc::Put),
+            (Phase::First, Verdict::Refuse(_)) => self.at(Fpc::Done),
+            (Phase::Recheck, Verdict::Commit) => self.at(Fpc::Live { etag: self.put_etag.expect("a child head") }),
+            (Phase::Recheck, Verdict::Refuse(_)) => self.at(Fpc::Rollback { etag: self.put_etag.expect("a child head") }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Purger: the slow purge (s8): claim, incarnation tomb, then the head
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Ppc {
+    Get,
+    Claim { etag: u32, body: Body },
+    Tomb { etag: u32 },
+    Delete { etag: u32 },
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Purger {
+    after: Option<usize>,
+    vol: u8,
+    pc: Ppc,
+}
+
+impl Purger {
+    pub fn new(vol: u8) -> Role {
+        Role::Purger(Purger { after: None, vol, pc: Ppc::Get })
+    }
+    fn moves(&self) -> Vec<Move<Purger>> {
+        let s = self.clone();
+        match &self.pc {
+            Ppc::Get => vec![Move::call(Site::V51PurgeGet, Op::Get { key: Key::head(self.vol) }, s)],
+            Ppc::Claim { etag, body } => vec![Move::call(Site::V51PurgeClaim, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, s)],
+            Ppc::Tomb { .. } => vec![Move::call(Site::V51PurgeIncTomb, Op::Put { key: Key::inc_tomb(self.vol), body: Body::IncTomb, cond: Cond::Create }, s)],
+            Ppc::Delete { etag } => vec![Move::call(Site::V51PurgeHead, Op::DeleteIfMatch { key: Key::head(self.vol), etag: *etag }, s)],
+            Ppc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Purger> {
+        let at = |pc| Purger { pc, ..self.clone() };
+        match (&self.pc, reply) {
+            (Ppc::Get, Reply::Got { etag, body: Body::Head { packs, inc, published, .. } }) => {
+                let body = Body::Head { packs: *packs, inc: *inc, tok: PURGING, published: *published, creating: false };
+                Reacted::from(at(Ppc::Claim { etag: *etag, body }))
+            }
+            (Ppc::Get, _) => Reacted::from(at(Ppc::Done)),
+            (Ppc::Claim { .. }, Reply::PutOk { etag }) => Reacted::from(at(Ppc::Tomb { etag: *etag })),
+            // The head moved under the claim: read it again.
+            (Ppc::Claim { .. }, _) => Reacted::from(at(Ppc::Get)),
+            // The tomb is create-only: "already there" is the same purge, retried.
+            (Ppc::Tomb { etag }, _) => Reacted::from(at(Ppc::Delete { etag: *etag })),
+            (Ppc::Delete { .. }, _) => Reacted { to: at(Ppc::Done), note: Some(Note::Purged { vol: self.vol }) },
+            (Ppc::Done, _) => Reacted::from(self.clone()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The actor type of the v5.1 world
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    Collector(Collector),
+    Writer(Writer),
+    Cutter(Cutter),
+    Forker(Forker),
+    Purger(Purger),
+}
+
+fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
+    ms.into_iter()
+        .map(|m| match m {
+            Move::Local { to, site, text } => Move::Local { to: f(to), site, text },
+            Move::Call { op, to, site } => Move::Call { op, to: f(to), site },
+        })
+        .collect()
+}
+
+impl Role {
+    /// This actor starts only once the actor in `slot` has committed.
+    pub fn after(mut self, slot: usize) -> Role {
+        match &mut self {
+            Role::Writer(a) => a.after = Some(slot),
+            Role::Cutter(a) => a.after = Some(slot),
+            Role::Forker(a) => a.after = Some(slot),
+            Role::Purger(a) => a.after = Some(slot),
+            Role::Collector(_) => {}
+        }
+        self
+    }
+}
+
+impl Actor for Role {
+    fn moves(&self) -> Vec<Move<Role>> {
+        match self {
+            Role::Collector(a) => lift(a.moves(), Role::Collector),
+            Role::Writer(a) => lift(a.moves(), Role::Writer),
+            Role::Cutter(a) => lift(a.moves(), Role::Cutter),
+            Role::Forker(a) => lift(a.moves(), Role::Forker),
+            Role::Purger(a) => lift(a.moves(), Role::Purger),
+        }
+    }
+
+    fn on_reply(&self, op: &Op, reply: &Reply) -> Reacted<Role> {
+        match self {
+            Role::Collector(a) => Role::Collector(a.on_reply(op, reply)).into(),
+            Role::Writer(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::Writer(r.to), note: r.note }
+            }
+            Role::Cutter(a) => Role::Cutter(a.on_reply(reply)).into(),
+            Role::Forker(a) => Role::Forker(a.on_reply(reply)).into(),
+            Role::Purger(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::Purger(r.to), note: r.note }
+            }
+        }
+    }
+
+    fn on_ambiguous(&self, op: &Op) -> Role {
+        match self {
+            Role::Collector(a) => Role::Collector(a.on_ambiguous(op)),
+            // A writer, cutter or purger that loses an answer reads the head again or gives up; a fork leaves what it did (it is not
+            // committed, so nothing is owed to it).
+            Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
+            Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
+            Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
+            Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
+        }
+    }
+
+    fn restart(&self, _n: u8) -> Role {
+        match self {
+            Role::Collector(a) => Role::Collector(a.restart()),
+            Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
+            Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
+            Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
+            Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Role::Collector(_) => "collector".to_string(),
+            Role::Writer(a) => format!("writer(v{})", a.vol),
+            Role::Cutter(a) => format!("cut(v{})", a.vol),
+            Role::Forker(a) => format!("fork(s{} -> v{})", a.snap, a.child),
+            Role::Purger(a) => format!("purge(v{})", a.vol),
+        }
+    }
+
+    fn holds(&self) -> PackSet {
+        match self {
+            Role::Forker(a) => a.packs,
+            _ => 0,
+        }
+    }
+
+    fn needs(&self) -> Option<usize> {
+        match self {
+            Role::Writer(a) => a.after,
+            Role::Cutter(a) => a.after,
+            Role::Forker(a) => a.after,
+            Role::Purger(a) => a.after,
+            Role::Collector(_) => None,
+        }
+    }
+
+    fn committed(&self) -> bool {
+        matches!(self, Role::Cutter(a) if a.ok) || matches!(self, Role::Forker(a) if a.ok)
+    }
+
+    fn provisional(&self) -> Option<u8> {
+        match self {
+            Role::Forker(a) if !a.ok => Some(a.child),
+            _ => None,
+        }
+    }
+
+    fn cuts_snapshots(&self) -> bool {
+        matches!(self, Role::Cutter(_))
+    }
+
+    fn committed_snapshot(&self) -> Option<u8> {
+        match self {
+            Role::Cutter(a) if a.ok => Some(a.vol),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+pub type V51 = GcModel<Role>;
+
+/// A live volume `vol` (incarnation `vol`, token 1, published 1) whose head names `packs`, and the packs (volume 1's).
+pub fn volume(vol: u8, packs: PackSet) -> Vec<(Key, Body)> {
+    let mut v = vec![(Key::head(vol), Body::Head { packs, inc: vol, tok: 1, published: 1, creating: false })];
+    v.extend(packs_of(packs).into_iter().map(|p| (Key::pack(p), Body::Pack)));
+    v
+}
+
+pub fn scenario(store: Store, actors: Vec<Role>, bounds: Bounds) -> V51 {
+    GcModel { init: World::new(store, actors, bounds), bounds }
+}
+
+fn bounds(only_p1: bool) -> Bounds {
+    Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 }
+}
+
+/// V4-REVIEW s2's hop chain on the v5.1 layout: pack P0 is named by volume 1's head only; a snapshot of volume 1 is forked into volume 2, and
+/// both guests drop P0; then a snapshot of volume 2 is forked into volume 3 and volume 2's guest drops P0 again. No head is ever copied (head to
+/// head is forbidden: a fork reads a snapshot), so each hop is a snapshot to head hop, closed by deferred removal and the recheck.
+pub fn hop_chain(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1),                           // 1: cut V1 -> S1
+        Forker::new(1, 2).after(1),               // 2: fork S1 -> V2
+        Writer::new(1, bit(0)),                   // 3: V1's guest drops P0
+        Cutter::new(2).after(2),                  // 4: cut V2 -> S2
+        Forker::new(2, 3).after(4),               // 5: fork S2 -> V3
+        Writer::new(2, bit(0)).after(2),          // 6: V2's guest drops P0
+    ];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// The same disk evacuated through a snapshot (instd's path), twice: cut S from V, fork S into C, purge V; then the same from C into D.
+pub fn evacuation_chain(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1),                  // 1: cut V -> S1
+        Forker::new(1, 2).after(1),      // 2: fork S1 -> C
+        Purger::new(1).after(2),         // 3: purge V (head Purging, incarnation tomb, head gone)
+        Cutter::new(2).after(2),         // 4: cut C -> S2
+        Forker::new(2, 3).after(4),      // 5: fork S2 -> D
+        Purger::new(2).after(5),         // 6: purge C
+    ];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// One evacuation.
+pub fn evacuation(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Cutter::new(1), Forker::new(1, 2).after(1), Purger::new(1).after(2)];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// A cut whose PUT is still in flight when the volume's guest drops the pack (V4-REVIEW CE-C): the recheck refuses it and the cutter tombs it.
+pub fn cut_in_flight(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Cutter::new(1), Writer::new(1, bit(0))];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// A writer that drops the pack and a fork of a snapshot cut before: no chain.
+pub fn control_no_chain() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Writer::new(1, bit(0)), Cutter::new(1), Forker::new(1, 2).after(2)];
+    scenario(store, actors, bounds(false))
+}

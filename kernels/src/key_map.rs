@@ -60,11 +60,13 @@ pub fn hash(key: &[u8]) -> (h: u64)
     h
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Entry<V> {
     pub k: Vec<u8>,
     pub v: V,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyMap<V> {
     pub b: Vec<Vec<Entry<V>>>,
 }
