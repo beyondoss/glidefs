@@ -168,6 +168,7 @@ mut_gc_unparsed_manifest_reclaims = []
 mut_gc_index_failure_uncounted = []
 # The total-wipe guard (`gc_pass::total_wipe`) is dropped: a pool with packs and an empty head register is judged and its packs deleted.
 mut_gc_total_wipe_unguarded = []
+mut_pass_skips_total_wipe = ["glidefs-kernels/mut_pass_skips_total_wipe"]
 mut_delete_ignores_snapshots = ["glidefs-kernels/mut_delete_ignores_snapshots"]
 mut_index_skips_listed = ["glidefs-kernels/mut_index_skips_listed"]
 mut_index_off_by_one = ["glidefs-kernels/mut_index_off_by_one"]

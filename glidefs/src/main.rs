@@ -181,8 +181,9 @@ async fn async_main() -> Result<()> {
             max_deletes,
             state_file,
             abandon_bless,
+            pool_drained,
         } => {
-            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless)
+            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless, pool_drained)
                 .await?;
         }
     }
