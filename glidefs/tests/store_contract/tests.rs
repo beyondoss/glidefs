@@ -135,6 +135,42 @@ mod probe_tests {
         assert_eq!(m.list("").await.unwrap(), vec!["dir/other-run/probe".to_string()], "a probe removed a key it did not create, or left its own");
     }
 
+    /// A probe whose key already stands (a 64-bit id collision with another node's live probe) is refused at its create and leaves that key
+    /// alone: it removes only what its own create wrote. The store plants the other node's key at the probe's key just before the create.
+    #[tokio::test]
+    async fn a_probe_never_removes_a_key_it_did_not_create() {
+        struct Collides(Arc<dyn MetaStore>, std::sync::Mutex<Option<String>>);
+        #[async_trait::async_trait]
+        impl MetaStore for Collides {
+            async fn create(&self, k: &str, v: bytes::Bytes) -> glidefs::metastore::Result<glidefs::metastore::Created> {
+                *self.1.lock().unwrap() = Some(k.to_string());
+                self.0.create(k, bytes::Bytes::from_static(b"theirs")).await?;
+                self.0.create(k, v).await
+            }
+            async fn put_if(&self, k: &str, e: &str, v: bytes::Bytes) -> glidefs::metastore::Result<glidefs::metastore::Cas> {
+                self.0.put_if(k, e, v).await
+            }
+            async fn delete_if(&self, k: &str, e: &str) -> glidefs::metastore::Result<bool> {
+                self.0.delete_if(k, e).await
+            }
+            async fn get(&self, k: &str) -> glidefs::metastore::Result<Option<glidefs::metastore::Versioned>> {
+                self.0.get(k).await
+            }
+            async fn list(&self, p: &str) -> glidefs::metastore::Result<Vec<String>> {
+                self.0.list(p).await
+            }
+            fn backend(&self) -> &'static str {
+                "collides"
+            }
+        }
+        let m = meta(FaultStore::new(4, Faults::NONE, None));
+        let c = Collides(m.clone(), Default::default());
+        assert!(run_once(&c, "dir").await.is_err(), "a create answering exists must fail the probe");
+        let key = c.1.lock().unwrap().clone().expect("the probe created");
+        let g = m.get(&key).await.unwrap().expect("the other probe's key was removed");
+        assert_eq!(g.value, bytes::Bytes::from_static(b"theirs"));
+    }
+
     /// A store that does not answer is waited out, and the probe then passes: seeded 503s and timeouts before and after the apply.
     #[tokio::test]
     async fn the_probe_waits_out_a_store_that_does_not_answer() {
@@ -330,7 +366,7 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 
 // ---- real S3, and any other backend, through the same entry point ----
 
-// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart, the DynamoDB adapter ----
+// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart ----
 
 fn get_absent(c: usize, call: u64, ret: u64, key: Key) -> Event {
     ev(c, call, ret, Op::Get { key }, r(Reply::NotFound))

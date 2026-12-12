@@ -86,14 +86,18 @@ fn expect(ok: bool, clause: Clause, step: &str, got: &dyn std::fmt::Debug) -> Re
 
 const STALE: &str = "glidefs-probe-stale-etag";
 
-/// The probe's checks on `key`, which must be absent, listing `dir` (the probe's own directory). On any error the key may be left standing:
-/// the caller cleans it.
-async fn checks(store: &dyn MetaStore, dir: &str, key: &str) -> Result<(), ProbeError> {
+/// The probe's checks on `key`, which must be absent, listing `dir` (the probe's own directory). `created` is set to the etag of this run's
+/// own create once it landed (and moved to each etag this run's `put_if` wrote), so the caller removes only what this run wrote: a key that
+/// already existed (a 64-bit id collision with another node's live probe) is never touched. On any error the key may be left standing.
+async fn checks(store: &dyn MetaStore, dir: &str, key: &str, created: &mut Option<String>) -> Result<(), ProbeError> {
     let (v1, v2) = (Bytes::from_static(b"probe-1"), Bytes::from_static(b"probe-2"));
     let at = |g: &Option<super::Versioned>| g.as_ref().map(|v| (v.value.clone(), v.etag.clone()));
 
     // C1: a create on an absent key lands, a second is refused and changes nothing
     let r = store.create(key, v1.clone()).await?;
+    if let Created::Created(e) = &r {
+        *created = Some(e.clone());
+    }
     let Created::Created(e1) = r else {
         // the probe's key is its own (unique per node and run), so nothing of ours removes it: wait and probe again
         if r == Created::DeletedConcurrently {
@@ -121,6 +125,7 @@ async fn checks(store: &dyn MetaStore, dir: &str, key: &str) -> Result<(), Probe
     // C2: the current etag lands, with a new etag (C5)
     let r = store.put_if(key, &e1, v2.clone()).await?;
     let Cas::Put(e2) = r else { return expect(false, Clause::IfMatch, "put_if at the current etag", &r) };
+    *created = Some(e2.clone());
     expect(e2 != e1, Clause::StrongRead, "put_if returned the etag it replaced", &e2)?;
     // C3: the replaced etag no longer matches
     let r = store.put_if(key, &e1, Bytes::from_static(b"probe-x")).await?;
@@ -150,26 +155,26 @@ async fn checks(store: &dyn MetaStore, dir: &str, key: &str) -> Result<(), Probe
     Ok(())
 }
 
-/// Remove what `key` holds, counted (never swallowed) when that fails.
-async fn remove(store: &dyn MetaStore, key: &str) {
-    let outcome = match store.get(key).await {
-        Ok(Some(v)) => store.delete_if(key, &v.etag).await.map(|_| ()),
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = outcome {
+/// Remove the version `etag` names at `key`, counted (never swallowed) when that fails. Conditional on the etag this run's own create
+/// returned, so it can only remove what this run wrote.
+async fn remove(store: &dyn MetaStore, key: &str, etag: &str) {
+    if let Err(e) = store.delete_if(key, etag).await {
         crate::failloud::record(crate::failloud::Leak::ProbeObject, key, &e);
     }
 }
 
 /// One probe: a fresh run directory `{dir}/{run}` unique to this node and this run (a random 64-bit id), [`checks`] on one key in it, and
-/// removal of that key only. Two nodes probing one store at once never see each other's keys, so neither trips the other's list or delete
+/// removal of that key only, at the etag this run wrote (never a key that already stood). Two nodes probing one store at once never see each other's keys, so neither trips the other's list or delete
 /// checks. A probe key a crashed run left stays (one small object under `dir`); no run deletes a key it did not create.
 pub async fn run_once(store: &dyn MetaStore, dir: &str) -> Result<(), ProbeError> {
     let run = format!("{dir}/{:016x}", rand::random::<u64>());
     let key = format!("{run}/probe");
-    let outcome = checks(store, &run, &key).await;
-    remove(store, &key).await;
+    let mut created = None;
+    let outcome = checks(store, &run, &key, &mut created).await;
+    // only what this run's create wrote (its latest etag): a refused create leaves `created` empty and the key alone
+    if let Some(etag) = created {
+        remove(store, &key, &etag).await;
+    }
     outcome
 }
 
