@@ -6,9 +6,10 @@ on:
   pull_request:
     branches: ["main"]
 
-# A new push to a PR cancels that PR's older run; main and tags always run to the end.
+# A new push to a PR cancels that PR's older run. A push to main or a tag runs to the end: its group is its own commit, because one group
+# holds one running and one pending run and cancels the older pending one, which is every main run but the last when we merge often.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -34,6 +35,8 @@ jobs:
         run: cargo clippy -p ext4 -p oci-registry -p oci-distribution --tests
       - name: Clippy (glidefs)
         run: cargo clippy -p glidefs --features test-utils --tests --benches
+      - name: Clippy (glidefs-kernels, warnings denied)
+        run: cargo clippy -p glidefs-kernels --all-targets -- -D warnings
 
   build:
     name: Build and Test

@@ -43,6 +43,14 @@ pub static RESERVATION_RELEASES: AtomicU64 = AtomicU64::new(0);
 /// Reservations dropped without a settle: a register whose future was cancelled. The next operation on the table releases the name.
 pub static RESERVATIONS_ABANDONED: AtomicU64 = AtomicU64::new(0);
 
+/// Adds that hit their deadline (`ublk_reserve_kernel::deadline_step`): a register or a device-map write that did not end in time. Every one is also a visible
+/// error to the creator, and the name has left `Pending` (the placed kernel device was deleted, the reservation settled).
+pub static ADD_DEADLINES_EXPIRED: AtomicU64 = AtomicU64::new(0);
+
+/// Registers that returned after their caller gave up on them and were cleaned up (a built device torn down, the name released): `Late::TearDownRelease`
+/// or `Late::Release`. Each one follows an `ADD_DEADLINES_EXPIRED`.
+pub static LATE_REGISTER_CLEANUPS: AtomicU64 = AtomicU64::new(0);
+
 /// Default number of I/O queues per device.
 const DEFAULT_NR_QUEUES: u16 = 1;
 

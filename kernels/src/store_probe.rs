@@ -253,6 +253,8 @@ pub open spec fn after_rejection_spec(s: ProbeState, k: Scratch) -> Reply {
     }
 }
 
+#[allow(clippy::if_same_then_else)] // verus! exec code: branches kept separate to mirror the spec
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 pub fn after_rejection(s: ProbeState, k: Scratch) -> (r: Reply)
     ensures
         r == after_rejection_spec(s, k),

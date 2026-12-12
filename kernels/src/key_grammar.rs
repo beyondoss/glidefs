@@ -18,7 +18,8 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red; each is also red in `kernels/tests/key_grammar.rs`):
 //! `mut_purge_gate_admits_packs`, `mut_purge_deletes_snapshot_object` (the gate), `mut_classify_ignores_suffix` (`.tomb` reads as a snapshot),
-//! `mut_nonce_dropped_from_key` (two incarnations' keys read alike), `mut_inc_tomb_parses_as_snapshot`.
+//! `mut_nonce_dropped_from_key` (two incarnations' keys read alike), `mut_inc_tomb_parses_as_snapshot`, `mut_purge_refuses_manifest` (the gate refuses a
+//! manifest, which today's purge deletes).
 
 use vstd::prelude::*;
 
@@ -1304,6 +1305,7 @@ pub proof fn lemma_dec_push(s: Seq<u8>, c: u8, r: int)
 }
 
 /// Reads `s[a..b]` as digits of radix `r` (`b - a` digits, the value fits a `u128`).
+#[allow(clippy::manual_range_contains)] // verus! exec code: Verus does not reason about Range::contains
 pub fn read_digits(s: &[u8], a: usize, b: usize, r: u8) -> (out: (bool, u128))
     requires
         a <= b <= s.len(),
@@ -1767,6 +1769,7 @@ fn inc_tomb_family() -> (f: Fam)
 
 /// The key a split key is (`key_of_segs`).
 #[verifier::spinoff_prover]
+#[allow(clippy::collapsible_if)] // verus! exec code: Verus has no let chains
 pub fn parse_segs(s: &[u8], g: &Segs) -> (r: Parsed)
     requires
         g.ok,
@@ -1889,6 +1892,7 @@ pub fn parse_p(rel: &[u8]) -> (r: Parsed)
 
 /// The key below `D/` (`key_of_d`).
 #[verifier::spinoff_prover]
+#[allow(clippy::collapsible_if)] // verus! exec code: Verus has no let chains
 pub fn parse_d(rel: &[u8]) -> (r: Parsed)
     ensures
         parsed_ok(r, rel.len() as nat),
@@ -2005,6 +2009,7 @@ proof fn lemma_pw_step(r: int, k: nat)
 
 /// Appends `n` as exactly `w` zero-padded digits of radix `r` (`enc`).
 #[verifier::spinoff_prover]
+#[allow(clippy::assign_op_pattern)] // verus! exec code: keep the form Verus verifies
 pub fn push_enc(out: &mut Vec<u8>, n: u128, w: usize, rad: u128)
     requires
         rad == 10 || rad == 16,
@@ -2593,7 +2598,7 @@ pub fn build(p: &[u8], d: &[u8], a: &KeyArgs) -> (out: Vec<u8>)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// A purge deletes no pack, spill or snapshot object (D13): the families only GC removes.
-#[cfg(not(feature = "mut_purge_deletes_snapshot_object"))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest")))]
 pub open spec fn purge_refused(f: Fam) -> bool {
     f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Snap || f == Fam::Tomb || f == Fam::IncTomb
 }
@@ -2602,6 +2607,12 @@ pub open spec fn purge_refused(f: Fam) -> bool {
 #[cfg(feature = "mut_purge_deletes_snapshot_object")]
 pub open spec fn purge_refused(f: Fam) -> bool {
     f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk
+}
+
+/// Mutation `mut_purge_refuses_manifest`: the gate also refuses a manifest, which today's purge deletes (the liveness partner of the refusals).
+#[cfg(feature = "mut_purge_refuses_manifest")]
+pub open spec fn purge_refused(f: Fam) -> bool {
+    f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Snap || f == Fam::Tomb || f == Fam::IncTomb || f == Fam::Manifest
 }
 
 /// `/exports/`
@@ -2669,12 +2680,35 @@ pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
     true
 }
 
-#[cfg(not(feature = "mut_purge_deletes_snapshot_object"))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest", feature = "mut_purge_gate_family_set_drifts")))]
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
     match f {
         Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb => true,
+        _ => false,
+    }
+}
+
+#[cfg(feature = "mut_purge_refuses_manifest")]
+fn is_refused_fam(f: Fam) -> (r: bool)
+    ensures r == purge_refused(f),
+{
+    match f {
+        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb | Fam::Manifest => true,
+        _ => false,
+    }
+}
+
+/// Mutation `mut_purge_gate_family_set_drifts`: the gate's family match refuses a manifest while `purge_refused` (the set the theorem
+/// `thm_the_keys_a_purge_deletes_are_not_packs_or_snapshots` equates the gate with) does not.
+#[cfg(feature = "mut_purge_gate_family_set_drifts")]
+fn is_refused_fam(f: Fam) -> (r: bool)
+    ensures r == purge_refused(f),
+{
+    match f {
+        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb | Fam::Manifest => true,
         _ => false,
     }
 }
@@ -2703,7 +2737,10 @@ fn purge_allowed_impl(db: &[u8], key: &[u8]) -> (r: bool)
                 assert(key@.subrange(db@.len() as int, db@.len() as int + 9) =~= lit_exports());
             }
         }
+        #[cfg(not(feature = "mut_purge_refuses_d_keys"))]
         return true;
+        #[cfg(feature = "mut_purge_refuses_d_keys")]
+        return false;
     }
     let start = db.len() + 9;
     let i = seg_end(key, start);
@@ -2871,6 +2908,11 @@ pub open spec fn name_manifests() -> Seq<u8> {
     seq![109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8]
 }
 
+/// `bases` (the literal directory a promote's base manifest lives in: `manifests/bases/{name}`)
+pub open spec fn word_bases() -> Seq<u8> {
+    seq![98u8, 97u8, 115u8, 101u8, 115u8]
+}
+
 /// `chunks`
 pub open spec fn name_chunks() -> Seq<u8> {
     seq![99u8, 104u8, 117u8, 110u8, 107u8, 115u8]
@@ -2879,9 +2921,17 @@ pub open spec fn name_chunks() -> Seq<u8> {
 
 /// A name that is the first segment of some family's key (s1: "h", "m", "p", "s", "so", "manifests", "index", "chunks", "gc.pass",
 /// "gc.lease", "store.pair", and the `D` side's "ix").
+#[cfg(not(feature = "mut_family_name_forgets_ix"))]
 pub open spec fn family_name(s: Seq<u8>) -> bool {
     s =~= lit_h() || s =~= lit_m() || s =~= lit_p() || s =~= lit_s() || s =~= lit_so() || s =~= name_manifests() || s =~= lit_index()
         || s =~= name_chunks() || s =~= lit_gc_pass() || s =~= lit_gc_lease() || s =~= lit_store_pair() || s =~= lit_ix()
+}
+
+/// Mutation `mut_family_name_forgets_ix`: `ix` (the `D` side's index tree) is a free volume name.
+#[cfg(feature = "mut_family_name_forgets_ix")]
+pub open spec fn family_name(s: Seq<u8>) -> bool {
+    s =~= lit_h() || s =~= lit_m() || s =~= lit_p() || s =~= lit_s() || s =~= lit_so() || s =~= name_manifests() || s =~= lit_index()
+        || s =~= name_chunks() || s =~= lit_gc_pass() || s =~= lit_gc_lease() || s =~= lit_store_pair()
 }
 
 /// A volume name: `manifest_names`' rules (the character set, no sidecar or scratch shape) and no family's name.
@@ -3069,8 +3119,36 @@ pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
     false
 }
 
+/// `t` is the owner markers' directory, which `delete_all_snapshots` clears.
+#[cfg(not(feature = "mut_purge_shape_omits_owners"))]
+pub open spec fn owner_tree(t: Seq<u8>) -> bool {
+    t =~= word_snapshot_owners()
+}
+
+/// Mutation `mut_purge_shape_omits_owners`: the shape gate leaves out the owner markers' directory, so a purge refuses a key it deletes today (and no
+/// refusal changes: only `thm_the_keys_a_purge_deletes_today_are_allowed` falls).
+#[cfg(feature = "mut_purge_shape_omits_owners")]
+pub open spec fn owner_tree(t: Seq<u8>) -> bool {
+    false
+}
+
+/// `t` is the literal directory a promote's base manifest lives in (`manifests/bases/{name}`).
+#[cfg(not(feature = "mut_shape_drops_manifest_bases"))]
+pub open spec fn base_tree(t: Seq<u8>) -> bool {
+    t =~= word_bases()
+}
+
+/// Mutation `mut_shape_drops_manifest_bases`: the shape gate leaves out `manifests/bases/{name}`, so a purge refuses a refused promote's own base
+/// (no refusal changes: only `thm_the_keys_a_purge_deletes_today_are_allowed` falls).
+#[cfg(feature = "mut_shape_drops_manifest_bases")]
+pub open spec fn base_tree(t: Seq<u8>) -> bool {
+    false
+}
+
 /// The segments of a key under `{db}/` (`sg = split(key after "{db}/")`) that a purge deletes today, and no others:
 /// * `exports/{pool}/manifests/{name}` (`ContentStore::delete_manifest`),
+/// * `exports/{pool}/manifests/bases/{name}` (a refused promote's own base: `ExportRouter::settle_child` -> `ContentStore::delete_manifest`, router.rs
+///   `Act::Delete`; the literal word `bases`, then exactly one non-empty segment),
 /// * `exports/{pool}/snapshots/{name}/{seq}` and `exports/{pool}/snapshot-owners/{name}/{owner}[/{closed}]` (`delete_all_snapshots`),
 /// * `exports/{name}/export.json` (`delete_export_definition`),
 /// * `index/images/{name}.json` (`delete_own_image_entry`) and `index/snapshots/{name}@{seq}.json` (`delete_snapshot_index_entries`, the gc sweep).
@@ -3079,8 +3157,9 @@ pub open spec fn shape_segs(sg: Seq<Seq<u8>>) -> bool {
     let n = sg.len();
     (n == 3 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= word_export_json())
         || (n == 4 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && sg[3].len() > 0)
+        || (n == 5 && sg[0] =~= word_exports() && sg[1].len() > 0 && sg[2] =~= name_manifests() && base_tree(sg[3]) && sg[4].len() > 0)
         || ((n == 5 || n == 6) && sg[0] =~= word_exports() && sg[1].len() > 0
-            && (sg[2] =~= word_snapshots() || sg[2] =~= word_snapshot_owners())
+            && (sg[2] =~= word_snapshots() || owner_tree(sg[2]))
             && sg[3].len() > 0 && sg[4].len() > 0 && (n == 5 || sg[5].len() > 0))
         || (n == 3 && sg[0] =~= word_index() && sg[1] =~= word_images() && ends_json(sg[2]))
         || (n == 3 && sg[0] =~= word_index() && sg[1] =~= word_snapshots() && sg[2].len() > 0)
@@ -3155,6 +3234,34 @@ proof fn lemma_allow_manifest(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>)
     lemma_split_cons(name_manifests(), name);
     lemma_split_one(name);
     assert(split(t1) =~= seq![word_exports(), pool, name_manifests(), name]);
+}
+
+/// `exports/{pool}/manifests/bases/{name}` is allowed: it reads as a manifest (no family the gate refuses) and has the base shape.
+#[verifier::spinoff_prover]
+proof fn lemma_allow_base(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>)
+    requires no_slash(pool), pool.len() > 0, no_slash(name), name.len() > 0,
+    ensures purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + word_bases() + seq![47u8] + name)),
+{
+    lemma_words_no_slash();
+    lemma_lits();
+    let rel = lit_manifests() + word_bases() + seq![47u8] + name;
+    assert(starts_with(rel, lit_manifests())) by { assert(rel.subrange(0, 10) =~= lit_manifests()); }
+    assert(rel.len() > 10);
+    lemma_legacy_not_refused(db, pool, rel);
+    let pre = db + seq![47u8];
+    let key = pool_key(db, pool, rel);
+    let t4 = word_bases() + seq![47u8] + name;
+    let t3 = name_manifests() + seq![47u8] + t4;
+    let t2 = pool + seq![47u8] + t3;
+    let t1 = word_exports() + seq![47u8] + t2;
+    assert(key.skip(db.len() as int + 1) =~= t1);
+    assert(starts_with(key, pre)) by { assert(key.subrange(0, pre.len() as int) =~= pre); }
+    lemma_split_cons(word_exports(), t2);
+    lemma_split_cons(pool, t3);
+    lemma_split_cons(name_manifests(), t4);
+    lemma_split_cons(word_bases(), name);
+    lemma_split_one(name);
+    assert(split(t1) =~= seq![word_exports(), pool, name_manifests(), word_bases(), name]);
 }
 
 /// `exports/{name}/export.json` is allowed.
@@ -3233,6 +3340,7 @@ pub proof fn thm_the_keys_a_purge_deletes_today_are_allowed(db: Seq<u8>, pool: S
     requires no_slash(pool), pool.len() > 0, no_slash(name), name.len() > 0, listed_rest(rest),
     ensures
         purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + name)),
+        purge_allowed_spec(db, pool_key(db, pool, lit_manifests() + word_bases() + seq![47u8] + name)),
         purge_allowed_spec(db, pool_key(db, pool, word_snapshots() + seq![47u8] + name + seq![47u8] + rest)),
         purge_allowed_spec(db, pool_key(db, pool, word_snapshot_owners() + seq![47u8] + name + seq![47u8] + rest)),
         purge_allowed_spec(db, pool_key(db, name, word_export_json())),
@@ -3242,6 +3350,7 @@ pub proof fn thm_the_keys_a_purge_deletes_today_are_allowed(db: Seq<u8>, pool: S
     lemma_words_no_slash();
     thm_the_legacy_purge_keys_are_not_refused(db, pool, name, rest);
     lemma_allow_manifest(db, pool, name);
+    lemma_allow_base(db, pool, name);
     lemma_shape_tree(db, pool, name, rest, word_snapshots());
     lemma_shape_tree(db, pool, name, rest, word_snapshot_owners());
     lemma_allow_definition(db, name);
@@ -3297,6 +3406,13 @@ proof fn lemma_shape_tree(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u
     }
 }
 
+/// `is_refused` over bytes: `key` is a refused family's key (a pack, spill, chunk or snapshot object), whatever its shape.
+pub fn purge_family_refused(db: &[u8], key: &[u8]) -> (r: bool)
+    ensures r == is_refused(db@, key@),
+{
+    !purge_allowed_impl(db, key)
+}
+
 /// `shape_ok` over bytes.
 #[verifier::spinoff_prover]
 fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
@@ -3338,6 +3454,7 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     let export_json: [u8; 11] = [101u8, 120u8, 112u8, 111u8, 114u8, 116u8, 46u8, 106u8, 115u8, 111u8, 110u8];
     let manifests: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
     let json: [u8; 5] = [46u8, 106u8, 115u8, 111u8, 110u8];
+    let bases: [u8; 5] = [98u8, 97u8, 115u8, 101u8, 115u8];
     #[cfg(feature = "mut_purge_deletes_snapshot_object")]
     let s_lit: [u8; 1] = [115u8];
     proof {
@@ -3351,6 +3468,7 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
         assert(export_json@ =~= word_export_json());
         assert(manifests@ =~= name_manifests());
         assert(json@ =~= lit_json());
+        assert(bases@ =~= word_bases());
         assert(rest@ =~= key@.skip(db@.len() as int + 1));
     }
     let n = g.n;
@@ -3380,8 +3498,17 @@ fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
         w0e && g.st[1] < g.en[1] && w2m && g.st[3] < g.en[3]
     } else if n == 5 || n == 6 {
         let w2s = seg_is(rest, g.st[2], g.en[2], snapshots.as_slice());
+        #[cfg(not(feature = "mut_purge_shape_omits_owners"))]
         let w2o = seg_is(rest, g.st[2], g.en[2], owners.as_slice());
-        w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5])
+        #[cfg(feature = "mut_purge_shape_omits_owners")]
+        let w2o = false;
+        let w2m = seg_is(rest, g.st[2], g.en[2], manifests.as_slice());
+        #[cfg(not(feature = "mut_shape_drops_manifest_bases"))]
+        let w3b = seg_is(rest, g.st[3], g.en[3], bases.as_slice());
+        #[cfg(feature = "mut_shape_drops_manifest_bases")]
+        let w3b = false;
+        (w0e && g.st[1] < g.en[1] && (w2s || w2o) && g.st[3] < g.en[3] && g.st[4] < g.en[4] && (n == 5 || g.st[5] < g.en[5]))
+            || (n == 5 && w0e && g.st[1] < g.en[1] && w2m && w3b && g.st[4] < g.en[4])
     } else {
         false
     };

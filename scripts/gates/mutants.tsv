@@ -138,6 +138,7 @@ mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
+mut_family_name_forgets_ix	y	verus-only	thm_no_volume_name_collides_with_a_family is spec-only: vol_name_ok has no exec twin and no production caller
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_flush_unwritten	-	kernels	-
@@ -276,6 +277,7 @@ mut_purge_admits_foreign	y	kernels	-
 mut_purge_admits_stale	claimed	kernels	GATES-1
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_purge_gate_admits_packs	y	kernels	-
+mut_purge_gate_family_set_drifts	y	kernels	-
 mut_purge_gate_skips_image_index	claimed	kernels	GATES-1
 mut_purge_ignores_inc	y	kernels	head_kernel
 mut_purge_manifest_first	claimed	glidefs:a_purge_deletes_a_snapshots_index_entry_before_its_manifest	GATES-1
@@ -283,6 +285,9 @@ mut_purge_plan_ignores_inc	y	kernels	-
 mut_purge_prefix_refuses_all	claimed	kernels	GATES-1
 mut_purge_prefix_unchecked	claimed	kernels	GATES-1
 mut_purge_refuses_clean	claimed	kernels	GATES-1
+mut_purge_refuses_d_keys	y	kernels	-
+mut_purge_refuses_manifest	y	kernels	-
+mut_purge_shape_omits_owners	y	kernels	-
 mut_purging_reopens	y	kernels	head_kernel
 mut_pw_higher_tok_reads_dead	y	kernels	-
 mut_pw_pending_ignores_inc	y	kernels	-
@@ -296,9 +301,12 @@ mut_rebase_when_manifest_moved	y	kernels	head_kernel
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
 mut_reissue_delete_on_retry	y	kernels	-
+mut_release_before_late_register_returns	y	kernels	-
 mut_release_ignores_token	claimed	kernels	GATES-1
 mut_report_refuses_an_indexed_cut	claimed	kernels	GATES-1
 mut_report_without_index	claimed	glidefs:test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source	GATES-1
+mut_reserve_grants_a_taken_name	y	kernels	-
+mut_reserve_overcommits	y	kernels	-
 mut_resize_raises_token	y	kernels	head_kernel
 mut_restage_everything	y	kernels	-
 mut_restage_skips_syncing	y	kernels	-
@@ -322,6 +330,7 @@ mut_seed_ignores_store	-	glidefs:test_a_relocated_export_cuts_above_every_earlie
 mut_seize_admits_lower	y	kernels	head_kernel
 mut_seize_stamps_the_lower	y	kernels	-
 mut_serial_resolve	-	glidefs:s3_requests_of_a_fork_and_of_its_purge	-
+mut_shape_drops_manifest_bases	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_skip_post_claim_head	y	glidefs:a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again	-
 mut_slot_lost_abandons	y	kernels	head_kernel
@@ -350,6 +359,7 @@ mut_token_revision_dominates	y	kernels	-
 mut_tomb_before_object	y	kernels	-
 mut_ublk_forgets_failed_unregister	-	glidefs:a_ublk_device_whose_unregister_failed_is_not_reported_gone_until_the_kernel_says_so	-
 mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_head_is_not_absent	-
+mut_unknown_version_is_same	y	kernels	-
 mut_unlink_dir_sync_forgiven	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
 mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
 mut_unwind_ignores_identity	-	glidefs:an_unwind_never_purges_a_live_same_token_attach	-
@@ -367,6 +377,7 @@ mut_w3_latches_an_equal_token	-	kernels	-
 mut_w3_sync_fences_its_own_token	claimed	kernels	GATES-1
 mut_w3_sync_stamps_held_always	claimed	kernels	GATES-1
 mut_w3_zero_held_never_latches	claimed	kernels	GATES-1
+mut_wait_ignores_deadline	y	kernels	-
 mut_wait_never_gives_up	y	kernels	-
 mut_wal_header_read_error_is_v1	-	glidefs:a_wal_header_that_cannot_be_read_is_an_error_not_v1	-
 mut_worker_panic_forgiven	-	glidefs:a_worker_that_panicked_fails_the_shutdown	-
