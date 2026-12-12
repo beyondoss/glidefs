@@ -1094,6 +1094,12 @@ where
                     return Ok(error_response(StatusCode::BAD_REQUEST, &e.to_string()));
                 }
             };
+            // A fork source whose head is not yet acknowledged live must not be forked: refuse like any other request for a held name.
+            if let FromRef::Volume(src) = &from {
+                if router.is_going_live(src) {
+                    return Ok(going_live_response(src));
+                }
+            }
 
             // Run the create to completion even if the client goes away. hyper drops the handler
             // future when its connection closes, and a drop between `create_export` and
@@ -4789,6 +4795,38 @@ mod tests {
         drop(pending);
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "released: the re-PUT is answered");
+    }
+
+    /// A fork whose source is a held name (`{"from":"volume:<held>"}`) is refused: its head is `Creating`, nobody has acknowledged it.
+    #[tokio::test]
+    async fn a_fork_from_a_held_volume_is_refused_until_its_head_is_live() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+        let config = crate::config::ExportConfig {
+            name: "vol1".to_string(),
+            size_gb: 0.01,
+            s3_prefix: Some("base".to_string()),
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
+        let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(router.get_export_info("child").await.is_none(), "nothing was forked from the held head");
+        drop(pending);
+        let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
+        assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "released: the fork is answered");
     }
 
     /// The gate reads the one segment that carries a volume name: a snapshot sequence or a manifest prefix equal to a held name is not that volume.
