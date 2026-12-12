@@ -47,6 +47,8 @@ pub enum Site {
     /// `ContentStore::stream_chunk_pack`: the HEAD after the claims listing found the pack gone (a collector deleted it between our upload and
     /// the listing); the writer uploads it again, then gives up with `PackMissing`.
     PackReupload,
+    /// `ContentStore::upload_pack`'s single PUT: a create-only PUT answered `AlreadyExists` and the HEAD found the key absent (`pack_put`); then an error.
+    PackCreate,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -61,6 +63,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
         Site::PackReupload => 3,
+        Site::PackCreate => 3,
     }
 }
 
@@ -81,6 +84,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
         Site::PackReupload => 3,
+        Site::PackCreate => 3,
     }
 }
 

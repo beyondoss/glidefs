@@ -13,6 +13,7 @@ echo 'fn g() { purge_gate::f(); }' > glidefs/src/a.rs
 echo 'name: x' > .github/workflows/rust.yml
 R=scripts/gates/mutants.tsv; printf 'mut_a\ty\tkernels\t-\n' > $R
 touch scripts/gates/gate-mutants.py
+printf '# ahead of wiring\n' > kernels/AHEAD.toml
 git add -A; git commit -qm base
 g() { python3 "$here/gate-mutants.py" "$d" HEAD; }
 out=$(g) && echo "$out" | grep -q 'gate-mutants OK' || { echo "FAIL: fixture not green"; echo "$out"; exit 1; }
@@ -28,6 +29,14 @@ printf 'mut_a\ty\tkernels\t-\nmut_gone\ty\tkernels\t-\n' > $R; red "a stale row"
 printf 'mut_a\ty\t-\t-\n' > $R; red "a mutant with no Rust test and no tracker" 'NO-TRACKER mut_a'
 printf 'mut_a\ty\tkernels\t-\n' > $R; echo '      - run: for f in mut_a; do :; done' >> .github/workflows/rust.yml; red "a hand-written mutant list in CI" 'CI-HAND-LIST'
 echo 'pub mod orphan;' >> kernels/src/lib.rs; echo 'pub fn o() {}' > kernels/src/orphan.rs; red "a kernel no production code calls" 'KERNEL-UNUSED orphan'
+ent() { printf '[[ahead]]\nfn = "%s"\ntracker = "Q-1"\nwired_by = "lane-x"\nsince = "2026-12-11"\n' "$1" > kernels/AHEAD.toml; git add -A; }
+echo 'pub mod orphan;' >> kernels/src/lib.rs; echo 'pub fn o() {}' > kernels/src/orphan.rs; ent orphan
+g | grep -q 'gate-mutants OK' && echo "green ok: a listed unused kernel" || { echo "FAIL: listed unused must be green"; exit 1; }
+ent orphan::o; g | grep -q 'gate-mutants OK' && echo "green ok: a listed unused kernel fn" || { echo "FAIL: listed unused fn must be green"; exit 1; }
+echo 'fn w() { orphan::o(); }' >> glidefs/src/a.rs; red "a listed kernel that gained a production caller" 'AHEAD-WIRED orphan::o'
+echo 'pub mod orphan;' >> kernels/src/lib.rs; echo 'pub fn o() {}' > kernels/src/orphan.rs; ent ghost; red "a listed module that does not exist" 'AHEAD-MISSING ghost'
+echo 'pub mod orphan;' >> kernels/src/lib.rs; echo 'pub fn o() {}' > kernels/src/orphan.rs; ent orphan::nope; red "a listed fn that does not exist" 'AHEAD-MISSING orphan::nope'
+printf '[[ahead]]\nfn = "purge_gate"\n' > kernels/AHEAD.toml; red "an entry without tracker/wired_by/since" 'AHEAD-BAD purge_gate'
 printf 'mut_a\tclaimed\tkernels\tGAPS:C2\n' > $R; red "a tracked gap added vs base" 'TRACKED-GREW mut_a'
 git checkout -q -- .; printf 'mut_a\ty\t-\tGAPS:C2\n' > $R; git commit -qam gap
 printf 'mut_a\ty\tkernels\t-\n' > $R
