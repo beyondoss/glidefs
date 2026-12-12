@@ -60,3 +60,18 @@ majority-of-three-replicas ack. Citations in `spec.rs`.
 Review round (HOLD #237): ETags seen only by HEAD now bind to the value they name for ever (`State.bound`), so a stale-incarnation CAS and one ETag naming two versions are rejected (tests `an_etag_seen_only_by_head_cannot_name_a_later_incarnation`). DynamoDB legs: random run id, cleanup on any outcome, consistent paginated Scan (`E-ddb-scan-current`: ConsistentRead on every page), adapter mutants `DropsInc`, `EventualRead`, `StopsAtFirstPage` red in CI. The nightly S3 leg passes the runner's environment credentials as options (the production builder reads no environment).
 
 Checker, second door (review of 8101ebb): an ETag a CONDITION resolved (an If-Match PutOk, a CondDeleted(true), a landed lost write) is bound to the version it matched, like a shown one; crafted histories a, b, c are rejected (`an_etag_a_condition_resolved_names_one_version_for_ever`).
+
+## G4 live run (layout-v51, 2026-12-12)
+
+`scripts/g4-conformance/live.sh <worktree>` creates a tagged bucket, an on-demand DynamoDB table, a role and a spot runner, runs every `live_*` leg, and `down.sh` removes all of it (verified: bucket, table, role, security group, instance gone). Every leg is under `live::BUDGET` (1,200 requests).
+
+| leg | result |
+|---|---|
+| S3 Standard (`tests::live_tests::live_s3_standard_conforms`) | pass, 20 histories, 720 calls, 0 ambiguous, stale incarnation refused |
+| S3 Standard through the production `ObjectMetaStore` (`meta_tests::live_tests::live_s3_standard_conforms`) | pass, 20 histories, 720 calls |
+| startup probe on S3 Standard | pass |
+| C16 multipart create-only | pass (412 over an existing key, race refused, key intact) |
+| DynamoDB, unique version, Query LIST (`live_dynamodb_conforms`) | pass, 25 histories, 900 calls, 0 ambiguous, C13 oversized refused |
+| DynamoDB, version counter + incarnation, paginated Scan (`live_dynamodb_counter_scan_conforms`) | pass, 20 histories, 720 calls, stale incarnation refused |
+
+The DynamoDB legs run the suite's own adapter (`tests/store_contract/live.rs`); there is no production DynamoDB `MetaStore` backend on layout-v51 (`MetaStoreConfig` is S3 only, D23). When it lands its conformance leg replaces the adapter in `live_dynamodb_*`.
