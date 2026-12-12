@@ -2210,6 +2210,39 @@ pub async fn reconcile_prefix_for_test(
     max_deletes: usize,
     dry_run: bool,
 ) -> Result<GcTestReport> {
+    // The total-wipe guard refuses a pool that holds packs or snapshots and whose register lists no head: a test that arranges roots as
+    // `manifests/` objects (bases, scratches) gets one empty-manifest head, so the guard is not what it exercises (`reconcile_prefix_bare_for_test` is).
+    let holds_data = {
+        let base = content_store.base_path();
+        let mut any = false;
+        for dir in ["chunks", "snapshots"] {
+            let prefix = ObjectPath::from(format!("{base}/{dir}"));
+            any |= content_store.object_store().list(Some(&prefix)).next().await.is_some();
+        }
+        any
+    };
+    if let (true, Ok(heads)) = (holds_data, content_store.heads()) {
+        if heads.names().await.map(|n| n.is_empty()).unwrap_or(false) {
+            let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
+            heads
+                .create("anchor-head", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into())
+                .await
+                .unwrap();
+        }
+    }
+    reconcile_prefix_bare_for_test(content_store, state, grace_period, max_deletes, dry_run).await
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(dead_code)]
+/// `reconcile_prefix_for_test` with the register as it stands (the total-wipe guard sees what production sees).
+pub async fn reconcile_prefix_bare_for_test(
+    content_store: &ContentStore,
+    state: &mut GcState,
+    grace_period: Duration,
+    max_deletes: usize,
+    dry_run: bool,
+) -> Result<GcTestReport> {
     let budget = AtomicUsize::new(max_deletes);
     let (delta, stats) = reconcile_prefix(
         content_store,
@@ -2539,7 +2572,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.manifests_scanned(), 1);
+        assert_eq!(report.manifests_scanned(), 2, "the manifest and the anchor head");
         assert_eq!(report.live_packs(), 1, "only pack_a is live");
         assert_eq!(report.known_packs(), 3, "all 3 chunk packs known");
         assert_eq!(report.dead_found(), 2, "pack_b and pack_c are dead");
@@ -2568,7 +2601,13 @@ mod tests {
         }
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm.append_pack(0, PackRef::Chunk(live), None);
-        written.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
+        let made = written
+            .heads()
+            .unwrap()
+            .create("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
+            .await
+            .unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
 
         // The collector's register is a different (empty) one: it reads no head for this pool.
         let other: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
@@ -2582,7 +2621,7 @@ mod tests {
         let old_ts = Utc::now() - chrono::Duration::hours(25);
         inject_dead_pack_for_test(&mut state, 0, live, old_ts);
         inject_dead_pack_for_test(&mut state, 0, dead, old_ts);
-        let report = reconcile_prefix_for_test(&blind, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        let report = reconcile_prefix_bare_for_test(&blind, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
         assert_eq!(report.total_wipe_refused(), 1, "the pool is refused");
         assert_eq!(report.packs_deleted(), 0, "nothing is deleted");
         for pid in [live, dead] {
@@ -2590,8 +2629,8 @@ mod tests {
             assert!(s3.head(&key).await.is_ok(), "pack {pid:x} is still stored");
         }
 
-        // The right register still collects: the guard refuses only the empty one.
-        let report = reconcile_prefix_for_test(&written, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
+        // The register that holds the head still collects: the guard refuses only the empty one.
+        let report = reconcile_prefix_bare_for_test(&written, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
         assert_eq!((report.total_wipe_refused(), report.packs_deleted()), (0, 1), "the dead pack goes under the real register");
     }
 
@@ -4402,7 +4441,13 @@ mod tests {
     #[tokio::test]
     async fn test_a_lease_a_pass_took_is_left_to_expire() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        // The register is the daemon's metadata store, outside the pool's prefix (production), so the prefix holds only what the object store does.
+        let register: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("register"),
+        ));
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_metastore(Some(register));
         cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1))
             .await
             .unwrap();
@@ -4639,7 +4684,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.manifests_scanned(), 2);
+        assert_eq!(report.manifests_scanned(), 3, "two manifests and the anchor head");
         assert_eq!(report.live_packs(), 4);
         assert_eq!(report.dead_found(), 0);
         assert_eq!(report.packs_deleted(), 0);
@@ -4659,7 +4704,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report2.manifests_scanned(), 1, "only base manifest");
+        assert_eq!(report2.manifests_scanned(), 2, "only base manifest and the anchor head");
         assert_eq!(report2.live_packs(), 3, "A, B, C still live");
         assert_eq!(report2.dead_found(), 1, "only pack_d is dead");
         assert_eq!(report2.packs_deleted(), 1, "pack_d deleted");
@@ -4768,7 +4813,9 @@ mod tests {
                 .await
                 .unwrap();
             let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-            cs.put_manifest("vm", vm.serialize().unwrap(), None)
+            cs.heads()
+                .unwrap()
+                .create("vm", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
                 .await
                 .unwrap();
         }
