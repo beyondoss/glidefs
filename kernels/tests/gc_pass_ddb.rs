@@ -185,6 +185,7 @@ fn an_s3_pass_refuses_a_spill() {
             Next::List { prefix, .. } => Obs::Page { prefix: prefix.clone(), keys: vec![], next: None },
             Next::Get { key } if *key == h => Obs::Got { key: key.clone(), dec: Dec::Head { rec: HeadRec { inc: 1, tok: 1, published: 1 }, names: vec![], spill: Some(spill(1)) } },
             Next::Get { key } => Obs::NotFound { key: key.clone() },
+            Next::Delete { .. } => Obs::Deleted { failed: vec![] },
             _ => break,
         };
         n = gc.step(obs);

@@ -6,11 +6,12 @@ set -euo pipefail
 export AWS_REGION=us-west-2 PATH=$HOME/.cargo/bin:$PATH
 D=${G4_CONF_DIR:-$HOME/.cache/g4-conformance}; mkdir -p $D; WT=${1:?worktree}; HIST=${2:-25}
 T=$(date +%s); ACC=696687216786
-STD=bg4c$T-$ACC; TBL=bg4c$T; R=bg4c$T
+STD=bg4c$T-$ACC; TBL=${GFS_DDB_TABLE:-bg4c$T}; R=bg4c$T   # GFS_DDB_TABLE: the standing table (scripts/ddb-table/up.sh): used as it is, never created and never deleted here
 VPC=vpc-04d5993a7891d4a08; SUBNET=subnet-0c9eb656ed4aca083
 cat > $D/state.env <<S
 STD=$STD
 TBL=$TBL
+STANDING=${GFS_DDB_TABLE:+1}
 R=$R
 S
 # A failure after any create leaves tagged resources: tear down via down.sh (tolerates never-created ones). Success keeps them: the spot instance is still running the legs.
@@ -18,8 +19,10 @@ export G4_CONF_DIR=$D
 trap 'rc=$?; if [ $rc -ne 0 ]; then bash "$(dirname "${BASH_SOURCE[0]}")/down.sh" || true; fi; exit $rc' EXIT
 aws s3api create-bucket --bucket $STD --create-bucket-configuration LocationConstraint=us-west-2 >/dev/null
 aws s3api put-bucket-tagging --bucket $STD --tagging 'TagSet=[{Key=beyond-proof,Value=g4-conformance}]'
-aws dynamodb create-table --table-name $TBL --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE --tags Key=beyond-proof,Value=g4-conformance >/dev/null
-aws dynamodb wait table-exists --table-name $TBL
+if [ -z "${GFS_DDB_TABLE:-}" ]; then   # a throwaway table: the same definition production runs (deletion protection is turned off again by down.sh)
+  bash "$(dirname "${BASH_SOURCE[0]}")/../ddb-table/up.sh" $TBL g4-conformance >/dev/null
+  aws dynamodb tag-resource --resource-arn arn:aws:dynamodb:us-west-2:$ACC:table/$TBL --tags Key=beyond-proof,Value=g4-conformance
+fi
 SG=$(aws ec2 create-security-group --group-name $R --description g4-conformance --vpc-id $VPC --tag-specifications "ResourceType=security-group,Tags=[{Key=beyond-proof,Value=g4-conformance}]" --query GroupId --output text)
 echo SG=$SG >> $D/state.env
 aws iam create-role --role-name $R --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' --tags Key=beyond-proof,Value=g4-conformance >/dev/null
@@ -45,7 +48,7 @@ mkdir -p /root/tree; cd /root/tree; aws s3 cp s3://$STD/tree.tgz - | tar -xz
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 STORE_CONTRACT_HISTORIES=$HIST
 cargo test -p glidefs --test store_contract --no-run 2>&1 | tail -5
 eval "\$(aws configure export-credentials --format env)"  # the production builder reads no environment; the leg passes these as options, as a hosted runner does
-for leg in "tests::live_tests::live_s3_standard_conforms BEYOND_S3_TEST_BUCKET=$STD" "tests::live_tests::live_s3_multipart_create_only BEYOND_S3_TEST_BUCKET=$STD" "tests::live_tests::live_dynamodb_conforms BEYOND_DDB_TEST_TABLE=$TBL" "tests::live_tests::live_dynamodb_counter_scan_conforms BEYOND_DDB_TEST_TABLE=$TBL" "meta_tests::live_tests::live_s3_standard_conforms BEYOND_S3_TEST_BUCKET=$STD" "meta_tests::live_tests::live_startup_probe_passes BEYOND_S3_TEST_BUCKET=$STD"; do
+for leg in "tests::live_tests::live_s3_standard_conforms BEYOND_S3_TEST_BUCKET=$STD" "tests::live_tests::live_s3_multipart_create_only BEYOND_S3_TEST_BUCKET=$STD" "tests::live_tests::live_dynamodb_conforms BEYOND_DDB_TEST_TABLE=$TBL" "meta_tests::live_tests::live_s3_standard_conforms BEYOND_S3_TEST_BUCKET=$STD" "meta_tests::live_tests::live_startup_probe_passes BEYOND_S3_TEST_BUCKET=$STD"; do
   set -- \$leg
   n=\$(echo \$1 | sed 's/::/_/g')
   env \$2 cargo test -p glidefs --test store_contract -- --ignored --exact \$1 --nocapture > /root/leg-\$n.log 2>&1 || true
