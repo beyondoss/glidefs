@@ -286,13 +286,16 @@ fn an_etag_a_condition_resolved_names_one_version_for_ever() {
     // (b) a CAS at a deleted incarnation's ETag lands on the next incarnation (C15)
     let b = [create(0, 1, 0, 1), cas(0, 3, 0, 10), ev(0, 5, 6, Op::Delete { key: 0 }, r(Reply::Deleted)), create(0, 7, 0, 3), cas(0, 9, 0, 12)];
     assert!(check(&b, NO).is_err(), "a CAS at a deleted incarnation's ETag landed");
-    // (c) the same as (a) through the conditional delete, then an empty LIST. k1's create is ACKNOWLEDGED: were it ambiguous, the key
-    // could be absent and `CondDeleted(true)` on an absent key is legal (C7, an adapter mapping), so the history would be linearizable.
-    let c = [create(0, 1, 0, 1), ev(0, 3, 4, put(1, 2, Cond::Create), ok("E2")), del_if(0, 5, 0), del_if(0, 7, 1), ev(0, 9, 10, Op::List { group: None }, r(Reply::Listed(vec![])))];
+    // (c') the same through the conditional delete. Both creates are ambiguous but PROVEN landed (a later create answers AlreadyExists), and
+    // neither ETag is ever shown, so only the binding made by the first `CondDeleted(true)` refuses the second. (With an acknowledged create the
+    // history is refused by C7 alone and proves nothing of the binding.) The control, a LIST that still shows k1, is legal.
+    let exists = |c, t, k: Key, v| ev(c, t, t + 1, put(k, v, Cond::Create), r(Reply::AlreadyExists));
+    let c = [create(0, 1, 0, 1), create(1, 3, 1, 2), exists(1, 5, 1, 9), exists(0, 5, 0, 8), del_if(2, 7, 0), del_if(3, 9, 1), ev(3, 11, 12, Op::List { group: None }, r(Reply::Listed(vec![])))];
     assert!(check(&c, NO).is_err(), "S was the current ETag of two versions");
+    let control = [&c[..5], &[ev(3, 11, 12, Op::List { group: None }, r(Reply::Listed(vec![1])))]].concat();
+    check(&control, NO).unwrap();
     // the controls: ONE use of S is legal, and so is a second after the key it named is gone and S is not shown again
     check(&a[..3], NO).unwrap();
-    check(&c[..3], NO).unwrap();
     let absent = [create(0, 1, 0, 1), create(0, 3, 1, 2), del_if(0, 5, 0), del_if(0, 7, 1)];
     check(&absent, NO).unwrap(); // k1's create may not have landed: deleting an absent key is `true`
 }
@@ -390,7 +393,7 @@ mod live_tests {
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
-    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 22, DynamoDB 25, DynamoDB
+    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 20, DynamoDB 25, DynamoDB
     /// scan 20: a Scan pages), whatever the environment says.
     fn histories(max: usize) -> usize {
         std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(max).min(max)
@@ -400,7 +403,7 @@ mod live_tests {
     const LANDED: [&str; 4] = ["put:overwrite", "put:create", "put:if-match", "delete-if"];
     /// object_store retries 5xx and 409 on a conditional write (C10 second half, C14).
     fn s3_cfg() -> SuiteCfg {
-        SuiteCfg { histories: histories(22), multipart: true, spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
+        SuiteCfg { histories: histories(20), multipart: true, spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
     }
     /// Run `body`; then ALWAYS `cleanup`, whether `body` passed or panicked; then give `body`'s result back.
     async fn guarded<T>(body: impl std::future::Future<Output = T>, cleanup: impl std::future::Future<Output = ()>) -> T {
@@ -423,6 +426,7 @@ mod live_tests {
         let budget = Arc::new(live::Budget::default());
         let mp = Arc::new(live::S3Mp::new(&bucket, budget.clone()));
         let (st, mp2) = (store.clone(), mp.clone());
+        let cleanup_budget = budget.clone();
         guarded(
             async move {
                 let sum = conformance(s3_cfg(), |seed| {
@@ -435,17 +439,21 @@ mod live_tests {
                 assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
                 sum.at_least(&[&KINDS[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
                 sum.landed_at_least(&[&LANDED[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
-                let inc = ObjectBackend { store: st.clone(), cd: cd.clone(), mp: None, base: base.child("inc") };
+                let inc = live::Counted { inner: Arc::new(ObjectBackend { store: st.clone(), cd: cd.clone(), mp: None, base: base.child("inc") }), budget: budget.clone() };
                 stale_incarnation_is_refused(&inc, 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
             },
             async {
                 let base = Path::from(format!("glidefs-store-contract/{run}"));
+                // the cleanup is requests too: one LIST page per 1,000 keys, one DELETE each, all spent
+                cleanup_budget.spend();
                 let keys: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_default();
                 for m in keys {
+                    cleanup_budget.spend();
                     if let Err(e) = store.delete(&m.location).await {
                         eprintln!("cleanup: could not delete {}: {e}", m.location);
                     }
                 }
+                cleanup_budget.spend();
                 let left: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_default();
                 assert!(left.is_empty(), "cleanup left {} objects under glidefs-store-contract/{run}", left.len());
             },
