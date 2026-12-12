@@ -702,12 +702,10 @@ pub(crate) struct CacheInner {
     /// last-writer-wins on S3 can overwrite a correct manifest with a stale one.
     pub(crate) flush_lock: tokio::sync::Mutex<()>,
 
-    /// What this writer last read of (or published to) the export's manifest object: absent, at an ETag, or present with no ETag.
-    ///
-    /// Every publish replaces exactly this version (`ContentStore::publish_manifest`, `manifest_publish::publish_mode`): create-only when
-    /// absent, `If-Match` when at an ETag, refused when unversioned. Seeded on manifest load, updated by every successful publish.
-    /// A cache that has read nothing holds `Absent`: its first publish creates the object and cannot replace one.
-    pub(crate) manifest_seen: Mutex<crate::block::content_store::ManifestSeen>,
+    /// This writer's hold on its volume's head (`V_own` and `V_a`, DESIGN-v5.1 s2.3), set by the owner of V_own (`WriteCache::set_head`: the attach,
+    /// the create, the handoff successor's adopt) and by nothing else. Every publish is `HeadHandle::commit` on it; a cache with none commits
+    /// nothing (`CacheError::NoHead`).
+    pub(crate) head: Mutex<Option<Arc<crate::head::HeadHandle>>>,
 
     /// The `pack_epoch` of the manifest this writer last stored (`WriteCache::publish_live`). The in-memory manifest is *ahead* of the stored
     /// one while its `pack_epoch` is greater: a flush then PUTs before it evicts anything (`manifest_cover::needs_put`).

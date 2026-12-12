@@ -25,8 +25,6 @@ pub mod metrics;
 pub mod owed;
 pub mod protocol;
 pub mod router;
-#[cfg(any(test, feature = "test-utils"))]
-mod router_test_utils;
 pub mod server;
 pub mod state;
 pub mod sync;

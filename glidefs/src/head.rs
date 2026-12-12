@@ -43,7 +43,7 @@ pub enum Error {
     Gone,
     /// A newer holder owns the volume (`Conflict::Fenced`, or an attach below the stored token).
     #[error("fenced: a newer token owns the volume")]
-    Fenced,
+    Fenced { stored: u128 },
     /// Held 0 below a stored token (`Conflict::HaltConflict`): a halt.
     #[error("held token 0 below a stored token")]
     HaltConflict,
@@ -279,6 +279,27 @@ async fn adopt(f: &Fresh) -> Owned {
     }
 }
 
+/// The pack keys a commit names that the head has not committed: this writer's own (`vol`, the head's incarnation) at slots after the head's
+/// `published`. A key of another volume or incarnation (a fork's copied refs) or at an older slot is already named by a committed head. Each goes to
+/// the kernel's slot rule (`may_name`) with the commit.
+pub fn new_pack_keys<'a>(vol: &str, head: &Head, refs: impl Iterator<Item = &'a crate::block::pack_ref::PackRef>) -> Vec<PackKey> {
+    use crate::block::pack_ref::PackRef;
+    let mut keys = Vec::new();
+    for r in refs {
+        if let PackRef::Vol { src, seq, .. } = r
+            && &*src.vol == vol
+            && src.inc == head.inc
+            && *seq > head.published
+        {
+            let k = PackKey { vol: head.vol, inc: head.inc, tok: src.tok, seq: *seq };
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
+
 // ---- the register ----
 
 #[derive(Clone)]
@@ -308,6 +329,9 @@ struct State {
     v_a: Owned,
     etag: String,
     body: Body,
+    /// The manifest of a commit whose CAS ended with no answer and whose re-read failed too: it may have landed. The next call that needs `V_own`
+    /// reads the head and, if the stored manifest is these bytes, adopts that version as `V_own` (`on_conflict` with equal bytes: `Adopt`).
+    unresolved: Option<Bytes>,
 }
 
 /// What a commit wrote.
@@ -345,7 +369,7 @@ impl HeadRegister {
     }
 
     fn handle(&self, key: String, v_own: Owned, v_a: Owned, etag: String, body: Body) -> HeadHandle {
-        HeadHandle { store: self.store.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body }) }
+        HeadHandle { store: self.store.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body, unresolved: None }) }
     }
 
     /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
@@ -370,18 +394,31 @@ impl HeadRegister {
     /// Attach/seize. `held` is the caller's composite fence token. A token below the stored one is [`Error::Fenced`]; above it, the head is stamped
     /// (`W-seize`); equal, nothing is written. A `Creating` head attaches as it is: completing it is the create kernel's (K4).
     pub async fn attach(&self, name: &str, held: u128) -> Result<HeadHandle> {
+        self.attach_on(name, held, None).await
+    }
+
+    /// [`Self::attach`] on a read the caller just made (`first`): the first decision uses it, saving the GET a recovering writer would repeat. A
+    /// lost race re-reads, as `attach` does.
+    pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>) -> Result<HeadHandle> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
+        let mut first = first;
         loop {
-            let io = Io::new(&*self.store, &key, vec![], Body::default());
-            let Some(f) = io.read().await? else { return Err(Error::NotFound) };
-            let r = io.last_read(&f)?;
+            let (f, r) = match first.take() {
+                Some(r) => (r.fresh.clone(), r),
+                None => {
+                    let io = Io::new(&*self.store, &key, vec![], Body::default());
+                    let Some(f) = io.read().await? else { return Err(Error::NotFound) };
+                    let r = io.last_read(&f)?;
+                    (f, r)
+                }
+            };
             let stored = *f.head();
             // The whole decision is the fence kernel's: reject, grant without a stamp (an equal token writes nothing), or grant and seize.
             let a = attach_seize((stored.tok >> 64) as u64, stored.tok as u64, (held >> 64) as u64, held as u64, true);
             if a.fence == Fence::Reject {
-                return Err(Error::Fenced);
+                return Err(Error::Fenced { stored: stored.tok });
             }
             if !a.seize {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
@@ -405,16 +442,27 @@ impl HeadRegister {
         }
     }
 
-    /// One write on a fresh read (`W-claim`, `W-promote`): the step on the read, the CAS on the read's version. A refused CAS is read again and
-    /// the step re-run, bounded: a fresh predecessor owns no manifest, so a stale one is only a refusal.
-    async fn fresh_write(&self, name: &str, event: impl Fn(&Head) -> FreshEvent) -> Result<(Owned, String, Body)> {
+    /// One write on a fresh read (`W-claim`, `W-promote`): the step on the read, the CAS on the read's version. `on` is a read the caller made and
+    /// decided on: the step and the CAS use it, with no second GET, and the write is that one attempt, never read again. A head that moved since
+    /// is a refused CAS (a 412 on the read's etag), so the decision is only ever applied to the version it was made on: [`Error::Raced`] for the
+    /// caller to decide again, or [`Error::NotFound`] when the key is gone. With no `on`, a refused CAS is read again and the step re-run,
+    /// bounded: a fresh predecessor owns no manifest, so a stale one is only a refusal.
+    async fn fresh_write(&self, name: &str, on: Option<Read>, event: impl Fn(&Head) -> FreshEvent) -> Result<(Owned, String, Body)> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
+        let decided = on.is_some();
+        let mut on = on;
         loop {
-            let io = Io::new(&*self.store, &key, vec![], Body::default());
-            let Some(f) = io.read().await? else { return Err(Error::NotFound) };
-            let r = io.last_read(&f)?;
+            let (f, r) = match on.take() {
+                Some(r) => (r.fresh.clone(), r),
+                None => {
+                    let io = Io::new(&*self.store, &key, vec![], Body::default());
+                    let Some(f) = io.read().await? else { return Err(Error::NotFound) };
+                    let r = io.last_read(&f)?;
+                    (f, r)
+                }
+            };
             let c = hk::step_fresh(&f, &event(f.head())).map_err(Error::Refused)?;
             let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
             match hk::write(&io, &c).await? {
@@ -422,7 +470,10 @@ impl HeadRegister {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key, why: "an applied write left no etag" })?;
                     return Ok((o, etag, r.body));
                 }
-                Written::Refused(_) => {
+                Written::Refused(stored) => {
+                    if decided {
+                        return Err(if stored.is_none() { Error::NotFound } else { Error::Raced });
+                    }
                     tries += 1;
                     if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
                         return Err(Error::Raced);
@@ -434,15 +485,33 @@ impl HeadRegister {
 
     /// `W-promote`: `indexed' = true`, before promote's index write. The held token only has to pass the fence.
     pub async fn promote(&self, name: &str, held: u128) -> Result<()> {
-        self.fresh_write(name, |h| FreshEvent::Promote { inc: h.inc, held }).await.map(|_| ())
+        self.fresh_write(name, None, |h| FreshEvent::Promote { inc: h.inc, held }).await.map(|_| ())
     }
 
     /// `W-claim` (the slow-path purge's first step): `Purging`, token `MAX`. The claim is the purge's own version: delete it with [`Self::delete_claimed`].
     /// It names the incarnation the purge was issued for: a head of another incarnation (a redelivered purge of i1 meeting a re-created i2) is
     /// refused `Error::Refused(WrongIncarnation)`, loudly, and nothing is written.
     pub async fn claim(&self, name: &str, expected_inc: u128) -> Result<Claim> {
-        let (o, etag, _) = self.fresh_write(name, |_| FreshEvent::Claim { inc: expected_inc }).await?;
+        let (o, etag, _) = self.fresh_write(name, None, |_| FreshEvent::Claim { inc: expected_inc }).await?;
         Ok(Claim { key: key_of(name), owned: o, etag })
+    }
+
+    /// [`Self::claim`] on the read the caller decided on (`on`, from [`Self::read`]): no second GET. The head has moved since ([`Error::Raced`])
+    /// means the decision is stale: the CAS on the read's etag is refused and nothing is written. One attempt, never re-read: the caller reads
+    /// the holder again.
+    pub async fn claim_at(&self, name: &str, on: Read) -> Result<Claim> {
+        let (o, etag, _) = self.fresh_write(name, Some(on), |h| FreshEvent::Claim { inc: h.inc }).await?;
+        Ok(Claim { key: key_of(name), owned: o, etag })
+    }
+
+    /// The claim a purge made before it crashed: the head stands `Purging` (a redelivered purge). `None`: no head, or one that is not claimed.
+    /// The claim is this purge's own (nothing else writes a `Purging` head), so it is adopted as `V_own` for the delete that ends the purge.
+    pub async fn resume_claim(&self, name: &str) -> Result<Option<Claim>> {
+        let Some(r) = self.read(name).await? else { return Ok(None) };
+        if r.head().life != Life::Purging {
+            return Ok(None);
+        }
+        Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag }))
     }
 
     /// `W-delete` of the purge's claim, last. `Ok(false)`: another version stands (left).
@@ -457,6 +526,20 @@ impl HeadRegister {
         let r = self.read(name).await?.ok_or(Error::NotFound)?;
         hk::delete_fresh(&r.fresh, expected_inc, held).map_err(Error::Refused)?;
         self.delete_at(&key_of(name), &r.etag, expected_inc).await
+    }
+
+    /// The collector's delete of a stale `Creating` head: the head at `name` must still be the one the collector judged (the same incarnation and
+    /// version, `Creating`), and the delete is conditional on that version, so a create that went `Live` since, or a name created anew, is left.
+    /// `Ok(false)`: not the head judged, or another version stands.
+    pub async fn reap_creating(&self, name: &str, inc: u128, ver: u64) -> Result<bool> {
+        check_name(name)?;
+        let Some(r) = self.read(name).await? else { return Ok(false) };
+        let h = r.head();
+        if h.life != Life::Creating || h.inc != inc || h.ver != ver {
+            return Ok(false);
+        }
+        hk::delete_fresh(&r.fresh, inc, h.tok).map_err(Error::Refused)?;
+        self.delete_at(&key_of(name), &r.etag, inc).await
     }
 
     /// `delete_if` at `etag`. An ambiguous answer is read again and decided by `head_kernel::reread`: absent is deleted; another incarnation stands
@@ -509,6 +592,11 @@ impl HeadHandle {
         (*st.v_own.head(), st.body.clone())
     }
 
+    /// The version token of the head this writer holds (`V_own`).
+    pub async fn etag(&self) -> String {
+        self.st.lock().await.etag.clone()
+    }
+
     /// Adopt the stored head as `V_own` (a conflict verdict that adopts), with the etag and body its read carried.
     fn adopted(st: &mut State, o: Owned, r: &Read) {
         st.v_own = o;
@@ -516,12 +604,41 @@ impl HeadHandle {
         st.body = r.body.clone();
     }
 
+    /// Settle a commit that may have landed unanswered: read the head, and when it holds that commit's manifest under this incarnation, adopt it as
+    /// `V_own` (the commit landed), else keep `V_own` (it did not). A failed read leaves the question open for the next call.
+    async fn settle(&self, st: &mut State, held: u128) -> Result<()> {
+        let Some(sent) = st.unresolved.clone() else { return Ok(()) };
+        let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+        if let Some(f) = io.read().await? {
+            let r = io.last_read(&f)?;
+            let inc = st.v_own.head().inc;
+            if f.head().inc == inc && r.body.manifest == sent {
+                let v = hk::on_conflict(&Some(f), true, inc, held, &st.v_own, &st.v_a);
+                if let Some(o) = v.adopted {
+                    Self::adopted(st, o, &r);
+                }
+            }
+        }
+        st.unresolved = None;
+        Ok(())
+    }
+
+    /// Settle an unanswered commit now ([`Self::settle`]), so the slot the writer names its next packs at is the head's. Returns the head the writer holds.
+    pub async fn resolve(&self, held: u128) -> Result<Head> {
+        let mut st = self.st.lock().await;
+        self.settle(&mut st, held).await?;
+        Ok(*st.v_own.head())
+    }
+
     /// `W-commit`, or `W-cut` with `cut`. On a refused or ambiguous CAS the kernel's `on_conflict` decides: `Rebase` re-runs the commit on the adopted
     /// head (bounded); [`Error::SlotLost`] has adopted the stored head and returns it for the caller to re-stage and commit again.
     pub async fn commit(&self, req: Commit) -> Result<Committed> {
         let mut st = self.st.lock().await;
+        self.settle(&mut st, req.held).await?;
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
+        // Whether any re-read showed a head other than this writer's own version: a foreign write, a lost race.
+        let mut moved = false;
         loop {
             let man = Body { def: st.body.def.clone(), manifest: req.manifest.clone() };
             let ev = OwnedEvent::Commit {
@@ -534,7 +651,15 @@ impl HeadHandle {
             };
             let c = hk::step_owned(&st.v_own, &ev).map_err(Error::Refused)?;
             let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], man.clone());
-            match hk::write(&io, &c).await? {
+            let written = match hk::write(&io, &c).await {
+                Ok(w) => w,
+                Err(e) => {
+                    // No answer and no way to read the head: the commit may have landed. The next call settles it before it uses `V_own`.
+                    st.unresolved = Some(req.manifest.clone());
+                    return Err(e);
+                }
+            };
+            match written {
                 Written::Landed(o) => {
                     let ver = o.head().ver;
                     let (etag, _) = io.version(ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied commit left no etag" })?;
@@ -548,12 +673,13 @@ impl HeadHandle {
                     let v = hk::on_conflict(&stored, false, inc, req.held, &st.v_own, &st.v_a);
                     match v.conflict {
                         Conflict::Gone => return Err(Error::Gone),
-                        Conflict::Fenced => return Err(Error::Fenced),
+                        Conflict::Fenced => return Err(Error::Fenced { stored: stored.map_or(0, |f| f.head().tok) }),
                         Conflict::HaltConflict => return Err(Error::HaltConflict),
                         Conflict::LivePeer => return Err(Error::LivePeer),
                         Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost => {
                             let (Some(f), Some(o)) = (stored, v.adopted) else { return Err(Error::Gone) };
                             let r = io.last_read(&f)?;
+                            moved |= f.head().ver != st.v_own.head().ver;
                             Self::adopted(&mut st, o, &r);
                             if v.conflict == Conflict::SlotLost {
                                 return Err(Error::SlotLost(Box::new(r)));
@@ -564,6 +690,13 @@ impl HeadHandle {
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
+                                // The head still stands at this writer's own version: no one raced it, the PUT simply did not land (a store that
+                                // answers every PUT with an error). That is a store outage, a transient error the flush retries with backoff,
+                                // not a lost race, which ends the writer (`Halt`).
+                                if !moved {
+                                    crate::failloud::record(crate::failloud::Leak::HeadCommitLost, &self.key, &"the commit did not land and the head did not move");
+                                    return Err(Error::Store(Failure::Ambiguous("the commit did not land and the head did not move".into())));
+                                }
                                 return Err(Error::Raced);
                             }
                         }

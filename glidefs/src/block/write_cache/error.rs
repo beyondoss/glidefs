@@ -92,7 +92,11 @@ pub enum CacheError {
     #[error("cache directory holds an earlier export's {what} ({path}); not opening a fresh cache over it")]
     StaleCacheState { what: &'static str, path: std::path::PathBuf },
 
-    /// The writer holds no head to name its packs under (`WriteCache::set_pack_slot` was never called) or the kernel refused the slot
+    /// The writer holds no head to commit through (`WriteCache::set_head` was never called): nothing was published.
+    #[error("no head: the writer holds no head register handle, so it commits nothing")]
+    NoHead,
+
+    /// The writer holds no head to name its packs under (`WriteCache::set_head` was never called) or the kernel refused the slot
     /// (`pack_window::may_name`). Nothing was uploaded.
     #[error("no pack slot: the writer cannot name a pack (no V_own, or the slot is exhausted)")]
     NoPackSlot,

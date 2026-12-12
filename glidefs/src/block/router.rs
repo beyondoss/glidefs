@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, ManifestSeen, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
 use crate::block::content_store::BaseCreate;
@@ -126,6 +126,12 @@ async fn publish_tag(
     let _flush_guard = cache.flush_lock().lock().await;
     cache.publish_live(content_store, volume_manifest).await?;
     Ok(())
+}
+
+/// The definition a head records (`def`, DESIGN-v5.1 s2): the export's `ExportConfig`, serialized once, so one request is one byte string (a retried
+/// create finds its own head by it).
+fn def_bytes(config: &ExportConfig) -> bytes::Bytes {
+    bytes::Bytes::from(serde_json::to_vec(config).expect("an ExportConfig serializes"))
 }
 
 /// Encodes a snapshot-manifest key for the foyer manifest cache.
@@ -572,7 +578,8 @@ pub struct Withheld {
 /// What `admit_mutation` read of a volume's holder record.
 struct HolderRead {
     stored: glidefs_kernels::export_lifecycle::Stored,
-    etag: Option<String>,
+    /// The head as read (its version and body): a purge's claim is made on exactly this read (`HeadRegister::claim_at`), with no second GET.
+    read: Option<crate::head::Read>,
     manifest: Option<VolumeManifest>,
     cs: Option<Arc<ContentStore>>,
 }
@@ -784,7 +791,10 @@ pub struct ExportRouter {
     /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
     /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
     /// find a fork child's pool; documented in ARCHITECTURE.md).
-    owed_fork_children: parking_lot::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    owed_fork_children: parking_lot::Mutex<std::collections::HashMap<String, u128>>,
+    /// The purge claims this process made (`W-claim`, the head `Purging`): the purge's own version, which its last step deletes
+    /// (`purge_s3_state`). A purge in another process, or after a restart, resumes the claim from the head (`HeadRegister::resume_claim`).
+    purge_claims: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Claim>>,
     /// Cleanups of failed creates and purges that could not finish after the store's retries, by name: owed, replayed by [`Self::settle_owed`]
     /// until the store accepts them, shown as `glidefs_owed_cleanups`, and kept in `owed_journal` so a restart resumes them.
     owed: parking_lot::Mutex<HashMap<String, crate::block::owed::Entry>>,
@@ -793,6 +803,8 @@ pub struct ExportRouter {
     owed_journal_failures: AtomicU64,
     /// Replays of owed cleanups attempted (`glidefs_owed_attempts_total`).
     owed_attempts: AtomicU64,
+    /// Purges that failed and were booked owed, by error kind (`glidefs_owed_purge_failures_total{kind}`).
+    owed_purge_kinds: parking_lot::Mutex<HashMap<&'static str, u64>>,
 
     /// NBD kernel device manager (Linux only).
     #[cfg(target_os = "linux")]
@@ -1130,7 +1142,7 @@ impl ExportRouter {
         }
         // Tests run on stores with no conditional DELETE: they get the test-only stand-in. A production router gets the store's from the server.
         #[cfg(any(test, feature = "test-utils"))]
-        let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = Some(Arc::new(super::router_test_utils::StoreCondDelete(Arc::clone(&config.object_store))));
+        let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = Some(Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&config.object_store))));
         #[cfg(not(any(test, feature = "test-utils")))]
         let cond_delete: Option<Arc<dyn crate::metastore::CondDelete>> = None;
         Ok(Self {
@@ -1169,10 +1181,12 @@ impl ExportRouter {
             device_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            purge_claims: parking_lot::Mutex::new(std::collections::HashMap::new()),
             owed: parking_lot::Mutex::new(owed.into_iter().map(|c| (c.key(), Self::new_entry(c))).collect()),
             owed_journal,
             owed_journal_failures: AtomicU64::new(unreadable.len() as u64),
             owed_attempts: AtomicU64::new(0),
+            owed_purge_kinds: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -1202,7 +1216,7 @@ impl ExportRouter {
     pub async fn prewarm_base_caches(&self, s3_prefix: &str) {
         use futures::stream::{self, StreamExt};
 
-        let cs = ContentStore::new(Arc::clone(&self.object_store), s3_prefix)
+        let cs = ContentStore::new(Arc::clone(&self.object_store), s3_prefix).with_cond_delete(self.cond_delete.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
 
         let manifests = match cs.list_all_manifests().await {
@@ -1526,23 +1540,14 @@ impl ExportRouter {
         self.load_export(name).await
     }
 
-    /// Single-attach fence (attach side). Decide whether the node attaching this
-    /// already-created export with composite token `(my_gen, my_lease)` is
-    /// admitted, and on admission **seize** the volume by stamping the winning
-    /// token into the manifest so any strictly-older incumbent is fenced at its
-    /// next sync.
+    /// Single-attach fence (attach side). Attach this node's cache to the volume's head with composite token `(my_gen, my_lease)`
+    /// (`HeadRegister::attach`): the fence decision is `fence_kernel::attach_seize` (grant iff the caller's token is at least the stored one; a
+    /// higher one is stamped into the head, an equal one writes nothing), and a refusal installs nothing. A grant installs the token durably
+    /// (`WriteCache::install_held_token`) and then holds the head's handle (V_own, V_a) and names packs at its slot (`WriteCache::set_head`).
     ///
-    /// Must be called on an export already present in the map (after
-    /// `create_export`), before serving I/O — a rejected attach has uploaded zero
-    /// data packs, so there is nothing to orphan.
-    ///
-    /// Rule mirrors [`crate::block::fence`]: the fence compares the composite
-    /// `(generation, lease_revision)` tokens, `my >= stored ⇒ Grant`. `my_gen ==
-    /// 0 && my_lease == 0` is the back-compat bypass (caller does not participate
-    /// in fencing) — always granted, never seizes. A caller sending only a
-    /// `lease_revision` DOES participate. The seize is a manifest If-Match CAS; a
-    /// concurrent attach that moves the manifest triggers a bounded re-read and
-    /// re-evaluation.
+    /// Must be called on an export already present in the map (after `create_export`), before serving I/O: a rejected attach has uploaded zero
+    /// data packs, so there is nothing to orphan. `my_gen == 0 && my_lease == 0` is the back-compat caller: granted against an unfenced head,
+    /// never a seize. A caller sending only a `lease_revision` DOES participate.
     pub async fn enforce_attach_fence(
         &self,
         name: &str,
@@ -1552,128 +1557,45 @@ impl ExportRouter {
         use crate::block::fence::Fence;
         self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Attach)?;
 
-        let (content_store, volume_manifest, cache) = {
+        let (content_store, cache) = {
             let entry = self
                 .exports
                 .get(name)
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            (
-                Arc::clone(&s.content_store),
-                Arc::clone(&s.volume_manifest),
-                Arc::clone(&s.cache),
-            )
+            (Arc::clone(&s.content_store), Arc::clone(&s.cache))
         };
 
-        // Bounded retries: a concurrent attach can move the manifest out from
-        // under our seize CAS; re-read and re-evaluate the fence each time.
-        // The bound is the kernel's (`attempts::Site::AttachSeize`).
-        let mut seizes_lost = 0u32;
-        loop {
-            let (stored_gen, stored_lease) = {
-                let m = volume_manifest.read();
-                (m.generation, m.lease_revision)
-            };
-            // The decision is the proven kernel's (`fence_kernel::attach_seize`): grant iff the caller's composite token is at least the
-            // stored one, the volume then holds the caller's token (a refusal leaves the stored one), and a grant stamps only a higher token.
-            // The `0/0` caller against an unfenced volume is granted with equal tokens: nothing to stamp.
-            let holds_etag = cache.manifest_seen().etag().is_some();
-            let d = crate::block::fence::attach_seize(stored_gen, stored_lease, my_gen, my_lease, holds_etag);
-            if d.fence == Fence::Reject {
-                // A refusal installs nothing: the cache keeps the token it held.
-                return Ok(Fence::Reject);
-            }
-            let (effective_gen, effective_lease) = (d.holder_generation, d.holder_lease_revision);
-
-            // The token is installed in the cache (and the fenced latch cleared) only after the proven kernel says so
-            // (`fence_kernel::attach_install`): a grant with nothing to stamp (an equal-token re-attach, which includes a fully
-            // non-participating 0/0 caller), or one whose stamp won its `If-Match` CAS. A lost or failed CAS installs nothing.
-            let install = |put_won: bool| -> Result<(), RouterError> {
-                if crate::block::fence::attach_install(d.fence, d.seize, put_won) {
-                    // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
-                    cache.install_held_token(effective_gen, effective_lease)?;
-                    cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
-                }
-                Ok(())
-            };
-            if !d.seize {
-                install(false)?;
+        // A flush in flight finishes first: the new handle replaces V_own, and a commit under the old one must not interleave with the swap.
+        let _flush = cache.flush_lock().lock().await;
+        let held = crate::block::fence::compose_token(my_gen, my_lease);
+        // A cache that already holds the head at this very token (the create that just made it, a re-attach of the same writer) is granted by the
+        // kernel's own verdict on the head it holds, with no read: an equal token writes nothing (`attach_seize`: `seize` false). A newer holder
+        // shows at this writer's next commit, which is conditional on the version it holds (`head_kernel::step_owned`), exactly as after a read.
+        let latched = cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire);
+        if let (Some(handle), false) = (cache.head_handle(), latched) {
+            let (head, _) = handle.current().await;
+            let a = crate::block::fence::attach_seize((head.tok >> 64) as u64, head.tok as u64, my_gen, my_lease, true);
+            if a.fence == Fence::Grant && !a.seize {
+                cache.install_held_token(my_gen, my_lease)?;
+                cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
                 return Ok(Fence::Grant);
             }
-
-            // Seize: stamp the new token into the manifest, replacing the version the verdict names so an older incumbent's next sync is
-            // rejected. The stamp is a PUT, so it holds the flush gate (a predecessor whose gate is cut issues none); it waits at a frozen
-            // gate. The in-memory manifest takes the token only after the PUT won.
-            let _put = cache.inner.flush_gate.admit().await;
-            let bytes = {
-                let mut m = volume_manifest.read().clone();
-                m.generation = effective_gen;
-                m.lease_revision = effective_lease;
-                m.serialize()
-                    .map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?
-            };
-            // The put mode is the verdict's (`fence_kernel::attach_seize`, `thm_no_attach_after_a_purge_claim`): `Create` when no manifest was
-            // read, `IfMatch` on the ETag that was; never an unconditional PUT, which could overwrite a purge's Purging record. A lost race
-            // falls to the reload below and the loop re-runs the fence against what is there now.
-            let stamp_seen = match d.stamp {
-                crate::block::fence::PutMode::Create => ManifestSeen::Absent,
-                crate::block::fence::PutMode::IfMatch => cache.manifest_seen(),
-                #[cfg(feature = "mut_attach_stamp_unconditional")]
-                crate::block::fence::PutMode::Overwrite => {
-                    // Today's stamp: whatever the object is.
-                    content_store.seed_manifest(name, bytes).await.map_err(RouterError::ContentStore)?;
-                    install(true)?;
-                    return Ok(Fence::Grant);
-                }
-            };
-            match content_store.publish_manifest(name, bytes, &stamp_seen, 0).await {
-                Ok(now) => {
-                    {
-                        let mut m = volume_manifest.write();
-                        m.generation = effective_gen;
-                        m.lease_revision = effective_lease;
-                    }
-                    cache.set_manifest_seen(now);
-                    install(true)?;
-                    info!(export = %name, generation = effective_gen, lease_revision = effective_lease, "attach fence: seized volume");
-                    return Ok(Fence::Grant);
-                }
-                Err(
-                    crate::block::content_store::ContentStoreError::PreconditionFailed(_)
-                    | crate::block::content_store::ContentStoreError::ManifestGone(_)
-                    | crate::block::content_store::ContentStoreError::ManifestFenced { .. },
-                ) => {
-                    // A concurrent attach moved the manifest (or a purge removed it). Reload it (and its version) and re-run the fence
-                    // against the fresh token.
-                    match content_store.get_manifest(name).await {
-                        Ok(Some((data, etag))) => {
-                            let vm = VolumeManifest::deserialize(&data).map_err(|e| {
-                                RouterError::Manifest(format!("reload manifest: {e}"))
-                            })?;
-                            *volume_manifest.write() = vm;
-                            cache.set_manifest_seen(ManifestSeen::read(true, etag));
-                            // The holder this head was seized from may have died between landing a cut and moving the copy epoch.
-                            content_store.opened_on_head(true);
-                        }
-                        Ok(None) => {
-                            // Manifest vanished mid-seize; hold it as absent so the next attempt creates it (create-only).
-                            cache.set_manifest_seen(ManifestSeen::Absent);
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                    seizes_lost += 1;
-                    if next_try(Site::AttachSeize, seizes_lost, true) == Next::GiveUp {
-                        break;
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
         }
-
-        Err(RouterError::Manifest(format!(
-            "attach fence for '{name}'': manifest contended, could not seize after retries"
-        )))
+        match content_store.attach_head(name, held).await {
+            Ok(handle) => {
+                // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
+                cache.install_held_token(my_gen, my_lease)?;
+                cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
+                cache.set_head(Arc::new(handle)).await;
+                info!(export = %name, generation = my_gen, lease_revision = my_lease, "attach fence: attached to the head");
+                Ok(Fence::Grant)
+            }
+            // A refusal installs nothing: the cache keeps the token it held.
+            Err(crate::head::Error::Fenced { .. }) => Ok(Fence::Reject),
+            Err(crate::head::Error::NotFound) => Err(RouterError::ManifestMissing(name.to_string())),
+            Err(e) => Err(RouterError::ContentStore(e.into())),
+        }
     }
 
     // =========================================================================
@@ -1872,10 +1794,6 @@ impl ExportRouter {
         // Deletes this disk's manifest, snapshots, snapshot index and, last, its definition. No pack: packs are shared by every disk
         // forked from the same pool, and only the collector reclaims one (`pack_liveness`), and only one no manifest names.
         let mut first_err: Option<RouterError> = None;
-        if let Err(e) = cs.delete_manifest(&self.db_path, name).await {
-            warn!("Failed to delete manifest from S3: {}", e);
-            first_err.get_or_insert(RouterError::ContentStore(e));
-        }
         if let Err(e) = cs.delete_all_snapshots(&self.db_path, name).await {
             warn!("Failed to delete snapshots from S3: {}", e);
             first_err.get_or_insert(RouterError::ContentStore(e));
@@ -1887,7 +1805,47 @@ impl ExportRouter {
         if let Some(e) = first_err {
             return Err(e);
         }
+        // The head goes LAST of the volume's own state (DESIGN-v5.1 s8): while it stands, the name is claimed and its snapshots and index entries
+        // can still be found by a retry. The definition after it is the retry handle for everything before.
+        self.purge_head(cs, name).await?;
         self.delete_export_definition(name).await
+    }
+
+    /// `W-delete` of the volume's head, ending its purge: the claim this process made, or one a crashed purge left (`resume_claim`), or, for a
+    /// head that was never `Live`, a clean delete. Absent is done. `Ok(false)` from the delete (another version stands) is left for the next purge.
+    async fn purge_head(&self, cs: &ContentStore, name: &str) -> Result<(), RouterError> {
+        let heads = cs.heads()?;
+        let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
+        let owed = self.purge_claims.lock().remove(name);
+        let claim = match owed {
+            Some(c) => Some(c),
+            None => match heads.resume_claim(name).await.map_err(map_err)? {
+                Some(c) => Some(c),
+                // The claim is on the version just read (`claim_at`), so it names the incarnation read and no other: a head moved since is
+                // `Raced`, loud, and the redelivered purge decides again.
+                None => match heads.read(name).await.map_err(map_err)? {
+                    None => return Ok(()),
+                    Some(r) => match heads.claim_at(name, r).await {
+                        Ok(c) => Some(c),
+                        Err(crate::head::Error::NotFound) => return Ok(()),
+                        // Not `Live` (a create that never went live): nothing to claim, the head is deleted clean below.
+                        Err(crate::head::Error::Refused(_)) => None,
+                        Err(e) => return Err(map_err(e)),
+                    },
+                },
+            },
+        };
+        let deleted = match claim {
+            Some(c) => heads.delete_claimed(&c, c.head().inc, 0).await,
+            None => match heads.read(name).await.map_err(map_err)? {
+                Some(r) => heads.delete_clean(name, r.head().inc, r.head().tok).await,
+                None => return Ok(()),
+            },
+        };
+        if !deleted.map_err(map_err)? {
+            return Err(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+        }
+        Ok(())
     }
 
     /// Discover ALL exports under the global `{db_path}/exports/` prefix.
@@ -2119,44 +2077,66 @@ impl ExportRouter {
     /// is reported. A rollback that cannot finish is `ForkRollbackFailed` (logged, counted), never the bare `cause`: the manifest may remain.
     /// **Idempotent**: a child already gone is `cause` itself.
     ///
-    /// **The read and the delete are two requests**, and `object_store` 0.12's `delete(&Path)` takes no `If-Match` (S3's `DeleteObject` does,
-    /// the crate does not expose it), so the delete is not tied to the etag read. Nothing can sit in that window: every create stamps its
-    /// manifest with a random 128-bit `writer` nonce (`VolumeManifest::writer`), so another creator's PUT is never byte-identical to
-    /// `sent`, a refused create-only PUT reads as `Other` (kept), and a name with no definition is held by no attach, flush or purge.
-    /// (`two_creators_of_one_name_never_delete_each_others_manifest`.)
-    async fn rollback_fork_child(&self, content_store: &ContentStore, name: &str, sent: &[u8], cause: RouterError) -> RouterError {
-        match self.settle_child(content_store, name, sent).await {
+    /// **The read and the delete are tied by the head's version**: the delete is `delete_clean` (`head_kernel::delete_fresh`, then an `If-Match`
+    /// DELETE at the version just read), and `create_kernel::rollback_plan` allows it only for a `Creating` head of the incarnation this attempt
+    /// minted, so a head another creator wrote, or one that went `Live`, is left. (`two_creators_of_one_name_never_delete_each_others_manifest`.)
+    async fn rollback_fork_child(&self, content_store: &ContentStore, name: &str, ours: u128, cause: RouterError) -> RouterError {
+        match self.settle_child(content_store, name, ours).await {
             Ok(()) => cause,
             Err(failed) => {
                 self.fork_rollback_failures.fetch_add(1, Ordering::Relaxed);
-                self.owed_fork_children.lock().insert(name.to_string(), sent.to_vec());
-                error!(export = %name, cause = %cause, rollback = %failed, "a failed fork left its child manifest in the store: it pins the packs it names until it is deleted; the next create of the name deletes it");
+                self.owed_fork_children.lock().insert(name.to_string(), ours);
+                error!(export = %name, cause = %cause, rollback = %failed, "a failed fork left its child head in the store: it pins the packs its manifest names until it is deleted; the next create of the name deletes it");
                 RouterError::ForkRollbackFailed { name: name.to_string(), cause: cause.to_string(), rollback: failed }
             }
         }
     }
 
-    /// Read the child's name and delete it if it holds exactly `sent` (`object_owner::child_rollback`). `Err` says why it could not be settled.
-    async fn settle_child(&self, content_store: &ContentStore, name: &str, sent: &[u8]) -> Result<(), String> {
-        use glidefs_kernels::object_owner::{ChildRead, Rollback, child_rollback};
-        let read = match content_store.get_manifest(name).await {
-            Ok(Some((bytes, _))) if bytes == sent => ChildRead::Sent,
-            Ok(Some(_)) => ChildRead::Other,
-            Ok(None) => ChildRead::Absent,
-            Err(_) => ChildRead::Failed,
+    /// A create whose answer never came (`HeadRegister::create` ended ambiguous): its head may be in the store. The head at the name that records this
+    /// create's definition is the attempt's own (a retry would adopt it the same way) and is settled like any failed fork's; a head that is another
+    /// definition's is another writer's and is left. A head that cannot be read is `ForkRollbackFailed` (counted; the retry adopts it by its definition).
+    async fn rollback_unanswered_create(&self, content_store: &ContentStore, name: &str, def: &bytes::Bytes, cause: RouterError) -> RouterError {
+        let found = match content_store.heads() {
+            Ok(heads) => heads.read(name).await.map_err(|e| format!("the head could not be read to tell: {e}")),
+            Err(e) => Err(e.to_string()),
         };
-        match child_rollback(read) {
-            Rollback::Keep => Ok(()),
-            Rollback::Delete => content_store.delete_manifest(&self.db_path, name).await.map_err(|e| format!("the delete failed: {e}")),
-            Rollback::Report => Err("the manifest could not be read to tell".to_string()),
+        match found {
+            Ok(Some(r)) if r.body.def == *def && r.head().life == crate::head::HeadLife::Creating => self.rollback_fork_child(content_store, name, r.head().inc, cause).await,
+            Ok(_) => cause,
+            Err(failed) => {
+                self.fork_rollback_failures.fetch_add(1, Ordering::Relaxed);
+                error!(export = %name, cause = %cause, rollback = %failed, "a fork's create was not answered and its head could not be read: a retry of the same fork adopts it");
+                RouterError::ForkRollbackFailed { name: name.to_string(), cause: cause.to_string(), rollback: failed }
+            }
+        }
+    }
+
+    /// Read the child's head and delete it if it is a `Creating` head of the incarnation `ours` (`create_kernel::rollback_plan`). `Err` says why it
+    /// could not be settled.
+    async fn settle_child(&self, content_store: &ContentStore, name: &str, ours: u128) -> Result<(), String> {
+        use glidefs_kernels::create_kernel::{HLife, HeadView, Rb, Req, rollback_plan};
+        let heads = content_store.heads().map_err(|e| e.to_string())?;
+        let found = heads.read(name).await.map_err(|e| format!("the head could not be read to tell: {e}"))?;
+        let view = found.as_ref().map(|r| HeadView {
+            inc: r.head().inc,
+            life: match r.head().life {
+                crate::head::HeadLife::Creating => HLife::Creating,
+                crate::head::HeadLife::Live => HLife::Live,
+                crate::head::HeadLife::Purging => HLife::Purging,
+            },
+            req: Req::Snapshot,
+        });
+        match (rollback_plan(view, ours), found) {
+            (Rb::Delete, Some(r)) => heads.delete_clean(name, ours, r.head().tok).await.map(|_| ()).map_err(|e| format!("the delete failed: {e}")),
+            _ => Ok(()),
         }
     }
 
     /// A fork into `name` first settles the child an earlier failed fork of the name left owed (its rollback could not finish). A child that
-    /// still cannot be settled fails this fork with `ForkRollbackFailed` rather than being refused opaquely by the create-only PUT.
+    /// still cannot be settled fails this fork with `ForkRollbackFailed` rather than being refused opaquely by the create-only create.
     async fn settle_owed_child(&self, content_store: &ContentStore, name: &str) -> Result<(), RouterError> {
-        let Some(sent) = self.owed_fork_children.lock().get(name).cloned() else { return Ok(()) };
-        match self.settle_child(content_store, name, &sent).await {
+        let Some(ours) = self.owed_fork_children.lock().get(name).copied() else { return Ok(()) };
+        match self.settle_child(content_store, name, ours).await {
             Ok(()) => {
                 self.owed_fork_children.lock().remove(name);
                 Ok(())
@@ -2168,6 +2148,13 @@ impl ExportRouter {
     /// Child manifests still owed a delete (`glidefs_owed_fork_children`).
     pub fn owed_fork_children(&self) -> usize {
         self.owed_fork_children.lock().len()
+    }
+
+    /// A volume's manifest as its head holds it, with the head's version (what a fork's recheck compares). `None`: no head.
+    async fn read_head_manifest(&self, cs: &ContentStore, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
+        let Some(read) = cs.heads()?.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
+        let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
+        Ok(Some(StoreObject::new(Arc::new(vm), Some(read.etag))))
     }
 
     /// The manifest cached at `key`, with no check against the store: a fork's recheck after its child is PUT (`fork_source_verdict`)
@@ -2300,7 +2287,7 @@ impl ExportRouter {
         let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
 
         // Content-addressed pack storage with circuit breaker + concurrency limits
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix)
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_cond_delete(self.cond_delete.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -2335,8 +2322,8 @@ impl ExportRouter {
             if manifest_name != name.as_str() {
                 self.settle_owed_child(&content_store, &name).await?;
             }
-            let mut source_seen: Option<ManifestSeen> = None;
             let mut source_cache_key: Option<String> = None;
+            let mut source_is_tag = false;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
                 let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
                 source_cache_key = Some(snap_key.clone());
@@ -2391,21 +2378,18 @@ impl ExportRouter {
                     obj
                 }
             } else {
-                // Non-base manifest (mutable) — always fetch from S3
-                match content_store.get_manifest_object(manifest_name).await {
-                    Ok(Some(fetched)) => {
-                        source_seen = Some(ManifestSeen::read(true, fetched.version().map(str::to_owned)));
-                        fetched
-                    }
-                    Ok(None) => {
-                        return Err(RouterError::ManifestMissing(manifest_name.to_string()));
-                    }
-                    Err(e) => {
-                        return Err(RouterError::Manifest(format!(
-                            "manifest '{}' fetch error: {}",
-                            manifest_name, e
-                        )));
-                    }
+                // A volume's own manifest is its head's (DESIGN-v5.1 s2): always read fresh, never cached. A name with no head is a tag,
+                // whose manifest is a `manifests/{tag}` object (a tag is a frozen copy, not a volume).
+                match self.read_head_manifest(&content_store, manifest_name).await? {
+                    Some(fetched) => fetched,
+                    None => match content_store.get_manifest_object(manifest_name).await {
+                        Ok(Some(fetched)) => {
+                            source_is_tag = true;
+                            fetched
+                        }
+                        Ok(None) => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
+                        Err(e) => return Err(RouterError::Manifest(format!("manifest '{manifest_name}' fetch error: {e}"))),
+                    },
                 }
             };
             // What the fork read, for its recheck after the child manifest is PUT.
@@ -2436,19 +2420,17 @@ impl ExportRouter {
                 // A nonce no other creator of this name shares: two forks of one source version otherwise PUT byte-identical manifests,
                 // and the create-only PUT one of them loses would read as its own bytes (`manifest_publish::on_conflict` `Adopt`), which
                 // the winner's failed rollback could then delete (`rollback_fork_child`).
-                // The attach's token and attempt nonce when this is an attach (one PUT, no seize PUT after it); else none, and a random nonce.
-                #[cfg(feature = "mut_fork_unstamped_child")]
-                let stamp = None::<(u64, u64, u128)>;
-                let (g, l, w) = match stamp {
-                    Some((g, l, w)) => (g, l, w),
-                    None => (0, 0, if cfg!(feature = "mut_fork_no_writer_nonce") { 0 } else { rand::random::<u128>().max(1) }),
+                // The attempt's nonce when this is an attach, else a random one. The token is the head's (`tok` of the create below), never the
+                // manifest's: the copy carries none.
+                vm.generation = 0;
+                vm.lease_revision = 0;
+                vm.writer = match stamp {
+                    Some((_, _, w)) => w,
+                    None => rand::random::<u128>().max(1),
                 };
-                vm.generation = g;
-                vm.lease_revision = l;
-                vm.writer = w;
             }
 
-            // Store the volume manifest for this export
+            // The volume manifest for this export
             let volume_manifest = Arc::new(parking_lot::RwLock::new(vm));
 
             let cache_config = WriteCacheConfig {
@@ -2463,69 +2445,91 @@ impl ExportRouter {
             let cache = WriteCache::open_fresh_active(cache_config)?;
             t_cache_init_ms = t_cache.elapsed().as_millis();
 
-            // Make the fork's lineage DURABLE before it can serve I/O. The
-            // forked VolumeManifest (the base's block map, resized) is the only
-            // thing that resolves this export's unwritten blocks; held in memory
-            // alone, a crash/OOM/reboot restarted it on the normal path below,
-            // which finds no `manifests/{name}`, "starts fresh" with an EMPTY
-            // manifest and serves an unreadable disk. The PUT also seeds
-            // `manifest_seen`, so later syncs replace exactly that version.
-            // Ordered before `save_export` and device registration (the API
-            // runs them after create_export), so any visible export has it.
-            // What this PUT replaces: nothing for a fork into a new name (create-only: a manifest already at `name` with no export
-            // definition is somebody's volume, never overwritten), and for a fork into the same name the very version the fork read (a
-            // parked volume reconstituted from its own manifest; from a snapshot or base of that name, the version there now).
-            let seen = if manifest_name != name.as_str() {
-                ManifestSeen::Absent
-            } else if let Some(seen) = source_seen {
-                seen
-            } else {
-                content_store.head_manifest_seen(&name).await?
-            };
-            cache.set_manifest_seen(seen);
-            // A fork into a new name owns the child's manifest from the PUT: any failure from here to the end of the recheck removes it
-            // (`rollback_fork_child`). The rollback compares the name with the exact bytes the publish PUT (one serialization, captured
-            // by `publish_live_capturing`), so a manifest that changed between two serializations cannot read as another writer's.
-            let mut sent = Vec::new();
-            if let Err(e) = cache.publish_live_capturing(&content_store, &volume_manifest, &mut sent).await {
-                return Err(if manifest_name != name { self.rollback_fork_child(&content_store, &name, &sent, e.into()).await } else { e.into() });
-            }
-            let sent = (manifest_name != name).then_some(sent);
-            // The collector scans the snapshots, then the manifests: a child manifest in the store before its source goes is seen by the
-            // manifest scan. The fork commits only if its source is still found at the version it read; else the child is deleted and
-            // the fork fails (`copy_verdict::copy_verdict`).
-            // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the source in place with a copy that
-            // names the same packs: there is no second object to race, and the "child" must never be rolled back (it is the volume).
-            if let Some(sent) = &sent {
-                // No write marks the copy: a collector that LISTed the manifests before this PUT did not read the child, and the source may
-                // drop the pack after the recheck below; its re-LIST of the manifests, after its last read, shows the child and the
-                // collector reads it (`gc_hop`, Theorem H: `relist_next`). The create path pays nothing for it.
-                let fork_source = match snapshot_sequence {
-                    Some(seq) => ForkSource::Snapshot(manifest_name, seq),
-                    None => ForkSource::Manifest(manifest_name),
-                };
-                let recheck = match content_store.head_fork_source(fork_source).await {
-                    Ok(head) => head,
-                    Err(e) => return Err(self.rollback_fork_child(&content_store, &name, sent, e.into()).await),
-                };
-                let cached = manifest_cache_hit == Some(true);
-                // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
-                // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
-                // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
-                let refused = if snapshot_sequence.is_some() {
-                    let read = fork_source_read(source_version.as_deref(), &recheck);
-                    let (_, act) = create_kernel::step(create_kernel::Req::Snapshot, create_kernel::Ph::Created { w: create_kernel::Witness::None }, create_kernel::Ev::Recheck(read));
-                    act != create_kernel::Act::GoLive
-                } else {
-                    fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
-                };
-                if refused || (cached && !cached_source_serves(source_version.as_deref(), &recheck)) {
-                    // Evict the stale entry so the retry reads the store.
-                    if let (true, Some(key)) = (cached, &source_cache_key) {
-                        self.manifest_cache.remove(key);
+            // Make the fork's lineage DURABLE before it can serve I/O. The forked VolumeManifest (the base's block map, resized) is the only
+            // thing that resolves this export's unwritten blocks; held in memory alone, a crash/OOM/reboot found no head for the name, "started
+            // fresh" with an EMPTY manifest and served an unreadable disk. The manifest is the head's (DESIGN-v5.1 s2): the create writes the
+            // head, create-only, and the writer then holds it (`WriteCache::set_head`: V_own and V_a). Ordered before `save_export` and device
+            // registration (the API runs them after create_export), so any visible export has it.
+            let heads = content_store.heads()?;
+            let def = def_bytes(&config);
+            if manifest_name != name.as_str() {
+                // A fork into a NEW name: its head is `Creating` until the source recheck below, and is the fork's own from the create. A
+                // retry whose create landed (reply lost, or a crash after it) finds that head by its definition, which is the request: the same
+                // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
+                let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
+                let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
+                let handle = match heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await {
+                    Ok(crate::head::Created::Created(h)) => h,
+                    Ok(crate::head::Created::Exists(read)) => {
+                        let life = match read.head().life {
+                            crate::head::HeadLife::Creating => create_kernel::HLife::Creating,
+                            crate::head::HeadLife::Live => create_kernel::HLife::Live,
+                            crate::head::HeadLife::Purging => create_kernel::HLife::Purging,
+                        };
+                        if create_kernel::retry_of(life, read.body.def == def) != create_kernel::Retry::Own {
+                            return Err(RouterError::ContentStore(crate::head::Error::Exists.into()));
+                        }
+                        // The stored manifest is the create's (or what the volume has become since): never the fresh copy.
+                        let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
+                        *volume_manifest.write() = stored;
+                        content_store.attach_head(&name, tok).await.map_err(|e| RouterError::ContentStore(e.into()))?
                     }
-                    let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string(), cached };
-                    return Err(self.rollback_fork_child(&content_store, &name, sent, changed).await);
+                    Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
+                    // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
+                    Err(e) => return Err(self.rollback_unanswered_create(&content_store, &name, &def, RouterError::ContentStore(e.into())).await),
+                };
+                let (child, _) = handle.current().await;
+                // The collector scans the snapshots, then the heads: a child head in the store before its source goes is seen by the head scan.
+                // The fork goes live only if its source is still found at the version it read; else the child is deleted and the fork fails
+                // (`copy_verdict::copy_verdict`, `create_kernel`). A head that was already Live passed its recheck when it went live.
+                if child.life != crate::head::HeadLife::Live {
+                    let fork_source = match snapshot_sequence {
+                        Some(seq) => ForkSource::Snapshot(manifest_name, seq),
+                        None if is_base || source_is_tag => ForkSource::Manifest(manifest_name),
+                        None => ForkSource::Head(manifest_name),
+                    };
+                    let recheck = match content_store.head_fork_source(fork_source).await {
+                        Ok(head) => head,
+                        Err(e) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
+                    };
+                    let cached = manifest_cache_hit == Some(true);
+                    // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
+                    // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
+                    // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
+                    let refused = if snapshot_sequence.is_some() {
+                        let read = fork_source_read(source_version.as_deref(), &recheck);
+                        let (_, act) = create_kernel::step(create_kernel::Req::Snapshot, create_kernel::Ph::Created { w: create_kernel::Witness::None }, create_kernel::Ev::Recheck(read));
+                        act != create_kernel::Act::GoLive
+                    } else {
+                        fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
+                    };
+                    if refused || (cached && !cached_source_serves(source_version.as_deref(), &recheck)) {
+                        // Evict the stale entry so the retry reads the store.
+                        if let (true, Some(key)) = (cached, &source_cache_key) {
+                            self.manifest_cache.remove(key);
+                        }
+                        let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string(), cached };
+                        return Err(self.rollback_fork_child(&content_store, &name, child.inc, changed).await);
+                    }
+                    if let Err(e) = handle.live().await {
+                        return Err(self.rollback_fork_child(&content_store, &name, child.inc, RouterError::ContentStore(e.into())).await);
+                    }
+                }
+                cache.set_head(Arc::new(handle)).await;
+            } else {
+                // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the head it holds with a copy that names the
+                // same packs: the writer attaches at its own token and commits the copy (the size it grew to) as its next commit.
+                let (g, l) = cache.held_token();
+                let held = crate::block::fence::compose_token(g, l);
+                let handle = content_store.attach_head(&name, held).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                cache.set_head(Arc::new(handle)).await;
+                cache.publish_live(&content_store, &volume_manifest).await?;
+                // `W-resize`: the head's definition names the size the volume now has, after the commit that grew its manifest.
+                if let Some(handle) = cache.head_handle() {
+                    let (_, body) = handle.current().await;
+                    if body.def != def {
+                        handle.resize(held, def).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                    }
                 }
             }
 
@@ -2539,19 +2543,39 @@ impl ExportRouter {
             // effective size was recorded still says the request. Opening the cache at the smaller
             // size is refused ("Cannot shrink device"), which failed the export's recovery and so
             // every restart and handoff. Take the larger.
-            let persisted = content_store.get_manifest(&name).await;
-            if let Ok(Some((data, _))) = &persisted
-                && let Ok(vm) = VolumeManifest::deserialize(data)
-                && vm.size > device_size
-            {
-                warn!(
-                    "Export '{}': export.json says {:.1} GB but its manifest is {:.1} GB; recovering at the manifest's size",
-                    name,
-                    device_size as f64 / 1e9,
-                    vm.size as f64 / 1e9,
-                );
-                device_size = vm.size;
-            }
+            //
+            // The manifest is the volume's head's (DESIGN-v5.1 s2). CRITICAL: if a head exists but cannot be read or decoded (transient S3
+            // error, corruption), we MUST fail rather than start with an empty manifest: the first commit would then replace the real one and
+            // lose every block reference.
+            let heads = content_store.heads()?;
+            let stored = heads.read(&name).await.map_err(|e| RouterError::Manifest(format!(
+                "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
+            )))?;
+            let stored_vm = match &stored {
+                Some(read) => {
+                    use crate::head::HeadLife;
+                    match read.head().life {
+                        HeadLife::Live => {}
+                        // A create that never went live is completed by the create that made it, never served (`create_kernel::creating_on_attach`).
+                        HeadLife::Creating => return Err(RouterError::Manifest(format!("head of '{name}' is Creating: its create has not completed"))),
+                        HeadLife::Purging => return Err(RouterError::Manifest(format!("head of '{name}' is claimed by a purge"))),
+                    }
+                    let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| {
+                        RouterError::Manifest(format!("failed to deserialize manifest for '{}': {}", name, e))
+                    })?;
+                    if vm.size > device_size {
+                        warn!(
+                            "Export '{}': export.json says {:.1} GB but its manifest is {:.1} GB; recovering at the manifest's size",
+                            name,
+                            device_size as f64 / 1e9,
+                            vm.size as f64 / 1e9,
+                        );
+                        device_size = vm.size;
+                    }
+                    Some(vm)
+                }
+                None => None,
+            };
             let cache_config = WriteCacheConfig {
                 cache_dir: self.cache_dir.clone(),
                 device_name: name.clone(),
@@ -2569,24 +2593,13 @@ impl ExportRouter {
             }
             info!("Export '{}' cache ready", name);
 
-            // Load existing manifest from S3 or start fresh.
-            //
-            // CRITICAL: if a manifest exists in S3 but we fail to load it
-            // (transient S3 error, deserialization failure), we MUST fail
-            // rather than start with an empty manifest. Starting empty would
-            // cause the first sync_manifest to unconditionally overwrite the
-            // real manifest (manifest_etag would be None), permanently losing
-            // all previously-flushed block references.
-            let volume_manifest = match persisted {
-                Ok(Some((data, etag))) => {
-                    let vm = VolumeManifest::deserialize(&data).map_err(|e| {
-                        RouterError::Manifest(format!(
-                            "failed to deserialize manifest for '{}': {}",
-                            name, e
-                        ))
-                    })?;
-                    let volume_manifest = Arc::new(parking_lot::RwLock::new(vm));
-                    cache.set_manifest_seen(ManifestSeen::read(true, etag));
+            let (g, l) = cache.held_token();
+            let held = crate::block::fence::compose_token(g, l);
+            let volume_manifest = match stored_vm {
+                Some(vm) => {
+                    // The writer holds the head at the token its cache holds (V_own and V_a, s2.3). A token below the stored one is fenced: the
+                    // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
+                    cache.attach_head(&heads, stored.clone()).await.map_err(|e| RouterError::ContentStore(e.into()))?;
                     // The process that held this head may have died between landing a cut and moving the copy epoch (`gc_hop::unfenced_on_open`).
                     content_store.opened_on_head(true);
                     // `fork_from=None` in "Creating export" is not a missing
@@ -2598,9 +2611,9 @@ impl ExportRouter {
                         lineage = ?config.source,
                         "Loaded existing volume manifest for '{}'", name
                     );
-                    volume_manifest
+                    Arc::new(parking_lot::RwLock::new(vm))
                 }
-                Ok(None) if config.source.is_some() => {
+                None if config.source.is_some() => {
                     // A volume with a recorded lineage (`source`) always has a
                     // manifest: forks persist theirs at creation. Its absence
                     // means the block map that resolves this disk's unwritten
@@ -2613,20 +2626,26 @@ impl ExportRouter {
                         source_ref: config.source.clone().unwrap_or_default(),
                     });
                 }
-                Ok(None) => {
-                    // No manifest in S3 — genuinely new (blank) export.
-                    info!("No existing manifest for '{}', starting fresh", name);
+                None => {
+                    // No head: a genuinely new (blank) export. Its head is created here, `Live` (a blank create needs no recheck), at the
+                    // attempt's token and nonce when this is an attach (the attach fence then stamps nothing); create-only, so a head another
+                    // writer made in the meantime is attached, never replaced.
+                    info!("No existing head for '{}', creating it", name);
                     content_store.opened_on_head(false);
-                    Arc::new(parking_lot::RwLock::new(
-                        VolumeManifest::new(device_size, block_size as u32),
-                    ))
-                }
-                Err(e) => {
-                    return Err(RouterError::Manifest(format!(
-                        "failed to load manifest for '{}' from S3: {} — refusing to start \
-                         with empty manifest (would overwrite existing data on first flush)",
-                        name, e
-                    )));
+                    let mut vm = VolumeManifest::new(device_size, block_size as u32);
+                    if let Some((_, _, w)) = stamp {
+                        vm.writer = w;
+                    }
+                    let tok = stamp.map_or(held, |(g, l, _)| crate::block::fence::compose_token(g, l));
+                    let bytes = vm.serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
+                    let def = def_bytes(&config);
+                    match heads.create(&name, tok, crate::head::HeadLife::Live, def, bytes.into()).await {
+                        Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
+                        Ok(crate::head::Created::Exists(_)) => return Err(RouterError::ContentStore(crate::head::Error::Exists.into())),
+                        Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
+                        Err(e) => return Err(RouterError::ContentStore(e.into())),
+                    }
+                    Arc::new(parking_lot::RwLock::new(vm))
                 }
             };
 
@@ -3367,8 +3386,14 @@ impl ExportRouter {
         manifest_name: &str,
     ) -> Result<bool, RouterError> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &base)
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &base).with_cond_delete(self.cond_delete.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        // A name with no `/` may be a volume (its manifest is its head's) or a tag (a `manifests/{tag}` object): the head first, then the object.
+        if !manifest_name.contains('/') && !manifest_name.starts_with("bless-oci-")
+            && cs.heads()?.read(manifest_name).await.map_err(|e| RouterError::ContentStore(e.into()))?.is_some()
+        {
+            return Ok(true);
+        }
         cs.head_manifest(manifest_name)
             .await
             .map_err(RouterError::ContentStore)
@@ -3388,7 +3413,7 @@ impl ExportRouter {
     /// shared S3 infra (circuit breaker + transfer semaphores).
     fn content_store_for_prefix(&self, s3_prefix: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base)
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base).with_cond_delete(self.cond_delete.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -3649,7 +3674,7 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         // The bless's own store: the scratch's pending markers live in it, so its end releases them (`ContentStore::end_scratch`).
         let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_cond_delete(self.cond_delete.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
         }
@@ -3822,6 +3847,7 @@ impl ExportRouter {
             .read()
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
+        Self::bless_may_publish(name, &cache)?;
         Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data).await?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
@@ -3933,9 +3959,9 @@ impl ExportRouter {
             let block_size = state.cache.block_size() as u64;
             let manifest = state.volume_manifest.read();
             let stored_bytes = manifest.stored_bytes();
-            let generation = manifest.generation;
-            let lease_revision = manifest.lease_revision;
             drop(manifest);
+            // The fence token this writer holds (the head's `tok` once attached): the head, not the manifest, carries the fence.
+            let (generation, lease_revision) = state.cache.held_token();
             let info = ExportInfo {
                 name: name.to_string(),
                 size: state.handler.device_size(),
@@ -4663,6 +4689,26 @@ impl ExportRouter {
         Self::drain_cache(name, cache, content_store, pack_index_cache, volume_manifest, glidefs_kernels::export_lifecycle::bless_drained).await
     }
 
+    /// The step that decides a bless may publish its base, run immediately before the manifest PUT (the three callers: the router's OCI bless and
+    /// the CLI's two). A bless takes its token once and never renews it; the collector reclaims its markers once the token is
+    /// `SCRATCH_MARKER_TTL_MS` old (`marker_reclaimable_at`), after which the packs it uploaded may be gone. One that outlived the TTL publishes
+    /// nothing and fails visibly (counted: `failloud` `bless_expired`); the kernel's `scratch_marker_expired` decides, here as in the collector.
+    pub(crate) fn bless_may_publish(name: &str, cache: &WriteCache<Active>) -> Result<(), RouterError> {
+        Self::bless_may_publish_at(name, cache.held_token().0, crate::block::lease::now_ms())
+    }
+
+    pub(crate) fn bless_may_publish_at(name: &str, token: u64, now_ms: u64) -> Result<(), RouterError> {
+        if !glidefs_kernels::gc_liveness::scratch_marker_expired(token, now_ms) {
+            return Ok(());
+        }
+        let why = format!(
+            "bless of '{name}' ran longer than {} ms: the collector may have reclaimed its markers, so it is not published; run it again",
+            glidefs_kernels::gc_liveness::SCRATCH_MARKER_TTL_MS
+        );
+        crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
+        Err(RouterError::Manifest(why))
+    }
+
     /// Flush a cache to the store pass by pass until `ends` (a kernel: `detach::drained` for a detach, `export_lifecycle::bless_drained` for the
     /// OCI bless) says a pass left nothing claimed, dirty or syncing. The one drain loop, so a bless cannot publish a base while blocks are still
     /// dirty or syncing.
@@ -4767,7 +4813,7 @@ impl ExportRouter {
                 Ok(Some(config)) => {
                     let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
                     Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix)
+                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_cond_delete(self.cond_delete.clone())
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     )
                 }
@@ -4777,35 +4823,41 @@ impl ExportRouter {
                 Ok(None) => {
                     use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let cs = Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name))
+                        ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name)).with_cond_delete(self.cond_delete.clone())
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     );
-                    let read = match cs.get_manifest(name).await {
-                        Ok(None) => OrphanRead::Nothing,
-                        Ok(Some(_)) => OrphanRead::Manifest,
+                    let read = match cs.heads() {
+                        Ok(heads) => match heads.read(name).await {
+                            Ok(None) => OrphanRead::Nothing,
+                            Ok(Some(_)) => OrphanRead::Manifest,
+                            Err(_) => OrphanRead::Unreadable,
+                        },
                         Err(_) => OrphanRead::Unreadable,
                     };
                     match orphan_purge(read) {
                         OrphanPurge::SweepPool => cs,
-                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: None },
-                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
+                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, read: None, manifest: None, cs: None },
+                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
                     }
                 }
-                Err(_) => return HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: None },
+                Err(_) => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
             },
         };
-        match cs.get_manifest(name).await {
-            Ok(Some((data, etag))) => match VolumeManifest::deserialize(&data) {
-                Ok(m) => HolderRead {
-                    stored: Stored::Token { generation: m.generation, lease_revision: m.lease_revision },
-                    etag,
-                    manifest: Some(m),
-                    cs: Some(cs),
-                },
-                Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+        // The holder record is the volume's head (DESIGN-v5.1 s2): its token, and the manifest it holds inline.
+        let heads = match cs.heads() {
+            Ok(h) => h,
+            Err(_) => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
+        };
+        match heads.read(name).await {
+            Ok(Some(read)) => match VolumeManifest::deserialize(&read.body.manifest) {
+                Ok(m) => {
+                    let tok = read.head().tok;
+                    HolderRead { stored: Stored::Token { generation: (tok >> 64) as u64, lease_revision: tok as u64 }, read: Some(read), manifest: Some(m), cs: Some(cs) }
+                }
+                Err(_) => HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
             },
-            Ok(None) => HolderRead { stored: Stored::Unfenced, etag: None, manifest: None, cs: Some(cs) },
-            Err(_) => HolderRead { stored: Stored::Unreadable, etag: None, manifest: None, cs: Some(cs) },
+            Ok(None) => HolderRead { stored: Stored::Unfenced, read: None, manifest: None, cs: Some(cs) },
+            Err(_) => HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: Some(cs) },
         }
     }
 
@@ -4860,32 +4912,26 @@ impl ExportRouter {
                 Gate::Claim => {
                     // No store to stamp (no definition names one): nothing is held, nothing to claim.
                     let Some(cs) = held.cs else { return Ok(()) };
-                    let claimed = match (held.manifest, held.etag) {
-                        (Some(mut m), etag) => {
-                            m.generation = u64::MAX;
-                            m.lease_revision = u64::MAX;
-                            let bytes = m.serialize().map_err(|e| RouterError::Manifest(format!("serialize purging record: {e}")))?;
-                            cs.publish_manifest(name, bytes, &ManifestSeen::read(true, etag), 0).await
+                    // The claim is `W-claim` on the head (`Purging`, token MAX): no attach is granted after it, and a writer that read the head
+                    // before it fails its commit. A head that is not `Live` (a create that never went live) has nothing to claim: the purge
+                    // deletes it clean. An absent head has nothing to stamp.
+                    let heads = cs.heads()?;
+                    let Some(read) = held.read else { return Ok(()) };
+                    match heads.claim_at(name, read).await {
+                        Ok(claim) => {
+                            self.purge_claims.lock().insert(name.to_string(), claim);
+                            return Ok(());
                         }
-                        (None, _) => {
-                            let mut m = VolumeManifest::new(0, self.block_size as u32);
-                            m.generation = u64::MAX;
-                            m.lease_revision = u64::MAX;
-                            let bytes = m.serialize().map_err(|e| RouterError::Manifest(format!("serialize purging record: {e}")))?;
-                            cs.publish_manifest(name, bytes, &ManifestSeen::Absent, 0).await
-                        }
-                    };
-                    match claimed {
-                        Ok(_) => return Ok(()),
-                        // The record moved under the claim: re-read and decide again.
-                        Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => {
+                        Err(crate::head::Error::NotFound) | Err(crate::head::Error::Refused(_)) => return Ok(()),
+                        // The head moved under the claim: re-read and decide again.
+                        Err(crate::head::Error::Raced) => {
                             claims_lost += 1;
                             if next_try(Site::AdmitClaim, claims_lost, true) == Next::GiveUp {
                                 return Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name });
                             }
                             continue;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => return Err(RouterError::ContentStore(e.into())),
                     }
                 }
             }
@@ -5286,6 +5332,29 @@ impl ExportRouter {
         }
     }
 
+    /// The class of a failed purge's error, for the log and `glidefs_owed_purge_failures_total{kind}`.
+    fn purge_error_kind(e: &RouterError) -> &'static str {
+        use crate::block::content_store::ContentStoreError as C;
+        match e {
+            RouterError::ContentStore(C::ManifestRaced(_)) => "head_raced",
+            RouterError::ContentStore(C::HeadStore(_)) => "head_store",
+            RouterError::ContentStore(C::ManifestGone(_)) => "head_gone",
+            RouterError::ContentStore(C::PreconditionFailed(_)) => "precondition",
+            RouterError::ContentStore(C::ObjectStore(_)) => "content_object_store",
+            RouterError::ContentStore(C::CircuitOpen) => "circuit_open",
+            RouterError::ContentStore(_) => "content_store_other",
+            RouterError::ObjectStore(_) => "object_store",
+            _ => "io",
+        }
+    }
+
+    /// Purge failures booked owed, by error kind (`glidefs_owed_purge_failures_total`).
+    pub fn owed_purge_failures(&self) -> Vec<(&'static str, u64)> {
+        let mut v: Vec<_> = self.owed_purge_kinds.lock().iter().map(|(k, n)| (*k, *n)).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Cleanups still owed (`glidefs_owed_cleanups`).
     pub fn owed_cleanups(&self) -> usize {
         self.owed.lock().len()
@@ -5308,7 +5377,7 @@ impl ExportRouter {
 
     fn unsaved_store(&self, pool: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, pool);
-        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
+        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base).with_cond_delete(self.cond_delete.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
     }
 
     /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
@@ -5582,7 +5651,13 @@ impl ExportRouter {
         match &purged {
             Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
             // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
-            Err(RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_)) => self.book(c, Owed::Failed),
+            Err(e @ (RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_))) => {
+                let kind = Self::purge_error_kind(e);
+                let attempt = self.owed.lock().get(&c.key()).map_or(1, |o| o.attempts + 2);
+                *self.owed_purge_kinds.lock().entry(kind).or_default() += 1;
+                warn!(export = name, kind, attempt, error = %e, "a purge failed and is owed to the sweep");
+                self.book(c, Owed::Failed)
+            }
             // Refused before it touched the store (fenced, draining, invalid): nothing is owed.
             Err(_) => {}
         }
@@ -5728,7 +5803,7 @@ impl ExportRouter {
         match self.load_export(name).await {
             Ok(Some(config)) => {
                 let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
-                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_cond_delete(self.cond_delete.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
                 self.purge_s3_state(name, config.s3_prefix(), &cs).await?;
             }
             Ok(None) => {
@@ -5738,11 +5813,11 @@ impl ExportRouter {
                 {
                     use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let s3_prefix = format!("{}/exports/{}", self.db_path, name);
-                    let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-                    let (read, err) = match cs.head_manifest(name).await {
-                        Ok(true) => (OrphanRead::Manifest, None),
-                        Ok(false) => (OrphanRead::Nothing, None),
-                        Err(e) => (OrphanRead::Unreadable, Some(e)),
+                    let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_cond_delete(self.cond_delete.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+                    let (read, err) = match cs.heads()?.read(name).await {
+                        Ok(Some(_)) => (OrphanRead::Manifest, None),
+                        Ok(None) => (OrphanRead::Nothing, None),
+                        Err(e) => (OrphanRead::Unreadable, Some(crate::block::content_store::ContentStoreError::from(e))),
                     };
                     match (orphan_purge(read), err) {
                         (OrphanPurge::SweepPool, _) => self.purge_s3_state(name, name, &cs).await?,
@@ -6783,8 +6858,8 @@ mod tests {
         assert_eq!(router.list_exports().await.len(), 0);
     }
 
-    /// Theorem W, the stamp (`export_lifecycle::stamp_mode`, `mut_attach_stamp_unconditional`): an attach that holds no ETag stamps with
-    /// create-if-absent, so it cannot overwrite the Purging record a purge sealed after the attach read the manifest.
+    /// Theorem W, the stamp: an attach is `head_kernel`'s conditional write on the head it read, so it cannot overwrite the Purging head a purge
+    /// sealed after the attach read it.
     #[tokio::test]
     async fn test_an_attach_stamp_cannot_overwrite_a_purge_claim() {
         use glidefs_kernels::export_lifecycle::Mutation;
@@ -6794,9 +6869,6 @@ mod tests {
         assert_eq!(router.enforce_attach_fence("vol1", 5, 2).await.unwrap(), crate::block::fence::Fence::Grant);
         router.admit_mutation(Mutation::Purge, "vol1", 5, 2).await.unwrap();
 
-        // The attach read before the claim and holds no ETag.
-        let cache = Arc::clone(&router.exports.get("vol1").unwrap().value().cache);
-        cache.set_manifest_seen(ManifestSeen::Absent);
         assert_eq!(router.enforce_attach_fence("vol1", 9, 0).await.unwrap(), crate::block::fence::Fence::Reject);
         assert!(matches!(router.promote_export("vol1", 9, 9).await, Err(RouterError::Fenced { .. })), "the record is still Purging");
     }
@@ -7947,7 +8019,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find(".publish_live_capturing(&content_store, &volume_manifest, &mut sent)").expect("the child's manifest is put in the store");
+        let put = fork.find("heads.create(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -8296,14 +8368,14 @@ mod tests {
         handler.write(0, &[0xBB; 4096], false).await.unwrap();
         store.log.lock().clear();
         assert!(router.drain_export("src").await.is_err(), "a head with an unfenced snapshot published a manifest");
-        assert!(!store.puts().iter().any(|p| p.contains("/manifests/src")), "a manifest was written: {:?}", store.puts());
+        assert!(!store.puts().iter().any(|p| p.ends_with(&format!("/{}", crate::head::key_of("src")))), "a head was written: {:?}", store.puts());
         // The store recovers: the next publish moves the epoch first, then publishes.
         store.fail_epoch.store(0, Ordering::SeqCst);
         store.fail_delete.store(0, Ordering::SeqCst);
         store.log.lock().clear();
         router.drain_export("src").await.unwrap();
         let moved = store.position("/copy.epoch").expect("the publish moved the epoch");
-        let published = store.position("/manifests/src").expect("the manifest was published");
+        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
         assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
     }
 
@@ -8357,8 +8429,39 @@ mod tests {
         store.log.lock().clear();
         restarted.drain_export("src").await.unwrap();
         let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
-        let published = store.position("/manifests/src").expect("the manifest was published");
+        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
         assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
+    }
+
+    /// The same crash, reopened through the fork retry (`create_export` of a fork whose head already stands, `ContentStore::attach_head`): the
+    /// reopened head owes the epoch a bump before its first publish, whichever path attached it.
+    #[tokio::test]
+    async fn a_fork_retry_reopening_a_head_after_a_crash_moves_the_epoch_before_it_publishes() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        router.promote_snapshot_to_base("src", snap.sequence, "base-1", None).await.unwrap();
+        let fork = || {
+            let mut f = test_export_config("child");
+            f.s3_prefix = Some("src".to_string());
+            f
+        };
+        router.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
+        // The crash: a snapshot landed, the process died before `note_copy`.
+        let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
+        let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
+        cs.put_snapshot("src", 99, bytes).await.unwrap();
+        // A new process retries the fork: its head stands, so it is attached, not created.
+        let temp2 = TempDir::new().unwrap();
+        let restarted = create_test_router_on(&temp2, store.clone()).await;
+        restarted.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
+        assert!(restarted.exports.get("child").unwrap().content_store.is_unfenced(), "a head attached by the fork retry trusted its predecessor to have bumped");
+        restarted.get_handler("child").await.unwrap().write(0, &[0xCC; 4096], false).await.unwrap();
+        store.log.lock().clear();
+        restarted.drain_export("child").await.unwrap();
+        let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
+        let published = store.position(&format!("/{}", crate::head::key_of("child"))).expect("the head was published");
+        assert!(moved < published, "the epoch moved after the head: {:?}", store.puts());
     }
 
     /// A tag of the live manifest whose epoch cannot move is taken back: the call fails and no tag is left for a fork to name.
@@ -9534,7 +9637,7 @@ mod tests {
         router.save_export(&config).await.unwrap();
 
         // Manually delete the manifest from S3
-        let manifest_path = Path::from("test/exports/del-manifest/manifests/del-manifest");
+        let manifest_path = Path::from(format!("test/exports/del-manifest/{}", crate::head::key_of("del-manifest")));
         s3.delete(&manifest_path).await.unwrap();
 
         // Simulate node replacement: create a new router with the same S3
@@ -9952,7 +10055,7 @@ mod tests {
             payload: object_store::PutPayload,
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
-            let is_manifest = location.as_ref().contains("manifests/");
+            let is_manifest = location.as_ref().contains("/h/");
             let nth = if is_manifest { self.manifest_puts.fetch_add(1, Ordering::SeqCst) + 1 } else { 0 };
             if is_manifest && (self.fail_manifest.load(Ordering::SeqCst) || nth >= self.fail_from.load(Ordering::SeqCst)) {
                 return Err(object_store::Error::Generic {
@@ -9973,7 +10076,7 @@ mod tests {
             // The outage covers manifest reads too: a PUT that errored and cannot be re-read stays an error (`manifest_publish::on_ambiguous`
             // adopts only what the store shows; identical bytes already in the store are the manifest the writer wanted, so a readable store
             // would make the failed PUT a success).
-            if location.as_ref().contains("manifests/")
+            if location.as_ref().contains("/h/")
                 && (self.fail_manifest.load(Ordering::SeqCst) || self.manifest_puts.load(Ordering::SeqCst) >= self.fail_from.load(Ordering::SeqCst))
             {
                 return Err(object_store::Error::Generic {
@@ -9998,6 +10101,93 @@ mod tests {
         async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
+    }
+
+    /// A bless that drains in time and crosses `SCRATCH_MARKER_TTL_MS` before its manifest PUT is refused at the publish step, loudly and counted:
+    /// the collector may have reclaimed its markers. Red under `mut_scratch_reclaim_unexpired` (every bless reads as expired).
+    #[test]
+    fn a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused() {
+        use crate::failloud::{Leak, count};
+        let ttl = glidefs_kernels::gc_liveness::SCRATCH_MARKER_TTL_MS;
+        let born = 1_000_000_000u64;
+        let token = (born << 16) | 1;
+        assert!(ExportRouter::bless_may_publish_at("img", token, born + ttl - 1).is_ok(), "still inside the TTL at the publish");
+        let before = count(Leak::BlessExpired);
+        let refused = ExportRouter::bless_may_publish_at("img", token, born + ttl);
+        assert!(matches!(refused, Err(RouterError::Manifest(ref m)) if m.contains("ran longer")), "{refused:?}");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the refusal is counted");
+    }
+
+    /// An object store whose head reads take a few milliseconds, so a task that holds something across a head read is overtaken by the others.
+    #[derive(Debug)]
+    struct SlowHeadReads {
+        inner: object_store::memory::InMemory,
+    }
+
+    impl std::fmt::Display for SlowHeadReads {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowHeadReads")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowHeadReads {
+        async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(&self, location: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            if location.as_ref().contains("/h/") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// The r200 hang (`w1-cutover` 1a953980): `purge_head` held the `purge_claims` guard across a head read, so under concurrent deletes every
+    /// runtime thread parked on the guard while its holder waited for a thread to be woken on: the API stopped, every thread idle. A purge that
+    /// holds a synchronous lock across an await deadlocks a runtime with fewer threads than purges; this runs 16 purges on 2 threads and must end.
+    /// The runtime is on its own thread so a hang fails the test (it cannot be timed out from inside the stuck runtime).
+    #[test]
+    fn concurrent_purges_of_head_less_names_do_not_deadlock_a_small_runtime() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async {
+                let temp = TempDir::new().unwrap();
+                let store = Arc::new(SlowHeadReads { inner: object_store::memory::InMemory::new() });
+                let router = Arc::new(create_test_router_on(&temp, store.clone()).await);
+                let cs = Arc::new(ContentStore::new(store, "test/exports/p"));
+                let tasks: Vec<_> = (0..16)
+                    .map(|i| {
+                        let (router, cs) = (Arc::clone(&router), Arc::clone(&cs));
+                        tokio::spawn(async move { router.purge_head(&cs, &format!("v{i}")).await })
+                    })
+                    .collect();
+                for t in tasks {
+                    t.await.unwrap().unwrap();
+                }
+            });
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(60)).expect("16 concurrent purges on 2 runtime threads deadlocked");
     }
 
     /// A write, then every manifest PUT fails: the detach is NOT reported (`DrainIncomplete`), and once the store recovers the same detach is
@@ -10196,11 +10386,19 @@ mod tests {
     // ── Object ownership: a failed fork or create leaves no manifest behind (`object_owner`) ──
 
     /// An object store for the fork's failure ends. Each knob is a count of faults left to inject, on the child's manifest
-    /// (`.../manifests/child`) unless noted:
+    /// (`.../h/{h}/child`) unless noted:
     /// * `land_then_fail`: the next PUTs land and answer with an error (a 503 whose PUT was applied);
     /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's manifest is deleted (the source changed before the recheck);
-    /// * `fail_source_head`: the recheck's HEAD of the source (`.../manifests/src`) fails once the child is in the store;
+    /// * `fail_source_head`: the recheck's HEAD of the source (`.../h/{h}/src`) fails once the child is in the store;
     /// * `fail_child_deletes`, `fail_child_gets`: the next deletes / GETs of the child fail.
+    /// The object keys of the fork tests' heads: the child's and the source's (both live in the source's pool `test/exports/src`).
+    fn child_head_key() -> String {
+        format!("test/exports/src/{}", crate::head::key_of("child"))
+    }
+    fn src_head_key() -> String {
+        format!("test/exports/src/{}", crate::head::key_of("src"))
+    }
+
     #[derive(Debug, Default)]
     struct ForkFaultStore {
         inner: object_store::memory::InMemory,
@@ -10235,12 +10433,12 @@ mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for ForkFaultStore {
         async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
-            let child = location.as_ref().ends_with("/manifests/child");
+            let child = location.as_ref() == child_head_key();
             let put = self.inner.put_opts(location, payload, opts).await;
             if child && put.is_ok() {
                 self.child_in_store.store(true, Ordering::SeqCst);
                 if Self::take(&self.vanish_source_on_child_put) {
-                    self.inner.delete(&Path::from("test/exports/src/manifests/src")).await.unwrap();
+                    self.inner.delete(&Path::from(src_head_key())).await.unwrap();
                 }
                 if Self::take(&self.land_then_fail) {
                     return Err(Self::injected("503 SlowDown: the PUT was applied"));
@@ -10253,16 +10451,16 @@ mod tests {
         }
         async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             let key = location.as_ref();
-            if options.head && key.ends_with("/manifests/src") && self.child_in_store.load(Ordering::SeqCst) && Self::take(&self.fail_source_head) {
+            if key == src_head_key() && self.child_in_store.load(Ordering::SeqCst) && Self::take(&self.fail_source_head) {
                 return Err(Self::injected("500: the recheck's HEAD failed"));
             }
-            if !options.head && key.ends_with("/manifests/child") && Self::take(&self.fail_child_gets) {
+            if !options.head && key == child_head_key() && Self::take(&self.fail_child_gets) {
                 return Err(Self::injected("500: the rollback's read failed"));
             }
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            if location.as_ref().ends_with("/manifests/child") && Self::take(&self.fail_child_deletes) {
+            if location.as_ref() == child_head_key() && Self::take(&self.fail_child_deletes) {
                 return Err(Self::injected("500: the rollback's delete failed"));
             }
             self.inner.delete(location).await
@@ -10356,7 +10554,7 @@ mod tests {
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         assert!(matches!(failed, Err(RouterError::ForkSourceChanged { .. })), "{failed:?}");
         let mut expected = before.clone();
-        expected.remove("test/exports/src/manifests/src");
+        expected.remove(&src_head_key());
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
     }
 
@@ -10410,7 +10608,7 @@ mod tests {
 
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
-        store.fail_child_deletes.store(1, Ordering::SeqCst);
+        store.fail_child_deletes.store(100, Ordering::SeqCst); // an outage: past the delete's bounded retry
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         match &failed {
             Err(RouterError::ForkRollbackFailed { name, rollback, .. }) => {
@@ -10420,15 +10618,47 @@ mod tests {
             other => panic!("a rollback that could not delete must say so: {other:?}"),
         }
         assert_eq!(router.fork_rollback_failures(), 1);
-        assert!(store.keys().await.contains("test/exports/src/manifests/child"), "the manifest remains, loudly");
+        assert!(store.keys().await.contains(&child_head_key()), "the manifest remains, loudly");
 
         assert_eq!(router.owed_fork_children(), 1, "the leftover is owed, not forgotten");
         // The cleanup: the next create of the name deletes the owed child, then the fork goes through and is purged like any volume.
+        store.fail_child_deletes.store(0, Ordering::SeqCst); // the outage ends
         router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry settles the owed child and creates afresh");
         assert_eq!(router.owed_fork_children(), 0);
         router.save_export(&fork_child_config()).await.unwrap();
         router.purge_export("child", 0, 0).await.unwrap();
         assert_eq!(store.keys().await, before, "nothing of the fork is left after the retry and the purge");
+    }
+
+    /// A fork fails, its rollback delete fails, and the process restarts: the in-memory owed list is gone, and the child's `Creating` head pins its
+    /// packs as a GC root. The collector reclaims it once it is stale (`gc_liveness::creating_head_reapable`): not before. Red under
+    /// `mut_creating_reaped_early` (a young `Creating` head, whose create may still be running, is deleted).
+    #[tokio::test]
+    async fn a_failed_forks_forgotten_creating_head_is_reaped_once_stale() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        store.land_then_fail.store(1, Ordering::SeqCst);
+        store.fail_child_gets.store(1, Ordering::SeqCst);
+        store.fail_child_deletes.store(100, Ordering::SeqCst); // the rollback cannot delete
+        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        assert!(matches!(failed, Err(RouterError::ForkRollbackFailed { .. })), "{failed:?}");
+        assert_eq!(router.owed_fork_children(), 1);
+        // The restart: a new process on the same store knows nothing of the owed child.
+        drop(router);
+        store.fail_child_deletes.store(0, Ordering::SeqCst);
+        let temp2 = TempDir::new().unwrap();
+        let restarted = create_test_router_on(&temp2, store.clone()).await;
+        assert_eq!(restarted.owed_fork_children(), 0, "the owed list died with the process");
+        assert!(store.keys().await.contains(&child_head_key()), "the child's head still pins its packs");
+
+        let cs = ContentStore::new(store.clone(), "test/exports/src");
+        let now = chrono::Utc::now();
+        let young = crate::cli::gc::reap_stale_creating_heads_at(&cs, now).await;
+        assert_eq!(young, (0, 0), "a Creating head inside the margin may be a create still running");
+        assert!(store.keys().await.contains(&child_head_key()));
+        let stale = now + chrono::Duration::milliseconds(glidefs_kernels::gc_liveness::CREATING_REAP_MS as i64);
+        assert_eq!(crate::cli::gc::reap_stale_creating_heads_at(&cs, stale).await, (1, 0));
+        assert_eq!(store.keys().await, before, "the stale child head is reclaimed");
     }
 
     /// A rollback that cannot read the child (to compare it with what it sent) is `ForkRollbackFailed`, never a quiet success
@@ -10455,40 +10685,40 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (router, store, before) = fork_fault_setup(&temp).await;
 
-        // Another writer's volume under the child's name, fenced at a token above the fork's (0, 0).
-        let mut foreign = crate::block::volume_manifest::VolumeManifest::new(4 << 20, 131072);
-        foreign.generation = 7;
-        foreign.lease_revision = 1;
-        let foreign = foreign.serialize().unwrap();
-        store.inner.put(&Path::from("test/exports/src/manifests/child"), foreign.clone().into()).await.unwrap();
+        // Another writer's volume under the child's name (a different definition), held at a token above the fork's.
+        let foreign = crate::block::volume_manifest::VolumeManifest::new(4 << 20, 131072).serialize().unwrap();
+        let cs = ContentStore::new(store.clone(), "test/exports/src");
+        let made = cs.heads().unwrap().create("child", crate::block::fence::compose_token(7, 1), crate::head::HeadLife::Live, bytes::Bytes::from_static(br#"{"foreign":true}"#), foreign.clone().into()).await.unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
+        let theirs = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
 
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         assert!(failed.is_err(), "the create-only PUT was refused: {failed:?}");
-        let held = store.inner.get(&Path::from("test/exports/src/manifests/child")).await.expect("another writer's volume was deleted by a failed fork").bytes().await.unwrap();
-        assert_eq!(held.as_ref(), foreign.as_slice(), "another writer's manifest was changed");
+        let held = store.inner.get(&Path::from(child_head_key())).await.expect("another writer's volume was deleted by a failed fork").bytes().await.unwrap();
+        assert_eq!(held, theirs, "another writer's head was changed");
         let mut expected = before.clone();
-        expected.insert("test/exports/src/manifests/child".to_string());
+        expected.insert(child_head_key());
         assert_eq!(store.keys().await, expected);
     }
 
-    /// Two creators of one name from one source version PUT manifests that differ in their `writer` nonce, never byte-identical ones: the loser's
-    /// create-only PUT is refused and its rollback reads the winner's manifest as another writer's and keeps it. (Without the nonce the loser
-    /// reads the winner's bytes as its own, `Adopt`s them, and a later failure of either deletes the volume the other holds.)
+    /// Two creators of one name with one definition from one source are one create to the head register: the loser finds the winner's head by
+    /// its `def` and adopts it, and nothing it does afterwards deletes the volume the winner holds (a rollback deletes only a `Creating` head of
+    /// its own incarnation; this one is `Live`). A creator with another definition is refused (`a_fork_whose_publish_was_refused_...`).
     #[tokio::test]
     async fn two_creators_of_one_name_never_delete_each_others_manifest() {
         let temp = TempDir::new().unwrap();
         let (winner, store, _before) = fork_fault_setup(&temp).await;
         let temp2 = TempDir::new().unwrap();
         let loser = create_test_router_on(&temp2, store.clone()).await;
-        let child = Path::from("test/exports/src/manifests/child");
+        let child = Path::from(child_head_key());
 
         winner.create_export(fork_child_config(), false, Some("src"), None).await.expect("the winner creates the child");
         let held = store.inner.get(&child).await.unwrap().bytes().await.unwrap();
 
-        let refused = loser.create_export(fork_child_config(), false, Some("src"), None).await;
-        assert!(refused.is_err(), "the second creator of the name is refused, never adopted onto the winner's manifest: {refused:?}");
-        let after = store.inner.get(&child).await.expect("the loser's rollback deleted the winner's manifest").bytes().await.unwrap();
-        assert_eq!(after, held, "the winner's manifest changed");
+        let second = loser.create_export(fork_child_config(), false, Some("src"), None).await;
+        assert!(second.is_ok(), "the same create again is the same volume: {second:?}");
+        let after = store.inner.get(&child).await.expect("the loser deleted the winner's head").bytes().await.unwrap();
+        assert_eq!(after, held, "the winner's head changed");
         assert_eq!(loser.fork_rollback_failures(), 0);
     }
 
@@ -10513,11 +10743,7 @@ mod tests {
         // A stale token is refused: the manifest is fenced at a newer one.
         let fenced = {
             let cs = ContentStore::new(store.clone(), "test/exports/orphan");
-            let (bytes, etag) = cs.get_manifest("orphan").await.unwrap().unwrap();
-            let mut m = crate::block::volume_manifest::VolumeManifest::deserialize(&bytes).unwrap();
-            m.generation = 9;
-            m.lease_revision = 9;
-            cs.publish_manifest("orphan", m.serialize().unwrap(), &ManifestSeen::read(true, etag), 0).await.unwrap();
+            cs.heads().unwrap().attach("orphan", crate::block::fence::compose_token(9, 9)).await.unwrap();
             router.purge_export("orphan", 1, 1).await
         };
         assert!(matches!(fenced, Err(RouterError::Fenced { .. })), "a stale holder cannot purge a manifest it does not hold: {fenced:?}");
@@ -10525,7 +10751,7 @@ mod tests {
 
         router.purge_export("orphan", 9, 9).await.unwrap();
         assert!(!router.head_manifest("orphan", "orphan").await.unwrap(), "the purge found the manifest with no definition");
-        let left: Vec<String> = store.keys().await.difference(&before).filter(|k| k.contains("/manifests/")).cloned().collect();
+        let left: Vec<String> = store.keys().await.difference(&before).filter(|k| k.contains("/manifests/") || k.contains("/h/")).cloned().collect();
         assert!(left.is_empty(), "manifests left: {left:?}");
 
         // Idempotent: the purge of a name with nothing at all is a no-op.

@@ -242,6 +242,9 @@ mut_marker_never_reclaimed = []
 mut_unknown_reads_absent = []
 # A bless scratch cache's marker with no manifest yet reads reclaimable: the pack its bless is about to publish is deleted.
 mut_scratch_marker_reclaimable = []
+mut_scratch_reclaim_unexpired = []
+mut_creating_reaped_early = []
+mut_holder_stamp_all_heads = []
 # A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
 mut_scratch_markers_kept_after_drop = []
 # Every bless scratch cache holds the same token (0, 0): two blesses of one name share marker keys and one removes the other's.
@@ -711,6 +714,8 @@ mut_child_live_before_recheck = []
 mut_rollback_ignores_inc = []
 # A reader of a Creating head serves it.
 mut_attach_serves_creating = []
+# A create adopts whatever head stands at its name, whatever definition it records.
+mut_create_retry_adopts_other = []
 # A create whose put found a head at the name puts again instead of adopting it (liveness: the create never terminates against an existing head).
 mut_exists_retries_put = []
 

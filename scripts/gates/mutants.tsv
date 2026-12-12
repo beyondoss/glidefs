@@ -144,7 +144,6 @@ mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_flush_unwritten	-	kernels	-
 mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
-mut_fork_no_writer_nonce	-	glidefs:two_creators_of_one_name_never_delete_each_others_manifest	-
 mut_fork_recheck_ignores_source_head	y	kernels	-
 mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-
@@ -416,3 +415,8 @@ mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	-
+mut_metastore_cap_ignored	-	glidefs:a_value_over_the_backends_cap_is_refused_before_the_store_sees_it	-
+mut_create_retry_adopts_other	y	kernels	-
+mut_scratch_reclaim_unexpired	y	glidefs:a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused	-
+mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
+mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-

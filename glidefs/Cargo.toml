@@ -142,6 +142,9 @@ mut_delete_without_claim = ["glidefs-kernels/mut_delete_without_claim"]
 mut_marker_never_reclaimed = ["glidefs-kernels/mut_marker_never_reclaimed"]
 mut_unknown_reads_absent = ["glidefs-kernels/mut_unknown_reads_absent"]
 mut_scratch_marker_reclaimable = ["glidefs-kernels/mut_scratch_marker_reclaimable"]
+mut_scratch_reclaim_unexpired = ["glidefs-kernels/mut_scratch_reclaim_unexpired"]
+mut_creating_reaped_early = ["glidefs-kernels/mut_creating_reaped_early"]
+mut_holder_stamp_all_heads = ["glidefs-kernels/mut_holder_stamp_all_heads"]
 mut_scratch_markers_kept_after_drop = ["glidefs-kernels/mut_scratch_markers_kept_after_drop"]
 mut_scratch_token_shared = ["glidefs-kernels/mut_scratch_token_shared"]
 mut_drops_older_claim = ["glidefs-kernels/mut_drops_older_claim"]
@@ -178,7 +181,6 @@ mut_claim_collision_taken_back = ["glidefs-kernels/mut_claim_collision_taken_bac
 mut_claim_own_landed_refused = ["glidefs-kernels/mut_claim_own_landed_refused"]
 # `ContentStore::claim_pack` is a plain PUT again: a claim standing under the token is overwritten, not refused.
 mut_pack_claim_plain_put = []
-mut_fork_no_writer_nonce = []
 # a fork's child manifest is PUT unstamped and the attach seizes it with a second PUT: glidefs `a_tokened_fork_puts_its_manifest_once`.
 mut_fork_unstamped_child = []
 mut_orphan_purge_skips_pool = ["glidefs-kernels/mut_orphan_purge_skips_pool"]
@@ -293,6 +295,8 @@ mut_metastore_other_is_rejected = ["glidefs-kernels/mut_metastore_other_is_rejec
 mut_metastore_deleted_is_exists = ["glidefs-kernels/mut_metastore_deleted_is_exists"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
+# The metadata store's value bound (`MetaStore::max_value_bytes`) is not enforced: an oversized head body reaches the store instead of being refused.
+mut_metastore_cap_ignored = []
 mut_probe_landed_match_rejected = ["glidefs-kernels/mut_probe_landed_match_rejected"]
 mut_probe_foreign_match_accepted = ["glidefs-kernels/mut_probe_foreign_match_accepted"]
 mut_probe_applied_write_rejected = ["glidefs-kernels/mut_probe_applied_write_rejected"]
@@ -471,6 +475,7 @@ mut_zero_held_below_is_fenced = ["glidefs-kernels/mut_zero_held_below_is_fenced"
 mut_child_live_before_recheck = ["glidefs-kernels/mut_child_live_before_recheck"]
 mut_rollback_ignores_inc = ["glidefs-kernels/mut_rollback_ignores_inc"]
 mut_attach_serves_creating = ["glidefs-kernels/mut_attach_serves_creating"]
+mut_create_retry_adopts_other = ["glidefs-kernels/mut_create_retry_adopts_other"]
 # `promote_plan` mutants (kernels/Cargo.toml).
 mut_promote_indexes_before_recheck = ["glidefs-kernels/mut_promote_indexes_before_recheck"]
 mut_promote_rollback_ignores_etag = ["glidefs-kernels/mut_promote_rollback_ignores_etag"]

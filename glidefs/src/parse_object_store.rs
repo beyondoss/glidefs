@@ -17,6 +17,7 @@
 // under the License.
 
 use object_store::ClientOptions;
+use object_store::client::{HttpClient, HttpConnector, HttpErrorKind, ReqwestConnector};
 
 /// The object-store client's request timeout when none is configured. `glidefs_kernels::snapshot_owner::STORE_WRITE_SLACK_SECS` is at least
 /// the slack's request-timeout terms (`slack_tests`).
@@ -216,6 +217,24 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
+    parse_url_opts_retry_on(url, options, connect_timeout, request_timeout, retry, SharedHttp::default())
+}
+
+/// [`parse_url_opts_retry`] with an S3 store's HTTP client named: the one `http` holds, so a [`s3_conditional_delete_on`] built on the same
+/// `http` sends over this store's connection pool.
+pub fn parse_url_opts_retry_on<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+    retry: Option<object_store::RetryConfig>,
+    http: SharedHttp,
+) -> Result<(Box<dyn ObjectStore>, Path), object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
     let (scheme, path) = ObjectStoreScheme::parse(url)?;
     let path = Path::parse(path)?;
 
@@ -236,7 +255,7 @@ where
         ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()),
         ObjectStoreScheme::Memory => Box::new(InMemory::new()),
         ObjectStoreScheme::AmazonS3 => {
-            let builder = aws_builder(url, options, client_options);
+            let builder = aws_builder(url, options, client_options, http);
             Box::new(match retry {
                 Some(r) => builder.with_retry(r),
                 None => builder,
@@ -278,14 +297,14 @@ where
     Ok((store, path))
 }
 
-fn aws_builder<I, K, V>(url: &Url, options: I, client_options: ClientOptions) -> object_store::aws::AmazonS3Builder
+fn aws_builder<I, K, V>(url: &Url, options: I, client_options: ClientOptions, http: SharedHttp) -> object_store::aws::AmazonS3Builder
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: Into<String>,
 {
     options.into_iter().fold(
-        object_store::aws::AmazonS3Builder::new().with_url(url.to_string()).with_client_options(client_options),
+        object_store::aws::AmazonS3Builder::new().with_url(url.to_string()).with_client_options(client_options).with_http_connector(http),
         |builder, (key, value)| match key.as_ref().parse() {
             Ok(k) => builder.with_config(k, value),
             Err(_) => builder,
@@ -305,6 +324,22 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
+    s3_conditional_delete_on(url, options, connect_timeout, request_timeout, SharedHttp::default())
+}
+
+/// [`s3_conditional_delete`] sending over the HTTP client `http` holds (see [`SharedHttp`]).
+pub fn s3_conditional_delete_on<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+    http: SharedHttp,
+) -> Result<Option<S3Delete>, object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
     let (scheme, _) = ObjectStoreScheme::parse(url)?;
     if !matches!(scheme, ObjectStoreScheme::AmazonS3) {
         return Ok(None);
@@ -312,9 +347,44 @@ where
     let client_options = ClientOptions::default()
         .with_connect_timeout(connect_timeout.unwrap_or(Duration::from_secs(10)))
         .with_timeout(request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
-    let builder = aws_builder(url, options, client_options);
+    let builder = aws_builder(url, options, client_options, http.clone());
     let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
-    Ok(Some(S3Delete::new(Arc::new(builder.build()?), region)))
+    let store = Arc::new(builder.build()?);
+    // `build` has asked the connector for the client: the store's own, now shared.
+    let client = http.client().ok_or_else(|| object_store::Error::Generic { store: "S3", source: "the store built no HTTP client".into() })?;
+    Ok(Some(S3Delete::new(store, region, client)))
+}
+
+/// The HTTP client of an S3 store, held so a [`S3Delete`] can send over it. `object_store` asks its connector for the client once, with the
+/// [`ClientOptions`] of the store being built (timeouts, HTTP/1 only, shuffled addresses, no compression); this connector builds it the same way
+/// and keeps it, and every store built on the same `SharedHttp` gets that one client. Stores built on one `SharedHttp` must carry the same
+/// client options: the first build's win.
+#[derive(Clone, Debug, Default)]
+pub struct SharedHttp(Arc<std::sync::OnceLock<HttpClient>>);
+
+impl SharedHttp {
+    /// The client, once a store has been built on this.
+    pub fn client(&self) -> Option<HttpClient> {
+        self.0.get().cloned()
+    }
+}
+
+impl HttpConnector for SharedHttp {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        if let Some(c) = self.0.get() {
+            return Ok(c.clone());
+        }
+        let c = ReqwestConnector::default().connect(options)?;
+        // A concurrent first build keeps the winner's client: both are built from the same options.
+        Ok(self.0.get_or_init(|| c).clone())
+    }
+}
+
+static CONDITIONAL_DELETE_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Conditional DELETE tries that got no answer within the request timeout (`glidefs_conditional_delete_timeouts_total`).
+pub fn conditional_delete_timeouts() -> u64 {
+    CONDITIONAL_DELETE_TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// DeleteObject conditioned by `If-Match`, which `object_store` (0.12) has no call for (the same as instd's `state_backup::S3Delete`, which can
@@ -325,13 +395,16 @@ where
 pub struct S3Delete {
     store: Arc<object_store::aws::AmazonS3>,
     region: String,
-    http: reqwest::Client,
+    http: HttpClient,
 }
 
 impl S3Delete {
-    /// `region` is the one the store was built with (`us-east-1` when it names none).
-    pub fn new(store: Arc<object_store::aws::AmazonS3>, region: Option<String>) -> Self {
-        Self { store, region: region.unwrap_or_else(|| "us-east-1".into()), http: reqwest::Client::new() }
+    /// `region` is the one the store was built with (`us-east-1` when it names none). `http` is the store's own client (`SharedHttp`): its
+    /// connection pool and its client options, so a request here is one `object_store` would send. Its timeout (the store's `request_timeout`,
+    /// default [`DEFAULT_REQUEST_TIMEOUT`]) bounds every request: a DELETE that never answers is a try with no answer, counted in
+    /// [`conditional_delete_timeouts`] and repeated.
+    pub fn new(store: Arc<object_store::aws::AmazonS3>, region: Option<String>, http: HttpClient) -> Self {
+        Self { store, region: region.unwrap_or_else(|| "us-east-1".into()), http }
     }
 
     /// The signed request: `DELETE <url>` with `If-Match: <etag>`.
@@ -359,23 +432,44 @@ impl S3Delete {
         Ok(url)
     }
 
-    /// Delete `key` only if it is still at `etag`: `Ok(true)` removed or already gone, `Ok(false)` replaced since.
+    /// Delete `key` only if it is still at `etag`: `Ok(true)` removed or already gone, `Ok(false)` replaced since. This call bypasses `object_store`'s
+    /// retry, so a 5xx (S3's 503 SlowDown on a hot prefix) or a transport error is sent again here, signed afresh, after a jittered doubling wait,
+    /// `attempts::Site::ConditionalDelete` times at most. Safe to repeat: a delete that applied answers 404 (done). A 412 or any other status is final.
     pub async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String> {
+        use glidefs_kernels::attempts::{BACKOFF_START_MS, Next, Site, backoff_after, next_try, status_is_transient};
+        let mut failed = 0u32;
+        let mut wait = BACKOFF_START_MS;
+        loop {
+            let (transient, err) = match self.delete_if_match_once(key, etag).await {
+                Ok(Ok(done)) => return Ok(done),
+                Ok(Err(status)) => (status_is_transient(status), format!("conditional DELETE returned {status}")),
+                Err(e) => (true, e),
+            };
+            failed += 1;
+            if next_try(Site::ConditionalDelete, failed, transient) == Next::GiveUp {
+                return Err(err);
+            }
+            let jitter = rand::random::<u64>() % (wait / 2 + 1);
+            tokio::time::sleep(Duration::from_millis(wait - jitter)).await;
+            wait = backoff_after(wait);
+        }
+    }
+
+    /// One conditional DELETE: `Ok(Ok(done))` the answer, `Ok(Err(status))` a status that is not an answer, `Err` no answer.
+    async fn delete_if_match_once(&self, key: &Path, etag: &str) -> Result<Result<bool, u16>, String> {
         let credential = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
         let req = self.request(&self.object_url(key).await?, etag, &credential)?;
-        let (parts, _) = req.into_parts();
-        let resp = self
-            .http
-            .request(parts.method, parts.uri.to_string())
-            .headers(parts.headers)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        match resp.status().as_u16() {
+        let resp = self.http.execute(req).await.map_err(|e| {
+            if e.kind() == HttpErrorKind::Timeout {
+                CONDITIONAL_DELETE_TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            e.to_string()
+        })?;
+        Ok(match resp.status().as_u16() {
             200 | 204 | 404 => Ok(true),
             412 => Ok(false),
-            s => Err(format!("conditional DELETE returned {s}")),
-        }
+            s => Err(s),
+        })
     }
 }
 
@@ -404,11 +498,10 @@ impl S3Delete {
             req.headers_mut().insert(*k, http::HeaderValue::from_str(v).map_err(|e| e.to_string())?);
         }
         object_store::aws::AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut req, None);
-        let (parts, body) = req.into_parts();
-        let body = body.as_bytes().map(|b| b.to_vec()).unwrap_or_default();
-        let resp = self.http.request(parts.method, parts.uri.to_string()).headers(parts.headers).body(body).send().await.map_err(|e| e.to_string())?;
-        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
-        Ok((status, headers, resp.text().await.map_err(|e| e.to_string())?))
+        let resp = self.http.execute(req).await.map_err(|e| e.to_string())?;
+        let (parts, body) = resp.into_parts();
+        let text = String::from_utf8(body.bytes().await.map_err(|e| e.to_string())?.to_vec()).map_err(|e| e.to_string())?;
+        Ok((parts.status.as_u16(), parts.headers, text))
     }
 
     /// Create `key` with `body` as a one-part multipart upload completed with `If-None-Match: *` (clause C1-mp): `Ok(true)` created, `Ok(false)`
@@ -742,6 +835,8 @@ mod slack_tests {
         pub struct Fake {
             pub etag: Mutex<Option<String>>,
             pub asked: Mutex<Vec<Option<String>>>,
+            /// How many of the next DELETEs answer `status` before the object is consulted.
+            pub fail: Mutex<(u32, u16)>,
         }
         pub async fn serve(fake: Arc<Fake>) -> std::net::SocketAddr {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -756,8 +851,13 @@ mod slack_tests {
                             async move {
                                 let want = req.headers().get("if-match").map(|v| v.to_str().unwrap().to_string());
                                 fake.asked.lock().unwrap().push(want.clone());
+                                let injected = {
+                                    let mut f = fake.fail.lock().unwrap();
+                                    if f.0 > 0 { f.0 -= 1; Some(f.1) } else { None }
+                                };
                                 let mut cur = fake.etag.lock().unwrap();
                                 let status = match (&*cur, want) {
+                                    _ if injected.is_some() => injected.unwrap(),
                                     (None, _) => 404,
                                     (Some(c), Some(w)) if *c != w => 412,
                                     _ => {
@@ -781,23 +881,25 @@ mod slack_tests {
     }
 
     fn s3_at(endpoint: &str) -> S3Delete {
+        let http = SharedHttp::default();
         let store = object_store::aws::AmazonS3Builder::new()
             .with_region("eu-west-1")
             .with_bucket_name("bk")
             .with_endpoint(endpoint)
-            .with_allow_http(true)
+            .with_client_options(ClientOptions::default().with_allow_http(true).with_timeout(Duration::from_secs(30)))
+            .with_http_connector(http.clone())
             .with_access_key_id("AKIDEXAMPLE")
             .with_secret_access_key("secret")
             .build()
             .unwrap();
-        S3Delete::new(Arc::new(store), Some("eu-west-1".into()))
+        S3Delete::new(Arc::new(store), Some("eu-west-1".into()), http.client().expect("the store built a client"))
     }
 
     /// The conditional DELETE leaves an object a newer writer replaced (412) and removes the one at the version it read; a gone object is
     /// a finished delete. Red under `mut_sweep_ignores_version`, which sends no `If-Match`.
     #[tokio::test]
     async fn the_conditional_delete_leaves_a_replaced_object() {
-        let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default() });
+        let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default(), fail: Default::default() });
         let addr = fake_s3::serve(Arc::clone(&fake)).await;
         let d = s3_at(&format!("http://{addr}"));
         let key = Path::from("index/snapshots/vol@1.json");
@@ -807,6 +909,70 @@ mod slack_tests {
         assert!(fake.etag.lock().unwrap().is_none(), "the current version is removed");
         assert!(d.delete_if_match(&key, "\"v2\"").await.unwrap(), "a repeat finds it gone");
         assert!(fake.asked.lock().unwrap().iter().all(|h| h.is_some()), "every DELETE carried If-Match");
+    }
+
+    /// A conditional DELETE answered 503 (SlowDown) is sent again and lands when the store recovers; a 412 is never repeated, and a store that
+    /// keeps throttling gets exactly `bound(ConditionalDelete)` tries. Red under `mut_attempts_unbounded` (it never gives up) and when the
+    /// retry is removed (the first 503 is the answer).
+    #[tokio::test]
+    async fn a_throttled_conditional_delete_is_sent_again_and_a_412_is_not() {
+        let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default(), fail: std::sync::Mutex::new((3, 503)) });
+        let addr = fake_s3::serve(Arc::clone(&fake)).await;
+        let d = s3_at(&format!("http://{addr}"));
+        let key = Path::from("heads/vol");
+        assert!(d.delete_if_match(&key, "\"v2\"").await.unwrap(), "lands after three 503s");
+        assert_eq!(fake.asked.lock().unwrap().len(), 4);
+        assert!(fake.etag.lock().unwrap().is_none());
+
+        *fake.etag.lock().unwrap() = Some("\"v9\"".into());
+        fake.asked.lock().unwrap().clear();
+        assert!(!d.delete_if_match(&key, "\"v2\"").await.unwrap());
+        assert_eq!(fake.asked.lock().unwrap().len(), 1, "a 412 is a newer writer's answer: one try");
+
+        *fake.fail.lock().unwrap() = (1000, 503);
+        fake.asked.lock().unwrap().clear();
+        let err = d.delete_if_match(&key, "\"v9\"").await.unwrap_err();
+        assert!(err.contains("503"), "{err}");
+        assert_eq!(fake.asked.lock().unwrap().len() as u32, glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::ConditionalDelete));
+
+        *fake.fail.lock().unwrap() = (1000, 409);
+        fake.asked.lock().unwrap().clear();
+        assert!(d.delete_if_match(&key, "\"v9\"").await.is_err());
+        assert_eq!(fake.asked.lock().unwrap().len(), 1, "a 409 is a racing writer, not a throttle: one try");
+    }
+
+    /// A DELETE that never answers is a try with no answer: it times out, is repeated `bound(ConditionalDelete)` times, counted, and the call
+    /// ends in an error (the purge books it owed) within the bound. Red under `mut_attempts_unbounded` and when `send` has no timeout (hangs).
+    #[tokio::test]
+    async fn a_conditional_delete_that_never_answers_ends_as_an_error_within_the_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let h = Arc::clone(&held);
+        tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                socks.push(sock); // accepted, never answered
+            }
+        });
+        let http = SharedHttp::default();
+        let store = object_store::aws::AmazonS3Builder::new()
+            .with_region("eu-west-1")
+            .with_bucket_name("bk")
+            .with_endpoint(format!("http://{addr}"))
+            .with_client_options(ClientOptions::default().with_allow_http(true).with_timeout(Duration::from_millis(100)))
+            .with_http_connector(http.clone())
+            .with_access_key_id("AKIDEXAMPLE")
+            .with_secret_access_key("secret")
+            .build()
+            .unwrap();
+        let d = S3Delete::new(Arc::new(store), Some("eu-west-1".into()), http.client().expect("the store built a client"));
+        let before = conditional_delete_timeouts();
+        let r = tokio::time::timeout(Duration::from_secs(30), d.delete_if_match(&Path::from("heads/vol"), "\"v1\"")).await.expect("the call ends within the bound");
+        assert!(r.is_err());
+        let tries = glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::ConditionalDelete);
+        assert!(conditional_delete_timeouts() - before >= u64::from(tries), "every try timed out and was counted");
     }
 
     /// A fake S3 for the multipart protocol on one key: `POST ?uploads` answers an upload id, `PUT ?partNumber` an ETag, `POST ?uploadId`

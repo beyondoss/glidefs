@@ -1704,6 +1704,14 @@ where
                 let _ = writeln!(output, "# HELP glidefs_owed_attempts_total Replays of owed cleanups attempted (a rate that stays up is a store that will not take the delete)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_attempts_total counter");
                 let _ = writeln!(output, "glidefs_owed_attempts_total {}", router.owed_attempts_total());
+                let _ = writeln!(output, "# HELP glidefs_conditional_delete_timeouts_total Conditional DELETE tries (head and index deletes) that got no answer within the request timeout");
+                let _ = writeln!(output, "# TYPE glidefs_conditional_delete_timeouts_total counter");
+                let _ = writeln!(output, "glidefs_conditional_delete_timeouts_total {}", crate::parse_object_store::conditional_delete_timeouts());
+                let _ = writeln!(output, "# HELP glidefs_owed_purge_failures_total Purges that failed and were booked owed, by error kind");
+                let _ = writeln!(output, "# TYPE glidefs_owed_purge_failures_total counter");
+                for (kind, n) in router.owed_purge_failures() {
+                    let _ = writeln!(output, "glidefs_owed_purge_failures_total{{kind=\"{kind}\"}} {n}");
+                }
                 let _ = writeln!(output, "# HELP glidefs_owed_oldest_age_seconds Age of the oldest owed cleanup, 0 when none (alert: > 3600)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_oldest_age_seconds gauge");
                 let _ = writeln!(output, "glidefs_owed_oldest_age_seconds {}", router.owed_oldest_age_secs());
@@ -2354,9 +2362,13 @@ mod tests {
             "test/exports/custompool",
         );
         let seed = crate::block::volume_manifest::VolumeManifest::new(10 * 1024 * 1024, 128 * 1024);
-        cs.seed_manifest("vol1", seed.serialize().unwrap())
+        let made = cs
+            .heads()
+            .unwrap()
+            .create("vol1", 0, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), seed.serialize().unwrap().into())
             .await
             .unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
 
         // Node B re-attaches by name alone (no physical coords exist anymore).
         let temp_b = TempDir::new().unwrap();
@@ -2415,7 +2427,7 @@ mod tests {
             Arc::clone(&shared),
             "test/exports/vol1",
         );
-        let (owner_before, _) = cs.get_manifest("vol1").await.unwrap().unwrap();
+        let owner_before = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
 
         // The old owner's release-time drain: typed, stable, repeatable.
         for _ in 0..2 {
@@ -2440,8 +2452,8 @@ mod tests {
 
         // The old owner never wrote: the new owner's manifest is byte-identical
         // and it still serves the volume.
-        let (owner_after, _) = cs.get_manifest("vol1").await.unwrap().unwrap();
-        assert_eq!(&owner_after[..], &owner_before[..]);
+        let owner_after = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
+        assert_eq!(owner_after, owner_before);
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
     }
@@ -2740,7 +2752,7 @@ mod tests {
         fail_puts: std::sync::atomic::AtomicBool,
         /// The next this-many PUTs of the definition `vol1/export.json` fail without landing: the create has written its manifest, then cannot save.
         fail_definition_puts: std::sync::atomic::AtomicU32,
-        /// The next this-many DELETEs of a `manifests/vol1` object fail.
+        /// The next this-many DELETEs of the volume `vol1`'s head fail.
         fail_manifest_deletes: std::sync::atomic::AtomicU32,
     }
 
@@ -2820,7 +2832,7 @@ mod tests {
         }
 
         async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-            if location.as_ref().ends_with("/manifests/vol1")
+            if location.as_ref().ends_with(&format!("/{}", crate::head::key_of("vol1")))
                 && self
                     .fail_manifest_deletes
                     .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
@@ -2906,8 +2918,8 @@ mod tests {
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
 
-        // Arm the failure: any PUT to S3 (including save_export) returns Err.
-        store.set_fail(true);
+        // Arm the failure: the definition's PUT (save_export) returns Err; the volume's head is already written and is unwound.
+        store.fail_definition_puts.store(1, std::sync::atomic::Ordering::SeqCst);
         let resp = request(
             &router,
             Method::PUT,
@@ -2991,12 +3003,13 @@ mod tests {
         let router = create_test_router_with_store(&temp, store.clone()).await;
 
         store.fail_definition_puts.store(1, std::sync::atomic::Ordering::SeqCst);
-        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst); // an outage: past the delete's bounded retry
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let left = keys(&store).await;
-        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "the failed purge left the manifest: {left:?}");
+        assert!(left.iter().any(|k| k.ends_with(&format!("/{}", crate::head::key_of("vol1")))), "the failed purge left the manifest: {left:?}");
         assert!(router.unsaved_unwind_failures() >= 1, "the failure is counted");
+        store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst); // the outage ends
 
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert!(resp.status().is_success(), "{}", resp.status());
@@ -3013,13 +3026,14 @@ mod tests {
         let router = create_test_router_with_store(&temp, store.clone()).await;
 
         store.fail_definition_puts.store(1, std::sync::atomic::Ordering::SeqCst);
-        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst); // an outage: past the delete's bounded retry
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(keys(&store).await.iter().any(|k| k.ends_with("/manifests/vol1")), "the failed purge left the manifest");
+        assert!(keys(&store).await.iter().any(|k| k.ends_with(&format!("/{}", crate::head::key_of("vol1")))), "the failed purge left the manifest");
         assert_eq!(router.owed_cleanups(), 1, "the failed cleanup is owed, not left to a purge nobody may send");
 
         // A restart over the same cache dir resumes it, and its pass deletes the manifest.
+        store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst); // the outage ends
         drop(router);
         let restarted = create_test_router_with_store(&temp, store.clone()).await;
         assert_eq!(restarted.owed_cleanups(), 1, "the journal survives the restart");
@@ -3041,19 +3055,20 @@ mod tests {
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
 
-        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst); // an outage: past the delete's bounded retry
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
         assert_eq!(router.owed_cleanups(), 1);
         assert!(!keys(&store).await.is_empty());
 
         // The first replay fails too (the store still 503s): the entry stays, is counted, and waits before the next attempt.
-        store.fail_manifest_deletes.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst); // an outage: past the delete's bounded retry
         router.settle_owed().await;
         assert_eq!((router.owed_cleanups(), router.owed_attempts_total()), (1, 1));
         router.settle_owed().await;
         assert_eq!(router.owed_attempts_total(), 1, "an entry still inside its wait was attempted again");
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst); // the outage ends
 
         router.settle_owed().await;
         assert!(keys(&store).await.is_empty(), "the pass left objects: {:?}", keys(&store).await);
@@ -3099,7 +3114,7 @@ mod tests {
 
         router.unwind_failed_create("vol1", "nbd", Some(&a)).await.unwrap();
         let left = keys(&store).await;
-        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "a defined volume's manifest was purged: {left:?}");
+        assert!(left.iter().any(|k| k.ends_with(&format!("/{}", crate::head::key_of("vol1")))), "a defined volume's manifest was purged: {left:?}");
         assert!(left.iter().any(|k| k.ends_with("/vol1/export.json")), "its definition was purged: {left:?}");
     }
 
@@ -3117,7 +3132,7 @@ mod tests {
 
         let _ = router.unwind_failed_create("vol1", "nbd", Some(&a)).await;
         let left = keys(&store).await;
-        assert!(left.iter().any(|k| k.ends_with("/manifests/vol1")), "B's live manifest was purged: {left:?}");
+        assert!(left.iter().any(|k| k.ends_with(&format!("/{}", crate::head::key_of("vol1")))), "B's live manifest was purged: {left:?}");
     }
 
     /// The mapping a full ublk server takes to the wire: 507 `ublk_capacity`, and any other
@@ -4389,9 +4404,9 @@ mod tests {
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
         // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
-        // snapshot's manifest after the child is PUT: the source is served from the cache with no HEAD of its own), 2 PUTs (the child
-        // manifest, the definition), 0 LISTs.
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 2, 0), "{}", store.table());
+        // snapshot's manifest after the child head is created: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
+        // head `Creating`, the child head `Live`, the definition), 0 LISTs. v5.1 s6: one more PUT than the manifest-object fork it replaces (see the PR).
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -4494,13 +4509,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         eprintln!("== TOKENED FORK requests ==\n{}", store.table());
         eprintln!("TOKENED FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
-        assert_eq!(store.count("PUT", "/manifests/box1"), 1, "the child manifest is PUT once:\n{}", store.table());
-        assert_eq!(store.total("PUT"), 2, "the child manifest and the definition:\n{}", store.table());
+        let head_key = format!("/{}", crate::head::key_of("box1"));
+        assert_eq!(store.count("PUT", &head_key), 2, "the child head is PUT twice, Creating then Live, never a third time (a seize):\n{}", store.table());
+        assert_eq!(store.total("PUT"), 3, "the child head twice and the definition:\n{}", store.table());
 
-        // The one PUT carries the caller's token and the attempt's nonce, as the seize would have written them.
-        let stored = object_store::ObjectStore::get(&store.inner, &object_store::path::Path::from("test/exports/base/manifests/box1")).await.unwrap().bytes().await.unwrap();
-        let vm = crate::block::volume_manifest::VolumeManifest::deserialize(&stored).unwrap();
-        assert_eq!((vm.generation, vm.lease_revision), (2, 1));
+        // The head carries the caller's token from its first PUT, and the manifest the attempt's nonce, as the seize would have written them.
+        let stored = object_store::ObjectStore::get(&store.inner, &object_store::path::Path::from(format!("test/exports/base/{}", crate::head::key_of("box1")))).await.unwrap().bytes().await.unwrap();
+        let (fresh, body) = crate::head::decode(&crate::head::key_of("box1"), &stored).unwrap();
+        assert_eq!(fresh.head().tok, crate::block::fence::compose_token(2, 1));
+        let vm = crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest).unwrap();
         assert_ne!(vm.writer, 0, "the attempt's nonce rides on the manifest, so its unwind deletes it");
 
         // The fence is unchanged: a node attaching the name with a lower token is refused, the same token is granted.
@@ -4563,7 +4580,7 @@ mod tests {
         assert_eq!(router.fork_stale_cache_retries(), 1, "the retry is counted");
         // Attempt 1 (cached): PUT child, HEAD recheck (moved), DELETE child. Attempt 2 (store): GET source, PUT child, HEAD recheck, PUT definition.
         assert_eq!(store.count("HEAD", "/snapshots/base/"), 2, "{}", store.table());
-        assert_eq!(store.count("DELETE", "manifests/stale1"), 1, "the first child is rolled back:\n{}", store.table());
+        assert_eq!(store.count("DELETE", &format!("/{}", crate::head::key_of("stale1"))), 1, "the first child is rolled back:\n{}", store.table());
         assert_eq!(store.count("GET", "/snapshots/base/"), 1, "the retry reads the store:\n{}", store.table());
         assert_eq!(store.count("PUT", "/stale1/export.json"), 1, "{}", store.table());
 
@@ -4572,7 +4589,7 @@ mod tests {
         let resp = request(&router, Method::PUT, "/api/exports/stale2", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(store.count("HEAD", "/snapshots/base/"), 1, "{}", store.table());
-        assert_eq!(store.count("DELETE", "manifests/"), 0, "{}", store.table());
+        assert_eq!(store.count("DELETE", "/h/"), 0, "{}", store.table());
         assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
     }
 

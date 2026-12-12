@@ -52,6 +52,9 @@ pub enum Site {
     PackReupload,
     /// `ContentStore::upload_pack`'s single PUT: a create-only PUT answered `AlreadyExists` and the HEAD found the key absent (`pack_put`); then an error.
     PackCreate,
+    /// `S3Delete::delete_if_match`: the conditional DELETE answered a 5xx (S3's 503 SlowDown under a hot prefix) or no answer; it is sent again after a
+    /// jittered, doubling wait (`backoff_after`), then the caller gets the error. A 412 (a newer writer) or any other status is never sent again.
+    ConditionalDelete,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -68,7 +71,17 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::ProbeReread => 3,
         Site::PackReupload => 3,
         Site::PackCreate => 3,
+        Site::ConditionalDelete => 6,
     }
+}
+
+/// Whether an S3 status is a throttle or a server fault a repeat can cure (500, 502, 503, 504). A 409 (a racing conditional write), a 412 (a newer
+/// writer) and the 4xx are answers about the object, not about the store: never repeated as if the store were slow.
+pub fn status_is_transient(status: u16) -> (r: bool)
+    ensures
+        r == (status == 500 || status == 502 || status == 503 || status == 504),
+{
+    status == 500 || status == 502 || status == 503 || status == 504
 }
 
 /// The number of tries a site makes at most (every site makes at least one).
@@ -90,6 +103,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::ProbeReread => 3,
         Site::PackReupload => 3,
         Site::PackCreate => 3,
+        Site::ConditionalDelete => 6,
     }
 }
 
