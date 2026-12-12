@@ -771,6 +771,9 @@ pub struct ExportRouter {
     /// The store's conditional DELETE (S3 `If-Match`): a refused promote removes the base its own PUT wrote with it, and with nothing else. `None`
     /// on a store without one: the rollback then fails loud and the base stays counted (`unindexed_bases`).
     cond_delete: Option<Arc<dyn crate::metastore::CondDelete>>,
+    /// The daemon's metadata store, opened at startup (`metastore::open`): every pool's head register lives in it. Unset only in tests, whose pools
+    /// get an object-store stand-in; a production pool without it cannot make a head register.
+    meta: Option<Arc<dyn crate::metastore::MetaStore>>,
     /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
     #[cfg(any(test, feature = "test-utils"))]
     create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
@@ -1090,6 +1093,12 @@ impl ExportRouter {
         self.cond_delete.clone().unwrap_or_else(|| Arc::new(NoCondDelete))
     }
 
+    /// The metadata store every pool's head register lives in (S3 Standard or DynamoDB, as `[metastore]` says).
+    pub fn with_metastore(mut self, meta: Arc<dyn crate::metastore::MetaStore>) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
     /// Create a new export router.
     pub async fn new(config: RouterConfig) -> Result<Self, RouterError> {
         let s3_circuit_breaker = Arc::new(CircuitBreaker::new(
@@ -1187,6 +1196,7 @@ impl ExportRouter {
             fork_rollback_failures: AtomicU64::new(0),
             unindexed_bases: AtomicU64::new(0),
             cond_delete,
+            meta: None,
             #[cfg(any(test, feature = "test-utils"))]
             create_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
@@ -1232,7 +1242,7 @@ impl ExportRouter {
     pub async fn prewarm_base_caches(&self, s3_prefix: &str) {
         use futures::stream::{self, StreamExt};
 
-        let cs = ContentStore::new(Arc::clone(&self.object_store), s3_prefix, self.store_cond_delete())
+        let cs = ContentStore::new(Arc::clone(&self.object_store), s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
 
         let manifests = match cs.list_all_manifests().await {
@@ -2303,7 +2313,7 @@ impl ExportRouter {
         let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
 
         // Content-addressed pack storage with circuit breaker + concurrency limits
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete())
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -3402,7 +3412,7 @@ impl ExportRouter {
         manifest_name: &str,
     ) -> Result<bool, RouterError> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete())
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         // A name with no `/` may be a volume (its manifest is its head's) or a tag (a `manifests/{tag}` object): the head first, then the object.
         if !manifest_name.contains('/') && !manifest_name.starts_with("bless-oci-")
@@ -3429,7 +3439,7 @@ impl ExportRouter {
     /// shared S3 infra (circuit breaker + transfer semaphores).
     fn content_store_for_prefix(&self, s3_prefix: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete())
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -3690,7 +3700,7 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         // The bless's own store: the scratch's pending markers live in it, so its end releases them (`ContentStore::end_scratch`).
         let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base, self.store_cond_delete()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
         }
@@ -4835,7 +4845,7 @@ impl ExportRouter {
                 Ok(Some(config)) => {
                     let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
                     Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete())
+                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone())
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     )
                 }
@@ -4845,7 +4855,7 @@ impl ExportRouter {
                 Ok(None) => {
                     use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let cs = Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name), self.store_cond_delete())
+                        ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name), self.store_cond_delete()).with_metastore(self.meta.clone())
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     );
                     let read = match cs.heads() {
@@ -5399,7 +5409,7 @@ impl ExportRouter {
 
     fn unsaved_store(&self, pool: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, pool);
-        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
+        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
     }
 
     /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
@@ -5825,7 +5835,7 @@ impl ExportRouter {
         match self.load_export(name).await {
             Ok(Some(config)) => {
                 let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
-                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
                 self.purge_s3_state(name, config.s3_prefix(), &cs).await?;
             }
             Ok(None) => {
@@ -5835,7 +5845,7 @@ impl ExportRouter {
                 {
                     use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let s3_prefix = format!("{}/exports/{}", self.db_path, name);
-                    let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+                    let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
                     let (read, err) = match cs.heads()?.read(name).await {
                         Ok(Some(_)) => (OrphanRead::Manifest, None),
                         Ok(None) => (OrphanRead::Nothing, None),
@@ -7264,6 +7274,46 @@ mod tests {
         assert!(left.is_empty(), "a purge left {left:?}");
     }
 
+    /// The head register lives in the daemon's metadata store (`with_metastore`), whichever backend it is, and nowhere else: a DynamoDB-shaped store
+    /// holds every head from create (and a fork's child, a drain's commit) to purge, the collector's root scan finds them there, and the object
+    /// store holds no `h/` key at any step. Red under `mut_heads_in_object_store` (the head register ignores the store and writes the object store).
+    #[tokio::test]
+    async fn heads_land_in_the_metastore_and_never_in_the_object_store() {
+        use crate::metastore::MemMetaStore;
+        let temp = TempDir::new().unwrap();
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        let meta = Arc::new(MemMetaStore::default());
+        let router = create_test_router_on(&temp, objects.clone()).await.with_metastore(meta.clone());
+        let no_h_in_objects = || async {
+            let keys: Vec<String> = futures::StreamExt::collect::<Vec<_>>(objects.list(None)).await.into_iter().map(|m| m.unwrap().location.to_string()).collect();
+            assert!(!keys.iter().any(|k| k.contains("/h/")), "a head is in the object store: {keys:?}");
+        };
+
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        router.drain_export("src").await.unwrap();
+        let src = format!("exports/src/{}", crate::head::key_of("src"));
+        assert_eq!(meta.keys(), vec![src.clone()], "the volume's head is in the metadata store");
+        no_h_in_objects().await;
+
+        router.create_export(fork_child_config(), false, Some("src"), None).await.unwrap();
+        let child = format!("exports/src/{}", crate::head::key_of("child"));
+        let mut both = vec![src.clone(), child.clone()];
+        both.sort();
+        assert_eq!(meta.keys(), both, "the fork's head is in the metadata store");
+        assert!(meta.grants_checked() > 0, "a create goes through the store's before_grant gate (CE-D1) via the scoped view");
+        no_h_in_objects().await;
+
+        // The collector's root scan reads the heads from the metadata store: both volumes' packs are named.
+        let cs = ContentStore::new_for_test(objects.clone(), "test/exports/src").with_metastore(Some(meta.clone()));
+        assert_eq!(cs.heads().unwrap().names().await.unwrap().len(), 2);
+        assert_eq!(crate::cli::gc::scan_heads_for_test(&cs).await, (true, 2), "the root scan read both heads from the metadata store");
+
+        router.purge_export("child", 0, 0).await.unwrap();
+        assert_eq!(meta.keys(), vec![src], "the purge deleted the child's head from the metadata store");
+        no_h_in_objects().await;
+    }
+
     /// A definition that cannot be read fails the discovery: a list that omits it silently is not the set of exports.
     #[tokio::test]
     async fn discover_exports_fails_on_an_unreadable_definition() {
@@ -8229,6 +8279,9 @@ mod tests {
         probe: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
         held: parking_lot::Mutex<Vec<(String, bool)>>,
         fail_epoch: AtomicU32,
+        /// Capture (head bytes, snapshot bytes) as a snapshot PUT lands.
+        capture_at_snapshot: std::sync::atomic::AtomicBool,
+        at_snapshot: parking_lot::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     /// Fail the next DELETEs (a take-back that the store does not confirm).
     fail_delete: AtomicU32,
         /// When a key ending in `.0` is PUT, delete the key `.1`.
@@ -8276,7 +8329,16 @@ mod tests {
                 self.held.lock().push((key.clone(), probe()));
             }
             self.log.lock().push(format!("PUT {key}"));
+            let snap = (key.contains("/snapshots/") && self.capture_at_snapshot.load(Ordering::SeqCst)).then(|| bytes::Bytes::from(payload.clone()));
             let put = self.inner.put_opts(location, payload, opts).await;
+            if let Some(snap) = snap.filter(|_| put.is_ok()) {
+                use futures::TryStreamExt;
+                let head_key = crate::head::key_of("src");
+                let all: Vec<object_store::ObjectMeta> = self.inner.list(None).try_collect().await.unwrap();
+                let at = all.into_iter().find(|m| m.location.as_ref().ends_with(&head_key)).expect("the head is stored");
+                let head = self.inner.get(&at.location).await.unwrap().bytes().await.unwrap();
+                *self.at_snapshot.lock() = Some((head.to_vec(), snap.to_vec()));
+            }
             let vanish = self.vanish_on_put.lock().clone();
             if let Some((when, victim)) = vanish {
                 if key.ends_with(&when) {
@@ -8484,6 +8546,34 @@ mod tests {
         let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
         let published = store.position(&format!("/{}", crate::head::key_of("child"))).expect("the head was published");
         assert!(moved < published, "the epoch moved after the head: {:?}", store.puts());
+    }
+
+    /// Pins why the owed bump may live in memory (gc_hop `lemma_a_root_the_epoch_never_covered_is_owed`). The process dies after a cut's
+    /// snapshot PUT, before its epoch bump: the store captures, as the snapshot lands, the head it stores at that instant, and the bump and
+    /// the take-back then fail (the stored state a crash leaves). Every pack the landed snapshot names must be named by that stored head, so
+    /// nothing but a head publish (gated on the owed bump, `fence_before_publish`) can drop one. Red under `mut_hop_snapshot_before_head`
+    /// (the cut lands its snapshot before the head commits).
+    #[tokio::test]
+    async fn a_snapshot_that_lands_names_only_packs_the_stored_head_names() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        router.get_handler("src").await.unwrap().write(4096, &[0xBB; 4096], false).await.unwrap();
+        store.capture_at_snapshot.store(true, Ordering::SeqCst);
+        store.fail_epoch.store(10, Ordering::SeqCst);
+        store.fail_delete.store(10, Ordering::SeqCst);
+        // The cut dies at the bump: its snapshot stands, the epoch never moved.
+        let _ = router.snapshot_export("src", None).await;
+        assert!(store.position("/copy.epoch").is_none(), "the epoch moved: this is not the crash window");
+        let (head_bytes, snap_bytes) = store.at_snapshot.lock().clone().expect("the snapshot PUT was seen");
+        let (_, body) = crate::head::decode("head", &bytes::Bytes::from(head_bytes)).expect("the stored head decodes");
+        let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest).unwrap();
+        let snapshot = crate::block::volume_manifest::VolumeManifest::deserialize(&snap_bytes).unwrap();
+        let named: Vec<_> = stored.all_pack_ids().iter().map(|p| format!("{p:?}")).collect();
+        let cut = snapshot.all_pack_ids();
+        assert!(!cut.is_empty());
+        for p in cut {
+            assert!(named.contains(&format!("{p:?}")), "the landed snapshot names {p:?}, which the stored head did not name");
+        }
     }
 
     /// A tag of the live manifest whose epoch cannot move is taken back: the call fails and no tag is left for a fork to name.

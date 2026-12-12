@@ -184,7 +184,8 @@ async fn seed(inner: &Arc<InMemory>, v: usize, dead: usize, snap_every: usize) {
             vm.append_pack((i % 4) as u32, crate::block::pack_ref::PackRef::Chunk(id), None);
         }
         let bytes = vm.serialize().unwrap();
-        cs.put_manifest(&format!("vol{vol}"), bytes.clone(), None).await.unwrap();
+        let made = cs.heads().unwrap().create(&format!("vol{vol}"), crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), bytes.clone().into()).await.unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
         if snap_every > 0 && vol % snap_every == 0 {
             cs.put_snapshot(&format!("vol{vol}"), 1, bytes).await.unwrap();
         }
@@ -206,7 +207,7 @@ async fn gc_cost_pass() {
         let mut state = new_gc_state_for_test();
         store.reset();
         let t0 = tokio::time::Instant::now();
-        let stats = gc_orchestrate(&dynstore, "db", &mut state, Duration::ZERO, 10_000_000, false, None, &crate::block::content_store::test_cond_delete(&dynstore)).await.unwrap();
+        let stats = gc_orchestrate(&dynstore, "db", &mut state, Duration::ZERO, 10_000_000, false, None, None, &[], &crate::block::content_store::test_cond_delete(&dynstore)).await.unwrap();
         let secs = t0.elapsed().as_secs_f64();
         assert_eq!(stats.packs_deleted, dead, "every dead pack reclaimed in the pass (grace 0)");
         let (list, get, head, put, del, bulk) = (store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.verb("DELETE_BULK"));

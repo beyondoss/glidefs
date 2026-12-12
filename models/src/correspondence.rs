@@ -198,8 +198,8 @@ pub fn info(s: Site) -> SiteInfo {
         V51PurgeClaim => s!("v5.1 purge: the claim, a head CAS to Purging (token MAX)", HK, "pub fn step_fresh"),
         V51PurgeIncTomb => s!("v5.1 purge: the incarnation tomb, create-only, before the head goes", GP, "Fam::IncTomb"),
         V51PurgeHead => s!("v5.1 purge: DELETE the head if it is still the claim", HK, "pub fn step_fresh"),
-        V51ReapGet => s!("v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`)", GC, "Ok(Some(r)) if gc_liveness::creating_head_reapable("),
-        V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, r.head().inc, r.head().ver).await {"),
+        V51ReapGet => s!("v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`)", GC, "if !gc_liveness::creating_head_reapable(true, age_ms)"),
+        V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, inc, ver).await {"),
         PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
     }
 }

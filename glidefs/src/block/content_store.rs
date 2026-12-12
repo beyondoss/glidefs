@@ -614,6 +614,10 @@ pub struct ContentStore {
     /// The store's conditional DELETE (S3's `If-Match` DELETE): the pool's head register (`heads`) and a base claim (`drop_base_claim`) need it. Every
     /// constructor passes one: a store without it is refused where it is built, not at its first use.
     cond_delete: Arc<dyn crate::metastore::CondDelete>,
+    /// The pool's view of the daemon's metadata store (`heads`): the one store opened at startup (S3 Standard or DynamoDB), scoped to this pool.
+    /// Production sets it with `with_metastore`; a store without one cannot make a head register (`NoMetastore`). Tests get an object-store
+    /// stand-in under the pool prefix.
+    meta: Option<Arc<dyn crate::metastore::MetaStore>>,
     /// This head owes the copy epoch a bump (`gc_hop::unfenced_after_cut`, `unfenced_on_open`): a root it landed may not be covered. Its next
     /// manifest publish moves the epoch first, and publishes nothing if it cannot, so the head cannot drop a pack that root names.
     unfenced: Arc<std::sync::atomic::AtomicBool>,
@@ -682,7 +686,7 @@ impl ContentStore {
     /// the daemon, the collector and every CLI pass S3's, a test passes [`test_cond_delete`]. There is one constructor and no default.
     pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str, cond_delete: Arc<dyn crate::metastore::CondDelete>) -> Self {
         Self {
-            object_store,
+            object_store: Arc::clone(&object_store),
             base_path: base_path.trim_end_matches('/').to_string(),
             circuit_breaker: None,
             upload_semaphore: None,
@@ -691,6 +695,14 @@ impl ContentStore {
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             cond_delete,
+            #[cfg(any(test, feature = "test-utils"))]
+            meta: Some(Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+                Arc::clone(&object_store),
+                Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&object_store))),
+                ObjectPath::from(base_path.trim_end_matches('/')),
+            ))),
+            #[cfg(not(any(test, feature = "test-utils")))]
+            meta: None,
             unfenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scratch_claims: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
@@ -703,11 +715,37 @@ impl ContentStore {
         Self::new(object_store, base_path, cd)
     }
 
-    /// The head register of this pool: `h/{h}/{vol}` under the pool prefix (DESIGN-v5.1 s1). A store with no conditional DELETE has none.
+    /// The daemon's metadata store, which this pool's heads live in (`ExportRouter::with_metastore`). The pool's keys sit under its scope: the
+    /// path below `{db}` (`exports/{pool}`), so pools sharing one store never share a key. The scope deliberately omits `db_path`: pool (volume)
+    /// names are globally unique, and a volume's head must be found from any node (cross-node wake), whatever `db_path` that node runs under.
+    /// `None` keeps what the store has (the test stand-in).
+    pub fn with_metastore(mut self, store: Option<Arc<dyn crate::metastore::MetaStore>>) -> Self {
+        if let Some(store) = store {
+            let base = self.base_path.trim_matches('/');
+            let scope = match base.rsplit_once("/exports/") {
+                Some((_, pool)) => format!("exports/{pool}"),
+                None => base.to_string(),
+            };
+            self.meta = Some(Arc::new(crate::metastore::Scoped::new(store, &scope)));
+        }
+        self
+    }
+
+    /// The head register of this pool: `h/{h}/{vol}` in the daemon's metadata store (DESIGN-v5.1 s1, s10). One path for every backend: a store
+    /// built without a metadata store has no register, and says so (never an object-store default).
     pub fn heads(&self) -> Result<crate::head::HeadRegister, ContentStoreError> {
-        let cd = Arc::clone(&self.cond_delete);
-        let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
-        Ok(crate::head::HeadRegister::new(Arc::new(meta)))
+        // Mutation `mut_heads_in_object_store`: the head register ignores the metadata store and writes S3 (the object store), as before the wiring.
+        #[cfg(feature = "mut_heads_in_object_store")]
+        {
+            let cd = Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&self.object_store)));
+            let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
+            return Ok(crate::head::HeadRegister::new(Arc::new(meta)));
+        }
+        #[cfg(not(feature = "mut_heads_in_object_store"))]
+        {
+        let meta = self.meta.clone().ok_or(ContentStoreError::PurgeIncomplete("no metadata store: the head register lives in the daemon's [metastore]"))?;
+        Ok(crate::head::HeadRegister::new(meta))
+        }
     }
 
     /// Attach an existing head at `held`. The process that held it may have died between landing a cut and moving the copy epoch, so the
