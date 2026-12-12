@@ -3454,7 +3454,8 @@ mod tests {
             let r = self.inner.put_opts(location, payload, opts).await;
             if r.is_ok() && location.as_ref().ends_with(".pack") && MarkerFaultStore::take(&self.deletes) {
                 self.inner.delete(location).await?;
-                if let Some(claim) = self.claim.lock().take() {
+                let claim = self.claim.lock().take();
+                if let Some(claim) = claim {
                     self.inner.delete(&claim).await?;
                 }
             }
