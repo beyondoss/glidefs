@@ -30,6 +30,19 @@ fn a_recheck_refuses_a_changed_or_gone_source() {
     assert_eq!(copy_verdict(Via::Snapshot, Phase::First, changed), Verdict::Commit);
 }
 
+/// `mut_unknown_version_is_same`: a source whose recheck HEAD carries no ETag (`Some(None)`), or whose first read had none, is `Unknown` and the
+/// recheck refuses; the same version commits.
+#[test]
+fn a_fork_source_without_an_etag_refuses() {
+    use glidefs_kernels::copy_verdict::fork_source_read;
+    let v = |r| copy_verdict(Via::Snapshot, Phase::Recheck, r);
+    assert_eq!(v(fork_source_read(Some("v1"), &Some(None))), Verdict::Refuse(Why::SourceChanged));
+    assert_eq!(v(fork_source_read(None, &Some(Some("v1".into())))), Verdict::Refuse(Why::SourceChanged));
+    assert_eq!(v(fork_source_read(Some("v1"), &Some(Some("v2".into())))), Verdict::Refuse(Why::SourceChanged));
+    assert_eq!(v(fork_source_read(Some("v1"), &None)), Verdict::Refuse(Why::SourceGone));
+    assert_eq!(v(fork_source_read(Some("v1"), &Some(Some("v1".into())))), Verdict::Commit);
+}
+
 /// `mut_promote_no_recheck`: a promote's recheck refuses a snapshot that was removed after the base PUT.
 #[test]
 fn a_promote_recheck_refuses_a_removed_snapshot() {

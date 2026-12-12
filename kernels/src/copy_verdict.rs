@@ -20,14 +20,14 @@
 //! not [`tombed`]), [`thm_a_copy_commits_if_its_source_still_names`] (the converse), [`thm_a_first_read_needs_no_version`],
 //! [`thm_cut_recheck_iff_published_and_manifest_unchanged`], [`thm_sameness_is_equality_of_known_versions`].
 //! Liveness partners (a validator's completeness): [`lemma_a_wiped_volumes_snapshot_is_forkable`] (CE-9), [`lemma_a_live_source_commits`],
-//! [`lemma_a_changed_source_commits_on_a_new_read`], [`lemma_a_cut_whose_head_moved_only_in_version_commits`] (a promote flag does not fail the holder's cut),
+//! [`lemma_a_changed_source_commits_on_a_new_read`], [`lemma_a_fork_source_without_an_etag_is_refused_and_an_etag_cures_it`] (terminal and visible; an ETag from the store cures it), [`lemma_a_cut_whose_head_moved_only_in_version_commits`] (a promote flag does not fail the holder's cut),
 //! and one per refusal: `lemma_a_source_gone_*` (`SourceGone`), `lemma_a_source_tombed_*` (`SourceTombed`), `lemma_a_head_of_another_inc_*` (`HeadOfAnotherInc`),
 //! `lemma_a_head_purging_*` (`HeadPurging`), `lemma_a_inc_tombed_*` (`IncTombed`), [`lemma_a_cut_refusal_is_exactly_its_cause`] (`CutHeadGone`): the refusal is
 //! exactly its cause and the read with that cause cured commits. The cut's own recheck has no production caller yet (`kernels/AHEAD.toml`).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` red in Verus, and `kernels/tests/copy_verdict.rs` red): `mut_g3_no_recheck` (the recheck
 //! commits whatever it found), `mut_promote_no_recheck`, `mut_tag_fork_skips_recheck`, `mut_fork_ignores_tomb`, `mut_fork_ignores_inc_tomb`,
-//! `mut_fork_recheck_ignores_source_head`, `mut_absent_head_refuses_fork` (liveness), `mut_cut_reports_without_recheck`, `mut_cut_recheck_on_ver` (liveness).
+//! `mut_fork_recheck_ignores_source_head`, `mut_absent_head_refuses_fork` (liveness), `mut_unknown_version_is_same` (a missing ETag compares Same), `mut_cut_reports_without_recheck`, `mut_cut_recheck_on_ver` (liveness).
 
 use vstd::prelude::*;
 
@@ -224,7 +224,7 @@ pub fn copy_verdict(via: Via, phase: Phase, r: SourceRead) -> (v: Verdict)
 pub open spec fn sameness_spec(first: Option<Seq<u8>>, now: Option<Seq<u8>>) -> Sameness {
     match (first, now) {
         (Some(a), Some(b)) => if a == b { Sameness::Same } else { Sameness::Differs },
-        _ => Sameness::Unknown,
+        _ => if cfg!(feature = "mut_unknown_version_is_same") { Sameness::Same } else { Sameness::Unknown },
     }
 }
 
@@ -264,7 +264,7 @@ pub fn sameness(first: Option<&[u8]>, now: Option<&[u8]>) -> (s: Sameness)
 {
     match (first, now) {
         (Some(a), Some(b)) => if bytes_equal(a, b) { Sameness::Same } else { Sameness::Differs },
-        _ => Sameness::Unknown,
+        _ => if cfg!(feature = "mut_unknown_version_is_same") { Sameness::Same } else { Sameness::Unknown },
     }
 }
 
@@ -415,6 +415,38 @@ pub proof fn lemma_a_changed_source_commits_on_a_new_read(via: Via, s_inc: u128)
 {
 }
 
+/// A fork whose source read carries no ETag (on the first read or the recheck's HEAD) is refused, and that refusal is TERMINAL and VISIBLE, not a wait:
+/// whatever the tomb and the head say, the recheck refuses `SourceChanged` (`router.rs` returns it as `RouterError::ForkSourceChanged` after rolling the
+/// child back; a retry reads the same ETag-less store, so nothing waits on it). It is cured only by the store giving an ETag: under the axiom "a HEAD of an
+/// existing object returns its ETag (S3 Standard always does)", the first read and the recheck both carry `e`, the versions are `Same`, and a live
+/// source commits. The axiom is an assumption about the store, not proven here.
+pub proof fn lemma_a_fork_source_without_an_etag_is_refused_and_an_etag_cures_it(
+    via: Via,
+    s_inc: u128,
+    first: Option<Seq<u8>>,
+    now: Option<Seq<u8>>,
+    tomb: bool,
+    head: Head,
+    e: Seq<u8>,
+)
+    requires
+        first is None || now is None,
+    ensures
+        copy_spec(via, Phase::Recheck, SourceRead { s_inc, s: SObs::Present { sameness: sameness_spec(first, now) }, tomb, head })
+            == Verdict::Refuse(Why::SourceChanged),
+        copy_spec(
+            via,
+            Phase::Recheck,
+            SourceRead {
+                s_inc,
+                s: SObs::Present { sameness: sameness_spec(Some(e), Some(e)) },
+                tomb: false,
+                head: Head::Present { inc: s_inc, purging: false },
+            },
+        ) == Verdict::Commit,
+{
+}
+
 /// A head that moved only in version (a promote's flag, a resize by the same process) does not fail the holder's cut.
 pub proof fn lemma_a_cut_whose_head_moved_only_in_version_commits(c: CutCommit, ver: u64)
     ensures
@@ -507,3 +539,16 @@ pub proof fn lemma_a_cut_refusal_is_exactly_its_cause(c: CutCommit, h: CutHead)
 }
 
 } // verus!
+
+/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
+/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
+/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed. `now` is the
+/// recheck's HEAD: `None` the object is gone, `Some(None)` it is there and the store gave no ETag. Production (`content_store::fork_source_verdict`)
+/// and the GC model (`models/src/gc.rs`) both build the read here.
+pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> SourceRead {
+    let s = match now {
+        None => SObs::Absent,
+        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
+    };
+    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
+}

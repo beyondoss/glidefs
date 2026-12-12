@@ -70,12 +70,34 @@ pub open spec fn reserve_spec(entry: Entry, held: u64, need: u64, capacity: u64)
 }
 
 /// `held`: slots of live devices, of reservations, and of devices still being torn down; `capacity`: the pool's slots (`u64::MAX` when nothing bounds it).
+#[cfg(not(any(feature = "mut_reserve_grants_a_taken_name", feature = "mut_reserve_overcommits")))]
 pub fn reserve(entry: Entry, held: u64, need: u64, capacity: u64) -> (r: Reserve)
     ensures
         r == reserve_spec(entry, held, need, capacity),
 {
     match entry {
         Entry::Absent => if need <= capacity && held <= capacity - need { Reserve::Granted } else { Reserve::Full },
+        _ => Reserve::Taken,
+    }
+}
+
+/// Mutation: a name that has a device or a reservation is granted again when the slots fit (one device per name is lost).
+#[cfg(feature = "mut_reserve_grants_a_taken_name")]
+pub fn reserve(entry: Entry, held: u64, need: u64, capacity: u64) -> (r: Reserve)
+    ensures
+        r == reserve_spec(entry, held, need, capacity),
+{
+    if need <= capacity && held <= capacity - need { Reserve::Granted } else { Reserve::Full }
+}
+
+/// Mutation: the room check admits a grant that overruns the pool by up to `need` slots (`held <= capacity` instead of `held + need <= capacity`).
+#[cfg(all(feature = "mut_reserve_overcommits", not(feature = "mut_reserve_grants_a_taken_name")))]
+pub fn reserve(entry: Entry, held: u64, need: u64, capacity: u64) -> (r: Reserve)
+    ensures
+        r == reserve_spec(entry, held, need, capacity),
+{
+    match entry {
+        Entry::Absent => if held <= capacity { Reserve::Granted } else { Reserve::Full },
         _ => Reserve::Taken,
     }
 }
@@ -105,6 +127,7 @@ pub open spec fn settle_spec(entry: Entry, own: bool, registered: bool) -> Settl
 
 /// `entry`: what the table holds for the name at commit; `own`: that entry is `Pending` under this register's own token; `registered`: the kernel device is up.
 #[cfg(not(any(feature = "mut_register_under_no_reservation", feature = "mut_failed_register_keeps_slots", feature = "mut_publish_under_other_reservation")))]
+#[allow(clippy::collapsible_else_if)] // verus! exec code: keep the form Verus verifies
 pub fn settle(entry: Entry, own: bool, registered: bool) -> (r: Settle)
     ensures
         r == settle_spec(entry, own, registered),
@@ -224,6 +247,7 @@ pub fn delete_action(entry: Entry) -> (r: Delete)
 /// Whether a recovery (a restart's scan, a handoff successor's takeover) may insert a device it brought back for a name: only over an absent name. A name
 /// with a device is already served; a name with a reservation has a register running that will publish its own.
 #[cfg(not(feature = "mut_recover_ignores_reservation"))]
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
 pub fn recover_may_insert(entry: Entry) -> (r: bool)
     ensures
         r == (entry == Entry::Absent),

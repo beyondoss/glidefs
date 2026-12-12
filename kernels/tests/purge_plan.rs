@@ -53,7 +53,7 @@ impl Store {
                     // The slow head delete waits on every item; the fast one (an uncut, unindexed head) on none.
                     if h.cut_hw > 0 || h.indexed {
                         assert!(self.tomb, "the head was deleted before the incarnation tomb: {:?}", self.log);
-                        assert!(self.ix && self.so && self.image.map_or(true, |(inc, _)| inc != INC), "the head was deleted before every item: {:?}", self.log);
+                        assert!(self.ix && self.so && self.image.is_none_or(|(inc, _)| inc != INC), "the head was deleted before every item: {:?}", self.log);
                     }
                     self.head = None;
                     Obs::Ok

@@ -36,7 +36,8 @@ fn scenario_a_snapshot_outlives_the_blocks_its_volume_overwrote() {
     no_property_is_violated(gc::scenario(store, actors, B));
 }
 
-/// A fork whose source changed is rolled back, not committed (`mut_g3_no_recheck`: red).
+/// A fork whose source changed is rolled back, not committed (`mut_g3_no_recheck`: red). The recheck is also explored with no ETag from the
+/// store (`Unknown`, so a refusal: `mut_unknown_version_is_same`: red).
 #[test]
 fn scenario_a_fork_of_a_volume_that_changed_is_rolled_back() {
     let store = Store::with(gc::volume(1, 1));

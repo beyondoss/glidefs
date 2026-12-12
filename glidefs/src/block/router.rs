@@ -1749,7 +1749,7 @@ impl ExportRouter {
     async fn delete_export_definition(&self, name: &str) -> Result<(), RouterError> {
         let path = self.export_json_path(name);
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
-            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
+            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
         };
         match self.object_store.delete(&Path::from(target.key())).await {
             Ok(()) => {
@@ -1776,7 +1776,7 @@ impl ExportRouter {
         }
         let path = self.index_image_path(name);
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
-            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
+            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
         };
         match self.object_store.delete(&Path::from(target.key())).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
@@ -1808,7 +1808,7 @@ impl ExportRouter {
         let mut deleted = 0;
         for path in found {
             let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
-                return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string())));
+                return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
             };
             match self.object_store.delete(&Path::from(target.key())).await {
                 Ok(()) => deleted += 1,
