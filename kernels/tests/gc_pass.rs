@@ -312,3 +312,52 @@ fn answer(n: &Next, mut st: Store) -> (Obs, Store) {
     };
     (obs, st)
 }
+
+fn margin_gc() -> Gc {
+    let mut gc = fresh();
+    gc.margin = true;
+    gc
+}
+
+/// `mut_pass_margin_ignored`: with the margin on (s5.2, two consecutive complete passes), a pack found dead for the first time stays, and goes in
+/// the pass that finds it dead again.
+#[test]
+fn with_the_margin_a_pack_goes_only_in_the_second_complete_pass() {
+    let mut st = Store::with_head(b"1", 5, &[]);
+    st.m.insert(pack(b"1", 1), Obj::Plain);
+    let mut gc = margin_gc();
+    let n = pass(&mut gc, &mut st, vec![], false);
+    assert!(matches!(n, Next::Done { .. }), "{n:?}");
+    assert!(!st.gone(&pack(b"1", 1)), "dead once is not enough");
+    let n = pass(&mut gc, &mut st, vec![], false);
+    assert!(matches!(n, Next::Done { .. }), "{n:?}");
+    assert!(st.gone(&pack(b"1", 1)), "dead in two consecutive passes goes");
+}
+
+/// A pass that decides nothing is not a complete pass: the margin starts again after it.
+#[test]
+fn a_pass_with_no_verdict_between_two_resets_the_margin() {
+    let mut st = Store::with_head(b"1", 5, &[]);
+    st.m.insert(pack(b"1", 1), Obj::Plain);
+    let mut gc = margin_gc();
+    assert!(matches!(pass(&mut gc, &mut st, vec![], false), Next::Done { .. }));
+    st.list_err = Some([P, b"/h/"].concat());
+    assert_eq!(pass(&mut gc, &mut st, vec![], false), Next::NoVerdict { reason: Reason::ListErr });
+    st.list_err = None;
+    assert!(matches!(pass(&mut gc, &mut st, vec![], false), Next::Done { .. }));
+    assert!(!st.gone(&pack(b"1", 1)), "the pass after a failed one is a first pass again");
+    assert!(matches!(pass(&mut gc, &mut st, vec![], false), Next::Done { .. }));
+    assert!(st.gone(&pack(b"1", 1)));
+}
+
+/// A pack named again between the two passes stays (the margin never licenses what the current pass does not).
+#[test]
+fn a_pack_named_in_the_second_pass_stays_though_it_was_dead_in_the_first() {
+    let mut st = Store::with_head(b"1", 5, &[]);
+    st.m.insert(pack(b"1", 1), Obj::Plain);
+    let mut gc = margin_gc();
+    assert!(matches!(pass(&mut gc, &mut st, vec![], false), Next::Done { .. }));
+    st.m.insert(head(b"1"), Obj::Head { published: 5, names: vec![pack(b"1", 1)] });
+    assert!(matches!(pass(&mut gc, &mut st, vec![], false), Next::Done { .. }));
+    assert!(!st.gone(&pack(b"1", 1)));
+}
