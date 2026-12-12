@@ -25,7 +25,7 @@
 //! `mut_ddb_limit_ignores_key` (`thm_a_fitting_value_makes_an_item_within_the_limit`), `mut_pair_ignores_table_identity` and `mut_pair_ignores_backend`
 //! (`thm_paired_means_this_table_and_this_backend`), `mut_gate_reuses_stale_validation` (`thm_a_grant_follows_a_validation_begun_after_the_ask`),
 //! `mut_ddb_probe_skips_ttl` and `mut_ddb_probe_skips_protection` (`thm_a_passing_table_has_no_ttl_and_is_protected`), `mut_m404_is_lineage_lost`
-//! (`thm_a_missing_spill_is_lost_only_if_the_current_head_names_it`), `mut_pair_completes_foreign`, `mut_pair_item_first` (`pair_plan`'s postconditions), `mut_repair_over_s3_heads` (`repair_plan`'s).
+//! (`thm_a_missing_spill_is_lost_only_if_the_current_head_names_it`), `mut_pair_completes_foreign`, `mut_pair_item_first` (`pair_plan`'s postconditions), `mut_repair_over_s3_heads` (`repair_plan`'s), `mut_start_ignores_s3_heads` (`start_verdict`'s).
 
 use crate::metastore_reply::{Answer, Call};
 use vstd::prelude::*;
@@ -383,6 +383,26 @@ pub proof fn thm_an_unreadable_check_is_waited_out(s3: Rec, item: Rec, live: Liv
     ensures
         pair_verdict_spec(s3, item, live) == PairVerdict::Unknown,
 {
+}
+
+/// The process-start verdict (CE-I, DESIGN-v5.1 s10: a DynamoDB-configured process refuses a pool whose `P/h/` is non-empty): the pairing verdict,
+/// except that an S3 head, with ANY pair, is `Unpaired` (an S3-era pool's volumes would be orphaned, or the pool was written by an S3 process after
+/// the pairing). `Unknown` stays `Unknown` (waited out), `Unpaired` stays `Unpaired`. Liveness partner: a matching pair with no S3 head is `Paired`.
+pub fn start_verdict(v: PairVerdict, s3_head_exists: bool) -> (r: PairVerdict)
+    ensures
+        r == PairVerdict::Paired <==> (v == PairVerdict::Paired && !s3_head_exists),
+        v == PairVerdict::Unknown ==> r == PairVerdict::Unknown,
+{
+    match v {
+        PairVerdict::Paired => {
+            #[cfg(not(feature = "mut_start_ignores_s3_heads"))]
+            { if s3_head_exists { PairVerdict::Unpaired } else { PairVerdict::Paired } }
+            #[cfg(feature = "mut_start_ignores_s3_heads")]
+            { PairVerdict::Paired }
+        }
+        PairVerdict::Unpaired => PairVerdict::Unpaired,
+        PairVerdict::Unknown => PairVerdict::Unknown,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

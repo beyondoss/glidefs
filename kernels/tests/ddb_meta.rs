@@ -178,3 +178,11 @@ fn a_repair_never_converts_an_s3_pool() {
     assert_eq!(repair_plan(Rec::Unreadable, ours, ID, true), RepairAct::Refuse);
     assert_eq!(repair_plan(Rec::Is(pair(ID, Backend::S3)), ours, ID, true), RepairAct::Refuse);
 }
+
+#[test]
+fn a_start_over_s3_heads_is_refused() {
+    assert_eq!(start_verdict(PairVerdict::Paired, false), PairVerdict::Paired);
+    assert_eq!(start_verdict(PairVerdict::Paired, true), PairVerdict::Unpaired);
+    assert_eq!(start_verdict(PairVerdict::Unpaired, false), PairVerdict::Unpaired);
+    assert_eq!(start_verdict(PairVerdict::Unknown, true), PairVerdict::Unknown);
+}

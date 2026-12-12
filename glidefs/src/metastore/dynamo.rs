@@ -191,6 +191,15 @@ pub enum PairError {
     Refused(String),
 }
 
+static PAIR_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn write_prometheus(out: &mut String) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "# HELP glidefs_metastore_pair_refused_total Process starts the DynamoDB pairing or start check refused");
+    let _ = writeln!(out, "# TYPE glidefs_metastore_pair_refused_total counter");
+    let _ = writeln!(out, "glidefs_metastore_pair_refused_total {}", PAIR_REFUSED.load(std::sync::atomic::Ordering::Relaxed));
+}
+
 /// A sentinel write that did not create the key lost a race with another pairing (or a removal): nothing is assumed, the operator re-runs.
 fn created(c: Created) -> std::result::Result<(), PairError> {
     match c {
@@ -205,13 +214,6 @@ struct PairPlan {
     item: Rec,
     table_id: u128,
     h_empty: bool,
-}
-
-/// `h/{4 hex}/{vol}` at the root of the metastore or under `exports/{pool}/`: a volume's head (`head.rs`).
-fn is_head_key(k: &str) -> bool {
-    let seg: Vec<&str> = k.split('/').collect();
-    let at = |i: usize| seg.len() > i + 2 && seg[i] == "h" && seg[i + 1].len() == 4 && seg[i + 1].bytes().all(|b| b.is_ascii_hexdigit());
-    at(0) || (seg.len() > 2 && seg[0] == "exports" && (1..seg.len()).any(|i| at(i)))
 }
 
 impl DdbMetaStore {
@@ -455,8 +457,7 @@ impl DdbMetaStore {
     }
 
     async fn s3_heads_empty(&self) -> std::result::Result<bool, PairError> {
-        let keys = self.s3.list("").await.map_err(|e| PairError::Unknown(e.to_string()))?;
-        Ok(!keys.iter().any(|k| is_head_key(k)))
+        Ok(!self.s3.any_head().await.map_err(|e| PairError::Unknown(e.to_string()))?)
     }
 
     /// The explicit first pairing (an operator act, DESIGN-v5.1 s10: "operator tool, once"), one write at a time: read both sentinels and the live
@@ -523,13 +524,24 @@ impl DdbMetaStore {
         self.check_pair().await
     }
 
+    /// The start check (CE-I): the pairing check, and then no S3 head (`ddb_meta::start_verdict`). Costs one LIST page for `h/` plus one per pool of
+    /// `exports/` (plus one delimiter LIST of the pools) per start, over the check_pair's DescribeTable and two sentinel reads; a failed LIST is waited out.
+    async fn check_start(&self) -> std::result::Result<(), PairError> {
+        self.check_pair().await?;
+        let heads = self.s3.any_head().await.map_err(|e| PairError::Unknown(e.to_string()))?;
+        match km::start_verdict(PairVerdict::Paired, heads) {
+            PairVerdict::Paired => Ok(()),
+            _ => Err(PairError::Unpaired("the S3 metadata store holds volume heads: this pool is an S3 pool, not a DynamoDB one (CE-I)".into())),
+        }
+    }
+
     /// The process start: wait out an unanswered table or sentinel (backoff `initial` doubling to `max`), refuse a table that breaks a clause
     /// or is not the paired one.
     pub async fn connect(&self, initial: std::time::Duration, max: std::time::Duration) -> anyhow::Result<()> {
         let mut delay = initial;
         loop {
             let r = match self.check_table().await {
-                Ok(()) => self.check_pair().await,
+                Ok(()) => self.check_start().await,
                 e => e,
             };
             match r {
@@ -540,6 +552,7 @@ impl DdbMetaStore {
                     delay = (delay * 2).min(max);
                 }
                 Err(e) => {
+                    PAIR_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::error!(error = %e, "dynamodb metadata store refused (glidefs_metastore_pair_refused_total)");
                     return Err(e.into());
                 }

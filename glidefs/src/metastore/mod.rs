@@ -108,6 +108,11 @@ pub trait MetaStore: Send + Sync {
     /// C8: every key under `prefix` (a whole-segment prefix: `a/b` matches `a/b/c`, not `a/bc`; `""` matches every key), in no order. A key
     /// present throughout the call is in the answer; a key written or removed during it may or may not be.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// Whether ANY volume head exists in this store (`h/{4 hex}/{vol}` at the root or under `exports/{pool}/`): the CE-I question a DynamoDB process
+    /// asks of the S3 metastore. The default lists everything; the object store asks one LIST page per head prefix, not a scan.
+    async fn any_head(&self) -> Result<bool> {
+        Ok(self.list("").await?.iter().any(|k| is_head_key(k)))
+    }
     /// The backend's name, for logs and metrics.
     fn backend(&self) -> &'static str;
     /// The largest value this backend takes (a larger one is [`Failure::Refused`], never truncated). A head whose body is larger than it must
@@ -207,6 +212,13 @@ fn ambiguous(backend: &'static str, op: &str, why: impl std::fmt::Display) -> Fa
     Failure::Ambiguous(format!("{backend} {op}: {why}"))
 }
 
+/// `h/{4 hex}/{vol}` at the root of the metastore or under `exports/{pool}/`: a volume's head (`head.rs`).
+pub fn is_head_key(k: &str) -> bool {
+    let seg: Vec<&str> = k.split('/').collect();
+    let at = |i: usize| seg.len() > i + 2 && seg[i] == "h" && seg[i + 1].len() == 4 && seg[i + 1].bytes().all(|b| b.is_ascii_hexdigit());
+    at(0) || (seg.len() > 2 && seg[0] == "exports" && (1..seg.len()).any(|i| at(i)))
+}
+
 /// The Prometheus text for the metastore counters.
 pub fn write_prometheus(out: &mut String) {
     use std::fmt::Write;
@@ -216,6 +228,7 @@ pub fn write_prometheus(out: &mut String) {
         let _ = writeln!(out, "glidefs_metastore_ambiguous_total{{backend=\"{b}\"}} {}", AMBIGUOUS[i].load(Relaxed));
     }
     probe::write_prometheus(out);
+    dynamo::write_prometheus(out);
 }
 
 /// Which backend holds the metadata. S3 Standard is the default and the only required store.

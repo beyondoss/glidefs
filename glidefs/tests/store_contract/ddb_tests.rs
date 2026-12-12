@@ -324,3 +324,28 @@ async fn the_repair_is_the_way_out_of_an_item_with_no_s3_copy() {
     store_on(api.clone(), s3.clone()).repair().await.unwrap();
     store_on(api, s3).check_pair().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_start_over_s3_heads_is_refused_and_counted() {
+    let ms = std::time::Duration::from_millis(1);
+    let api = Arc::new(MemDdb::clean(33));
+    let s3 = s3();
+    let st = store_on(api.clone(), s3.clone());
+    st.pair().await.unwrap();
+    st.connect(ms, ms).await.unwrap(); // paired, no S3 head: starts
+    let mut before = String::new();
+    glidefs::metastore::dynamo::write_prometheus(&mut before);
+    for key in ["h/0a1b/vol", "exports/pool/h/0a1b/vol"] {
+        let heads = s3.clone();
+        heads.create(key, Bytes::from_static(b"head")).await.unwrap();
+        // a matching pair does not help: an S3 head means an S3 pool
+        let e = store_on(api.clone(), s3.clone()).connect(ms, ms).await.unwrap_err();
+        assert!(e.to_string().contains("S3 metadata store holds volume heads"), "{key}: {e}");
+        let etag = heads.get(key).await.unwrap().unwrap().etag;
+        assert!(heads.delete_if(key, &etag).await.unwrap());
+    }
+    store_on(api, s3).connect(ms, ms).await.unwrap(); // gone: starts again
+    let mut after = String::new();
+    glidefs::metastore::dynamo::write_prometheus(&mut after);
+    assert_ne!(before, after, "the refusals are counted");
+}
