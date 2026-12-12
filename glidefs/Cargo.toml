@@ -379,6 +379,7 @@ mut_cut_reports_without_recheck = ["glidefs-kernels/mut_cut_reports_without_rech
 mut_cut_recheck_on_ver = ["glidefs-kernels/mut_cut_recheck_on_ver"]
 # `head_kernel` mutants (kernels/Cargo.toml).
 mut_claim_admitted_on_creating = ["glidefs-kernels/mut_claim_admitted_on_creating"]
+mut_claim_ignores_inc = ["glidefs-kernels/mut_claim_ignores_inc"]
 mut_commit_accepts_fresh = ["glidefs-kernels/mut_commit_accepts_fresh"]
 mut_commit_conditions_on_fresh_read = ["glidefs-kernels/mut_commit_conditions_on_fresh_read"]
 mut_create_takes_caller_inc = ["glidefs-kernels/mut_create_takes_caller_inc"]

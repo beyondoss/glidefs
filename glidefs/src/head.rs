@@ -438,8 +438,10 @@ impl HeadRegister {
     }
 
     /// `W-claim` (the slow-path purge's first step): `Purging`, token `MAX`. The claim is the purge's own version: delete it with [`Self::delete_claimed`].
-    pub async fn claim(&self, name: &str) -> Result<Claim> {
-        let (o, etag, _) = self.fresh_write(name, |h| FreshEvent::Claim { inc: h.inc }).await?;
+    /// It names the incarnation the purge was issued for: a head of another incarnation (a redelivered purge of i1 meeting a re-created i2) is
+    /// refused `Error::Refused(WrongIncarnation)`, loudly, and nothing is written.
+    pub async fn claim(&self, name: &str, expected_inc: u128) -> Result<Claim> {
+        let (o, etag, _) = self.fresh_write(name, |_| FreshEvent::Claim { inc: expected_inc }).await?;
         Ok(Claim { key: key_of(name), owned: o, etag })
     }
 
