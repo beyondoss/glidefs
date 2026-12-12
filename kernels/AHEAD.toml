@@ -4,3 +4,9 @@
 # tracker = "QUEUE row id"
 # wired_by = "lane/PR that will wire it"
 # since = "YYYY-MM-DD"
+
+[[ahead]]
+fn = "copy_verdict::cut_recheck"
+tracker = "G3-K6"
+wired_by = "G3 cut wiring (flush:2510 recheck, MetaStore head read)"
+since = "2026-12-11"
