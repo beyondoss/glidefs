@@ -762,6 +762,8 @@ pub struct ExportRouter {
     owed_journal_failures: AtomicU64,
     /// Replays of owed cleanups attempted (`glidefs_owed_attempts_total`).
     owed_attempts: AtomicU64,
+    /// Purges that failed and were booked owed, by error kind (`glidefs_owed_purge_failures_total{kind}`).
+    owed_purge_kinds: parking_lot::Mutex<HashMap<&'static str, u64>>,
 
     /// NBD kernel device manager (Linux only).
     #[cfg(target_os = "linux")]
@@ -1143,6 +1145,7 @@ impl ExportRouter {
             owed_journal,
             owed_journal_failures: AtomicU64::new(unreadable.len() as u64),
             owed_attempts: AtomicU64::new(0),
+            owed_purge_kinds: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             nbd_devices,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -5197,6 +5200,29 @@ impl ExportRouter {
         }
     }
 
+    /// The class of a failed purge's error, for the log and `glidefs_owed_purge_failures_total{kind}`.
+    fn purge_error_kind(e: &RouterError) -> &'static str {
+        use crate::block::content_store::ContentStoreError as C;
+        match e {
+            RouterError::ContentStore(C::ManifestRaced(_)) => "head_raced",
+            RouterError::ContentStore(C::HeadStore(_)) => "head_store",
+            RouterError::ContentStore(C::ManifestGone(_)) => "head_gone",
+            RouterError::ContentStore(C::PreconditionFailed(_)) => "precondition",
+            RouterError::ContentStore(C::ObjectStore(_)) => "content_object_store",
+            RouterError::ContentStore(C::CircuitOpen) => "circuit_open",
+            RouterError::ContentStore(_) => "content_store_other",
+            RouterError::ObjectStore(_) => "object_store",
+            _ => "io",
+        }
+    }
+
+    /// Purge failures booked owed, by error kind (`glidefs_owed_purge_failures_total`).
+    pub fn owed_purge_failures(&self) -> Vec<(&'static str, u64)> {
+        let mut v: Vec<_> = self.owed_purge_kinds.lock().iter().map(|(k, n)| (*k, *n)).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Cleanups still owed (`glidefs_owed_cleanups`).
     pub fn owed_cleanups(&self) -> usize {
         self.owed.lock().len()
@@ -5493,7 +5519,13 @@ impl ExportRouter {
         match &purged {
             Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
             // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
-            Err(RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_)) => self.book(c, Owed::Failed),
+            Err(e @ (RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_))) => {
+                let kind = Self::purge_error_kind(e);
+                let attempt = self.owed.lock().get(&c.key()).map_or(1, |o| o.attempts + 2);
+                *self.owed_purge_kinds.lock().entry(kind).or_default() += 1;
+                warn!(export = name, kind, attempt, error = %e, "a purge failed and is owed to the sweep");
+                self.book(c, Owed::Failed)
+            }
             // Refused before it touched the store (fenced, draining, invalid): nothing is owed.
             Err(_) => {}
         }
