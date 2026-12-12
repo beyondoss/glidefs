@@ -191,7 +191,7 @@ fn ua5_the_teardown_wait_is_bounded_and_grows() {
     let mut seen_cap = false;
     for _ in 0..64 {
         let next = backoff_ms(w);
-        assert!(next >= BACKOFF_BASE_MS && next <= BACKOFF_CAP_MS, "{w} -> {next}");
+        assert!((BACKOFF_BASE_MS..=BACKOFF_CAP_MS).contains(&next), "{w} -> {next}");
         if w < BACKOFF_CAP_MS {
             assert!(next > w, "it grows while below the cap");
         }
