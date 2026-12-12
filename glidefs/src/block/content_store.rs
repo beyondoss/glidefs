@@ -78,6 +78,17 @@ pub enum ContentStoreError {
     PurgeIncomplete(&'static str),
 }
 
+/// What [`ContentStore::create_base`] answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseCreate {
+    /// The base is at the name, at this version (`None`: the backend named none).
+    Landed(Option<String>),
+    /// An object is at the name.
+    Refused,
+    /// No answer: the PUT may or may not have landed.
+    Ambiguous,
+}
+
 /// What a writer last read of a manifest object: absent, at an ETag, or present with no ETag. Built only by [`ManifestSeen::read`], through
 /// `manifest_publish::seen_of`; [`ContentStore::publish_manifest`] decides its PUT from it (`manifest_publish::publish_mode`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,15 +300,25 @@ pub enum ForkSource<'a> {
     Snapshot(&'a str, u64),
 }
 
-/// The fork's verdict after its child manifest is PUT: `Commit` only when the source is still found at the version the fork read
-/// (`glidefs_kernels::gc_liveness::fork_verdict`). A source with no ETag on either side never matches: the fork fails closed.
+/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
+/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
+/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed.
+pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> glidefs_kernels::copy_verdict::SourceRead {
+    use glidefs_kernels::copy_verdict::{Head, SObs, SourceRead, sameness};
+    let s = match now {
+        None => SObs::Absent,
+        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
+    };
+    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
+}
+
+/// The recheck of a fork of a manifest (a base or a volume): `copy_verdict::copy_verdict` over [`fork_source_read`].
 pub fn fork_source_verdict(
     read_version: Option<&str>,
     now: &Option<Option<String>>,
-) -> glidefs_kernels::gc_liveness::ForkVerdict {
-    let found = now.is_some();
-    let same = matches!((read_version, now), (Some(read), Some(Some(head))) if read == head.as_str());
-    glidefs_kernels::gc_liveness::fork_verdict(found, same)
+) -> glidefs_kernels::copy_verdict::Verdict {
+    use glidefs_kernels::copy_verdict::{Phase, Via, copy_verdict};
+    copy_verdict(Via::Snapshot, Phase::Recheck, fork_source_read(read_version, now))
 }
 
 /// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
@@ -811,12 +832,28 @@ impl ContentStore {
     }
 
     /// Download a manifest from S3. Returns `(data, etag)` or None if not found.
+    /// A promoted base's attempt trailer (`base_trailer`) is taken off: every decoder sees the manifest alone.
     #[allow(clippy::type_complexity)]
     #[instrument(skip(self), fields(name = %name))]
     pub async fn get_manifest(
         &self,
         name: &str,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
+        Ok(self.get_base_object(name).await?.map(|(mut bytes, _, etag)| {
+            let (manifest, _) = super::base_trailer::split(&bytes);
+            let len = manifest.len();
+            bytes.truncate(len);
+            (bytes, etag)
+        }))
+    }
+
+    /// The object at a manifest name as stored: its bytes (a promoted base's trailer included), the nonce of the attempt that wrote it (`None`: a
+    /// manifest without a trailer) and its ETag.
+    #[allow(clippy::type_complexity)]
+    pub async fn get_base_object(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Vec<u8>, Option<super::base_trailer::Nonce>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
@@ -825,12 +862,41 @@ impl ContentStore {
         match result {
             Ok(response) => {
                 let etag = response.meta.e_tag.clone();
-                let bytes = response.bytes().await?;
-                Ok(Some((bytes.to_vec(), etag)))
+                let bytes = response.bytes().await?.to_vec();
+                let nonce = super::base_trailer::split(&bytes).1;
+                Ok(Some((bytes, nonce, etag)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// PUT a promoted base create-only: `manifest` and the attempt's trailer. `Landed` carries the ETag of this PUT (the version only this attempt may
+    /// delete); `Refused` is the store's answer that an object is at the name; any other failure is `Ambiguous` (the PUT may have landed).
+    pub async fn create_base(&self, name: &str, manifest: &[u8], nonce: &super::base_trailer::Nonce) -> Result<BaseCreate, ContentStoreError> {
+        self.check_circuit()?;
+        let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        let data = bytes::Bytes::from(super::base_trailer::attach(manifest, nonce));
+        let result = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), PutOptions::from(PutMode::Create)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(put) => Ok(BaseCreate::Landed(put.e_tag)),
+            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(BaseCreate::Refused),
+            Err(e) => {
+                warn!(name, error = %e, "base PUT ended without an answer: it may have landed");
+                Ok(BaseCreate::Ambiguous)
+            }
+        }
+    }
+
+    /// DELETE-if the base at `name` is the version `etag` names (the PUT this attempt made): `true` removed or already gone, `false` another
+    /// version stands and is left. An error is ambiguous: the caller reads the base back.
+    pub async fn delete_base_if(&self, cd: &dyn crate::metastore::CondDelete, name: &str, etag: &str) -> Result<bool, ContentStoreError> {
+        self.check_circuit()?;
+        let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        cd.delete_if_match(&ObjectPath::from(key), etag)
+            .await
+            .map_err(|e| ContentStoreError::ObjectStore(object_store::Error::Generic { store: "conditional delete", source: e.into() }))
     }
 
     // ==================================================================    }
@@ -971,7 +1037,7 @@ impl ContentStore {
     }
 
     /// Download a versioned snapshot manifest and its ETag. None if not found.
-    async fn get_snapshot_versioned(
+    pub async fn get_snapshot_versioned(
         &self,
         name: &str,
         sequence: u64,
@@ -2800,11 +2866,11 @@ mod tests {
     /// trailer via `WriteMultipart`. This test verifies that `get_pack_index`
     /// can parse the footer and that `get_chunk_block` returns data that
     /// decompresses to the original block content.
-    /// G-3: a fork commits only if its source is still found at the version it read (`gc_liveness::fork_verdict`); red under
+    /// G-3: a fork commits only if its source is still found at the version it read (`copy_verdict::copy_verdict`); red under
     /// `mut_g3_no_recheck`.
     #[tokio::test]
     async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
-        use glidefs_kernels::gc_liveness::ForkVerdict;
+        use glidefs_kernels::copy_verdict::{Verdict, Why};
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
         let vm = VolumeManifest::new(1024 * 1024, 4096);
@@ -2816,7 +2882,7 @@ mod tests {
                 ForkSource::Snapshot(n, q) => cs.get_snapshot_object(n, q).await.unwrap().unwrap(),
             };
             let head = cs.head_fork_source(source).await.unwrap();
-            assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Commit, "{source:?} unchanged");
+            assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Commit, "{source:?} unchanged");
         }
         // The manifest is rewritten after the fork read it: the version differs.
         let read = cs.get_manifest_object("src").await.unwrap().unwrap();
@@ -2824,12 +2890,12 @@ mod tests {
         changed.append_pack(0, PackRef::Chunk(0xAB), None);
         cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
         let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
-        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a rewritten source");
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceChanged), "a rewritten source");
         // The snapshot is deleted after the fork read it: not found.
         let read = cs.get_snapshot_object("src", 1).await.unwrap().unwrap();
         store.delete(&ObjectPath::from(format!("test/exports/p/{}", snapshot_s3_key("src", 1)))).await.unwrap();
         let head = cs.head_fork_source(ForkSource::Snapshot("src", 1)).await.unwrap();
-        assert_eq!(fork_source_verdict(read.version(), &head), ForkVerdict::Rollback, "a vanished source");
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceGone), "a vanished source");
     }
 
     #[tokio::test]
@@ -3380,15 +3446,50 @@ mod tests {
     }
 
     /// The store's ETag moves when a base is blessed again, so a fork that copied a cached entry finds its source changed (`fork_source_verdict`).
+    /// A promoted base carries its attempt's nonce: every decoder reads the manifest alone (`get_manifest` takes the trailer off), `get_base_object`
+    /// names the nonce, the create-only PUT answers `Refused` for a second writer, and the delete-if removes only the version it names.
+    #[tokio::test]
+    async fn a_promoted_base_carries_its_attempts_nonce_and_is_deleted_only_at_its_version() {
+        use crate::block::base_trailer::attempt_nonce;
+        use crate::metastore::CondDelete;
+        struct Cd(Arc<dyn ObjectStore>);
+        #[async_trait::async_trait]
+        impl CondDelete for Cd {
+            async fn delete_if_match(&self, key: &ObjectPath, etag: &str) -> Result<bool, String> {
+                match self.0.head(key).await {
+                    Err(object_store::Error::NotFound { .. }) => Ok(true),
+                    Err(e) => Err(e.to_string()),
+                    Ok(m) if m.e_tag.as_deref() == Some(etag) => self.0.delete(key).await.map(|()| true).map_err(|e| e.to_string()),
+                    Ok(_) => Ok(false),
+                }
+            }
+        }
+        let store = test_store("db");
+        let cd = Cd(Arc::clone(&store.object_store));
+        let manifest = manifest_at(1, 0);
+        let (mine, theirs) = (attempt_nonce("p", "img", "a"), attempt_nonce("p", "img", "b"));
+        let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &manifest, &mine).await.unwrap() else { panic!("the PUT lands") };
+        assert_eq!(store.create_base("bases/img", &manifest, &theirs).await.unwrap(), BaseCreate::Refused, "create-only");
+        assert_eq!(store.get_manifest("bases/img").await.unwrap().unwrap().0, manifest, "decoders see no trailer");
+        VolumeManifest::deserialize(&store.get_manifest("bases/img").await.unwrap().unwrap().0).unwrap();
+        let (raw, nonce, got) = store.get_base_object("bases/img").await.unwrap().unwrap();
+        assert_eq!((nonce, got.as_deref(), raw.len() > manifest.len()), (Some(mine), Some(etag.as_str()), true));
+        assert!(!store.delete_base_if(&cd, "bases/img", "\"not-the-version\"").await.unwrap(), "another version: left");
+        assert!(store.head_manifest("bases/img").await.unwrap());
+        assert!(store.delete_base_if(&cd, "bases/img", &etag).await.unwrap(), "its own version: removed");
+        assert!(!store.head_manifest("bases/img").await.unwrap());
+        assert!(store.delete_base_if(&cd, "bases/img", &etag).await.unwrap(), "already gone: Ok");
+    }
+
     #[tokio::test]
     async fn a_reblessed_base_changes_its_etag() {
         let store = test_store("db");
         store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
         let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
         let seen = |head: Option<Option<String>>| fork_source_verdict(first.version(), &head);
-        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Commit);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Commit);
         store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
-        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::gc_liveness::ForkVerdict::Rollback);
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Refuse(glidefs_kernels::copy_verdict::Why::SourceChanged));
     }
 
     /// A manifest the store cannot decode is never published (an empty marker set would release nothing and the bytes would be unreadable).

@@ -4,6 +4,7 @@ mod backend;
 mod checker;
 mod fault_store;
 mod live;
+mod meta_tests;
 mod spec;
 mod suite;
 mod tests;

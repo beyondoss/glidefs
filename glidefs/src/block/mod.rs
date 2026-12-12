@@ -1,4 +1,5 @@
 pub mod api;
+pub mod base_trailer;
 #[allow(unsafe_code)] // Lock-free AtomicPtr page table requires raw pointer ops
 pub mod block_map;
 pub mod cache;

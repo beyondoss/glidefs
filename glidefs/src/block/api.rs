@@ -234,6 +234,10 @@ pub struct PromoteBaseRequest {
     pub base_name: String,
     /// Snapshot sequence to promote (must already exist — snapshot first).
     pub sequence: u64,
+    /// A stable id of this promote: a caller that retries after a crash passes the same one and finds its own half-finished base. Absent: the
+    /// attempt is anonymous, and a crash leaves a base only an operator removes.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// Request to profile a base's boot set (POST /api/profile/{s3_prefix}/{name}).
@@ -1292,7 +1296,7 @@ where
                 }
             };
             match router
-                .promote_snapshot_to_base(name, promote_req.sequence, &promote_req.base_name)
+                .promote_snapshot_to_base(name, promote_req.sequence, &promote_req.base_name, promote_req.request_id.as_deref())
                 .await
             {
                 Ok(promoted) => json_response(
@@ -1684,6 +1688,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
+                let _ = writeln!(output, "# HELP glidefs_unindexed_bases_total Bases a refused promote left unindexed: unreachable by any fork, still a GC root");
+                let _ = writeln!(output, "# TYPE glidefs_unindexed_bases_total counter");
+                let _ = writeln!(output, "glidefs_unindexed_bases_total {}", router.unindexed_bases());
                 let _ = writeln!(output, "# HELP glidefs_owed_cleanups Cleanups of failed creates and purges the store would not take after its retries: each is replayed until it lands (alert: > 0 for 15m)");
                 let _ = writeln!(output, "# TYPE glidefs_owed_cleanups gauge");
                 let _ = writeln!(output, "glidefs_owed_cleanups {}", router.owed_cleanups());
@@ -1705,6 +1712,7 @@ where
             }
             // Effects that failed and left something behind (failloud): alert on any increase.
             crate::failloud::write_prometheus(&mut output);
+            crate::metastore::write_prometheus(&mut output);
             #[cfg(all(feature = "ublk", target_os = "linux"))]
             {
                 use std::fmt::Write;

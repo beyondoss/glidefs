@@ -4,6 +4,7 @@ mut_a_taken_id_is_fatal	y	kernels	-
 mut_absent_after_conflict_is_ok	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
 mut_absent_head_reads_pending	y	kernels	-
+mut_absent_head_refuses_fork	y	kernels	-
 mut_admit_ignores_need	-	kernels	-
 mut_adopt_foreign	-	kernels	-
 mut_alreadyexists_is_present	y	kernels	-
@@ -15,6 +16,7 @@ mut_async_delete_counts_as_deleted	y	kernels	-
 mut_attach_admits_older	y	kernels	-
 mut_attach_keeps_deviceless	y	kernels	-
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
+mut_attach_serves_creating	y	kernels	-
 mut_attach_stamp_unconditional	claimed	glidefs:test_an_attach_stamp_cannot_overwrite_a_purge_claim	GATES-1
 mut_attempts_off_by_one	-	kernels	-
 mut_attempts_retries_permanent	-	kernels	-
@@ -35,6 +37,7 @@ mut_c2_purge_keeps_strand	-	kernels	-
 mut_c2_resume_done	-	kernels	-
 mut_c2_today	claimed	kernels	GATES-1
 mut_cache_serves_unchecked	-	kernels	-
+mut_child_live_before_recheck	y	kernels	-
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_own_landed_refused	y	kernels	-
 mut_classify_ignores_suffix	y	kernels	-
@@ -47,7 +50,9 @@ mut_counter_wraps	y	kernels	-
 mut_create_unclaimed	-	glidefs:a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
 mut_cut_publishes_with_skips	claimed	kernels	GATES-1
+mut_cut_recheck_on_ver	y	kernels	-
 mut_cut_refuses_a_clean_pass	claimed	kernels	GATES-1
+mut_cut_reports_without_recheck	y	kernels	-
 mut_cut_steps_skip_the_lock	y	verus-only	changes a spec fn (body_may_run) only: no executable decision differs; production guard is the CutHold type, pinned by cut_hold_structure
 mut_d1_today	claimed	kernels	GATES-1
 mut_d2_today	-	kernels	-
@@ -91,6 +96,7 @@ mut_dv4_today	claimed	kernels	GATES-1
 mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
+mut_existing_base_indexed_unchecked	y	kernels	-
 mut_expired_cut_writes	y	glidefs:test_an_expired_owned_cut_writes_nothing	-
 mut_export_leaves_before_the_final_sync	y	kernels	-
 mut_f10_today	-	glidefs:test_replay_fails_on_an_io_error_instead_of_dropping_the_rest	-
@@ -110,13 +116,16 @@ mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
 mut_flush_unwritten	-	kernels	-
+mut_fork_ignores_inc_tomb	y	kernels	-
+mut_fork_ignores_tomb	y	kernels	-
 mut_fork_no_writer_nonce	-	glidefs:two_creators_of_one_name_never_delete_each_others_manifest	-
+mut_fork_recheck_ignores_source_head	y	kernels	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-
 mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
 mut_g1_today	claimed	glidefs:test_g1_a_claimed_key_is_not_reused_by_a_writer	GATES-1
 mut_g2_today	-	glidefs:test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark	-
 mut_g3_manifests_first	-	kernels	-
-mut_g3_no_recheck	-	glidefs:test_g3_a_fork_commits_only_if_its_source_is_unchanged	-
+mut_g3_no_recheck	y	kernels	-
 mut_g4_skip_unreadable	-	kernels	-
 mut_gc_claim_delete_no_retry	-	glidefs:test_gc_retries_the_removal_of_its_own_claim	-
 mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
@@ -133,9 +142,9 @@ mut_h_opens_before_revive	-	kernels	-
 mut_h_partial_revival_ok	-	kernels	-
 mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
-mut_higher_tok_reads_dead	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
+mut_index_refusal_keeps_base	y	kernels	-
 mut_index_skips_listed	claimed	kernels	GATES-1
 mut_keep_omits_clock_skew	y	kernels	-
 mut_legacy_retries_any_error	y	kernels	-
@@ -150,6 +159,9 @@ mut_marker_never_reclaimed	-	kernels	-
 mut_marker_released_unnamed	-	kernels	-
 mut_marker_retired_unconfirmed	-	kernels	-
 mut_may_name_any_tok	y	kernels	-
+mut_metastore_deleted_is_exists	y	kernels	-
+mut_metastore_retries	-	glidefs:a_conditional_write_that_applied_then_answered_5xx_is_ambiguous	-
+mut_metastore_other_is_rejected	y	kernels	-
 mut_move_forgets_syncing	claimed	kernels	GATES-1
 mut_mp_abort_never_gives_up	-	kernels	-
 mut_mp_completing_not_aborted	-	kernels	-
@@ -165,13 +177,19 @@ mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_nonce_dropped_from_key	y	kernels	-
 mut_pending_gt	y	kernels	-
-mut_pending_ignores_inc	y	kernels	-
 mut_purge_admits_foreign	y	kernels	-
 mut_purge_deletes_snapshot_object	y	kernels	-
+mut_promote_indexes_before_recheck	y	kernels	-
+mut_promote_no_recheck	y	kernels	-
+mut_promote_nonce_random	y	kernels	-
+mut_promote_rollback_ignores_etag	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
+mut_rollback_ignores_inc	y	kernels	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_skip_post_claim_head	y	glidefs:a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again	-
+mut_tag_fork_skips_recheck	y	kernels	-
+mut_tag_replaces_base_entry	y	kernels	-
 mut_token_restarts	y	glidefs:test_a_token_never_repeats_after_the_lease_is_deleted	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
@@ -199,6 +217,7 @@ mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
+mut_probe_skips_conditional_delete	y	glidefs:a_store_that_ignores_if_match_on_delete_is_refused	GATES-1
 mut_probe_unreachable_is_unsupported	claimed	kernels	GATES-1
 mut_promote_admits_stale	-	kernels	-
 mut_purge_admits_stale	claimed	kernels	GATES-1
