@@ -4784,9 +4784,12 @@ mod tests {
         before.sort();
 
         store.stall_live.store(true, std::sync::atomic::Ordering::SeqCst);
-        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
         {
-            let mut req = Box::pin(request(&router, Method::PUT, "/api/exports/vol1", Some(&from)));
+            // Called directly: the PUT handler runs the create in a spawned task that a client going away does not cancel
+            // (`handle_request`), so the guard's drop is reached by cancelling the create itself (task abort, shutdown, panic).
+            let put_req: CreateVolumeRequest = serde_json::from_str(&format!(r#"{{"size_gb": 0.01, "generation": 2, "lease_revision": 1}}"#)).unwrap();
+            let from_ref = FromRef::parse(Some(&format!("snapshot:{id}"))).unwrap();
+            let mut req = Box::pin(create_or_attach_volume(&router, "vol1", &put_req, &from_ref));
             let both = async {
                 store.live_stalled.notified().await;
                 store.def_saved.notified().await;
