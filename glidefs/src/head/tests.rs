@@ -190,8 +190,9 @@ async fn a_dead_peers_last_commit_is_slot_lost_once_then_a_second_is_a_live_peer
     assert_eq!(stored.body.manifest, b("peer1"));
     // Re-staged on the stored head, the commit lands.
     a.commit(commit("peer1+mine", 10)).await.unwrap();
-    // The peer commits again: now a live second writer.
-    dead.commit(commit("peer2", 10)).await.ok();
+    // The peer is stale now (a's commit moved the head); a live second writer re-attaches at the equal token and commits: a live peer.
+    drop(dead);
+    r.attach("vol", 10).await.unwrap().commit(commit("peer2", 10)).await.unwrap();
     assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
 }
 
