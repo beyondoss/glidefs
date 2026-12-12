@@ -35,6 +35,7 @@ pub mod oci_blobs;
 pub mod oci_layer;
 pub mod object_owner;
 pub mod handoff_phase;
+pub mod head_kernel;
 pub mod flushing_file;
 pub mod pack_liveness;
 pub mod preimage;
