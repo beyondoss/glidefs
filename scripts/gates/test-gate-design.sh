@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test-gate-design.sh [--mutants]: gate-design.py on a fixture repo. Green: one live rule (kernel fn, production caller, model caller, test, mutant) and
 # one open rule, an exact request budget. Red: a missing kernel fn, a production caller or a model actor that does not call the kernel, a missing test,
-# an unregistered / non-Verus / foreign mutant, an empty backend, a resolving open row, an open row with no tracker, a new open row, a live row
+# an unregistered / non-Verus / foreign mutant, an empty backend, a resolving open row, an open row with no tracker, a live row
 # lost, a deleted row, a kernel AHEAD at a release, a missing budget, a budget that accepts fewer requests.
 # --mutants: the mutants of the gate itself (T8.4): with GATE_DESIGN_MUTANT set, this self-test must go red for each of them.
 set -euo pipefail
@@ -62,7 +62,8 @@ row "$(F 8 '')"; red "an empty backend column" 'BACKEND-EMPTY R1'
 printf '%s\n%s\n' "$LIVE" "$(echo "$LIVE" | awk -F'\t' -v OFS='\t' '{$1="R2"; $9="n"; $10="CONF:2"; print}')" > $R; red "an open row whose columns all resolve" 'ROW-RESOLVES R2'
 printf '%s\n%s\n' "$LIVE" "$(echo "$OPEN" | awk -F'\t' -v OFS='\t' '{$10="-"; print}')" > $R; red "an open row with no tracker" 'NO-TRACKER R2'
 printf '%s\n' "$LIVE" > $R; red "a deleted row" 'ROW-DELETED R2'
-printf '%s\n%s\n%s\n' "$LIVE" "$OPEN" "$(echo "$OPEN" | awk -F'\t' -v OFS='\t' '{$1="R3"; $10="CONF:3"; print}')" > $R; red "a new open row" 'NEW-OPEN-ROW R3'
+printf '%s\n%s\n%s\n' "$LIVE" "$OPEN" "$(echo "$OPEN" | awk -F'\t' -v OFS='\t' '{$1="R3"; $10="CONF:3"; print}')" > $R
+g | grep -q 'gate-design OK' && echo "green ok: a new rule may land open with a tracker" || { echo "FAIL: a new open row with a tracker must be green"; exit 1; }; git checkout -q -- .
 printf '%s\n%s\n' "$(echo "$LIVE" | awk -F'\t' -v OFS='\t' '{$9="n"; $10="CONF:1"; $5="-"; print}')" "$OPEN" > $R; red "a live row lost" 'LIVE-LOST R1'
 printf '[[ahead]]\nfn = "k::f"\ntracker = "Q-1"\nwired_by = "x"\nsince = "2026-12-12"\n' > kernels/AHEAD.toml
 out=$(g) && echo "green ok: an AHEAD kernel before a release" || { echo "FAIL: AHEAD is fine off a release"; echo "$out"; exit 1; }

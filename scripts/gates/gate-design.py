@@ -10,7 +10,7 @@ One row per design rule in scripts/gates/DESIGN-RULES.tsv:
   backend  the backend clauses the rule is checked on (s3, ddb, or `-` for a rule no backend can change)
   live     y = every column above resolves (checked); n = tracked: `ref` names the tracker row, and the row only leaves this state
 A live row that stops resolving is red (a rule is not live because it was once). An open row that resolves is red (ROW-RESOLVES: flip it).
-Vs <base-ref>: no new open row, no live row going open (LIVE-LOST), no deleted row (ROW-DELETED: a withdrawn rule is a design amendment).
+Vs <base-ref>: no live row going open (LIVE-LOST), no deleted row (ROW-DELETED: a withdrawn rule is a design amendment). A new rule may land open when its `ref` names the tracker (a column that cannot resolve yet, e.g. a model actor the T8.2 refactor has not reached).
 --release: a rule's kernel listed in kernels/AHEAD.toml is red (AHEAD must be empty for rule kernels at a release tag).
 Request budget (T8.3): glidefs/src/block/api.rs must hold the `request_budget` test, its BUDGET_WARM / BUDGET_COLD tables, the separately named
 X_UNATTRIBUTED line, and a `check_budget` that compares EXACTLY (no `<=`, `>=`, min, max: a count below budget is a skipped fence and fails too).
@@ -142,7 +142,6 @@ else:
     brows = {l.split("\t")[0]: l.split("\t") for l in rdbase(ROWS).split("\n") if l.strip() and not l.startswith("#") and len(l.split("\t")) >= 11}
     for i in sorted(set(brows) - set(rows)): bad.append(f"ROW-DELETED {i}: a withdrawn rule is a design amendment, not a deleted row")
     for i in sorted(rows):
-        if i not in brows and rows[i][8] == "n": bad.append(f"NEW-OPEN-ROW {i}: a new rule lands live (every column resolving)")
         if i in brows and brows[i][8] == "y" and rows[i][8] == "n": bad.append(f"LIVE-LOST {i}: was live on {base}")
 nopen = len(rows) - len(live)
 print(f"gate-design: {len(rows)} rules, {len(live)} live, {nopen} open (tracked); request budget checked")
