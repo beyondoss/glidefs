@@ -25,6 +25,39 @@ use glidefs_kernels::gc_liveness::{
 use glidefs_kernels::copy_verdict::{self, Phase, Via};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The wall clock of a scenario that has one: `Body::Clock(i)` is [`instant`]`(i)`. The instants are the ones the kernels' constants split: a
+/// bless scratch token taken at [`BLESS_T0_MS`], the last instant it may publish, the first it may not, the last the collector may not reclaim
+/// its markers, and the first it may.
+pub const BLESS_T0_MS: u64 = gcl::REAP_MARGIN_MS;
+pub const INSTANTS: u8 = 5;
+pub fn instant(i: u8) -> u64 {
+    let ttl = gcl::SCRATCH_MARKER_TTL_MS;
+    BLESS_T0_MS
+        + match i {
+            0 => 0,
+            1 => ttl - 1,
+            2 => ttl,
+            3 => ttl + gcl::REAP_MARGIN_MS - 1,
+            _ => ttl + gcl::REAP_MARGIN_MS,
+        }
+}
+
+/// A bless scratch's markers carry this volume field (production: the holder's name, `bless-oci-*`, `holder_of` = `Holder::Scratch`).
+pub const SCRATCH_VOL: u8 = 9;
+
+/// A bless token (`now_ms << 16 | n`) of the scratch whose markers carry fence `n`.
+fn bless_token(n: u8) -> u64 {
+    (BLESS_T0_MS << 16) | u64::from(n)
+}
+
+/// Where a scratch bless asks the kernel whether it may still publish: `BeforeGet` is production (`bless_may_publish`, then `publish_base` reads
+/// the existing base and PUTs); `BeforePut` is the check moved to after that read, immediately before the PUT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Gate {
+    BeforeGet,
+    BeforePut,
+}
+
 fn bit(p: u8) -> PackSet {
     1 << p
 }
@@ -65,6 +98,9 @@ enum Wpc {
     Head,
     /// Takes the volume's flush lock; it holds it until the manifest commit is acknowledged or abandoned.
     Lock,
+    /// A scratch bless reads the clock and asks `scratch_marker_expired`: `Some(etag)` the check sits after the base was read (the next move is
+    /// the PUT of `packs`), `None` before (the next is the read).
+    Clock { gate: Option<(u32, PackSet)> },
     CommitGet,
     CommitPut { etag: u32, packs: PackSet },
     Finish,
@@ -83,11 +119,17 @@ pub struct Writer {
     /// HEADs of this upload that found the pack gone (`head_verdict`'s `failed`).
     absent: u8,
     pc: Wpc,
+    /// A bless scratch: its markers are the scratch holder's and it asks the clock before it publishes.
+    scratch: Option<Gate>,
 }
 
 impl Writer {
     pub fn new(vol: u8, token: u8, jobs: Vec<Job>) -> Role {
-        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start })
+        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: None })
+    }
+    /// A bless of base `vol`: one scratch whose token is the bless's, taken at [`BLESS_T0_MS`] (`n` = `token`).
+    pub fn bless(vol: u8, token: u8, jobs: Vec<Job>, gate: Gate) -> Role {
+        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: Some(gate) })
     }
     fn job(&self) -> Option<&Job> {
         self.jobs.get(self.idx as usize)
@@ -99,7 +141,7 @@ impl Writer {
         }
     }
     fn marker(&self) -> Key {
-        Key::marker(self.pack(), self.vol, self.token)
+        Key::marker(self.pack(), if self.scratch.is_some() { SCRATCH_VOL } else { self.vol }, self.token)
     }
     fn next_job(&self) -> Writer {
         Writer { idx: self.idx + 1, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, ..self.clone() }
@@ -114,7 +156,11 @@ impl Writer {
         match (&self.pc, job) {
             (Wpc::Start, Job::Add(_)) => vec![Move::local(Site::WrMarkerPut, "begin a flush that adds a pack", self.at(Wpc::Marker))],
             (Wpc::Start, Job::Drop(_)) => vec![Move::local(Site::WrManifestGet, "begin a flush that drops packs", self.at(Wpc::Lock))],
-            (Wpc::Lock, _) => vec![Move::local(Site::WrFlushLock, format!("take volume {v}'s flush lock"), self.at(Wpc::CommitGet))],
+            (Wpc::Lock, _) => {
+                let next = if self.scratch == Some(Gate::BeforeGet) { Wpc::Clock { gate: None } } else { Wpc::CommitGet };
+                vec![Move::local(Site::WrFlushLock, format!("take volume {v}'s flush lock"), self.at(next))]
+            }
+            (Wpc::Clock { .. }, _) => vec![Move::call(Site::WrClockGet, Op::Get { key: Key::clock() }, self.clone())],
             (Wpc::Marker, _) => vec![Move::call(Site::WrMarkerPut, Op::Put { key: self.marker(), body: Body::Marker, cond: Cond::Overwrite }, self.clone())],
             (Wpc::Upload, _) => {
                 let key = Key::chunk(self.pack());
@@ -197,6 +243,17 @@ impl Writer {
             (Wpc::Head, _) => abort(),
             (Wpc::Release(After::Fresh), _) => Writer { attempt: self.attempt + 1, failed: 0, absent: 0, pc: Wpc::Marker, ..self.clone() },
             (Wpc::Release(After::Abort), _) => self.next_job(),
+            (Wpc::Clock { gate }, Reply::Got { body: Body::Clock(t), .. }) => {
+                // `bless_may_publish_at`: the kernel's `scratch_marker_expired` over the scratch's token and the time read.
+                if gcl::scratch_marker_expired(bless_token(self.token), instant(*t)) {
+                    return Reacted { to: abort(), note: None };
+                }
+                match gate {
+                    None => self.at(Wpc::CommitGet),
+                    Some((etag, packs)) => self.at(Wpc::CommitPut { etag: *etag, packs: *packs }),
+                }
+            }
+            (Wpc::Clock { .. }, _) => abort(),
             (Wpc::CommitGet, Reply::Got { etag, body: Body::Manifest { packs, fence } }) => {
                 if *fence > self.token {
                     // Fenced out by a newer holder: nothing it publishes counts. (E-fence)
@@ -210,6 +267,9 @@ impl Writer {
                 if target == *packs {
                     // Already published (an earlier attempt's answer was lost): acknowledge.
                     return self.ack();
+                }
+                if self.scratch == Some(Gate::BeforePut) {
+                    return Reacted { to: self.at(Wpc::Clock { gate: Some((*etag, target)) }), note: None };
                 }
                 self.at(Wpc::CommitPut { etag: *etag, packs: target })
             }
@@ -239,7 +299,7 @@ impl Writer {
                 PutVerdict::Create => self.at(Wpc::Upload),
                 PutVerdict::Fail => self.at(Wpc::Release(After::Abort)),
             },
-            Wpc::Marker | Wpc::Upload | Wpc::Complete(_) | Wpc::Claims { .. } | Wpc::Head => self.at(Wpc::Release(After::Abort)),
+            Wpc::Marker | Wpc::Upload | Wpc::Complete(_) | Wpc::Claims { .. } | Wpc::Head | Wpc::Clock { .. } => self.at(Wpc::Release(After::Abort)),
             // The answer is lost: read the head again; if the commit landed it is there, else it is retried.
             Wpc::CommitGet | Wpc::CommitPut { .. } => self.at(Wpc::CommitGet),
             Wpc::Release(After::Fresh) => Writer { attempt: self.attempt + 1, failed: 0, absent: 0, pc: Wpc::Marker, ..self.clone() },
@@ -630,6 +690,9 @@ impl Mb {
     fn moves(&self) -> Option<(Site, Op)> {
         if self.finished() {
             None
+        } else if self.listed && self.keys[self.j].b == SCRATCH_VOL {
+            // A scratch's marker has no manifest to stamp it (`stamp_source` = Nowhere): only the time decides.
+            Some((Site::GcClockGet, Op::Get { key: Key::clock() }))
         } else if !self.listed {
             Some((Site::GcMarkersList, Op::ListPage { prefix: Prefix::of(Class::Marker, self.pack), token: self.tok.clone() }))
         } else if self.def_stage {
@@ -650,6 +713,15 @@ impl Mb {
             me.def_stage = false;
         };
         match (self.listed, self.def_stage, reply) {
+            (true, _, Some(Reply::Got { body: Body::Clock(t), .. })) if self.keys[self.j].b == SCRATCH_VOL => {
+                let k = self.keys[self.j];
+                if gcl::marker_reclaimable_at(None, Holder::Scratch, Def::Found, (bless_token(k.c), 0), instant(*t)) {
+                    self.reclaim.push(k);
+                } else {
+                    self.blocking = true;
+                }
+                self.j += 1;
+            }
             (false, _, Some(Reply::Listed { keys, next, .. })) => {
                 self.keys.extend(keys.iter().copied());
                 self.tok = next.clone();
@@ -1094,8 +1166,30 @@ impl Collector {
 // The actor type of the GC world
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+/// Time passing: advances the clock object one instant at a time, up to `last`. A scenario with no timeouts, kills or lost replies (a late
+/// request could land an old time) is the only one that has one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Clock {
+    now: u8,
+    last: u8,
+}
+
+impl Clock {
+    /// A clock that runs from the first instant to instant `last` (an index of [`instant`]).
+    pub fn new(last: u8) -> Role {
+        Role::Clock(Clock { now: 0, last })
+    }
+    fn moves(&self) -> Vec<Move<Clock>> {
+        if self.now >= self.last {
+            return vec![];
+        }
+        vec![Move::call(Site::Tick, Op::Put { key: Key::clock(), body: Body::Clock(self.now + 1), cond: Cond::Overwrite }, self.clone())]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
+    Clock(Clock),
     Writer(Writer),
     Forker(Forker),
     Cutter(Cutter),
@@ -1134,6 +1228,7 @@ impl Actor for Role {
             Role::Cutter(a) => lift(a.moves(), Role::Cutter),
             Role::Purger(a) => lift(a.moves(), Role::Purger),
             Role::Collector(a) => lift(a.moves(), Role::Collector),
+            Role::Clock(a) => lift(a.moves(), Role::Clock),
         }
     }
 
@@ -1150,6 +1245,7 @@ impl Actor for Role {
                 Reacted { to: Role::Purger(r.to), note: r.note }
             }
             Role::Collector(a) => Role::Collector(a.on_reply(op, Some(reply))).into(),
+            Role::Clock(a) => Role::Clock(Clock { now: a.now + 1, ..a.clone() }).into(),
         }
     }
 
@@ -1161,6 +1257,8 @@ impl Actor for Role {
             // A purge that errors is retried whole: the same delete again.
             Role::Purger(a) => Role::Purger(a.clone()),
             Role::Collector(a) => Role::Collector(a.on_reply(op, None)),
+            // The tick may have landed with its answer lost: the time read is what it is; the clock goes on from the instant it believes.
+            Role::Clock(a) => Role::Clock(a.clone()),
         }
     }
 
@@ -1171,6 +1269,7 @@ impl Actor for Role {
             Role::Cutter(a) => Role::Cutter(a.done()),
             Role::Purger(a) => Role::Purger(a.clone()),
             Role::Collector(a) => Role::Collector(a.restart()),
+            Role::Clock(a) => Role::Clock(a.clone()),
         }
     }
 
@@ -1181,6 +1280,7 @@ impl Actor for Role {
             Role::Cutter(a) => format!("cut(v{} -> s{})", a.vol, a.snap),
             Role::Purger(a) => format!("purge(v{})", a.vol),
             Role::Collector(a) => format!("collector(t{})", a.token),
+            Role::Clock(a) => format!("clock(@{})", a.now),
         }
     }
 
@@ -1223,7 +1323,7 @@ impl Actor for Role {
 
     fn holds_lock(&self) -> Option<u8> {
         match self {
-            Role::Writer(a) => matches!(a.pc, Wpc::CommitGet | Wpc::CommitPut { .. }).then_some(a.vol),
+            Role::Writer(a) => matches!(a.pc, Wpc::CommitGet | Wpc::CommitPut { .. } | Wpc::Clock { .. }).then_some(a.vol),
             Role::Cutter(a) => a.holds_lock(),
             _ => None,
         }
@@ -1344,4 +1444,16 @@ pub fn tag_of_a_cut(only_p1: bool) -> Gc {
         Purger::new(9, vec![1]).after(1),                      // 4: the snapshot is deleted
     ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+}
+
+/// A bless of base `v1` (one scratch, one pack `P1` uploaded under the scratch's marker) against a pass of the collector, with a clock that
+/// runs to instant `last` (`instant`: 0 token time, 1 the last instant the bless may publish, 2 the TTL, 3 the last instant before the collector
+/// may reclaim the scratch's markers, 4 the first). The bless asks the kernel (`scratch_marker_expired`) at `gate`; the PUT it issues after
+/// may land at any later instant (the model has no bound on a request's latency: that is the margin the code assumes).
+pub fn bless_against_collector(last: u8, gate: Gate) -> Gc {
+    let mut objs = volume(1, 0);
+    objs.push((Key::clock(), Body::Clock(0)));
+    let store = Store::with(objs);
+    let actors = vec![Collector::new(1), Clock::new(last), Writer::bless(1, 1, vec![Job::Add(vec![1])], gate)];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: true })
 }

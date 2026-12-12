@@ -15,6 +15,7 @@ use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store, PURGING};
 use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via};
+use glidefs_kernels::gc_liveness::creating_head_reapable;
 use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
 
@@ -552,6 +553,54 @@ impl Purger {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Reaper: the collector's delete of a stale `Creating` head (`reap_stale_creating_heads_at`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Rpc {
+    Get,
+    Delete { etag: u32 },
+    Done,
+}
+
+/// `reap_stale_creating_heads_at` for one head. The head's age is the scenario's input (`age_ms`): the model has no clock, so a scenario names
+/// the age the reaper sees, and the kernel (`creating_head_reapable`) decides. `age_ms >= CREATING_REAP_MS` while the fork is still running is
+/// the violated margin ("a fork slower than a lease plus the clock allowance"); a younger age is the honest case.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Reaper {
+    after: Option<usize>,
+    vol: u8,
+    age_ms: u64,
+    pc: Rpc,
+    /// The delete landed: this reaper removed a head.
+    reaped: bool,
+}
+
+impl Reaper {
+    pub fn new(vol: u8, age_ms: u64) -> Role {
+        Role::Reaper(Reaper { after: None, vol, age_ms, pc: Rpc::Get, reaped: false })
+    }
+    fn moves(&self) -> Vec<Move<Reaper>> {
+        let s = self.clone();
+        match &self.pc {
+            Rpc::Get => vec![Move::call(Site::V51ReapGet, Op::Get { key: Key::head(self.vol) }, s)],
+            Rpc::Delete { etag } => vec![Move::call(Site::V51ReapDelete, Op::DeleteIfMatch { key: Key::head(self.vol), etag: *etag }, s)],
+            Rpc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Reaper> {
+        let at = |pc| Reaper { pc, ..self.clone() };
+        match (&self.pc, reply) {
+            (Rpc::Get, Reply::Got { etag, body: Body::Head { creating, .. } }) if creating_head_reapable(*creating, self.age_ms) => Reacted::from(at(Rpc::Delete { etag: *etag })),
+            (Rpc::Get, _) => Reacted::from(at(Rpc::Done)),
+            (Rpc::Delete { .. }, Reply::CondDeleted(true)) => Reacted { to: Reaper { reaped: true, ..at(Rpc::Done) }, note: Some(Note::Reaped { age_ms: self.age_ms }) },
+            (Rpc::Delete { .. }, _) => Reacted::from(at(Rpc::Done)),
+            (Rpc::Done, _) => Reacted::from(self.clone()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // The actor type of the v5.1 world
 // ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -562,6 +611,7 @@ pub enum Role {
     Cutter(Cutter),
     Forker(Forker),
     Purger(Purger),
+    Reaper(Reaper),
 }
 
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
@@ -574,6 +624,16 @@ fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
 }
 
 impl Role {
+    /// A reaper that deleted a head.
+    pub fn reaped(&self) -> bool {
+        matches!(self, Role::Reaper(a) if a.reaped)
+    }
+
+    /// A fork that finished and did not commit (it failed, visibly: the API returns its error), or any actor with no move left.
+    pub fn finished(&self) -> bool {
+        self.moves().is_empty()
+    }
+
     /// This actor starts only once the actor in `slot` has committed.
     pub fn after(mut self, slot: usize) -> Role {
         match &mut self {
@@ -581,6 +641,7 @@ impl Role {
             Role::Cutter(a) => a.after = Some(slot),
             Role::Forker(a) => a.after = Some(slot),
             Role::Purger(a) => a.after = Some(slot),
+            Role::Reaper(a) => a.after = Some(slot),
             Role::Collector(_) => {}
         }
         self
@@ -595,6 +656,7 @@ impl Actor for Role {
             Role::Cutter(a) => lift(a.moves(), Role::Cutter),
             Role::Forker(a) => lift(a.moves(), Role::Forker),
             Role::Purger(a) => lift(a.moves(), Role::Purger),
+            Role::Reaper(a) => lift(a.moves(), Role::Reaper),
         }
     }
 
@@ -611,6 +673,10 @@ impl Actor for Role {
                 let r = a.on_reply(reply);
                 Reacted { to: Role::Purger(r.to), note: r.note }
             }
+            Role::Reaper(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::Reaper(r.to), note: r.note }
+            }
         }
     }
 
@@ -623,6 +689,8 @@ impl Actor for Role {
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
+            // An unanswered delete is read again next pass: the reaper reads the head afresh.
+            Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
         }
     }
 
@@ -633,6 +701,7 @@ impl Actor for Role {
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
+            Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
         }
     }
 
@@ -643,6 +712,7 @@ impl Actor for Role {
             Role::Cutter(a) => format!("cut(v{})", a.vol),
             Role::Forker(a) => format!("fork(s{} -> v{})", a.snap, a.child),
             Role::Purger(a) => format!("purge(v{})", a.vol),
+            Role::Reaper(a) => format!("reap(v{}, age {} ms)", a.vol, a.age_ms),
         }
     }
 
@@ -659,6 +729,7 @@ impl Actor for Role {
             Role::Cutter(a) => a.after,
             Role::Forker(a) => a.after,
             Role::Purger(a) => a.after,
+            Role::Reaper(a) => a.after,
             Role::Collector(_) => None,
         }
     }
@@ -757,5 +828,33 @@ pub fn cut_in_flight(only_p1: bool) -> V51 {
 pub fn control_no_chain() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![Collector::new(1), Writer::new(1, bit(0)), Cutter::new(1), Forker::new(1, 2).after(2)];
+    scenario(store, actors, bounds(true))
+}
+
+/// A fork whose child head the reaper deletes while the fork is still running: the reaper sees the head at an age past the margin
+/// (`CREATING_REAP_MS`, the violated assumption), with no ordering against the fork. A fork-from-snapshot of volume 1's cut, a writer that drops
+/// the pack, a pass of the collector.
+pub fn slow_fork_reaped() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1),                                                          // 1: cut V1 -> S1
+        Forker::new(1, 2).after(1),                                              // 2: fork S1 -> V2
+        Writer::new(1, bit(0)),                                                  // 3: V1's guest drops P0
+        Reaper::new(2, glidefs_kernels::gc_liveness::CREATING_REAP_MS),          // 4: a pass reaps V2's head, whatever the fork is doing
+    ];
+    scenario(store, actors, bounds(true))
+}
+
+/// The same with the reaper seeing the head one millisecond inside the margin: the head is never reaped (P6; red under `mut_creating_reaped_early`).
+pub fn young_fork_not_reaped() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1),
+        Forker::new(1, 2).after(1),
+        Writer::new(1, bit(0)),
+        Reaper::new(2, glidefs_kernels::gc_liveness::CREATING_REAP_MS - 1),
+    ];
     scenario(store, actors, bounds(true))
 }

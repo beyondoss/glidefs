@@ -3656,8 +3656,8 @@ impl ExportRouter {
 
     /// Publish a blessed base: `ContentStore::publish_base` (a base another writer published is never replaced); a conflict is
     /// `RouterError::BaseConflict`.
-    async fn publish_blessed_base(content_store: &ContentStore, name: &str, manifest_key: &str, manifest_data: Vec<u8>) -> Result<(), RouterError> {
-        match content_store.publish_base(manifest_key, manifest_data).await.map_err(RouterError::ContentStore)?.0 {
+    async fn publish_blessed_base(content_store: &ContentStore, name: &str, manifest_key: &str, manifest_data: Vec<u8>, scratch_token: Option<u64>) -> Result<(), RouterError> {
+        match content_store.publish_base_as(manifest_key, manifest_data, scratch_token).await.map_err(RouterError::ContentStore)?.0 {
             glidefs_kernels::promote_base::Promote::Conflict => Err(RouterError::BaseConflict(name.to_string())),
             _ => Ok(()),
         }
@@ -3848,7 +3848,7 @@ impl ExportRouter {
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
         Self::bless_may_publish(name, &cache)?;
-        Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data).await?;
+        Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
         self.index_image(name, s3_prefix, &manifest_key).await?;
@@ -6301,13 +6301,13 @@ mod tests {
             vm.serialize().unwrap()
         };
         let (a, b) = (bytes(1024 * 1024, 1), bytes(2 * 1024 * 1024, 2));
-        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", a.clone()).await.unwrap();
-        let r = ExportRouter::publish_blessed_base(&cs, "img", "bases/img", b.clone()).await;
+        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", a.clone(), None).await.unwrap();
+        let r = ExportRouter::publish_blessed_base(&cs, "img", "bases/img", b.clone(), None).await;
         assert!(matches!(r, Err(RouterError::BaseConflict(_))), "got {r:?}");
         assert_eq!(cs.get_manifest("bases/img").await.unwrap().unwrap().0, a, "another writer's base was replaced");
-        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", bytes(1024 * 1024, 9)).await.unwrap();
+        ExportRouter::publish_blessed_base(&cs, "img", "bases/img", bytes(1024 * 1024, 9), None).await.unwrap();
         assert_eq!(cs.get_manifest("bases/img").await.unwrap().unwrap().0, a, "the same content is a no-op");
-        ExportRouter::publish_blessed_base(&cs, "other", "bases/other", b.clone()).await.unwrap();
+        ExportRouter::publish_blessed_base(&cs, "other", "bases/other", b.clone(), None).await.unwrap();
         assert_eq!(cs.get_manifest("bases/other").await.unwrap().unwrap().0, b);
     }
 
@@ -10770,7 +10770,7 @@ mod tests {
         let data = VolumeManifest::new(1 << 20, 4096).serialize().unwrap();
         async fn run(cs: &ContentStore, data: &[u8]) -> Result<(), String> {
             cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.ok();
-            let outcome = ExportRouter::publish_blessed_base(cs, "img", "bases/img", data.to_vec()).await.map_err(|e| e.to_string());
+            let outcome = ExportRouter::publish_blessed_base(cs, "img", "bases/img", data.to_vec(), None).await.map_err(|e| e.to_string());
             let cleanup = cs.delete_manifest("db", "bless-oci-img").await.map_err(|e| e.to_string());
             settle(outcome, cleanup, Leak::ScratchManifest, "img")
         }

@@ -15,6 +15,10 @@ categories = ["filesystem", "network-programming"]
 default = []
 # The pack name takes the held token as the head's: `block::pack_ref::tests::a_writer_whose_token_is_not_the_heads_names_nothing` must fail.
 mut_pack_name_passes_held = []
+# The bless scratch's publish does not ask `scratch_marker_expired` again before its PUT: `block::content_store::tests::a_bless_scratch_past_its_ttl_does_not_publish` must fail.
+mut_bless_publish_ungated = []
+# The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.
+mut_bless_publish_unbounded = []
 # The purge keeps the disk's own image-index entry: `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` must fail.
 mut_purge_gate_skips_image_index = ["glidefs-kernels/mut_purge_gate_skips_image_index"]
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.

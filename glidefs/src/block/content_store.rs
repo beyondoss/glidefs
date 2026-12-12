@@ -54,6 +54,12 @@ pub enum ContentStoreError {
     #[error("manifest '{0}' no longer exists: not republishing a deleted volume")]
     ManifestGone(String),
 
+    /// A bless scratch may no longer publish its base: its token passed `SCRATCH_MARKER_TTL_MS` before the PUT (`scratch_marker_expired`), or the PUT
+    /// did not end within [`SCRATCH_PUBLISH_BUDGET`] (it may still land: the bless is told to run again, and a rerun is idempotent). The collector may
+    /// reclaim the scratch's markers `REAP_MARGIN_MS` after the TTL, so a publish that could land later than that is never started.
+    #[error("bless scratch of '{0}' may not publish its base: {1}")]
+    ScratchMayNotPublish(String, &'static str),
+
     /// Every attempt to rebase onto the writer's own newer version was refused again (`manifest_publish::Resolution::Rebase`): something
     /// keeps replacing the manifest under this writer's own token. Not a conflict with another holder: the writer retries.
     #[error("manifest '{0}' kept changing under this writer's own token; retry")]
@@ -144,6 +150,21 @@ impl ManifestSeen {
 
 /// How many pack ids one upload tries before it gives up (a claim retires a key; a fresh id is the same bytes under another name).
 const MAX_PACK_ID_ATTEMPTS: u32 = 8;
+
+/// How long a bless scratch's publish PUT may run: half of `REAP_MARGIN_MS`. The check that lets the PUT start (`scratch_may_publish`) passes only
+/// while the token is under `SCRATCH_MARKER_TTL_MS`, the collector reclaims the scratch's markers `REAP_MARGIN_MS` after that, so a PUT that ends
+/// (or is abandoned) within half the margin of the check cannot land after the reclaim.
+const SCRATCH_PUBLISH_BUDGET: std::time::Duration = std::time::Duration::from_millis(glidefs_kernels::gc_liveness::REAP_MARGIN_MS / 2);
+
+/// The kernel's `scratch_marker_expired` for a bless scratch's token at `now_ms`, as the error a publish returns (counted: `failloud` `bless_expired`).
+fn scratch_may_publish(name: &str, token: u64, now_ms: u64) -> Result<(), ContentStoreError> {
+    if !glidefs_kernels::gc_liveness::scratch_marker_expired(token, now_ms) {
+        return Ok(());
+    }
+    let why = "its token outlived the scratch TTL: the collector may have reclaimed its markers; run it again";
+    crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
+    Err(ContentStoreError::ScratchMayNotPublish(name.to_string(), why))
+}
 
 /// The id an upload uses on its `attempt`-th try: the content id itself first, then fresh ones.
 pub fn fresh_pack_id(pack_id: super::pack::PackId, attempt: u32) -> super::pack::PackId {
@@ -840,6 +861,21 @@ impl ContentStore {
     /// conflict too), the same content is already there, any other content is a conflict and nothing is written. The markers of the packs
     /// the manifest names go once it is in the store. Returns the verdict and the version the store holds of the base afterwards.
     pub async fn publish_base(&self, name: &str, data: Vec<u8>) -> Result<(glidefs_kernels::promote_base::Promote, Option<String>), ContentStoreError> {
+        self.publish_base_as(name, data, None).await
+    }
+
+    /// [`Self::publish_base`] for a bless scratch whose token is `scratch_token` (`now_ms << 16 | n`, taken once, never renewed). The collector
+    /// reclaims the scratch's markers (so the packs the base names may go) `REAP_MARGIN_MS` after the token is `SCRATCH_MARKER_TTL_MS` old
+    /// (`marker_reclaimable_at`). The caller's `bless_may_publish` runs before this reads the existing base; here the kernel's
+    /// `scratch_marker_expired` is asked again immediately before the PUT, and the PUT (with its fence read, conflict re-reads and retries) runs
+    /// under [`SCRATCH_PUBLISH_BUDGET`], half the margin: a publish that has not ended by then is abandoned, loudly, so no PUT is begun that can
+    /// still be in flight when the margin is spent. `None`: a base with no scratch (`bless` of a plain image): no token to expire.
+    pub async fn publish_base_as(
+        &self,
+        name: &str,
+        data: Vec<u8>,
+        scratch_token: Option<u64>,
+    ) -> Result<(glidefs_kernels::promote_base::Promote, Option<String>), ContentStoreError> {
         use glidefs_kernels::promote_base::{Promote, bless_verdict};
         fn content(bytes: &[u8]) -> Vec<u8> {
             match VolumeManifest::deserialize(bytes) {
@@ -863,7 +899,28 @@ impl ContentStore {
                 };
                 let ticket = self.begin_publish();
                 let named = named_packs(&data)?;
-                match self.publish_manifest(name, data, &seen, 0).await {
+                let published = match scratch_token {
+                    None => self.publish_manifest(name, data, &seen, 0).await,
+                    Some(token) => {
+                        if !cfg!(feature = "mut_bless_publish_ungated") {
+                            scratch_may_publish(name, token, crate::block::lease::now_ms())?;
+                        }
+                        let put = self.publish_manifest(name, data, &seen, 0);
+                        if cfg!(feature = "mut_bless_publish_unbounded") {
+                            put.await
+                        } else {
+                            match tokio::time::timeout(SCRATCH_PUBLISH_BUDGET, put).await {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    let why = "its PUT did not end within half the reap margin: it may still land, so the bless is not reported published; run it again";
+                                    crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
+                                    return Err(ContentStoreError::ScratchMayNotPublish(name.to_string(), why));
+                                }
+                            }
+                        }
+                    }
+                };
+                match published {
                     Ok(done) => {
                         self.end_publish(ticket, &named).await;
                         Ok((Promote::Publish, done.etag().map(str::to_string)))
@@ -3855,6 +3912,85 @@ mod tests {
         assert_eq!(store.publish_base("bases/x", other).await.unwrap().0, Promote::Conflict);
         assert_eq!(store.get_manifest("bases/x").await.unwrap().unwrap().0, first, "another writer's base was replaced");
         assert_eq!(store.publish_base("bases/x", manifest_at(9, 3)).await.unwrap().0, Promote::AlreadyThere);
+    }
+
+    /// A store whose PUT takes `delay` (tokio time: a paused clock advances through it) and then lands.
+    #[derive(Debug)]
+    struct SlowPut {
+        inner: InMemory,
+        delay: std::time::Duration,
+    }
+
+    impl std::fmt::Display for SlowPut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "SlowPut")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowPut {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    /// The review of #284 found the bless's TTL check sat before `publish_base`'s read of the existing base, so the read counted against the margin
+    /// the collector waits (`REAP_MARGIN_MS`). The check is asked again immediately before the PUT: a scratch whose token is a TTL old at that moment
+    /// publishes nothing and fails loudly (counted); a live one publishes. Red under `mut_bless_publish_ungated`.
+    #[tokio::test]
+    async fn a_bless_scratch_past_its_ttl_does_not_publish() {
+        use crate::failloud::{Leak, count};
+        use glidefs_kernels::promote_base::Promote;
+        let ttl = glidefs_kernels::gc_liveness::SCRATCH_MARKER_TTL_MS;
+        let now = crate::block::lease::now_ms();
+        let store = test_store("db");
+        let before = count(Leak::BlessExpired);
+        let expired = ((now - ttl - 1) << 16) | 1;
+        let r = store.publish_base_as("bases/x", manifest_at(1, 0), Some(expired)).await;
+        assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
+        assert!(store.get_manifest("bases/x").await.unwrap().is_none(), "an expired scratch wrote its base");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the refusal is counted");
+        let live = ((now - 60_000) << 16) | 1;
+        assert_eq!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(live)).await.unwrap().0, Promote::Publish);
+    }
+
+    /// A publish PUT that has not ended within [`SCRATCH_PUBLISH_BUDGET`] (half the margin) is abandoned and reported, loudly and counted: it may
+    /// still land, so the bless is told to run again (a rerun finds the same content `AlreadyThere`). A PUT inside the budget publishes. Red under
+    /// `mut_bless_publish_unbounded` (the publish waits as long as the store takes).
+    #[tokio::test(start_paused = true)]
+    async fn a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly() {
+        use crate::failloud::{Leak, count};
+        use glidefs_kernels::promote_base::Promote;
+        let token = (crate::block::lease::now_ms() << 16) | 1;
+        let slow = ContentStore::new(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET * 2 }), "db");
+        let before = count(Leak::BlessExpired);
+        let r = slow.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await;
+        assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the abandoned publish is counted");
+        let fast = ContentStore::new(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET / 2 }), "db");
+        assert_eq!(fast.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await.unwrap().0, Promote::Publish);
     }
 
     /// The store's ETag moves when a base is blessed again, so a fork that copied a cached entry finds its source changed (`fork_source_verdict`).
