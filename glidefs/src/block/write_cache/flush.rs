@@ -266,6 +266,9 @@ enum CutPutError {
     Unfenced { error: crate::block::content_store::ContentStoreError, owed: bool },
 }
 
+/// Mutant `mut_hop_snapshot_before_head`: set while a cut flushes, so the flush commits no head.
+static DEFER_HEAD_COMMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl WriteCache<Active> {
     /// Set the block compression level/codec used by the flush path.
     /// `block_map::COMPRESSION_LZ4` selects legacy LZ4; any other value selects
@@ -612,6 +615,10 @@ impl WriteCache<Active> {
                 CacheError::NoHead
             });
         };
+        // Mutant `mut_hop_snapshot_before_head`: a cut's flush commits nothing; the cut commits after its snapshot lands.
+        if cfg!(feature = "mut_hop_snapshot_before_head") && DEFER_HEAD_COMMIT.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
         // stay (`ContentStore::begin_publish`, theorem G).
@@ -2422,9 +2429,14 @@ impl WriteCache<Active> {
             }
         }
 
-        let (stats, seq_cutpoint) = self
+        if cfg!(feature = "mut_hop_snapshot_before_head") {
+            DEFER_HEAD_COMMIT.store(true, Ordering::SeqCst);
+        }
+        let flushed = self
             .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
-            .await?;
+            .await;
+        DEFER_HEAD_COMMIT.store(false, Ordering::SeqCst);
+        let (stats, seq_cutpoint) = flushed?;
 
         let manifest_bytes = volume_manifest.read().serialize()?;
         let manifest_etag = match self.head_handle() {
@@ -2489,6 +2501,10 @@ impl WriteCache<Active> {
             (persisted, acked)
         };
         let (snapshot_persisted, acked_manifest) = snapshot_persisted;
+        // Mutant `mut_hop_snapshot_before_head`: the head commits only now, after the snapshot that names its packs has landed.
+        if cfg!(feature = "mut_hop_snapshot_before_head") {
+            self.publish_live(content_store, volume_manifest).await?;
+        }
 
         Ok(SnapshotResult {
             manifest_etag,
