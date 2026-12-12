@@ -119,6 +119,9 @@ pub struct Summary {
     pub ambiguous: usize,
     /// Calls that got a definite answer, by kind: a backend on which one kind is always ambiguous proves nothing about it.
     pub definite: std::collections::BTreeMap<&'static str, usize>,
+    /// Calls the store ANSWERED YES to, by kind (a `PutOk`, a `CondDeleted(true)`): a store that refuses every conditional write (C14 lets
+    /// S3 answer 409) passes the checker, and only this count shows it.
+    pub landed: std::collections::BTreeMap<&'static str, usize>,
 }
 
 pub fn kind(op: &Op) -> &'static str {
@@ -138,6 +141,11 @@ pub fn kind(op: &Op) -> &'static str {
 
 impl Summary {
     /// Every kind in `kinds` got at least `n` definite answers.
+    pub fn landed_at_least(&self, kinds: &[&str], n: usize) -> Result<(), String> {
+        let short: Vec<_> = kinds.iter().filter(|k| self.landed.get(*k).copied().unwrap_or(0) < n).collect();
+        if short.is_empty() { Ok(()) } else { Err(format!("fewer than {n} acknowledged writes for {short:?}: {:?}", self.landed)) }
+    }
+
     pub fn at_least(&self, kinds: &[&str], n: usize) -> Result<(), String> {
         let short: Vec<_> = kinds.iter().filter(|k| self.definite.get(*k).copied().unwrap_or(0) < n).collect();
         if short.is_empty() { Ok(()) } else { Err(format!("fewer than {n} definite answers for {short:?}: {:?}", self.definite)) }
@@ -146,19 +154,34 @@ impl Summary {
 
 /// Run `cfg.histories` histories, each on a fresh store (or a fresh namespace of one) from `fresh(seed)`, and check each against the
 /// contract. The first violation is returned with its history. THE entry point: a new backend implements [`ContractStore`] and calls this.
-pub async fn conformance<F>(cfg: SuiteCfg, mut fresh: F) -> Result<Summary, Violation>
+pub async fn conformance<F>(cfg: SuiteCfg, fresh: F) -> Result<Summary, Violation>
 where
     F: FnMut(u64) -> Arc<dyn ContractStore>,
+{
+    conformance_each(cfg, fresh, |_| async { Ok(()) }).await
+}
+
+/// [`conformance`], running `after(seed)` right after each history's calls and BEFORE it is checked (a live leg cleans its namespace there,
+/// so what it leaves behind never outgrows one history, whatever the check says).
+pub async fn conformance_each<F, A, Fut>(cfg: SuiteCfg, mut fresh: F, mut after: A) -> Result<Summary, Violation>
+where
+    F: FnMut(u64) -> Arc<dyn ContractStore>,
+    A: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
 {
     let mut sum = Summary::default();
     for i in 0..cfg.histories {
         let seed = cfg.seed + i as u64;
         let h = run_history(fresh(seed), cfg, seed).await;
         sum.histories += 1;
+        after(seed).await.map_err(|e| Violation(format!("seed {seed}: cleanup: {e}")))?;
         sum.calls += h.len();
         sum.ambiguous += h.iter().filter(|e| e.outcome == Outcome::Ambiguous).count();
         for e in h.iter().filter(|e| e.outcome != Outcome::Ambiguous) {
             *sum.definite.entry(kind(&e.op)).or_default() += 1;
+            if matches!(e.outcome, Outcome::Reply(Reply::PutOk { .. } | Reply::CondDeleted(true))) {
+                *sum.landed.entry(kind(&e.op)).or_default() += 1;
+            }
         }
         check(&h, cfg.spec).map_err(|v| Violation(format!("seed {seed}: {}", v.0)))?;
     }

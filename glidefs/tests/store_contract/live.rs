@@ -4,7 +4,7 @@
 use super::backend::{ConditionalDelete, ContractStore, MultipartCreate};
 use super::spec::*;
 use async_trait::async_trait;
-use glidefs::parse_object_store::{S3Delete, parse_url_opts, s3_conditional_delete};
+use glidefs::parse_object_store::{S3Delete, s3_conditional_delete};
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AwsAuthorizer};
 use object_store::path::Path;
@@ -19,6 +19,39 @@ fn region() -> String {
 /// A fresh random id for a run's namespace: never the pid, which a later run can share.
 pub fn run_id() -> String {
     format!("{:016x}", rand::random::<u64>())
+}
+
+/// The hard request budget of one live leg (about 1,000 nominal): past it the leg PANICS, so no change to the suite or the adapters can
+/// quietly turn a low-volume leg into load (rule: never load S3 or DynamoDB). Every request an adapter sends is spent here.
+pub const BUDGET: u64 = 1200;
+
+#[derive(Default)]
+pub struct Budget(AtomicU64);
+
+impl Budget {
+    pub fn spend(&self) {
+        let n = self.0.fetch_add(1, Relaxed) + 1;
+        assert!(n <= BUDGET, "a live leg is over its request budget of {BUDGET}: it is low-volume by rule");
+    }
+    pub fn used(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+}
+
+/// An S3 leg's store: every call but a multipart create (whose raw requests the multipart adapter spends) costs one request.
+pub struct Counted {
+    pub inner: Arc<dyn ContractStore>,
+    pub budget: Arc<Budget>,
+}
+
+#[async_trait]
+impl ContractStore for Counted {
+    async fn call(&self, op: &Op) -> Outcome {
+        if !matches!(op, Op::Put { cond: Cond::CreateMultipart, .. }) {
+            self.budget.spend();
+        }
+        self.inner.call(op).await
+    }
 }
 
 struct S3Cd(S3Delete);
@@ -41,12 +74,20 @@ fn s3_options() -> Vec<(String, String)> {
     o
 }
 
-/// The production store and conditional delete for a bucket, under a random prefix `run`.
+/// The store and conditional delete for a bucket, under a random prefix `run`. The conditional delete is the production one; the store is
+/// built with the production options and ONE difference: `max_retries` 2 (production keeps the default 10), so a failing leg cannot multiply
+/// its requests (`object_store` retries inside one call, where nothing can count them).
 pub fn s3(bucket: &str, run: &str) -> (Arc<dyn ObjectStore>, Arc<dyn ConditionalDelete>, Path) {
     let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}").parse().unwrap();
-    let (store, base) = parse_url_opts(&url, s3_options(), None, None).expect("the production store builder");
+    let mut b = AmazonS3Builder::new().with_url(url.to_string()).with_retry(object_store::RetryConfig { max_retries: 2, ..Default::default() });
+    for (k, v) in s3_options() {
+        if let Ok(k) = k.parse::<object_store::aws::AmazonS3ConfigKey>() {
+            b = b.with_config(k, v);
+        }
+    }
+    let store = b.build().expect("the S3 store");
     let cd = s3_conditional_delete(&url, s3_options(), None, None).expect("the production conditional delete").expect("an S3 url");
-    (Arc::from(store), Arc::new(S3Cd(cd)), base)
+    (Arc::new(store), Arc::new(S3Cd(cd)), Path::from(format!("glidefs-store-contract/{run}")))
 }
 
 /// Raw signed S3 requests: what `object_store` cannot send (`If-None-Match` on `CompleteMultipartUpload`).
@@ -55,18 +96,18 @@ pub struct S3Mp {
     http: reqwest::Client,
     bucket: String,
     region: String,
-    pub calls: AtomicU64,
+    calls: Arc<Budget>,
 }
 
 impl S3Mp {
-    pub fn new(bucket: &str) -> Self {
+    pub fn new(bucket: &str, calls: Arc<Budget>) -> Self {
         let region = region();
         let store = AmazonS3Builder::from_env().with_bucket_name(bucket).with_region(&region).build().expect("AWS credentials");
-        S3Mp { store, http: reqwest::Client::new(), bucket: bucket.into(), region, calls: AtomicU64::new(0) }
+        S3Mp { store, http: reqwest::Client::new(), bucket: bucket.into(), region, calls }
     }
 
     async fn raw(&self, method: http::Method, path: &Path, query: &str, body: Vec<u8>, extra: &[(&'static str, &str)]) -> Result<(u16, Option<String>, String), String> {
-        self.calls.fetch_add(1, Relaxed);
+        self.calls.spend();
         let cred = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
         let url = format!("https://s3.{}.amazonaws.com/{}/{}{}", self.region, self.bucket, path, query);
         let bytes = bytes::Bytes::from(body);
@@ -149,7 +190,7 @@ pub struct MultipartProbe {
 /// Does `CompleteMultipartUpload` with `If-None-Match: *` refuse an existing key, and a key created between initiate and Complete?
 /// (`object_store`'s `put_multipart_opts` carries no condition, so GlideFS's large-pack PUT does not use it.) Any failure aborts its upload.
 pub async fn multipart_create_only(bucket: &str, run: &str) -> Result<MultipartProbe, String> {
-    let mp = S3Mp::new(bucket);
+    let mp = S3Mp::new(bucket, Arc::new(Budget::default()));
     let k = |n: &str| Path::from(format!("glidefs-store-contract/{run}/mp-{n}"));
     // 1. the key exists before initiate
     let existing = k("existing");
@@ -202,7 +243,7 @@ pub struct Dynamo {
     table: String,
     /// Scan/Query page size: small, so a LIST really paginates.
     limit: Option<u32>,
-    pub calls: AtomicU64,
+    pub calls: Budget,
 }
 
 impl Dynamo {
@@ -218,7 +259,7 @@ impl Dynamo {
             region,
             table: table.into(),
             limit: None,
-            calls: AtomicU64::new(0),
+            calls: Budget::default(),
         }
     }
 
@@ -239,7 +280,7 @@ impl Dynamo {
 
     /// One API call: `Ok((status, body))`, or `Err` for a transport failure.
     async fn api(&self, target: &str, body: Value) -> Result<(u16, Value), String> {
-        self.calls.fetch_add(1, Relaxed);
+        self.calls.spend();
         let cred = self.creds.credentials().get_credential().await.map_err(|e| e.to_string())?;
         let url = format!("https://dynamodb.{}.amazonaws.com/", self.region);
         let bytes = bytes::Bytes::from(serde_json::to_vec(&body).unwrap());
@@ -254,6 +295,17 @@ impl Dynamo {
         let status = resp.status().as_u16();
         let v: Value = serde_json::from_slice(&resp.bytes().await.map_err(|e| e.to_string())?).unwrap_or(Value::Null);
         Ok((status, v))
+    }
+
+    /// The table is dedicated to this suite: one consistent Scan page must find it EMPTY, else a Scan's cost (it reads the whole table)
+    /// would grow with whatever is left in it, so the leg refuses to start.
+    pub async fn assert_empty(&self) -> Result<(), String> {
+        let (st, v) = self.api("Scan", json!({ "TableName": self.table, "Limit": 1, "ConsistentRead": true })).await?;
+        match (st, v["Items"].as_array().map(|a| a.len())) {
+            (200, Some(0)) if v.get("LastEvaluatedKey").is_none() => Ok(()),
+            (200, _) => Err(format!("table {} is not empty: the live legs need a dedicated, empty table", self.table)),
+            _ => Err(format!("precheck Scan {st} {v}")),
+        }
     }
 
     /// Delete every item of partition `run` (a consistent Query to the end, then DeleteItem each). Errors are returned, not swallowed.

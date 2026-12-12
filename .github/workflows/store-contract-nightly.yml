@@ -1,13 +1,25 @@
 name: Store contract (live)
 
 # The object-store contract suite against real backends. CI (rust.yml) runs the in-memory leg with every test; this runs the ignored
-# live legs: S3 Standard (+ the multipart create-only probe) and DynamoDB. Low volume by rule: 25 histories x 4 clients x 9 calls
-# (about 900 requests) per leg, no ramp. Needs the repository secrets AWS_ROLE_ARN, STORE_CONTRACT_S3_BUCKET and
-# STORE_CONTRACT_DDB_TABLE (a table with hash key `pk` S, range key `sk` S, on-demand).
+# live legs: S3 Standard (+ the multipart create-only probe) and DynamoDB. Low volume by rule: at most 25 histories x 4 clients x 9 calls per
+# leg and a hard budget of 1,200 requests per leg enforced in code (about 4,000 per run), no ramp. AWS behaviour does not change daily, our
+# code and the object_store version do: weekly, on demand, and on PRs that touch what it tests. Needs the repository secrets AWS_ROLE_ARN, STORE_CONTRACT_S3_BUCKET and
+# STORE_CONTRACT_DDB_TABLE (a DEDICATED, EMPTY table with hash key `pk` S, range key `sk` S, on-demand; the leg refuses a non-empty one). The bucket needs a lifecycle
+# rule: expire glidefs-store-contract/ after 1 day and abort incomplete multipart uploads after 1 day.
 on:
   schedule:
-    - cron: "17 5 * * *"
+    - cron: "17 5 * * 1"
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "glidefs/tests/store_contract/**"
+      - "glidefs/src/parse_object_store.rs"
+      - "Cargo.lock"
+      - ".github/workflows/store-contract-nightly.yml"
+
+concurrency:
+  group: store-contract-live
+  cancel-in-progress: false
 
 permissions:
   id-token: write

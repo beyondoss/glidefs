@@ -36,7 +36,7 @@
 //! * **C9 ranged GET**: `GetRange` returns exactly the bytes `[start, end)` of the version it answers for.
 //! * **C10 ambiguous** (E-s3-lost): a call that ends in a transport error, a timeout, a 5xx or a reset ("ambiguous") may have been
 //!   applied or not, at any time after its call, even after the caller saw the error; a read that is ambiguous says nothing.
-//!   Further, with a retrying client between (object_store retries 5xx and 409; [`SpecCfg::lost_retry_rejects`]) a conditional write
+//!   Further, with a retrying client between (object_store retries 5xx, and 409 on an If-Match write only; [`SpecCfg::lost_retry_rejects`]) a conditional write
 //!   answered `Precondition`/`AlreadyExists` may be the rejection of its OWN earlier landed attempt: it is then applied.
 //! * **C15 stale incarnation**: an `If-Match` at the ETag of a deleted incarnation of a key is refused on its next incarnation, even
 //!   if the new object has the same key. (S3: the ETag differs by nonce in the bytes; DynamoDB: `ver = :v AND inc = :inc`.) The
@@ -44,8 +44,9 @@
 //! * **C16 multipart create-only**: `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key (probed live, S3 only:
 //!   `object_store`'s `put_multipart_opts` has no condition, so GlideFS's large-pack PUT does not use it).
 //! * **C14 retryable conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write (create-only or
-//!   If-Match) that races another request on the key; object_store retries it and, when its retries run out, reads it as
-//!   `AlreadyExists`. That answer is a retryable conflict, not a contract failure: the write was not applied (or was applied by its own
+//!   If-Match) that races another request on the key. object_store retries it on an If-Match write only; a create-only 409 is NOT retried
+//!   and reads at once as `AlreadyExists`, as does an If-Match 409 when its retries run out. So on S3 a create-only `AlreadyExists`
+//!   does not prove the key exists: a caller must re-read (finding F4). That answer is a retryable conflict, not a contract failure: the write was not applied (or was applied by its own
 //!   earlier attempt, C10). A 409 never reads as `Precondition`, which therefore stays strict.
 //! * **C1-mp multipart create-only**: a multipart upload whose `CompleteMultipartUpload` carries `If-None-Match: *` is a create-only
 //!   write whose condition is tested AT COMPLETE, not at initiate: it is applied iff the key is absent when Complete lands, so a key
@@ -257,9 +258,30 @@ impl State {
     /// The effect of a call whose answer was lost, if it landed (C10). Reads have none.
     pub fn applied_unobserved(&self, book: &EtagBook, op: &Op) -> State {
         match op {
-            Op::Put { key, val, cond } if self.cond(book, *key, cond) != Tri::No => self.with(*key, Some(Obj { val: *val, etag: None })),
+            Op::Put { key, val, cond } if self.cond(book, *key, cond) != Tri::No => self.holding(book, *key, cond).with(*key, Some(Obj { val: *val, etag: None })),
             Op::Delete { key } => self.with(*key, None),
-            Op::DeleteIfMatch { key, etag } if self.objs.get(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => self.with(*key, None),
+            Op::DeleteIfMatch { key, etag } if self.objs.get(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => self.bind(book, *key, etag).with(*key, None),
+            _ => self.clone(),
+        }
+    }
+
+    /// A condition that holds at an ETag the history has not yet tied to a version ties it now (C5, C15): it names the version the key holds,
+    /// for ever, exactly as an answer that shows it does.
+    fn bind(&self, book: &EtagBook, key: Key, e: &str) -> State {
+        match self.objs.get(&key) {
+            Some(o) if o.names(book, &self.bound, e) == Tri::Maybe => {
+                let mut s = self.with(key, Some(Obj { val: o.val, etag: Some(e.to_string()) }));
+                s.bound.insert(e.to_string(), o.val);
+                s
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// The state in which `cond` holds, with the ETag it tests bound to the version it matched.
+    fn holding(&self, book: &EtagBook, key: Key, cond: &Cond) -> State {
+        match cond {
+            Cond::IfMatch(e) => self.bind(book, key, e),
             _ => self.clone(),
         }
     }
@@ -285,8 +307,8 @@ impl State {
     pub fn step(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, reply: &Reply) -> Vec<State> {
         let cur = |k: &Key| self.objs.get(k);
         match (op, reply) {
-            (Op::Put { key, val, cond }, Reply::PutOk { etag }) if self.cond(book, *key, cond) != Tri::No && self.bound.get(etag).is_none_or(|v| v == val) => {
-                let mut s = self.with(*key, Some(Obj { val: *val, etag: Some(etag.clone()) }));
+            (Op::Put { key, val, cond }, Reply::PutOk { etag }) if self.cond(book, *key, cond) != Tri::No && self.holding(book, *key, cond).bound.get(etag).is_none_or(|v| v == val) => {
+                let mut s = self.holding(book, *key, cond).with(*key, Some(Obj { val: *val, etag: Some(etag.clone()) }));
                 s.bound.insert(etag.clone(), *val);
                 vec![s]
             }
@@ -298,7 +320,7 @@ impl State {
             (Op::Get { key } | Op::Head { key } | Op::GetRange { key, .. }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
             (Op::Delete { key }, Reply::Deleted) => vec![self.with(*key, None)],
             (Op::Delete { key }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
-            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true)) if cur(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => vec![self.with(*key, None)],
+            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true)) if cur(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => vec![self.bind(book, *key, etag).with(*key, None)],
             (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(false)) if cur(key).is_some_and(|o| o.names(book, &self.bound, etag) != Tri::Yes) => vec![self.clone()],
             (Op::Probe { key }, Reply::Present(p)) if cur(key).is_some() == *p => vec![self.clone()],
             _ => vec![],

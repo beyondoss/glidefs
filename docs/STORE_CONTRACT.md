@@ -9,9 +9,15 @@ suite (`checker.rs`, `suite.rs`) against any backend that implements `ContractSt
 * **Suite**: concurrent clients run random ops, the history is recorded, `checker.rs` (Wing-Gong-Luchangco with memoization, nondeterministic
   for ambiguous calls: Stateright's tester needs a deterministic spec) decides linearizability. `conformance(cfg, fresh)` is the one entry
   point; a new backend implements `ContractStore::call`.
-* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard and DynamoDB (nightly,
+* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard and DynamoDB (weekly and on PRs that touch it,
   `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`, `BEYOND_DDB_TEST_TABLE`; Express is out of this build, D17: the adapter seam takes it back unchanged). A live leg fails, never skips, without its resource.
-  Each leg is 25 histories of 4 clients x 9 calls (about 900 requests), no ramp.
+  Each leg is at most 25 histories (S3 22, DynamoDB scan 20: a Scan pages) of 4 clients x 9 calls, no ramp, and a HARD request budget in
+  code (`live::BUDGET` 1,200 per leg; every S3 and DynamoDB request is spent, the leg panics past it; the S3 store is built with
+  `max_retries` 2). The env may only lower the history count. The DynamoDB legs need a DEDICATED empty table (a 1-page Scan precheck fails the
+  leg otherwise) and clean each history's items right after it ran, so a Scan (which reads the whole table) costs at most 4 pages. A leg also
+  fails if too few writes of any kind were ANSWERED YES (`Summary::landed`): C14 lets S3 409 any conditional write, so a store that always
+  does would otherwise pass. Infra, not code: the S3 bucket needs a lifecycle rule (expire `glidefs-store-contract/` after 1 day,
+  `AbortIncompleteMultipartUpload` after 1 day), since a Complete whose answer is lost leaves an upload `list` never shows.
 
 ## Clauses and who relies on them
 
@@ -19,13 +25,13 @@ Axiom names are the ones in `kernels/`. `file:line` is glidefs `origin/main` at 
 
 | Clause | Statement | Call sites that rely on it | Kernel / axiom |
 |---|---|---|---|
-| C1 create-only | `If-None-Match:*` applies iff the key is absent; else `AlreadyExists`, nothing changes | `put_json_guarded`/`put_json_create` content_store.rs:321,345; `publish_manifest` CreateOnly :524; pack PUT :1685; snapshot PUT :771; collector lease first take gc.rs:1071; claims `put_claim` gc.rs:682,1190 | `E-s3-cond`: `store_probe`, `manifest_publish` (M-1), `snapshot_put`, `gc_liveness` |
+| C1 create-only | `If-None-Match:*` applies iff the key is absent; else `AlreadyExists`, nothing changes. On S3 that is a sufficient reading only: a create-only PUT that races another request on the key may answer 409 (`ConditionalRequestConflict`, "retry the upload"), which object_store does NOT retry and maps to `AlreadyExists`, so `AlreadyExists` does not prove the key exists (C14, finding F4) | `put_json_guarded`/`put_json_create` content_store.rs:321,345; `publish_manifest` CreateOnly :524; pack PUT :1685; snapshot PUT :771; collector lease first take gc.rs:1071; claims `put_claim` gc.rs:682,1190 | `E-s3-cond`: `store_probe`, `manifest_publish` (M-1), `snapshot_put`, `gc_liveness` |
 | C2 If-Match PUT | applies iff the key holds the version named; else `Precondition` (an absent key too: object_store folds S3's 404) | `publish_manifest` :525,562; `put_json_guarded` :335; `acquire_lease` gc.rs:1047,1061; fence seize and purge claim through `publish_manifest` | `E-s3-cond`: `store_probe`, `manifest_publish` (M), `fence_kernel` ("manifest's If-Match makes each step read-compare-write one step") |
 | C3 atomic | C1/C2 are one step | all of the above | `E-s3-cond` ("applied atomically") |
 | C4 current reads | GET/HEAD/ranged GET answer the object at their linearization point | `publish_manifest` conflict re-read; `head_manifest_seen` :661; fork source recheck; `cache_verdict` | `E-s3-head-current` (`manifest_publish`), `gc_liveness` fork_verdict |
 | C5 ETag names content | one ETag, one version | `on_conflict` Adopt/Rebase, `cache_verdict` ETag equality | `E-s3-etag-content` (`manifest_publish`) |
 | C6 delete idempotent | `Ok` whether or not present | `delete_manifest` :712, `delete_marker` :2052, `clear_own_claim` :2011 (all accept `Ok` and `NotFound`) | `purge_tally` ("an absent object counts as gone") |
-| C7 If-Match DELETE | removes iff at the version; 404 is gone (`true`); 412 is `false` | `S3Delete::delete_if_match` parse_object_store.rs, used by `delete_index_entry` gc.rs:530 | NONE: no kernel names it (finding F2) |
+| C7 If-Match DELETE | removes iff at the version; 404 is gone (`true`: an adapter mapping, `S3Delete` maps 204 and 404 to true; the S3 docs say nothing of If-Match on an absent key); 412 is `false` | `S3Delete::delete_if_match` parse_object_store.rs, used by `delete_index_entry` gc.rs:530 | NONE: no kernel names it (finding F2) |
 | C8a list current | the DOCUMENTED guarantee, not a snapshot: a key that exists for the whole LIST is included, a key deleted before the LIST began is excluded, a key created or deleted during it may or may not appear. The checker splits each LIST into one per-key probe at an instant inside the call. Any call site that reads a LIST as an atomic snapshot is a finding (the same assumption made Theorem G false, V4-REVIEW s2) | marker/claim handshake content_store.rs:1919,2033, gc.rs:697,1205; owners :1191; scans gc.rs | `E-s3-list-current` (stated in `spec.rs`, was unnamed: finding F1); `gc_liveness` "one sees the other" |
 | C8b list order | ascending byte order | `list_claims`/`list_markers` stop at the first key past the prefix (:1919,2033) | none (finding F3) |
 | C9 ranged GET | `[start,end)` of the version answered | `get_range_from_key` :1305, `get_suffix_from_key` :1346 | pack index math (`read_locate`) |
@@ -33,10 +39,10 @@ Axiom names are the ones in `kernels/`. `file:line` is glidefs `origin/main` at 
 | C11 durability | an acknowledged write is not lost. A documented premise for real stores, tested only on the fault store | everything | none: `DESIGN-v3` "C11 only proposed" |
 | C12 availability | 503/timeout before apply is the ambiguous outcome, not applied | all retry loops | `E-s3-available` (liveness) |
 | C13 size | an item over the backend's limit is refused visibly, never truncated (DynamoDB 400 KB) | manifests/heads on a non-S3 metastore | none |
-| C1-mp multipart create-only | `CompleteMultipartUpload` with `If-None-Match:*` refuses an existing key and a key created between initiate and Complete (race test `multipart: true`; mutants `MultipartIgnoresCondition`, `MultipartCondAtInitiate`) | large-pack branch (see C16) | none |
+| C1-mp multipart create-only | `CompleteMultipartUpload` with `If-None-Match:*` refuses an existing key and a key created between initiate and Complete (race test `multipart: true`; mutants `MultipartIgnoresCondition`, `MultipartCondAtInitiate`) | large-pack branch (see C16)  A 409 on Complete means re-initiate and re-upload every part: a NEW upload, never a retried Complete (the adapter maps 409 and 412 to `AlreadyExists` and aborts) | none |
 | C15 stale incarnation | an `If-Match` at the ETag of a deleted incarnation is refused on the key's next incarnation (`stale_incarnation_is_refused`; DynamoDB: `ver = :v AND inc = :inc`, S3: the ETag differs by nonce) | `publish_manifest` rebase after purge+create of one name; snapshot index (gc.rs:530 comment) | `E-s3-etag-content` allows A-B-A of the SAME bytes only |
 | C16 multipart create-only | `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key (`live_s3_multipart_create_only`) | `upload_pack` large-pack branch content_store.rs:1710: `put_multipart_opts(.., default)` carries no condition | see findings |
-| C14 retryable conflict | S3 may answer 409 (read as `AlreadyExists`) to a create-only OR an If-Match write that raced another; not applied. A 412 (`Precondition`) stays strict: only at a version that is not current | `publish_manifest`'s re-read handles it | n/a |
+| C14 retryable conflict | S3 may answer 409 (read as `AlreadyExists`) to a create-only OR an If-Match write that raced another; not applied. A 412 (`Precondition`) stays strict: only at a version that is not current | `publish_manifest`'s re-read handles it | n/a | Finding F4 (production, own lane): `publish_manifest` CreateOnly content_store.rs:545 reads AlreadyExists, re-reads None, decides `Gone`, `ManifestGone`, `Abandon`, and the router drops dirty data as purged: a lost write on a retryable conflict. Finding F5: the pack PUT content_store.rs:1701 treats AlreadyExists as a dedup hit with no read, so the pack may not exist. Fine: gc lease (gc.rs:1087, bounded), `put_claim` (re-reads), snapshot PUT (re-reads), put_json_*. Rows in QUEUE.txt (gfs-create-409-manifest-gone, gfs-pack-put-409-unverified).
 
 C11 per backend: S3 Standard 11 nines across >= 3 AZs; S3 Express (not built) the same inside ONE AZ (losing the AZ loses the data); DynamoDB
 majority-of-three-replicas ack. Citations in `spec.rs`.
@@ -49,3 +55,5 @@ majority-of-three-replicas ack. Citations in `spec.rs`.
 
 
 Review round (HOLD #237): ETags seen only by HEAD now bind to the value they name for ever (`State.bound`), so a stale-incarnation CAS and one ETag naming two versions are rejected (tests `an_etag_seen_only_by_head_cannot_name_a_later_incarnation`). DynamoDB legs: random run id, cleanup on any outcome, consistent paginated Scan (`E-ddb-scan-current`: ConsistentRead on every page), adapter mutants `DropsInc`, `EventualRead`, `StopsAtFirstPage` red in CI. The nightly S3 leg passes the runner's environment credentials as options (the production builder reads no environment).
+
+Checker, second door (review of 8101ebb): an ETag a CONDITION resolved (an If-Match PutOk, a CondDeleted(true), a landed lost write) is bound to the version it matched, like a shown one; crafted histories a, b, c are rejected (`an_etag_a_condition_resolved_names_one_version_for_ever`).

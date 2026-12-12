@@ -3,7 +3,7 @@ use super::live;
 use super::backend::{ContractStore, ObjectBackend};
 use super::fault_store::{FaultStore, Faults, Mutant};
 use super::spec::*;
-use super::suite::{SuiteCfg, conformance, stale_incarnation_is_refused};
+use super::suite::{SuiteCfg, conformance, conformance_each, stale_incarnation_is_refused};
 use object_store::ObjectStore;
 use object_store::path::Path;
 use std::sync::Arc;
@@ -229,7 +229,7 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 
 // ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart, the DynamoDB adapter ----
 
-fn get_ok(c: usize, call: u64, ret: u64, key: Key) -> Event {
+fn get_absent(c: usize, call: u64, ret: u64, key: Key) -> Event {
     ev(c, call, ret, Op::Get { key }, r(Reply::NotFound))
 }
 
@@ -263,7 +263,7 @@ fn an_etag_seen_only_by_head_cannot_name_a_later_incarnation() {
     ];
     // r1 (C15): the stale incarnation's If-Match lands on the next one
     let mut r1 = base.clone();
-    r1.extend([get_ok(1, 9, 10, 0), ev(2, 11, 12, put(0, 3, Cond::IfMatch("X".into())), ok("Y"))]);
+    r1.extend([get_absent(1, 9, 10, 0), ev(2, 11, 12, put(0, 3, Cond::IfMatch("X".into())), ok("Y"))]);
     assert!(check(&r1, NO).is_err(), "a CAS at a deleted incarnation's ETag landed");
     // r2 (C5): X names version 1 and, on a second HEAD, version 2
     let mut r2 = base.clone();
@@ -271,6 +271,50 @@ fn an_etag_seen_only_by_head_cannot_name_a_later_incarnation() {
     assert!(check(&r2, NO).is_err(), "one ETag named two versions");
     // the same HEAD twice on one version is fine
     check(&[base[0].clone(), head_x(3), head_x(5)], NO).unwrap();
+}
+
+/// Review finding 1 (8101ebb): the second door. An ETag no answer has shown is `Maybe` the current one; when a CONDITION that holds at it is
+/// accepted it names that version from then on, as a HEAD that shows it does.
+#[test]
+fn an_etag_a_condition_resolved_names_one_version_for_ever() {
+    let create = |c, t, k: Key, v| ev(c, t, t + 1, put(k, v, Cond::Create), Outcome::Ambiguous);
+    let cas = |c, t, k: Key, v| ev(c, t, t + 1, put(k, v, Cond::IfMatch("S".into())), ok(&format!("N{t}")));
+    let del_if = |c, t, k: Key| ev(c, t, t + 1, Op::DeleteIfMatch { key: k, etag: "S".into() }, r(Reply::CondDeleted(true)));
+    // (a) one ETag, the current ETag of two versions (C5)
+    let a = [create(0, 1, 0, 1), create(0, 3, 1, 2), cas(0, 5, 0, 10), cas(0, 7, 1, 11)];
+    assert!(check(&a, NO).is_err(), "S was the current ETag of two versions");
+    // (b) a CAS at a deleted incarnation's ETag lands on the next incarnation (C15)
+    let b = [create(0, 1, 0, 1), cas(0, 3, 0, 10), ev(0, 5, 6, Op::Delete { key: 0 }, r(Reply::Deleted)), create(0, 7, 0, 3), cas(0, 9, 0, 12)];
+    assert!(check(&b, NO).is_err(), "a CAS at a deleted incarnation's ETag landed");
+    // (c) the same as (a) through the conditional delete, then an empty LIST
+    let c = [create(0, 1, 0, 1), create(0, 3, 1, 2), del_if(0, 5, 0), del_if(0, 7, 1), ev(0, 9, 10, Op::List { group: None }, r(Reply::Listed(vec![])))];
+    assert!(check(&c, NO).is_err(), "S was the current ETag of two versions");
+    // the controls: ONE use of S is legal, and so is a second after the key it named is gone and S is not shown again
+    check(&a[..3], NO).unwrap();
+    check(&c[..3], NO).unwrap();
+}
+
+/// Review finding 3: C14 lets S3 answer 409 to any conditional write, so a store that always does passes the checker. The per-kind count of
+/// answered-yes writes is what a live leg adds, and it must fail such a store.
+#[tokio::test]
+async fn a_store_that_refuses_every_conditional_write_passes_the_checker_and_fails_the_landed_count() {
+    struct Always409(Arc<dyn ContractStore>);
+    #[async_trait::async_trait]
+    impl ContractStore for Always409 {
+        async fn call(&self, op: &Op) -> Outcome {
+            match op {
+                Op::Put { cond: Cond::Create | Cond::CreateMultipart | Cond::IfMatch(_), .. } => Outcome::Reply(Reply::AlreadyExists),
+                Op::DeleteIfMatch { .. } => Outcome::Reply(Reply::CondDeleted(false)),
+                _ => self.0.call(op).await,
+            }
+        }
+    }
+    let s3 = SpecCfg { lost_retry_rejects: true, conflict_409: true };
+    let cfg = SuiteCfg { histories: 20, multipart: true, spec: s3, ..SuiteCfg::CI };
+    let sum = conformance(cfg, |seed| Arc::new(Always409(backend(FaultStore::new(seed, Faults::NONE, None))))).await.expect("the checker accepts it (C14)");
+    assert!(sum.landed_at_least(&["put:create", "put:if-match"], 3).is_err(), "{sum:?}");
+    let honest = conformance(cfg, |seed| backend(FaultStore::new(seed, Faults::NONE, None))).await.unwrap();
+    honest.landed_at_least(&["put:overwrite", "put:create", "put:if-match", "delete-if", "put:create-mp"], 3).unwrap();
 }
 
 #[test]
@@ -344,12 +388,17 @@ mod live_tests {
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
     }
-    fn histories() -> usize {
-        std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(25)
+    /// The leg's history count: the env may only LOWER it. Each leg's `max` keeps it under `live::BUDGET` requests (S3 22, DynamoDB 25, DynamoDB
+    /// scan 20: a Scan pages), whatever the environment says.
+    fn histories(max: usize) -> usize {
+        std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(max).min(max)
     }
+    /// Every put kind and the conditional delete must have been ANSWERED YES some times: a store that 409s or refuses every conditional
+    /// write passes the checker (C14) and fails here.
+    const LANDED: [&str; 4] = ["put:overwrite", "put:create", "put:if-match", "delete-if"];
     /// object_store retries 5xx and 409 on a conditional write (C10 second half, C14).
     fn s3_cfg() -> SuiteCfg {
-        SuiteCfg { histories: histories(), multipart: true, spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
+        SuiteCfg { histories: histories(22), multipart: true, spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
     }
     /// Run `body`; then ALWAYS `cleanup`, whether `body` passed or panicked; then give `body`'s result back.
     async fn guarded<T>(body: impl std::future::Future<Output = T>, cleanup: impl std::future::Future<Output = ()>) -> T {
@@ -369,18 +418,21 @@ mod live_tests {
         let bucket = env("BEYOND_S3_TEST_BUCKET");
         let run = live::run_id();
         let (store, cd, base) = live::s3(&bucket, &run);
-        let mp = Arc::new(live::S3Mp::new(&bucket));
+        let budget = Arc::new(live::Budget::default());
+        let mp = Arc::new(live::S3Mp::new(&bucket, budget.clone()));
         let (st, mp2) = (store.clone(), mp.clone());
         guarded(
             async move {
                 let sum = conformance(s3_cfg(), |seed| {
-                    Arc::new(ObjectBackend { store: st.clone(), cd: cd.clone(), mp: Some(mp2.clone()), base: base.child(format!("h{seed}")) })
+                    let inner = Arc::new(ObjectBackend { store: st.clone(), cd: cd.clone(), mp: Some(mp2.clone()), base: base.child(format!("h{seed}")) });
+                    Arc::new(live::Counted { inner, budget: budget.clone() })
                 })
                 .await
                 .unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
-                eprintln!("S3 Standard: {sum:?} (multipart requests: {})", mp2.calls.load(std::sync::atomic::Ordering::Relaxed));
+                eprintln!("S3 Standard: {sum:?} (requests: {} of {})", budget.used(), live::BUDGET);
                 assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
                 sum.at_least(&[&KINDS[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
+                sum.landed_at_least(&[&LANDED[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
                 let inc = ObjectBackend { store: st.clone(), cd: cd.clone(), mp: None, base: base.child("inc") };
                 stale_incarnation_is_refused(&inc, 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
             },
@@ -405,7 +457,7 @@ mod live_tests {
     #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
     async fn live_dynamodb_conforms() {
         let ddb = Arc::new(live::Dynamo::new(&env("BEYOND_DDB_TEST_TABLE")).await);
-        ddb_leg(ddb, true).await;
+        ddb_leg(ddb, true, 25).await;
     }
 
     /// DESIGN D18: a version COUNTER guarded by an incarnation (`ver = :v AND inc = :i`), listed by a consistent, paginated Scan (page of
@@ -414,19 +466,22 @@ mod live_tests {
     #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
     async fn live_dynamodb_counter_scan_conforms() {
         let ddb = Arc::new(live::Dynamo::counter_scan(&env("BEYOND_DDB_TEST_TABLE")).await);
-        ddb_leg(ddb, false).await;
+        ddb_leg(ddb, false, 20).await;
     }
 
-    async fn ddb_leg(ddb: Arc<live::Dynamo>, oversized: bool) {
+    async fn ddb_leg(ddb: Arc<live::Dynamo>, oversized: bool, max: usize) {
+        ddb.assert_empty().await.unwrap_or_else(|e| panic!("{e}"));
         let run = live::run_id();
         let d = ddb.clone();
         guarded(
             async {
-                let cfg = SuiteCfg { histories: histories(), ..SuiteCfg::CI };
-                let sum = conformance(cfg, |seed| Arc::new(d.namespace(&run, &format!("h{seed}")))).await.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
-                eprintln!("DynamoDB: {sum:?} (requests: {})", d.calls.load(std::sync::atomic::Ordering::Relaxed));
+                let cfg = SuiteCfg { histories: histories(max), ..SuiteCfg::CI };
+                // each history's items are removed as soon as it has run, so the table never holds more than one history's keys
+                let sum = conformance_each(cfg, |seed| Arc::new(d.namespace(&run, &format!("h{seed}"))), |_| d.clean_run(&run).map(|r| r.map(|_| ()))).await.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
+                eprintln!("DynamoDB: {sum:?} (requests: {} of {})", d.calls.used(), live::BUDGET);
                 assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
                 sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
+                sum.landed_at_least(&LANDED, 3).unwrap_or_else(|e| panic!("{e}"));
                 stale_incarnation_is_refused(&d.namespace(&run, "inc"), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
                 if oversized {
                     // C13: an item over the 400 KB limit is refused visibly, never truncated
