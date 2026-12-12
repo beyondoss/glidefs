@@ -21,7 +21,7 @@ use object_store::path::Path as ObjectPath;
 use tracing::{error, info, warn};
 
 use crate::block::content_store::{put_claim, ClaimEnd, ContentStore};
-use glidefs_kernels::gc_liveness::{self, Def, FinalAction, GcAction};
+use glidefs_kernels::gc_liveness::{self, ClaimFate, Def, DeleteOutcome, FinalAction, GcAction};
 use crate::block::pack::PackId;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::config::Settings;
@@ -204,6 +204,8 @@ struct GcStats {
     pack_deletes_failed: usize,
     /// Own claims kept because their pack's DELETE failed or is unconfirmed (it may still land): they stay as tombstones, logged at warn.
     claims_kept: usize,
+    /// Packs decided `Delete` whose DELETE was not sent because the circuit breaker is open (nothing in flight; the packs stay for the next pass).
+    deletes_not_sent: usize,
     /// Claims refused because a claim already stood under this pass's token (two passes holding one token): counted in `claims_failed` too.
     token_collisions: usize,
     /// Deletes the shared budget refused (the item is left for the next pass).
@@ -250,6 +252,7 @@ impl GcStats {
         self.claims_undeleted += other.claims_undeleted;
         self.pack_deletes_failed += other.pack_deletes_failed;
         self.claims_kept += other.claims_kept;
+        self.deletes_not_sent += other.deletes_not_sent;
         self.budget_denied += other.budget_denied;
         self.token_collisions += other.token_collisions;
         self.live_packs += other.live_packs;
@@ -367,6 +370,7 @@ pub async fn run_gc(
     println!("Claims undeleted:        {}", stats.claims_undeleted);
     println!("Pack deletes failed:     {}", stats.pack_deletes_failed);
     println!("Claims kept (delete open): {}", stats.claims_kept);
+    println!("Deletes not sent:        {}", stats.deletes_not_sent);
     println!("Budget denied:           {}", stats.budget_denied);
     println!("Token collisions:        {}", stats.token_collisions);
     println!("Live packs:              {}", stats.live_packs);
@@ -1455,6 +1459,11 @@ async fn reconcile_chunk_packs(
         for &(chunk_idx, pack_id) in &deleted.failed {
             warn!(chunk_idx, pack_id, errors = ?deleted.errors, "failed to delete pack: it may still be deleted, so its claim stays");
         }
+        // The circuit breaker is open: nothing was sent for these, so nothing is in flight (their claims go, the packs stay for the next pass).
+        stats.deletes_not_sent += deleted.unsent.len();
+        for &(chunk_idx, pack_id) in &deleted.unsent {
+            error!(chunk_idx, pack_id, errors = ?deleted.errors, "delete not sent: the store's circuit breaker is open");
+        }
         deleted_keys.extend(deleted.gone.iter().copied());
         unsettled.extend(deleted.failed.iter().copied());
     }
@@ -1463,13 +1472,23 @@ async fn reconcile_chunk_packs(
     // until the DELETE has definitely finished (a paused collector still holds the key; clearing it would let a writer reuse the key and
     // lose the pack). A claim another collector left (crashed, slow) stays: it retires the key for writers and blocks no collector. One that
     // cannot be removed stays for good (the next pass has a new token): it is counted and logged at error, never dropped quietly.
-    let own: Vec<(u32, PackId)> = claimed
-        .iter()
-        .filter(|c| c.1)
-        .map(|c| c.0)
-        .filter(|k| !unsettled.contains(k) || cfg!(feature = "mut_clear_claim_after_failed_delete"))
-        .collect();
-    stats.claims_kept += claimed.iter().filter(|c| c.1 && !own.contains(&c.0)).count();
+    let mut own: Vec<(u32, PackId)> = Vec::new();
+    for &(key, own_claim, _) in &claimed {
+        if !own_claim {
+            continue;
+        }
+        let outcome = if deleted_keys.contains(&key) {
+            DeleteOutcome::Confirmed
+        } else if unsettled.contains(&key) {
+            DeleteOutcome::Unconfirmed
+        } else {
+            DeleteOutcome::NotSent
+        };
+        match gc_liveness::claim_fate(outcome) {
+            ClaimFate::Clear => own.push(key),
+            ClaimFate::Keep => stats.claims_kept += 1,
+        }
+    }
     if !own.is_empty() {
         let cleared = content_store.clear_own_claims(&own, token).await;
         for &(chunk_idx, pack_id) in &cleared.failed {
@@ -3405,7 +3424,7 @@ mod tests {
     /// A pack the bulk DELETE does not confirm gone stays in the store, is counted (`pack_deletes_failed`) and is not reported as deleted, and
     /// its own claim STAYS (`claims_kept`): a request that may still land must not free the key, so a writer of the same bytes gets a fresh id.
     /// The pack that did go is deleted in the same batch and its claim is removed. The next pass reclaims the stayed pack. Red under
-    /// `mut_clear_claim_after_failed_delete`.
+    /// `mut_clear_claim_after_failed_delete` (kernel mutant; the real kernel is called here).
     #[tokio::test]
     async fn test_a_pack_the_bulk_delete_did_not_confirm_keeps_its_claim_and_is_reclaimed_next_pass() {
         let faulty = Arc::new(FaultyGetStore::new());

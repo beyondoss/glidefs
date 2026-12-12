@@ -707,7 +707,10 @@ conditional PUT and seeded from the clock, so tokens never repeat):
            a retried PUT), so the owner is known without a GET. A claim the store did not confirm gone stays for good (the next pass
            has a new token) and is counted (`Claims undeleted`). A pack whose DELETE failed or is unconfirmed (a per-key error, a
            timeout, a 5xx) KEEPS its claim (`Claims kept`): the request may still land, and the claim stands until the DELETE has
-           definitely finished, so no writer reuses the key meanwhile. Only a confirmed DELETE (or one never sent) clears it.
+           definitely finished, so no writer reuses the key meanwhile. The rule is the kernel `gc_liveness::claim_fate` (Verus:
+           a cleared claim has no DELETE open): only a confirmed DELETE, or one never sent (decided Release, past the lease window,
+           or the circuit breaker open: `Deletes not sent`, nothing in flight), clears it. Keys the store has not confirmed gone are
+           held in `ContentStore::unconfirmed_deletes` (observability only: never retried blindly, a late retry could delete a re-uploaded pack).
            Per reclaimed pack: PUT claim + LIST markers + 2/1000 bulk DELETEs (it was PUT, LIST, GET, DELETE, DELETE, one pack at
            a time). The batch is only a grouping of decisions already made: a collector's decision and its DELETE are separate
            events in the model, so Theorem G is unchanged.

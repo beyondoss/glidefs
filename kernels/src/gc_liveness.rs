@@ -337,6 +337,63 @@ pub proof fn lemma_every_decided_delete_is_sent_in_bounded_requests(n: nat)
 {
 }
 
+/// What became of the pack DELETE of a pack the collector holds its own claim on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// No DELETE of this pack is in flight: it was decided `Release`, or its `Delete` was never sent (the lease window, the circuit breaker).
+    NotSent,
+    /// The store confirmed the pack gone (a 404 counts).
+    Confirmed,
+    /// The DELETE was sent and the store did not confirm it (a per-key error, a timeout, a 5xx): the request may still apply later.
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimFate {
+    /// The collector removes its own claim.
+    Clear,
+    /// The claim stays standing: a DELETE that may still land keeps the key retired for writers.
+    Keep,
+}
+
+/// The fate of the collector's own claim once its bulk DELETE has been tried. The claim is what stops a writer reusing the key (`upload_verdict`):
+/// it may be dropped only when no DELETE of the pack can still apply (`Ev::GClear` follows `Ev::GDelete`, never an open one). Mutant
+/// `mut_clear_claim_after_failed_delete`: an unconfirmed DELETE clears the claim, and a late DELETE then deletes a pack a writer re-uploaded under the key.
+pub open spec fn claim_fate_spec(o: DeleteOutcome) -> ClaimFate {
+    match o {
+        DeleteOutcome::Unconfirmed => if cfg!(feature = "mut_clear_claim_after_failed_delete") { ClaimFate::Clear } else { ClaimFate::Keep },
+        _ => ClaimFate::Clear,
+    }
+}
+
+pub fn claim_fate(o: DeleteOutcome) -> (r: ClaimFate)
+    ensures
+        r == claim_fate_spec(o),
+{
+    match o {
+        DeleteOutcome::Unconfirmed => if cfg!(feature = "mut_clear_claim_after_failed_delete") { ClaimFate::Clear } else { ClaimFate::Keep },
+        _ => ClaimFate::Clear,
+    }
+}
+
+/// Safety: a cleared claim has no DELETE of its pack open.
+pub proof fn lemma_a_claim_is_cleared_only_if_no_delete_is_open(o: DeleteOutcome)
+    requires
+        claim_fate_spec(o) == ClaimFate::Clear,
+    ensures
+        o != DeleteOutcome::Unconfirmed,
+{
+}
+
+/// Liveness partner: a claim whose DELETE was confirmed, or never sent, is cleared (it is not kept for ever), and a kept claim is exactly one
+/// whose DELETE is open (the next pass reclaims the pack under its own claim).
+pub proof fn lemma_a_settled_claim_is_cleared(o: DeleteOutcome)
+    ensures
+        o != DeleteOutcome::Unconfirmed ==> claim_fate_spec(o) == ClaimFate::Clear,
+        claim_fate_spec(o) == ClaimFate::Keep ==> o == DeleteOutcome::Unconfirmed,
+{
+}
+
 /// Whether a pass takes the prefix's collector lease: only to claim a pack. The lease is a conditional PUT that CREATES `{prefix}/gc.lease`
 /// when absent, so taking it for a prefix that has nothing to claim resurrects a prefix its purge removed after the pass listed it
 /// (a lone 1-byte object no later pass or purge ever looks at).

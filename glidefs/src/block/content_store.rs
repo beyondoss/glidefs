@@ -122,13 +122,15 @@ pub fn fresh_pack_id(pack_id: super::pack::PackId, attempt: u32) -> super::pack:
 pub struct BulkDelete {
     pub gone: Vec<(u32, super::pack::PackId)>,
     pub failed: Vec<(u32, super::pack::PackId)>,
+    /// Keys no request was sent for (the circuit breaker is open): nothing of theirs is in flight.
+    pub unsent: Vec<(u32, super::pack::PackId)>,
     pub errors: Vec<String>,
 }
 
 impl BulkDelete {
-    fn all_failed(keys: &[(u32, super::pack::PackId)], why: &str) -> Self {
+    fn not_sent(keys: &[(u32, super::pack::PackId)], why: &str) -> Self {
         tracing::error!(keys = keys.len(), why, "a bulk delete was not sent");
-        Self { gone: Vec::new(), failed: keys.to_vec(), errors: vec![why.to_string()] }
+        Self { unsent: keys.to_vec(), errors: vec![why.to_string()], ..Self::default() }
     }
 }
 
@@ -431,6 +433,9 @@ pub struct ContentStore {
     /// Keys whose PUT errored (so it may have landed) and whose take-back DELETE failed too: still owed a delete (a collector claim; a failed upload's
     /// marker is `stranded_markers`). Retried before every claim PUT and every `end_publish`.
     owed_takebacks: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// Keys of bulk deletes (packs, own claims, dead markers) the store did not confirm, still unconfirmed: observability only, never retried
+    /// from here (a blind retry could delete a pack a writer has since re-uploaded under the key). A later confirmed delete of the key removes it.
+    unconfirmed_deletes: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
@@ -460,6 +465,7 @@ impl ContentStore {
             download_semaphore: None,
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            unconfirmed_deletes: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
@@ -2017,6 +2023,11 @@ impl ContentStore {
         }
     }
 
+    /// Keys of bulk deletes the store has not confirmed gone.
+    pub fn unconfirmed_deletes(&self) -> usize {
+        self.unconfirmed_deletes.lock().len()
+    }
+
     /// Keys still owed a take-back delete.
     pub fn owed_takebacks(&self) -> usize {
         self.owed_takebacks.lock().len()
@@ -2041,7 +2052,7 @@ impl ContentStore {
             return BulkDelete::default();
         }
         if let Err(e) = self.check_circuit() {
-            return BulkDelete::all_failed(&keys, &e.to_string());
+            return BulkDelete::not_sent(&keys, &e.to_string());
         }
         let paths: Vec<ObjectPath> =
             keys.iter().map(|&(c, p)| ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, c, p))).collect();
@@ -2082,6 +2093,19 @@ impl ContentStore {
                     gone.insert(path);
                 }
                 Err(e) => errors.push(e.to_string()),
+            }
+        }
+        // `object_owner::marker_fate`: a key the store did not confirm is unconfirmed (counted here, logged by the caller), a confirmed one is not.
+        {
+            use glidefs_kernels::object_owner::{marker_fate, MarkerDelete, MarkerFate};
+            let mut open = self.unconfirmed_deletes.lock();
+            for p in paths {
+                let d = if gone.contains(p.as_ref()) { MarkerDelete::Gone } else { MarkerDelete::Failed };
+                if marker_fate(d) == MarkerFate::Owed {
+                    open.insert(p.to_string());
+                } else {
+                    open.remove(p.as_ref());
+                }
             }
         }
         (gone, errors)
