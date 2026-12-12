@@ -63,6 +63,7 @@ def strip_logs(b):  # the body without its log macro calls (their `error = ?e` a
         d, j = 1, m.end()
         while j < len(b) and d: d += (b[j] == "(") - (b[j] == ")"); j += 1
         b = b[:m.start()] + b[j:]
+sys.dont_write_bytecode = True   # the shared parser is imported, never compiled into the tree
 from _parse import TOK, code, span, drop_tests, FNRE  # noqa: E402 (shared with gate-design.py)
 def scan(read, files, MODS):
     KERNEL = kernel_re(MODS)

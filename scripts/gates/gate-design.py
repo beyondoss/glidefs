@@ -20,6 +20,7 @@ Mutants of this gate (GATE_DESIGN_MUTANT=<name>; test-gate-design.sh --mutants d
   mut_gate_ignores_model_column   the model column is not checked
   mut_budget_at_most              the budget test may accept fewer requests"""
 import sys, os, re, subprocess, tomllib
+sys.dont_write_bytecode = True   # the shared parser is imported, never compiled into the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _parse import code, span, drop_tests, FNRE
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
