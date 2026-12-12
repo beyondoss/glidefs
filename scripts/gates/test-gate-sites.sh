@@ -24,6 +24,14 @@ out=$(g); echo "$out" | grep -q 'effect 2 sites (1 guarded, 0 ok, 1 gap, 0 new)'
 red() { if out=$(g); then echo "FAIL: $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; git checkout -q -- . ; git reset -q; git clean -fdq; }
 echo 'fn fresh(p: &str) { std::fs::remove_dir_all(p).unwrap(); }' >> glidefs/src/a.rs; red "new effect site" 'NEW-SITE .*effect/fs_remove'
 echo 'fn swallow(s: &S) { s.object_store.head(&p).await.is_ok() }' >> glidefs/src/a.rs; red "new is_ok bool on a store effect" 'NEW-SITE .*failloud/is_ok_bool'
+# an Err arm of any pattern shape that only logs is a swallowed error (the arm matcher used to see `Err(ident)` only)
+for shape in 'Err(E::Put(e))' 'Err(e @ E::Put { .. })' 'Err(E::A(x) | E::B(x))' 'Err(e) if e.retry()' 'Err(crate::x::E::Put { code, .. })'; do
+  printf 'fn arm(s: &S) { match s.object_store.delete(&p).await { Ok(()) => {} %s => { warn!("x {:?}", 1); } } }\n' "$shape" >> glidefs/src/a.rs; red "log-only arm $shape" 'NEW-SITE .*failloud/log_only'
+done
+echo 'fn iflet(s: &S) { if let Err(E::Put(e)) = s.object_store.delete(&p).await { warn!("x {}", e); } }' >> glidefs/src/a.rs; red "log-only if-let nested Err" 'NEW-SITE .*failloud/log_only'
+{ printf 'fn long(s: &S) { match s.object_store.delete(&p).await { Ok(()) => {}\n'; for i in $(seq 1 40); do printf '    Err(E::K%s) => return Err(1),\n' $i; done; printf '    Err(E::Put(e)) => { warn!("x {}", e); } } }\n'; } >> glidefs/src/a.rs; red "log-only nested arm far from its match" 'NEW-SITE .*failloud/log_only'
+printf 'fn ret(s: &S) -> R { match s.tx.send(1).await { Ok(()) => Ok(()), Err(E::Put(e)) => { warn!("x {}", e); return Err(e); } Err(e @ E::Gone { .. }) if e.x() => { warn!("g"); Err(e) } } }\n' >> glidefs/src/a.rs
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: nested Err arms that return the error must be green"; exit 1; }; echo "green ok: nested Err arms that return the error"; git checkout -q -- .
 echo 'fn retry(s: &S) { for _ in 0..3 { s.try_it(); } }' >> glidefs/src/a.rs; red "new inline give-up bound" 'NEW-SITE .*bound/for_bound'
 echo 'fn kbound(s: &S) { for _ in 0..purge_gate::MAX { s.try_it(); } }' >> glidefs/src/a.rs
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a kernel-owned bound must be green"; exit 1; }; echo "green ok: kernel-owned bound"; git checkout -q -- .
