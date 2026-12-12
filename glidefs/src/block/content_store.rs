@@ -1681,7 +1681,8 @@ impl ContentStore {
                         source: Box::new(e),
                     })
                 })?;
-            let payload = PutPayload::from(pack_bytes);
+            let size = pack_bytes.len() as u64;
+            let payload = PutPayload::from(bytes::Bytes::from(pack_bytes));
             let opts = PutOptions::from(PutMode::Create);
             // A small pack is exactly one PUT request -> one global write permit.
             let _permit = match &self.upload_semaphore {
@@ -1692,22 +1693,50 @@ impl ContentStore {
                 ),
                 None => None,
             };
-            let result = self.object_store.put_opts(path, payload, opts).await;
-            match &result {
-                Ok(_) => {
-                    self.record_s3_result(&result);
-                    debug!("uploaded chunk pack (single PUT)");
-                }
-                Err(object_store::Error::AlreadyExists { .. }) => {
-                    // Content-addressed dedup: identical pack already in S3.
-                    debug!("chunk pack already exists (dedup hit)");
-                    if let Some(cb) = &self.circuit_breaker {
-                        cb.record_success();
+            // `AlreadyExists` does not prove the pack is in the store: S3 answers a create-only PUT with 409 ConditionalRequestConflict when
+            // another operation on the key (a collector's DELETE) overlaps it, and the client maps that to `AlreadyExists`. So it is verified
+            // with a HEAD; `pack_put::after_exists` decides (stored only if present at the pack's size; absent: create again, bounded by
+            // `attempts::Site::PackCreate`; anything else: an error, the pack is not reported stored).
+            use glidefs_kernels::pack_put::{after_exists, Probe, Verdict};
+            let mut failed = 0u32;
+            loop {
+                let result = self.object_store.put_opts(path, payload.clone(), opts.clone()).await;
+                match &result {
+                    Ok(_) => {
+                        self.record_s3_result(&result);
+                        debug!("uploaded chunk pack (single PUT)");
+                        break;
                     }
-                }
-                Err(_) => {
-                    self.record_s3_result(&result);
-                    result?;
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        failed += 1;
+                        let head = self.object_store.head(path).await;
+                        let probe = match &head {
+                            Ok(meta) => Probe::Present { size_matches: meta.size == size },
+                            Err(object_store::Error::NotFound { .. }) => Probe::Absent,
+                            Err(_) => Probe::Unknown,
+                        };
+                        self.record_s3_result(&head);
+                        match after_exists(probe, failed) {
+                            Verdict::Stored => {
+                                debug!("chunk pack already exists at its size (dedup hit)");
+                                break;
+                            }
+                            Verdict::Create => {
+                                tracing::warn!(key = %path, failed, "a create-only pack PUT answered already-exists and the key is absent: created again");
+                            }
+                            Verdict::Fail => {
+                                tracing::error!(key = %path, failed, ?probe, "a create-only pack PUT answered already-exists and the pack is not verified in the store: not stored");
+                                return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                                    store: "pack-put",
+                                    source: format!("{path}: already-exists answered but the pack is not verified in the store ({probe:?}, try {failed})").into(),
+                                }));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.record_s3_result(&result);
+                        result?;
+                    }
                 }
             }
             Ok(entries)
@@ -2331,6 +2360,105 @@ mod tests {
         async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
+    }
+
+    /// A store whose create-only PUT of a `.pack` answers `AlreadyExists` without storing anything, `conflicts` times (S3's 409
+    /// ConditionalRequestConflict against a racing DELETE, as the client maps it), counting the PUTs it saw.
+    #[derive(Debug)]
+    struct ConflictingCreate {
+        inner: InMemory,
+        conflicts: std::sync::atomic::AtomicU32,
+        puts: std::sync::atomic::AtomicU32,
+        head_fails: bool,
+    }
+
+    impl std::fmt::Display for ConflictingCreate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ConflictingCreate")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ConflictingCreate {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if location.as_ref().ends_with(".pack") && matches!(opts.mode, PutMode::Create) {
+                self.puts.fetch_add(1, SeqCst);
+                if self.conflicts.load(SeqCst) > 0 {
+                    self.conflicts.fetch_sub(1, SeqCst);
+                    return Err(object_store::Error::AlreadyExists { path: location.to_string(), source: "409 ConditionalRequestConflict".into() });
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> object_store::Result<object_store::GetResult> {
+            if self.head_fails && options.head {
+                return Err(object_store::Error::Generic { store: "ConflictingCreate", source: "head refused".into() });
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    fn one_small_block() -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
+        let data = vec![7u8; 4096];
+        vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))]
+    }
+
+    /// `pack_put::after_exists` at `upload_pack`: a create-only PUT that answers `AlreadyExists` while the key is absent never reports the pack
+    /// stored. One conflict then success lands the pack (created again); conflicts past `attempts::Site::PackCreate`'s bound, or a HEAD that
+    /// fails, are errors with nothing in the store. Red under `mut_alreadyexists_is_present` and `mut_absent_after_conflict_is_ok`.
+    #[tokio::test]
+    async fn an_already_exists_pack_that_is_absent_is_not_reported_stored() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
+        let blocks = one_small_block();
+        let mk = |conflicts: u32, head_fails: bool| {
+            Arc::new(ConflictingCreate { inner: InMemory::new(), conflicts: conflicts.into(), puts: 0.into(), head_fails })
+        };
+        // Always conflicting: the key stays absent; the upload fails after exactly the bound's PUTs.
+        let always = mk(u32::MAX, false);
+        let cs = ContentStore::new(Arc::clone(&always) as Arc<dyn ObjectStore>, "db");
+        let r = cs.upload_pack(&blocks, 4096, &path).await;
+        assert!(r.is_err(), "an absent pack was reported stored");
+        assert!(always.inner.head(&path).await.is_err(), "nothing landed");
+        assert_eq!(always.puts.load(SeqCst), glidefs_kernels::attempts::bound(Site::PackCreate), "creates before it gave up");
+        // One conflict, then the create lands: success, and the pack is in the store.
+        let once = mk(1, false);
+        let cs = ContentStore::new(Arc::clone(&once) as Arc<dyn ObjectStore>, "db");
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        assert!(once.inner.head(&path).await.is_ok(), "the pack landed");
+        assert_eq!(once.puts.load(SeqCst), 2);
+        // The HEAD cannot answer: no proof, an error.
+        let blind = mk(u32::MAX, true);
+        let cs = ContentStore::new(Arc::clone(&blind) as Arc<dyn ObjectStore>, "db");
+        assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err());
+        assert_eq!(blind.puts.load(SeqCst), 1, "an unverified conflict is not retried");
+        // A pack already there at its size is a dedup hit (a re-upload of the same bytes).
+        let dup = mk(0, false);
+        let cs = ContentStore::new(Arc::clone(&dup) as Arc<dyn ObjectStore>, "db");
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        // ...and one of another size is a conflict, not a hit.
+        dup.inner.put(&path, PutPayload::from(vec![1u8; 3])).await.unwrap();
+        assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err(), "another object stands at the key");
     }
 
     /// A pack over the multipart cutoff whose part or `complete` fails leaves no upload open: `ListMultipartUploads` is empty afterwards.
