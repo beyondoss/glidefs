@@ -1,0 +1,599 @@
+//! The head register over the metadata store (DESIGN-v5.1 s2, s10): one object per volume, `h/{h}/{vol}`, that holds everything mutable about a
+//! volume (its token, life, definition, commit count and manifest). Every decision is `glidefs_kernels::head_kernel`'s; this module is plumbing: it
+//! encodes and decodes, maps the kernel's [`Cas`](hk::Cas) onto [`MetaStore`], and keeps the two [`Owned`](hk::Owned) versions a writer holds
+//! (`V_own`, the version it last wrote or adopted; `V_a`, the version adopted at its attach).
+//!
+//! # API (what W2-W5 call)
+//!
+//! * [`HeadRegister::read`]: a [`Read`] (the head's [`Fresh`](hk::Fresh), its [`Body`] and etag), for any reader.
+//! * [`HeadRegister::create`]: mint a head (`W-create`). [`Created::Created`] carries the writer's [`HeadHandle`].
+//! * [`HeadRegister::attach`]: attach/seize. The fence decision is `fence_kernel::attach_fence`; a higher token is stamped with `W-seize`, an equal
+//!   one writes nothing. Returns the writer's [`HeadHandle`].
+//! * [`HeadHandle::commit`]: `W-commit` (flush, compaction, drain, publish_live) and, with `cut`, `W-cut`. A refused or ambiguous CAS goes through
+//!   `head_kernel::on_conflict`: a rebase is re-run here; [`Error::SlotLost`] hands the stored head to the caller to re-stage; the rest are errors.
+//! * [`HeadHandle::resize`], [`HeadHandle::live`]: `W-resize`, `W-live`.
+//! * [`HeadRegister::claim`], [`HeadRegister::delete_claimed`], [`HeadRegister::delete_clean`], [`HeadRegister::promote`]: `W-claim`, `W-delete`, `W-promote`.
+//!
+//! # Encoding
+//!
+//! `wire (115 B: the kernel's fields, big-endian, CRC32C last) | def_len u32 | def | manifest`. The kernel's `def` and `Inline` manifest are the
+//! 128-bit blake3 of those bytes, so the decoder refuses a body that is not the one the head names. S3 heads are always inline (s2); a spill is
+//! refused as corrupt until the DynamoDB phase.
+use crate::metastore::{self, Failure, MetaStore};
+use bytes::{BufMut, Bytes, BytesMut};
+use glidefs_kernels::attempts::{Next, Site, next_try};
+use glidefs_kernels::fence_kernel::{Fence, attach_fence};
+use glidefs_kernels::head_kernel::{self as hk, Cas, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, WIRE_LEN, Written};
+use std::sync::{Arc, Mutex};
+
+pub use glidefs_kernels::head_kernel::{Head as KernelHead, Life as HeadLife, PackKey as HeadPackKey, Refusal};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("head store: {0}")]
+    Store(#[from] Failure),
+    #[error("head {key} is corrupt: {why}")]
+    Corrupt { key: String, why: &'static str },
+    #[error("the head kernel refused: {0:?}")]
+    Refused(hk::Refusal),
+    #[error("no head")]
+    NotFound,
+    /// The head is absent or another incarnation: a purge or a re-created name. Abandon (`Conflict::Gone`).
+    #[error("the head is gone (purged or re-created)")]
+    Gone,
+    /// A newer holder owns the volume (`Conflict::Fenced`, or an attach below the stored token).
+    #[error("fenced: a newer token owns the volume")]
+    Fenced,
+    /// Held 0 below a stored token (`Conflict::HaltConflict`): a halt.
+    #[error("held token 0 below a stored token")]
+    HaltConflict,
+    /// Any other equal-token move: a live second writer (`Conflict::LivePeer`). Halt loudly.
+    #[error("a live peer holds the same token")]
+    LivePeer,
+    /// Exactly one foreign commit on the attach version (`Conflict::SlotLost`): the handle has adopted the stored head; re-stage on it and commit again.
+    #[error("slot lost: re-stage on the stored head")]
+    SlotLost(Box<Read>),
+    /// Every rebase attempt lost the race (`attempts::Site::ManifestRebase`): terminal.
+    #[error("the head moved under every rebase")]
+    Raced,
+    #[error("a head already exists")]
+    Exists,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What a head carries besides the kernel's scalars: the definition (`ExportConfig` bytes) and the inline GLVM manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Body {
+    pub def: Bytes,
+    pub manifest: Bytes,
+}
+
+/// A decoded head read: the kernel's [`Fresh`], its body and the version token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Read {
+    pub fresh: Fresh,
+    pub body: Body,
+    pub etag: String,
+}
+
+impl Read {
+    pub fn head(&self) -> &Head {
+        self.fresh.head()
+    }
+}
+
+/// The 128-bit content id the kernel's `def` and `Inline` manifest hold.
+pub fn content_id(bytes: &[u8]) -> u128 {
+    u128::from_be_bytes(blake3::hash(bytes).as_bytes()[..16].try_into().expect("16 bytes"))
+}
+
+/// The kernel's volume id: the 128-bit blake3 of the name.
+pub fn vol_id(name: &str) -> u128 {
+    content_id(name.as_bytes())
+}
+
+/// `h/{h}/{vol}` (s1): `{h}` is 4 hex of blake3(vol), the random-first component.
+pub fn key_of(name: &str) -> String {
+    let h = blake3::hash(name.as_bytes());
+    format!("h/{:02x}{:02x}/{name}", h.as_bytes()[0], h.as_bytes()[1])
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(Error::Store(Failure::Refused(format!("volume name {name:?}"))));
+    }
+    Ok(())
+}
+
+// ---- the codec ----
+
+fn put_wire(h: &Head) -> [u8; WIRE_LEN] {
+    let w = hk::encode(h);
+    let mut b = BytesMut::with_capacity(WIRE_LEN);
+    b.put_u32(w.fmt);
+    b.put_u128(w.vol);
+    b.put_u128(w.inc);
+    b.put_u64(w.ver);
+    b.put_u128(w.tok);
+    b.put_u8(w.life_tag);
+    b.put_u128(w.def);
+    b.put_u64(w.published);
+    b.put_u64(w.cut_hw);
+    b.put_u8(w.indexed_tag);
+    b.put_u8(w.man_tag);
+    b.put_u128(w.man);
+    let crc = crc_fast::crc32_iscsi(&b);
+    b.put_u32(crc as u32);
+    b.as_ref().try_into().expect("WIRE_LEN bytes")
+}
+
+/// The object for `h` and `body`. `h.def` and `h.manifest` must be the ids of `body` (a step's output with the body that goes with it).
+pub fn encode(h: &Head, body: &Body) -> Bytes {
+    let mut b = BytesMut::with_capacity(WIRE_LEN + 4 + body.def.len() + body.manifest.len());
+    b.extend_from_slice(&put_wire(h));
+    b.put_u32(body.def.len() as u32);
+    b.extend_from_slice(&body.def);
+    b.extend_from_slice(&body.manifest);
+    b.freeze()
+}
+
+fn take<const N: usize>(b: &mut &[u8]) -> [u8; N] {
+    let (a, rest) = b.split_at(N);
+    *b = rest;
+    a.try_into().expect("N bytes")
+}
+
+/// Decode an object: the kernel's decision over the decoded scalars (length, CRC, tags), then the body must be the one the head names.
+pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
+    let bad = |why| Error::Corrupt { key: key.to_string(), why };
+    if bytes.len() < WIRE_LEN + 4 {
+        return Err(bad("shorter than a head"));
+    }
+    let crc_ok = crc_fast::crc32_iscsi(&bytes[..WIRE_LEN - 4]) as u32 == u32::from_be_bytes(bytes[WIRE_LEN - 4..WIRE_LEN].try_into().expect("4 bytes"));
+    let mut s = &bytes[..WIRE_LEN - 4];
+    let w = hk::Wire {
+        fmt: u32::from_be_bytes(take(&mut s)),
+        vol: u128::from_be_bytes(take(&mut s)),
+        inc: u128::from_be_bytes(take(&mut s)),
+        ver: u64::from_be_bytes(take(&mut s)),
+        tok: u128::from_be_bytes(take(&mut s)),
+        life_tag: take::<1>(&mut s)[0],
+        def: u128::from_be_bytes(take(&mut s)),
+        published: u64::from_be_bytes(take(&mut s)),
+        cut_hw: u64::from_be_bytes(take(&mut s)),
+        indexed_tag: take::<1>(&mut s)[0],
+        man_tag: take::<1>(&mut s)[0],
+        man: u128::from_be_bytes(take(&mut s)),
+    };
+    let fresh = hk::decode(&w, WIRE_LEN, crc_ok).ok_or_else(|| bad("the kernel refuses its fields"))?;
+    let rest = &bytes[WIRE_LEN..];
+    let def_len = u32::from_be_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
+    if rest.len() < 4 + def_len {
+        return Err(bad("definition runs past the object"));
+    }
+    let body = Body { def: bytes.slice(WIRE_LEN + 4..WIRE_LEN + 4 + def_len), manifest: bytes.slice(WIRE_LEN + 4 + def_len..) };
+    if content_id(&body.def) != fresh.head().def {
+        return Err(bad("definition is not the one the head names"));
+    }
+    match fresh.head().manifest {
+        Manifest::Inline(id) if id == content_id(&body.manifest) => {}
+        Manifest::Inline(_) => return Err(bad("manifest is not the one the head names")),
+        Manifest::Spill(_) => return Err(bad("a spilled manifest on an S3 head")),
+    }
+    Ok((fresh, body))
+}
+
+fn fresh_of(h: &Head) -> Fresh {
+    hk::decode(&hk::encode(h), WIRE_LEN, true).expect("a head the kernel produced decodes")
+}
+
+// ---- the store, as the kernel drives it ----
+
+/// One operation's view of the head's key: the versions it knows etags for, the body its CAS carries, and what it saw.
+struct Io<'a> {
+    store: &'a dyn MetaStore,
+    key: &'a str,
+    known: Vec<(u64, String)>,
+    send: Body,
+    seen: Mutex<Vec<(u64, String, Body)>>,
+}
+
+impl<'a> Io<'a> {
+    fn new(store: &'a dyn MetaStore, key: &'a str, known: Vec<(u64, String)>, send: Body) -> Self {
+        Self { store, key, known, send, seen: Mutex::new(Vec::new()) }
+    }
+
+    /// The etag and body of version `ver` as this operation wrote or read it.
+    fn version(&self, ver: u64) -> Option<(String, Body)> {
+        self.seen.lock().expect("seen").iter().rev().find(|(v, ..)| *v == ver).map(|(_, e, b)| (e.clone(), b.clone()))
+    }
+
+    fn last_read(&self, stored: &Fresh) -> Result<Read> {
+        let (etag, body) = self.version(stored.head().ver).ok_or(Error::Corrupt { key: self.key.to_string(), why: "a read the operation did not make" })?;
+        Ok(Read { fresh: stored.clone(), body, etag })
+    }
+}
+
+impl HeadStore for Io<'_> {
+    type Error = Error;
+
+    async fn read(&self) -> Result<Option<Fresh>> {
+        let Some(v) = self.store.get(self.key).await? else { return Ok(None) };
+        let (fresh, body) = decode(self.key, &v.value)?;
+        self.seen.lock().expect("seen").push((fresh.head().ver, v.etag, body));
+        Ok(Some(fresh))
+    }
+
+    async fn cas(&self, c: &Checked) -> Result<Cas> {
+        let bytes = encode(c.head(), &self.send);
+        let ver = c.head().ver;
+        let applied = |etag: String| {
+            self.seen.lock().expect("seen").push((ver, etag, self.send.clone()));
+            Cas::Applied
+        };
+        let r = if c.cond() == 0 {
+            match self.store.create(self.key, bytes).await {
+                Ok(metastore::Created::Created(e)) => Ok(applied(e)),
+                Ok(metastore::Created::AlreadyExists | metastore::Created::DeletedConcurrently) => Ok(Cas::Refused),
+                Err(e) => Err(e),
+            }
+        } else {
+            let etag = self
+                .known
+                .iter()
+                .find(|(v, _)| *v == c.cond())
+                .map(|(_, e)| e.clone())
+                .ok_or(Error::Corrupt { key: self.key.to_string(), why: "a CAS on a version the writer holds no etag for" })?;
+            match self.store.put_if(self.key, &etag, bytes).await {
+                Ok(metastore::Cas::Put(e)) => Ok(applied(e)),
+                Ok(metastore::Cas::Precondition) => Ok(Cas::Refused),
+                Err(e) => Err(e),
+            }
+        };
+        match r {
+            Ok(c) => Ok(c),
+            Err(Failure::Ambiguous(_)) => Ok(Cas::Ambiguous),
+            Err(e) => Err(Error::Store(e)),
+        }
+    }
+}
+
+/// An adopted read, replayed: `attach` mints an `Owned` from a read the writer already made.
+struct Replay(Fresh);
+
+impl HeadStore for Replay {
+    type Error = Error;
+    async fn read(&self) -> Result<Option<Fresh>> {
+        Ok(Some(self.0.clone()))
+    }
+    async fn cas(&self, _: &Checked) -> Result<Cas> {
+        unreachable!("a replayed read is never written")
+    }
+}
+
+async fn adopt(f: &Fresh) -> Owned {
+    match hk::attach(&Replay(f.clone())).await {
+        Ok(Some(o)) => o,
+        _ => unreachable!("a replayed read adopts"),
+    }
+}
+
+// ---- the register ----
+
+#[derive(Clone)]
+pub struct HeadRegister {
+    store: Arc<dyn MetaStore>,
+}
+
+/// What [`HeadRegister::create`] answered.
+pub enum Created {
+    /// The head was absent and now holds the create; the writer's handle.
+    Created(HeadHandle),
+    /// A head is stored (a create-only refusal): nothing changed. The kernel's create step decides what that means (K4).
+    Exists(Box<Read>),
+    /// The create did not apply: the key was removed while it was in flight and is absent now (S3's create-only 409).
+    DeletedConcurrently,
+}
+
+/// A writer's hold on a head: `V_own` and `V_a` (s2.3) and the etag and body of `V_own`. Commits through one handle are serialized.
+pub struct HeadHandle {
+    store: Arc<dyn MetaStore>,
+    key: String,
+    st: tokio::sync::Mutex<State>,
+}
+
+struct State {
+    v_own: Owned,
+    v_a: Owned,
+    etag: String,
+    body: Body,
+}
+
+/// What a commit wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Committed {
+    /// The head's `published` after the commit: the slot of this commit.
+    pub published: u64,
+    pub ver: u64,
+    /// The token the head holds now (the sync decides `tok'`).
+    pub tok: u128,
+}
+
+/// A `W-commit` request. `keys` are the new pack keys the manifest names (each must pass `may_name`, checked by the kernel's step).
+pub struct Commit {
+    pub manifest: Bytes,
+    pub held: u128,
+    pub cut: bool,
+    pub keys: Vec<PackKey>,
+}
+
+impl HeadRegister {
+    pub fn new(store: Arc<dyn MetaStore>) -> Self {
+        Self { store }
+    }
+
+    /// The head of `name`, or `None`.
+    pub async fn read(&self, name: &str) -> Result<Option<Read>> {
+        check_name(name)?;
+        let key = key_of(name);
+        let io = Io::new(&*self.store, &key, vec![], Body::default());
+        match io.read().await? {
+            None => Ok(None),
+            Some(f) => Ok(Some(io.last_read(&f)?)),
+        }
+    }
+
+    fn handle(&self, key: String, v_own: Owned, v_a: Owned, etag: String, body: Body) -> HeadHandle {
+        HeadHandle { store: self.store.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body }) }
+    }
+
+    /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
+    pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes) -> Result<Created> {
+        check_name(name)?;
+        let key = key_of(name);
+        let draw = rand::random::<u128>();
+        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), Manifest::Inline(content_id(&manifest))).map_err(Error::Refused)?;
+        let body = Body { def, manifest };
+        let io = Io::new(&*self.store, &key, vec![], body.clone());
+        match hk::write(&io, &c).await? {
+            Written::Landed(o) => {
+                let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied create left no etag" })?;
+                let v_a = adopt(&fresh_of(o.head())).await;
+                Ok(Created::Created(self.handle(key, o, v_a, etag, body)))
+            }
+            Written::Refused(Some(f)) => Ok(Created::Exists(Box::new(io.last_read(&f)?))),
+            Written::Refused(None) => Ok(Created::DeletedConcurrently),
+        }
+    }
+
+    /// Attach/seize. `held` is the caller's composite fence token. A token below the stored one is [`Error::Fenced`]; above it, the head is stamped
+    /// (`W-seize`); equal, nothing is written. A `Creating` head attaches as it is: completing it is the create kernel's (K4).
+    pub async fn attach(&self, name: &str, held: u128) -> Result<HeadHandle> {
+        check_name(name)?;
+        let key = key_of(name);
+        let mut tries = 0u32;
+        loop {
+            let io = Io::new(&*self.store, &key, vec![], Body::default());
+            let Some(f) = io.read().await? else { return Err(Error::NotFound) };
+            let r = io.last_read(&f)?;
+            let stored = *f.head();
+            if attach_fence(stored.tok, held) == Fence::Reject {
+                return Err(Error::Fenced);
+            }
+            if held == stored.tok {
+                return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
+            }
+            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held }).map_err(Error::Refused)?;
+            let io = Io::new(&*self.store, &key, vec![(stored.ver, r.etag.clone())], r.body.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied seize left no etag" })?;
+                    let v_a = adopt(&fresh_of(o.head())).await;
+                    return Ok(self.handle(key, o, v_a, etag, r.body));
+                }
+                // Another writer moved the head between the read and the stamp: read again and decide again (the fence may now refuse us).
+                Written::Refused(_) => {
+                    tries += 1;
+                    if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                        return Err(Error::Raced);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One write on a fresh read (`W-claim`, `W-promote`): the step on the read, the CAS on the read's version. A refused CAS is read again and
+    /// the step re-run, bounded: a fresh predecessor owns no manifest, so a stale one is only a refusal.
+    async fn fresh_write(&self, name: &str, event: impl Fn(&Head) -> FreshEvent) -> Result<(Owned, String, Body)> {
+        check_name(name)?;
+        let key = key_of(name);
+        let mut tries = 0u32;
+        loop {
+            let io = Io::new(&*self.store, &key, vec![], Body::default());
+            let Some(f) = io.read().await? else { return Err(Error::NotFound) };
+            let r = io.last_read(&f)?;
+            let c = hk::step_fresh(&f, &event(f.head())).map_err(Error::Refused)?;
+            let io = Io::new(&*self.store, &key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key, why: "an applied write left no etag" })?;
+                    return Ok((o, etag, r.body));
+                }
+                Written::Refused(_) => {
+                    tries += 1;
+                    if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                        return Err(Error::Raced);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `W-promote`: `indexed' = true`, before promote's index write. The held token only has to pass the fence.
+    pub async fn promote(&self, name: &str, held: u128) -> Result<()> {
+        self.fresh_write(name, |h| FreshEvent::Promote { inc: h.inc, held }).await.map(|_| ())
+    }
+
+    /// `W-claim` (the slow-path purge's first step): `Purging`, token `MAX`. The claim is the purge's own version: delete it with [`Self::delete_claimed`].
+    pub async fn claim(&self, name: &str) -> Result<Claim> {
+        let (o, etag, _) = self.fresh_write(name, |h| FreshEvent::Claim { inc: h.inc }).await?;
+        Ok(Claim { key: key_of(name), owned: o, etag })
+    }
+
+    /// `W-delete` of the purge's claim, last. `Ok(false)`: another version stands (left).
+    pub async fn delete_claimed(&self, claim: &Claim, expected_inc: u128, held: u128) -> Result<bool> {
+        hk::delete_owned(&claim.owned, expected_inc, held).map_err(Error::Refused)?;
+        Ok(self.store.delete_if(&claim.key, &claim.etag).await?)
+    }
+
+    /// `W-delete` of a head with nothing to clean (`cut_hw == 0`, not indexed), on the read's version. `Ok(false)`: the head moved (left).
+    pub async fn delete_clean(&self, name: &str, expected_inc: u128, held: u128) -> Result<bool> {
+        check_name(name)?;
+        let r = self.read(name).await?.ok_or(Error::NotFound)?;
+        hk::delete_fresh(&r.fresh, expected_inc, held).map_err(Error::Refused)?;
+        Ok(self.store.delete_if(&key_of(name), &r.etag).await?)
+    }
+}
+
+/// The purge's own claim version.
+pub struct Claim {
+    key: String,
+    owned: Owned,
+    etag: String,
+}
+
+impl Claim {
+    pub fn head(&self) -> &Head {
+        self.owned.head()
+    }
+}
+
+impl HeadHandle {
+    /// The head this writer holds now (`V_own`) and its body.
+    pub async fn current(&self) -> (Head, Body) {
+        let st = self.st.lock().await;
+        (*st.v_own.head(), st.body.clone())
+    }
+
+    /// Adopt the stored head as `V_own` (a conflict verdict that adopts), with the etag and body its read carried.
+    fn adopted(st: &mut State, o: Owned, r: &Read) {
+        st.v_own = o;
+        st.etag = r.etag.clone();
+        st.body = r.body.clone();
+    }
+
+    /// `W-commit`, or `W-cut` with `cut`. On a refused or ambiguous CAS the kernel's `on_conflict` decides: `Rebase` re-runs the commit on the adopted
+    /// head (bounded); [`Error::SlotLost`] has adopted the stored head and returns it for the caller to re-stage and commit again.
+    pub async fn commit(&self, req: Commit) -> Result<Committed> {
+        let mut st = self.st.lock().await;
+        let inc = st.v_own.head().inc;
+        let mut rebased = 0u32;
+        loop {
+            let man = Body { def: st.body.def.clone(), manifest: req.manifest.clone() };
+            let ev = OwnedEvent::Commit {
+                inc,
+                held: req.held,
+                manifest: Manifest::Inline(content_id(&man.manifest)),
+                content_stored: true,
+                cut: req.cut,
+                keys: req.keys.clone(),
+            };
+            let c = hk::step_owned(&st.v_own, &ev).map_err(Error::Refused)?;
+            let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], man.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    let ver = o.head().ver;
+                    let (etag, _) = io.version(ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied commit left no etag" })?;
+                    let done = Committed { published: o.head().published, ver, tok: o.head().tok };
+                    st.v_own = o;
+                    st.etag = etag;
+                    st.body = man;
+                    return Ok(done);
+                }
+                Written::Refused(stored) => {
+                    let v = hk::on_conflict(&stored, false, inc, req.held, &st.v_own, &st.v_a);
+                    match v.conflict {
+                        Conflict::Gone => return Err(Error::Gone),
+                        Conflict::Fenced => return Err(Error::Fenced),
+                        Conflict::HaltConflict => return Err(Error::HaltConflict),
+                        Conflict::LivePeer => return Err(Error::LivePeer),
+                        Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost => {
+                            let (Some(f), Some(o)) = (stored, v.adopted) else { return Err(Error::Gone) };
+                            let r = io.last_read(&f)?;
+                            Self::adopted(&mut st, o, &r);
+                            if v.conflict == Conflict::SlotLost {
+                                return Err(Error::SlotLost(Box::new(r)));
+                            }
+                            if v.conflict == Conflict::Adopt {
+                                // The stored bytes are ours: the commit landed.
+                                return Ok(Committed { published: f.head().published, ver: f.head().ver, tok: f.head().tok });
+                            }
+                            rebased += 1;
+                            if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
+                                return Err(Error::Raced);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `W-resize`: the new definition. Conditioned on a fresh read (a resize owns only `def`); when that read is this writer's own version, the
+    /// written head is adopted, otherwise the next commit rebases over it.
+    pub async fn resize(&self, held: u128, def: Bytes) -> Result<()> {
+        let mut st = self.st.lock().await;
+        let mut tries = 0u32;
+        loop {
+            let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+            let Some(f) = io.read().await? else { return Err(Error::Gone) };
+            let r = io.last_read(&f)?;
+            let inc = st.v_own.head().inc;
+            let c = hk::step_fresh(&f, &FreshEvent::Resize { inc, held, def: content_id(&def) }).map_err(Error::Refused)?;
+            let body = Body { def: def.clone(), manifest: r.body.manifest.clone() };
+            let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], body.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    if f.head().ver == st.v_own.head().ver {
+                        let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied resize left no etag" })?;
+                        st.v_own = o;
+                        st.etag = etag;
+                        st.body = body;
+                    }
+                    return Ok(());
+                }
+                Written::Refused(_) => {
+                    tries += 1;
+                    if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                        return Err(Error::Raced);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `W-live`: `Creating -> Live` after the create's recheck.
+    pub async fn live(&self) -> Result<()> {
+        let mut st = self.st.lock().await;
+        let inc = st.v_own.head().inc;
+        let c = hk::step_owned(&st.v_own, &OwnedEvent::Live { inc }).map_err(Error::Refused)?;
+        let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], st.body.clone());
+        match hk::write(&io, &c).await? {
+            Written::Landed(o) => {
+                let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied live left no etag" })?;
+                st.v_own = o;
+                st.etag = etag;
+                Ok(())
+            }
+            Written::Refused(stored) => match hk::reread(&stored, inc) {
+                hk::Reread::Proceed => Err(Error::Raced),
+                hk::Reread::LineageLost => Err(Error::Gone),
+                hk::Reread::NotFound => Err(Error::NotFound),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
