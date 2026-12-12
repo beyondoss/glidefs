@@ -15,6 +15,8 @@ categories = ["filesystem", "network-programming"]
 default = []
 # The pack name takes the held token as the head's: `block::pack_ref::tests::a_writer_whose_token_is_not_the_heads_names_nothing` must fail.
 mut_pack_name_passes_held = []
+# The content id drops the GLPK format version as its domain: `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version` must fail.
+mut_cid_no_domain = []
 # The bless scratch's publish does not ask `scratch_marker_expired` again before its PUT: `block::content_store::tests::a_bless_scratch_past_its_ttl_does_not_publish` must fail.
 mut_bless_publish_ungated = []
 # The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.

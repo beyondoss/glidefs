@@ -644,8 +644,54 @@ impl WriteCache<Active> {
                 content_store.end_publish(ticket, &named).await;
                 Ok(())
             }
+            // One foreign commit on the attach version (`head_kernel::on_conflict`, `SlotLost`): the head adopted it. This pass's packs sit at a slot the
+            // head has passed, so they cannot be named (`may_name`); rebuild from the stored head and re-stage (s4.3).
+            Err(crate::head::Error::SlotLost(stored)) => Err(self.restage_after_slot_lost(&handle, volume_manifest, &stored).await),
             Err(e) => Err(CacheError::ContentStore(e.into())),
         }
+    }
+
+    /// `SlotLost` (s4.3): rebuild the in-memory manifest from the stored head (it carries the one foreign commit: the dead predecessor's last
+    /// flush, whose acknowledged writes are kept), name the next pack at the slot after it, and give the blocks `restage_plan` returns back to
+    /// the flush. Every block this writer holds that is not Clean is on the SSD (`manifest_cover`: eviction needs the stored head to name the
+    /// block), so none is lost: the failed pass's give-back (`requeue_claimed`) makes the claimed ones DIRTY and the next pass uploads them at
+    /// the new slot. No commit of this writer has landed since its attach (`SlotLost` is that case only), so no block of it has a key the
+    /// stored head could name: the plan's input has none (`key: None`) and re-stages every Dirty and Syncing block.
+    ///
+    /// Returns the error the failed commit ends in: [`CacheError::SlotLost`], or the reason the stored head could not be rebuilt.
+    async fn restage_after_slot_lost(
+        &self,
+        handle: &crate::head::HeadHandle,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        stored: &crate::head::Read,
+    ) -> CacheError {
+        use crate::block::block_map::SparseBlockState;
+        use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
+        let stored_vm = match crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest) {
+            Ok(vm) => vm,
+            Err(e) => return e.into(),
+        };
+        let mut stored_keys: Vec<u128> = stored_vm.all_pack_ids().iter().map(|(_, r)| r.cache_key()).collect();
+        stored_keys.sort_unstable();
+        stored_keys.dedup();
+        let local: Vec<LocalBlock> = self
+            .inner
+            .state_map
+            .iter_with_state(SparseBlockState::DIRTY)
+            .map(|b| LocalBlock { block: b as u64, state: BlockState::Dirty, key: None })
+            .chain(self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).map(|b| LocalBlock { block: b as u64, state: BlockState::Syncing, key: None }))
+            .collect();
+        let restaged = restage_plan(&stored_keys, &local).len();
+        let (head, _) = handle.current().await;
+        *volume_manifest.write() = stored_vm;
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: head.published, tok: head.tok });
+        warn!(
+            export = %self.inner.export_name,
+            published = head.published,
+            restaged,
+            "the head moved by one foreign commit: rebuilt the manifest from it, this pass's packs are unnamed, its blocks are re-staged at the next slot"
+        );
+        CacheError::SlotLost { restaged }
     }
 
     /// Whether the in-memory manifest names packs the stored one does not (a flush appended them and its PUT failed, or a compaction replaced

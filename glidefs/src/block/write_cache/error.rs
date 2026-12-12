@@ -101,6 +101,12 @@ pub enum CacheError {
     #[error("no pack slot: the writer cannot name a pack (no V_own, or the slot is exhausted)")]
     NoPackSlot,
 
+    /// The head moved by one foreign commit while this writer's pack sat at the slot after it (`manifest_publish::on_conflict` `SlotLost`): the
+    /// manifest was rebuilt from the stored head and `restaged` blocks will be uploaded again at the next slot. Not a publish ending: the flush
+    /// retries (s4.3).
+    #[error("the head moved by one foreign commit: rebuilt from it, {restaged} block(s) re-staged at the next slot")]
+    SlotLost { restaged: usize },
+
     #[error("Volume manifest error: {0}")]
     VolumeManifest(#[from] crate::block::volume_manifest::VolumeManifestError),
 
