@@ -21,7 +21,7 @@ mod journal;
 mod todo;
 
 use glidefs::block::cache::SimpleBlockCache;
-use glidefs::block::router::{ExportRouter, RouterConfig, RouterError, DEFAULT_MANIFEST_CACHE_BYTES};
+use glidefs::block::router::{ExportRouter, RouterConfig, RouterError, DEFAULT_BASE_CACHE_BYTES};
 use glidefs::config::ExportConfig;
 use glidefs::metastore::CondDelete;
 use journal::JournalStore;
@@ -69,7 +69,7 @@ async fn node(dir: &TempDir, store: Arc<dyn ObjectStore>) -> ExportRouter {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await

@@ -142,7 +142,7 @@ async fn test_fork_from_snapshot() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -334,7 +334,7 @@ async fn test_purge_export_deletes_snapshots() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -399,7 +399,7 @@ async fn test_purge_deletes_snapshot_index_entries() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -492,7 +492,7 @@ async fn test_api_list_and_delete_snapshots() {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -611,7 +611,7 @@ async fn test_remove_without_purge_preserves_snapshots() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -674,7 +674,7 @@ async fn test_snapshot_tag_and_fork() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -753,7 +753,7 @@ async fn test_standalone_tag() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1253,7 +1253,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1517,7 +1517,7 @@ async fn test_head_manifest_not_found() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1555,7 +1555,7 @@ async fn test_fork_parent_deleted_child_survives() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1649,7 +1649,7 @@ async fn test_fork_parent_deleted_child_survives() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1738,7 +1738,7 @@ async fn test_fork_concurrent_parent_write_during_fork() {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -1858,7 +1858,7 @@ async fn test_fork_inherit_then_overwrite_all() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1941,7 +1941,7 @@ async fn test_fork_inherit_then_overwrite_all() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -2004,7 +2004,7 @@ async fn test_fork_from_snapshot_during_active_writes() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -2110,7 +2110,7 @@ async fn test_fork_both_children_from_same_parent() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await

@@ -120,7 +120,10 @@ mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots
 mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
 mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
-mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
+mut_cache_serves_without_revalidation = ["glidefs-kernels/mut_cache_serves_without_revalidation"]
+mut_cache_keeps_on_200 = ["glidefs-kernels/mut_cache_keeps_on_200"]
+# registry::index_image_entry: a refused write over a base entry is written anyway (the bless CLI repoints image:<n>).
+mut_cli_bless_repoints = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
 mut_new7_today = ["glidefs-kernels/mut_new7_today"]

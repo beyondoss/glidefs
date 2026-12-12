@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
 use crate::block::content_store::BaseCreate;
@@ -38,11 +38,6 @@ use tokio::task::JoinHandle;
 use serde::Deserialize;
 use tracing::{debug, error, info, trace, warn};
 
-/// Default memory budget (bytes) for the manifest cache.
-/// 64 MiB fits ~1000 small-volume manifests or ~10 manifests for 10TB
-/// volumes — see `VolumeManifest::size_estimate` for the math.
-pub const DEFAULT_MANIFEST_CACHE_BYTES: usize = 64 * 1024 * 1024;
-
 /// Per-transport device-map filenames in `cache_dir`. Each maps
 /// `export_name → dev_id` and is rewritten on every device add/remove, so it
 /// names exactly the exports this node currently owns a device for. Boot uses
@@ -55,10 +50,7 @@ const UBLK_DEVICE_MAP_FILE: &str = "ublk_devices.json";
 const NBD_DEVICE_MAP_FILE: &str = "nbd_devices.json";
 
 
-/// Encodes a base-manifest key for the foyer manifest cache.
-fn base_manifest_cache_key(s3_prefix: &str, manifest_name: &str) -> String {
-    format!("b:{s3_prefix}:{manifest_name}")
-}
+
 
 /// Publish the manifest `tag` of export `name`.
 ///
@@ -134,13 +126,6 @@ fn def_bytes(config: &ExportConfig) -> bytes::Bytes {
     bytes::Bytes::from(serde_json::to_vec(config).expect("an ExportConfig serializes"))
 }
 
-/// Encodes a snapshot-manifest key for the foyer manifest cache.
-/// The triple `(s3_prefix, manifest_name, sequence)` is immutable by
-/// construction (sequences are monotonic + never reused for a name),
-/// so the bytes for a given key are byte-identical forever.
-fn snapshot_manifest_cache_key(s3_prefix: &str, manifest_name: &str, sequence: u64) -> String {
-    format!("s:{s3_prefix}:{manifest_name}:{sequence}")
-}
 
 tokio::task_local! {
     /// The export this task is resizing, if any: its own steps are the resize's, not foreign operations (`export_lifecycle::lifecycle_gate`: `mine`).
@@ -170,10 +155,9 @@ pub enum RouterError {
     ExportNotFound(String),
 
     /// A fork's source was rewritten or deleted between its read and the recheck after the child manifest was PUT (`fork_source_verdict`
-    /// is `Rollback`); the child is deleted. `cached`: the source was read from `manifest_cache` without a HEAD, so the entry was stale and
-    /// is evicted: one retry reads the store.
+    /// is `Rollback`); the child is deleted.
     #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
-    ForkSourceChanged { name: String, source_name: String, cached: bool },
+    ForkSourceChanged { name: String, source_name: String },
 
     /// A fork of a snapshot into the name of the volume the snapshot was cut from (restore in place) would rewrite the live head with an older
     /// state. Refused (D29): no production state does it, and allowing it widens the hop-chain proof. A restore forks to a new name.
@@ -670,10 +654,10 @@ pub struct RouterConfig {
     /// this cap returns `RouterError::ExportLimitReached`. Caps the cost
     /// of a tenant repeatedly POSTing /api/exports.
     pub max_exports: usize,
-    /// Memory budget (bytes) for the in-memory manifest cache. See
-    /// `DEFAULT_MANIFEST_CACHE_BYTES`. Sized for the volume scale of
+    /// Memory budget (bytes) for the base manifest and boot-set cache. See
+    /// `DEFAULT_BASE_CACHE_BYTES`. Sized for the volume scale of
     /// the deployment — 10TB volumes need MB-per-manifest headroom.
-    pub manifest_cache_bytes: usize,
+    pub base_cache_bytes: usize,
     /// `[profile]` settings for the daemon profile API (`POST /api/profile/…`).
     /// `None` disables the API (requests are rejected with an explanatory error).
     pub profile: Option<crate::config::ProfileConfig>,
@@ -760,8 +744,6 @@ pub struct ExportRouter {
     /// Shared with BlockHandler instances for write rejection at high utilization.
     ssd_utilization: Arc<AtomicU64>, // f64 bits via to_bits()/from_bits()
 
-    /// Forks that found their cached source stale at the recheck and retried against the store (`glidefs_fork_stale_cache_retries_total`).
-    fork_stale_cache_retries: AtomicU64,
     /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
@@ -818,18 +800,8 @@ pub struct ExportRouter {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     ublk_settled: Arc<tokio::sync::Notify>,
 
-    /// Memory-bounded cache for deserialized volume manifests — both
-    /// blessed bases (`b:{s3_prefix}:{name}`) and versioned snapshots
-    /// (`s:{s3_prefix}:{name}:{seq}`). Both populations are immutable
-    /// once written (bless seals a base; sequences are monotonic and
-    /// never reused for a name) so cached bytes never go stale.
-    ///
-    /// Foyer's S3-FIFO eviction handles working-set drift better than
-    /// the previous refusal-on-full HashMap, which froze the first N
-    /// distinct entries and silently dropped everything after — fine
-    /// for tiny base-set fleets, broken once snapshot churn or large
-    /// volumes (10TB+) entered the mix.
-    manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,
+    /// The per-node cache of base manifests and boot-sets, revalidated by the read that uses it (DESIGN-v5.2 T5; `block::base_cache`).
+    base_cache: Arc<crate::block::base_cache::BaseCache>,
 
     /// In-flight OCI bless tasks: "{s3_prefix}/{name}" → status.
     /// Entries exist only while in-flight. Removed on completion or failure.
@@ -1111,12 +1083,7 @@ impl ExportRouter {
         };
 
 
-        let manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>> =
-            foyer::Cache::builder(config.manifest_cache_bytes)
-                .with_name("glidefs-manifest-cache")
-                .with_eviction_config(foyer::EvictionConfig::S3Fifo(foyer::S3FifoConfig::default()))
-                .with_weighter(|_k: &String, v: &StoreObject<Arc<VolumeManifest>>| v.get().size_estimate())
-                .build();
+        let base_cache = Arc::new(crate::block::base_cache::BaseCache::new(config.base_cache_bytes));
 
         // Build device managers before moving config.cache_dir.
         #[cfg(target_os = "linux")]
@@ -1166,7 +1133,6 @@ impl ExportRouter {
             download_semaphore,
             flush_semaphore,
             ssd_utilization: Arc::new(AtomicU64::new(0f64.to_bits())),
-            fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
             unindexed_bases: AtomicU64::new(0),
@@ -1193,7 +1159,7 @@ impl ExportRouter {
             ublk_server,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
             ublk_settled: Arc::new(tokio::sync::Notify::new()),
-            manifest_cache,
+            base_cache,
             bless_tasks: RwLock::new(HashMap::new()),
             profile_tasks: RwLock::new(HashMap::new()),
             profile_config: config.profile,
@@ -1207,68 +1173,9 @@ impl ExportRouter {
         &self.clean_cache
     }
 
-    /// Pre-warm the base manifest cache for a given S3 prefix.
-    ///
-    /// Lists all `bases/*` manifests under `{s3_prefix}/manifests/` and loads
-    /// them into memory. Call after router construction (e.g. after
-    /// `discover_exports`) so the first fork from each base avoids an S3
-    /// round-trip.
-    pub async fn prewarm_base_caches(&self, s3_prefix: &str) {
-        use futures::stream::{self, StreamExt};
-
-        let cs = ContentStore::new(Arc::clone(&self.object_store), s3_prefix).with_cond_delete(self.cond_delete.clone())
-            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-
-        let manifests = match cs.list_all_manifests().await {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("prewarm: failed to list manifests: {}", e);
-                return;
-            }
-        };
-
-        let bases: Vec<_> = manifests
-            .into_iter()
-            .filter(|name| name.starts_with("bases/"))
-            .collect();
-        if bases.is_empty() {
-            debug!("prewarm: no base manifests found under {}", s3_prefix);
-            return;
-        }
-
-        info!(
-            count = bases.len(),
-            s3_prefix = %s3_prefix,
-            "pre-warming base manifest caches"
-        );
-
-        // Fetch all base manifests concurrently.
-        let cs = Arc::new(cs);
-        stream::iter(bases)
-            .for_each_concurrent(8, |manifest_name| {
-                let cs = Arc::clone(&cs);
-                async move {
-                    let cache_key = base_manifest_cache_key(s3_prefix, &manifest_name);
-                    if self.manifest_cache.get(&cache_key).is_none() {
-                        match cs.get_manifest_object(&manifest_name).await {
-                            Ok(Some(fetched)) => {
-                                self.manifest_cache.insert(cache_key, fetched);
-                            }
-                            Ok(None) => debug!(manifest = %manifest_name, "prewarm: manifest not found"),
-                            Err(e) => warn!(
-                                manifest = %manifest_name,
-                                "prewarm: failed to fetch manifest: {}", e
-                            ),
-                        }
-                    }
-                }
-            })
-            .await;
-
-        info!(
-            manifest_cache_bytes = self.manifest_cache.usage(),
-            "base manifest cache pre-warm complete"
-        );
+    /// The node's base manifest and boot-set cache (`glidefs_base_cache_*`).
+    pub fn base_cache(&self) -> &crate::block::base_cache::BaseCache {
+        &self.base_cache
     }
 
     /// Get the shared scrubber metrics (for scrubber + prometheus).
@@ -2061,11 +1968,6 @@ impl ExportRouter {
         Ok(LocalExports { configs, map_unreadable, load_failed })
     }
 
-    /// Forks that retried once after a stale cached source (`glidefs_fork_stale_cache_retries_total`).
-    pub fn fork_stale_cache_retries(&self) -> u64 {
-        self.fork_stale_cache_retries.load(Ordering::Relaxed)
-    }
-
     /// Forks whose rollback left a child manifest it could not remove or read (`glidefs_fork_rollback_failures_total`).
     pub fn fork_rollback_failures(&self) -> u64 {
         self.fork_rollback_failures.load(Ordering::Relaxed)
@@ -2157,12 +2059,6 @@ impl ExportRouter {
         Ok(Some(StoreObject::new(Arc::new(vm), Some(read.etag))))
     }
 
-    /// The manifest cached at `key`, with no check against the store: a fork's recheck after its child is PUT (`fork_source_verdict`)
-    /// is the check, and `create_export` retries once on a stale entry.
-    fn cached_manifest(&self, key: &str) -> Option<StoreObject<Arc<VolumeManifest>>> {
-        self.manifest_cache.get(key).map(|e| e.value().clone())
-    }
-
     /// Create a new export.
     ///
     /// If `readonly` is true, the export will reject writes. Used during live migration to
@@ -2196,17 +2092,7 @@ impl ExportRouter {
         attempt: Option<&UnsavedAttempt>,
     ) -> Result<(), RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
-        // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
-        // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
-        // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
-        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp).await {
-            Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
-                self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
-                warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
-                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp).await
-            }
-            r => r,
-        }
+        self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp).await
     }
 
     async fn create_export_once(
@@ -2306,7 +2192,6 @@ impl ExportRouter {
 
         let t_create_inner = Instant::now();
         let mut t_manifest_fetch_ms: u128 = 0;
-        let mut manifest_cache_hit: Option<bool> = None;
         let mut t_cache_init_ms: u128 = 0;
 
         let (cache, volume_manifest) = if let Some(manifest_name) = manifest_name {
@@ -2316,66 +2201,27 @@ impl ExportRouter {
             let t_manifest = Instant::now();
             // Every arm yields a `StoreObject`: what the store returned (or acknowledged, for a cached entry), never a manifest this node
             // holds alone. `fork_manifest` is the fork's only intake of it.
-            // A cached entry is served only while the store's object still has the ETag it was fetched at (one HEAD,
-            // `manifest_publish::cache_verdict`): a re-bless replaces a base, and a purge and recreate of a name restarts its snapshot
-            // sequences, so neither key names one object for ever.
+            // A base's manifest is read through the node's `BaseCache`: one GET conditional on the cached ETag (304: the cached bytes, 200: the new
+            // ones), so the source read here is the store's answer at this moment. A snapshot, a tag and a volume are never cached.
             if manifest_name != name.as_str() {
                 self.settle_owed_child(&content_store, &name).await?;
             }
-            let mut source_cache_key: Option<String> = None;
             let mut source_is_tag = false;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
-                let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
-                source_cache_key = Some(snap_key.clone());
-                if let Some(obj) = self.cached_manifest(&snap_key) {
-                    debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
-                    manifest_cache_hit = Some(true);
-                    obj
-                } else {
-                    manifest_cache_hit = Some(false);
-                    let fetched = match content_store.get_snapshot_object(manifest_name, seq).await {
-                        Ok(Some(fetched)) => fetched,
-                        Ok(None) => {
-                            return Err(RouterError::Manifest(format!(
-                                "snapshot '{}' seq={} not found",
-                                manifest_name, seq
-                            )));
-                        }
-                        Err(e) => {
-                            return Err(RouterError::Manifest(format!(
-                                "snapshot '{}' seq={} fetch error: {}",
-                                manifest_name, seq, e
-                            )));
-                        }
-                    };
-                    let obj = fetched.clone();
-                    self.manifest_cache.insert(snap_key, fetched);
-                    obj
+                match content_store.get_snapshot_object(manifest_name, seq).await {
+                    Ok(Some(fetched)) => fetched,
+                    Ok(None) => {
+                        return Err(RouterError::Manifest(format!("snapshot '{}' seq={} not found", manifest_name, seq)));
+                    }
+                    Err(e) => {
+                        return Err(RouterError::Manifest(format!("snapshot '{}' seq={} fetch error: {}", manifest_name, seq, e)));
+                    }
                 }
             } else if is_base {
-                let cache_key = base_manifest_cache_key(&s3_prefix, manifest_name);
-                source_cache_key = Some(cache_key.clone());
-                if let Some(obj) = self.cached_manifest(&cache_key) {
-                    debug!(manifest = %manifest_name, "base manifest cache hit");
-                    manifest_cache_hit = Some(true);
-                    obj
-                } else {
-                    manifest_cache_hit = Some(false);
-                    let fetched = match content_store.get_manifest_object(manifest_name).await {
-                        Ok(Some(fetched)) => fetched,
-                        Ok(None) => {
-                            return Err(RouterError::ManifestMissing(manifest_name.to_string()));
-                        }
-                        Err(e) => {
-                            return Err(RouterError::Manifest(format!(
-                                "manifest '{}' fetch error: {}",
-                                manifest_name, e
-                            )));
-                        }
-                    };
-                    let obj = fetched.clone();
-                    self.manifest_cache.insert(cache_key, fetched);
-                    obj
+                match self.base_cache.manifest(&content_store, manifest_name).await {
+                    Ok(Some(fetched)) => fetched,
+                    Ok(None) => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
+                    Err(e) => return Err(RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e))),
                 }
             } else {
                 // A volume's own manifest is its head's (DESIGN-v5.1 s2): always read fresh, never cached. A name with no head is a tag,
@@ -2492,8 +2338,6 @@ impl ExportRouter {
                         Ok(head) => head,
                         Err(e) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
                     };
-                    let cached = manifest_cache_hit == Some(true);
-                    // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
                     // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
                     // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
                     let refused = if snapshot_sequence.is_some() {
@@ -2503,12 +2347,8 @@ impl ExportRouter {
                     } else {
                         fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
                     };
-                    if refused || (cached && !cached_source_serves(source_version.as_deref(), &recheck)) {
-                        // Evict the stale entry so the retry reads the store.
-                        if let (true, Some(key)) = (cached, &source_cache_key) {
-                            self.manifest_cache.remove(key);
-                        }
-                        let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string(), cached };
+                    if refused {
+                        let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string() };
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, changed).await);
                     }
                     if let Err(e) = handle.live().await {
@@ -2685,6 +2525,7 @@ impl ExportRouter {
             let cmc = Arc::clone(&pack_index_cache);
             let vm = Arc::clone(&volume_manifest);
             let cs = Arc::clone(&content_store);
+            let base_cache = Arc::clone(&self.base_cache);
             let clean_cache_clone = Arc::clone(&clean_cache);
             let metrics_clone = Arc::clone(&metrics);
             let prefetch_len = volume_manifest.read().prefetch_len;
@@ -2704,7 +2545,7 @@ impl ExportRouter {
                 // including EROFS once its exact blocks are captured at bless. Fall
                 // back to the contiguous `[0, prefetch_len)` range warm for EROFS
                 // bases that carry only the reorder hint (no captured block list).
-                let boot_set = match cs.get_boot_set(&boot_set_name).await {
+                let boot_set = match base_cache.boot_set(&cs, &boot_set_name).await {
                     Ok(d) => d,
                     Err(e) => {
                         warn!("failed to fetch boot set: {e}");
@@ -2712,7 +2553,7 @@ impl ExportRouter {
                     }
                 };
                 if let Some(data) = boot_set {
-                    match crate::block::manifest::deserialize_block_list(&data) {
+                    match crate::block::manifest::deserialize_block_list(data.as_slice()) {
                         Ok(blocks) => {
                             info!(blocks = blocks.len(), "warming precise boot block set (coalesced)");
                             cache_clone
@@ -2887,7 +2728,6 @@ impl ExportRouter {
             fork = manifest_name.is_some(),
             total_ms = t_create_inner.elapsed().as_millis() as u64,
             manifest_fetch_ms,
-            manifest_cache_hit = ?manifest_cache_hit,
             cache_init_ms,
             "create_export timing"
         );
@@ -3057,20 +2897,6 @@ impl ExportRouter {
             "Snapshot of '{}' complete: seq={}, blocks_claimed={}, packs_uploaded={}",
             name, result.sequence, result.stats.blocks_claimed, result.stats.packs_uploaded,
         );
-
-        // Pre-populate the snapshot cache: the next fork from
-        // (this export, this sequence) — almost certain to follow in box-
-        // manager's ensure_derived_snapshot flow — skips the S3 GET entirely.
-        // Cache-miss path only deserializes once; this is the only place
-        // where the daemon that *wrote* the snapshot also has the bytes
-        // already in memory, so cache hand-off is essentially free.
-        // The cache is seeded only with the manifest the store acknowledged (`PutAcked`), never with bytes this node made.
-        if let Some(acked) = result.acked_manifest.take() {
-            let snap_key = snapshot_manifest_cache_key(content_store.base_path(), name, result.sequence);
-            if self.manifest_cache.get(&snap_key).is_none() {
-                self.manifest_cache.insert(snap_key, acked);
-            }
-        }
 
         // If a tag was provided, publish the manifest under that name too.
         // Uses manifest_bytes captured under the flush lock inside snapshot()
@@ -3340,29 +3166,12 @@ impl ExportRouter {
     /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
     async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
-        use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
-        let entry = ImageEntry {
-            name: name.to_string(),
-            pool: pool.to_string(),
-            manifest: manifest.to_string(),
-        };
-        // The entry never changes kind and a base entry is never replaced (`promote_plan::index_plan`): a base promoted or blessed under a name a tag's
-        // entry holds is refused, not written over it.
-        let kind_of = |m: &str| if m.starts_with("bases/") { Kind::Base } else { Kind::Tag };
-        let existing = self.load_image_entry(name).await?;
-        let (ek, same) = match &existing {
-            None => (None, false),
-            Some(e) => (Some(kind_of(&e.manifest)), e.pool == pool && e.manifest == manifest),
-        };
-        let saved = match index_plan(kind_of(manifest), same, ek) {
-            IxPlan::Same => Ok(()),
-            IxPlan::Refuse => Err(RouterError::BaseConflict(name.to_string())),
-            IxPlan::Create => {
-                let json = serde_json::to_vec(&entry)?;
-                crate::block::content_store::put_json_create(self.object_store.as_ref(), &self.index_image_path(name), json).await.map_err(RouterError::from)
-            }
-            IxPlan::Replace => self.save_image_entry(&entry).await,
-        };
+        let entry = ImageEntry { name: name.to_string(), pool: pool.to_string(), manifest: manifest.to_string() };
+        let saved = crate::block::registry::index_image_entry(&self.object_store, &self.db_path, &entry).await.map_err(|e| match e {
+            crate::block::registry::IndexError::Refused(n) => RouterError::BaseConflict(n),
+            crate::block::registry::IndexError::Store(e) => RouterError::from(e),
+            crate::block::registry::IndexError::Codec(e) => RouterError::from(e),
+        });
         let saved = saved.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"));
         if cfg!(feature = "mut_oci9_today") {
             // Today (`router.rs:2640`): the failure is only logged and the base is published.
@@ -6209,7 +6018,7 @@ impl ExportRouter {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -6458,7 +6267,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 2,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -6550,7 +6359,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -8010,8 +7819,8 @@ mod tests {
 
         // The types are the proof that a fork reads only the store (`tests/store_object.rs`, compile-fail); these name where it is used.
         assert!(
-            src.contains("manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,"),
-            "the manifest cache holds only what the store returned or acknowledged"
+            src.contains("base_cache: Arc<crate::block::base_cache::BaseCache>,") && !src.contains("manifest_cache"),
+            "the only manifest cache is the revalidated base cache"
         );
         assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
         let create = body(src, "async fn create_export_once(");
@@ -9656,7 +9465,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -9696,7 +9505,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -9747,7 +9556,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -9780,7 +9589,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -9897,7 +9706,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -10256,7 +10065,7 @@ mod tests {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             };
             async move { ExportRouter::new(cfg).await.expect("router") }
@@ -10394,7 +10203,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         };
         let router = ExportRouter::new(cfg).await.unwrap();

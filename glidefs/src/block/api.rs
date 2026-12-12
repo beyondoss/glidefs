@@ -1665,9 +1665,14 @@ where
             }
             {
                 use std::fmt::Write;
-                let _ = writeln!(output, "# HELP glidefs_fork_stale_cache_retries_total Forks that found their cached source manifest stale at the recheck and retried against the store");
-                let _ = writeln!(output, "# TYPE glidefs_fork_stale_cache_retries_total counter");
-                let _ = writeln!(output, "glidefs_fork_stale_cache_retries_total {}", router.fork_stale_cache_retries());
+                let (hit_304, hit_200) = router.base_cache().hits();
+                let _ = writeln!(output, "# HELP glidefs_base_cache_bytes Bytes held by this node's base manifest and boot-set cache");
+                let _ = writeln!(output, "# TYPE glidefs_base_cache_bytes gauge");
+                let _ = writeln!(output, "glidefs_base_cache_bytes {}", router.base_cache().usage());
+                let _ = writeln!(output, "# HELP glidefs_base_cache_hits_total Revalidating reads of a base manifest or boot-set by the store's answer (304: served from the cache; 200: a body)");
+                let _ = writeln!(output, "# TYPE glidefs_base_cache_hits_total counter");
+                let _ = writeln!(output, "glidefs_base_cache_hits_total{{result=\"304\"}} {hit_304}");
+                let _ = writeln!(output, "glidefs_base_cache_hits_total{{result=\"200\"}} {hit_200}");
                 let _ = writeln!(output, "# HELP glidefs_unsaved_unwind_failures_total Failed steps of a failed create's unwind: its manifest may remain in the store until the purge of the name (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_unsaved_unwind_failures_total counter");
                 let _ = writeln!(output, "glidefs_unsaved_unwind_failures_total {}", router.unsaved_unwind_failures());
@@ -2124,7 +2129,7 @@ mod tests {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2897,7 +2902,7 @@ mod tests {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -3175,7 +3180,7 @@ mod tests {
                 ublk_max_devices: Some(UBLK_CAP),
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -3224,7 +3229,7 @@ mod tests {
                 ublk_max_devices: Some(UBLK_CAP),
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -4082,7 +4087,7 @@ mod tests {
                         ublk_max_devices: None,
                         nbd_dead_conn_timeout: 0,
                         max_exports: 10_000,
-                        manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                        base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                         profile: None,
                     })
                     .await
@@ -4264,6 +4269,8 @@ mod tests {
         rendezvous: std::sync::Mutex<Option<(&'static str, &'static str, Arc<tokio::sync::Barrier>)>>,
         /// Milliseconds every GET, HEAD and PUT waits before it is served: a stand-in for an S3 round trip.
         latency_ms: std::sync::atomic::AtomicU64,
+        /// Body bytes of every GET that returned a body (a 304 returns none).
+        get_bytes: std::sync::atomic::AtomicU64,
     }
 
     impl std::fmt::Display for CountingStore {
@@ -4284,6 +4291,7 @@ mod tests {
         }
         /// Forget what was counted so far (the next phase starts at zero).
         fn reset(&self) {
+            self.get_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
             self.seen.lock().unwrap().clear();
         }
         /// Count of `verb` requests whose key contains `needle`.
@@ -4341,7 +4349,12 @@ mod tests {
                 }
             }
             self.rtt().await;
-            self.inner.get_opts(location, options).await
+            let head = options.head;
+            let got = self.inner.get_opts(location, options).await;
+            if let (Ok(r), false) = (&got, head) {
+                self.get_bytes.fetch_add(r.range.end - r.range.start, std::sync::atomic::Ordering::Relaxed);
+            }
+            got
         }
         async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
             self.note("DELETE", location);
@@ -4403,10 +4416,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
-        // snapshot's manifest after the child head is created: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
+        // Pin: a fork PUT is 4 GETs (the name's `export.json`, the source's index entry, the snapshot's manifest (uncached since DESIGN-v5.2 T5), the
+        // boot-set), 1 HEAD (the recheck of the snapshot's manifest after the child head is created), 3 PUTs (the child
         // head `Creating`, the child head `Live`, the definition), 0 LISTs. v5.1 s6: one more PUT than the manifest-object fork it replaces (see the PR).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 3, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -4553,44 +4566,103 @@ mod tests {
         assert_eq!(after, before, "a failed tokened fork left objects in the store");
     }
 
-    /// A fork copies a cached source with no HEAD of its own. When the store's object moved since it was cached, the recheck after the child
-    /// is PUT rolls the child back, the stale entry is evicted, and one retry forks the source the store holds now.
+    /// DESIGN-v5.2 T5.6, the measurement: `BENCH_N` (default 30) forks from one blessed base against a store that holds every GET, HEAD and PUT
+    /// for `BENCH_RTT_MS` (default 10): per-fork latency p50/p95 and S3 GET body bytes per fork, cold node then warm. The same test runs on the
+    /// tree before the change (the `before` run) and after it. Asserts what the cache is for: a warm fork reads no body of the base's manifest
+    /// or boot-set (two 304s), a changed base is read in full, and the forks all succeed.
     #[tokio::test]
-    async fn a_fork_of_a_stale_cached_source_retries_once_against_the_store() {
+    async fn base_fork_bytes_and_latency_n30() {
         let temp = TempDir::new().unwrap();
         let store = Arc::new(CountingStore::default());
         let router = create_test_router_with_store(&temp, store.clone()).await;
-        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request(&router, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
-        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        let id = body["snapshot_id"].as_str().unwrap().to_string();
-        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
-        // The snapshot's manifest is in the cache (its PUT put it there). Rewrite the object: same bytes, a new ETag.
-        let key = store.seen.lock().unwrap().iter().rev().find(|(v, k)| *v == "PUT" && k.contains("/snapshots/base/")).map(|(_, k)| k.clone()).expect("the snapshot PUT");
-        let path = object_store::path::Path::from(key.as_str());
+        let resp = request(&router, Method::POST, "/api/exports/golden/snapshot", None).await;
+        let seq = body_json(resp).await["sequence"].as_u64().unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/golden/promote-base", Some(&format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        // The base's boot-set: 50 000 device blocks.
+        let boot_key = {
+            let k = store.seen.lock().unwrap().iter().rev().find(|(v, k)| *v == "PUT" && k.ends_with("manifests/bases/ubuntu")).map(|(_, k)| k.clone()).expect("the base PUT");
+            format!("{k}.boot-set")
+        };
+        let blocks: Vec<u64> = (0..50_000u64).map(|i| i * 3).collect();
+        let boot = crate::block::manifest::serialize_block_list(&blocks);
+        use object_store::ObjectStore as _;
+        store.inner.put(&object_store::path::Path::from(boot_key.as_str()), boot.clone().into()).await.unwrap();
+
+        let n: usize = std::env::var("BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        let rtt: u64 = std::env::var("BENCH_RTT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        store.latency_ms.store(rtt, std::sync::atomic::Ordering::Relaxed);
+        let mut ms = Vec::new();
+        let mut bytes = Vec::new();
+        for i in 0..n {
+            store.reset();
+            let t = std::time::Instant::now();
+            let resp = request(&router, Method::PUT, &format!("/api/exports/bf{i}"), Some(r#"{"size_gb": 0.01, "from": "image:ubuntu"}"#)).await;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(resp.status(), StatusCode::CREATED, "{}", store.table());
+            // The boot prefetch runs after the PUT returns: let its reads finish before the bytes are read.
+            for _ in 0..200 {
+                if store.count("GET", ".boot-set") > 0 { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(rtt * 3 + 20)).await;
+            bytes.push(store.get_bytes.load(std::sync::atomic::Ordering::Relaxed));
+            if i == 1 {
+                eprintln!("== warm base fork requests ==\n{}", store.table());
+            }
+        }
+        let cold = bytes[0];
+        let mut warm: Vec<u64> = bytes[1..].to_vec();
+        warm.sort();
+        let mut sorted = ms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let (p50, p95) = (sorted[sorted.len() / 2], sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)]);
+        let (h304, h200) = router.base_cache().hits();
+        eprintln!(
+            "BENCH base fork n={n} rtt={rtt}ms: create p50 {p50:.1} ms p95 {p95:.1} ms; GET body bytes per fork: cold {cold}, warm p50 {} max {} (boot-set {} B); cache 304={h304} 200={h200}",
+            warm[warm.len() / 2], warm[warm.len() - 1], boot.len()
+        );
+        assert!(h304 as usize >= 2 * (n - 1), "every warm fork revalidated its manifest and boot-set with a 304: {h304} of {}", 2 * (n - 1));
+        assert!(warm[warm.len() - 1] < (boot.len() / 4) as u64, "a warm fork reads neither the manifest nor the boot-set body: {warm:?}");
+        assert!(cold >= boot.len() as u64, "a cold node reads the boot-set once");
+    }
+
+    /// A base whose object changed under a warm node is read in full by the next fork (the store answers 200, `cache_kernel::serve` replaces the
+    /// entry): no stale manifest is ever served. Red under `mut_cache_serves_without_revalidation` and `mut_cache_keeps_on_200`.
+    #[tokio::test]
+    async fn a_changed_base_is_refetched_on_a_warm_node() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/golden/snapshot", None).await;
+        let seq = body_json(resp).await["sequence"].as_u64().unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/golden/promote-base", Some(&format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let base_key = store.seen.lock().unwrap().iter().rev().find(|(v, k)| *v == "PUT" && k.ends_with("manifests/bases/ubuntu")).map(|(_, k)| k.clone()).expect("the base PUT");
+        let path = object_store::path::Path::from(base_key.as_str());
+        let from = r#"{"size_gb": 0.01, "from": "image:ubuntu"}"#;
+        for name in ["w0", "w1"] {
+            let resp = request(&router, Method::PUT, &format!("/api/exports/{name}"), Some(from)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+        assert_eq!(router.base_cache().hits().0, 1, "the second fork was a 304");
+        // The object moves: same bytes under a new ETag (what a Retired rewrite, or any change, looks like to the cache).
         use object_store::ObjectStore as _;
         let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
         store.inner.put(&path, bytes.into()).await.unwrap();
-
         store.reset();
-        assert_eq!(router.fork_stale_cache_retries(), 0);
-        let resp = request(&router, Method::PUT, "/api/exports/stale1", Some(&from)).await;
-        assert_eq!(resp.status(), StatusCode::CREATED, "the fork survives a stale cache entry");
-        assert_eq!(router.fork_stale_cache_retries(), 1, "the retry is counted");
-        // Attempt 1 (cached): PUT child, HEAD recheck (moved), DELETE child. Attempt 2 (store): GET source, PUT child, HEAD recheck, PUT definition.
-        assert_eq!(store.count("HEAD", "/snapshots/base/"), 2, "{}", store.table());
-        assert_eq!(store.count("DELETE", &format!("/{}", crate::head::key_of("stale1"))), 1, "the first child is rolled back:\n{}", store.table());
-        assert_eq!(store.count("GET", "/snapshots/base/"), 1, "the retry reads the store:\n{}", store.table());
-        assert_eq!(store.count("PUT", "/stale1/export.json"), 1, "{}", store.table());
-
-        // Cached again by the retry: the next fork is the plain path.
-        store.reset();
-        let resp = request(&router, Method::PUT, "/api/exports/stale2", Some(&from)).await;
+        let (h304, _) = router.base_cache().hits();
+        let resp = request(&router, Method::PUT, "/api/exports/w2", Some(from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        assert_eq!(store.count("HEAD", "/snapshots/base/"), 1, "{}", store.table());
-        assert_eq!(store.count("DELETE", "/h/"), 0, "{}", store.table());
-        assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
+        assert_eq!(router.base_cache().hits().0, h304, "the moved base was not a 304:\n{}", store.table());
+        assert!(store.get_bytes.load(std::sync::atomic::Ordering::Relaxed) > 0, "the new object was read in full:\n{}", store.table());
+        let resp = request(&router, Method::PUT, "/api/exports/w3", Some(from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(router.base_cache().hits().0, h304 + 1, "the entry was replaced: the next fork is a 304 again");
     }
 
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
