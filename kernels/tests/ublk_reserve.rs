@@ -5,7 +5,7 @@
 //! register. A plain exhaustive search (this repo has no Stateright). Every transition is a call to the production kernel; the model owns only the
 //! scheduling and the reservation tokens, never a decision.
 
-use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, wait_step, WaitStep, WAIT_DEADLINE_MS};
+use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, late_return, late_step, deadline_step, Deadline, Late, wait_step, WaitStep, WAIT_DEADLINE_MS};
 use std::collections::HashSet;
 
 const NEED: u64 = 1;
@@ -68,6 +68,35 @@ fn ur6_a_wait_is_bounded() {
     assert_eq!(wait_step(3, WAIT_DEADLINE_MS - 1, WAIT_DEADLINE_MS), WaitStep::Wait);
     assert_eq!(wait_step(1, WAIT_DEADLINE_MS, WAIT_DEADLINE_MS), WaitStep::GiveUp);
     assert_eq!(wait_step(1, WAIT_DEADLINE_MS * 9, WAIT_DEADLINE_MS), WaitStep::GiveUp);
+}
+
+/// `mut_wait_ignores_deadline`: a register or a device-map write is given the time left, and none from the deadline on.
+#[test]
+fn ur7_a_register_and_a_flush_are_bounded() {
+    let d = WAIT_DEADLINE_MS;
+    assert_eq!(deadline_step(0, d), Deadline::Within(d));
+    assert_eq!(deadline_step(d - 1, d), Deadline::Within(1));
+    assert_eq!(deadline_step(d, d), Deadline::Expired);
+    assert_eq!(deadline_step(d * 9, d), Deadline::Expired);
+    for e in [0, 1, 59_999, 60_000, 1 << 40] {
+        assert_eq!(deadline_step(e, d) != Deadline::Expired, wait_step(1, e, d) == WaitStep::Wait, "agrees with wait_step at {e}");
+    }
+}
+
+/// `mut_release_before_late_register_returns`: an abandoned register holds its name until it returns; then a device is torn down (never published) and the
+/// name released.
+#[test]
+fn ur8_a_late_register_never_publishes_and_holds_its_name() {
+    assert_eq!(late_step(false, false, false), Late::Hold, "abandoned and still running: the name stays reserved");
+    assert_eq!(late_step(true, true, false), Late::TearDownRelease);
+    assert_eq!(late_step(true, false, false), Late::Release);
+    assert_eq!(late_step(true, true, true), Late::Deliver);
+    assert_eq!(late_step(false, false, true), Late::Hold);
+    assert_eq!(late_return(true), Late::TearDownRelease);
+    assert_eq!(late_return(false), Late::Release);
+    for (r, b, w) in [(false, false, false), (false, true, false), (true, true, false), (true, false, false), (true, true, true)] {
+        assert_ne!(late_step(r, b, w) == Late::Deliver, !w, "never delivered to a caller that gave up");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

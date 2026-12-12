@@ -439,6 +439,10 @@ mut_delete_ignores_pending = []
 mut_publish_under_other_reservation = []
 mut_recover_ignores_reservation = []
 mut_wait_never_gives_up = []
+# ublk_reserve_kernel: a register or a device-map write waits for ever (no deadline): `ublk_reserve.rs` ur7.
+mut_wait_ignores_deadline = []
+# ublk_reserve_kernel: the name of a register its caller gave up on is released while the register still runs: `ublk_reserve.rs` ur8.
+mut_release_before_late_register_returns = []
 # ublk_reserve_kernel::reserve: a taken name is granted again (mut_reserve_grants_a_taken_name) / a grant overruns the pool (mut_reserve_overcommits): Verus red on `reserve`, `ublk_reserve.rs` ur1.
 mut_reserve_grants_a_taken_name = []
 mut_reserve_overcommits = []
