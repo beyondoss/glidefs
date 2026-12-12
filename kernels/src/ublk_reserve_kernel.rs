@@ -13,16 +13,22 @@
 //! Theorems (the rows' whole text, no bound on the counters):
 //! * [`thm_a_name_is_reserved_only_when_absent_and_its_slots_fit`]: `reserve` is `Granted` only for an `Absent` entry with `held + need <= capacity`; a taken
 //!   name is `Taken` whatever the room (one device per name), a full pool is `Full`; liveness: an absent name that fits is granted.
-//! * [`thm_a_device_is_published_only_under_its_own_reservation`]: `settle` is `Publish` only for a successful register under a `Pending` entry, and
-//!   `TearDown` for a successful register under any other entry (no reservation, no device); liveness: a successful register under `Pending` publishes.
+//! * [`thm_a_device_is_published_only_under_its_own_reservation`]: every reservation carries a token minted at reserve (`own` is "the `Pending` entry holds
+//!   this register's token"). `settle` is `Publish` only for a successful register under a `Pending` entry with its own token, and `TearDown` for a
+//!   successful register under any other entry (none, a device, or another add's reservation); liveness: a successful register under its own `Pending` publishes.
 //! * [`thm_a_failed_register_releases_its_reservation`]: a failed register under `Pending` is `Release`, its slots leave the held count (`held_after`),
 //!   and the entry is `Absent` again; a failed register under any other entry changes nothing (it never frees another device's slots).
+//! * [`thm_no_name_stays_pending`]: settling a register's own reservation (either outcome) leaves the entry non-`Pending`; `recover_may_insert` is true exactly
+//!   for an `Absent` name (a recovery never lands on a reservation); `swap_may_run` is true exactly with no reservation pending. Liveness: an absent name accepts
+//!   a recovery, and a server with nothing pending may be swapped.
 //! * [`thm_held_slots_never_exceed_capacity`]: from `held <= capacity`, a grant, a publish and a release each leave `held <= capacity`.
 //! * [`thm_a_delete_never_passes_a_pending_name`]: `delete_action` is `Wait` exactly for `Pending`, `Take` exactly for `Live`; liveness: `settle` always
 //!   leaves the entry non-`Pending`, so the wait ends.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and `tests/ublk_reserve.rs` fail):
-//! `mut_register_under_no_reservation` (a successful register is published whatever the entry), `mut_failed_register_keeps_slots` (a failed register
+//! `mut_register_under_no_reservation` (a successful register is published whatever the entry), `mut_publish_under_other_reservation` (another add's
+//! reservation counts as the register's own), `mut_recover_ignores_reservation` (a recovery inserts over a reservation), `mut_swap_ignores_pending` (the
+//! server is swapped under a running register), `mut_failed_register_keeps_slots` (a failed register
 //! keeps its reservation), `mut_delete_ignores_pending` (a delete finding `Pending` reports nothing to do, so the device is published after it).
 
 use vstd::prelude::*;
@@ -85,53 +91,69 @@ pub enum Settle {
     Nothing,
 }
 
-pub open spec fn settle_spec(entry: Entry, registered: bool) -> Settle {
+/// `own`: the `Pending` entry carries the token this register's reservation minted (it is this register's own, not another add's reservation of the name).
+pub open spec fn settle_spec(entry: Entry, own: bool, registered: bool) -> Settle {
+    let mine = entry == Entry::Pending && own;
     if registered {
-        if entry == Entry::Pending { Settle::Publish } else { Settle::TearDown }
+        if mine { Settle::Publish } else { Settle::TearDown }
     } else {
-        if entry == Entry::Pending { Settle::Release } else { Settle::Nothing }
+        if mine { Settle::Release } else { Settle::Nothing }
     }
 }
 
-/// `entry`: what the table holds for the name at commit; `registered`: the kernel device is up.
-#[cfg(not(any(feature = "mut_register_under_no_reservation", feature = "mut_failed_register_keeps_slots")))]
-pub fn settle(entry: Entry, registered: bool) -> (r: Settle)
+/// `entry`: what the table holds for the name at commit; `own`: that entry is `Pending` under this register's own token; `registered`: the kernel device is up.
+#[cfg(not(any(feature = "mut_register_under_no_reservation", feature = "mut_failed_register_keeps_slots", feature = "mut_publish_under_other_reservation")))]
+pub fn settle(entry: Entry, own: bool, registered: bool) -> (r: Settle)
     ensures
-        r == settle_spec(entry, registered),
+        r == settle_spec(entry, own, registered),
 {
-    let pending = match entry { Entry::Pending => true, _ => false };
+    let mine = match entry { Entry::Pending => own, _ => false };
     if registered {
-        if pending { Settle::Publish } else { Settle::TearDown }
+        if mine { Settle::Publish } else { Settle::TearDown }
     } else {
-        if pending { Settle::Release } else { Settle::Nothing }
+        if mine { Settle::Release } else { Settle::Nothing }
     }
 }
 
 /// Mutation: a built device is published whatever the entry.
 #[cfg(feature = "mut_register_under_no_reservation")]
-pub fn settle(entry: Entry, registered: bool) -> (r: Settle)
+pub fn settle(entry: Entry, own: bool, registered: bool) -> (r: Settle)
     ensures
-        r == settle_spec(entry, registered),
+        r == settle_spec(entry, own, registered),
 {
-    let pending = match entry { Entry::Pending => true, _ => false };
+    let mine = match entry { Entry::Pending => own, _ => false };
     if registered {
         Settle::Publish
     } else {
-        if pending { Settle::Release } else { Settle::Nothing }
+        if mine { Settle::Release } else { Settle::Nothing }
     }
 }
 
 /// Mutation: a failed register leaves its reservation in place.
 #[cfg(all(feature = "mut_failed_register_keeps_slots", not(feature = "mut_register_under_no_reservation")))]
-pub fn settle(entry: Entry, registered: bool) -> (r: Settle)
+pub fn settle(entry: Entry, own: bool, registered: bool) -> (r: Settle)
     ensures
-        r == settle_spec(entry, registered),
+        r == settle_spec(entry, own, registered),
 {
-    let pending = match entry { Entry::Pending => true, _ => false };
+    let mine = match entry { Entry::Pending => own, _ => false };
     if registered {
-        if pending { Settle::Publish } else { Settle::TearDown }
+        if mine { Settle::Publish } else { Settle::TearDown }
     } else {
         Settle::Nothing
+    }
+}
+
+/// Mutation: any `Pending` entry counts as this register's own (a device is published, or a reservation released, under another add's reservation).
+#[cfg(all(feature = "mut_publish_under_other_reservation", not(feature = "mut_register_under_no_reservation"), not(feature = "mut_failed_register_keeps_slots")))]
+pub fn settle(entry: Entry, own: bool, registered: bool) -> (r: Settle)
+    ensures
+        r == settle_spec(entry, own, registered),
+{
+    let mine = match entry { Entry::Pending => true, _ => false };
+    if registered {
+        if mine { Settle::Publish } else { Settle::TearDown }
+    } else {
+        if mine { Settle::Release } else { Settle::Nothing }
     }
 }
 
@@ -195,6 +217,44 @@ pub fn delete_action(entry: Entry) -> (r: Delete)
     }
 }
 
+/// Whether a recovery (a restart's scan, a handoff successor's takeover) may insert a device it brought back for a name: only over an absent name. A name
+/// with a device is already served; a name with a reservation has a register running that will publish its own.
+#[cfg(not(feature = "mut_recover_ignores_reservation"))]
+pub fn recover_may_insert(entry: Entry) -> (r: bool)
+    ensures
+        r == (entry == Entry::Absent),
+{
+    match entry { Entry::Absent => true, _ => false }
+}
+
+/// Mutation: a recovery inserts over a reservation.
+#[cfg(feature = "mut_recover_ignores_reservation")]
+pub fn recover_may_insert(entry: Entry) -> (r: bool)
+    ensures
+        r == (entry == Entry::Absent),
+{
+    match entry { Entry::Live => false, _ => true }
+}
+
+/// Whether the router may swap the whole server out (handoff cutover, shutdown, revival): only when no register is running, since a register owns a share of
+/// the server's worker pool.
+#[cfg(not(feature = "mut_swap_ignores_pending"))]
+pub fn swap_may_run(pending: u64) -> (r: bool)
+    ensures
+        r == (pending == 0),
+{
+    pending == 0
+}
+
+/// Mutation: the server is swapped under running registers.
+#[cfg(feature = "mut_swap_ignores_pending")]
+pub fn swap_may_run(pending: u64) -> (r: bool)
+    ensures
+        r == (pending == 0),
+{
+    true
+}
+
 pub proof fn thm_a_name_is_reserved_only_when_absent_and_its_slots_fit(entry: Entry, held: u64, need: u64, capacity: u64)
     ensures
         reserve_spec(entry, held, need, capacity) == Reserve::Granted ==> entry == Entry::Absent && held + need <= capacity,
@@ -205,48 +265,68 @@ pub proof fn thm_a_name_is_reserved_only_when_absent_and_its_slots_fit(entry: En
 {
 }
 
-pub proof fn thm_a_device_is_published_only_under_its_own_reservation(entry: Entry, registered: bool)
+pub proof fn thm_a_device_is_published_only_under_its_own_reservation(entry: Entry, own: bool, registered: bool)
     ensures
-        settle_spec(entry, registered) == Settle::Publish ==> registered && entry == Entry::Pending,
-        registered && entry != Entry::Pending ==> settle_spec(entry, registered) == Settle::TearDown,
-        // Liveness partner: a built device under its reservation is published.
-        registered && entry == Entry::Pending ==> settle_spec(entry, registered) == Settle::Publish,
+        settle_spec(entry, own, registered) == Settle::Publish ==> registered && entry == Entry::Pending && own,
+        registered && !(entry == Entry::Pending && own) ==> settle_spec(entry, own, registered) == Settle::TearDown,
+        // Liveness partner: a built device under its own reservation is published, and the entry it leaves is not `Pending`.
+        registered && entry == Entry::Pending && own ==> settle_spec(entry, own, registered) == Settle::Publish,
+        registered && entry == Entry::Pending && own ==> entry_after(entry, settle_spec(entry, own, registered)) == Entry::Live,
 {
 }
 
-pub proof fn thm_a_failed_register_releases_its_reservation(entry: Entry, held: u64, need: u64)
+pub proof fn thm_a_failed_register_releases_its_reservation(entry: Entry, own: bool, held: u64, need: u64)
     requires
-        entry == Entry::Pending ==> need <= held,
+        entry == Entry::Pending && own ==> need <= held,
     ensures
-        entry == Entry::Pending ==> settle_spec(entry, false) == Settle::Release,
-        entry == Entry::Pending ==> entry_after(entry, settle_spec(entry, false)) == Entry::Absent,
-        entry == Entry::Pending ==> held_after(held, need, settle_spec(entry, false)) == held as int - need as int,
-        // A failed register that holds no reservation frees nothing.
-        entry != Entry::Pending ==> settle_spec(entry, false) == Settle::Nothing,
-        entry != Entry::Pending ==> held_after(held, need, settle_spec(entry, false)) == held as int,
-        entry != Entry::Pending ==> entry_after(entry, settle_spec(entry, false)) == entry,
+        entry == Entry::Pending && own ==> settle_spec(entry, own, false) == Settle::Release,
+        entry == Entry::Pending && own ==> entry_after(entry, settle_spec(entry, own, false)) == Entry::Absent,
+        entry == Entry::Pending && own ==> held_after(held, need, settle_spec(entry, own, false)) == held as int - need as int,
+        // A failed register that holds no reservation of its own frees nothing, and never another add's.
+        !(entry == Entry::Pending && own) ==> settle_spec(entry, own, false) == Settle::Nothing,
+        !(entry == Entry::Pending && own) ==> held_after(held, need, settle_spec(entry, own, false)) == held as int,
+        !(entry == Entry::Pending && own) ==> entry_after(entry, settle_spec(entry, own, false)) == entry,
 {
 }
 
-pub proof fn thm_held_slots_never_exceed_capacity(entry: Entry, held: u64, need: u64, capacity: u64, registered: bool)
+/// Nothing stays `Pending`: whatever the register returns, settling its own reservation ends it (ranking: the number of `Pending` entries falls by one),
+/// and a recovery or a swap only runs where no reservation is.
+pub proof fn thm_no_name_stays_pending(entry: Entry, own: bool, registered: bool, pending: u64)
+    ensures
+        entry == Entry::Pending && own ==> entry_after(entry, settle_spec(entry, own, registered)) != Entry::Pending,
+        recover_may_insert_spec(entry) ==> entry == Entry::Absent,
+        entry == Entry::Absent ==> recover_may_insert_spec(entry),
+        swap_may_run_spec(pending) <==> pending == 0,
+{
+}
+
+pub open spec fn recover_may_insert_spec(entry: Entry) -> bool {
+    entry == Entry::Absent
+}
+
+pub open spec fn swap_may_run_spec(pending: u64) -> bool {
+    pending == 0
+}
+
+pub proof fn thm_held_slots_never_exceed_capacity(entry: Entry, own: bool, held: u64, need: u64, capacity: u64, registered: bool)
     requires
         held <= capacity,
-        entry == Entry::Pending ==> need <= held,
+        entry == Entry::Pending && own ==> need <= held,
     ensures
         // A grant: the new held count fits.
         reserve_spec(entry, held, need, capacity) == Reserve::Granted ==> held as int + need as int <= capacity as int,
         // A settle never raises the count.
-        held_after(held, need, settle_spec(entry, registered)) <= capacity as int,
-        held_after(held, need, settle_spec(entry, registered)) >= 0,
+        held_after(held, need, settle_spec(entry, own, registered)) <= capacity as int,
+        held_after(held, need, settle_spec(entry, own, registered)) >= 0,
 {
 }
 
-pub proof fn thm_a_delete_never_passes_a_pending_name(entry: Entry, registered: bool)
+pub proof fn thm_a_delete_never_passes_a_pending_name(entry: Entry, own: bool, registered: bool)
     ensures
         delete_spec(entry) == Delete::Wait <==> entry == Entry::Pending,
         delete_spec(entry) == Delete::Take <==> entry == Entry::Live,
         // Liveness partner: whatever a settle does, a `Pending` entry does not stay `Pending`, so a waiting delete is released.
-        entry == Entry::Pending ==> entry_after(entry, settle_spec(entry, registered)) != Entry::Pending,
+        entry == Entry::Pending && own ==> entry_after(entry, settle_spec(entry, own, registered)) != Entry::Pending,
 {
 }
 

@@ -1,11 +1,11 @@
 //! `glidefs_kernels::ublk_reserve_kernel` as the server calls it; each test is red under the `mut_*` feature named in its doc
 //! (`cargo test -p glidefs-kernels --features mut_x --test ublk_reserve`).
 //!
-//! `ur5` explores every interleaving of two adds and a delete on one name, and every success or failure of each register. (The server is never
-//! replaced while a register runs: the router replaces it only once no reservation is pending, `UblkServer::is_idle`.) Every transition is a call to the production kernel: the model owns only the
-//! scheduling, never a decision.
+//! `ur7` explores every interleaving of two adds, a delete, one recovery and one swap of the server on one name, and every success or failure of each
+//! register. A plain exhaustive search (this repo has no Stateright). Every transition is a call to the production kernel; the model owns only the
+//! scheduling and the reservation tokens, never a decision.
 
-use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, reserve, settle};
+use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, swap_may_run};
 use std::collections::HashSet;
 
 const NEED: u64 = 1;
@@ -21,20 +21,24 @@ fn ur1_a_name_is_reserved_only_when_absent_and_it_fits() {
     assert_eq!(reserve(Entry::Absent, 4, 4, 8), Reserve::Granted);
 }
 
-/// `mut_register_under_no_reservation`: a built device is published only under its own `Pending` entry; under any other it is taken down.
+/// `mut_register_under_no_reservation`, `mut_publish_under_other_reservation`: a built device is published only under its own `Pending` entry; under any
+/// other (none, a device, another add's reservation) it is taken down.
 #[test]
-fn ur2_a_device_is_published_only_under_its_reservation() {
-    assert_eq!(settle(Entry::Pending, true), Settle::Publish);
-    assert_eq!(settle(Entry::Absent, true), Settle::TearDown);
-    assert_eq!(settle(Entry::Live, true), Settle::TearDown);
+fn ur2_a_device_is_published_only_under_its_own_reservation() {
+    assert_eq!(settle(Entry::Pending, true, true), Settle::Publish);
+    assert_eq!(settle(Entry::Absent, false, true), Settle::TearDown);
+    assert_eq!(settle(Entry::Live, false, true), Settle::TearDown);
+    assert_eq!(settle(Entry::Pending, false, true), Settle::TearDown, "another add's reservation");
 }
 
-/// `mut_failed_register_keeps_slots`: a failed register releases its reservation, and one that holds none releases nothing.
+/// `mut_failed_register_keeps_slots`, `mut_publish_under_other_reservation`: a failed register releases its own reservation, and one that holds none (or
+/// only sees another add's) releases nothing.
 #[test]
-fn ur3_a_failed_register_releases_its_reservation() {
-    assert_eq!(settle(Entry::Pending, false), Settle::Release);
-    assert_eq!(settle(Entry::Absent, false), Settle::Nothing);
-    assert_eq!(settle(Entry::Live, false), Settle::Nothing);
+fn ur3_a_failed_register_releases_only_its_own_reservation() {
+    assert_eq!(settle(Entry::Pending, true, false), Settle::Release);
+    assert_eq!(settle(Entry::Absent, false, false), Settle::Nothing);
+    assert_eq!(settle(Entry::Live, false, false), Settle::Nothing);
+    assert_eq!(settle(Entry::Pending, false, false), Settle::Nothing, "another add's reservation");
 }
 
 /// `mut_delete_ignores_pending`: a delete waits for a reservation, takes a live device, and has nothing to do for an absent name.
@@ -43,6 +47,22 @@ fn ur4_a_delete_waits_for_a_pending_name() {
     assert_eq!(delete_action(Entry::Pending), Delete::Wait);
     assert_eq!(delete_action(Entry::Live), Delete::Take);
     assert_eq!(delete_action(Entry::Absent), Delete::Nothing);
+}
+
+/// `mut_recover_ignores_reservation`: a recovery inserts only over an absent name.
+#[test]
+fn ur5_a_recovery_inserts_only_over_an_absent_name() {
+    assert!(recover_may_insert(Entry::Absent));
+    assert!(!recover_may_insert(Entry::Pending));
+    assert!(!recover_may_insert(Entry::Live));
+}
+
+/// `mut_swap_ignores_pending`: the server is swapped only with no reservation pending.
+#[test]
+fn ur6_the_server_is_swapped_only_when_idle() {
+    assert!(swap_may_run(0));
+    assert!(!swap_may_run(1));
+    assert!(!swap_may_run(7));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -57,16 +77,26 @@ enum Add {
     Done,
 }
 
+impl Add {
+    fn in_flight(self) -> bool {
+        matches!(self, Add::Registering | Add::Built | Add::Failed)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct S {
     /// 0 Absent, 1 Pending, 2 Live (the kernel's `Entry` has no `Hash`).
     entry: u8,
+    /// The token of the `Pending` entry: 1 or 2 for the add that minted it, 0 for none.
+    owner: u8,
     held: u64,
-    /// Kernel devices that exist for the name: built and not yet torn down.
+    /// Kernel devices that exist for the name and are served: built and not yet torn down, and not quiesced by a swap.
     devices: u8,
     adds: [Add; 2],
     /// The delete has returned.
     del_done: bool,
+    swapped: bool,
+    recovered: bool,
 }
 
 fn ent(e: u8) -> Entry {
@@ -76,11 +106,13 @@ fn ent(e: u8) -> Entry {
 fn next(s: &S) -> Vec<S> {
     let mut out = Vec::new();
     for i in 0..2 {
+        let me = (i + 1) as u8;
         let mut n = *s;
         match s.adds[i] {
             Add::Start => {
                 if reserve(ent(s.entry), s.held, NEED, CAPACITY) == Reserve::Granted {
                     n.entry = 1;
+                    n.owner = me;
                     n.held += NEED;
                     n.adds[i] = Add::Registering;
                 } else {
@@ -98,11 +130,16 @@ fn next(s: &S) -> Vec<S> {
             }
             Add::Built | Add::Failed => {
                 let registered = s.adds[i] == Add::Built;
-                match settle(ent(s.entry), registered) {
-                    Settle::Publish => n.entry = 2,
+                let own = s.entry == 1 && s.owner == me;
+                match settle(ent(s.entry), own, registered) {
+                    Settle::Publish => {
+                        n.entry = 2;
+                        n.owner = 0;
+                    }
                     Settle::TearDown => n.devices -= 1,
                     Settle::Release => {
                         n.entry = 0;
+                        n.owner = 0;
                         n.held -= NEED;
                     }
                     Settle::Nothing => {}
@@ -130,6 +167,29 @@ fn next(s: &S) -> Vec<S> {
             Delete::Wait => {} // blocked until the commit settles the entry
         }
     }
+    if !s.recovered {
+        // A recovery brings a QUIESCED device back for the name, but only over an absent one.
+        let mut n = *s;
+        n.recovered = true;
+        if recover_may_insert(ent(s.entry)) {
+            n.entry = 2;
+            n.held += NEED;
+            n.devices += 1;
+        }
+        out.push(n);
+    }
+    if !s.swapped {
+        // The server is replaced (handoff cutover, shutdown, revival), only with no reservation pending. A live device is quiesced with it.
+        let pending = u64::from(s.entry == 1);
+        if swap_may_run(pending) {
+            let mut n = *s;
+            n.swapped = true;
+            n.devices -= u8::from(s.entry == 2);
+            n.entry = 0;
+            n.held = 0;
+            out.push(n);
+        }
+    }
     out
 }
 
@@ -139,17 +199,21 @@ fn invariants(s: &S) {
     // Slots are held exactly while the name has a reservation or a device in the table.
     let want = if s.entry == 0 { 0 } else { NEED };
     assert_eq!(s.held, want, "held slots disagree with the table: {s:?}");
-    // A live entry has a device behind it.
+    // A live entry has a device behind it; a `Pending` one has an owner, and only a `Pending` one.
     if s.entry == 2 {
         assert!(s.devices >= 1, "a live entry without a device: {s:?}");
     }
+    assert_eq!(s.entry == 1, s.owner != 0, "a reservation without its token, or a token without a reservation: {s:?}");
 }
 
-/// `mut_register_under_no_reservation`, `mut_failed_register_keeps_slots`, `mut_delete_ignores_pending`: every interleaving of two adds and a delete on one
-/// name keeps one device per name, held slots equal to the table, and no stuck delete; a delete that returns without a device leaves no registering add behind it.
+/// `mut_register_under_no_reservation`, `mut_publish_under_other_reservation`, `mut_failed_register_keeps_slots`, `mut_delete_ignores_pending`,
+/// `mut_recover_ignores_reservation`, `mut_swap_ignores_pending`: every interleaving of two adds, a delete, a recovery and a swap on one name keeps one
+/// device per name and held slots equal to the table; a delete that returns finds no register running behind it (nothing it passed over); the server is
+/// never swapped under a running register; and every run ends with no add in flight, no reservation, and the delete returned (no name stuck `Pending`,
+/// no delete waiting for ever).
 #[test]
-fn ur5_every_interleaving_of_two_adds_and_a_delete_is_safe() {
-    let init = S { entry: 0, held: 0, devices: 0, adds: [Add::Start; 2], del_done: false };
+fn ur7_every_interleaving_is_safe_and_ends() {
+    let init = S { entry: 0, owner: 0, held: 0, devices: 0, adds: [Add::Start; 2], del_done: false, swapped: false, recovered: false };
     let mut seen: HashSet<S> = HashSet::new();
     let mut stack = vec![init];
     seen.insert(init);
@@ -159,24 +223,24 @@ fn ur5_every_interleaving_of_two_adds_and_a_delete_is_safe() {
         let succ = next(&s);
         if succ.is_empty() {
             terminals += 1;
-            assert!(s.adds.iter().all(|a| *a == Add::Done) && s.del_done, "stuck state (a delete waits for ever): {s:?}");
-            // Nothing is left half done: no reservation without a device, and no device the table does not name (unless the server was replaced).
+            assert!(s.adds.iter().all(|a| *a == Add::Done) && s.del_done, "stuck state (a delete waits for ever, or an add never settles): {s:?}");
             assert_ne!(s.entry, 1, "a reservation outlived its register: {s:?}");
             assert_eq!(s.devices, u8::from(s.entry == 2), "a device without an entry, or an entry without a device: {s:?}");
         }
-        // A delete that returned finds no register still running behind it (unless a later add reserved after).
         for n in succ {
-            // The delete's return must not leave an earlier-reserved register running: it saw `Nothing` only for an absent name.
             if n.del_done && !s.del_done {
                 assert!(
-                    !(n.entry == 0 && s.entry == 1),
-                    "a delete returned over a pending reservation: {s:?}"
+                    !s.adds.iter().any(|a| a.in_flight()),
+                    "a delete returned while an add's register was still running behind it: {s:?}"
                 );
+            }
+            if n.swapped && !s.swapped {
+                assert!(!s.adds.iter().any(|a| a.in_flight()), "the server was swapped under a running register: {s:?}");
             }
             if seen.insert(n) {
                 stack.push(n);
             }
         }
     }
-    assert!(terminals > 0 && seen.len() > 25, "the exploration saw {} states", seen.len());
+    assert!(terminals > 0 && seen.len() > 100, "the exploration saw {} states", seen.len());
 }

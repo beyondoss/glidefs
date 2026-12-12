@@ -340,10 +340,13 @@ mut_async_delete_counts_as_deleted = []
 mut_reissue_delete_on_retry = []
 # ublk_admit_kernel: an export may ask for any positive number of queues: `device_kernels.rs` ua7 and the API's 400 test.
 mut_queues_unbounded = []
-# ublk_reserve_kernel: a built device is published with no reservation / a failed register keeps its reservation / a delete passes a pending name: `ublk_reserve.rs` ur2..ur4.
+# ublk_reserve_kernel: a built device is published with no reservation (mut_register_under_no_reservation) / under another add's (mut_publish_under_other_reservation) / a failed register keeps its reservation / a delete passes a pending name / a recovery inserts over a reservation / the server is swapped under a register: `ublk_reserve.rs` ur2..ur6.
 mut_register_under_no_reservation = []
 mut_failed_register_keeps_slots = []
 mut_delete_ignores_pending = []
+mut_publish_under_other_reservation = []
+mut_recover_ignores_reservation = []
+mut_swap_ignores_pending = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 mut_legacy_retries_any_error = []

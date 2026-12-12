@@ -332,6 +332,8 @@ jobs:
         run: uname -r
       - name: zc_glidefs (${{ matrix.transport }})
         run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features ublk,test-utils --test zc_glidefs -- --nocapture
+      - name: ublk reserve/register/commit (router, ${{ matrix.transport }})
+        run: cargo test -p glidefs --features ublk,test-utils --lib ublk_reserve_
       - name: Kernel logs (on failure)
         if: failure()
         run: sudo dmesg --color=never | tail -200

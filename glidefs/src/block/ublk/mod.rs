@@ -117,16 +117,41 @@ pub struct UblkServer {
     /// many devices.
     /// Shared with the registers that run outside the server's lock (`Reservation`).
     pool: Arc<WorkerPool>,
-    /// Names whose register is running outside the lock, with the queue slots each reserved: the `Pending` entries of `ublk_reserve_kernel`.
-    pending: HashMap<String, u16>,
-    /// Woken at every commit: what a delete (or a server swap) waiting for a pending name waits on.
-    settled: Arc<tokio::sync::Notify>,
+    /// Names whose register is running outside the lock: the `Pending` entries of `ublk_reserve_kernel`.
+    pending: HashMap<String, Pend>,
+    /// The next reservation token.
+    next_token: u64,
+    /// Test seam: how registers fail, and the gate they wait at.
+    #[cfg(any(test, feature = "test-utils"))]
+    fault: Arc<RegisterFault>,
+}
+
+/// One reservation: the queue slots it holds and the token only its own register carries.
+struct Pend {
+    need: u16,
+    token: u64,
+}
+
+/// Test seam (`test-utils`): registers wait at `gate` for a permit, then fail (`mode` 1) or panic (`mode` 2) instead of touching the kernel.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct RegisterFault {
+    pub mode: std::sync::atomic::AtomicU8,
+    pub gate: tokio::sync::Semaphore,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Default for RegisterFault {
+    fn default() -> Self {
+        Self { mode: std::sync::atomic::AtomicU8::new(0), gate: tokio::sync::Semaphore::new(0) }
+    }
 }
 
 /// A granted reservation: everything the register needs, owned, so the register runs without the server's lock. Settle it with
 /// [`UblkServer::commit_device`] whatever the register returns.
 pub struct Reservation {
     name: String,
+    /// Minted at reserve: the commit publishes or releases only the `Pending` entry that holds it.
+    token: u64,
     need: u16,
     handler: Arc<BlockHandler>,
     preferred_id: Option<i32>,
@@ -135,6 +160,8 @@ pub struct Reservation {
     quiesced: Option<u16>,
     features: KernelFeatures,
     pool: Arc<WorkerPool>,
+    #[cfg(any(test, feature = "test-utils"))]
+    fault: Arc<RegisterFault>,
 }
 
 /// What a commit did with a device that was built.
@@ -151,8 +178,8 @@ pub enum Taken {
     Device(device::UblkDevice),
     /// Nothing there: done.
     Gone,
-    /// A register is running for the name: await the notify (created before the lock was dropped), then ask again.
-    Wait(Arc<tokio::sync::Notify>),
+    /// A register is running for the name: wait for the next commit (the router's notify, created before the lock was dropped), then ask again.
+    Wait,
 }
 
 impl Default for UblkServer {
@@ -200,7 +227,9 @@ impl UblkServer {
             cache_dir_numa_node: std::sync::OnceLock::new(),
             pool: Arc::new(pool),
             pending: HashMap::new(),
-            settled: Arc::new(tokio::sync::Notify::new()),
+            next_token: 1,
+            #[cfg(any(test, feature = "test-utils"))]
+            fault: Arc::new(RegisterFault::default()),
         }
     }
 
@@ -253,7 +282,7 @@ impl UblkServer {
     /// Queue slots held: those of the registered devices, and on the zero-copy transport those of devices still being torn down, whose
     /// queues keep their slots until the queues end. A node that read only the registered devices would admit creates the pool cannot place.
     pub fn queues_held(&self) -> usize {
-        let pending: usize = self.pending.values().map(|q| usize::from(*q)).sum();
+        let pending: usize = self.pending.values().map(|p| usize::from(p.need)).sum();
         if self.features.zero_copy {
             // The pool already counts the queues a running register has placed, so adding every pending slot counts those twice: this
             // never admits past the pool, and is exact whenever no register is running.
@@ -276,14 +305,21 @@ impl UblkServer {
         }
     }
 
-    /// No register is running: the only time the router may swap the server out.
-    pub fn is_idle(&self) -> bool {
-        self.pending.is_empty()
+    /// Whether the router may swap this server out (`ublk_reserve_kernel::swap_may_run`): no register is running, so none shares the worker pool or holds
+    /// a reservation in a table about to be dropped.
+    pub fn swap_may_run(&self) -> bool {
+        reserve_kernel::swap_may_run(self.pending.len() as u64)
     }
 
-    /// Notified at every commit.
-    pub fn settled(&self) -> Arc<tokio::sync::Notify> {
-        Arc::clone(&self.settled)
+    /// Test seam: how registers of this server fail.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn register_fault(&self) -> Arc<RegisterFault> {
+        Arc::clone(&self.fault)
+    }
+
+    /// Reservations in flight.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
     }
 
     /// Set the cache directory for persisting device ID mappings.
@@ -375,8 +411,9 @@ impl UblkServer {
         queues: Option<u16>,
     ) -> anyhow::Result<PathBuf> {
         let reservation = self.reserve_device(export_name, handler, queues).await?;
+        let token = reservation.token();
         let built = reservation.register().await;
-        match self.commit_device(export_name, built)? {
+        match self.commit_device(export_name, token, built)? {
             Committed::Published(path) => Ok(path),
             Committed::TearDown(device) => {
                 unregister_device(export_name, device).await?;
@@ -424,9 +461,12 @@ impl UblkServer {
                 return Err(DeviceCapacity { held, need: usize::from(need), capacity: capacity as usize }.into());
             }
         }
-        self.pending.insert(export_name.to_string(), need);
+        let token = self.next_token;
+        self.next_token += 1;
+        self.pending.insert(export_name.to_string(), Pend { need, token });
         Ok(Reservation {
             name: export_name.to_string(),
+            token,
             need,
             handler,
             preferred_id,
@@ -434,15 +474,18 @@ impl UblkServer {
             quiesced,
             features: self.features.clone(),
             pool: Arc::clone(&self.pool),
+            #[cfg(any(test, feature = "test-utils"))]
+            fault: Arc::clone(&self.fault),
         })
     }
 
     /// Step 3, under the lock: settle the reservation with what the register returned (`ublk_reserve_kernel::settle`). A built device under its
     /// reservation is published and the device map recorded (await [`Self::flush`] with the lock dropped); a failed register gives its slots
     /// back and its error is returned; a built device nothing reserves any more is handed back to be taken down.
-    pub fn commit_device(&mut self, export_name: &str, built: anyhow::Result<device::UblkDevice>) -> anyhow::Result<Committed> {
-        let settle = reserve_kernel::settle(self.entry(export_name), built.is_ok());
-        let result = match (settle, built) {
+    pub fn commit_device(&mut self, reservation_name: &str, token: u64, built: anyhow::Result<device::UblkDevice>) -> anyhow::Result<Committed> {
+        let export_name = reservation_name;
+        let own = self.pending.get(export_name).is_some_and(|p| p.token == token);
+        match (reserve_kernel::settle(self.entry(export_name), own, built.is_ok()), built) {
             (reserve_kernel::Settle::Publish, Ok(device)) => {
                 self.pending.remove(export_name);
                 let path = device.dev_path().to_path_buf();
@@ -454,18 +497,15 @@ impl UblkServer {
                 self.log_headroom(export_name);
                 Ok(Committed::Published(path))
             }
-            (reserve_kernel::Settle::TearDown, Ok(device)) => Ok(Committed::TearDown(device)),
             (reserve_kernel::Settle::Release, Err(e)) => {
                 self.pending.remove(export_name);
                 RESERVATION_RELEASES.fetch_add(1, Ordering::Relaxed);
                 Err(e)
             }
-            (_, Err(e)) => Err(e),
             // `settle` is `Publish` or `TearDown` only for a built device, `Release` or `Nothing` only for a failed register.
+            (_, Err(e)) => Err(e),
             (_, Ok(device)) => Ok(Committed::TearDown(device)),
-        };
-        self.settled.notify_waiters();
-        result
+        }
     }
 
     /// Surface worker headroom on every add so hot-spotting shows up in logs before it becomes an AddQueue failure. Logs the most and least
@@ -532,7 +572,7 @@ impl UblkServer {
     pub fn take_or_wait(&mut self, export_name: &str) -> Taken {
         match reserve_kernel::delete_action(self.entry(export_name)) {
             reserve_kernel::Delete::Nothing => Taken::Gone,
-            reserve_kernel::Delete::Wait => Taken::Wait(Arc::clone(&self.settled)),
+            reserve_kernel::Delete::Wait => Taken::Wait,
             reserve_kernel::Delete::Take => match self.devices.remove(export_name) {
                 Some(device) => {
                     // Persist the now-shrunk device map while we still own the lock so a concurrent restart sees this device as already gone.
@@ -546,10 +586,33 @@ impl UblkServer {
 }
 
 impl Reservation {
+    /// The name this reservation holds.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The token to give [`UblkServer::commit_device`].
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
     /// Step 2, outside the server's lock: build the kernel device (`ADD_DEV`, `SET_PARAMS`, `START_DEV`, the queue threads), or recover the
     /// QUIESCED one a restart left. Hand the result to [`UblkServer::commit_device`].
     pub async fn register(self) -> anyhow::Result<device::UblkDevice> {
-        let Reservation { name, need, handler, preferred_id, preferred_node, quiesced, features, pool } = self;
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let mode = self.fault.mode.load(Relaxed);
+            if mode != 0 {
+                // Wait at the gate, then fail (or panic) without touching the kernel.
+                self.fault.gate.acquire().await.expect("the gate is never closed").forget();
+                if mode == 2 {
+                    panic!("injected register panic");
+                }
+                anyhow::bail!("injected register failure");
+            }
+        }
+        let Reservation { name, need, handler, preferred_id, preferred_node, quiesced, features, pool, .. } = self;
         if let (Some(dev_id), Some(nr_queues)) = (preferred_id, quiesced) {
             tracing::info!(
                 export = %name, dev_id, nr_queues,
@@ -715,7 +778,7 @@ impl UblkServer {
             let registered = p
                 .export_name
                 .as_deref()
-                .is_some_and(|e| self.devices.contains_key(e));
+                .is_some_and(|e| !reserve_kernel::recover_may_insert(self.entry(e)));
             match scan_verdict(p.name.as_bytes(), p.state, placed.is_some(), registered) {
                 Scan::Skip => {
                     tracing::debug!(dev_id = p.dev_id, name = %p.name, state = p.state, "skipping ublk device");
@@ -973,10 +1036,11 @@ impl UblkServer {
         let mut to_recover: Vec<(i32, String, std::sync::Arc<BlockHandler>, u16)> =
             Vec::with_capacity(probed.len());
         for (dev_id, export_name, nr_queues) in probed {
-            if self.devices.contains_key(&export_name) {
+            // This function holds the server's lock throughout, so no commit can change the entry before the insert below.
+            if !reserve_kernel::recover_may_insert(self.entry(&export_name)) {
                 tracing::debug!(
                     dev_id, export = %export_name,
-                    "handoff: already registered, skipping"
+                    "handoff: already registered or being registered, skipping"
                 );
                 continue;
             }
