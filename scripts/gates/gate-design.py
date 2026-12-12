@@ -53,7 +53,7 @@ def fn_bodies(t, qual):
 def calls(t, bodies, mod, fn):
     """some body calls kernels::mod::fn: qualified, or bare when the file imports it"""
     imported = re.search(rf"\buse\b[^;]*\b{mod}\b[^;]*\b{fn}\b[^;]*;", t) is not None
-    aliases = re.findall(rf"\buse\b[^;]*\b{mod}\s+as\s+(\w+)", t)   # `use glidefs_kernels::head_kernel as hk;`
+    aliases = re.findall(rf"\buse\b[^;]*\b{mod}\s+as\s+(\w+)", t) + re.findall(rf"\buse\b[^;]*\b{mod}::\{{[^}}]*?\bself\s+as\s+(\w+)", t)   # `use ...::head_kernel as hk;`, `::head_kernel::{{self as hk, ..}}`
     pat = re.compile(rf"\b(?:{mod}" + "".join(f"|{re.escape(a)}" for a in aliases) + rf")::{fn}\b" + (rf"|(?<![\w:.]){fn}\s*\(" if imported else ""))
     return any(pat.search(b) for b in bodies)
 kernel_fns = {}
