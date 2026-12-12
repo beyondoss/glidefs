@@ -113,15 +113,17 @@ For each chunk (one pack per chunk per flush cycle):
     │   ├── Skip zero blocks (well-known hash sentinel)
     │   ├── BLAKE3-128 hash → compress (zstd by default; per-cache level)
     │   └── Collect into Vec<(hash, chunk_offset, compressed)>
-    ├── ContentStore::stream_chunk_pack():
+    ├── WriteCache::name_pack(cid) → PackSlot::name → pack_window::may_name_exec   (slot = V_own.published + 1, token = the held token)
+    ├── ContentStore::put_volume_pack() → p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}   (no marker, no claim: the slot rule keeps the key)
+    │   (a bless/OCI `chunks/` pack goes through ContentStore::stream_chunk_pack(); its upload steps are:)
     │   ├── WriteMultipart::new(put_multipart_opts(...))   ← streaming S3 upload
     │   ├── Write 16-byte header
     │   ├── For each block: writer.put(Bytes::from(compressed))  ← freed immediately
     │   ├── Write block index footer (N × 28 bytes, sorted by chunk_offset)
     │   ├── Write 8-byte GLIX trailer
-    │   └── writer.finish()  ──► S3 at chunks/{idx:04}/{pack_id:016x}.pack
-    ├── PackIndexCache::insert_entries(pack_id, entries)
-    └── VolumeManifest::append_pack(chunk_idx, pack_id)
+    │   └── writer.finish()  ──► S3 at the pack's key (PackRef::key, built by key_grammar::build)
+    ├── PackIndexCache::insert_entries(pack_ref, entries)
+    └── VolumeManifest::append_pack(chunk_idx, pack_ref)
     │   (manifest now has [old_packs..., new_pack_id])
     │
     ▼
@@ -158,10 +160,10 @@ Each pack is self-describing — the block index is a footer (trailer → index 
 | Block | Fixed-size unit of data (default 128 KB to match ZFS recordsize) | Not variable-sized |
 | Volume Chunk | 128 MiB range of blocks (1,024 blocks of 128 KB = 1 ext4 block group). The unit of pack scoping, compaction, and metadata management. | Not a 128 KB block — "chunk" means 128 MiB range. Aligns with ext4 block groups, bounding database scatter to 2–3 chunks per flush |
 | Pack | GLPK S3 object containing compressed blocks scoped to one volume chunk (zstd by default; legacy LZ4 packs still read via per-block codec auto-detection). Footer-indexed: header + block data + index footer + GLIX trailer. | Not cross-chunk |
-| PackId | 8-byte random `u64` identifying one pack within its chunk. Hex string in S3 key. | Not a UUID. Collision-safe: birthday bound ~4.3 billion per chunk, and chunks see hundreds of IDs over their lifetime |
+| PackRef | A manifest's name for a pack (`block/pack_ref.rs`): `Chunk(id)` is a base or layer pack at `chunks/{idx:04}/{id:016x}.pack` (written by bless and the OCI importer, shared by every fork of the base), `Vol{vol, inc, tok, seq, cid}` is a volume's own pack at `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` (layout v5.1 s1, s3). The `(vol, inc, tok)` triple is interned, so a ref is `Copy`; the GLVM manifest stores the triples once in a source table (flag bit 2, `FLAG_SOURCES`) and each ref as `source, seq (varint), cid`. A manifest that names only `chunks/` packs keeps the plain `[u64]` form. `PackSlot` (V_own's `inc` and `published`) names a flush's packs at `published + 1`, decided by `pack_window::may_name_exec`; a flush with no slot fails (`CacheError::NoPackSlot`). The old collector scans `VolumeManifest::chunk_packs()` (the `Chunk` refs only); `p/` GC is `gc_pass` (W5). | Not the content id: that is `PackId` (`u64`, `content_pack_id`), the `{cid}` of both key forms. Collision-safe: birthday bound ~4.3 billion within one slot of one volume | Not a UUID. Collision-safe: birthday bound ~4.3 billion per chunk, and chunks see hundreds of IDs over their lifetime |
 | VolumeManifest (GLVM) | Binary file mapping `chunk_idx → [pack_id, ...]`. Sparse: only written chunks appear. The root of an export's metadata. CRC32-protected. | Not the full block index — pack IDs point to self-describing packs that contain the block-level index |
 | ChunkEntry | `Vec<PackId>` for one chunk, ordered oldest-to-newest. After compaction: single entry. | Not block-level index — that lives in each pack's embedded index |
-| PackIndexCache | Two-tier Foyer HybridCache (64 MB memory + 2 GB SSD) keyed by `PackId → Vec<PackIndexEntry>`. SSD tier stores entries extent-encoded + zstd-compressed (~17 bytes/entry vs 28 raw). 2 GB holds ~117M entries = index coverage for ~7.5 TB of block data. Enables block-level resolution without S3 round-trips. | Not the block data itself — only the index entries. Not per-export — shared cache keyed by PackId. Lifecycle: the SSD tier is one file (`foyer_pack_index_v3/pack_index.cache`, one fd at any capacity; foyer's directory device held one fd per 16 MiB block, 128 at 2 GB). The cache owns the 2-thread runtime its foyer tasks run on; `Drop` closes the cache (flushing the SSD tier) and shuts that runtime down, because foyer's flusher/reclaimer tasks keep each other alive and otherwise hold the fd for the life of the process. Tested by `tests/pack_index_cache_fds.rs` |
+| PackIndexCache | Two-tier Foyer HybridCache (64 MB memory + 2 GB SSD) keyed by `PackRef::cache_key` (128-bit BLAKE3 of the key text) `→ Vec<PackIndexEntry>`. SSD tier stores entries extent-encoded + zstd-compressed (~17 bytes/entry vs 28 raw). 2 GB holds ~117M entries = index coverage for ~7.5 TB of block data. Enables block-level resolution without S3 round-trips. | Not the block data itself — only the index entries. Not per-export — shared cache keyed by PackId. Lifecycle: the SSD tier is one file (`foyer_pack_index_v3/pack_index.cache`, one fd at any capacity; foyer's directory device held one fd per 16 MiB block, 128 at 2 GB). The cache owns the 2-thread runtime its foyer tasks run on; `Drop` closes the cache (flushing the SSD tier) and shuts that runtime down, because foyer's flusher/reclaimer tasks keep each other alive and otherwise hold the fd for the life of the process. Tested by `tests/pack_index_cache_fds.rs` |
 | Pack Accumulation | Each flush `append_pack`s a new pack_id to the chunk's list. Overwriting the same block creates a new pack; the old pack still exists in S3 until compaction removes it from the manifest and GC deletes it. | Not immediate deletion of old data — compaction + GC handles that |
 | Compaction | Inline merge of N delta packs → 1 base pack after flush. Triggered by pack count > 16 or dead-block ratio > 50%. Old pack_ids removed from manifest; GC deletes the S3 objects. | NOT inline pack deletion — compaction only updates the manifest. GC handles the S3 DELETE |
 | Block State Map | Per-block state (NotPresent / Clean / Dirty / Syncing). Lock-free sparse page table with 2-bit packed `AtomicU8`. | Not the data itself — no hashes stored per-block |
@@ -185,8 +187,9 @@ Each pack is self-describing — the block index is a footer (trailer → index 
 │   ├── manifests/bases/{image_name}             ← Blessed base image VolumeManifest (glidefs bless)
 │   ├── snapshots/{export_name}/{sequence:020}   ← Versioned VolumeManifest (zero-padded sequence)
 │   ├── snapshot-owners/{export_name}/{owner}/{sequence:020}  ← empty marker: the owner's cut (written before the manifest)
+│   ├── p/{h}/{vol}/{inc}/{tok}/{seq:020}.{cid:016x}  ← a volume's GLPK pack (layout v5.1; written by flush and compaction)
 │   └── chunks/{chunk_idx:04}/
-│       └── {pack_id:016x}.pack                 ← GLPK pack (self-describing: header+index+data)
+│       └── {pack_id:016x}.pack                 ← base/layer GLPK pack (bless and OCI import only; self-describing: header+index+data)
 └── index/                                       ← Logical→physical resolution (name-keyed, prefix-independent)
     ├── images/{image_name}.json                 ← image:<name>    → {pool, manifest}
     └── snapshots/{volume}@{seq}.json            ← snapshot:<id>   → {pool, volume, sequence, parent}
