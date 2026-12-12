@@ -18,22 +18,23 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `GcMarkerDefGet` | collector: read the holder volume's definition (HEAD; model: GET) | `glidefs/src/cli/gc.rs:1611` |
 | `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable) | `glidefs/src/cli/gc.rs:1618` |
 | `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1374` |
-| `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:1956` |
+| `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:1985` |
 | `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1388` |
 | `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1416` |
 | `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1424` |
 | `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:1433` |
 | `GcPassFails` | collector: an I/O error ends the pass (`?`) | `glidefs/src/cli/gc.rs:1358` |
 | `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:1624` |
-| `WrPackPut` | writer: PUT the pack, create-only (an existing pack is a dedup hit) | `glidefs/src/block/content_store.rs:1695` |
-| `WrMultipartStart` | writer: a large pack starts a multipart upload (nothing visible) | `glidefs/src/block/content_store.rs:1723` |
-| `WrMultipartComplete` | writer: the multipart completion is the step that makes the pack appear | `glidefs/src/block/content_store.rs:1741` |
+| `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:1703` |
+| `WrPackProbe` | writer: "already exists": HEAD the key, then pack_put::after_exists decides (stored, create again, fail) | `glidefs/src/block/content_store.rs:1719` |
+| `WrMultipartStart` | writer: a large pack starts a multipart upload (nothing visible) | `glidefs/src/block/content_store.rs:1752` |
+| `WrMultipartComplete` | writer: the multipart completion is the step that makes the pack appear | `glidefs/src/block/content_store.rs:1770` |
 | `WrClaimsList` | writer: LIST the claims standing on the pack key | `glidefs/src/block/content_store.rs:1634` |
 | `WrUploadVerdict` | writer: proceed, fresh id or give up (gc_liveness::upload_verdict) | `glidefs/src/block/content_store.rs:1641` |
-| `WrMarkerRelease` | writer: DELETE its marker (a failed upload, a claimed key) | `glidefs/src/block/content_store.rs:1866` |
+| `WrMarkerRelease` | writer: DELETE its marker (a failed upload, a claimed key) | `glidefs/src/block/content_store.rs:1895` |
 | `WrManifestGet` | writer: GET the head manifest it last wrote or adopted (model: the stored head) | `glidefs/src/block/content_store.rs:744` |
 | `WrManifestPut` | writer: PUT the manifest naming the pack, If-Match the version read | `glidefs/src/block/content_store.rs:683` |
-| `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2061` |
+| `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2090` |
 | `WrFenced` | writer: a manifest stamped by a newer holder fences this writer out (axiom E-fence) | `kernels/src/gc_liveness.rs:11` |
 | `WrJobDone` | writer: a flush that was not acked is abandoned; the next one starts afresh | `glidefs/src/block/content_store.rs:1608` |
 | `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2416` |
