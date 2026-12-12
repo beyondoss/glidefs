@@ -23,11 +23,16 @@
 //! * **C7 delete-if-match**: `DeleteIfMatch(e)` removes the key iff it holds the version `e` names (`true`); an absent key is
 //!   `true` (404: gone); a present key at another version is `false` (412) and is left.
 //! * **C8 list**, in two parts.
-//!   **C8a** is axiom `E-s3-list-current`, exactly as `metastore/DESIGN-v3.txt` section 14 states it (see below): one LIST is an atomic
-//!   snapshot, complete, of the keys under the prefix, so a LIST that overlaps a write may see either side of it. Weaker, and all
-//!   gc_liveness needs (the marker/claim handshake: "one sees the other"): a key present throughout the call is in the answer.
+//!   **C8a** is the documented LIST guarantee, and NOTHING stronger (S3: strong read-after-write for LIST; DynamoDB: a consistent Query or
+//!   Scan reads committed items, with no snapshot across items). A key that exists for the whole LIST is in the answer; a key whose
+//!   delete was acknowledged before the LIST began is not; a key created or deleted during the LIST may or may not be. So each key of
+//!   the answer is a read of that key at an instant inside the call, and the keys are NOT read at one instant: a LIST is not an atomic
+//!   snapshot, and no proof may assume it is (that assumption is what falsified Theorem G, V4-REVIEW s2). The checker splits a LIST
+//!   into one [`Op::Probe`] per key of the prefix, each placed anywhere in the LIST's interval. This is the clause the axiom
+//!   [`E_S3_LIST_CURRENT`] needs: "every object whose PUT was acknowledged before the LIST began is listed".
 //!   **C8b** the answer is in ascending byte order (`list_claims` and `list_markers` stop at the first key past their prefix). A
-//!   backend that lists unordered satisfies C8a and fails C8b: a finding, reported apart (S3 Express is documented to list unordered).
+//!   backend that lists unordered satisfies C8a and fails C8b: a finding, reported apart. A DynamoDB Scan is unordered by contract, so
+//!   that adapter sorts and C8b says nothing about Scan; no caller may stop early on order there.
 //! * **C9 ranged GET**: `GetRange` returns exactly the bytes `[start, end)` of the version it answers for.
 //! * **C10 ambiguous** (E-s3-lost): a call that ends in a transport error, a timeout, a 5xx or a reset ("ambiguous") may have been
 //!   applied or not, at any time after its call, even after the caller saw the error; a read that is ambiguous says nothing.
@@ -38,8 +43,14 @@
 //!   random histories cover it through the ETags clients keep across deletes; `stale_incarnation_is_refused` states it on its own.
 //! * **C16 multipart create-only**: `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key (probed live, S3 only:
 //!   `object_store`'s `put_multipart_opts` has no condition, so GlideFS's large-pack PUT does not use it).
-//! * **C14 spurious conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write racing another
-//!   conditional write on the key; object_store reads it as `AlreadyExists`. The write is then not applied, whatever the key holds.
+//! * **C14 retryable conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write (create-only or
+//!   If-Match) that races another request on the key; object_store retries it and, when its retries run out, reads it as
+//!   `AlreadyExists`. That answer is a retryable conflict, not a contract failure: the write was not applied (or was applied by its own
+//!   earlier attempt, C10). A 409 never reads as `Precondition`, which therefore stays strict.
+//! * **C1-mp multipart create-only**: a multipart upload whose `CompleteMultipartUpload` carries `If-None-Match: *` is a create-only
+//!   write whose condition is tested AT COMPLETE, not at initiate: it is applied iff the key is absent when Complete lands, so a key
+//!   created between initiate and Complete refuses it. It is `Cond::CreateMultipart`, checked as `Cond::Create`; raced against
+//!   concurrent writers in the suite (`SuiteCfg::multipart`), with `Mutant::MultipartIgnoresCondition`.
 //! * **C11 durability** (an acknowledged write is not lost): a write that answered `PutOk`, or a delete that answered `Deleted`, stays
 //!   until another call changes the key. THE CLAUSE FAULT INJECTION CANNOT TEST AGAINST A REAL STORE: a real backend loses data
 //!   rarely, in ways no 25-history run reaches, so on S3 Standard, S3 Express and DynamoDB C11 is a DOCUMENTED PREMISE, not a
@@ -96,6 +107,8 @@ pub enum Cond {
     Overwrite,
     /// `If-None-Match: *`.
     Create,
+    /// A multipart upload completed with `If-None-Match: *` (C1-mp): create-only, the condition tested at Complete.
+    CreateMultipart,
     /// `If-Match: etag`.
     IfMatch(String),
 }
@@ -110,6 +123,8 @@ pub enum Op {
     DeleteIfMatch { key: Key, etag: String },
     /// Keys whose group is `group` (the prefix `base/{group}/`), or every key (`None`: the prefix `base/`).
     List { group: Option<u8> },
+    /// One key of a LIST's answer (C8a): is it present? Made by the checker from a `List`, never by a client.
+    Probe { key: Key },
 }
 
 /// What a call answered. `Ambiguous` (an error that does not say whether the call applied) is [`Outcome::Ambiguous`], not a reply.
@@ -125,6 +140,7 @@ pub enum Reply {
     Deleted,
     CondDeleted(bool),
     Listed(Vec<Key>),
+    Present(bool),
     /// The body the store returned is not any write's bytes.
     Corrupt,
 }
@@ -185,13 +201,15 @@ pub struct Obj {
 }
 
 impl Obj {
-    fn names(&self, book: &EtagBook, e: &str) -> Tri {
+    fn names(&self, book: &EtagBook, bound: &BTreeMap<String, Val>, e: &str) -> Tri {
         if let Some(x) = &self.etag {
             return if x == e { Tri::Yes } else { Tri::No };
         }
-        match (book.etag_of(self.val), book.val_of(e)) {
-            (Some(x), _) => if x == e { Tri::Yes } else { Tri::No },
-            (None, Some(_)) => Tri::No,
+        if let Some(x) = book.etag_of(self.val) {
+            return if x == e { Tri::Yes } else { Tri::No };
+        }
+        match (book.val_of(e), bound.get(e)) {
+            (Some(v), _) | (None, Some(&v)) => if v == self.val { Tri::Yes } else { Tri::No },
             (None, None) => Tri::Maybe,
         }
     }
@@ -208,19 +226,22 @@ pub struct SpecCfg {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct State {
     pub objs: BTreeMap<Key, Obj>,
+    /// Every ETag the history has shown, and the version it named when it was shown (HEAD included), kept after the version is gone:
+    /// an ETag names one version for ever (C5, C15).
+    pub bound: BTreeMap<String, Val>,
 }
 
 impl State {
     pub fn with_vals(vals: &[(Key, Val)]) -> State {
-        State { objs: vals.iter().map(|(k, v)| (*k, Obj { val: *v, etag: None })).collect() }
+        State { objs: vals.iter().map(|(k, v)| (*k, Obj { val: *v, etag: None })).collect(), bound: BTreeMap::new() }
     }
 
     /// Does the condition of a write hold now?
     fn cond(&self, book: &EtagBook, key: Key, cond: &Cond) -> Tri {
         match cond {
             Cond::Overwrite => Tri::Yes,
-            Cond::Create => if self.objs.contains_key(&key) { Tri::No } else { Tri::Yes },
-            Cond::IfMatch(e) => self.objs.get(&key).map_or(Tri::No, |o| o.names(book, e)),
+            Cond::Create | Cond::CreateMultipart => if self.objs.contains_key(&key) { Tri::No } else { Tri::Yes },
+            Cond::IfMatch(e) => self.objs.get(&key).map_or(Tri::No, |o| o.names(book, &self.bound, e)),
         }
     }
 
@@ -238,7 +259,7 @@ impl State {
         match op {
             Op::Put { key, val, cond } if self.cond(book, *key, cond) != Tri::No => self.with(*key, Some(Obj { val: *val, etag: None })),
             Op::Delete { key } => self.with(*key, None),
-            Op::DeleteIfMatch { key, etag } if self.objs.get(key).is_none_or(|o| o.names(book, etag) != Tri::No) => self.with(*key, None),
+            Op::DeleteIfMatch { key, etag } if self.objs.get(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => self.with(*key, None),
             _ => self.clone(),
         }
     }
@@ -249,10 +270,14 @@ impl State {
         if val.is_some_and(|v| v != o.val) {
             return None;
         }
-        match o.names(book, etag) {
+        match o.names(book, &self.bound, etag) {
             Tri::No => None,
             Tri::Yes => Some(self.clone()),
-            Tri::Maybe => Some(self.with(key, Some(Obj { val: o.val, etag: Some(etag.to_string()) }))),
+            Tri::Maybe => {
+                let mut s = self.with(key, Some(Obj { val: o.val, etag: Some(etag.to_string()) }));
+                s.bound.insert(etag.to_string(), o.val);
+                Some(s)
+            }
         }
     }
 
@@ -260,29 +285,31 @@ impl State {
     pub fn step(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, reply: &Reply) -> Vec<State> {
         let cur = |k: &Key| self.objs.get(k);
         match (op, reply) {
-            (Op::Put { key, val, cond }, Reply::PutOk { etag }) if self.cond(book, *key, cond) != Tri::No => {
-                vec![self.with(*key, Some(Obj { val: *val, etag: Some(etag.clone()) }))]
+            (Op::Put { key, val, cond }, Reply::PutOk { etag }) if self.cond(book, *key, cond) != Tri::No && self.bound.get(etag).is_none_or(|v| v == val) => {
+                let mut s = self.with(*key, Some(Obj { val: *val, etag: Some(etag.clone()) }));
+                s.bound.insert(etag.clone(), *val);
+                vec![s]
             }
-            (Op::Put { key, cond, .. }, Reply::AlreadyExists) if *cond == Cond::Create => self.rejected(book, cfg, op, *key, cond),
-            (Op::Put { key, cond, .. }, Reply::Precondition) if matches!(cond, Cond::IfMatch(_)) => self.rejected(book, cfg, op, *key, cond),
+            (Op::Put { key, cond, .. }, Reply::AlreadyExists) if matches!(cond, Cond::Create | Cond::CreateMultipart) || (cfg.conflict_409 && matches!(cond, Cond::IfMatch(_))) => self.rejected(book, cfg, op, *key, cond, true),
+            (Op::Put { key, cond, .. }, Reply::Precondition) if matches!(cond, Cond::IfMatch(_)) => self.rejected(book, cfg, op, *key, cond, false),
             (Op::Get { key }, Reply::Got { val, etag }) => self.shows(book, *key, Some(*val), etag).into_iter().collect(),
             (Op::Head { key }, Reply::Head { etag }) => self.shows(book, *key, None, etag).into_iter().collect(),
             (Op::GetRange { key, start, end }, Reply::Range(bytes)) if cur(key).is_some_and(|o| bytes[..] == body(o.val)[*start..*end]) => vec![self.clone()],
             (Op::Get { key } | Op::Head { key } | Op::GetRange { key, .. }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
             (Op::Delete { key }, Reply::Deleted) => vec![self.with(*key, None)],
             (Op::Delete { key }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
-            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true)) if cur(key).is_none_or(|o| o.names(book, etag) != Tri::No) => vec![self.with(*key, None)],
-            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(false)) if cur(key).is_some_and(|o| o.names(book, etag) != Tri::Yes) => vec![self.clone()],
-            (Op::List { group }, Reply::Listed(keys)) if { let mut k = keys.clone(); k.sort_unstable(); k == self.list(*group) } => vec![self.clone()],
+            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true)) if cur(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => vec![self.with(*key, None)],
+            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(false)) if cur(key).is_some_and(|o| o.names(book, &self.bound, etag) != Tri::Yes) => vec![self.clone()],
+            (Op::Probe { key }, Reply::Present(p)) if cur(key).is_some() == *p => vec![self.clone()],
             _ => vec![],
         }
     }
 
     /// A conditional write answered with a rejection: not applied (its condition is false, or C11), or applied by the caller's own earlier attempt (C10).
-    fn rejected(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, key: Key, cond: &Cond) -> Vec<State> {
+    fn rejected(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, key: Key, cond: &Cond, reply_is_409: bool) -> Vec<State> {
         let c = self.cond(book, key, cond);
         let mut out = vec![];
-        if c != Tri::Yes || cfg.conflict_409 {
+        if c != Tri::Yes || (cfg.conflict_409 && matches!(reply_is_409, true)) {
             out.push(self.clone());
         }
         if cfg.lost_retry_rejects && c != Tri::No {
@@ -296,6 +323,9 @@ impl State {
         self.objs.keys().copied().filter(|k| group.is_none_or(|g| group_of(*k) == g)).collect()
     }
 }
+
+/// Every key a history uses.
+pub const KEYS: [Key; 6] = [0, 1, 2, 10, 11, 12];
 
 /// Keys are numbered so a group is a contiguous run and key order is name order: group `k / 10`, name `k % 10`.
 pub fn group_of(k: Key) -> u8 {

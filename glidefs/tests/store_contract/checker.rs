@@ -33,34 +33,38 @@ pub fn render(h: &[Event]) -> String {
 
 /// `Ok` iff the history is linearizable against the contract.
 pub fn check(h: &[Event], cfg: SpecCfg) -> Result<(), Violation> {
-    // A read that answered ambiguously says nothing; it is not part of the search.
-    let h: Vec<&Event> = h.iter().filter(|e| e.outcome != Outcome::Ambiguous || !is_read(&e.op)).collect();
-    assert!(h.len() <= 128, "history too long for the checker");
+    let fail = |m: String| Violation(format!("{m}\n{}", render(h)));
     let mut book = EtagBook::default();
-    for e in &h {
+    // A read that answered ambiguously says nothing; it is not part of the search. A LIST becomes one probe per key of its prefix (C8a):
+    // each is a read of that key at some instant inside the LIST's interval, and the keys are not read at one instant.
+    let mut es: Vec<Event> = Vec::new();
+    for e in h {
         match (&e.op, &e.outcome) {
+            (op, Outcome::Ambiguous) if is_read(op) => {}
+            (Op::List { group }, Outcome::Reply(Reply::Listed(keys))) => {
+                if !keys.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(fail(format!("C8b: a LIST answered out of ascending order {keys:?}")));
+                }
+                if let Some(k) = keys.iter().find(|k| !KEYS.contains(k)) {
+                    return Err(fail(format!("C8a: a LIST returned key {k}, which no write created")));
+                }
+                for k in KEYS.iter().filter(|k| group.is_none_or(|g| group_of(**k) == g)) {
+                    es.push(Event { client: e.client, op: Op::Probe { key: *k }, call: e.call, ret: e.ret, outcome: Outcome::Reply(Reply::Present(keys.contains(k))) });
+                }
+            }
             (Op::Put { val, .. }, Outcome::Reply(Reply::PutOk { etag })) | (_, Outcome::Reply(Reply::Got { val, etag })) => {
-                book.bind(*val, etag).map_err(|m| Violation(format!("{m}\n{}", dump(&h))))?
+                book.bind(*val, etag).map_err(|m| fail(m))?;
+                es.push(e.clone());
             }
-            (Op::List { .. }, Outcome::Reply(Reply::Listed(k))) if !k.windows(2).all(|w| w[0] < w[1]) => {
-                return Err(Violation(format!("C8b: a LIST answered out of ascending order {k:?}\n{}", dump(&h))))
-            }
-            (_, Outcome::Reply(Reply::Corrupt)) => return Err(Violation(format!("C4: a read returned bytes no write produced\n{}", dump(&h)))),
-            _ => {}
+            (_, Outcome::Reply(Reply::Corrupt)) => return Err(fail("C4: a read returned bytes no write produced".into())),
+            _ => es.push(e.clone()),
         }
     }
+    assert!(es.len() <= 128, "history too long for the checker");
+    let h2: Vec<&Event> = es.iter().collect();
     let mut dead: HashSet<(u128, State)> = HashSet::new();
-    let definite: u128 = h.iter().enumerate().filter(|(_, e)| e.outcome != Outcome::Ambiguous).fold(0, |m, (i, _)| m | 1 << i);
-    if search(&h, &book, cfg, definite, 0, &State::default(), &mut dead) {
-        Ok(())
-    } else {
-        Err(Violation(format!("no linearization exists\n{}", dump(&h))))
-    }
-}
-
-fn dump(h: &[&Event]) -> String {
-    let owned: Vec<Event> = h.iter().map(|e| (*e).clone()).collect();
-    render(&owned)
+    let definite: u128 = h2.iter().enumerate().filter(|(_, e)| e.outcome != Outcome::Ambiguous).fold(0, |m, (i, _)| m | 1 << i);
+    if search(&h2, &book, cfg, definite, 0, &State::default(), &mut dead) { Ok(()) } else { Err(fail("no linearization exists".into())) }
 }
 
 fn is_read(op: &Op) -> bool {

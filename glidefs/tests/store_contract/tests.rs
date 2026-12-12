@@ -1,4 +1,5 @@
 use super::checker::{Event, check};
+use super::live;
 use super::backend::{ContractStore, ObjectBackend};
 use super::fault_store::{FaultStore, Faults, Mutant};
 use super::spec::*;
@@ -8,7 +9,7 @@ use object_store::path::Path;
 use std::sync::Arc;
 
 fn backend(s: FaultStore) -> Arc<dyn ContractStore> {
-    Arc::new(ObjectBackend { store: Arc::new(s.clone()), cd: Arc::new(s), base: Path::from("c") })
+    Arc::new(ObjectBackend { store: Arc::new(s.clone()), cd: Arc::new(s.clone()), mp: Some(Arc::new(s)), base: Path::from("c") })
 }
 
 fn fresh(faults: Faults, mutant: Option<Mutant>) -> impl FnMut(u64) -> Arc<dyn ContractStore> {
@@ -18,7 +19,7 @@ fn fresh(faults: Faults, mutant: Option<Mutant>) -> impl FnMut(u64) -> Arc<dyn C
 /// (a) the in-memory store, with seeded 503s, delays, timeouts before and after the apply: every history is linearizable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_in_memory_store_conforms_under_faults() {
-    let cfg = SuiteCfg { histories: 120, ..SuiteCfg::CI };
+    let cfg = SuiteCfg { histories: 120, multipart: true, ..SuiteCfg::CI };
     let stores = std::sync::Mutex::new(Vec::new());
     let sum = conformance(cfg, |seed| {
         let s = FaultStore::new(seed, Faults::SOME, None);
@@ -37,7 +38,7 @@ async fn the_in_memory_store_conforms_under_faults() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_in_memory_store_conforms_without_faults() {
-    let cfg = SuiteCfg { histories: 60, seed: 5000, ..SuiteCfg::CI };
+    let cfg = SuiteCfg { histories: 60, seed: 5000, multipart: true, ..SuiteCfg::CI };
     let sum = conformance(cfg, fresh(Faults::NONE, None)).await.unwrap_or_else(|v| panic!("{}", v.0));
     assert_eq!(sum.ambiguous, 0, "a store with no faults answered ambiguously");
 }
@@ -49,7 +50,7 @@ async fn every_mutant_store_makes_the_suite_red() {
     let mut green = vec![];
     for m in Mutant::ALL {
         // few keys: the racing mutants need two writers on one key
-        let cfg = SuiteCfg { histories: 200, seed: 9000, nkeys: 3, ..SuiteCfg::CI };
+        let cfg = SuiteCfg { histories: 200, seed: 9000, nkeys: 3, multipart: true, ..SuiteCfg::CI };
         let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_err();
         let red_scenario = stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(m))(1), 1 << 40).await.is_err();
         if !red_suite && !red_scenario {
@@ -226,12 +227,119 @@ fn the_publish_modes_replace_only_what_the_spec_lets_them() {
 
 // ---- real S3, and any other backend, through the same entry point ----
 
+// ---- review round: the documented LIST, the HEAD-only ETag hole, 409, multipart, the DynamoDB adapter ----
+
+fn get_ok(c: usize, call: u64, ret: u64, key: Key) -> Event {
+    ev(c, call, ret, Op::Get { key }, r(Reply::NotFound))
+}
+
+/// C8a is the documented guarantee, not a snapshot: each key of a LIST is read at an instant inside the call.
+#[test]
+fn a_list_is_not_an_atomic_snapshot_but_still_reflects_what_was_there_throughout() {
+    let setup = [ev(0, 1, 2, put(1, 1, Cond::Overwrite), ok("e1"))];
+    let list = |keys: Vec<Key>| ev(1, 10, 20, Op::List { group: None }, r(Reply::Listed(keys)));
+    // k1 is deleted and k2 created during the LIST. The answer {1, 2} holds k1 as of before the delete and k2 as of after the create:
+    // the two never existed together, and the documented guarantee allows it.
+    let mid = vec![setup[0].clone(), ev(2, 12, 13, Op::Delete { key: 1 }, r(Reply::Deleted)), ev(3, 14, 15, put(2, 2, Cond::Overwrite), ok("e2"))];
+    check(&[mid.clone(), vec![list(vec![1, 2])]].concat(), NO).unwrap();
+    for ans in [vec![], vec![1], vec![2]] {
+        check(&[mid.clone(), vec![list(ans)]].concat(), NO).unwrap();
+    }
+    // but a key present throughout is listed, and a key deleted before the LIST began is not
+    assert!(check(&[setup.to_vec(), vec![list(vec![])]].concat(), NO).is_err(), "k1 stood throughout and was left out");
+    let gone = [setup.to_vec(), vec![ev(2, 3, 4, Op::Delete { key: 1 }, r(Reply::Deleted)), list(vec![1])]].concat();
+    assert!(check(&gone, NO).is_err(), "k1 was deleted before the LIST began and was listed");
+}
+
+/// Review finding 2: an ETag seen only by HEAD names one version for ever.
+#[test]
+fn an_etag_seen_only_by_head_cannot_name_a_later_incarnation() {
+    let head_x = |call| ev(1, call, call + 1, Op::Head { key: 0 }, r(Reply::Head { etag: "X".into() }));
+    let base = vec![
+        ev(0, 1, 2, put(0, 1, Cond::Create), Outcome::Ambiguous),
+        head_x(3),
+        ev(0, 5, 6, Op::Delete { key: 0 }, r(Reply::Deleted)),
+        ev(0, 7, 8, put(0, 2, Cond::Create), Outcome::Ambiguous),
+    ];
+    // r1 (C15): the stale incarnation's If-Match lands on the next one
+    let mut r1 = base.clone();
+    r1.extend([get_ok(1, 9, 10, 0), ev(2, 11, 12, put(0, 3, Cond::IfMatch("X".into())), ok("Y"))]);
+    assert!(check(&r1, NO).is_err(), "a CAS at a deleted incarnation's ETag landed");
+    // r2 (C5): X names version 1 and, on a second HEAD, version 2
+    let mut r2 = base.clone();
+    r2.push(head_x(9));
+    assert!(check(&r2, NO).is_err(), "one ETag named two versions");
+    // the same HEAD twice on one version is fine
+    check(&[base[0].clone(), head_x(3), head_x(5)], NO).unwrap();
+}
+
+#[test]
+fn a_409_is_a_retryable_conflict_and_never_a_precondition() {
+    let first = ev(0, 1, 2, put(0, 1, Cond::Overwrite), ok("e1"));
+    let cas = |o| ev(1, 3, 4, put(0, 2, Cond::IfMatch("e1".into())), r(o));
+    let s3 = SpecCfg { conflict_409: true, ..NO };
+    check(&[first.clone(), cas(Reply::AlreadyExists)], s3).unwrap(); // object_store reads an exhausted 409 as AlreadyExists
+    assert!(check(&[first.clone(), cas(Reply::AlreadyExists)], NO).is_err(), "only a backend that can 409 may refuse a true condition so");
+    assert!(check(&[first, cas(Reply::Precondition)], s3).is_err(), "a 412 at the CURRENT version is not a conflict");
+}
+
+#[test]
+fn a_multipart_create_only_is_a_create_only() {
+    let first = ev(0, 1, 2, put(0, 1, Cond::Overwrite), ok("e1"));
+    let mp = |o| ev(1, 3, 4, put(0, 2, Cond::CreateMultipart), o);
+    check(&[first.clone(), mp(r(Reply::AlreadyExists))], NO).unwrap();
+    assert!(check(&[first, mp(ok("e2"))], NO).is_err(), "a multipart create-only replaced an existing key");
+}
+
+/// The DynamoDB adapter's request builders and page loop, pure: the properties the live legs cannot see without luck. Each adapter mutant breaks one.
+async fn ddb_adapter_is_sound(d: live::Dynamo) -> Result<(), String> {
+    let d = Arc::new(d);
+    let ns = d.namespace("run", "h1");
+    let consistent = |v: &serde_json::Value| v["ConsistentRead"] == true;
+    if !consistent(&ns.get_request(0)) {
+        return Err("GetItem without ConsistentRead".into());
+    }
+    if !consistent(&ns.list_request("g", None).1) {
+        return Err("LIST without ConsistentRead".into());
+    }
+    let cas = ns.put_request(0, 1, &Cond::IfMatch("inc1.4".into())).0;
+    let del = ns.delete_if_request(0, "inc1.4");
+    for (what, req) in [("put", &cas), ("delete", &del)] {
+        let c = req["ConditionExpression"].as_str().unwrap_or_default();
+        if !(c.contains("inc =") && c.contains("n =")) {
+            return Err(format!("the {what} CAS condition does not test both the version and the incarnation: {c}"));
+        }
+    }
+    // pages: three pages of two items are all returned
+    let pages = std::sync::Mutex::new(vec![(vec![serde_json::json!(5), serde_json::json!(6)], None), (vec![serde_json::json!(3), serde_json::json!(4)], Some(serde_json::json!("c"))), (vec![serde_json::json!(1), serde_json::json!(2)], Some(serde_json::json!("b")))]);
+    let got = live::all_pages(d.mutant, |_| {
+        let p = pages.lock().unwrap().pop();
+        async move { Ok(p.map(|(i, n)| (i, n.map(|k: serde_json::Value| k))).unwrap_or_default()) }
+    })
+    .await
+    .map_err(|_| "a page errored".to_string())?;
+    // the loop above pops from the back: pages come 1,2 then 3,4 then 5,6 and the last has no next key
+    let pages_flipped = got.len();
+    if pages_flipped != 6 {
+        return Err(format!("a LIST returned {pages_flipped} of 6 items: it stopped before its last page"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_ddb_adapter_is_sound_and_each_of_its_mutants_is_caught() {
+    ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await).await.unwrap();
+    ddb_adapter_is_sound(live::Dynamo::new("t").await).await.unwrap();
+    for m in [live::DdbMutant::DropsInc, live::DdbMutant::EventualRead, live::DdbMutant::StopsAtFirstPage] {
+        assert!(ddb_adapter_is_sound(live::Dynamo::counter_scan("t").await.with_mutant(m)).await.is_err(), "{m:?} was not caught");
+    }
+}
+
 // ---- the live legs: one test per backend, each fails (never skips) when its resource is not named; `-- --ignored` ----
 
 mod live_tests {
     use super::*;
-    use crate::live;
-    use futures::TryStreamExt;
+    use futures::{FutureExt, TryStreamExt};
 
     fn env(k: &str) -> String {
         std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: the live leg needs it"))
@@ -239,78 +347,110 @@ mod live_tests {
     fn histories() -> usize {
         std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(25)
     }
-    /// object_store retries 5xx and 409 on a conditional write (C10 second half, C11).
+    /// object_store retries 5xx and 409 on a conditional write (C10 second half, C14).
     fn s3_cfg() -> SuiteCfg {
-        SuiteCfg { histories: histories(), spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
+        SuiteCfg { histories: histories(), multipart: true, spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
     }
-    async fn clean(store: &Arc<dyn ObjectStore>, base: &Path) {
-        let keys: Vec<_> = store.list(Some(base)).try_collect().await.unwrap_or_default();
-        for m in keys {
-            let _ = store.delete(&m.location).await;
+    /// Run `body`; then ALWAYS `cleanup`, whether `body` passed or panicked; then give `body`'s result back.
+    async fn guarded<T>(body: impl std::future::Future<Output = T>, cleanup: impl std::future::Future<Output = ()>) -> T {
+        let r = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+        cleanup.await;
+        match r {
+            Ok(v) => v,
+            Err(p) => std::panic::resume_unwind(p),
         }
     }
+    const KINDS: [&str; 9] = ["put:overwrite", "put:create", "put:if-match", "get", "range", "head", "delete", "delete-if", "list"];
 
-    /// S3 Standard (the default backend): `BEYOND_S3_TEST_BUCKET`, ambient credentials.
+    /// S3 Standard (the default backend): `BEYOND_S3_TEST_BUCKET`, credentials from the environment or the instance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_standard_conforms() {
-        let (store, cd, base) = live::s3(&env("BEYOND_S3_TEST_BUCKET"));
-        let result = conformance(s3_cfg(), |seed| {
-            Arc::new(ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child(format!("h{seed}")) })
-        })
+        let bucket = env("BEYOND_S3_TEST_BUCKET");
+        let run = live::run_id();
+        let (store, cd, base) = live::s3(&bucket, &run);
+        let mp = Arc::new(live::S3Mp::new(&bucket));
+        let (st, mp2) = (store.clone(), mp.clone());
+        guarded(
+            async move {
+                let sum = conformance(s3_cfg(), |seed| {
+                    Arc::new(ObjectBackend { store: st.clone(), cd: cd.clone(), mp: Some(mp2.clone()), base: base.child(format!("h{seed}")) })
+                })
+                .await
+                .unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
+                eprintln!("S3 Standard: {sum:?} (multipart requests: {})", mp2.calls.load(std::sync::atomic::Ordering::Relaxed));
+                assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
+                sum.at_least(&[&KINDS[..], &["put:create-mp"]].concat(), 3).unwrap_or_else(|e| panic!("{e}"));
+                let inc = ObjectBackend { store: st.clone(), cd: cd.clone(), mp: None, base: base.child("inc") };
+                stale_incarnation_is_refused(&inc, 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
+            },
+            async {
+                let base = Path::from(format!("glidefs-store-contract/{run}"));
+                let keys: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_default();
+                for m in keys {
+                    if let Err(e) = store.delete(&m.location).await {
+                        eprintln!("cleanup: could not delete {}: {e}", m.location);
+                    }
+                }
+                let left: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_default();
+                assert!(left.is_empty(), "cleanup left {} objects under glidefs-store-contract/{run}", left.len());
+            },
+        )
         .await;
-        let inc = stale_incarnation_is_refused(&ObjectBackend { store: store.clone(), cd: cd.clone(), base: base.child("inc") }, 1 << 41).await;
-        clean(&store, &base).await;
-        eprintln!("S3 Standard: {:?}", result.as_ref().map_err(|v| &v.0));
-        if let Ok(sum) = &result {
-            assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
-        }
-        eprintln!("S3 Standard, stale incarnation: {inc:?}");
-        inc.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
-        result.unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
     }
 
-    /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version attribute for
-    /// the ETag, a 400 KB item limit.
+    /// DynamoDB on demand (`BEYOND_DDB_TEST_TABLE`, hash key `pk` S, range key `sk` S): ConsistentRead only, a unique version for the
+    /// ETag, a 400 KB item limit. LIST is a Query.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
     async fn live_dynamodb_conforms() {
-        let table = env("BEYOND_DDB_TEST_TABLE");
-        let run = format!("run{}", std::process::id());
-        let ddb = Arc::new(live::Dynamo::new(&table).await);
-        // not retrying: the adapter makes one attempt per call
-        let cfg = SuiteCfg { histories: histories(), ..SuiteCfg::CI };
-        let result = conformance(cfg, |seed| Arc::new(ddb.namespace(&format!("{run}/h{seed}")))).await;
-        eprintln!("DynamoDB: {:?}", result.as_ref().map_err(|v| &v.0));
-        let sum = result.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
-        assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
-        stale_incarnation_is_refused(&ddb.namespace(&format!("{run}/inc")), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
-        assert!(sum.calls > 0);
-        // C13: an item over the 400 KB limit is refused visibly, never truncated
-        assert!(ddb.namespace(&format!("{run}/big")).put_oversized().await.is_err(), "an item over 400 KB was accepted");
+        let ddb = Arc::new(live::Dynamo::new(&env("BEYOND_DDB_TEST_TABLE")).await);
+        ddb_leg(ddb, true).await;
     }
 
-    /// DESIGN D18: a version COUNTER guarded by an incarnation (`ver = :v AND inc = :i`): the same contract, and a stale incarnation is refused.
+    /// DESIGN D18: a version COUNTER guarded by an incarnation (`ver = :v AND inc = :i`), listed by a consistent, paginated Scan (page of
+    /// 2, so every LIST paginates): the same contract, and a stale incarnation is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: DynamoDB (BEYOND_DDB_TEST_TABLE)"]
-    async fn live_dynamodb_counter_conforms() {
-        let table = env("BEYOND_DDB_TEST_TABLE");
-        let run = format!("ctr{}", std::process::id());
-        let ddb = Arc::new(live::Dynamo::counter(&table).await);
-        let cfg = SuiteCfg { histories: histories(), ..SuiteCfg::CI };
-        let result = conformance(cfg, |seed| Arc::new(ddb.namespace(&format!("{run}/h{seed}")))).await;
-        eprintln!("DynamoDB counter: {:?}", result.as_ref().map_err(|v| &v.0));
-        result.unwrap_or_else(|v| panic!("DynamoDB (counter+inc) broke the contract:\n{}", v.0));
-        stale_incarnation_is_refused(&ddb.namespace(&format!("{run}/inc")), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB counter, stale incarnation: {e}"));
+    async fn live_dynamodb_counter_scan_conforms() {
+        let ddb = Arc::new(live::Dynamo::counter_scan(&env("BEYOND_DDB_TEST_TABLE")).await);
+        ddb_leg(ddb, false).await;
     }
 
-    /// Does CompleteMultipartUpload with `If-None-Match: *` refuse an existing key on S3 Standard? (DESIGN D14: decides the large-pack rule.)
+    async fn ddb_leg(ddb: Arc<live::Dynamo>, oversized: bool) {
+        let run = live::run_id();
+        let d = ddb.clone();
+        guarded(
+            async {
+                let cfg = SuiteCfg { histories: histories(), ..SuiteCfg::CI };
+                let sum = conformance(cfg, |seed| Arc::new(d.namespace(&run, &format!("h{seed}")))).await.unwrap_or_else(|v| panic!("DynamoDB broke the contract:\n{}", v.0));
+                eprintln!("DynamoDB: {sum:?} (requests: {})", d.calls.load(std::sync::atomic::Ordering::Relaxed));
+                assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
+                sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
+                stale_incarnation_is_refused(&d.namespace(&run, "inc"), 1 << 41).await.unwrap_or_else(|e| panic!("DynamoDB, stale incarnation: {e}"));
+                if oversized {
+                    // C13: an item over the 400 KB limit is refused visibly, never truncated
+                    assert!(d.namespace(&run, "big").put_oversized().await.is_err(), "an item over 400 KB was accepted");
+                }
+            },
+            async {
+                match ddb.clean_run(&run).await {
+                    Ok(n) => eprintln!("cleanup: removed {n} items of run {run}"),
+                    Err(e) => panic!("cleanup of run {run} failed: {e}"),
+                }
+            },
+        )
+        .await;
+    }
+
+    /// C1-mp on S3 Standard (DESIGN D14/D22): `CompleteMultipartUpload` with `If-None-Match: *` refuses an existing key and a key
+    /// created between initiate and Complete, and completes on an absent key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_multipart_create_only() {
-        let r = live::multipart_create_only(&env("BEYOND_S3_TEST_BUCKET")).await.unwrap();
+        let r = live::multipart_create_only(&env("BEYOND_S3_TEST_BUCKET"), &live::run_id()).await.unwrap();
         eprintln!("multipart create-only probe: {r:?}");
-        assert!(r.control_on_absent_key == 200, "the control (an absent key) must complete: {r:?}");
-        assert!(r.complete_over_existing == 412 && r.existing_intact, "FINDING: CompleteMultipartUpload with If-None-Match did not refuse an existing key: {r:?}");
+        assert!(r.control_completes, "the control (an absent key) must complete: {r:?}");
+        assert!(r.complete_over_existing == 412 && r.race_refused && r.existing_intact, "FINDING: CompleteMultipartUpload with If-None-Match did not refuse: {r:?}");
     }
 }

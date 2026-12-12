@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 /// Keys per history: two groups of three. Small, so calls collide; one LIST page holds them all.
-pub const KEYS: [Key; 6] = [0, 1, 2, 10, 11, 12];
+pub use super::spec::KEYS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SuiteCfg {
@@ -19,10 +19,12 @@ pub struct SuiteCfg {
     pub spec: SpecCfg,
     /// How many of [`KEYS`] the clients use: fewer, and calls collide more.
     pub nkeys: usize,
+    /// Half the create-only writes are multipart (C1-mp): needs a backend with a `MultipartCreate`.
+    pub multipart: bool,
 }
 
 impl SuiteCfg {
-    pub const CI: SuiteCfg = SuiteCfg { clients: 4, ops_per_client: 9, histories: 40, seed: 1, spec: SpecCfg { lost_retry_rejects: false, conflict_409: false }, nkeys: 6 };
+    pub const CI: SuiteCfg = SuiteCfg { clients: 4, ops_per_client: 9, histories: 40, seed: 1, spec: SpecCfg { lost_retry_rejects: false, conflict_409: false }, nkeys: 6, multipart: false };
 }
 
 struct Clock(AtomicU64);
@@ -51,7 +53,7 @@ impl Rng {
     }
 }
 
-async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -> Vec<Event> {
+async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize, cfg_mp: bool) -> Vec<Event> {
     let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
     let mut etags: HashMap<Key, Vec<String>> = HashMap::new(); // what this client has seen of each key, to condition on later
     let mut out = Vec::with_capacity(n);
@@ -61,7 +63,7 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
         let if_match = || -> Cond { Cond::IfMatch("\"stale-etag\"".into()) };
         let op = match rng.below(100) {
             0..=14 => Op::Put { key, val, cond: Cond::Overwrite },
-            15..=29 => Op::Put { key, val, cond: Cond::Create },
+            15..=29 => Op::Put { key, val, cond: if cfg_mp && rng.below(2) == 0 { Cond::CreateMultipart } else { Cond::Create } },
             30..=49 => {
                 let seen = etags.get(&key).filter(|v| !v.is_empty());
                 let cond = match seen {
@@ -102,7 +104,7 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize) -
 /// One history on `store` under `base`: `cfg.clients` tasks of `cfg.ops_per_client` random calls each.
 pub async fn run_history(store: Arc<dyn ContractStore>, cfg: SuiteCfg, seed: u64) -> Vec<Event> {
     let sh = Arc::new(Shared { store, clock: Clock(AtomicU64::new(1)), next_val: AtomicU64::new(seed.wrapping_mul(1_000_003) << 8 | 1) });
-    let tasks: Vec<_> = (0..cfg.clients).map(|c| tokio::spawn(client(sh.clone(), c, seed * 31 + c as u64, cfg.ops_per_client, cfg.nkeys))).collect();
+    let tasks: Vec<_> = (0..cfg.clients).map(|c| tokio::spawn(client(sh.clone(), c, seed * 31 + c as u64, cfg.ops_per_client, cfg.nkeys, cfg.multipart))).collect();
     let mut h = Vec::new();
     for t in tasks {
         h.extend(t.await.expect("client task"));
@@ -115,6 +117,31 @@ pub struct Summary {
     pub histories: usize,
     pub calls: usize,
     pub ambiguous: usize,
+    /// Calls that got a definite answer, by kind: a backend on which one kind is always ambiguous proves nothing about it.
+    pub definite: std::collections::BTreeMap<&'static str, usize>,
+}
+
+pub fn kind(op: &Op) -> &'static str {
+    match op {
+        Op::Put { cond: Cond::Overwrite, .. } => "put:overwrite",
+        Op::Put { cond: Cond::Create, .. } => "put:create",
+        Op::Put { cond: Cond::CreateMultipart, .. } => "put:create-mp",
+        Op::Put { cond: Cond::IfMatch(_), .. } => "put:if-match",
+        Op::Get { .. } => "get",
+        Op::GetRange { .. } => "range",
+        Op::Head { .. } => "head",
+        Op::Delete { .. } => "delete",
+        Op::DeleteIfMatch { .. } => "delete-if",
+        Op::List { .. } | Op::Probe { .. } => "list",
+    }
+}
+
+impl Summary {
+    /// Every kind in `kinds` got at least `n` definite answers.
+    pub fn at_least(&self, kinds: &[&str], n: usize) -> Result<(), String> {
+        let short: Vec<_> = kinds.iter().filter(|k| self.definite.get(*k).copied().unwrap_or(0) < n).collect();
+        if short.is_empty() { Ok(()) } else { Err(format!("fewer than {n} definite answers for {short:?}: {:?}", self.definite)) }
+    }
 }
 
 /// Run `cfg.histories` histories, each on a fresh store (or a fresh namespace of one) from `fresh(seed)`, and check each against the
@@ -130,6 +157,9 @@ where
         sum.histories += 1;
         sum.calls += h.len();
         sum.ambiguous += h.iter().filter(|e| e.outcome == Outcome::Ambiguous).count();
+        for e in h.iter().filter(|e| e.outcome != Outcome::Ambiguous) {
+            *sum.definite.entry(kind(&e.op)).or_default() += 1;
+        }
         check(&h, cfg.spec).map_err(|v| Violation(format!("seed {seed}: {}", v.0)))?;
     }
     Ok(sum)

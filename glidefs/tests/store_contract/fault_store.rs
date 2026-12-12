@@ -5,7 +5,8 @@
 //! errors are `Error::Generic`: the caller cannot tell them apart, which is the contract (C10, C12). LIST may answer from the
 //! snapshot it took at its call while writes land during its delay: S3 allows that (the list linearizes at its call). It does not
 //! allow a LIST that misses a write completed before it was called: that is the `ListStale` mutant.
-use super::backend::ConditionalDelete;
+use super::backend::{ConditionalDelete, MultipartCreate};
+use super::spec::{Outcome, Reply};
 use super::spec::BODY_LEN;
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
@@ -59,12 +60,16 @@ pub enum Mutant {
     EtagRestartsAfterDelete,
     /// C9: a ranged GET is shifted by one byte.
     RangeOffByOne,
+    /// C1-mp: a multipart create-only upload has no condition at all (what `upload_pack`'s large-pack branch does today).
+    MultipartIgnoresCondition,
+    /// C1-mp: a multipart create-only upload tests the key at INITIATE and writes at Complete: a key created in between is overwritten.
+    MultipartCondAtInitiate,
     /// C11: a quarter of the acknowledged writes are lost right after the acknowledgement.
     DropsAckedWrite,
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 12] = [
+    pub const ALL: [Mutant; 14] = [
         Mutant::IfMatchIgnoresEtag,
         Mutant::CreateOverwrites,
         Mutant::CasNotAtomic,
@@ -76,6 +81,8 @@ impl Mutant {
         Mutant::EtagCollides,
         Mutant::EtagRestartsAfterDelete,
         Mutant::RangeOffByOne,
+        Mutant::MultipartIgnoresCondition,
+        Mutant::MultipartCondAtInitiate,
         Mutant::DropsAckedWrite,
     ];
 }
@@ -360,5 +367,40 @@ impl ConditionalDelete for FaultStore {
             }
         };
         self.after(fate, removed).await.map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait]
+impl MultipartCreate for FaultStore {
+    async fn create(&self, key: &Path, bytes: Vec<u8>) -> Outcome {
+        let Ok(fate) = self.before().await else { return Outcome::Ambiguous };
+        // initiate; a mutant that tests here has looked at the key before the window
+        let seen_at_initiate = self.0.mem.head(key).await.is_ok();
+        if self.is(Mutant::MultipartCondAtInitiate) && seen_at_initiate {
+            return Outcome::Reply(Reply::AlreadyExists);
+        }
+        // the part uploads: the window in which another writer can create the key
+        tokio::time::sleep(Duration::from_micros(1200)).await;
+        // Complete, with If-None-Match: tested and applied as one step
+        let res = {
+            let _g = self.0.apply.lock().await;
+            let mode = if self.is(Mutant::MultipartIgnoresCondition) || self.is(Mutant::MultipartCondAtInitiate) { PutOptions::default() } else { PutOptions::from(PutMode::Create) };
+            let r = self.0.mem.put_opts(key, PutPayload::from(bytes), mode).await;
+            if r.is_ok() {
+                *self.0.count.lock().unwrap().entry(key.clone()).or_default() += 1;
+            }
+            r
+        };
+        match res {
+            Ok(mut p) => {
+                p.e_tag = self.out_etag(key, p.e_tag);
+                match self.after(fate, p).await {
+                    Ok(p) => Outcome::Reply(Reply::PutOk { etag: p.e_tag.unwrap_or_default() }),
+                    Err(_) => Outcome::Ambiguous,
+                }
+            }
+            Err(Error::AlreadyExists { .. }) => Outcome::Reply(Reply::AlreadyExists),
+            Err(_) => Outcome::Ambiguous,
+        }
     }
 }

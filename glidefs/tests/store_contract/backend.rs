@@ -22,9 +22,18 @@ pub trait ConditionalDelete: Send + Sync {
     async fn delete_if_match(&self, key: &Path, etag: &str) -> Result<bool, String>;
 }
 
+/// A create-only MULTIPART write (C1-mp), which `object_store` cannot express: `put_multipart_opts` has no condition. The adapter
+/// initiates, uploads the one part and completes with `If-None-Match: *`; the condition is tested at Complete.
+#[async_trait]
+pub trait MultipartCreate: Send + Sync {
+    /// `PutOk` (applied), `AlreadyExists` (refused: 412, or a 409 conflict), or `Ambiguous`.
+    async fn create(&self, key: &Path, bytes: Vec<u8>) -> Outcome;
+}
+
 pub struct ObjectBackend {
     pub store: Arc<dyn ObjectStore>,
     pub cd: Arc<dyn ConditionalDelete>,
+    pub mp: Option<Arc<dyn MultipartCreate>>,
     pub base: Path,
 }
 
@@ -57,10 +66,13 @@ impl ContractStore for ObjectBackend {
     async fn call(&self, op: &Op) -> Outcome {
         let (s, base) = (&self.store, &self.base);
     match op {
+        Op::Put { key, val, cond: Cond::CreateMultipart } => {
+            self.mp.as_ref().expect("a CreateMultipart op needs a MultipartCreate").create(&key_path(base, *key), body(*val)).await
+        }
         Op::Put { key, val, cond } => {
             let mode = match cond {
                 Cond::Overwrite => PutMode::Overwrite,
-                Cond::Create => PutMode::Create,
+                Cond::Create | Cond::CreateMultipart => PutMode::Create,
                 Cond::IfMatch(e) => PutMode::Update(UpdateVersion { e_tag: Some(e.clone()), version: None }),
             };
             let r = s.put_opts(&key_path(base, *key), PutPayload::from(body(*val)), PutOptions::from(mode)).await;
@@ -109,6 +121,7 @@ impl ContractStore for ObjectBackend {
             Ok(b) => Outcome::Reply(Reply::CondDeleted(b)),
             Err(_) => Outcome::Ambiguous,
         },
+        Op::Probe { .. } => unreachable!("a probe is made by the checker"),
         Op::List { group } => {
             let prefix = group_path(base, *group);
             let mut stream = s.list(Some(&prefix));
