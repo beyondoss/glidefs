@@ -216,6 +216,12 @@ mut_sweep_ignores_version = []
 mut_backoff_unbounded = ["glidefs-kernels/mut_backoff_unbounded"]
 mut_any_error_is_gone = ["glidefs-kernels/mut_any_error_is_gone"]
 mut_queues_unbounded = ["glidefs-kernels/mut_queues_unbounded"]
+mut_register_under_no_reservation = ["glidefs-kernels/mut_register_under_no_reservation"]
+mut_failed_register_keeps_slots = ["glidefs-kernels/mut_failed_register_keeps_slots"]
+mut_delete_ignores_pending = ["glidefs-kernels/mut_delete_ignores_pending"]
+mut_publish_under_other_reservation = ["glidefs-kernels/mut_publish_under_other_reservation"]
+mut_recover_ignores_reservation = ["glidefs-kernels/mut_recover_ignores_reservation"]
+mut_wait_never_gives_up = ["glidefs-kernels/mut_wait_never_gives_up"]
 mut_scan_ignores_ownership = ["glidefs-kernels/mut_scan_ignores_ownership"]
 mut_dv10_today = ["glidefs-kernels/mut_dv10_today"]
 mut_dv12_today = ["glidefs-kernels/mut_dv12_today"]
@@ -579,6 +585,11 @@ required-features = ["fio-bench"]
 name = "fio_verify"
 path = "tests/fio_verify.rs"
 required-features = ["fio-bench"]
+
+[[test]]
+name = "ublk_add_bench"
+path = "tests/ublk_add_bench.rs"
+required-features = ["ublk", "test-utils"]
 
 [[test]]
 name = "zc_glidefs"

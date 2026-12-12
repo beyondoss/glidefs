@@ -413,9 +413,7 @@ impl HandoffCoordinator {
     /// causes the kernel to transition every device to QUIESCED.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub async fn take_ublk_server(&self) -> Result<(), RouterError> {
-        let mut guard = self.router.ublk_server_mutex().lock().await;
-        let old = std::mem::take(&mut *guard);
-        drop(guard);
+        let old = self.router.take_ublk_server_idle().await?;
         if let Err(e) = old.shutdown().await {
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,
@@ -533,9 +531,11 @@ impl HandoffCoordinator {
         if let Some(r) = self.revival_seam() {
             return r;
         }
+        // Swapped once no register is running (`ublk_reserve_kernel::wait_step`); a register or teardown that reserved in the previous server would otherwise
+        // be dropped with it, stranding its delete and leaving its device unnamed.
+        let fresh = crate::block::ublk::UblkServer::new().with_cache_dir(self.router.cache_dir_path().to_path_buf());
+        drop(self.router.replace_ublk_server_idle(fresh).await?);
         let mut server = self.router.ublk_server_mutex().lock().await;
-        *server = crate::block::ublk::UblkServer::new()
-            .with_cache_dir(self.router.cache_dir_path().to_path_buf());
         let exports = self.router.exports_map();
         let get_handler = |name: &str| -> Option<Arc<BlockHandler>> {
             exports.get(name).map(|e| Arc::clone(&e.value().handler))
