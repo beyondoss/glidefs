@@ -19,6 +19,10 @@ mut_attempts_unbounded = []
 mut_attempts_retries_permanent = []
 # mut_backoff_uncapped: see kernels/src/attempts.rs
 mut_backoff_uncapped = []
+# mut_alreadyexists_is_present: see kernels/src/pack_put.rs
+mut_alreadyexists_is_present = []
+# mut_absent_after_conflict_is_ok: see kernels/src/pack_put.rs
+mut_absent_after_conflict_is_ok = []
 # mut_marker_released_unnamed: see kernels/src/marker_release.rs
 mut_marker_released_unnamed = []
 # mut_marker_retired_unconfirmed: see kernels/src/marker_release.rs

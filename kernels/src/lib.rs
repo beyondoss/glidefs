@@ -26,6 +26,7 @@ pub mod multipart_abort;
 pub mod marker_release;
 pub mod pack_index;
 pub mod copy_verdict;
+pub mod pack_put;
 pub mod gc_liveness;
 pub mod live_after;
 pub mod manifest_names;
