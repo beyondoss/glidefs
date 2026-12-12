@@ -25,7 +25,7 @@ fn todo_w2_packs_at_slots() {
 }
 #[test]
 fn todo_w3_create_fork_creating_head() {
-    todo("W3", "create / fork with a Creating head (create_kernel)", "before put_create; put_create landed reply lost; fork after put_create; recheck refused; source purged after recheck");
+    todo("W3", "create / fork with a Creating head (create_kernel); see also w3_fork_of_base_replays_at_every_prefix, red with the observed 409", "before put_create; put_create landed reply lost; fork after put_create; recheck refused; source purged after recheck");
 }
 #[test]
 fn todo_w4_cut_recheck() {

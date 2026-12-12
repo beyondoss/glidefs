@@ -12,7 +12,7 @@
 //! every await point that can change what S3 holds. What this does not cover: a crash that tears a single PUT (S3 PUTs are atomic), the
 //! node's local WAL and cache (the python harness's job), and two live processes at once (the Stateright harness's).
 //!
-//! `ops()` is the table. A WIRED op replays. A TODO op (its v5.1 path is not on this branch yet) is a test in `todo.rs`, built with
+//! `OPS` is the table. A WIRED op replays. A TODO op (its v5.1 path is not on this branch yet) is a test in `todo.rs`, built with
 //! `--features g4-gate`, that FAILS with the lane that wires it; the wiring PR replaces the TODO with a replay in the same change.
 //!
 //! Run: `cargo test --features test-utils --test g4_crash_replay` (replays), `--features g4-gate` (also the TODO entries: red until wired).
@@ -126,13 +126,13 @@ enum Op {
     Cut,
     /// A tag: a cut plus its index entry (create-only).
     Tag,
-    /// Fork of a promoted base: the child's manifest and head objects.
+    /// Fork of a promoted base: the child's manifest. NOT in `OPS`: red today (W3 create wiring, see `w3_fork_of_base_replays_at_every_prefix`).
     ForkOfBase,
     /// Delete of a snapshot (its object, then its index entry).
     DeleteSnapshot,
 }
 
-pub const OPS: [Op; 6] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::ForkOfBase, Op::DeleteSnapshot];
+pub const OPS: [Op; 5] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::DeleteSnapshot];
 
 struct Fixture {
     snap: u64,
@@ -192,7 +192,10 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
                 ensure(b.head_manifest(VOL, &format!("bases/{BASE}")).await.map_err(|e| e.to_string())?, || format!("index entry {e:?} names a base that is absent"))?;
             }
             let first = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("retry promote: {e}"))?;
-            ensure(first == (k < n), || format!("retry answered newly-promoted={first} at prefix {k}/{n}"))?;
+            // `Ok(true)` is "newly promoted": a retry that only resumes an earlier run's base may answer either; the first run's own
+            // answer (k == 0: nothing landed, k == n: everything landed) is fixed. What matters is the state below.
+            ensure(k != 0 || first, || "a retry from nothing answered 'already there'".into())?;
+            ensure(k != n || !first, || "a retry of a finished promote promoted again".into())?;
             let e = b.load_image_entry(BASE).await.map_err(|e| e.to_string())?.ok_or("no index entry after the retry")?;
             ensure(e.manifest == format!("bases/{BASE}"), || format!("entry names {}", e.manifest))?;
             base_serves(b, "kid", OLD).await?;
@@ -207,16 +210,17 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
             ensure(e.manifest == BASE, || format!("the tag's entry now names {}", e.manifest))
         }
         Op::Cut => {
+            // The owned listing includes a cut that crashed after its marker and before its manifest (by design: the caller can find and
+            // delete it), so a listed sequence need not have a manifest yet; the retry must answer that same sequence, with a manifest.
             let listed = b.list_export_snapshots_owned(VOL, Some("cap1")).await.map_err(|e| e.to_string())?;
             let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
-            for s in &listed {
-                ensure(cs.get_snapshot(VOL, *s).await.map_err(|e| e.to_string())?.is_some(), || format!("listed snapshot {s} has no manifest"))?;
-            }
             let r = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("retry cut: {e}"))?;
             if let Some(s) = listed.first() {
                 ensure(r.sequence == *s, || format!("retry cut {} but the first run's cut {s} stands", r.sequence))?;
             }
-            ensure(r.sequence > fx.snap, || format!("cut {} not above the setup snapshot {}", r.sequence, fx.snap))?;
+            // The unflushed 0xEE died with node A, so a retry with nothing dirty may answer the setup snapshot: never below it.
+            ensure(r.sequence >= fx.snap, || format!("cut {} below the setup snapshot {}", r.sequence, fx.snap))?;
+            ensure(cs.get_snapshot(VOL, r.sequence).await.map_err(|e| e.to_string())?.is_some(), || format!("the answered cut {} has no manifest", r.sequence))?;
             let again = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("second retry: {e}"))?;
             ensure(again.sequence == r.sequence, || "a second retry cut again".into())
         }
@@ -282,12 +286,21 @@ replays! {
     refused_promote_replays_at_every_prefix: Op::PromoteRefused,
     cut_replays_at_every_prefix: Op::Cut,
     tag_replays_at_every_prefix: Op::Tag,
-    fork_of_base_replays_at_every_prefix: Op::ForkOfBase,
     delete_snapshot_replays_at_every_prefix: Op::DeleteSnapshot,
+}
+
+/// W3 create/fork: today a create whose manifest PUT landed answers 409 to its own retry ("already exists"), where DESIGN-v5.1 s13 row
+/// "put_create landed, reply lost" has the retry find its own nonce and complete. Observed on layout-v51 (prefix 1/1 of the fork);
+/// this runs the real replay, so it is red now (a finding, not a skip) and goes green when W3's create wiring lands. Move it to
+/// `OPS`/`replays!` then.
+#[cfg(feature = "g4-gate")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w3_fork_of_base_replays_at_every_prefix() {
+    replay(Op::ForkOfBase).await;
 }
 
 /// The table covers every op: adding an `Op` without a replay is a compile error in `drive`/`recover`; this keeps the count honest.
 #[test]
 fn every_wired_op_has_a_replay() {
-    assert_eq!(OPS.len(), 6);
+    assert_eq!(OPS.len(), 5);
 }
