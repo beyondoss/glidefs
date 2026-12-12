@@ -39,6 +39,7 @@ mut_own_conflict_ends_the_drain = []
 mut_cache_serves_unchecked = []
 # A create-only 409 with an absent re-read is retried: it re-creates a volume a purge just deleted (`a_create_only_409_with_an_absent_object_is_a_purge_not_a_retry`).
 mut_create_conflict_retries = []
+mut_halt_without_fence = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
 # manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.

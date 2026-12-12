@@ -314,6 +314,34 @@ pub fn ending_of(f: Failure) -> (e: Ending)
     }
 }
 
+/// Whether a failed publish latches the writer's `fenced` flag, so the write path stops acking writes that can never commit. Every failure does:
+/// each ends the scheduler (`Abandon` or `Halt`), and a stopped scheduler with the write path still acking is the NEW-5 bug (writes acked and never
+/// flushed until a re-attach). `publish_error` asks this, so a new failure kind cannot stop the scheduler and leave the latch off.
+pub open spec fn latches_spec(f: Failure) -> bool {
+    match f {
+        Failure::Raced => !cfg!(feature = "mut_halt_without_fence"),
+        Failure::Fenced | Failure::Gone | Failure::Conflict | Failure::Unversioned => true,
+    }
+}
+
+pub fn latches_fence(f: Failure) -> (b: bool)
+    ensures
+        b == latches_spec(f),
+{
+    match f {
+        Failure::Raced => !cfg!(feature = "mut_halt_without_fence"),
+        Failure::Fenced | Failure::Gone | Failure::Conflict | Failure::Unversioned => true,
+    }
+}
+
+/// A writer whose scheduler stops always stops acking: every failure's ending (`Abandon` or `Halt`) latches the fence, `Raced` included.
+pub proof fn thm_every_failure_that_stops_the_scheduler_latches_the_fence(f: Failure)
+    ensures
+        ending_spec(f) == Ending::Abandon || ending_spec(f) == Ending::Halt,
+        latches_spec(f),
+{
+}
+
 /// The failure a resolution is, if it is one.
 pub open spec fn failure_of(r: Resolution) -> Option<Failure> {
     match r {
@@ -935,6 +963,9 @@ pub proof fn thm_a_delete_during_a_create_only_put_abandons_and_never_recreates(
 
 /// Liveness partner: an abandoned writer that re-attaches reads the (absent) object and its next publish is a create-only PUT that lands:
 /// the volume is re-created by an explicit attach, never by a retry inside the refused publish.
+///
+/// Scope: liveness only. It is not a guarantee that a purged name stays gone: an attach that runs after a purge re-creates the key (the
+/// pre-existing cross-node residual, `router.rs` `Ok(None)` sets `Seen::Absent` then a create-only stamp); the tomb wiring closes that.
 pub proof fn lemma_an_abandoned_writer_exits_by_re_attaching(w: World, id: int, content: Seq<u8>, etag: Seq<u8>)
     requires
         inv(w),
