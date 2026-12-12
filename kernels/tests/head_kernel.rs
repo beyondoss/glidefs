@@ -1,9 +1,13 @@
-//! `glidefs_kernels::head_kernel` (DESIGN-v5 s2): the head register's one `step`, `create`, `delete`, the conflict verdicts, the pending rule and
-//! the codec, called as production calls them. Each test states a theorem of the module; each mutant (`kernels/Cargo.toml`) turns at least one red.
+//! `glidefs_kernels::head_kernel` (DESIGN-v5.1 s2): the head register's `step_owned`, `step_fresh`, `create`, `delete_*`, the conflict verdicts, the
+//! pending rule and the codec, called as production calls them. Each test states a theorem of the module; each mutant (`kernels/Cargo.toml`) turns at
+//! least one red.
+//!
+//! A test cannot forge a predecessor any more than production can: a `Fresh` is made by `decode`, an `Owned` by `Owned::from_attach` (the attach path),
+//! `Owned::applied` (a CAS this test applied) or an `on_conflict` adoption.
 
 use glidefs_kernels::head_kernel::{
-    Checked, Conflict, FMT, Head, HeadEvent, Life, Manifest, OwnView, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Writer, create, decode, delete, encode,
-    fence_token, is_pending, on_conflict, reread, step,
+    Checked, Conflict, FMT, FreshEvent, Fresh, Head, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, create, decode, delete_fresh,
+    delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned,
 };
 
 const VOL: u128 = 1;
@@ -25,16 +29,22 @@ fn head() -> Head {
     }
 }
 
-fn w(h: &Head) -> Writer {
-    Writer { own_ver: h.ver }
+/// Any read of the store: the decoder is the only way to one.
+fn fresh(h: &Head) -> Fresh {
+    decode(&encode(h), WIRE_LEN, true).expect("a valid head decodes")
+}
+
+/// The attach path: a read this writer adopts as its own.
+fn attach(h: &Head) -> Owned {
+    Owned::from_attach(fresh(h))
 }
 
 fn key(h: &Head, tok: u128, seq: u64) -> PackKey {
     PackKey { vol: h.vol, inc: h.inc, tok, seq }
 }
 
-fn commit(h: &Head, held: u128, keys: Vec<PackKey>) -> HeadEvent {
-    HeadEvent::Commit { inc: h.inc, held, manifest: Manifest::Inline(2), content_stored: true, cut_hw: 0, keys }
+fn commit(h: &Head, held: u128, keys: Vec<PackKey>) -> OwnedEvent {
+    OwnedEvent::Commit { inc: h.inc, held, manifest: Manifest::Inline(2), content_stored: true, cut: false, keys }
 }
 
 fn ok(r: Result<Checked, Refusal>) -> Checked {
@@ -44,13 +54,15 @@ fn ok(r: Result<Checked, Refusal>) -> Checked {
 #[test]
 fn a_commit_names_the_next_slot_and_bumps_everything_once() {
     let h = head();
-    let c = ok(step(w(&h), &h, &commit(&h, 10, vec![key(&h, 10, 4)])));
-    assert_eq!(c.cond, 5);
-    assert_eq!(c.head.ver, 6);
-    assert_eq!(c.head.published, 4);
-    assert_eq!(c.head.inc, INC);
-    assert_eq!(c.head.tok, 10);
-    assert_eq!(c.head.manifest, Manifest::Inline(2));
+    let c = ok(step_owned(&attach(&h), &commit(&h, 10, vec![key(&h, 10, 4)])));
+    assert_eq!(c.cond(), 5);
+    let g = c.head();
+    assert_eq!((g.ver, g.published, g.inc, g.tok), (6, 4, INC, 10));
+    assert_eq!(g.manifest, Manifest::Inline(2));
+    // The writer's next commit is conditioned on the version its own CAS wrote.
+    let mine = Owned::applied(&c);
+    let c2 = ok(step_owned(&mine, &commit(g, 10, vec![key(g, 10, 5)])));
+    assert_eq!((c2.cond(), c2.head().ver, c2.head().published), (6, 7, 5));
 }
 
 #[test]
@@ -58,116 +70,130 @@ fn a_commit_naming_a_passed_other_token_or_foreign_slot_is_refused() {
     let h = head();
     let bad = [key(&h, 10, 3), key(&h, 10, 5), key(&h, 11, 4), key(&h, 9, 4), PackKey { inc: 8, ..key(&h, 10, 4) }, PackKey { vol: 2, ..key(&h, 10, 4) }];
     for k in bad {
-        assert_eq!(step(w(&h), &h, &commit(&h, 10, vec![k])), Err(Refusal::OutsideSlot), "{k:?}");
+        assert_eq!(step_owned(&attach(&h), &commit(&h, 10, vec![k])), Err(Refusal::OutsideSlot), "{k:?}");
     }
 }
 
 #[test]
 fn a_superseded_holder_is_fenced_on_every_holder_write() {
     let h = head();
-    let evs = [
-        commit(&h, 9, vec![]),
-        HeadEvent::Claim { inc: INC, held: 9 },
-        HeadEvent::Resize { inc: INC, held: 9, def: 5 },
-        HeadEvent::Promote { inc: INC, held: 9 },
-    ];
-    for e in evs {
-        assert_eq!(step(w(&h), &h, &e), Err(Refusal::Fenced), "{e:?}");
+    assert_eq!(step_owned(&attach(&h), &commit(&h, 9, vec![])), Err(Refusal::Fenced));
+    for e in [FreshEvent::Resize { inc: INC, held: 9, def: 5 }, FreshEvent::Promote { inc: INC, held: 9 }] {
+        assert_eq!(step_fresh(&fresh(&h), &e), Err(Refusal::Fenced), "{e:?}");
     }
-}
-
-#[test]
-fn a_write_conditioned_on_a_head_the_writer_did_not_write_or_adopt_is_stale() {
-    let h = head();
-    let behind = Writer { own_ver: 4 };
-    assert_eq!(step(behind, &h, &commit(&h, 10, vec![])), Err(Refusal::Stale));
-    assert_eq!(step(behind, &h, &HeadEvent::Seize { inc: INC, tok: 11 }), Err(Refusal::Stale));
-    assert_eq!(delete(behind, &h, INC), Err(Refusal::Stale));
 }
 
 #[test]
 fn a_seize_needs_a_strictly_higher_token_and_keeps_the_incarnation() {
     let h = head();
     for t in [0u128, 9, 10] {
-        assert_eq!(step(w(&h), &h, &HeadEvent::Seize { inc: INC, tok: t }), Err(Refusal::NotHigher));
+        assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: t }), Err(Refusal::NotHigher));
     }
-    let c = ok(step(w(&h), &h, &HeadEvent::Seize { inc: INC, tok: 11 }));
-    assert_eq!((c.head.tok, c.head.inc, c.head.ver, c.head.published), (11, INC, 6, 3));
-    assert_eq!(step(w(&h), &h, &HeadEvent::Seize { inc: INC, tok: TOK_MAX }), Err(Refusal::BadToken));
+    let c = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 11 }));
+    assert_eq!((c.head().tok, c.head().inc, c.head().ver, c.head().published), (11, INC, 6, 3));
+    assert_eq!(c.cond(), 5);
+    assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: TOK_MAX }), Err(Refusal::BadToken));
 }
 
 #[test]
 fn a_foreign_incarnation_is_refused_for_every_event_and_reread_says_lineage_lost() {
     let h = head();
-    let evs = [
-        HeadEvent::Commit { inc: 8, held: 10, manifest: Manifest::Inline(2), content_stored: true, cut_hw: 0, keys: vec![] },
-        HeadEvent::Seize { inc: 8, tok: 11 },
-        HeadEvent::Claim { inc: 8, held: 10 },
-        HeadEvent::Resize { inc: 8, held: 10, def: 1 },
-        HeadEvent::Promote { inc: 8, held: 10 },
-        HeadEvent::Live { inc: 8 },
+    let o = [
+        OwnedEvent::Commit { inc: 8, held: 10, manifest: Manifest::Inline(2), content_stored: true, cut: false, keys: vec![] },
+        OwnedEvent::Live { inc: 8 },
     ];
-    for e in evs {
-        assert_eq!(step(w(&h), &h, &e), Err(Refusal::WrongIncarnation), "{e:?}");
+    for e in o {
+        assert_eq!(step_owned(&attach(&h), &e), Err(Refusal::WrongIncarnation), "{e:?}");
     }
-    assert_eq!(reread(&Some(h), 8), Reread::LineageLost);
-    assert_eq!(reread(&Some(h), INC), Reread::Proceed);
+    let f = [
+        FreshEvent::Seize { inc: 8, tok: 11 },
+        FreshEvent::Claim { inc: 8 },
+        FreshEvent::Resize { inc: 8, held: 10, def: 1 },
+        FreshEvent::Promote { inc: 8, held: 10 },
+    ];
+    for e in f {
+        assert_eq!(step_fresh(&fresh(&h), &e), Err(Refusal::WrongIncarnation), "{e:?}");
+    }
+    assert_eq!(reread(&Some(fresh(&h)), 8), Reread::LineageLost);
+    assert_eq!(reread(&Some(fresh(&h)), INC), Reread::Proceed);
     assert_eq!(reread(&None, 8), Reread::NotFound);
 }
 
 #[test]
-fn purging_is_terminal_and_live_only_follows_creating() {
+fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating() {
     let h = head();
-    let p = ok(step(w(&h), &h, &HeadEvent::Claim { inc: INC, held: 10 })).head;
-    assert_eq!((p.life, p.tok), (Life::Purging, TOK_MAX));
-    let wp = w(&p);
+    let claim = ok(step_fresh(&fresh(&h), &FreshEvent::Claim { inc: INC }));
+    let p = *claim.head();
+    assert_eq!((p.life, p.tok, p.ver), (Life::Purging, TOK_MAX, 6));
+    assert_eq!(claim.cond(), 5);
+    let mine = Owned::applied(&claim);
+    for e in [commit(&p, 10, vec![]), OwnedEvent::Live { inc: INC }] {
+        assert_eq!(step_owned(&mine, &e), Err(Refusal::Purging), "{e:?}");
+    }
     for e in [
-        commit(&p, 10, vec![]),
-        HeadEvent::Seize { inc: INC, tok: 11 },
-        HeadEvent::Claim { inc: INC, held: TOK_MAX },
-        HeadEvent::Resize { inc: INC, held: 10, def: 1 },
-        HeadEvent::Promote { inc: INC, held: 10 },
-        HeadEvent::Live { inc: INC },
+        FreshEvent::Seize { inc: INC, tok: 11 },
+        FreshEvent::Claim { inc: INC },
+        FreshEvent::Resize { inc: INC, held: 10, def: 1 },
+        FreshEvent::Promote { inc: INC, held: 10 },
     ] {
-        assert_eq!(step(wp, &p, &e), Err(Refusal::Purging), "{e:?}");
+        assert_eq!(step_fresh(&fresh(&p), &e), Err(Refusal::Purging), "{e:?}");
     }
-    assert_eq!(step(w(&h), &h, &HeadEvent::Live { inc: INC }), Err(Refusal::BadLife));
+    assert_eq!(step_owned(&attach(&h), &OwnedEvent::Live { inc: INC }), Err(Refusal::BadLife));
     let c = Head { life: Life::Creating, ..h };
-    assert_eq!(ok(step(w(&c), &c, &HeadEvent::Live { inc: INC })).head.life, Life::Live);
+    assert_eq!(step_fresh(&fresh(&c), &FreshEvent::Claim { inc: INC }), Err(Refusal::BadLife), "a Creating head is not claimed");
+    assert_eq!(ok(step_owned(&attach(&c), &OwnedEvent::Live { inc: INC })).head().life, Life::Live);
 }
 
 #[test]
-fn a_writer_changes_only_the_fields_it_owns() {
+fn a_writer_changes_only_the_fields_it_owns_and_resize_and_promote_never_raise_the_fence() {
     let h = Head { indexed: true, cut_hw: 9, ..head() };
-    let r = ok(step(w(&h), &h, &HeadEvent::Resize { inc: INC, held: 10, def: 5 })).head;
-    assert_eq!(r, Head { ver: 6, def: 5, ..h });
-    let p = ok(step(w(&h), &h, &HeadEvent::Promote { inc: INC, held: 10 })).head;
-    assert_eq!(p, Head { ver: 6, ..h });
-    let s = ok(step(w(&h), &h, &HeadEvent::Seize { inc: INC, tok: 12 })).head;
-    assert_eq!(s, Head { ver: 6, tok: 12, ..h });
+    let r = ok(step_fresh(&fresh(&h), &FreshEvent::Resize { inc: INC, held: 12, def: 5 }));
+    assert_eq!(*r.head(), Head { ver: 6, def: 5, ..h }, "a resize holding 12 over a stored 10 leaves the token at 10");
+    let p = ok(step_fresh(&fresh(&h), &FreshEvent::Promote { inc: INC, held: 12 }));
+    assert_eq!(*p.head(), Head { ver: 6, ..h }, "a promote holding 12 over a stored 10 leaves the token at 10");
+    let s = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 12 }));
+    assert_eq!(*s.head(), Head { ver: 6, tok: 12, ..h });
 }
 
 #[test]
-fn the_cut_high_water_merges_by_max() {
-    let h = Head { cut_hw: 5, ..head() };
-    for (ev_hw, want) in [(3u64, 5u64), (5, 5), (8, 8)] {
-        let e = HeadEvent::Commit { inc: INC, held: 10, manifest: Manifest::Inline(2), content_stored: true, cut_hw: ev_hw, keys: vec![] };
-        assert_eq!(ok(step(w(&h), &h, &e)).head.cut_hw, want);
+fn a_write_on_a_fresh_read_never_moves_the_chain_of_commits() {
+    let h = Head { cut_hw: 2, indexed: false, ..head() };
+    for e in [
+        FreshEvent::Seize { inc: INC, tok: 11 },
+        FreshEvent::Claim { inc: INC },
+        FreshEvent::Resize { inc: INC, held: 10, def: 5 },
+        FreshEvent::Promote { inc: INC, held: 10 },
+    ] {
+        let g = *ok(step_fresh(&fresh(&h), &e)).head();
+        assert_eq!((g.published, g.manifest, g.cut_hw), (h.published, h.manifest, h.cut_hw), "{e:?}");
     }
+}
+
+#[test]
+fn a_cut_owns_its_commit_and_the_cut_high_water_merges_by_max() {
+    let cut = |h: &Head| OwnedEvent::Commit { inc: h.inc, held: 10, manifest: h.manifest, content_stored: true, cut: true, keys: vec![] };
+    let h = Head { cut_hw: 0, ..head() };
+    let g = *ok(step_owned(&attach(&h), &cut(&h))).head();
+    assert_eq!((g.published, g.cut_hw), (4, 4), "a cut with no dirty block still makes its commit");
+    let h = Head { cut_hw: 9, ..head() };
+    assert_eq!(ok(step_owned(&attach(&h), &cut(&h))).head().cut_hw, 9, "merge by max: a cut never lowers the high-water");
+    assert_eq!(ok(step_owned(&attach(&h), &commit(&h, 10, vec![]))).head().cut_hw, 9, "a plain commit keeps it");
 }
 
 #[test]
 fn a_commit_names_a_spill_only_after_its_content_is_stored() {
     let h = head();
-    let mk = |stored| HeadEvent::Commit { inc: INC, held: 10, manifest: Manifest::Spill(9), content_stored: stored, cut_hw: 0, keys: vec![] };
-    assert_eq!(step(w(&h), &h, &mk(false)), Err(Refusal::NotStored));
-    assert_eq!(ok(step(w(&h), &h, &mk(true))).head.manifest, Manifest::Spill(9));
+    let mk = |stored| OwnedEvent::Commit { inc: INC, held: 10, manifest: Manifest::Spill(9), content_stored: stored, cut: false, keys: vec![] };
+    assert_eq!(step_owned(&attach(&h), &mk(false)), Err(Refusal::NotStored));
+    assert_eq!(ok(step_owned(&attach(&h), &mk(true))).head().manifest, Manifest::Spill(9));
 }
 
 #[test]
-fn the_create_mints_its_own_incarnation() {
-    let h = create(VOL, 9, 4, 10, Life::Creating, 100, Manifest::Inline(1)).unwrap();
+fn the_create_mints_its_own_incarnation_and_is_create_only() {
+    let c = create(VOL, 9, 4, 10, Life::Creating, 100, Manifest::Inline(1)).unwrap();
+    let h = c.head();
     assert_eq!((h.inc, h.ver, h.published, h.cut_hw, h.indexed), (9, 1, 0, 0, false));
+    assert_eq!(c.cond(), 0);
     assert_eq!(create(VOL, 9, 4, TOK_MAX, Life::Live, 1, Manifest::Inline(1)), Err(Refusal::BadToken));
     assert_eq!(create(VOL, 9, 4, 1, Life::Purging, 1, Manifest::Inline(1)), Err(Refusal::BadLife));
 }
@@ -175,14 +201,17 @@ fn the_create_mints_its_own_incarnation() {
 #[test]
 fn a_purge_deletes_only_its_incarnation_at_its_version_and_only_a_clean_head() {
     let h = head();
-    assert_eq!(delete(w(&h), &h, INC + 1), Err(Refusal::WrongIncarnation));
+    assert_eq!(delete_fresh(&fresh(&h), INC + 1, 10), Err(Refusal::WrongIncarnation));
+    assert_eq!(delete_owned(&attach(&h), INC + 1, 10), Err(Refusal::WrongIncarnation));
     let dirty = Head { indexed: true, ..h };
-    assert_eq!(delete(w(&dirty), &dirty, INC), Err(Refusal::NotClean));
+    assert_eq!(delete_fresh(&fresh(&dirty), INC, 10), Err(Refusal::NotClean));
     let cut = Head { cut_hw: 2, ..h };
-    assert_eq!(delete(w(&cut), &cut, INC), Err(Refusal::NotClean));
-    assert_eq!(delete(w(&h), &h, INC), Ok(5));
+    assert_eq!(delete_owned(&attach(&cut), INC, 10), Err(Refusal::NotClean));
+    assert_eq!(delete_fresh(&fresh(&h), INC, 10), Ok(5));
+    assert_eq!(delete_fresh(&fresh(&h), INC, 9), Err(Refusal::Fenced), "a live head is not deleted under a token below the stored one");
     let p = Head { life: Life::Purging, tok: TOK_MAX, indexed: true, cut_hw: 2, ..h };
-    assert_eq!(delete(w(&p), &p, INC), Ok(5));
+    assert_eq!(delete_owned(&attach(&p), INC, 0), Ok(5));
+    assert_eq!(delete_fresh(&fresh(&p), INC, 0), Err(Refusal::NotClean), "a Purging head is deleted by its purge, on the version it wrote");
 }
 
 #[test]
@@ -200,53 +229,81 @@ fn a_key_is_pending_by_incarnation_and_token_order() {
 #[test]
 fn the_codec_roundtrips_and_refuses_trailing_bytes_bad_crc_and_incoherent_heads() {
     for h in [head(), Head { life: Life::Creating, manifest: Manifest::Spill(3), indexed: true, ..head() }, Head { life: Life::Purging, tok: TOK_MAX, ..head() }] {
-        assert_eq!(decode(&encode(&h), WIRE_LEN, true), Some(h));
-        assert_eq!(decode(&encode(&h), WIRE_LEN + 1, true), None, "trailing bytes");
-        assert_eq!(decode(&encode(&h), WIRE_LEN - 1, true), None);
-        assert_eq!(decode(&encode(&h), WIRE_LEN, false), None);
+        assert_eq!(decode(&encode(&h), WIRE_LEN, true).map(|f| *f.head()), Some(h));
+        assert!(decode(&encode(&h), WIRE_LEN + 1, true).is_none(), "trailing bytes");
+        assert!(decode(&encode(&h), WIRE_LEN - 1, true).is_none());
+        assert!(decode(&encode(&h), WIRE_LEN, false).is_none());
     }
     let mut e = encode(&head());
     e.life_tag = 2; // Purging with a token that is not MAX
-    assert_eq!(decode(&e, WIRE_LEN, true), None);
+    assert!(decode(&e, WIRE_LEN, true).is_none());
     let mut e = encode(&head());
     e.fmt = FMT + 1;
-    assert_eq!(decode(&e, WIRE_LEN, true), None);
+    assert!(decode(&e, WIRE_LEN, true).is_none());
     let mut e = encode(&head());
     e.man_tag = 2;
-    assert_eq!(decode(&e, WIRE_LEN, true), None);
+    assert!(decode(&e, WIRE_LEN, true).is_none());
 }
 
-fn own(h: &Head) -> OwnView {
-    OwnView { published: h.published, manifest: h.manifest }
+/// `V_a` (the attach), `V_own` (the last write or adoption) and the stored head, run through `on_conflict`.
+fn verdict(stored: Option<Head>, bytes_equal: bool, held: u128, v_own: &Head, v_a: &Head) -> (Conflict, Option<Head>) {
+    let v = on_conflict(&stored.as_ref().map(fresh), bytes_equal, INC, held, &attach(v_own), &attach(v_a));
+    (v.conflict, v.adopted.map(|o| *o.head()))
 }
 
 #[test]
 fn a_conflict_is_classified_by_what_moved() {
-    let mine = head();
-    let s = |h: Head, eq, held, used| on_conflict(&Some(h), eq, INC, held, &own(&mine), used);
-    assert_eq!(on_conflict(&None, false, INC, 10, &own(&mine), false), Conflict::Gone);
-    assert_eq!(s(mine, true, 10, false), Conflict::Adopt);
-    assert_eq!(s(Head { inc: 8, ..mine }, false, 10, false), Conflict::Gone);
-    assert_eq!(s(Head { tok: 11, ..mine }, false, 10, false), Conflict::Fenced);
-    assert_eq!(s(Head { tok: 11, ..mine }, false, 0, false), Conflict::HaltConflict, "held 0 below a stored token halts");
-    // Only def / indexed / cut_hw moved: rebase.
-    assert_eq!(s(Head { def: 9, cut_hw: 4, ver: 6, ..mine }, false, 10, false), Conflict::Rebase);
-    // The manifest moved at the same published: another writer committed.
-    assert_eq!(s(Head { manifest: Manifest::Inline(2), ..mine }, false, 10, false), Conflict::SlotLost);
-    // A foreign commit: published moved.
-    assert_eq!(s(Head { published: 4, ..mine }, false, 10, false), Conflict::SlotLost);
-    // Held 0 at stored token 0 (the 0/0 caller) loses its slot like any other: it does not halt.
-    let z = Head { tok: 0, ..mine };
-    assert_eq!(on_conflict(&Some(Head { published: 4, ..z }), false, INC, 0, &own(&z), false), Conflict::SlotLost);
-    assert_eq!(on_conflict(&Some(Head { def: 9, ..z }), false, INC, 0, &own(&z), false), Conflict::Rebase);
+    let a = head();
+    assert_eq!(verdict(None, false, 10, &a, &a), (Conflict::Gone, None));
+    assert_eq!(verdict(Some(a), true, 10, &a, &a), (Conflict::Adopt, Some(a)));
+    assert_eq!(verdict(Some(Head { inc: 8, ..a }), false, 10, &a, &a), (Conflict::Gone, None));
+    assert_eq!(verdict(Some(Head { tok: 11, ..a }), false, 10, &a, &a), (Conflict::Fenced, None));
+    assert_eq!(verdict(Some(Head { tok: 11, ..a }), false, 0, &a, &a), (Conflict::HaltConflict, None), "held 0 below a stored token halts");
+    // Only def / indexed / cut_hw moved: rebase, adopting the stored head.
+    let moved = Head { def: 9, cut_hw: 4, ver: 6, ..a };
+    assert_eq!(verdict(Some(moved), false, 10, &a, &a), (Conflict::Rebase, Some(moved)));
+    // Exactly one foreign commit on V_a, nothing written since the attach: the dead predecessor's last CAS.
+    let one = Head { published: 4, ver: 6, manifest: Manifest::Inline(2), ..a };
+    assert_eq!(verdict(Some(one), false, 10, &a, &a), (Conflict::SlotLost, Some(one)));
+    // The 0/0 caller loses its slot like any other.
+    let z = Head { tok: 0, ..a };
+    assert_eq!(verdict(Some(Head { published: 4, ver: 6, ..z }), false, 0, &z, &z).0, Conflict::SlotLost);
+    assert_eq!(verdict(Some(Head { def: 9, ver: 6, ..z }), false, 0, &z, &z).0, Conflict::Rebase);
 }
 
 #[test]
-fn a_second_slot_lost_in_one_attach_halts() {
-    let mine = head();
-    let moved = Head { published: 4, ..mine };
-    assert_eq!(on_conflict(&Some(moved), false, INC, 10, &own(&mine), false), Conflict::SlotLost);
-    assert_eq!(on_conflict(&Some(moved), false, INC, 10, &own(&mine), true), Conflict::HaltSecondSlotLost);
+fn a_manifest_that_moved_at_the_same_published_is_a_live_peer_not_a_rebase() {
+    let a = head();
+    let stored = Head { manifest: Manifest::Inline(2), ver: 6, ..a };
+    assert_eq!(verdict(Some(stored), false, 10, &a, &a), (Conflict::LivePeer, None));
+}
+
+#[test]
+fn a_foreign_commit_after_this_process_wrote_is_a_live_peer() {
+    let a = head();
+    // This process wrote (V_own past V_a); the stored head is one commit past V_a but is not the writer's own bytes.
+    let own = Head { ver: 6, published: 4, manifest: Manifest::Inline(2), ..a };
+    let stored = Head { ver: 6, published: 4, manifest: Manifest::Inline(3), ..a };
+    assert_eq!(verdict(Some(stored), false, 10, &own, &a), (Conflict::LivePeer, None));
+}
+
+#[test]
+fn a_second_foreign_commit_in_one_attach_is_a_live_peer_and_halts_with_nothing_adopted() {
+    let a = head();
+    let one = Head { published: 4, ver: 6, manifest: Manifest::Inline(2), ..a };
+    assert_eq!(verdict(Some(one), false, 10, &a, &a), (Conflict::SlotLost, Some(one)));
+    // After the SlotLost adoption V_own is the adopted head; V_a stays. A second foreign commit:
+    let two = Head { published: 5, ver: 7, manifest: Manifest::Inline(3), ..a };
+    assert_eq!(verdict(Some(two), false, 10, &one, &a), (Conflict::LivePeer, None));
+}
+
+#[test]
+fn a_fresh_read_that_is_not_an_adoption_is_never_adopted() {
+    let a = head();
+    for (stored, held) in [(None, 10), (Some(Head { inc: 8, ..a }), 10), (Some(Head { tok: 11, ..a }), 10), (Some(Head { tok: 11, ..a }), 0)] {
+        let (c, adopted) = verdict(stored, false, held, &a, &a);
+        assert!(adopted.is_none(), "{c:?}");
+    }
 }
 
 #[test]
@@ -271,44 +328,60 @@ fn every_admitted_write_keeps_the_invariants() {
                     for indexed in [false, true] {
                         let h = Head { life, tok, published, cut_hw, indexed, ..head() };
                         for held in [0u128, 4, 5, 10, 11] {
-                            let evs = [
+                            let owned_evs = [
                                 commit(&h, held, vec![key(&h, held, published + 1)]),
-                                HeadEvent::Commit { inc: INC, held, manifest: Manifest::Spill(3), content_stored: false, cut_hw: 2, keys: vec![] },
-                                HeadEvent::Seize { inc: INC, tok: held },
-                                HeadEvent::Claim { inc: INC, held },
-                                HeadEvent::Resize { inc: INC, held, def: 1 },
-                                HeadEvent::Promote { inc: INC, held },
-                                HeadEvent::Live { inc: INC },
+                                OwnedEvent::Commit { inc: INC, held, manifest: Manifest::Spill(3), content_stored: false, cut: true, keys: vec![] },
+                                OwnedEvent::Commit { inc: INC, held, manifest: Manifest::Inline(3), content_stored: false, cut: true, keys: vec![] },
+                                OwnedEvent::Live { inc: INC },
                             ];
-                            for e in evs {
-                                for own_ver in [h.ver, h.ver + 1] {
-                                    let r = step(Writer { own_ver }, &h, &e);
-                                    if own_ver != h.ver {
-                                        assert_eq!(r, Err(Refusal::Stale), "{h:?} {e:?}");
-                                        continue;
+                            let fresh_evs = [
+                                FreshEvent::Seize { inc: INC, tok: held },
+                                FreshEvent::Claim { inc: INC },
+                                FreshEvent::Resize { inc: INC, held, def: 1 },
+                                FreshEvent::Promote { inc: INC, held },
+                            ];
+                            let mut results: Vec<(Option<&OwnedEvent>, Option<&FreshEvent>, Checked)> = vec![];
+                            for e in &owned_evs {
+                                if let Ok(c) = step_owned(&attach(&h), e) {
+                                    results.push((Some(e), None, c));
+                                }
+                            }
+                            for e in &fresh_evs {
+                                if let Ok(c) = step_fresh(&fresh(&h), e) {
+                                    results.push((None, Some(e), c));
+                                }
+                            }
+                            for (oe, fe, c) in results {
+                                let g = *c.head();
+                                n += 1;
+                                assert_eq!(c.cond(), h.ver);
+                                assert_eq!((g.fmt, g.vol, g.inc, g.ver), (FMT, h.vol, h.inc, h.ver + 1), "{h:?} {oe:?} {fe:?}");
+                                assert!(g.tok >= h.tok && g.published >= h.published && g.cut_hw >= h.cut_hw, "{h:?} {oe:?} {fe:?}");
+                                assert_ne!(h.life, Life::Purging, "purging is terminal");
+                                assert_eq!(g.life == Life::Purging, g.tok == TOK_MAX, "valid head {g:?}");
+                                if let Some(e) = fe {
+                                    assert_eq!((g.published, g.manifest, g.cut_hw), (h.published, h.manifest, h.cut_hw), "{e:?}");
+                                    if !matches!(e, FreshEvent::Seize { .. } | FreshEvent::Claim { .. }) {
+                                        assert_eq!(g.tok, h.tok, "{e:?} never raises the fence");
                                     }
-                                    let Ok(c) = r else { continue };
-                                    let g = c.head;
-                                    n += 1;
-                                    assert_eq!(c.cond, h.ver);
-                                    assert_eq!((g.fmt, g.vol, g.inc, g.ver), (FMT, h.vol, h.inc, h.ver + 1), "{h:?} {e:?}");
-                                    assert!(g.tok >= h.tok && g.published >= h.published && g.cut_hw >= h.cut_hw, "{h:?} {e:?}");
-                                    assert_ne!(h.life, Life::Purging, "purging is terminal");
-                                    assert_eq!(g.life == Life::Purging, g.tok == TOK_MAX, "valid head {g:?}");
-                                    if !matches!(e, HeadEvent::Commit { .. }) {
-                                        assert_eq!((g.published, g.manifest, g.cut_hw), (h.published, h.manifest, h.cut_hw));
-                                    }
-                                    if !matches!(e, HeadEvent::Resize { .. }) {
+                                    if !matches!(e, FreshEvent::Resize { .. }) {
                                         assert_eq!(g.def, h.def);
                                     }
-                                    if !matches!(e, HeadEvent::Promote { .. }) {
+                                    if !matches!(e, FreshEvent::Promote { .. }) {
                                         assert_eq!(g.indexed, h.indexed);
                                     }
-                                    if let HeadEvent::Commit { keys, .. } = &e {
-                                        for k in keys {
-                                            assert!(is_pending(&h, k), "{h:?} {k:?}");
-                                            assert_eq!((k.seq, k.tok), (g.published, g.tok));
-                                        }
+                                    if matches!(e, FreshEvent::Claim { .. }) {
+                                        assert_eq!(h.life, Life::Live, "a claim needs a live head");
+                                    }
+                                }
+                                if let Some(OwnedEvent::Commit { keys, cut, .. }) = oe {
+                                    assert_eq!(g.published, h.published + 1);
+                                    if *cut {
+                                        assert!(g.cut_hw >= g.published && g.cut_hw >= 1);
+                                    }
+                                    for k in keys {
+                                        assert!(is_pending(&h, k), "{h:?} {k:?}");
+                                        assert_eq!((k.seq, k.tok), (g.published, g.tok));
                                     }
                                 }
                             }
@@ -319,4 +392,31 @@ fn every_admitted_write_keeps_the_invariants() {
         }
     }
     assert!(n > 100, "{n}");
+}
+
+/// M8: `Owned::from_attach` is the one constructor that makes a version this writer owns out of a read. It has exactly the three call sites of
+/// DESIGN-v5.1 s2.1 (the attach/seize path, the create, the handoff successor's adopt). Nothing calls it yet: wiring (#236) adds them here, by path.
+#[test]
+fn owned_from_attach_has_only_the_listed_call_sites() {
+    const ALLOWED: &[&str] = &[];
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, hits);
+            } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("kernels/src/head_kernel.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                if text.contains("Owned::from_attach(") {
+                    hits.push(p.display().to_string());
+                }
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut hits = vec![];
+    for d in ["glidefs/src", "kernels/src"] {
+        walk(&root.join(d), &mut hits);
+    }
+    hits.retain(|h| !ALLOWED.iter().any(|a| h.ends_with(a)));
+    assert!(hits.is_empty(), "Owned::from_attach called outside the listed sites: {hits:?}");
 }
