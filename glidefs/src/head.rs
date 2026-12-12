@@ -374,6 +374,8 @@ impl HeadRegister {
         let key = key_of(name);
         let mut tries = 0u32;
         loop {
+            // CE-D1: a grant of an existing head is made against the paired table only (DynamoDB re-validates its TableId; S3: nothing).
+            self.store.before_grant().await?;
             let io = Io::new(&*self.store, &key, vec![], Body::default());
             let Some(f) = io.read().await? else { return Err(Error::NotFound) };
             let r = io.last_read(&f)?;

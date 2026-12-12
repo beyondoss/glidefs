@@ -167,6 +167,7 @@ impl Collector {
                 c.del = Some((keys.clone(), 0, vec![]));
                 vec![Move::local(Site::V51Delete, format!("delete {} keys", keys.len()), c)]
             }
+            Next::PairCheck => unreachable!("the model runs an S3 pool"),
             Next::Done { .. } | Next::NoVerdict { .. } => vec![],
         }
     }
@@ -174,11 +175,11 @@ impl Collector {
     fn dec_of(key: &Key, body: &Body) -> Dec {
         match body {
             Body::Head { packs, inc, tok, published, .. } => {
-                Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs) }
+                Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs), spill: None }
             }
-            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs) },
+            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs), spill: None },
             Body::Rec => Dec::Record,
-            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs) },
+            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs), spill: None },
             _ => {
                 let _ = key;
                 Dec::Undecodable
