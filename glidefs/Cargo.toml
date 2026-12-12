@@ -323,6 +323,8 @@ mut_legacy_retries_any_error = ["glidefs-kernels/mut_legacy_retries_any_error"]
 tokio-console = ["dep:console-subscriber"]
 # Enable test utilities (skip_recovery_for_test, etc.) for integration tests
 test-utils = []
+# G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
+g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
 docker-tests = ["test-utils"]
 # Expose protocol types for fuzzing
@@ -553,3 +555,8 @@ required-features = ["ublk", "test-utils"]
 name = "handoff_durability"
 path = "tests/handoff_durability.rs"
 required-features = ["fio-bench", "ublk"]
+
+[[test]]
+name = "g4_crash_replay"
+path = "tests/g4_crash_replay/main.rs"
+required-features = ["test-utils"]
