@@ -129,7 +129,7 @@ fn the_extremes_round_trip() {
 }
 
 /// A purge refuses a pack, a spill, a chunk and a snapshot object (the object, its tomb, the incarnation tomb) of any pool, and deletes the
-/// other families' keys and every key it deleted before the new layout (`mut_purge_gate_admits_packs`, `mut_purge_deletes_snapshot_object`).
+/// other families' keys and every key it deleted before the new layout (`mut_purge_gate_admits_packs`, `mut_purge_deletes_snapshot_object`, `mut_purge_refuses_manifest`).
 #[test]
 fn the_purge_gate_refuses_what_only_gc_removes() {
     let key = |fam: Fam, p: &[u8], d: &[u8]| String::from_utf8(build(p, d, &KeyArgs { inc: INC, tok: TOK, seq: 7, cid: 9, ..args(fam, b"vol", b"owner") })).unwrap();
