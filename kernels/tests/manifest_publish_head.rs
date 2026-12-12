@@ -3,7 +3,6 @@
 //! the stored head does not name. Red under `mut_rebase_when_manifest_moved`, `mut_slot_lost_unbounded`, `mut_zero_held_conflict_halts`,
 //! `mut_slot_lost_abandons`, `mut_live_peer_silent`, `mut_restage_skips_syncing` and `mut_slot_lost_keeps_old_keys`.
 use glidefs_kernels::manifest_publish::{
-    AbsentVerdict, Mode, absent_after_refusal,
     BlockState, HeadEnding, HeadFailure, HeadResolution, HeadView, LocalBlock, head_ending_of, head_failure_of_resolution, head_on_conflict,
     restage_plan,
 };
@@ -143,14 +142,4 @@ fn restage_covers_every_unnamed_local_block() {
     assert_eq!(restage_plan(&stored, &local), vec![1, 2, 3, 4]);
     assert_eq!(restage_plan(&[], &[]), Vec::<u64>::new());
     assert_eq!(restage_plan(&[], &[block(9, BlockState::Dirty, Some(1))]), vec![9]);
-}
-
-/// `mut_create_conflict_is_gone` (P1, gfs-create-409-manifest-gone): S3 can refuse a create-only PUT with 409 while the key is absent. With no
-/// tomb that is a retryable conflict, never a purge; a real purge (a tomb, or a conditional PUT whose version was deleted) still abandons.
-#[test]
-fn a_create_only_conflict_with_an_absent_object_is_retried_not_a_purge() {
-    assert_eq!(absent_after_refusal(Mode::CreateOnly, false), AbsentVerdict::Retry);
-    assert_eq!(absent_after_refusal(Mode::CreateOnly, true), AbsentVerdict::Purged, "a tomb names the purge");
-    assert_eq!(absent_after_refusal(Mode::Conditional, false), AbsentVerdict::Purged, "a version existed and is gone");
-    assert_eq!(absent_after_refusal(Mode::Conditional, true), AbsentVerdict::Purged);
 }

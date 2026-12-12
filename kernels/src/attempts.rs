@@ -44,9 +44,6 @@ pub enum Site {
     /// `cli::gc::remove_own_claim`: the collector's delete of its own layer or blob claim failed; then the claim is counted and left (only the
     /// owner's token may remove it, so a later pass cannot).
     ClaimRelease,
-    /// `ContentStore::publish_manifest`: a create-only PUT refused (S3 409 ConditionalRequestConflict) while the re-read finds the key absent and no
-    /// tomb names a purge; then `ManifestRaced` (the dirty data is kept).
-    ManifestCreateConflict,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -60,7 +57,6 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
-        Site::ManifestCreateConflict => 3,
     }
 }
 
@@ -80,7 +76,6 @@ pub fn bound(s: Site) -> (n: u32)
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
-        Site::ManifestCreateConflict => 3,
     }
 }
 
