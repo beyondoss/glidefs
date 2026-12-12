@@ -66,6 +66,7 @@ fn a_commit_names_the_next_slot_of_its_own_token_only() {
     assert!(!may_name_exec(pred, 5, pack(1, 5, 12)));
     assert!(!may_name_exec(pred, 5, pack(1, 5, 10)));
     assert!(!may_name_exec(pred, 4, pack(1, 4, 11)));
+    assert!(!may_name_exec(pred, 6, pack(1, 6, 11)), "a holder above the head's token names nothing");
     assert!(!may_name_exec(pred, 5, pack(2, 5, 11)));
     assert!(!may_name_exec(pred, 5, pack(1, 6, 11)));
     assert!(!may_name_exec(pred, 5, PackX { vol: W, ..pack(1, 5, 11) }));
@@ -73,4 +74,11 @@ fn a_commit_names_the_next_slot_of_its_own_token_only() {
     assert!(!may_name_exec(top, 5, pack(1, 5, 0)));
     // what a commit names is pending: never dead at the head it was named against
     assert!(pending_exec(pack(1, 5, 11), Some(pred)));
+}
+
+#[test]
+fn the_slot_at_published_is_pending_and_the_one_below_is_not() {
+    let h = head(1, 5, 10);
+    assert!(pending_exec(pack(1, 5, 10), Some(h)));
+    assert!(!pending_exec(pack(1, 5, 9), Some(h)));
 }

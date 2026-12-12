@@ -21,9 +21,18 @@
 //! `h/{h}/{vol}` for the key's own volume; a head read for another volume is `pending`), read after the key was listed, so after the incarnation
 //! of the key began; an incarnation nonce is minted by the create and never reused, so a head that is not of `inc` never becomes one.
 //!
+//! Premises, named. [`head_step`] (tok and `published` only rise within an incarnation, an incarnation that left never returns) is the
+//! environment K1 (#232, `head_kernel`) discharges: `thm_head_counters_monotone`, `thm_counters_never_fall_along_any_chain`, `thm_head_inc_is_fixed`.
+//! Until K1 and this module are wired together it is a `requires` of [`thm_dead_is_stable`], tracked as `gfs-pack-window-wiring`
+//! (`kernels/AHEAD.toml`). Its second half, a head that is not of `inc` at a read never becomes one, rests on create ordering (D18, s6.1-6.2):
+//! `put_create` puts the head before any `p/` or `m/` key of the incarnation. K1 states `may_name`/`pending` over its own types; the wiring lane
+//! makes one of the two the definition and the other a call (tracked in the same row).
+//!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_higher_tok_reads_dead` (a key above the head's token is not pending),
 //! `mut_pending_ignores_inc` (a head of another incarnation still holds the key), `mut_delete_pending` (dead ignores pending),
-//! `mut_absent_head_reads_pending` (no head keeps every key forever: the liveness partner).
+//! `mut_absent_head_reads_pending` (no head keeps every key forever: the liveness partner), `mut_pending_gt` (the slot at `published` is released:
+//! `thm_the_slot_at_published_is_pending`), `mut_may_name_any_tok` (a holder above the head's token names too:
+//! `thm_may_name_is_the_next_slot_of_the_held_token`).
 
 #[allow(unused_imports)] // `Key` is read by the spec fns only
 use crate::key_grammar::{Fam, Key};
@@ -44,12 +53,36 @@ pub open spec fn is_pack_key(k: Key) -> bool {
     k.fam == Fam::Pack || k.fam == Fam::Spill
 }
 
+/// The slot at `published` is still the writer's to name (D15's `>=`, the strict side of s4.4).
+#[cfg(not(feature = "mut_pending_gt"))]
+pub open spec fn slot_held(seq: int, published: int) -> bool {
+    seq >= published
+}
+
+/// Mutation `mut_pending_gt`: the slot at `published` is released (a model-only relaxation).
+#[cfg(feature = "mut_pending_gt")]
+pub open spec fn slot_held(seq: int, published: int) -> bool {
+    seq > published
+}
+
+/// The token a commit holds is the head's token (s4.1 `P.tok == held_tok == pred.tok`).
+#[cfg(not(feature = "mut_may_name_any_tok"))]
+pub open spec fn held_is_head_tok(held: int, head_tok: int) -> bool {
+    held == head_tok
+}
+
+/// Mutation `mut_may_name_any_tok`: a holder with a token above the head's may name too.
+#[cfg(feature = "mut_may_name_any_tok")]
+pub open spec fn held_is_head_tok(held: int, head_tok: int) -> bool {
+    held >= head_tok
+}
+
 /// `pending(P, H)`: the writer of `P`'s volume may still name `P`.
 #[cfg(not(any(feature = "mut_higher_tok_reads_dead", feature = "mut_pending_ignores_inc", feature = "mut_absent_head_reads_pending")))]
 pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     match h {
         None => false,
-        Some(h) => h.vol != k.vol || (h.inc == k.inc && (k.tok > h.tok || (k.tok == h.tok && k.seq >= h.published))),
+        Some(h) => h.vol != k.vol || (h.inc == k.inc && (k.tok > h.tok || (k.tok == h.tok && slot_held(k.seq, h.published)))),
     }
 }
 
@@ -58,7 +91,7 @@ pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
 pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     match h {
         None => false,
-        Some(h) => h.vol != k.vol || (h.inc == k.inc && (k.tok == h.tok && k.seq >= h.published)),
+        Some(h) => h.vol != k.vol || (h.inc == k.inc && (k.tok == h.tok && slot_held(k.seq, h.published))),
     }
 }
 
@@ -67,7 +100,7 @@ pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
 pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     match h {
         None => false,
-        Some(h) => h.vol != k.vol || (k.tok > h.tok || (k.tok == h.tok && k.seq >= h.published)),
+        Some(h) => h.vol != k.vol || (k.tok > h.tok || (k.tok == h.tok && slot_held(k.seq, h.published))),
     }
 }
 
@@ -76,7 +109,7 @@ pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
 pub open spec fn pending(k: Key, h: Option<HeadV>) -> bool {
     match h {
         None => true,
-        Some(h) => h.vol != k.vol || (h.inc == k.inc && (k.tok > h.tok || (k.tok == h.tok && k.seq >= h.published))),
+        Some(h) => h.vol != k.vol || (h.inc == k.inc && (k.tok > h.tok || (k.tok == h.tok && slot_held(k.seq, h.published)))),
     }
 }
 
@@ -96,7 +129,7 @@ pub open spec fn dead(k: Key, named: bool, h: Option<HeadV>) -> bool {
 /// the next slot of the token it holds, in the volume and incarnation of `pred`. (A key that is not new, carried over or copied from a root, is
 /// not named by this rule.)
 pub open spec fn may_name(pred: HeadV, held_tok: int, k: Key) -> bool {
-    is_pack_key(k) && k.vol == pred.vol && k.inc == pred.inc && k.tok == held_tok && held_tok == pred.tok && k.seq == pred.published + 1
+    is_pack_key(k) && k.vol == pred.vol && k.inc == pred.inc && k.tok == held_tok && held_is_head_tok(held_tok, pred.tok) && k.seq == pred.published + 1
 }
 
 /// One step of a volume's head history seen by a key of `k`'s incarnation: both versions are the volume's; once a head is of `k.inc`
@@ -169,6 +202,32 @@ pub proof fn thm_pending_fails_closed_above_head(k: Key, h: HeadV, named: bool)
 pub proof fn thm_pending_fails_closed_on_another_volume(k: Key, h: HeadV, named: bool)
     requires h.vol != k.vol,
     ensures pending(k, Some(h)), !dead(k, named, Some(h)),
+{
+}
+
+/// D15 / s4.4: the slot AT `published` is pending, not released (`>=`, never `>`): the commit that moved `published` there may not have
+/// landed its pack's name yet, and a PUT of that slot may still be in flight.
+pub proof fn thm_the_slot_at_published_is_pending(k: Key, h: HeadV)
+    requires h.vol == k.vol, h.inc == k.inc, k.tok == h.tok, k.seq == h.published,
+    ensures pending(k, Some(h)),
+{
+}
+
+/// The slot just below `published` is released (the boundary from the other side): `published - 1` is not pending, so the pair pins `>=`.
+pub proof fn thm_the_slot_below_published_is_not_pending(k: Key, h: HeadV)
+    requires h.vol == k.vol, h.inc == k.inc, k.tok == h.tok, k.seq == h.published - 1,
+    ensures !pending(k, Some(h)),
+{
+}
+
+/// s4.1: a commit names exactly the next slot of the token it holds, and the token it holds is the head's (`P.tok == held_tok == pred.tok`,
+/// `P.seq == pred.published + 1`): a holder with a token above the head's names nothing, a key at any other slot is not named.
+pub proof fn thm_may_name_is_the_next_slot_of_the_held_token(pred: HeadV, held_tok: int, k: Key)
+    ensures
+        may_name(pred, held_tok, k) <==> (is_pack_key(k) && k.vol == pred.vol && k.inc == pred.inc && k.tok == held_tok
+            && held_tok == pred.tok && k.seq == pred.published + 1),
+        held_tok > pred.tok ==> !may_name(pred, held_tok, k),
+        may_name(pred, held_tok, k) ==> k.seq > pred.published,
 {
 }
 
@@ -308,7 +367,10 @@ pub fn pending_exec(k: PackX, h: Option<HeadX>) -> (r: bool)
             if k.tok > h.tok {
                 return true;
             }
-            k.tok == h.tok && k.seq >= h.published
+            #[cfg(not(feature = "mut_pending_gt"))]
+            { k.tok == h.tok && k.seq >= h.published }
+            #[cfg(feature = "mut_pending_gt")]
+            { k.tok == h.tok && k.seq > h.published }
         },
     }
 }
@@ -340,7 +402,11 @@ pub fn may_name_exec(pred: HeadX, held_tok: u128, k: PackX) -> (r: bool)
         Fam::Spill => true,
         _ => false,
     };
-    is_pack && crate::purge_gate::slices_eq(k.vol, pred.vol) && k.inc == pred.inc && k.tok == held_tok && held_tok == pred.tok
+    #[cfg(not(feature = "mut_may_name_any_tok"))]
+    let held_ok = held_tok == pred.tok;
+    #[cfg(feature = "mut_may_name_any_tok")]
+    let held_ok = held_tok >= pred.tok;
+    is_pack && crate::purge_gate::slices_eq(k.vol, pred.vol) && k.inc == pred.inc && k.tok == held_tok && held_ok
         && pred.published < u64::MAX && k.seq == pred.published + 1
 }
 

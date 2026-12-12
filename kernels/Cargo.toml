@@ -551,6 +551,10 @@ mut_pending_ignores_inc = []
 mut_delete_pending = []
 # K3 pack_window: no head keeps every key (liveness partner): `lemma_a_dead_pack_is_reclaimed`; test `kernels/tests/pack_window.rs`.
 mut_absent_head_reads_pending = []
+# K3 pack_window: the slot at `published` is released: `thm_the_slot_at_published_is_pending`; test `kernels/tests/pack_window.rs`.
+mut_pending_gt = []
+# K3 pack_window: a holder above the head's token may name: `thm_may_name_is_the_next_slot_of_the_held_token`; test `kernels/tests/pack_window.rs`.
+mut_may_name_any_tok = []
 
 # compaction_kernel: the oldest entry of an offset wins the merge: Verus red on `compaction_kernel::merge_newest`; kernels `tests/compaction_kernel.rs` `the_newest_entry_of_an_offset_wins`.
 mut_compaction_drops_newest = []

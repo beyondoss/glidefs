@@ -149,6 +149,7 @@ mut_marker_forgets_failed	-	kernels	-
 mut_marker_never_reclaimed	-	kernels	-
 mut_marker_released_unnamed	-	kernels	-
 mut_marker_retired_unconfirmed	-	kernels	-
+mut_may_name_any_tok	y	kernels	-
 mut_move_forgets_syncing	claimed	kernels	GATES-1
 mut_mp_abort_never_gives_up	-	kernels	-
 mut_mp_completing_not_aborted	-	kernels	-
@@ -163,6 +164,7 @@ mut_named_block_reads_zero	-	kernels	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_nonce_dropped_from_key	y	kernels	-
+mut_pending_gt	y	kernels	-
 mut_pending_ignores_inc	y	kernels	-
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
