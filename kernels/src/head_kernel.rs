@@ -1,56 +1,41 @@
-//! The per-volume head register as a pure kernel: every decision about the one linearizable object that holds a volume's mutable state
-//! (metastore design v2, "the volume is one register"), proven with Verus and meant to be called verbatim by the head store's CAS loop.
-//! Nothing in the data path calls it yet: the layout decision (v1 or v2) comes first, then the wiring.
+//! The per-volume head register as a pure kernel (metastore DESIGN-v5 s2, D25): every decision about the one object that holds a volume's
+//! mutable state, proven with Verus, to be called verbatim by the head store's writers. Nothing in the data path calls it yet: the
+//! `MetaStore` trait (#236) wires it, and the trait accepts only a [`Checked`] that [`step`] returned.
 //!
-//! The head is [`Head`]: an incarnation `nonce`, the fence `(token)` of its holder, a [`Life`] (attached or asleep), a definition digest, a
-//! manifest reference, and the pack window `[published, reserved)`. A pack of the current generation is *pending* when its seq is in the window;
-//! below `published` it is named by the manifest, at or above `reserved` it was never reserved. The register itself is [`Reg`]: absent or
-//! one head. [`step`] is the whole transition: from `(register, event)` to a [`Verdict`] and the new register. A refusal changes nothing.
-//! The store's CAS makes the register the one the caller read, so deciding on the head read is deciding on the head stored.
+//! The head is [`Head`]: `fmt`, `vol`, `inc` (the incarnation nonce, minted by the create), `ver` (+1 on every write), `tok` (the composite fence
+//! token, `u128::MAX` = the purge claim), `life` (`Creating` -> `Live` -> `Purging`, terminal), `def`, `published` (the number of commits: the slot of
+//! the last one), `cut_hw`, `indexed` and `manifest` (inline, or a spill key). There is no reserved window: a commit names its packs at the slot
+//! `published + 1` and nothing else (the slot rule, v5 s4.4).
 //!
-//! * [`Event::Create`]: create-only, and the create MINTS the nonce itself (D19): the head's nonce is the create's own `draw` (fresh randomness the
-//!   creating node draws at the create), never the incarnation the command carried (`caller_inc`, ignored). The new head is empty (token as
-//!   given, window `[0, 0)`). An existing head answers `Exists` and stays.
-//! * [`Event::Seize`] (attach, wake): the new token must exceed the head's. It installs the new fence, attaches, and closes the old holder's
-//!   window (`published := reserved`: whatever the old holder reserved and never published is garbage on arrival).
-//! * [`Event::Reserve`]: the holder widens the window (`reserved += k`) before it PUTs any pack in it.
-//! * [`Event::Publish`]: the holder names the next `n` packs of its window (`published += n`) and swaps the manifest in one CAS.
-//! * [`Event::Sleep`]: the holder's last publish; it also closes its window and leaves the head `Asleep`.
-//! * [`Event::Rebase`]: the holder writes the head with its own view of the window counters (a rebase, a cut, a resize); the counters merge by
-//!   max, never overwrite (D15). There is no reaper (D16): a crashed holder's open window closes at the next seize, detach or purge.
-//! * [`Event::Delete`]: conditional on the head the deleter read (`seen`, the whole head: the ETag); the same incarnation is implied. It deletes
-//!   no pack (D13): the head is the only thing removed; the collector reclaims packs.
-//! * [`resolve`]: an ambiguous outcome (timeout, lost response) is resolved by a re-read of the register: it landed, it did not (retry the
-//!   transition on what was read), or another writer moved the register (lost). [`reread`]: after a `WrongIncarnation` or `Gone` the re-read
-//!   answers `Proceed`, `LineageLost` or `NotFound`, a definite answer for every event kind.
+//! * [`step`]`(writer, pred, ev)`: every head write but the create and the delete. `pred` is the head the CAS is conditioned on, and the CAS is
+//!   conditioned on the version THIS writer last wrote or adopted ([`Writer::own_ver`], F2): a `pred` of any other version is refused `Stale` and
+//!   goes through [`on_conflict`]. The result is a [`Checked`], the only thing the store accepts; it carries the version the CAS is conditioned on,
+//!   so a CAS on a fresh read cannot be written. Each [`HeadEvent`] carries only the fields its writer owns; every other field is copied from
+//!   `pred` ([`thm_step_keeps_unowned_fields`]). `inc` is fixed, `ver` rises by 1, `tok`, `published` and `cut_hw` merge by max, `life` moves
+//!   `Creating -> Live -> Purging` only.
+//! * [`create`]: mints the nonce from its own draw (D19), never from the caller's command.
+//! * [`delete`]: the conditional delete of the head (purge, last): at the writer's own version, for the expected incarnation, only a `Purging` head
+//!   or a head with nothing to clean (`cut_hw == 0`, not indexed).
+//! * [`on_conflict`]: after a refused or ambiguous CAS, the verdict on a re-read: adopt, gone, fenced, rebase, or the slot lost (F1: one `SlotLost`
+//!   per attach, a second halts loudly).
+//! * [`reread`]: after a `WrongIncarnation` or `Gone`, a definite answer: proceed, `LineageLost`, `NotFound`.
+//! * [`decode`]: which decoded fields and lengths a node accepts (exact length, CRC ok, known tags, `life` and `tok` coherent). The byte layout
+//!   and CRC32C are the caller's.
 //!
-//! The token is the composite `fence_kernel::compose_token(generation, lease revision)` and ORDERS holders. It is NOT a holder identity (equal-token
-//! re-attach, the 0/0 caller, handoff adopt and a kill -9 restart share one; D14): what keeps two equal-token writers from corrupting a pack is
-//! the content-hash suffix of the pack key, outside this kernel.
+//! The token ORDERS holders. It is NOT a holder identity: equal-token re-attach, the 0/0 caller, handoff adopt and a kill -9 restart share one.
+//! What keeps two equal-token writers from corrupting a pack is the content-hash suffix of the pack key (D14), outside this kernel, and the slot
+//! rule's `SlotLost`.
 //!
-//! Premise (the one): a create's `draw` is fresh randomness (128 bits), so it equals no earlier incarnation. Nothing the caller sends can name an
-//! incarnation, so a redelivered create after a delete makes a NEW incarnation with an empty window (an ownerless head, a detectable leak),
-//! never the old one; the kernel keeps no record of dead incarnations and needs none.
-//!
-//! Theorems (unbounded, no bound on events, volumes or values):
-//! * Fence: [`thm_a_superseded_holder_is_refused`] (one step: a write whose token is not the head's is refused) and
-//!   [`thm_a_superseded_holder_is_refused_forever`] (over every event sequence, once the head's token is above the writer's);
-//!   [`lemma_a_same_generation_refork_is_fenced`] (a higher lease revision of one generation is a higher token).
-//! * Monotone: [`thm_gen_published_and_reserved_never_decrease`] (one step), [`thm_window_counters_monotone`] (every writer merges by max) and
-//!   [`thm_floor_holds_over_every_run`] (every run of events).
-//! * Window: [`thm_the_window_is_ordered`], [`thm_publish_names_only_the_holders_window`], [`thm_seize_closes_the_window`],
-//!   [`thm_sleep_closes_the_window`]. Pack keys: [`thm_late_put_unnamed`], [`thm_a_higher_token_key_is_pending`] (pending fails closed),
-//!   [`thm_a_lower_token_key_is_never_pending`], [`thm_a_foreign_key_is_never_pending`].
-//! * Incarnation: [`thm_a_deleted_incarnation_refuses_every_event`], [`thm_a_dead_nonce_stays_dead`] (the premise above is its only assumption),
-//!   [`thm_create_mints_the_nonce`], [`thm_create_is_create_only`], [`thm_create_makes_an_empty_head`],
-//!   [`thm_delete_is_conditional_on_the_head_read`].
-//! * Every refusal changes nothing: [`thm_a_refusal_changes_nothing`]; an asleep head is frozen: [`thm_an_asleep_head_is_frozen`]; a head
-//!   whose window is inverted serves nothing but its delete: [`thm_a_corrupt_head_serves_nothing`].
-//! * Liveness partners (each refusal has its cure): [`lemma_a_create_cures_gone`], [`lemma_a_delete_cures_exists`],
-//!   [`lemma_a_seize_cures_fenced`], [`lemma_a_seize_cures_not_attached`], [`lemma_a_higher_seize_cures_stale_gen`],
-//!   [`lemma_a_reserve_cures_out_of_window`], [`lemma_a_reread_cures_changed`], [`lemma_a_reread_cures_wrong_incarnation`],
-//!   [`lemma_the_whole_head_read_is_deleted`], [`lemma_a_corrupt_head_is_deleted`], [`lemma_exhaustion_ends_with_a_new_incarnation`],
-//!   [`lemma_a_correct_write_is_admitted`], [`lemma_resolve_is_total`].
+//! Theorems (unbounded): fence [`thm_a_superseded_holder_is_refused`], [`thm_a_superseded_holder_is_refused_forever`]; counters
+//! [`thm_head_counters_monotone`], [`thm_counters_never_fall_along_any_chain`]; [`thm_head_inc_is_fixed`]; slot rule [`thm_may_name_is_strict`],
+//! [`thm_a_commit_names_only_pending_keys`], [`thm_a_passed_slot_is_never_named`], [`thm_a_higher_token_key_is_pending`],
+//! [`thm_a_lower_token_key_is_never_pending`], [`thm_a_late_key_of_a_superseded_holder_is_not_pending`]; [`thm_purging_is_terminal`];
+//! [`thm_step_keeps_unowned_fields`]; [`thm_a_commit_conditions_on_the_writers_own_version`]; [`thm_head_names_only_stored_content`];
+//! [`thm_head_codec_roundtrip`], [`thm_decode_admits_only_valid_heads`]; [`thm_create_mints_the_inc`]; [`thm_a_purge_destroys_only_its_expected_incarnation`];
+//! [`thm_one_slot_lost_per_attach`], [`thm_rebase_only_if_the_commit_chain_is_unmoved`]. Liveness partners: [`lemma_a_correct_commit_is_admitted`],
+//! [`lemma_a_seize_cures_fenced`], [`lemma_a_same_generation_refork_is_fenced`], [`lemma_a_stale_writer_adopts_and_commits`],
+//! [`lemma_a_lost_slot_commits`] (held 0 included), [`lemma_a_lost_slot_halts`], [`lemma_a_reread_cures_wrong_incarnation`],
+//! [`lemma_a_stored_spill_cures_not_stored`], [`lemma_a_claim_then_delete_removes_the_head`].
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red in Verus, and `kernels/tests/head_kernel.rs` red): see `Cargo.toml`.
 
@@ -60,162 +45,332 @@ use crate::fence_kernel;
 
 verus! {
 
-/// Whether the head's holder is attached or the volume is asleep.
+pub const TOK_MAX: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
+pub const FMT: u32 = 1;
+/// The head's encoded length: fmt 4, vol 16, inc 16, ver 8, tok 16, life 1, def 16, published 8, cut_hw 8, indexed 1, manifest tag 1, manifest 16, crc 4.
+pub const WIRE_LEN: usize = 115;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Life {
-    Attached,
-    Asleep,
+    Creating,
+    Live,
+    Purging,
 }
 
-/// The head: all of a volume's mutable state. `def` and `man` are opaque references (the definition digest, the manifest digest or its
-/// inline id): the kernel compares nothing about them.
+/// The manifest: inline (an id of the GLVM bytes the head carries) or a spill key (an `m/` object). Opaque: the kernel compares them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Manifest {
+    Inline(u128),
+    Spill(u128),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Head {
-    pub nonce: u128,
-    pub token: u128,
+    pub fmt: u32,
+    pub vol: u128,
+    pub inc: u128,
+    pub ver: u64,
+    pub tok: u128,
     pub life: Life,
     pub def: u128,
-    pub man: u128,
     pub published: u64,
-    pub reserved: u64,
+    pub cut_hw: u64,
+    pub indexed: bool,
+    pub manifest: Manifest,
 }
 
-/// The register: no head, or one.
+/// A pack key `p/{vol}/{inc}/{tok}/{seq}.{cid}` without its content id (D14: the cid only keeps one key to one byte string).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reg {
-    Absent,
-    Present(Head),
+pub struct PackKey {
+    pub vol: u128,
+    pub inc: u128,
+    pub tok: u128,
+    pub seq: u64,
+}
+
+/// What a writer knows of the head: the version it last WROTE (its CAS was applied, or re-read as landed) or ADOPTED (a re-read taken through
+/// [`on_conflict`], or the read of an attach, seize or create).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Writer {
+    pub own_ver: u64,
+}
+
+/// The only head a store accepts: the new head, and the version its CAS is conditioned on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checked {
+    pub head: Head,
+    pub cond: u64,
+}
+
+/// Each variant carries only what its writer owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadEvent {
+    /// The holder's commit (flush, compaction, drain, publish): the manifest, the held token (the sync decides `tok'`), the cut's high-water when
+    /// this is a cut's final commit (0 otherwise), the new pack keys it names, and whether a spill's `m/` object is stored.
+    Commit { inc: u128, held: u128, manifest: Manifest, content_stored: bool, cut_hw: u64, keys: Vec<PackKey> },
+    /// An attach with a token above the stored one.
+    Seize { inc: u128, tok: u128 },
+    /// The purge claim: `Purging`, token `MAX`.
+    Claim { inc: u128, held: u128 },
+    Resize { inc: u128, held: u128, def: u128 },
+    /// Sets `indexed` before the volume's own index entry is written.
+    Promote { inc: u128, held: u128 },
+    /// `Creating -> Live` after the create's recheck.
+    Live { inc: u128 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// `draw`: the fresh randomness the creating node draws AT the create (D19: the nonce is minted by the create, never taken from the caller).
-    /// `caller_inc`: the incarnation the command carried (a redelivered command's is stale); the kernel ignores it.
-    Create { draw: u128, caller_inc: u128, token: u128, def: u128, man: u128 },
-    Seize { nonce: u128, token: u128 },
-    Reserve { nonce: u128, token: u128, k: u64 },
-    Publish { nonce: u128, token: u128, n: u64, man: u128 },
-    Sleep { nonce: u128, token: u128, n: u64, man: u128 },
-    /// A holder writes the head with its own view of the window counters (a rebase after another field moved, a cut, a resize): the counters
-    /// merge by max, never overwrite (D15). Nobody but the holder writes it: there is no reaper (D16).
-    Rebase { nonce: u128, token: u128, man: u128, published: u64, reserved: u64 },
-    Delete { seen: Head },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    Ok,
-    /// No head: the volume was never created, or it was deleted.
-    Gone,
-    /// A create over a head.
-    Exists,
-    /// The head is another incarnation's.
+pub enum Refusal {
+    /// `pred` is not the version this writer last wrote or adopted: re-read and go through [`on_conflict`].
+    Stale,
     WrongIncarnation,
-    /// The writer's `(token)` is not the head's: it was superseded.
+    /// The head is `Purging`: terminal.
+    Purging,
+    /// The held token is below the stored one: a newer holder owns the volume.
     Fenced,
-    /// The volume is asleep: only a seize or a delete moves it.
-    NotAttached,
-    /// A publish names more packs than the window holds.
-    OutOfWindow,
-    /// A reserve past the top of the seq space.
+    /// The event does not apply to this life.
+    BadLife,
+    /// A seize whose token does not exceed the stored one.
+    NotHigher,
+    /// A holder token of `u128::MAX` (the purge claim's).
+    BadToken,
+    /// A commit names a spill whose `m/` object is not stored (the head is written after its content).
+    NotStored,
+    /// A commit names a key outside the slot `published + 1` of its own volume, incarnation and held token.
+    OutsideSlot,
+    /// `ver` or `published` is at the top of its range.
     Exhausted,
-    /// A seize whose generation does not exceed the head's.
-    StaleGen,
-    /// A delete whose `seen` is not the head any more: re-read.
-    Changed,
-    /// The head's window is inverted: it serves nothing but a delete.
-    Corrupt,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Out {
-    pub v: Verdict,
-    pub reg: Reg,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Resolve {
-    /// The register is what the write would have made: it landed.
-    Landed,
-    /// The register is what the writer read: the write did not land; run the transition again on it.
-    Retry,
-    /// Another writer moved the register: the write is lost; re-read and decide afresh.
-    Lost,
+    /// A delete of a head that still has an index or snapshots to clean.
+    NotClean,
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Specs
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The head's window is ordered. Every head the kernel makes has it; a decoder that reads one without it is refused by [`step`].
-pub open spec fn head_ok(h: Head) -> bool {
-    h.published <= h.reserved
+/// The head is one the kernel could have made: `Purging` exactly when the token is `MAX`, and the format is current.
+pub open spec fn head_valid(h: Head) -> bool {
+    h.fmt == FMT && ((h.life == Life::Purging) == (h.tok == TOK_MAX))
 }
 
-/// The incarnation an event names (a delete names the head it read).
-pub open spec fn ev_nonce(ev: Event) -> u128 {
+pub open spec fn ev_inc(ev: HeadEvent) -> u128 {
     match ev {
-        Event::Create { draw, .. } => draw,
-        Event::Seize { nonce, .. } => nonce,
-        Event::Reserve { nonce, .. } => nonce,
-        Event::Publish { nonce, .. } => nonce,
-        Event::Sleep { nonce, .. } => nonce,
-        Event::Delete { seen } => seen.nonce,
-        Event::Rebase { nonce, .. } => nonce,
+        HeadEvent::Commit { inc, .. } => inc,
+        HeadEvent::Seize { inc, .. } => inc,
+        HeadEvent::Claim { inc, .. } => inc,
+        HeadEvent::Resize { inc, .. } => inc,
+        HeadEvent::Promote { inc, .. } => inc,
+        HeadEvent::Live { inc } => inc,
     }
 }
 
-/// The fence an event writes with.
-pub open spec fn ev_token(ev: Event) -> u128 {
+/// The token the writer holds or seizes with (a `Live` event holds none).
+pub open spec fn ev_held(ev: HeadEvent) -> u128 {
     match ev {
-        Event::Create { token, .. } => token,
-        Event::Seize { token, .. } => token,
-        Event::Reserve { token, .. } => token,
-        Event::Publish { token, .. } => token,
-        Event::Sleep { token, .. } => token,
-        Event::Delete { seen } => seen.token,
-        Event::Rebase { token, .. } => token,
+        HeadEvent::Commit { held, .. } => held,
+        HeadEvent::Seize { tok, .. } => tok,
+        HeadEvent::Claim { held, .. } => held,
+        HeadEvent::Resize { held, .. } => held,
+        HeadEvent::Promote { held, .. } => held,
+        HeadEvent::Live { .. } => 0,
     }
 }
 
-/// The events only the head's holder may write: reserve, publish, sleep.
-pub open spec fn holder_write(ev: Event) -> bool {
-    ev is Reserve || ev is Publish || ev is Sleep || ev is Rebase
+/// The events a holder writes under the fence: they carry a held token that must not be below the stored one.
+pub open spec fn holder_write(ev: HeadEvent) -> bool {
+    ev is Commit || ev is Resize || ev is Promote || ev is Claim
 }
 
-/// The writer's composite token `t` is the head's holder. Exactly the head's fence: a lower token is superseded, and a higher one names a holder the head
-/// never granted (a seize CAS precedes every grant), which is as unknown.
-pub open spec fn holds_spec(h: Head, t: u128) -> bool {
-    if cfg!(feature = "mut_head_publish_admits_older_gen") {
-        t <= h.token
+/// The same event aimed at incarnation `inc`.
+pub open spec fn with_inc(ev: HeadEvent, inc: u128) -> HeadEvent {
+    match ev {
+        HeadEvent::Commit { held, manifest, content_stored, cut_hw, keys, .. } => HeadEvent::Commit { inc, held, manifest, content_stored, cut_hw, keys },
+        HeadEvent::Seize { tok, .. } => HeadEvent::Seize { inc, tok },
+        HeadEvent::Claim { held, .. } => HeadEvent::Claim { inc, held },
+        HeadEvent::Resize { held, def, .. } => HeadEvent::Resize { inc, held, def },
+        HeadEvent::Promote { held, .. } => HeadEvent::Promote { inc, held },
+        HeadEvent::Live { .. } => HeadEvent::Live { inc },
+    }
+}
+
+/// A key a commit may name: of the head's volume and incarnation, under the held token, at the slot AFTER the last commit (strict, s4.4).
+pub open spec fn may_name_spec(pred: Head, held: u128, k: PackKey) -> bool {
+    k.vol == pred.vol && k.inc == pred.inc && (k.tok == held || cfg!(feature = "mut_may_name_ignores_tok"))
+        && (k.seq as int == pred.published as int + 1 || (cfg!(feature = "mut_may_name_accepts_old_slot") && k.seq == pred.published))
+}
+
+pub open spec fn all_may_name_spec(pred: Head, held: u128, keys: Seq<PackKey>) -> bool {
+    forall|i: int| 0 <= i < keys.len() ==> #[trigger] may_name_spec(pred, held, keys[i])
+}
+
+/// A pack key is pending (a PUT in flight or landed, not yet named; D15) when it is of the head's volume and incarnation and its token is ABOVE
+/// the head's (a seize whose head the reader has not seen: fail closed) or EQUAL with a seq at or above `published`. Every other key is garbage
+/// on arrival: a fenced holder's late PUT (lower token), a slot already passed, another incarnation's.
+pub open spec fn pending_spec(h: Head, k: PackKey) -> bool {
+    k.vol == h.vol && (k.inc == h.inc || cfg!(feature = "mut_pending_ignores_inc"))
+        && ((k.tok > h.tok && !cfg!(feature = "mut_higher_tok_reads_dead")) || (k.tok == h.tok && k.seq >= h.published))
+}
+
+/// What every writer checks first: the incarnation, then the version it conditions on, then the terminal state, then the counters' room.
+pub open spec fn gate_spec(w: Writer, pred: Head, inc: u128) -> Option<Refusal> {
+    if inc != pred.inc {
+        Some(Refusal::WrongIncarnation)
+    } else if pred.ver != w.own_ver && !cfg!(feature = "mut_commit_conditions_on_fresh_read") {
+        Some(Refusal::Stale)
+    } else if pred.life == Life::Purging && !cfg!(feature = "mut_purging_reopens") {
+        Some(Refusal::Purging)
+    } else if pred.ver == u64::MAX {
+        Some(Refusal::Exhausted)
     } else {
-        t == h.token
+        None
     }
 }
 
-/// Whether a seize at token `t` may replace a head at `h.token`.
-pub open spec fn seize_ok_spec(h: Head, t: u128) -> bool {
-    if cfg!(feature = "mut_head_seize_admits_lower") {
-        true
-    } else if cfg!(feature = "mut_head_seize_admits_equal") {
-        t >= h.token
+/// The CAS version the result carries.
+pub open spec fn cond_spec(w: Writer, pred: Head) -> u64 {
+    if cfg!(feature = "mut_commit_conditions_on_fresh_read") { pred.ver } else { w.own_ver }
+}
+
+pub open spec fn commit_spec(
+    w: Writer,
+    pred: Head,
+    held: u128,
+    manifest: Manifest,
+    stored: bool,
+    cut_hw: u64,
+    keys: Seq<PackKey>,
+) -> Result<Checked, Refusal> {
+    if pred.life != Life::Live {
+        Err(Refusal::BadLife)
+    } else if held == TOK_MAX {
+        Err(Refusal::BadToken)
+    } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+        Err(Refusal::Fenced)
+    } else if manifest is Spill && !stored && !cfg!(feature = "mut_head_before_content") {
+        Err(Refusal::NotStored)
+    } else if pred.published == u64::MAX {
+        Err(Refusal::Exhausted)
+    } else if !all_may_name_spec(pred, held, keys) {
+        Err(Refusal::OutsideSlot)
     } else {
-        t > h.token
+        Ok(Checked {
+            head: Head {
+                ver: if cfg!(feature = "mut_ver_not_bumped") { pred.ver } else { (pred.ver + 1) as u64 },
+                tok: held,
+                published: (pred.published + 1) as u64,
+                cut_hw: if cfg!(feature = "mut_rebase_overwrites_counters") {
+                    cut_hw
+                } else if cut_hw > pred.cut_hw {
+                    cut_hw
+                } else {
+                    pred.cut_hw
+                },
+                manifest,
+                ..pred
+            },
+            cond: cond_spec(w, pred),
+        })
     }
 }
 
-/// The `n` next packs fit the window.
-pub open spec fn window_ok_spec(h: Head, n: u64) -> bool {
-    if cfg!(feature = "mut_head_publish_past_window") {
-        h.published + n <= h.reserved + 1
+/// One head write: from the writer, the head its CAS is conditioned on and the event, to the [`Checked`] head or a refusal.
+pub open spec fn step_spec(w: Writer, pred: Head, ev: HeadEvent) -> Result<Checked, Refusal> {
+    match gate_spec(w, pred, ev_inc(ev)) {
+        Some(r) => Err(r),
+        None => match ev {
+            HeadEvent::Commit { held, manifest, content_stored, cut_hw, keys, .. } => commit_spec(w, pred, held, manifest, content_stored, cut_hw, keys@),
+            HeadEvent::Seize { tok, .. } => if pred.life != Life::Live {
+                Err(Refusal::BadLife)
+            } else if tok == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if tok <= pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+                Err(Refusal::NotHigher)
+            } else {
+                Ok(Checked { head: Head { inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc }, ver: (pred.ver + 1) as u64, tok, ..pred }, cond: cond_spec(w, pred) })
+            },
+            HeadEvent::Claim { held, .. } => if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+                Err(Refusal::Fenced)
+            } else {
+                Ok(Checked { head: Head { ver: (pred.ver + 1) as u64, tok: TOK_MAX, life: Life::Purging, ..pred }, cond: cond_spec(w, pred) })
+            },
+            HeadEvent::Resize { held, def, .. } => if pred.life != Life::Live {
+                Err(Refusal::BadLife)
+            } else if held == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+                Err(Refusal::Fenced)
+            } else {
+                Ok(Checked {
+                    head: Head {
+                        ver: (pred.ver + 1) as u64,
+                        tok: held,
+                        def,
+                        indexed: if cfg!(feature = "mut_step_takes_unowned_field_from_writer") { false } else { pred.indexed },
+                        ..pred
+                    },
+                    cond: cond_spec(w, pred),
+                })
+            },
+            HeadEvent::Promote { held, .. } => if pred.life != Life::Live {
+                Err(Refusal::BadLife)
+            } else if held == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+                Err(Refusal::Fenced)
+            } else {
+                Ok(Checked { head: Head { ver: (pred.ver + 1) as u64, tok: held, indexed: true, ..pred }, cond: cond_spec(w, pred) })
+            },
+            HeadEvent::Live { .. } => if pred.life != Life::Creating && !cfg!(feature = "mut_purging_reopens") {
+                Err(Refusal::BadLife)
+            } else {
+                Ok(Checked { head: Head { ver: (pred.ver + 1) as u64, life: Life::Live, ..pred }, cond: cond_spec(w, pred) })
+            },
+        },
+    }
+}
+
+/// The create: the nonce is the create's own draw (D19). `caller_inc` is the incarnation the command carried (a redelivered command's is stale)
+/// and is ignored.
+pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest) -> Result<Head, Refusal> {
+    if life == Life::Purging {
+        Err(Refusal::BadLife)
+    } else if tok == TOK_MAX {
+        Err(Refusal::BadToken)
     } else {
-        h.published + n <= h.reserved
+        Ok(Head {
+            fmt: FMT,
+            vol,
+            inc: if cfg!(feature = "mut_create_takes_caller_inc") { caller_inc } else { draw },
+            ver: 1,
+            tok,
+            life,
+            def,
+            published: 0,
+            cut_hw: 0,
+            indexed: false,
+            manifest,
+        })
     }
 }
 
-/// The fence token a holder writes with, and that the pack keys of its gen carry: the COMPOSITE of the placement generation and the lease
-/// revision (`fence_kernel::compose_token`), never the generation alone. Two holders of one generation (a re-fork on the same node bumps only
-/// the lease revision) are distinct tokens, so the second fences the first.
+/// The conditional delete of the head (purge, last): at the version the writer holds, for the incarnation the purge expected, and only a head
+/// whose cleaning is done (`Purging`) or that has none (`cut_hw == 0`, not indexed). Returns the version the delete is conditioned on.
+pub open spec fn delete_spec(w: Writer, pred: Head, expected_inc: u128) -> Result<u64, Refusal> {
+    if pred.inc != expected_inc && !cfg!(feature = "mut_purge_ignores_inc") {
+        Err(Refusal::WrongIncarnation)
+    } else if pred.ver != w.own_ver {
+        Err(Refusal::Stale)
+    } else if !(pred.life == Life::Purging || (pred.cut_hw == 0 && !pred.indexed)) {
+        Err(Refusal::NotClean)
+    } else {
+        Ok(w.own_ver)
+    }
+}
+
+// ---- the fence token ---------------------------------------------------------------------------------------------------------------
+
+/// The fence token a holder writes with: the COMPOSITE of the placement generation and the lease revision (`fence_kernel::compose_token`), never
+/// the generation alone, so a same-generation re-fork on the same node (which bumps only the lease revision) outranks its predecessor.
 pub open spec fn fence_token_spec(generation: u64, lease: u64) -> int {
     if cfg!(feature = "mut_head_token_gen_only") {
         generation as int
@@ -235,171 +390,148 @@ pub fn fence_token(generation: u64, lease: u64) -> (t: u128)
     }
 }
 
-/// A pack key `(nonce, token, seq)` is pending (a PUT in flight or landed, not yet named; D15) when it is of the head's incarnation and its token
-/// is ABOVE the head's (a seize whose head is not yet read: fail closed) or EQUAL with a seq at or above `published` (the window's top is not
-/// consulted: a reserve in flight may be ahead of the head read). Every other key is garbage on arrival: a fenced holder's late PUT (lower token),
-/// a published seq, a dead incarnation's.
-pub open spec fn pending_spec(h: Head, nonce: u128, t: u128, s: u64) -> bool {
-    (nonce == h.nonce || cfg!(feature = "mut_head_pending_ignores_nonce"))
-        && (t > h.token && !cfg!(feature = "mut_higher_tok_reads_dead") || t == h.token && h.published <= s)
+// ---- the codec ---------------------------------------------------------------------------------------------------------------------
+
+/// The decoded scalars of an encoded head (the byte layout and CRC32C are the caller's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wire {
+    pub fmt: u32,
+    pub vol: u128,
+    pub inc: u128,
+    pub ver: u64,
+    pub tok: u128,
+    pub life_tag: u8,
+    pub def: u128,
+    pub published: u64,
+    pub cut_hw: u64,
+    pub indexed_tag: u8,
+    pub man_tag: u8,
+    pub man: u128,
 }
 
-pub open spec fn refuse(v: Verdict, h: Head) -> Out {
-    Out { v, reg: Reg::Present(h) }
-}
-
-/// A publish (`sleep` false) or the sleep (`sleep` true): the holder names the next `n` packs of its window and swaps the manifest.
-pub open spec fn publish_spec(h: Head, t: u128, n: u64, man: u128, sleep: bool) -> Out {
-    if !holds_spec(h, t) {
-        refuse(Verdict::Fenced, h)
-    } else if h.life != Life::Attached && !cfg!(feature = "mut_head_publish_while_asleep") {
-        refuse(Verdict::NotAttached, h)
-    } else if !window_ok_spec(h, n) {
-        refuse(Verdict::OutOfWindow, h)
-    } else if sleep {
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                life: Life::Asleep,
-                man,
-                published: if cfg!(feature = "mut_head_sleep_keeps_window") { (h.published + n) as u64 } else { h.reserved },
-                ..h
-            }),
-        }
-    } else {
-        Out { v: Verdict::Ok, reg: Reg::Present(Head { man, published: (h.published + n) as u64, ..h }) }
-    }
-}
-
-pub open spec fn reserve_spec(h: Head, t: u128, k: u64) -> Out {
-    if !holds_spec(h, t) {
-        refuse(Verdict::Fenced, h)
-    } else if h.life != Life::Attached && !cfg!(feature = "mut_head_publish_while_asleep") {
-        refuse(Verdict::NotAttached, h)
-    } else if h.reserved + k > u64::MAX {
-        refuse(Verdict::Exhausted, h)
-    } else {
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                reserved: if cfg!(feature = "mut_head_reserve_shrinks") { (h.published + k) as u64 } else { (h.reserved + k) as u64 },
-                ..h
-            }),
-        }
-    }
-}
-
-/// A holder's write of the head with its own view `(p, r)` of the window counters: the counters merge by max (D15), so a stale view never lowers
-/// them; a view whose window is inverted is refused.
-pub open spec fn rebase_spec(h: Head, t: u128, man: u128, p: u64, r: u64) -> Out {
-    if !holds_spec(h, t) {
-        refuse(Verdict::Fenced, h)
-    } else if h.life != Life::Attached && !cfg!(feature = "mut_head_publish_while_asleep") {
-        refuse(Verdict::NotAttached, h)
-    } else if p > r {
-        refuse(Verdict::Corrupt, h)
-    } else {
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                man,
-                published: if cfg!(feature = "mut_rebase_overwrites_window") { p } else if p > h.published { p } else { h.published },
-                reserved: if cfg!(feature = "mut_rebase_overwrites_window") { r } else if r > h.reserved { r } else { h.reserved },
-                ..h
-            }),
-        }
-    }
-}
-
-pub open spec fn seize_spec(h: Head, t: u128) -> Out {
-    if !seize_ok_spec(h, t) {
-        refuse(Verdict::StaleGen, h)
-    } else if h.life == Life::Asleep && cfg!(feature = "mut_head_asleep_never_seized") {
-        refuse(Verdict::StaleGen, h)
-    } else {
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                token: t,
-                life: Life::Attached,
-                published: if cfg!(feature = "mut_head_seize_keeps_window") { h.published } else { h.reserved },
-                ..h
-            }),
-        }
-    }
-}
-
-/// The transition: from the register and an event to a verdict and the register after. A refusal leaves the register as it was.
-pub open spec fn step_spec(reg: Reg, ev: Event) -> Out {
-    match ev {
-        Event::Create { draw, caller_inc, token, def, man } => match reg {
-            Reg::Absent => Out {
-                v: Verdict::Ok,
-                reg: Reg::Present(Head {
-                    nonce: if cfg!(feature = "mut_create_takes_caller_inc") { caller_inc } else { draw },
-                    token,
-                    life: Life::Attached,
-                    def,
-                    man,
-                    published: 0,
-                    reserved: 0,
-                }),
-            },
-            Reg::Present(h) => if cfg!(feature = "mut_head_create_overwrites") {
-                Out {
-                    v: Verdict::Ok,
-                    reg: Reg::Present(Head { nonce: draw, token, life: Life::Attached, def, man, published: 0, reserved: 0 }),
-                }
-            } else {
-                refuse(Verdict::Exists, h)
-            },
+pub open spec fn encode_spec(h: Head) -> Wire {
+    Wire {
+        fmt: h.fmt,
+        vol: h.vol,
+        inc: h.inc,
+        ver: h.ver,
+        tok: h.tok,
+        life_tag: match h.life {
+            Life::Creating => 0u8,
+            Life::Live => 1u8,
+            Life::Purging => 2u8,
         },
-        Event::Delete { seen } => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if (h.nonce != seen.nonce || h != seen) && !cfg!(feature = "mut_head_delete_unconditional") {
-                refuse(if h.nonce != seen.nonce { Verdict::WrongIncarnation } else { Verdict::Changed }, h)
-            } else if !head_ok(h) && cfg!(feature = "mut_head_delete_refuses_corrupt") {
-                refuse(Verdict::Corrupt, h)
-            } else {
-                Out { v: Verdict::Ok, reg: Reg::Absent }
-            },
+        def: h.def,
+        published: h.published,
+        cut_hw: h.cut_hw,
+        indexed_tag: if h.indexed { 1u8 } else { 0u8 },
+        man_tag: match h.manifest {
+            Manifest::Inline(_) => 0u8,
+            Manifest::Spill(_) => 1u8,
         },
-        _ => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if h.nonce != ev_nonce(ev) && !cfg!(feature = "mut_head_ignores_nonce") {
-                refuse(Verdict::WrongIncarnation, h)
-            } else if !head_ok(h) && !cfg!(feature = "mut_head_corrupt_head_serves") {
-                refuse(Verdict::Corrupt, h)
-            } else {
-                match ev {
-                    Event::Seize { token, .. } => seize_spec(h, token),
-                    Event::Reserve { token, k, .. } => reserve_spec(h, token, k),
-                    Event::Publish { token, n, man, .. } => publish_spec(h, token, n, man, false),
-                    Event::Sleep { token, n, man, .. } => publish_spec(h, token, n, man, true),
-                    Event::Rebase { token, man, published, reserved, .. } => rebase_spec(h, token, man, published, reserved),
-                    _ => refuse(Verdict::Corrupt, h),
-                }
-            },
+        man: match h.manifest {
+            Manifest::Inline(x) => x,
+            Manifest::Spill(x) => x,
         },
     }
 }
 
-/// An ambiguous write, resolved by a re-read: `seen` is the register the writer read, `intended` the one its CAS would have made, `now` the
-/// one the re-read returned.
-pub open spec fn same_incarnation(a: Reg, b: Reg) -> bool {
-    match (a, b) {
-        (Reg::Present(x), Reg::Present(y)) => x.nonce == y.nonce,
-        _ => false,
+/// What a node accepts: the exact encoded length (trailing bytes refused), a matching CRC, the current format, known tags, and `life`/`tok`
+/// coherent (`Purging` exactly when the token is `MAX`).
+pub open spec fn decode_spec(w: Wire, len: int, crc_ok: bool) -> Option<Head> {
+    if !(len == WIRE_LEN as int || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN as int)) || !crc_ok || w.fmt != FMT || w.life_tag > 2
+        || w.indexed_tag > 1 || w.man_tag > 1 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
+        None
+    } else {
+        Some(Head {
+            fmt: w.fmt,
+            vol: w.vol,
+            inc: w.inc,
+            ver: w.ver,
+            tok: w.tok,
+            life: if w.life_tag == 0 { Life::Creating } else if w.life_tag == 1 { Life::Live } else { Life::Purging },
+            def: w.def,
+            published: w.published,
+            cut_hw: w.cut_hw,
+            indexed: w.indexed_tag == 1,
+            manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
+        })
     }
 }
 
-pub open spec fn resolve_spec(seen: Reg, intended: Reg, now: Reg) -> Resolve {
-    if now == intended || (cfg!(feature = "mut_head_resolve_adopts_foreign") && same_incarnation(now, intended)) {
-        Resolve::Landed
-    } else if now == seen {
-        Resolve::Retry
-    } else {
-        Resolve::Lost
+// ---- conflicts and re-reads ----------------------------------------------------------------------------------------------------------
+
+/// The head the writer's own CAS would have written, as far as a conflict check compares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnView {
+    pub published: u64,
+    pub manifest: Manifest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    /// The stored bytes are ours: the write landed. Adopt the stored version.
+    Adopt,
+    /// The head is absent, or another incarnation: a purge or a re-created name. Abandon.
+    Gone,
+    /// The held token is below the stored one: a newer holder. Abandon (the fence latch).
+    Fenced,
+    /// Held 0 below a stored token: today's Conflict, a halt.
+    HaltConflict,
+    /// Only `def`, `indexed` or `cut_hw` moved: adopt the stored version and re-run [`step`] on it.
+    Rebase,
+    /// Another process with the same token committed: rebuild from the stored head, adopt, re-stage. At most once per attach.
+    SlotLost,
+    /// A second slot lost against a second foreign commit in one attach: halt loudly (F1).
+    HaltSecondSlotLost,
+}
+
+/// The verdict on a re-read after a refused or ambiguous CAS (v5 s4.3). `bytes_equal`: the stored bytes are the ones this writer wrote.
+/// `slot_lost_used`: this attach already lost its slot once.
+pub open spec fn on_conflict_spec(stored: Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, own: OwnView, slot_lost_used: bool) -> Conflict {
+    match stored {
+        None => Conflict::Gone,
+        Some(h) => if bytes_equal {
+            Conflict::Adopt
+        } else if h.inc != my_inc {
+            Conflict::Gone
+        } else if held < h.tok && (held != 0 || cfg!(feature = "mut_zero_held_below_is_fenced")) {
+            Conflict::Fenced
+        } else if held < h.tok {
+            Conflict::HaltConflict
+        } else if held == 0 && h.tok == 0 && cfg!(feature = "mut_zero_held_conflict_halts") {
+            Conflict::HaltConflict
+        } else if h.published == own.published && (h.manifest == own.manifest || cfg!(feature = "mut_rebase_when_manifest_moved")) {
+            Conflict::Rebase
+        } else if slot_lost_used {
+            if cfg!(feature = "mut_second_slot_lost_merges") { Conflict::SlotLost } else { Conflict::HaltSecondSlotLost }
+        } else if cfg!(feature = "mut_slot_lost_abandons") {
+            Conflict::Gone
+        } else {
+            Conflict::SlotLost
+        },
+    }
+}
+
+/// Whether this attach has lost its slot, after the verdict.
+pub open spec fn slot_lost_after(used: bool, c: Conflict) -> bool {
+    used || c == Conflict::SlotLost
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reread {
+    /// The store holds the incarnation the caller named: proceed on it.
+    Proceed,
+    /// The store holds another incarnation: the one the caller named is gone (`lineage_lost`).
+    LineageLost,
+    /// The store holds no head (`not_found`).
+    NotFound,
+}
+
+pub open spec fn reread_spec(stored: Option<Head>, inc: u128) -> Reread {
+    match stored {
+        None => Reread::NotFound,
+        Some(h) => if h.inc == inc { Reread::Proceed } else { Reread::LineageLost },
     }
 }
 
@@ -407,988 +539,973 @@ pub open spec fn resolve_spec(seen: Reg, intended: Reg, now: Reg) -> Resolve {
 // The exec kernel
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// Exec equality of the register's types (the derived `==` is not tied to the spec's, so these are).
 #[allow(clippy::match_like_matches_macro)]
 pub fn life_eq(a: Life, b: Life) -> (r: bool)
     ensures
         r == (a == b),
 {
     match (a, b) {
-        (Life::Attached, Life::Attached) => true,
-        (Life::Asleep, Life::Asleep) => true,
+        (Life::Creating, Life::Creating) => true,
+        (Life::Live, Life::Live) => true,
+        (Life::Purging, Life::Purging) => true,
         _ => false,
     }
 }
 
-pub fn head_eq(a: &Head, b: &Head) -> (r: bool)
-    ensures
-        r == (*a == *b),
-{
-    a.nonce == b.nonce && a.token == b.token && life_eq(a.life, b.life) && a.def == b.def && a.man == b.man
-        && a.published == b.published && a.reserved == b.reserved
-}
-
-pub fn reg_eq(a: &Reg, b: &Reg) -> (r: bool)
+pub fn manifest_eq(a: &Manifest, b: &Manifest) -> (r: bool)
     ensures
         r == (*a == *b),
 {
     match (a, b) {
-        (Reg::Absent, Reg::Absent) => true,
-        (Reg::Present(x), Reg::Present(y)) => head_eq(x, y),
+        (Manifest::Inline(x), Manifest::Inline(y)) => *x == *y,
+        (Manifest::Spill(x), Manifest::Spill(y)) => *x == *y,
         _ => false,
     }
 }
 
-pub fn is_pending(h: &Head, nonce: u128, t: u128, s: u64) -> (r: bool)
+#[allow(clippy::match_like_matches_macro)]
+pub fn is_spill(m: &Manifest) -> (r: bool)
     ensures
-        r == pending_spec(*h, nonce, t, s),
+        r == (*m is Spill),
 {
-    (nonce == h.nonce || cfg!(feature = "mut_head_pending_ignores_nonce"))
-        && (t > h.token && !cfg!(feature = "mut_higher_tok_reads_dead") || t == h.token && h.published <= s)
-}
-
-pub fn head_ok_exec(h: &Head) -> (r: bool)
-    ensures
-        r == head_ok(*h),
-{
-    h.published <= h.reserved
-}
-
-pub fn holds(h: &Head, t: u128) -> (r: bool)
-    ensures
-        r == holds_spec(*h, t),
-{
-    if cfg!(feature = "mut_head_publish_admits_older_gen") {
-        t <= h.token
-    } else {
-        t == h.token
+    match m {
+        Manifest::Spill(_) => true,
+        _ => false,
     }
 }
 
-pub fn seize_ok(h: &Head, t: u128) -> (r: bool)
+pub fn may_name(pred: &Head, held: u128, k: &PackKey) -> (r: bool)
     ensures
-        r == seize_ok_spec(*h, t),
+        r == may_name_spec(*pred, held, *k),
 {
-    if cfg!(feature = "mut_head_seize_admits_lower") {
-        true
-    } else if cfg!(feature = "mut_head_seize_admits_equal") {
-        t >= h.token
-    } else {
-        t > h.token
-    }
+    k.vol == pred.vol && k.inc == pred.inc && (k.tok == held || cfg!(feature = "mut_may_name_ignores_tok"))
+        && ((k.seq as u128) == (pred.published as u128) + 1 || (cfg!(feature = "mut_may_name_accepts_old_slot") && k.seq == pred.published))
 }
 
-pub fn window_ok(h: &Head, n: u64) -> (r: bool)
+#[allow(clippy::ptr_arg)]
+pub fn all_may_name(pred: &Head, held: u128, keys: &Vec<PackKey>) -> (r: bool)
     ensures
-        r == window_ok_spec(*h, n),
+        r == all_may_name_spec(*pred, held, keys@),
 {
-    if cfg!(feature = "mut_head_publish_past_window") {
-        (h.published as u128) + (n as u128) <= (h.reserved as u128) + 1
-    } else {
-        (h.published as u128) + (n as u128) <= (h.reserved as u128)
-    }
-}
-
-fn publish(h: &Head, t: u128, n: u64, man: u128, sleep: bool) -> (o: Out)
-    ensures
-        o == publish_spec(*h, t, n, man, sleep),
-{
-    if !holds(h, t) {
-        Out { v: Verdict::Fenced, reg: Reg::Present(*h) }
-    } else if !life_eq(h.life, Life::Attached) && !cfg!(feature = "mut_head_publish_while_asleep") {
-        Out { v: Verdict::NotAttached, reg: Reg::Present(*h) }
-    } else if !window_ok(h, n) {
-        Out { v: Verdict::OutOfWindow, reg: Reg::Present(*h) }
-    } else if sleep {
-        let published = if cfg!(feature = "mut_head_sleep_keeps_window") {
-            ((h.published as u128) + (n as u128)) as u64
-        } else {
-            h.reserved
-        };
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                nonce: h.nonce,
-                token: h.token,
-                life: Life::Asleep,
-                def: h.def,
-                man,
-                published,
-                reserved: h.reserved,
-            }),
+    let mut i: usize = 0;
+    while i < keys.len()
+        invariant
+            0 <= i <= keys.len(),
+            forall|j: int| 0 <= j < i ==> may_name_spec(*pred, held, #[trigger] keys@[j]),
+        decreases keys.len() - i,
+    {
+        if !may_name(pred, held, &keys[i]) {
+            assert(!may_name_spec(*pred, held, keys@[i as int]));
+            return false;
         }
-    } else {
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                nonce: h.nonce,
-                token: h.token,
-                life: h.life,
-                def: h.def,
-                man,
-                published: ((h.published as u128) + (n as u128)) as u64,
-                reserved: h.reserved,
-            }),
-        }
+        i += 1;
     }
+    true
 }
 
-fn reserve(h: &Head, t: u128, k: u64) -> (o: Out)
+pub fn is_pending(h: &Head, k: &PackKey) -> (r: bool)
     ensures
-        o == reserve_spec(*h, t, k),
+        r == pending_spec(*h, *k),
 {
-    if !holds(h, t) {
-        Out { v: Verdict::Fenced, reg: Reg::Present(*h) }
-    } else if !life_eq(h.life, Life::Attached) && !cfg!(feature = "mut_head_publish_while_asleep") {
-        Out { v: Verdict::NotAttached, reg: Reg::Present(*h) }
-    } else if (h.reserved as u128) + (k as u128) > (u64::MAX as u128) {
-        Out { v: Verdict::Exhausted, reg: Reg::Present(*h) }
-    } else {
-        let reserved = if cfg!(feature = "mut_head_reserve_shrinks") {
-            ((h.published as u128) + (k as u128)) as u64
-        } else {
-            ((h.reserved as u128) + (k as u128)) as u64
-        };
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                nonce: h.nonce,
-                token: h.token,
-                life: h.life,
-                def: h.def,
-                man: h.man,
-                published: h.published,
-                reserved,
-            }),
-        }
-    }
+    k.vol == h.vol && (k.inc == h.inc || cfg!(feature = "mut_pending_ignores_inc"))
+        && ((k.tok > h.tok && !cfg!(feature = "mut_higher_tok_reads_dead")) || (k.tok == h.tok && k.seq >= h.published))
 }
 
-fn rebase(h: &Head, t: u128, man: u128, p: u64, r: u64) -> (o: Out)
+fn gate(w: Writer, pred: &Head, inc: u128) -> (r: Option<Refusal>)
     ensures
-        o == rebase_spec(*h, t, man, p, r),
+        r == gate_spec(w, *pred, inc),
 {
-    if !holds(h, t) {
-        Out { v: Verdict::Fenced, reg: Reg::Present(*h) }
-    } else if !life_eq(h.life, Life::Attached) && !cfg!(feature = "mut_head_publish_while_asleep") {
-        Out { v: Verdict::NotAttached, reg: Reg::Present(*h) }
-    } else if p > r {
-        Out { v: Verdict::Corrupt, reg: Reg::Present(*h) }
+    if inc != pred.inc {
+        Some(Refusal::WrongIncarnation)
+    } else if pred.ver != w.own_ver && !cfg!(feature = "mut_commit_conditions_on_fresh_read") {
+        Some(Refusal::Stale)
+    } else if life_eq(pred.life, Life::Purging) && !cfg!(feature = "mut_purging_reopens") {
+        Some(Refusal::Purging)
+    } else if pred.ver == u64::MAX {
+        Some(Refusal::Exhausted)
     } else {
-        let published = if cfg!(feature = "mut_rebase_overwrites_window") || p > h.published { p } else { h.published };
-        let reserved = if cfg!(feature = "mut_rebase_overwrites_window") || r > h.reserved { r } else { h.reserved };
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head { nonce: h.nonce, token: h.token, life: h.life, def: h.def, man, published, reserved }),
-        }
+        None
     }
 }
 
-fn seize(h: &Head, t: u128) -> (o: Out)
+fn cond(w: Writer, pred: &Head) -> (c: u64)
     ensures
-        o == seize_spec(*h, t),
+        c == cond_spec(w, *pred),
 {
-    if !seize_ok(h, t) || (life_eq(h.life, Life::Asleep) && cfg!(feature = "mut_head_asleep_never_seized")) {
-        Out { v: Verdict::StaleGen, reg: Reg::Present(*h) }
+    if cfg!(feature = "mut_commit_conditions_on_fresh_read") { pred.ver } else { w.own_ver }
+}
+
+fn commit(w: Writer, pred: &Head, held: u128, manifest: Manifest, stored: bool, cut_hw: u64, keys: &Vec<PackKey>) -> (r: Result<Checked, Refusal>)
+    requires
+        pred.ver < u64::MAX,
+    ensures
+        r == commit_spec(w, *pred, held, manifest, stored, cut_hw, keys@),
+{
+    if !life_eq(pred.life, Life::Live) {
+        Err(Refusal::BadLife)
+    } else if held == TOK_MAX {
+        Err(Refusal::BadToken)
+    } else if held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+        Err(Refusal::Fenced)
+    } else if is_spill(&manifest) && !stored && !cfg!(feature = "mut_head_before_content") {
+        Err(Refusal::NotStored)
+    } else if pred.published == u64::MAX {
+        Err(Refusal::Exhausted)
+    } else if !all_may_name(pred, held, keys) {
+        Err(Refusal::OutsideSlot)
     } else {
-        Out {
-            v: Verdict::Ok,
-            reg: Reg::Present(Head {
-                nonce: h.nonce,
-                token: t,
-                life: Life::Attached,
-                def: h.def,
-                man: h.man,
-                published: if cfg!(feature = "mut_head_seize_keeps_window") { h.published } else { h.reserved },
-                reserved: h.reserved,
-            }),
-        }
+        let merged = if cfg!(feature = "mut_rebase_overwrites_counters") || cut_hw > pred.cut_hw { cut_hw } else { pred.cut_hw };
+        Ok(Checked {
+            head: Head {
+                fmt: pred.fmt,
+                vol: pred.vol,
+                inc: pred.inc,
+                ver: if cfg!(feature = "mut_ver_not_bumped") { pred.ver } else { pred.ver + 1 },
+                tok: held,
+                life: pred.life,
+                def: pred.def,
+                published: pred.published + 1,
+                cut_hw: merged,
+                indexed: pred.indexed,
+                manifest,
+            },
+            cond: cond(w, pred),
+        })
     }
 }
 
-/// The transition. Callers: read the head, call this on it, and PUT the result `If-Match` the ETag read (create: create-only; delete:
-/// conditional DELETE); an ambiguous answer goes to [`resolve`].
-pub fn step(reg: Reg, ev: Event) -> (o: Out)
+/// One head write (v5 s2.1): see the module doc. The store accepts only the [`Checked`] this returns, conditioned on `cond`.
+pub fn step(w: Writer, pred: &Head, ev: &HeadEvent) -> (r: Result<Checked, Refusal>)
     ensures
-        o == step_spec(reg, ev),
+        r == step_spec(w, *pred, *ev),
 {
     match ev {
-        Event::Create { draw, caller_inc, token, def, man } => match reg {
-            Reg::Absent => Out {
-                v: Verdict::Ok,
-                reg: Reg::Present(Head {
-                    nonce: if cfg!(feature = "mut_create_takes_caller_inc") { caller_inc } else { draw },
-                    token,
-                    life: Life::Attached,
-                    def,
-                    man,
-                    published: 0,
-                    reserved: 0,
-                }),
-            },
-            Reg::Present(_) => if cfg!(feature = "mut_head_create_overwrites") {
-                Out {
-                    v: Verdict::Ok,
-                    reg: Reg::Present(Head { nonce: draw, token, life: Life::Attached, def, man, published: 0, reserved: 0 }),
-                }
+        HeadEvent::Commit { inc, held, manifest, content_stored, cut_hw, keys } => match gate(w, pred, *inc) {
+            Some(x) => Err(x),
+            None => commit(w, pred, *held, *manifest, *content_stored, *cut_hw, keys),
+        },
+        HeadEvent::Seize { inc, tok } => match gate(w, pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Live) {
+                Err(Refusal::BadLife)
+            } else if *tok == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if *tok <= pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+                Err(Refusal::NotHigher)
             } else {
-                Out { v: Verdict::Exists, reg }
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc },
+                        ver: pred.ver + 1,
+                        tok: *tok,
+                        life: pred.life,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                    },
+                    cond: cond(w, pred),
+                })
             },
         },
-        Event::Delete { seen } => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if (h.nonce != seen.nonce || !head_eq(&h, &seen)) && !cfg!(feature = "mut_head_delete_unconditional") {
-                Out { v: if h.nonce != seen.nonce { Verdict::WrongIncarnation } else { Verdict::Changed }, reg }
-            } else if !head_ok_exec(&h) && cfg!(feature = "mut_head_delete_refuses_corrupt") {
-                Out { v: Verdict::Corrupt, reg }
+        HeadEvent::Claim { inc, held } => match gate(w, pred, *inc) {
+            Some(x) => Err(x),
+            None => if *held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+                Err(Refusal::Fenced)
             } else {
-                Out { v: Verdict::Ok, reg: Reg::Absent }
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: TOK_MAX,
+                        life: Life::Purging,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                    },
+                    cond: cond(w, pred),
+                })
             },
         },
-        Event::Rebase { nonce, token, man, published, reserved } => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if h.nonce != nonce && !cfg!(feature = "mut_head_ignores_nonce") {
-                Out { v: Verdict::WrongIncarnation, reg }
-            } else if !head_ok_exec(&h) && !cfg!(feature = "mut_head_corrupt_head_serves") {
-                Out { v: Verdict::Corrupt, reg }
+        HeadEvent::Resize { inc, held, def } => match gate(w, pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Live) {
+                Err(Refusal::BadLife)
+            } else if *held == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if *held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+                Err(Refusal::Fenced)
             } else {
-                rebase(&h, token, man, published, reserved)
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: *held,
+                        life: pred.life,
+                        def: *def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: if cfg!(feature = "mut_step_takes_unowned_field_from_writer") { false } else { pred.indexed },
+                        manifest: pred.manifest,
+                    },
+                    cond: cond(w, pred),
+                })
             },
         },
-        Event::Seize { nonce, token } => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if h.nonce != nonce && !cfg!(feature = "mut_head_ignores_nonce") {
-                Out { v: Verdict::WrongIncarnation, reg }
-            } else if !head_ok_exec(&h) && !cfg!(feature = "mut_head_corrupt_head_serves") {
-                Out { v: Verdict::Corrupt, reg }
+        HeadEvent::Promote { inc, held } => match gate(w, pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Live) {
+                Err(Refusal::BadLife)
+            } else if *held == TOK_MAX {
+                Err(Refusal::BadToken)
+            } else if *held < pred.tok && !cfg!(feature = "mut_fence_admits_older_tok") {
+                Err(Refusal::Fenced)
             } else {
-                seize(&h, token)
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: *held,
+                        life: pred.life,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: true,
+                        manifest: pred.manifest,
+                    },
+                    cond: cond(w, pred),
+                })
             },
         },
-        Event::Reserve { nonce, token, k } => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if h.nonce != nonce && !cfg!(feature = "mut_head_ignores_nonce") {
-                Out { v: Verdict::WrongIncarnation, reg }
-            } else if !head_ok_exec(&h) && !cfg!(feature = "mut_head_corrupt_head_serves") {
-                Out { v: Verdict::Corrupt, reg }
+        HeadEvent::Live { inc } => match gate(w, pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Creating) && !cfg!(feature = "mut_purging_reopens") {
+                Err(Refusal::BadLife)
             } else {
-                reserve(&h, token, k)
-            },
-        },
-        Event::Publish { nonce, token, n, man } => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if h.nonce != nonce && !cfg!(feature = "mut_head_ignores_nonce") {
-                Out { v: Verdict::WrongIncarnation, reg }
-            } else if !head_ok_exec(&h) && !cfg!(feature = "mut_head_corrupt_head_serves") {
-                Out { v: Verdict::Corrupt, reg }
-            } else {
-                publish(&h, token, n, man, false)
-            },
-        },
-        Event::Sleep { nonce, token, n, man } => match reg {
-            Reg::Absent => Out { v: Verdict::Gone, reg },
-            Reg::Present(h) => if h.nonce != nonce && !cfg!(feature = "mut_head_ignores_nonce") {
-                Out { v: Verdict::WrongIncarnation, reg }
-            } else if !head_ok_exec(&h) && !cfg!(feature = "mut_head_corrupt_head_serves") {
-                Out { v: Verdict::Corrupt, reg }
-            } else {
-                publish(&h, token, n, man, true)
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: pred.tok,
+                        life: Life::Live,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                    },
+                    cond: cond(w, pred),
+                })
             },
         },
     }
 }
 
-pub fn same_incarnation_exec(a: &Reg, b: &Reg) -> (r: bool)
+/// The create. The incarnation is `draw`, minted here; `caller_inc` is never read.
+pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest) -> (r: Result<Head, Refusal>)
     ensures
-        r == same_incarnation(*a, *b),
+        r == create_spec(vol, draw, caller_inc, tok, life, def, manifest),
 {
-    match (a, b) {
-        (Reg::Present(x), Reg::Present(y)) => x.nonce == y.nonce,
-        _ => false,
-    }
-}
-
-/// An ambiguous write's outcome from a re-read.
-pub fn resolve(seen: Reg, intended: Reg, now: Reg) -> (r: Resolve)
-    ensures
-        r == resolve_spec(seen, intended, now),
-{
-    if reg_eq(&now, &intended) || (cfg!(feature = "mut_head_resolve_adopts_foreign") && same_incarnation_exec(&now, &intended)) {
-        Resolve::Landed
-    } else if reg_eq(&now, &seen) {
-        Resolve::Retry
+    if life_eq(life, Life::Purging) {
+        Err(Refusal::BadLife)
+    } else if tok == TOK_MAX {
+        Err(Refusal::BadToken)
     } else {
-        Resolve::Lost
+        Ok(Head {
+            fmt: FMT,
+            vol,
+            inc: if cfg!(feature = "mut_create_takes_caller_inc") { caller_inc } else { draw },
+            ver: 1,
+            tok,
+            life,
+            def,
+            published: 0,
+            cut_hw: 0,
+            indexed: false,
+            manifest,
+        })
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------
-// Theorems: fence, monotone, window, incarnation
-// ---------------------------------------------------------------------------------------------------------------------------------
-
-/// Every refusal changes nothing.
-pub proof fn thm_a_refusal_changes_nothing(reg: Reg, ev: Event)
+pub fn delete(w: Writer, pred: &Head, expected_inc: u128) -> (r: Result<u64, Refusal>)
     ensures
-        step_spec(reg, ev).v != Verdict::Ok ==> step_spec(reg, ev).reg == reg,
+        r == delete_spec(w, *pred, expected_inc),
 {
-}
-
-/// Fence: a holder-write whose `(token)` is not the head's, to the head's incarnation, is refused.
-pub proof fn thm_a_superseded_holder_is_refused(h: Head, ev: Event)
-    requires
-        holder_write(ev),
-        ev_nonce(ev) == h.nonce,
-        ev_token(ev) != h.token,
-    ensures
-        step_spec(Reg::Present(h), ev).v != Verdict::Ok,
-        step_spec(Reg::Present(h), ev).reg == Reg::Present(h),
-{
-}
-
-/// Monotone: a transition from a head to a head keeps its incarnation and never lowers generation, published or reserved.
-pub proof fn thm_gen_published_and_reserved_never_decrease(h: Head, ev: Event)
-    requires
-        head_ok(h),
-    ensures
-        step_spec(Reg::Present(h), ev).reg is Present ==> ({
-            let h2 = step_spec(Reg::Present(h), ev).reg->Present_0;
-            &&& h2.nonce == h.nonce
-            &&& h2.token >= h.token
-            &&& h2.published >= h.published
-            &&& h2.reserved >= h.reserved
-        }),
-{
-}
-
-/// D15: every writer merges the window counters by max: no event, a rebase with a stale view included, lowers published or reserved, and a
-/// rebase raises each to the larger of the head's and its own view.
-pub proof fn thm_window_counters_monotone(h: Head, ev: Event)
-    requires
-        head_ok(h),
-    ensures
-        step_spec(Reg::Present(h), ev).reg is Present ==> ({
-            let h2 = step_spec(Reg::Present(h), ev).reg->Present_0;
-            &&& h2.published >= h.published
-            &&& h2.reserved >= h.reserved
-        }),
-        (ev is Rebase && step_spec(Reg::Present(h), ev).v == Verdict::Ok) ==> ({
-            let h2 = step_spec(Reg::Present(h), ev).reg->Present_0;
-            &&& h2.published >= ev->Rebase_published
-            &&& h2.reserved >= ev->Rebase_reserved
-            &&& h2.published == h.published || h2.published == ev->Rebase_published
-            &&& h2.reserved == h.reserved || h2.reserved == ev->Rebase_reserved
-        }),
-{
-}
-
-/// Window: the head a step makes has an ordered window, from any head with one and from nothing.
-pub proof fn thm_the_window_is_ordered(reg: Reg, ev: Event)
-    requires
-        reg is Present ==> head_ok(reg->Present_0),
-    ensures
-        step_spec(reg, ev).reg is Present ==> head_ok(step_spec(reg, ev).reg->Present_0),
-{
-}
-
-/// Window: an admitted publish is the holder's token naming the `n` packs from `published`, all below `reserved`; the head
-/// after names exactly them.
-pub proof fn thm_publish_names_only_the_holders_window(h: Head, ev: Event)
-    requires
-        ev is Publish,
-        ev_nonce(ev) == h.nonce,
-        step_spec(Reg::Present(h), ev).v == Verdict::Ok,
-    ensures
-        ev_token(ev) == h.token,
-        h.life == Life::Attached,
-        h.published + ev->Publish_n <= h.reserved,
-        step_spec(Reg::Present(h), ev).reg->Present_0.published == h.published + ev->Publish_n,
-        step_spec(Reg::Present(h), ev).reg->Present_0.token == h.token,
-{
-}
-
-/// A seize raises the generation strictly, and closes whatever window the old holder had open.
-pub proof fn thm_seize_closes_the_window(h: Head, ev: Event)
-    requires
-        ev is Seize,
-        ev_nonce(ev) == h.nonce,
-        step_spec(Reg::Present(h), ev).v == Verdict::Ok,
-    ensures
-        ev_token(ev) > h.token,
-        step_spec(Reg::Present(h), ev).reg->Present_0.token == ev_token(ev),
-        step_spec(Reg::Present(h), ev).reg->Present_0.published == step_spec(Reg::Present(h), ev).reg->Present_0.reserved,
-        step_spec(Reg::Present(h), ev).reg->Present_0.life == Life::Attached,
-{
-}
-
-/// A sleep names its packs, closes the window and leaves the volume asleep.
-pub proof fn thm_sleep_closes_the_window(h: Head, ev: Event)
-    requires
-        ev is Sleep,
-        ev_nonce(ev) == h.nonce,
-        step_spec(Reg::Present(h), ev).v == Verdict::Ok,
-    ensures
-        h.published + ev->Sleep_n <= h.reserved,
-        step_spec(Reg::Present(h), ev).reg->Present_0.published == step_spec(Reg::Present(h), ev).reg->Present_0.reserved,
-        step_spec(Reg::Present(h), ev).reg->Present_0.life == Life::Asleep,
-{
-}
-
-/// An asleep head moves only by a seize or a delete.
-pub proof fn thm_an_asleep_head_is_frozen(h: Head, ev: Event)
-    requires
-        h.life == Life::Asleep,
-        holder_write(ev),
-    ensures
-        step_spec(Reg::Present(h), ev).v != Verdict::Ok,
-{
-}
-
-/// A head whose window is inverted serves no event but its delete.
-pub proof fn thm_a_corrupt_head_serves_nothing(h: Head, ev: Event)
-    requires
-        !head_ok(h),
-        !(ev is Delete),
-        !(ev is Create),
-    ensures
-        step_spec(Reg::Present(h), ev).v != Verdict::Ok,
-{
-}
-
-/// Create is create-only: it succeeds only on no head, and over a head it answers `Exists` and leaves it.
-pub proof fn thm_create_is_create_only(reg: Reg, ev: Event)
-    requires
-        ev is Create,
-    ensures
-        step_spec(reg, ev).v == Verdict::Ok ==> reg == Reg::Absent,
-        reg is Present ==> step_spec(reg, ev).v == Verdict::Exists && step_spec(reg, ev).reg == reg,
-{
-}
-
-/// D19: the create mints the nonce itself. The head's nonce is the create's own draw, whatever incarnation the command carried (`caller_inc`):
-/// the same create with two different carried incarnations makes the same head, so a redelivered command cannot name a dead incarnation.
-pub proof fn thm_create_mints_the_nonce(draw: u128, a: u128, b: u128, token: u128, def: u128, man: u128)
-    ensures
-        step_spec(Reg::Absent, Event::Create { draw, caller_inc: a, token, def, man }) == step_spec(Reg::Absent, Event::Create { draw, caller_inc: b, token, def, man }),
-        step_spec(Reg::Absent, Event::Create { draw, caller_inc: a, token, def, man }).reg->Present_0.nonce == draw,
-{
-}
-
-/// A created head is empty: the creator's fence and nonce, an empty window, nothing of an earlier incarnation.
-pub proof fn thm_create_makes_an_empty_head(ev: Event)
-    requires
-        ev is Create,
-    ensures
-        step_spec(Reg::Absent, ev).v == Verdict::Ok,
-        ({
-            let h = step_spec(Reg::Absent, ev).reg->Present_0;
-            &&& h.nonce == ev_nonce(ev)
-            &&& h.token == ev_token(ev)
-                        &&& h.life == Life::Attached
-            &&& h.published == 0
-            &&& h.reserved == 0
-        }),
-{
-}
-
-/// Delete is conditional on the head the deleter read: it removes exactly that head, and a head that is not it (another incarnation, or
-/// the same one moved on) stays.
-pub proof fn thm_delete_is_conditional_on_the_head_read(reg: Reg, seen: Head)
-    ensures
-        step_spec(reg, Event::Delete { seen }).v == Verdict::Ok ==> reg == Reg::Present(seen) && step_spec(reg, Event::Delete { seen }).reg == Reg::Absent,
-        reg is Present && reg->Present_0 != seen ==> step_spec(reg, Event::Delete { seen }).reg == reg,
-{
-}
-
-/// Incarnation: after a delete, the register is empty and every event that is not a create is refused (an old incarnation's seize, reserve,
-/// publish, sleep or delete finds nothing).
-pub proof fn thm_a_deleted_incarnation_refuses_every_event(h: Head, ev: Event)
-    requires
-        !(ev is Create),
-    ensures
-        step_spec(Reg::Present(h), Event::Delete { seen: h }).reg == Reg::Absent,
-        step_spec(step_spec(Reg::Present(h), Event::Delete { seen: h }).reg, ev).v != Verdict::Ok,
-        step_spec(step_spec(Reg::Present(h), Event::Delete { seen: h }).reg, ev).reg == Reg::Absent,
-{
-}
-
-/// Incarnation: another incarnation's head refuses every event that names this one (a stale seize or publish carrying the old nonce finds
-/// a different incarnation).
-pub proof fn thm_another_incarnation_refuses_the_old_nonce(h: Head, ev: Event)
-    requires
-        !(ev is Create),
-        ev_nonce(ev) != h.nonce,
-    ensures
-        step_spec(Reg::Present(h), ev).v != Verdict::Ok,
-        step_spec(Reg::Present(h), ev).reg == Reg::Present(h),
-{
-}
-
-// ---- pack keys: pending, late, foreign -------------------------------------------------------------------------------------------------
-
-/// A key of another incarnation is never pending (matrix N2).
-pub proof fn thm_a_foreign_key_is_never_pending(h: Head, nonce: u128, t: u128, s: u64)
-    requires
-        nonce != h.nonce,
-    ensures
-        !pending_spec(h, nonce, t, s),
-{
-}
-
-/// A key under a lower token is never pending: the holder it belonged to was superseded.
-pub proof fn thm_a_lower_token_key_is_never_pending(h: Head, t: u128, s: u64)
-    requires
-        t < h.token,
-    ensures
-        !pending_spec(h, h.nonce, t, s),
-{
-}
-
-/// D15, pending fails closed: a key of the head's incarnation under a HIGHER token (a seize whose head the reader has not seen) is pending at
-/// any seq; under the head's own token it is pending from `published` up, with no upper bound (a reserve in flight).
-pub proof fn thm_a_higher_token_key_is_pending(h: Head, t: u128, s: u64)
-    requires
-        t > h.token,
-    ensures
-        pending_spec(h, h.nonce, t, s),
-        s >= h.published ==> pending_spec(h, h.nonce, h.token, s),
-{
-}
-
-/// A publish names exactly the next `n` seqs of its own key space, each pending before and none after: a seq is named once.
-pub proof fn thm_publish_names_only_pending_keys(h: Head, ev: Event, s: u64)
-    requires
-        ev is Publish,
-        ev_nonce(ev) == h.nonce,
-        step_spec(Reg::Present(h), ev).v == Verdict::Ok,
-    ensures
-        (h.published <= s && s < h.published + ev->Publish_n) ==> pending_spec(h, h.nonce, ev_token(ev), s),
-        (h.published <= s && s < h.published + ev->Publish_n) ==> !pending_spec(step_spec(Reg::Present(h), ev).reg->Present_0, h.nonce, ev_token(ev), s),
-{
-}
-
-/// Matrix L4 / W5, a late PUT is never named: after a seize or a sleep, every seq below what the old holder had reserved, under the old
-/// holder's token or a lower one, is not pending in any incarnation, so a late PUT of the fenced holder is garbage on arrival and no publish
-/// can name it.
-pub proof fn thm_late_put_unnamed(h: Head, ev: Event, nonce: u128, t: u128, s: u64)
-    requires
-        ev is Seize || ev is Sleep,
-        ev_nonce(ev) == h.nonce,
-        step_spec(Reg::Present(h), ev).v == Verdict::Ok,
-        s < h.reserved,
-        t <= h.token,
-    ensures
-        !pending_spec(step_spec(Reg::Present(h), ev).reg->Present_0, nonce, t, s),
-{
-}
-
-/// A reserve extends the window from the top: the new seqs lie above every seq this incarnation ever reserved (a key is created once).
-pub proof fn thm_a_reserve_extends_from_the_top(h: Head, ev: Event)
-    requires
-        ev is Reserve,
-        ev_nonce(ev) == h.nonce,
-        step_spec(Reg::Present(h), ev).v == Verdict::Ok,
-    ensures
-        step_spec(Reg::Present(h), ev).reg->Present_0.reserved == h.reserved + ev->Reserve_k,
-{
-}
-
-/// Matrix L1: of two racing seizes only the higher token is the holder after, in either order.
-pub proof fn thm_of_two_racing_seizes_only_the_higher_holds(h: Head, ta: u128, tb: u128)
-    requires
-        head_ok(h),
-    ensures
-        ({
-            let a = Event::Seize { nonce: h.nonce, token: ta };
-            let b = Event::Seize { nonce: h.nonce, token: tb };
-            let ab = step_spec(step_spec(Reg::Present(h), a).reg, b).reg->Present_0.token;
-            let ba = step_spec(step_spec(Reg::Present(h), b).reg, a).reg->Present_0.token;
-            &&& ab == if ta > h.token && ta >= tb { ta } else if tb > h.token { tb } else { h.token }
-            &&& ba == ab
-        }),
-{
-}
-
-// ---- over every run of events ---------------------------------------------------------------------------------------------------
-
-/// The register after a sequence of events (each refusal leaves it as it was).
-pub open spec fn run(reg: Reg, evs: Seq<Event>) -> Reg
-    decreases evs.len(),
-{
-    if evs.len() == 0 {
-        reg
+    if pred.inc != expected_inc && !cfg!(feature = "mut_purge_ignores_inc") {
+        Err(Refusal::WrongIncarnation)
+    } else if pred.ver != w.own_ver {
+        Err(Refusal::Stale)
+    } else if !(life_eq(pred.life, Life::Purging) || (pred.cut_hw == 0 && !pred.indexed)) {
+        Err(Refusal::NotClean)
     } else {
-        run(step_spec(reg, evs[0]).reg, evs.drop_first())
+        Ok(w.own_ver)
     }
 }
 
-/// No create of the sequence DRAWS incarnation `n` (`ev_nonce` of a create is its draw; the incarnation a command carries is not a draw). The one premise: a create's draw is fresh randomness, so it equals no earlier incarnation. The caller's incarnation never enters ([`thm_create_mints_the_nonce`]).
-pub open spec fn no_create_of(evs: Seq<Event>, n: u128) -> bool {
-    forall|i: int| 0 <= i < evs.len() ==> !(#[trigger] evs[i] is Create && ev_nonce(evs[i]) == n)
+/// The writer after its own CAS was applied (or re-read as landed): it holds the version it wrote.
+pub fn after_applied(c: &Checked) -> (w: Writer)
+    ensures
+        w.own_ver == c.head.ver,
+{
+    Writer { own_ver: c.head.ver }
 }
 
-/// The floor of incarnation `n`: if the register holds it, its generation, published and reserved are at least these.
-pub open spec fn floor_holds(reg: Reg, n: u128, g: u128, p: u64, rs: u64) -> bool {
-    match reg {
-        Reg::Absent => true,
-        Reg::Present(h) => h.nonce != n || (h.token >= g && h.published >= p && h.reserved >= rs),
+/// The writer after it adopted a head (an attach's read, a conflict's re-read).
+pub fn after_adopt(h: &Head) -> (w: Writer)
+    ensures
+        w.own_ver == h.ver,
+{
+    Writer { own_ver: h.ver }
+}
+
+#[allow(clippy::if_same_then_else)]
+pub fn on_conflict(stored: &Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, own: &OwnView, slot_lost_used: bool) -> (r: Conflict)
+    ensures
+        r == on_conflict_spec(*stored, bytes_equal, my_inc, held, *own, slot_lost_used),
+{
+    match stored {
+        None => Conflict::Gone,
+        Some(h) => if bytes_equal {
+            Conflict::Adopt
+        } else if h.inc != my_inc {
+            Conflict::Gone
+        } else if held < h.tok && (held != 0 || cfg!(feature = "mut_zero_held_below_is_fenced")) {
+            Conflict::Fenced
+        } else if held < h.tok {
+            Conflict::HaltConflict
+        } else if held == 0 && h.tok == 0 && cfg!(feature = "mut_zero_held_conflict_halts") {
+            Conflict::HaltConflict
+        } else if h.published == own.published && (manifest_eq(&h.manifest, &own.manifest) || cfg!(feature = "mut_rebase_when_manifest_moved")) {
+            Conflict::Rebase
+        } else if slot_lost_used {
+            if cfg!(feature = "mut_second_slot_lost_merges") { Conflict::SlotLost } else { Conflict::HaltSecondSlotLost }
+        } else if cfg!(feature = "mut_slot_lost_abandons") {
+            Conflict::Gone
+        } else {
+            Conflict::SlotLost
+        },
     }
 }
 
-proof fn lemma_step_keeps_the_floor(reg: Reg, ev: Event, n: u128, g: u128, p: u64, rs: u64)
-    requires
-        floor_holds(reg, n, g, p, rs),
-        !(ev is Create && ev_nonce(ev) == n),
-        reg is Present ==> head_ok(reg->Present_0),
+pub fn slot_lost_after_exec(used: bool, c: Conflict) -> (r: bool)
     ensures
-        floor_holds(step_spec(reg, ev).reg, n, g, p, rs),
+        r == slot_lost_after(used, c),
 {
+    used || matches!(c, Conflict::SlotLost)
 }
-
-/// The step keeps a window's order and, from a head, its incarnation.
-proof fn lemma_run_keeps_the_floor(reg: Reg, evs: Seq<Event>, n: u128, g: u128, p: u64, rs: u64)
-    requires
-        floor_holds(reg, n, g, p, rs),
-        no_create_of(evs, n),
-        reg is Present ==> head_ok(reg->Present_0),
-    ensures
-        floor_holds(run(reg, evs), n, g, p, rs),
-    decreases evs.len(),
-{
-    if evs.len() > 0 {
-        let e = evs[0];
-        assert(!(e is Create && ev_nonce(e) == n));
-        lemma_step_keeps_the_floor(reg, e, n, g, p, rs);
-        let r1 = step_spec(reg, e).reg;
-        thm_the_window_is_ordered(reg, e);
-        let rest = evs.drop_first();
-        assert forall|i: int| 0 <= i < rest.len() implies !(#[trigger] rest[i] is Create && ev_nonce(rest[i]) == n) by {
-            assert(rest[i] == evs[i + 1]);
-        }
-        lemma_run_keeps_the_floor(r1, rest, n, g, p, rs);
-    }
-}
-
-/// Monotone over every run: within incarnation `n` (no event of the run creates it), a head's generation, published and reserved never fall below
-/// what the register held at the start.
-pub proof fn thm_floor_holds_over_every_run(h: Head, evs: Seq<Event>)
-    requires
-        head_ok(h),
-        no_create_of(evs, h.nonce),
-    ensures
-        floor_holds(run(Reg::Present(h), evs), h.nonce, h.token, h.published, h.reserved),
-{
-    lemma_run_keeps_the_floor(Reg::Present(h), evs, h.nonce, h.token, h.published, h.reserved);
-}
-
-/// Fence over every run: a holder whose generation is below the head's at the start is refused after any events (a seize that superseded it, any
-/// number of later events), for as long as no create reuses the incarnation.
-pub proof fn thm_a_superseded_holder_is_refused_forever(h: Head, evs: Seq<Event>, ev: Event)
-    requires
-        head_ok(h),
-        no_create_of(evs, h.nonce),
-        holder_write(ev),
-        ev_nonce(ev) == h.nonce,
-        ev_token(ev) < h.token,
-    ensures
-        step_spec(run(Reg::Present(h), evs), ev).v != Verdict::Ok,
-{
-    thm_floor_holds_over_every_run(h, evs);
-    let r = run(Reg::Present(h), evs);
-    match r {
-        Reg::Absent => {}
-        Reg::Present(h2) => {
-            if h2.nonce == h.nonce {
-                assert(h2.token >= h.token);
-                assert(ev_token(ev) != h2.token);
-            }
-        }
-    }
-}
-
-/// Every register a run reaches from a head or from nothing has an ordered window.
-pub proof fn thm_every_reachable_window_is_ordered(reg: Reg, evs: Seq<Event>)
-    requires
-        reg is Present ==> head_ok(reg->Present_0),
-    ensures
-        run(reg, evs) is Present ==> head_ok(run(reg, evs)->Present_0),
-    decreases evs.len(),
-{
-    if evs.len() > 0 {
-        thm_the_window_is_ordered(reg, evs[0]);
-        thm_every_reachable_window_is_ordered(step_spec(reg, evs[0]).reg, evs.drop_first());
-    }
-}
-
-/// Incarnation over every run: once incarnation `n` is not in the register (deleted, or never created), no run that does not create it
-/// brings it back, and every event naming it is refused.
-pub proof fn thm_a_dead_nonce_stays_dead(reg: Reg, evs: Seq<Event>, n: u128, ev: Event)
-    requires
-        !(reg is Present && reg->Present_0.nonce == n),
-        no_create_of(evs, n),
-        !(ev is Create),
-        ev_nonce(ev) == n,
-    ensures
-        !(run(reg, evs) is Present && run(reg, evs)->Present_0.nonce == n),
-        step_spec(run(reg, evs), ev).v != Verdict::Ok,
-    decreases evs.len(),
-{
-    lemma_dead_nonce_stays_dead(reg, evs, n);
-}
-
-proof fn lemma_dead_nonce_stays_dead(reg: Reg, evs: Seq<Event>, n: u128)
-    requires
-        !(reg is Present && reg->Present_0.nonce == n),
-        no_create_of(evs, n),
-    ensures
-        !(run(reg, evs) is Present && run(reg, evs)->Present_0.nonce == n),
-    decreases evs.len(),
-{
-    if evs.len() > 0 {
-        let e = evs[0];
-        assert(!(e is Create && ev_nonce(e) == n));
-        let rest = evs.drop_first();
-        assert forall|i: int| 0 <= i < rest.len() implies !(#[trigger] rest[i] is Create && ev_nonce(rest[i]) == n) by {
-            assert(rest[i] == evs[i + 1]);
-        }
-        lemma_dead_nonce_stays_dead(step_spec(reg, e).reg, rest, n);
-    }
-}
-
-
-// ---- WrongIncarnation: the re-read gives a definite answer ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reread {
-    /// The register holds the incarnation the caller named: proceed on it.
-    Proceed,
-    /// The register holds another incarnation: the one the caller named is gone (`lineage_lost`).
-    LineageLost,
-    /// The register is empty (`not_found`).
-    NotFound,
+pub struct Decoded {
+    pub head: Option<Head>,
 }
 
-pub open spec fn reread_spec(reg: Reg, n: u128) -> Reread {
-    match reg {
-        Reg::Absent => Reread::NotFound,
-        Reg::Present(h) => if h.nonce == n { Reread::Proceed } else { Reread::LineageLost },
-    }
-}
-
-/// What a caller does after a `WrongIncarnation`, `Gone` or `Changed`: re-read the register and ask.
-pub fn reread(reg: &Reg, n: u128) -> (r: Reread)
+/// The decoder's decision over the decoded scalars and the encoded length.
+pub fn decode(w: &Wire, len: usize, crc_ok: bool) -> (r: Option<Head>)
     ensures
-        r == reread_spec(*reg, n),
+        r == decode_spec(*w, len as int, crc_ok),
 {
-    match reg {
-        Reg::Absent => Reread::NotFound,
-        Reg::Present(h) => if h.nonce == n { Reread::Proceed } else { Reread::LineageLost },
+    let len_ok = len == WIRE_LEN || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN);
+    if !len_ok || !crc_ok || w.fmt != FMT || w.life_tag > 2 || w.indexed_tag > 1 || w.man_tag > 1 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
+        None
+    } else {
+        Some(Head {
+            fmt: w.fmt,
+            vol: w.vol,
+            inc: w.inc,
+            ver: w.ver,
+            tok: w.tok,
+            life: if w.life_tag == 0 { Life::Creating } else if w.life_tag == 1 { Life::Live } else { Life::Purging },
+            def: w.def,
+            published: w.published,
+            cut_hw: w.cut_hw,
+            indexed: w.indexed_tag == 1,
+            manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
+        })
     }
 }
 
-/// The event retargeted at incarnation `n` (a delete or close re-reads its `seen` as the head now held).
-pub open spec fn with_nonce(ev: Event, n: u128) -> Event {
-    match ev {
-        Event::Create { .. } => ev,
-        Event::Seize { token, .. } => Event::Seize { nonce: n, token },
-        Event::Reserve { token, k, .. } => Event::Reserve { nonce: n, token, k },
-        Event::Publish { token, n: c, man, .. } => Event::Publish { nonce: n, token, n: c, man },
-        Event::Sleep { token, n: c, man, .. } => Event::Sleep { nonce: n, token, n: c, man },
-        Event::Delete { seen } => Event::Delete { seen: Head { nonce: n, ..seen } },
-        Event::Rebase { token, man, published, reserved, .. } => Event::Rebase { nonce: n, token, man, published, reserved },
-    }
-}
-
-/// The cure of `WrongIncarnation`, for EVERY event kind but a create: an event naming another incarnation than the head's is refused and the
-/// register is untouched; the re-read answers `LineageLost` (definite: the incarnation the caller named is gone, and the caller stops); a caller
-/// that adopts the head's incarnation (retargets the event) is not refused as `WrongIncarnation` again. An empty register answers `NotFound`
-/// (`Gone`), also definite: [`lemma_a_create_cures_gone`].
-pub proof fn lemma_a_reread_cures_wrong_incarnation(h: Head, ev: Event)
-    requires
-        !(ev is Create),
-        ev_nonce(ev) != h.nonce,
+pub fn encode(h: &Head) -> (w: Wire)
     ensures
-        step_spec(Reg::Present(h), ev).v == Verdict::WrongIncarnation,
-        step_spec(Reg::Present(h), ev).reg == Reg::Present(h),
-        reread_spec(Reg::Present(h), ev_nonce(ev)) == Reread::LineageLost,
-        reread_spec(Reg::Present(h), h.nonce) == Reread::Proceed,
-        step_spec(Reg::Present(h), with_nonce(ev, h.nonce)).v != Verdict::WrongIncarnation,
-        step_spec(Reg::Absent, ev).v == Verdict::Gone,
-        reread_spec(Reg::Absent, ev_nonce(ev)) == Reread::NotFound,
+        w == encode_spec(*h),
+{
+    Wire {
+        fmt: h.fmt,
+        vol: h.vol,
+        inc: h.inc,
+        ver: h.ver,
+        tok: h.tok,
+        life_tag: match h.life {
+            Life::Creating => 0u8,
+            Life::Live => 1u8,
+            Life::Purging => 2u8,
+        },
+        def: h.def,
+        published: h.published,
+        cut_hw: h.cut_hw,
+        indexed_tag: if h.indexed { 1u8 } else { 0u8 },
+        man_tag: match h.manifest {
+            Manifest::Inline(_) => 0u8,
+            Manifest::Spill(_) => 1u8,
+        },
+        man: match h.manifest {
+            Manifest::Inline(x) => x,
+            Manifest::Spill(x) => x,
+        },
+    }
+}
+
+pub fn reread(stored: &Option<Head>, inc: u128) -> (r: Reread)
+    ensures
+        r == reread_spec(*stored, inc),
+{
+    match stored {
+        None => Reread::NotFound,
+        Some(h) => if h.inc == inc { Reread::Proceed } else { Reread::LineageLost },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Theorems
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The head a step made, if it did.
+pub open spec fn made(w: Writer, pred: Head, ev: HeadEvent) -> Head {
+    step_spec(w, pred, ev)->Ok_0.head
+}
+
+/// Counters: every admitted write keeps the incarnation, raises `ver` by exactly 1, and never lowers `tok`, `published` or `cut_hw`
+/// (merge by max). A commit raises `published` by exactly 1.
+pub proof fn thm_head_counters_monotone(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        step_spec(w, pred, ev) is Ok,
+    ensures
+        made(w, pred, ev).inc == pred.inc,
+        made(w, pred, ev).vol == pred.vol,
+        made(w, pred, ev).ver == pred.ver + 1,
+        made(w, pred, ev).tok >= pred.tok,
+        made(w, pred, ev).published >= pred.published,
+        made(w, pred, ev).cut_hw >= pred.cut_hw,
+        ev is Commit ==> made(w, pred, ev).published == pred.published + 1,
 {
 }
 
-// ---- the token is the composite (it orders holders; equal tokens are NOT one holder: D14) -----------------------------------------------------------------------------------------------------
-
-/// A same-generation re-fork on the same node (a higher lease revision) fences its predecessor: its seize is admitted, and the old holder's
-/// next write is refused.
-pub proof fn lemma_a_same_generation_refork_is_fenced(h: Head, generation: u64, l1: u64, l2: u64, n: u64, man: u128)
+/// The incarnation never changes under a write.
+pub proof fn thm_head_inc_is_fixed(w: Writer, pred: Head, ev: HeadEvent)
     requires
-        head_ok(h),
-        l1 < l2,
-        h.token as int == fence_token_spec(generation, l1),
+        step_spec(w, pred, ev) is Ok,
     ensures
-        step_spec(Reg::Present(h), Event::Seize { nonce: h.nonce, token: fence_token_spec(generation, l2) as u128 }).v == Verdict::Ok,
+        made(w, pred, ev).inc == pred.inc,
+        ev_inc(ev) == pred.inc,
+{
+}
+
+/// `ver` is a strict counter: the bytes, and so the ETag, of an incarnation are unique to a version.
+pub proof fn thm_ver_is_bumped(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        step_spec(w, pred, ev) is Ok,
+    ensures
+        made(w, pred, ev).ver == pred.ver + 1,
+        made(w, pred, ev).ver > pred.ver,
+{
+}
+
+/// A step keeps head validity (`Purging` exactly when the token is `MAX`, current format).
+pub proof fn thm_step_preserves_validity(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        head_valid(pred),
+        step_spec(w, pred, ev) is Ok,
+    ensures
+        head_valid(made(w, pred, ev)),
+{
+}
+
+/// CE-B: each writer changes only the fields it owns; every other field is copied from `pred`.
+pub proof fn thm_step_keeps_unowned_fields(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        step_spec(w, pred, ev) is Ok,
+    ensures
+        made(w, pred, ev).fmt == pred.fmt,
+        made(w, pred, ev).vol == pred.vol,
+        !(ev is Commit) ==> made(w, pred, ev).published == pred.published && made(w, pred, ev).manifest == pred.manifest && made(w, pred, ev).cut_hw == pred.cut_hw,
+        !(ev is Resize) ==> made(w, pred, ev).def == pred.def,
+        !(ev is Promote) ==> made(w, pred, ev).indexed == pred.indexed,
+        !(ev is Claim || ev is Live) ==> made(w, pred, ev).life == pred.life,
+        ev is Commit ==> made(w, pred, ev).def == pred.def && made(w, pred, ev).indexed == pred.indexed,
+        ev is Seize ==> made(w, pred, ev).def == pred.def && made(w, pred, ev).indexed == pred.indexed,
+        ev is Resize ==> made(w, pred, ev).indexed == pred.indexed,
+{
+}
+
+/// F2: an admitted write is conditioned on the version this writer last wrote or adopted, which is `pred`'s; and its result is that version + 1.
+pub proof fn thm_a_commit_conditions_on_the_writers_own_version(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        step_spec(w, pred, ev) is Ok,
+    ensures
+        step_spec(w, pred, ev)->Ok_0.cond == w.own_ver,
+        pred.ver == w.own_ver,
+        made(w, pred, ev).ver == step_spec(w, pred, ev)->Ok_0.cond + 1,
+{
+}
+
+/// Purging is terminal: no write is admitted over a `Purging` head, so no write leaves it.
+pub proof fn thm_purging_is_terminal(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        pred.life == Life::Purging,
+    ensures
+        step_spec(w, pred, ev) is Err,
+{
+}
+
+/// Life moves `Creating -> Live` (a `Live` event) and `Creating|Live -> Purging` (a claim) only.
+pub proof fn thm_life_moves_forward_only(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        step_spec(w, pred, ev) is Ok,
+    ensures
+        made(w, pred, ev).life != pred.life ==> (ev is Live && pred.life == Life::Creating && made(w, pred, ev).life == Life::Live)
+            || (ev is Claim && made(w, pred, ev).life == Life::Purging),
+{
+}
+
+/// Fence: a holder write whose held token is below the stored one is refused (a newer holder owns the volume) and writes nothing.
+pub proof fn thm_a_superseded_holder_is_refused(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        holder_write(ev),
+        ev_inc(ev) == pred.inc,
+        pred.ver == w.own_ver,
+        pred.life == Life::Live,
+        pred.ver < u64::MAX,
+        ev_held(ev) < pred.tok,
+        ev_held(ev) != TOK_MAX || ev is Claim,
+    ensures
+        step_spec(w, pred, ev) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
+{
+}
+
+/// MAY_NAME is strict: a commit that names a key names it at the slot after the last commit, in its own volume and incarnation, under the held
+/// token.
+pub proof fn thm_may_name_is_strict(pred: Head, held: u128, k: PackKey)
+    requires
+        may_name_spec(pred, held, k),
+    ensures
+        k.vol == pred.vol,
+        k.inc == pred.inc,
+        k.tok == held,
+        k.seq == pred.published + 1,
+{
+}
+
+/// M1: every key an admitted commit names is pending against the head it was conditioned on (so no GC pass that read that head or a later one
+/// deletes it before the commit lands), and it is at the new slot.
+pub proof fn thm_a_commit_names_only_pending_keys(w: Writer, pred: Head, ev: HeadEvent, i: int)
+    requires
+        ev is Commit,
+        step_spec(w, pred, ev) is Ok,
+        0 <= i < ev->Commit_keys@.len(),
+    ensures
+        pending_spec(pred, ev->Commit_keys@[i]),
+        ev->Commit_keys@[i].seq == made(w, pred, ev).published,
+        ev->Commit_keys@[i].tok == made(w, pred, ev).tok,
+{
+    let keys = ev->Commit_keys@;
+    assert(may_name_spec(pred, ev->Commit_held, keys[i]));
+}
+
+/// A key at a slot the head has passed (`seq <= published`) is never nameable: not by this head and, `published` only rising, by no later one.
+pub proof fn thm_a_passed_slot_is_never_named(pred: Head, held: u128, k: PackKey)
+    requires
+        k.seq <= pred.published,
+    ensures
+        !may_name_spec(pred, held, k),
+{
+}
+
+/// D15, pending fails closed: a key of the head's incarnation under a HIGHER token (a seize not yet read) is pending at any seq.
+pub proof fn thm_a_higher_token_key_is_pending(h: Head, k: PackKey)
+    requires
+        k.vol == h.vol,
+        k.inc == h.inc,
+        k.tok > h.tok,
+    ensures
+        pending_spec(h, k),
+{
+}
+
+/// A key under a lower token is never pending: its holder was superseded.
+pub proof fn thm_a_lower_token_key_is_never_pending(h: Head, k: PackKey)
+    requires
+        k.tok < h.tok,
+    ensures
+        !pending_spec(h, k),
+{
+}
+
+/// A key of another incarnation is never pending.
+pub proof fn thm_a_foreign_incarnation_key_is_never_pending(h: Head, k: PackKey)
+    requires
+        k.inc != h.inc,
+    ensures
+        !pending_spec(h, k),
+{
+}
+
+/// A late PUT: after any admitted write, a key of the same incarnation under a token below the new head's is not pending, and a key at a slot
+/// below `published` under the head's own token is not pending: the fenced holder's keys are garbage on arrival.
+pub proof fn thm_a_late_key_of_a_superseded_holder_is_not_pending(w: Writer, pred: Head, ev: HeadEvent, k: PackKey)
+    requires
+        step_spec(w, pred, ev) is Ok,
+        k.tok < made(w, pred, ev).tok || (k.tok == made(w, pred, ev).tok && k.seq < made(w, pred, ev).published),
+    ensures
+        !pending_spec(made(w, pred, ev), k),
+{
+}
+
+/// Chain: along any sequence of heads each of which is an admitted write from the one before, `tok`, `published`, `cut_hw` and `ver` only rise
+/// and `inc` and `vol` stay.
+pub open spec fn is_step(a: Head, b: Head) -> bool {
+    exists|w: Writer, ev: HeadEvent| step_spec(w, a, ev) is Ok && made(w, a, ev) == b
+}
+
+pub open spec fn mono(a: Head, b: Head) -> bool {
+    b.inc == a.inc && b.vol == a.vol && b.ver >= a.ver && b.tok >= a.tok && b.published >= a.published && b.cut_hw >= a.cut_hw
+}
+
+pub proof fn thm_counters_never_fall_along_any_chain(heads: Seq<Head>)
+    requires
+        heads.len() >= 1,
+        forall|i: int| 0 <= i < heads.len() - 1 ==> #[trigger] is_step(heads[i], heads[i + 1]),
+    ensures
+        mono(heads[0], heads[heads.len() - 1]),
+    decreases heads.len(),
+{
+    if heads.len() > 1 {
+        let rest = heads.drop_first();
+        assert forall|i: int| 0 <= i < rest.len() - 1 implies #[trigger] is_step(rest[i], rest[i + 1]) by {
+            assert(rest[i] == heads[i + 1]);
+            assert(rest[i + 1] == heads[i + 2]);
+        }
+        let z: int = 0;
+        assert(is_step(heads[z], heads[z + 1]));
+        assert(heads[z + 1] == heads[1]);
+        let (w, ev) = choose|w: Writer, ev: HeadEvent| step_spec(w, heads[0], ev) is Ok && made(w, heads[0], ev) == heads[1];
+        thm_head_counters_monotone(w, heads[0], ev);
+        thm_counters_never_fall_along_any_chain(rest);
+        assert(rest[rest.len() - 1] == heads[heads.len() - 1]);
+        assert(rest[0] == heads[1]);
+    }
+}
+
+/// Fence over every chain: once the stored token is above a writer's held token, it stays above it at every later head, so the writer's
+/// holder writes are refused for good (until it seizes with a higher one).
+pub proof fn thm_a_superseded_holder_is_refused_forever(heads: Seq<Head>, held: u128)
+    requires
+        heads.len() >= 1,
+        forall|i: int| 0 <= i < heads.len() - 1 ==> #[trigger] is_step(heads[i], heads[i + 1]),
+        held < heads[0].tok,
+    ensures
+        held < heads[heads.len() - 1].tok,
+{
+    thm_counters_never_fall_along_any_chain(heads);
+}
+
+/// CE-G: a purge destroys only its expected incarnation, and only the head it holds the version of; a head that still has index entries or
+/// snapshots to clean is not deleted until the claim (`Purging`) is in.
+pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(w: Writer, pred: Head, expected: u128)
+    requires
+        delete_spec(w, pred, expected) is Ok,
+    ensures
+        pred.inc == expected,
+        pred.ver == w.own_ver,
+        pred.life == Life::Purging || (pred.cut_hw == 0 && !pred.indexed),
+{
+}
+
+/// D19: the create mints the nonce itself. The head's inc is the create's own draw, whatever incarnation the command carried.
+pub proof fn thm_create_mints_the_inc(vol: u128, draw: u128, a: u128, b: u128, tok: u128, life: Life, def: u128, man: Manifest)
+    ensures
+        create_spec(vol, draw, a, tok, life, def, man) == create_spec(vol, draw, b, tok, life, def, man),
+        create_spec(vol, draw, a, tok, life, def, man) is Ok ==> create_spec(vol, draw, a, tok, life, def, man)->Ok_0.inc == draw,
+{
+}
+
+/// A created head is empty and valid.
+pub proof fn thm_create_makes_an_empty_valid_head(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, man: Manifest)
+    requires
+        create_spec(vol, draw, caller_inc, tok, life, def, man) is Ok,
+    ensures
+        ({
+            let h = create_spec(vol, draw, caller_inc, tok, life, def, man)->Ok_0;
+            &&& head_valid(h)
+            &&& h.ver == 1
+            &&& h.published == 0
+            &&& h.cut_hw == 0
+            &&& !h.indexed
+            &&& h.life != Life::Purging
+        }),
+{
+}
+
+/// The head is written after its content: an admitted commit that names a spill has the `m/` object stored.
+pub proof fn thm_head_names_only_stored_content(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        ev is Commit,
+        step_spec(w, pred, ev) is Ok,
+    ensures
+        made(w, pred, ev).manifest is Spill ==> ev->Commit_content_stored,
+{
+}
+
+/// Codec: every valid head encodes to scalars that decode, at the exact length with a matching CRC, to itself.
+pub proof fn thm_head_codec_roundtrip(h: Head)
+    requires
+        head_valid(h),
+    ensures
+        decode_spec(encode_spec(h), WIRE_LEN as int, true) == Some(h),
+{
+}
+
+/// Codec: a head is decoded only if it is valid, of the exact length and with a matching CRC (trailing bytes are refused).
+pub proof fn thm_decode_admits_only_valid_heads(w: Wire, len: int, crc_ok: bool)
+    requires
+        decode_spec(w, len, crc_ok) is Some,
+    ensures
+        head_valid(decode_spec(w, len, crc_ok)->Some_0),
+        len == WIRE_LEN as int,
+        crc_ok,
+{
+}
+
+/// F1: one `SlotLost` per attach. Once an attach has lost its slot, no later conflict of that attach answers `SlotLost` or `Rebase`-by-merge: a
+/// second foreign commit halts loudly.
+pub proof fn thm_one_slot_lost_per_attach(stored: Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, own: OwnView)
+    ensures
+        on_conflict_spec(stored, bytes_equal, my_inc, held, own, true) != Conflict::SlotLost,
+        on_conflict_spec(stored, bytes_equal, my_inc, held, own, false) == Conflict::SlotLost ==> slot_lost_after(false, Conflict::SlotLost),
+        slot_lost_after(true, on_conflict_spec(stored, bytes_equal, my_inc, held, own, true)),
+{
+}
+
+/// A rebase happens only when the stored head's `published` and manifest are the writer's own: the only things that moved are `def`, `indexed`
+/// or `cut_hw`.
+pub proof fn thm_rebase_only_if_the_commit_chain_is_unmoved(stored: Option<Head>, bytes_equal: bool, my_inc: u128, held: u128, own: OwnView, used: bool)
+    requires
+        on_conflict_spec(stored, bytes_equal, my_inc, held, own, used) == Conflict::Rebase,
+    ensures
+        stored is Some,
+        stored->Some_0.published == own.published,
+        stored->Some_0.manifest == own.manifest,
+        stored->Some_0.inc == my_inc,
+        held >= stored->Some_0.tok,
+{
+}
+
+/// D24: a holder with token 0 below a stored token is today's `Conflict`: it halts (it is neither fenced nor abandoned).
+pub proof fn thm_a_zero_held_below_the_stored_token_halts(h: Head, my_inc: u128, own: OwnView, used: bool)
+    requires
+        h.inc == my_inc,
+        h.tok > 0,
+    ensures
+        on_conflict_spec(Some(h), false, my_inc, 0, own, used) == Conflict::HaltConflict,
+{
+}
+
+/// A slot lost halts and rebuilds (it is neither abandoned nor merged): equal tokens (0 included), a moved `published` or manifest.
+pub proof fn lemma_a_lost_slot_halts(h: Head, my_inc: u128, held: u128, own: OwnView)
+    requires
+        h.inc == my_inc,
+        held == h.tok,
+        h.published != own.published,
+    ensures
+        on_conflict_spec(Some(h), false, my_inc, held, own, false) == Conflict::SlotLost,
+        on_conflict_spec(Some(h), false, my_inc, held, own, true) == Conflict::HaltSecondSlotLost,
+{
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Liveness: every refusal has its cure
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// A writer that holds the head's version, on a live head with room, with a token at least the stored one (and not `MAX`), naming keys at the
+/// next slot under it, with a stored spill if it names one, is admitted.
+pub proof fn lemma_a_correct_commit_is_admitted(w: Writer, pred: Head, ev: HeadEvent)
+    requires
+        ev is Commit,
+        ev_inc(ev) == pred.inc,
+        pred.ver == w.own_ver,
+        pred.ver < u64::MAX,
+        pred.published < u64::MAX,
+        pred.life == Life::Live,
+        ev_held(ev) >= pred.tok,
+        ev_held(ev) != TOK_MAX,
+        ev->Commit_manifest is Spill ==> ev->Commit_content_stored,
+        all_may_name_spec(pred, ev_held(ev), ev->Commit_keys@),
+    ensures
+        step_spec(w, pred, ev) is Ok,
+{
+}
+
+/// Stale / NotStored / OutsideSlot cure: a stale writer adopts the stored head (it holds that version) and its next commit, with its keys at the
+/// stored head's next slot (re-staged), is admitted.
+pub proof fn lemma_a_stale_writer_adopts_and_commits(stored: Head, ev: HeadEvent)
+    requires
+        ev is Commit,
+        ev_inc(ev) == stored.inc,
+        stored.ver < u64::MAX,
+        stored.published < u64::MAX,
+        stored.life == Life::Live,
+        ev_held(ev) >= stored.tok,
+        ev_held(ev) != TOK_MAX,
+        ev->Commit_manifest is Spill ==> ev->Commit_content_stored,
+        all_may_name_spec(stored, ev_held(ev), ev->Commit_keys@),
+    ensures
+        step_spec(Writer { own_ver: stored.ver }, stored, ev) is Ok,
+{
+}
+
+/// F1 liveness, held 0 included: after a slot lost the writer adopts the stored head and re-stages at its next slot, and the next commit lands
+/// (under FA-no-interleave: no third writer commits in between). The 0/0 caller is no exception.
+pub proof fn lemma_a_lost_slot_commits(stored: Head, keys: Vec<PackKey>, man: Manifest)
+    requires
+        stored.life == Life::Live,
+        stored.tok == 0,
+        stored.ver < u64::MAX,
+        stored.published < u64::MAX,
+        all_may_name_spec(stored, 0, keys@),
+        !(man is Spill),
+        on_conflict_spec(Some(stored), false, stored.inc, 0, OwnView { published: 0, manifest: man }, false) == Conflict::SlotLost
+            || on_conflict_spec(Some(stored), false, stored.inc, 0, OwnView { published: 0, manifest: man }, false) == Conflict::Rebase,
+    ensures
         step_spec(
-            step_spec(Reg::Present(h), Event::Seize { nonce: h.nonce, token: fence_token_spec(generation, l2) as u128 }).reg,
-            Event::Publish { nonce: h.nonce, token: h.token, n, man },
-        ).v != Verdict::Ok,
+            Writer { own_ver: stored.ver },
+            stored,
+            HeadEvent::Commit { inc: stored.inc, held: 0, manifest: man, content_stored: true, cut_hw: 0, keys },
+        ) is Ok,
+{
+}
+
+/// Fenced cure: a seize above the stored token makes its writer the holder: its commit is admitted.
+pub proof fn lemma_a_seize_cures_fenced(w: Writer, pred: Head, tok: u128, w2: Writer, keys: Vec<PackKey>, man: Manifest)
+    requires
+        pred.inc == pred.inc,
+        pred.ver == w.own_ver,
+        pred.ver < u64::MAX - 1,
+        pred.published < u64::MAX,
+        pred.life == Life::Live,
+        tok > pred.tok,
+        tok != TOK_MAX,
+        w2.own_ver == pred.ver + 1,
+        !(man is Spill),
+        all_may_name_spec(Head { ver: (pred.ver + 1) as u64, tok, ..pred }, tok, keys@),
+    ensures
+        step_spec(w, pred, HeadEvent::Seize { inc: pred.inc, tok }) is Ok,
+        step_spec(
+            w2,
+            made(w, pred, HeadEvent::Seize { inc: pred.inc, tok }),
+            HeadEvent::Commit { inc: pred.inc, held: tok, manifest: man, content_stored: true, cut_hw: 0, keys },
+        ) is Ok,
+{
+}
+
+/// A same-generation re-fork on the same node (a higher lease revision) is a higher token: its seize is admitted and the old holder's commit is
+/// refused `Fenced`.
+pub proof fn lemma_a_same_generation_refork_is_fenced(
+    w: Writer,
+    pred: Head,
+    generation: u64,
+    l1: u64,
+    l2: u64,
+    w2: Writer,
+    keys: Vec<PackKey>,
+    man: Manifest,
+)
+    requires
+        l1 < l2,
+        pred.ver == w.own_ver,
+        pred.ver < u64::MAX - 1,
+        pred.life == Life::Live,
+        pred.tok as int == fence_token_spec(generation, l1),
+        fence_token_spec(generation, l2) != TOK_MAX as int,
+        w2.own_ver == pred.ver + 1,
+    ensures
+        step_spec(w, pred, HeadEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128 }) is Ok,
+        step_spec(
+            w2,
+            made(w, pred, HeadEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128 }),
+            HeadEvent::Commit { inc: pred.inc, held: pred.tok, manifest: man, content_stored: true, cut_hw: 0, keys },
+        ) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
 {
     fence_kernel::lemma_token_order(generation, l1, generation, l2);
     fence_kernel::lemma_token_injective(generation, l1, generation, l2);
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------
-// Resolve
-// ---------------------------------------------------------------------------------------------------------------------------------
-
-/// A write is adopted as landed only when the register is exactly what it would have made, and retried only when the register is exactly
-/// what it read: never over a register another writer moved.
-pub proof fn thm_resolve_adopts_only_what_landed(seen: Reg, intended: Reg, now: Reg)
-    ensures
-        resolve_spec(seen, intended, now) == Resolve::Landed ==> now == intended,
-        resolve_spec(seen, intended, now) == Resolve::Retry ==> now == seen && now != intended,
-        resolve_spec(seen, intended, now) == Resolve::Lost ==> now != seen && now != intended,
-{
-}
-
-// ---------------------------------------------------------------------------------------------------------------------------------
-// Liveness: every refusal has a cure
-// ---------------------------------------------------------------------------------------------------------------------------------
-
-/// Gone: a create makes the head the events need.
-pub proof fn lemma_a_create_cures_gone(ev: Event)
+/// NotStored cure: once the `m/` object is stored, the same commit is admitted.
+pub proof fn lemma_a_stored_spill_cures_not_stored(w: Writer, pred: Head, ev: HeadEvent, ev2: HeadEvent)
     requires
-        ev is Create,
+        ev is Commit,
+        ev2 is Commit,
+        ev->Commit_manifest is Spill,
+        !ev->Commit_content_stored,
+        ev2 == (HeadEvent::Commit {
+            inc: ev->Commit_inc,
+            held: ev->Commit_held,
+            manifest: ev->Commit_manifest,
+            content_stored: true,
+            cut_hw: ev->Commit_cut_hw,
+            keys: ev->Commit_keys,
+        }),
+        step_spec(w, pred, ev) == Result::<Checked, Refusal>::Err(Refusal::NotStored),
+        ev_inc(ev) == pred.inc,
+        pred.ver == w.own_ver,
+        pred.ver < u64::MAX,
+        pred.published < u64::MAX,
+        pred.life == Life::Live,
+        ev_held(ev) >= pred.tok,
+        ev_held(ev) != TOK_MAX,
+        all_may_name_spec(pred, ev_held(ev), ev->Commit_keys@),
     ensures
-        step_spec(Reg::Absent, ev).v == Verdict::Ok,
+        step_spec(w, pred, ev2) is Ok,
 {
 }
 
-/// Exists: the head's delete (with the head read) leaves the register open to a create.
-pub proof fn lemma_a_delete_cures_exists(h: Head, ev: Event)
+/// WrongIncarnation, for EVERY event kind: an event naming another incarnation than the head's is refused and writes nothing; the re-read
+/// answers `LineageLost` (definite: the incarnation the caller named is gone) or, over no head, `NotFound`; and the event aimed at the head's
+/// incarnation is not refused as `WrongIncarnation`.
+pub proof fn lemma_a_reread_cures_wrong_incarnation(w: Writer, pred: Head, ev: HeadEvent)
     requires
-        ev is Create,
-        head_ok(h),
+        ev_inc(ev) != pred.inc,
     ensures
-        step_spec(Reg::Present(h), ev).v == Verdict::Exists,
-        step_spec(step_spec(Reg::Present(h), Event::Delete { seen: h }).reg, ev).v == Verdict::Ok,
+        step_spec(w, pred, ev) == Result::<Checked, Refusal>::Err(Refusal::WrongIncarnation),
+        reread_spec(Some(pred), ev_inc(ev)) == Reread::LineageLost,
+        reread_spec(Some(pred), pred.inc) == Reread::Proceed,
+        reread_spec(None, ev_inc(ev)) == Reread::NotFound,
+        step_spec(w, pred, with_inc(ev, pred.inc)) != Result::<Checked, Refusal>::Err(Refusal::WrongIncarnation),
 {
 }
 
-/// WrongIncarnation and Changed: a delete whose `seen` is the register's head is admitted, so a deleter that re-reads gets through when
-/// the head stops moving.
-pub proof fn lemma_a_reread_cures_changed(h: Head)
-    ensures
-        step_spec(Reg::Present(h), Event::Delete { seen: h }).v == Verdict::Ok,
-{
-}
-
-/// A head read is a head deleted: whatever the head's state (asleep, corrupt, any generation), the delete of the head read is admitted.
-pub proof fn lemma_the_whole_head_read_is_deleted(h: Head)
-    ensures
-        step_spec(Reg::Present(h), Event::Delete { seen: h }) == (Out { v: Verdict::Ok, reg: Reg::Absent }),
-{
-}
-
-/// Corrupt: the delete cures it.
-pub proof fn lemma_a_corrupt_head_is_deleted(h: Head)
+/// Purge: a claim (admitted for a held token at least the stored one) makes the head `Purging`, and the delete at the version the claim wrote is
+/// then admitted: the head can always be removed.
+pub proof fn lemma_a_claim_then_delete_removes_the_head(w: Writer, pred: Head, held: u128, w2: Writer)
     requires
-        !head_ok(h),
+        pred.ver == w.own_ver,
+        pred.ver < u64::MAX,
+        pred.life != Life::Purging,
+        held >= pred.tok,
+        w2.own_ver == pred.ver + 1,
     ensures
-        step_spec(Reg::Present(h), Event::Delete { seen: h }).v == Verdict::Ok,
-{
-}
-
-/// Fenced: a seize whose generation exceeds the head's makes its writer the holder: its next publish (naming nothing) is admitted.
-pub proof fn lemma_a_seize_cures_fenced(h: Head, token: u128, man: u128)
-    requires
-        head_ok(h),
-        token > h.token,
-    ensures
-        step_spec(Reg::Present(h), Event::Seize { nonce: h.nonce, token }).v == Verdict::Ok,
-        step_spec(
-            step_spec(Reg::Present(h), Event::Seize { nonce: h.nonce, token }).reg,
-            Event::Publish { nonce: h.nonce, token, n: 0, man },
-        ).v == Verdict::Ok,
-{
-}
-
-/// NotAttached: a seize wakes an asleep head, and its holder then writes.
-pub proof fn lemma_a_seize_cures_not_attached(h: Head, token: u128, k: u64)
-    requires
-        head_ok(h),
-        h.life == Life::Asleep,
-        token > h.token,
-        h.reserved + k <= u64::MAX,
-    ensures
-        step_spec(
-            step_spec(Reg::Present(h), Event::Seize { nonce: h.nonce, token }).reg,
-            Event::Reserve { nonce: h.nonce, token, k },
-        ).v == Verdict::Ok,
-{
-}
-
-/// StaleGen: the caller raises its generation and seizes: any generation above the head's is admitted, whatever the life.
-pub proof fn lemma_a_higher_seize_cures_stale_gen(h: Head, token: u128)
-    requires
-        head_ok(h),
-        token > h.token,
-    ensures
-        step_spec(Reg::Present(h), Event::Seize { nonce: h.nonce, token }).v == Verdict::Ok,
-{
-}
-
-/// OutOfWindow: the holder reserves what it needs and then publishes it (the window `[published, reserved)` holds `n` after a reserve of
-/// `n - (reserved - published)`; here: a reserve of `n`, which always suffices).
-pub proof fn lemma_a_reserve_cures_out_of_window(h: Head, n: u64, man: u128)
-    requires
-        head_ok(h),
-        h.life == Life::Attached,
-        h.reserved + n <= u64::MAX,
-    ensures
-        step_spec(Reg::Present(h), Event::Reserve { nonce: h.nonce, token: h.token, k: n }).v == Verdict::Ok,
-        step_spec(
-            step_spec(Reg::Present(h), Event::Reserve { nonce: h.nonce, token: h.token, k: n }).reg,
-            Event::Publish { nonce: h.nonce, token: h.token, n, man },
-        ).v == Verdict::Ok,
-{
-}
-
-/// Exhausted: the seq space of an incarnation ends only with its head: a delete and a create make a new incarnation whose reserve is
-/// admitted.
-pub proof fn lemma_exhaustion_ends_with_a_new_incarnation(h: Head, nonce2: u128, k: u64)
-    ensures
-        step_spec(
-            step_spec(step_spec(Reg::Present(h), Event::Delete { seen: h }).reg, Event::Create { draw: nonce2, caller_inc: 0, token: 0, def: h.def, man: h.man }).reg,
-            Event::Reserve { nonce: nonce2, token: 0, k },
-        ).v == Verdict::Ok,
-{
-}
-
-/// The refusals of a write by the head's holder are all a window, the life or the seq space: a holder write with the head's fence on an
-/// attached head, within the window and the seq space, is admitted.
-pub proof fn lemma_a_correct_write_is_admitted(h: Head, ev: Event)
-    requires
-        head_ok(h),
-        h.life == Life::Attached,
-        holder_write(ev),
-        ev_nonce(ev) == h.nonce,
-        ev_token(ev) == h.token,
-        ev is Publish ==> h.published + ev->Publish_n <= h.reserved,
-        ev is Sleep ==> h.published + ev->Sleep_n <= h.reserved,
-        ev is Reserve ==> h.reserved + ev->Reserve_k <= u64::MAX,
-        ev is Rebase ==> ev->Rebase_published <= ev->Rebase_reserved,
-    ensures
-        step_spec(Reg::Present(h), ev).v == Verdict::Ok,
-{
-}
-
-/// Resolve answers every re-read.
-pub proof fn lemma_resolve_is_total(seen: Reg, intended: Reg, now: Reg)
-    ensures
-        now == intended ==> resolve_spec(seen, intended, now) == Resolve::Landed,
-        now == seen && now != intended ==> resolve_spec(seen, intended, now) == Resolve::Retry,
-        now != seen && now != intended ==> resolve_spec(seen, intended, now) == Resolve::Lost,
+        step_spec(w, pred, HeadEvent::Claim { inc: pred.inc, held }) is Ok,
+        delete_spec(w2, made(w, pred, HeadEvent::Claim { inc: pred.inc, held }), pred.inc) is Ok,
 {
 }
 
