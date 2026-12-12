@@ -1270,7 +1270,14 @@ impl Gc {
                 },
                 _ => self.no_verdict(Reason::Protocol),
             },
-            Obs::NotFound { .. } => self.no_verdict(Reason::OwnRecordLost),
+            Obs::NotFound { .. } => if cfg!(feature = "mut_pass_decides_without_own_record") {
+                self.rec_checked = true;
+                self.ph = Ph::ListRec;
+                let prefix = pre(self.p.as_slice(), l_gcpass().as_slice());
+                self.list_first(prefix)
+            } else {
+                self.no_verdict(Reason::OwnRecordLost)
+            },
             Obs::GetErr { .. } => self.no_verdict(Reason::OwnRecordLost),
             _ => self.no_verdict(Reason::Protocol),
         }
@@ -1366,7 +1373,7 @@ impl Gc {
             if r.vol.a <= r.vol.b && r.vol.b <= k.len() {
                 let vol = vstd::slice::slice_subrange(k, r.vol.a, r.vol.b);
                 let px = PackX { fam: r.fam, vol, inc: r.inc, tok: r.tok, seq: r.seq };
-                let named = self.named.contains(k);
+                let named = !cfg!(feature = "mut_dead_ignores_named") && self.named.contains(k);
                 let hx = match self.heads.get(vol) {
                     Some(h) => Some(HeadX { vol, inc: h.inc, tok: h.tok, published: h.published }),
                     None => None,
@@ -1473,7 +1480,7 @@ impl Gc {
                                     !open ==> forall|c: int| 0 <= c < j ==> !self.rec_now.has(#[trigger] self.a_gens@[g as int]@[c]@),
                                 decreases self.a_gens@[g as int]@.len() - j,
                             {
-                                if self.rec_now.contains(self.a_gens[g][j].as_slice()) {
+                                if !cfg!(feature = "mut_snapshot_removed_while_record_open") && self.rec_now.contains(self.a_gens[g][j].as_slice()) {
                                     open = true;
                                 }
                                 j += 1;
@@ -1549,7 +1556,7 @@ impl Gc {
             let k = self.tomb_keys[t].as_slice();
             if k.len() >= 5 {
                 let snap = vstd::slice::slice_subrange(k, 0, k.len() - 5);
-                if !self.snap_set.contains(snap) {
+                if cfg!(feature = "mut_tomb_before_object") || !self.snap_set.contains(snap) {
                     self.del_tombs.push(bytes(k));
                 }
             }
@@ -1597,7 +1604,7 @@ impl Gc {
             decreases self.inc_keys.len() - u,
         {
             let k = self.inc_keys[u].as_slice();
-            if k.len() >= 7 && !self.inc_groups.contains(vstd::slice::slice_subrange(k, 0, k.len() - 7)) {
+            if k.len() >= 7 && (cfg!(feature = "mut_inc_tomb_with_snapshots_left") || !self.inc_groups.contains(vstd::slice::slice_subrange(k, 0, k.len() - 7))) {
                 self.del_incs.push(bytes(k));
             }
             u += 1;

@@ -756,5 +756,5 @@ pub fn cut_in_flight(only_p1: bool) -> V51 {
 pub fn control_no_chain() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![Collector::new(1), Writer::new(1, bit(0)), Cutter::new(1), Forker::new(1, 2).after(2)];
-    scenario(store, actors, bounds(false))
+    scenario(store, actors, bounds(true))
 }

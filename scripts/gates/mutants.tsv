@@ -331,3 +331,9 @@ mut_ver_not_bumped	y	kernels	head_kernel
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_create_conflict_retries	y	kernels	-
 mut_halt_without_fence	y	kernels	-
+mut_keymap_insert_drops	y	kernels	-
+mut_dead_ignores_named	y	kernels	-
+mut_snapshot_removed_while_record_open	y	kernels	-
+mut_tomb_before_object	y	kernels	-
+mut_inc_tomb_with_snapshots_left	y	kernels	-
+mut_pass_decides_without_own_record	-	kernels	-
