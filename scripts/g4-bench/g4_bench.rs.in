@@ -2,6 +2,7 @@
 //!
 //! One template (g4_bench.rs.in), built UNCHANGED against every ref (`g4-bench.sh` copies it into the ref's tree as `glidefs/examples/g4_bench.rs`; the only
 //! per-ref text is `G4_PROMOTE_REQ` (filled with `, Some("r")` where `promote_snapshot_to_base` takes a request id) and the lines
+//! `G4_PACK_REF(x)` (`x`, or `PackRef::Chunk(x)` on a ref with `block/pack_ref.rs`) and the lines
 //! marked `G4:COND` (dropped on a ref whose router has no `with_cond_delete`). It
 //! drives only the public router/content-store API that exists on both main and layout-v51, over an in-process store that counts every
 //! S3 request by class and (optionally) sleeps the modelled S3 latency per request, so before/after differ by what the layout does, not by
@@ -12,6 +13,7 @@
 //! wake:   a volume written and flushed on node A, detached, then attached on node B (a fresh node, no local state) and its first block read.
 //! gc:     one reconcile pass over a fixed pool (50 volumes x 25 live packs, 5 dead, 3 snapshots), the `benches/gc.rs` "small" scenario.
 //!
+//! Modelled latency applies to get/head/put/delete and list_with_delimiter; a streaming `list` is counted but not delayed.
 //! Output: `key=value` lines (diff them between refs). Run: `g4_bench [--n 30] [--model-ms get,head,put,del,list] [--out file]`.
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -190,7 +192,7 @@ async fn gc_arm(s: &Arc<Bench>, arm: &mut Arm) {
         for i in 0..25u64 {
             let id = ((e as u64) << 24) | i;
             cs.put_chunk_pack(0, id, vec![42u8; 64]).await.unwrap();
-            vm.append_pack(0, id, None);
+            vm.append_pack(0, G4_PACK_REF(id), None);
         }
         cs.seed_manifest(&name, vm.serialize().unwrap()).await.unwrap();
         for q in 0..3u64 {

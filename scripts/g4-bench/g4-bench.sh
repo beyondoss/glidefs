@@ -22,7 +22,8 @@ run() { # label ref
   local label=$1 ref=$2 wt=$OUT/wt-$1
   git -C "$REPO" worktree add -q --detach "$wt" "origin/$ref"
   local req=''; grep -q 'request_id: Option<&str>' "$wt/glidefs/src/block/router.rs" && req=', Some("r")'
-  sed "s|G4_PROMOTE_REQ|$req|" "$HERE/g4_bench.rs.in" > "$wt/glidefs/examples/g4_bench.rs"
+  local pr='\1'; [ -f "$wt/glidefs/src/block/pack_ref.rs" ] && pr='glidefs::block::pack_ref::PackRef::Chunk(\1)'
+  sed -e "s|G4_PROMOTE_REQ|$req|" -e "s|G4_PACK_REF(\([a-z]*\))|$pr|" "$HERE/g4_bench.rs.in" > "$wt/glidefs/examples/g4_bench.rs"
   grep -q 'fn with_cond_delete' "$wt/glidefs/src/block/router.rs" || sed -i -e '/G4:COND-BEGIN/,/G4:COND-END/d' -e '/G4:COND$/d' "$wt/glidefs/examples/g4_bench.rs"
   local tgt=${CARGO_TARGET_DIR:-$wt/glidefs/target}
   ( cd "$wt/glidefs" && CARGO_TARGET_DIR=$tgt cargo build -q --release --features test-utils --example g4_bench )
