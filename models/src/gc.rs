@@ -21,7 +21,7 @@ use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
 use glidefs_kernels::gc_liveness::{
     self as gcl, Def, FinalAction, GcAction, HeadVerdict, Holder, Kind, Root, Slot as ClaimSlot, UploadVerdict,
 };
-use glidefs_kernels::copy_verdict::{self, Head, Phase, SObs, Sameness, SourceRead, Via};
+use glidefs_kernels::copy_verdict::{self, Phase, Via};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn bit(p: u8) -> PackSet {
@@ -286,11 +286,13 @@ pub struct Forker {
     read: u32,
     packs: PackSet,
     put: u32,
+    /// The recheck's HEAD gave no ETag for the source: production reads `Unknown` and refuses.
+    blind: bool,
 }
 
 impl Forker {
     pub fn new(src: Key, child: u8) -> Role {
-        Role::Forker(Forker { after: None, src, child, ok: false, pc: Fpc::Start, read: 0, packs: 0, put: 0 })
+        Role::Forker(Forker { after: None, src, child, ok: false, pc: Fpc::Start, read: 0, packs: 0, put: 0, blind: false })
     }
     fn at(&self, pc: Fpc) -> Forker {
         Forker { pc, ..self.clone() }
@@ -306,6 +308,11 @@ impl Forker {
                 Op::Put { key: Key::manifest(self.child), body: Body::Manifest { packs: self.packs, fence: 0 }, cond: Cond::Create },
                 self.clone(),
             )],
+            // The HEAD finds the source with its ETag, or the store gives none (`ObjectMeta::e_tag` is an `Option`; `head_fork_source` returns `Some(None)`).
+            Fpc::Recheck if !self.blind => vec![
+                Move::call(Site::ForkRecheck, Op::Get { key: self.src }, self.clone()),
+                Move::call(Site::ForkRecheck, Op::Get { key: self.src }, Forker { blind: true, ..self.clone() }),
+            ],
             Fpc::Recheck => vec![Move::call(Site::ForkRecheck, Op::Get { key: self.src }, self.clone())],
             Fpc::Rollback { etag } => vec![Move::call(Site::ForkRollback, Op::DeleteIfMatch { key: Key::manifest(self.child), etag: *etag }, self.clone())],
             Fpc::Done => vec![],
@@ -318,13 +325,13 @@ impl Forker {
             (Fpc::Put, Reply::PutOk { etag }) => Forker { put: *etag, pc: Fpc::Recheck, ..self.clone() },
             (Fpc::Put, _) => self.done(),
             (Fpc::Recheck, r) => {
-                let (found, same) = match r {
-                    Reply::Got { etag, .. } => (true, *etag == self.read),
-                    _ => (false, false),
+                // The read production builds, by the same function (`copy_verdict::fork_source_read`). A version is the string of its etag.
+                let version = format!("v{}", self.read);
+                let now = match r {
+                    Reply::Got { etag, .. } => Some((!self.blind).then(|| format!("v{etag}"))),
+                    _ => None,
                 };
-                // The read production builds (`content_store::fork_source_read`): today's layout has no tomb, and the source's head is live.
-                let s = if found { SObs::Present { sameness: if same { Sameness::Same } else { Sameness::Differs } } } else { SObs::Absent };
-                let read = SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } };
+                let read = copy_verdict::fork_source_read(Some(&version), &now);
                 match copy_verdict::copy_verdict(Via::Snapshot, Phase::Recheck, read) {
                     copy_verdict::Verdict::Commit => Forker { ok: true, ..self.done() },
                     copy_verdict::Verdict::Refuse(_) => self.at(Fpc::Rollback { etag: self.put }),
