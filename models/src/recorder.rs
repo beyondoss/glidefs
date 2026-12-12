@@ -8,6 +8,7 @@
 //! * P4 dead-stability: once a stored pack is named by no root, held by no live actor or in-flight write, and marked by no marker, nothing
 //!   ever names it again.
 //! * P5 monotone counters: a key's etags only grow, and the versions the store has issued never fall.
+//! * P6 a `Creating` head younger than the reap margin is never deleted by the reaper (`Note::Reaped`): a create in flight is not reaped.
 //! * L1 (liveness hook, `Bounds::liveness`): along every run that ends, no stored pack is left that nothing names, holds or marks.
 use crate::store::{Body, Op, PackSet, Reply, Store};
 use std::collections::BTreeSet;
@@ -15,6 +16,7 @@ use std::collections::BTreeSet;
 pub const P3: u8 = 1;
 pub const P4: u8 = 2;
 pub const P5: u8 = 4;
+pub const P6: u8 = 8;
 
 /// What an actor tells the recorder after an acknowledged step.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -25,6 +27,8 @@ pub enum Note {
     Dropped { vol: u8, packs: PackSet },
     /// `vol` was purged: nothing is owed to it.
     Purged { vol: u8 },
+    /// The reaper deleted a `Creating` head whose age it judged to be `age_ms`.
+    Reaped { age_ms: u64 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -49,6 +53,11 @@ impl Recorder {
             Note::Acked { vol, packs } => self.acked.extend((0..16u8).filter(|p| packs >> p & 1 == 1).map(|p| (vol, p))),
             Note::Dropped { vol, packs } => self.acked.retain(|(v, p)| !(*v == vol && packs >> p & 1 == 1)),
             Note::Purged { vol } => self.acked.retain(|(v, _)| *v != vol),
+            Note::Reaped { age_ms } => {
+                if age_ms < glidefs_kernels::gc_liveness::CREATING_REAP_MS {
+                    self.violations |= P6;
+                }
+            }
         }
     }
 

@@ -146,7 +146,7 @@ pub struct Bounds {
     /// Keys per LIST page.
     pub page: usize,
     pub liveness: bool,
-    /// Check P1 alone: a run that looks for a counterexample of one property need not exhaust the space for the others.
+    /// Check P1 (and P6) alone: a run that looks for a counterexample of one property need not exhaust the space for the others.
     pub only_p1: bool,
 }
 
@@ -420,9 +420,11 @@ impl<A: Actor> Model for GcModel<A> {
             Property::always("P3 at most one live writer per token", |_, w: &World<A>| w.rec.violations & crate::recorder::P3 == 0),
             Property::always("P4 a dead pack stays dead", |_, w: &World<A>| w.rec.violations & crate::recorder::P4 == 0),
             Property::always("P5 counters are monotone", |_, w: &World<A>| w.rec.violations & crate::recorder::P5 == 0),
+            Property::always("P6 a Creating head inside the reap margin is never reaped", |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0),
         ];
         if self.bounds.only_p1 {
-            p.truncate(1);
+            // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
+            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6"));
         }
         if self.bounds.liveness {
             p.push(Property::eventually("L1 a pack nothing names, holds or marks is deleted", |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held())));

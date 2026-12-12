@@ -27,6 +27,9 @@ pub enum Site {
     GcClearClaim,
     GcPassFails,
     GcEpochGet,
+    GcClockGet,
+    WrClockGet,
+    Tick,
     GcRelistList,
     GcReread,
     // writer
@@ -82,6 +85,8 @@ pub enum Site {
     V51PurgeClaim,
     V51PurgeIncTomb,
     V51PurgeHead,
+    V51ReapGet,
+    V51ReapDelete,
 }
 
 pub struct SiteInfo {
@@ -95,6 +100,7 @@ pub struct SiteInfo {
 const GC: &str = "glidefs/src/cli/gc.rs";
 const CS: &str = "glidefs/src/block/content_store.rs";
 const RT: &str = "glidefs/src/block/router.rs";
+const LS: &str = "glidefs/src/block/lease.rs";
 const GL: &str = "kernels/src/gc_liveness.rs";
 const GP: &str = "kernels/src/gc_pass.rs";
 const HK: &str = "kernels/src/head_kernel.rs";
@@ -121,7 +127,7 @@ pub fn info(s: Site) -> SiteInfo {
         GcMarkersList => s!("collector: LIST the markers on one pack key (markers_block)", GC, "content_store.list_markers(chunk_idx, pack_id).await?"),
         GcMarkerStampGet => s!("collector: GET the marker holder's volume manifest for its fence stamp", GC, "content_store.get_manifest(&volume).await?"),
         GcMarkerDefGet => s!("collector: read the holder volume's definition (HEAD; model: GET)", GC, "definition_of(content_store.object_store().head(&def).await)"),
-        GcMarkerReclaimable => s!("collector: may this marker be removed (gc_liveness::marker_reclaimable)", GC, "gc_liveness::marker_reclaimable(stamp, holder, definition"),
+        GcMarkerReclaimable => s!("collector: may this marker be removed (gc_liveness::marker_reclaimable)", GC, "marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())"),
         GcClaimPut => s!("collector: PUT its own claim, create-only", GC, "content_store.claim_pack(chunk_idx, pack_id, token).await"),
         GcClaimTakeBack => s!("collector: a claim PUT that errored may have landed: DELETE it", CS, "self.take_back(&path, \"pack claim\").await;"),
         GcReclaimMarkerDelete => s!("collector: DELETE a reclaimable marker", GC, "content_store.delete_reclaimable_markers("),
@@ -129,6 +135,9 @@ pub fn info(s: Site) -> SiteInfo {
         GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_decided_packs("),
         GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claims(&own, token).await"),
         GcPassFails => s!("collector: an I/O error ends the pass (`?`)", GC, "let (token, expires_ms) = if leased { acquire_lease(content_store.object_store(), &lease_key, now_ms()).await? }"),
+        GcClockGet => s!("collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at)", GC, "marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())"),
+        WrClockGet => s!("bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at)", RT, "Self::bless_may_publish_at(name, cache.held_token().0, crate::block::lease::now_ms())"),
+        Tick => s!("the wall clock advances (no production line: time passes; the reads are `now_ms()`)", LS, "fn now_ms"),
         GcEpochGet => s!("collector: read the copy epoch (before the second scan's first LIST, and again after its last read)", GC, "match content_store.copy_epoch().await {"),
         GcRelistList => s!("collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows)", GC, "let listed = match list_manifests(content_store).await {"),
         GcReread => s!("collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread)", GC, "read_manifest(&store, &location, &name).await.map(|r| (name, r))"),
@@ -148,7 +157,7 @@ pub fn info(s: Site) -> SiteInfo {
         WrJobDone => s!("writer: a flush that was not acked is abandoned; the next one starts afresh", CS, "pub async fn stream_chunk_pack("),
         WrFlushLock => s!("writer: the manifest commit runs under the volume's flush lock", FL, "pub async fn sync_manifest("),
         ForkSourceGet => s!("fork: GET the source manifest or snapshot, remembering its version", RT, "let fork_source = match snapshot_sequence {"),
-        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "cache.publish_live_capturing(&content_store, &volume_manifest, &mut sent).await"),
+        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await"),
         ForkRecheck => s!("fork: read the source again (HEAD; model: GET)", RT, "content_store.head_fork_source(fork_source).await"),
         ForkVerdict => s!("fork: commit only if the source is found at the version read (copy_verdict::copy_verdict, Phase::Recheck)", CS, "copy_verdict(Via::Snapshot, Phase::Recheck, fork_source_read(read_version, now))"),
         ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
@@ -157,7 +166,7 @@ pub fn info(s: Site) -> SiteInfo {
         CutFlushLock => s!("cut: the cut holds its head's flush lock from its read to its epoch bump", FL, "The cut's one hold of the lock"),
         CutEpochPut => s!("cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token)", CS, "pub async fn note_copy(&self)"),
         CutTakeBack => s!("cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged", CS, "pub async fn take_back_snapshot("),
-        PurgeManifest => s!("purge: DELETE the volume's manifest, first", RT, "cs.delete_manifest(&self.db_path, name).await"),
+        PurgeManifest => s!("purge: DELETE the volume's manifest (v5.1: its head), first", RT, "async fn purge_head(&self, cs: &ContentStore, name: &str)"),
         PurgeSnapshot => s!("purge: DELETE a snapshot manifest at once", RT, "cs.delete_all_snapshots(&self.db_path, name).await"),
         V51RecordPut => s!("v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`)", GP, "Next::PutCreate { key }"),
         V51List => s!("v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`)", GP, "Next::List { prefix, continuation: None }"),
@@ -179,6 +188,8 @@ pub fn info(s: Site) -> SiteInfo {
         V51PurgeClaim => s!("v5.1 purge: the claim, a head CAS to Purging (token MAX)", HK, "pub fn step_fresh"),
         V51PurgeIncTomb => s!("v5.1 purge: the incarnation tomb, create-only, before the head goes", GP, "Fam::IncTomb"),
         V51PurgeHead => s!("v5.1 purge: DELETE the head if it is still the claim", HK, "pub fn step_fresh"),
+        V51ReapGet => s!("v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`)", GC, "Ok(Some(r)) if gc_liveness::creating_head_reapable("),
+        V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, r.head().inc, r.head().ver).await {"),
         PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
     }
 }
@@ -193,13 +204,13 @@ pub const ALL: &[Site] = &{
     use Site::*;
     [
         GcListChunks, GcScanAfter, GcListSnapshots, GcGetSnapshot, GcListManifests, GcGetManifest, GcScanIncomplete,
-        GcAction, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
+        GcAction, GcClockGet, WrClockGet, Tick, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
         GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcPassFails, GcEpochGet, GcRelistList, GcReread, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
         WrMultipartComplete, WrClaimsList, WrUploadVerdict, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm, WrFenced,
         WrJobDone, WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkVerdict, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
         PurgeSnapshot, PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51CutHead, V51CutCommit,
         V51CutSnapshotPut, V51CutTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
-        V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead,
+        V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
     ]
 };
 

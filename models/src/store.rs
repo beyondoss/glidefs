@@ -48,6 +48,8 @@ pub enum Class {
     Rec,
     /// `copy.epoch`: the pool's copy epoch (`gc_hop`, Theorem H), one object.
     Epoch,
+    /// The wall clock, one object a clock actor advances: an actor reads the time with a GET, so a read is a step like any other.
+    Clock,
 }
 
 /// A key: its class, then the fields its name carries, so byte order is `(class, a, b, c)`.
@@ -117,6 +119,9 @@ impl Key {
     pub const fn rec(collector: u8, boot: u8, pass: u8) -> Key {
         Key { class: Class::Rec, a: collector, b: boot, c: pass }
     }
+    pub const fn clock() -> Key {
+        Key { class: Class::Clock, a: 0, b: 0, c: 0 }
+    }
     pub const fn epoch() -> Key {
         Key { class: Class::Epoch, a: 0, b: 0, c: 0 }
     }
@@ -176,6 +181,8 @@ pub enum Body {
     Rec,
     /// The copy epoch: the token the last cut or live tag wrote (`gc_hop::epoch_token`).
     Epoch(u8),
+    /// The time, as an index into the scenario's instants (`gc::instant`).
+    Clock(u8),
 }
 
 /// The token of a Purging head (`u128::MAX` in the layout).
@@ -436,9 +443,10 @@ impl Key {
             Class::IncTomb => "inc-tomb",
             Class::Rec => "pass-record",
             Class::Epoch => "copy.epoch",
+            Class::Clock => "clock",
         };
         match self.class {
-            Class::Epoch => n.to_string(),
+            Class::Epoch | Class::Clock => n.to_string(),
             Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb => format!("{n}/{}", self.a),
             Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
@@ -468,6 +476,7 @@ impl Body {
             Body::IncTomb => "inc-tomb".into(),
             Body::Rec => "record".into(),
             Body::Epoch(t) => format!("epoch#{t}"),
+            Body::Clock(t) => format!("clock@{t}"),
         }
     }
 }
