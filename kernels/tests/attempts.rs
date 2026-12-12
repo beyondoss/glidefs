@@ -31,7 +31,7 @@ fn a_failing_loop_gives_up_after_exactly_its_bound() {
 #[test]
 fn the_bounds_are_the_ones_the_loops_had() {
     let got: Vec<u32> = SITES.iter().map(|s| bound(*s)).collect();
-    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8, 3]);
+    assert_eq!(got, [3, 3, 5, 100, 16, 5, 10, 8, 3, 3]);
 }
 
 /// A failure no retry cures costs no second try, at any count.
