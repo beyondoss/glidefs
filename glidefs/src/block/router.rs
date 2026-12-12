@@ -7279,6 +7279,7 @@ mod tests {
         let mut both = vec![src.clone(), child.clone()];
         both.sort();
         assert_eq!(meta.keys(), both, "the fork's head is in the metadata store");
+        assert!(meta.grants_checked() > 0, "a create goes through the store's before_grant gate (CE-D1) via the scoped view");
         no_h_in_objects().await;
 
         // The collector's root scan reads the heads from the metadata store: both volumes' packs are named.
