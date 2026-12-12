@@ -43,7 +43,7 @@ mut_cache_serves_unchecked = []
 mut_rebase_when_manifest_moved = []
 # SlotLost on every equal-token foreign commit (v5's rule): `a_second_equal_token_commit_is_a_live_peer`.
 mut_slot_lost_unbounded = []
-# Today's held == 0 Conflict on the first foreign commit (liveness red): `a_dead_predecessors_commit_is_slot_lost_at_zero_held`.
+# origin/main's `on_conflict` for an unfenced writer: every foreign commit under held == 0 is a Conflict, ahead of Rebase and SlotLost (liveness red): `a_dead_predecessors_commit_is_slot_lost_at_zero_held`.
 mut_zero_held_conflict_halts = []
 # A SlotLost is a failure that abandons: `a_slot_lost_is_not_a_failure`.
 mut_slot_lost_abandons = []
@@ -53,6 +53,8 @@ mut_live_peer_silent = []
 mut_restage_skips_syncing = []
 # restage_plan keeps an uploaded block's old key although the stored head does not name it: `restage_covers_every_unnamed_local_block`.
 mut_slot_lost_keeps_old_keys = []
+# restage_plan re-stages every block, Clean and named ones too: `restage_covers_every_unnamed_local_block`.
+mut_restage_everything = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
 # manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.

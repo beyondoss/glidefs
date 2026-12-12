@@ -1,7 +1,7 @@
 //! K7 (`manifest_publish::head_on_conflict`, `head_ending_of`, `restage_plan`): design v5.1 s4.3, F1. One SlotLost per attach, against exactly
 //! one foreign commit on `V_a`; a second equal-token foreign commit is a LivePeer that halts loudly; a SlotLost re-stages every local block
 //! the stored head does not name. Red under `mut_rebase_when_manifest_moved`, `mut_slot_lost_unbounded`, `mut_zero_held_conflict_halts`,
-//! `mut_slot_lost_abandons`, `mut_live_peer_silent`, `mut_restage_skips_syncing` and `mut_slot_lost_keeps_old_keys`.
+//! `mut_slot_lost_abandons`, `mut_live_peer_silent`, `mut_restage_skips_syncing`, `mut_slot_lost_keeps_old_keys` and `mut_restage_everything`.
 use glidefs_kernels::manifest_publish::{
     BlockState, HeadEnding, HeadFailure, HeadResolution, HeadView, LocalBlock, head_ending_of, head_failure_of_resolution, head_on_conflict,
     restage_plan,
@@ -124,7 +124,7 @@ fn block(block: u64, state: BlockState, key: Option<u128>) -> LocalBlock {
     LocalBlock { block, state, key }
 }
 
-/// `mut_restage_skips_syncing`, `mut_slot_lost_keeps_old_keys`: every Dirty or Syncing block the stored head does not name is re-staged,
+/// `mut_restage_skips_syncing`, `mut_slot_lost_keeps_old_keys`, `mut_restage_everything`: every Dirty or Syncing block the stored head does not name is re-staged,
 /// whether or not it was uploaded under an old key; named and Clean blocks are not.
 #[test]
 fn restage_covers_every_unnamed_local_block() {
