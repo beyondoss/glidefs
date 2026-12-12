@@ -3389,20 +3389,22 @@ mod tests {
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
     }
 
-    /// A claim another collector left (crashed, slow) blocks no collector and is never removed by one; it retires the key for writers.
+    /// A claim another collector left (it may still be running) blocks no collector and is not removed by one while its pass may still act
+    /// (`stale_claim_reapable`; an old one is removed once its pack is gone, see the stale-claim test); it retires the key for writers.
     #[tokio::test]
     async fn test_another_collectors_claim_blocks_no_collector_and_is_not_removed() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3434343434343434;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
-        cs.claim_pack(0, pack, 99).await.unwrap();
+        let other = now_ms() << 16;
+        cs.claim_pack(0, pack, other).await.unwrap();
         let mut state = new_gc_state_for_test();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 1, "an old claim of another token stops no collector");
         let claims = cs.list_claims(0, pack).await.unwrap();
         assert_eq!(claims.len(), 1, "the collector dropped only its own claim: {claims:?}");
-        assert_eq!(claims[0].1, 99, "another collector's claim is never removed");
+        assert_eq!(claims[0].1, other, "another collector's claim is not removed while its pass may act");
         let (id, _) = cs.stream_chunk_pack(0, pack, one_block_pack(9), 4096, &owner("vm1", 1)).await.unwrap();
         assert_ne!(id, pack, "the claimed key stays retired for writers");
     }
