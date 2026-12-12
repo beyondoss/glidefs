@@ -5671,8 +5671,8 @@ async fn a_flush_names_its_pack_at_the_next_slot_of_the_held_token() {
     use glidefs_kernels::key_grammar::{Fam, parse};
     let h = V2Harness::new().await;
     h.cache.install_held_token(3, 2).unwrap();
-    h.cache.set_pack_slot(PackSlot { inc: 7, published: 4 });
     let tok = crate::block::fence::compose_token(3, 2);
+    h.cache.set_pack_slot(PackSlot { inc: 7, published: 4, tok });
     h.cache.write(0, b"first").unwrap();
     h.flush().await;
     h.cache.write(4096, b"second").unwrap();
@@ -5700,6 +5700,22 @@ async fn a_flush_without_a_pack_slot_fails_loudly_and_uploads_nothing() {
         Err(CacheError::NoPackSlot) => {}
         other => panic!("expected NoPackSlot, got {other:?}"),
     }
+    use futures::TryStreamExt;
+    use object_store::ObjectStore as _;
+    let keys: Vec<_> = store.list(None).try_collect().await.unwrap();
+    assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
+}
+
+/// A writer whose held token is not the head's names nothing, whatever the slot: the flush fails and uploads nothing.
+#[tokio::test]
+async fn a_flush_whose_token_is_not_the_heads_uploads_nothing() {
+    use crate::block::pack_ref::PackSlot;
+    let store = Arc::new(InMemory::new());
+    let h = V2Harness::with_store(1024 * 1024, 4096, store.clone()).await;
+    h.cache.install_held_token(3, 2).unwrap();
+    h.cache.set_pack_slot(PackSlot { inc: 7, published: 0, tok: crate::block::fence::compose_token(2, 0) });
+    h.cache.write(0, b"x").unwrap();
+    assert!(matches!(h.try_flush().await, Err(CacheError::NoPackSlot)));
     use futures::TryStreamExt;
     use object_store::ObjectStore as _;
     let keys: Vec<_> = store.list(None).try_collect().await.unwrap();

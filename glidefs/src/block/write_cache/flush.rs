@@ -471,6 +471,12 @@ impl WriteCache<Active> {
         std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         *self.inner.current_generation.lock() = generation;
         *self.inner.current_lease_revision.lock() = lease_revision;
+        // Without a head register (tests), the grant is the seize: the head holds the token the writer was just granted. Production's owner of
+        // V_own sets the slot from the head it wrote (`set_pack_slot`), never from this.
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
+            slot.tok = crate::block::fence::compose_token(generation, lease_revision);
+        }
         Ok(())
     }
 
@@ -588,8 +594,10 @@ impl WriteCache<Active> {
                 *self.inner.manifest_seen.lock() = now;
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
                 // Every commit is one slot (`published' = published + 1`): the next pack is named after it.
+                // The commit's sync stamped the held token (it was at least the stored one), so the head holds it now.
                 if let Some(slot) = self.inner.pack_slot.lock().as_mut() {
                     slot.published += 1;
+                    slot.tok = held;
                 }
                 content_store.end_publish(ticket, &named).await;
                 Ok(())
