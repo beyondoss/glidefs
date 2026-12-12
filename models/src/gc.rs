@@ -1285,18 +1285,38 @@ pub fn evacuation(only_p1: bool) -> Gc {
 }
 
 /// A cut whose PUT is still in flight when the volume's guest overwrites the blocks and flushes (V4-REVIEW CE-C: "a cut checks
-/// nothing"): the snapshot names a pack no manifest names, and lands after both scans of a pass have looked. The cut holds its head's
-/// flush lock, so the guest's flush waits for it; what closes the hole is the copy epoch the cut moves before it lets go.
+/// nothing"). The cut holds its head's flush lock from its read to its epoch bump, and the guest's flush waits for it: the pack is still
+/// named by the head when the snapshot lands, and the pass's second LIST of the snapshots finds it. Safe with the lock
+/// (`CutOrder::Unlocked`: not).
 pub fn cut_in_flight(only_p1: bool) -> Gc {
-    cut_in_flight_with(CutOrder::Production, false, only_p1)
+    cut_in_flight_with(CutOrder::Production, only_p1)
 }
 
-/// [`cut_in_flight`] with the cut's calls in another order (`CutOrder`), or the pass reading its epoch late: the orders production does
+pub fn cut_in_flight_with(order: CutOrder, only_p1: bool) -> Gc {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Cutter::with(1, 1, order), Writer::new(1, 1, vec![Job::Drop(bit(0))])];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+}
+
+/// The cut that is not safe without the epoch: a fork C of V lands after the pass's LIST of the manifests (V drops the pack), and C is then
+/// cut into S after its LIST of the snapshots and drops the pack. The second scan reads C before the drop and finds no snapshot: S names
+/// the pack alone, and a re-LIST of the manifests cannot find a snapshot. The cut's epoch bump does: the pass sees the epoch move.
+pub fn fork_then_cut(only_p1: bool) -> Gc {
+    fork_then_cut_with(CutOrder::Production, false, only_p1)
+}
+
+/// [`fork_then_cut`] with the cut's calls in another order (`CutOrder`), or the pass reading its epoch late: the orders production does
 /// not have, each of which loses the pack.
-pub fn cut_in_flight_with(order: CutOrder, epoch_late: bool, only_p1: bool) -> Gc {
+pub fn fork_then_cut_with(order: CutOrder, epoch_late: bool, only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
     let collector = if epoch_late { Collector::epoch_late(1) } else { Collector::new(1) };
-    let actors = vec![collector, Cutter::with(1, 1, order), Writer::new(1, 1, vec![Job::Drop(bit(0))])];
+    let actors = vec![
+        collector,
+        Forker::new(Key::manifest(1), 2),                        // 1: fork V -> C
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]),              // 2: V drops the pack
+        Cutter::with(2, 1, order).after(1),                      // 3: cut C -> S
+        Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1),     // 4: C drops the pack (it waits for the cut's lock)
+    ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
 

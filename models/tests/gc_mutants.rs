@@ -74,9 +74,9 @@ fn scenario_an_evacuation_chain_is_found_by_the_relist() {
     no_property_is_violated(gc::evacuation_chain(true));
 }
 
-/// A cut whose snapshot lands after the pass's LIST of the snapshots, and a head that then drops the pack: the epoch the cut moved is
-/// what the pass sees change (`mut_hop_today`: red, today's collector).
+/// A clone cut into a snapshot after the pass LISTed the snapshots, and then dropping the pack: the epoch the cut moved is what the
+/// pass sees change (`mut_hop_today`: red, today's collector).
 #[test]
-fn scenario_a_cut_in_flight_is_seen_by_the_epoch() {
-    no_property_is_violated(gc::cut_in_flight(true));
+fn scenario_a_cut_of_a_fresh_clone_is_seen_by_the_epoch() {
+    no_property_is_violated(gc::fork_then_cut(true));
 }

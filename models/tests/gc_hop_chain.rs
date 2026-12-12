@@ -53,9 +53,16 @@ fn two_evacuations_through_snapshots_lose_nothing() {
     green("evacuation chain", gc::evacuation_chain(true));
 }
 
+/// CE-C: the cut holds its head's flush lock, so the volume cannot drop the pack before the snapshot is there.
 #[test]
 fn a_cut_in_flight_when_the_volume_drops_the_pack_loses_nothing() {
     green("cut in flight", gc::cut_in_flight(true));
+}
+
+/// The cut that needs the epoch: a clone cut into a snapshot after the pass listed the snapshots.
+#[test]
+fn a_cut_of_a_fresh_clone_loses_nothing() {
+    green("fork then cut", gc::fork_then_cut(true));
 }
 
 #[test]
@@ -80,17 +87,17 @@ fn controls_a_collector_with_no_chain_loses_nothing() {
 /// The cut moves the epoch before its snapshot lands: a pass that reads the epoch in between trusts a scan that missed the snapshot.
 #[test]
 fn order_a_cut_that_bumps_before_it_lands_loses_the_pack_expected_red() {
-    red("bump before land", gc::cut_in_flight_with(CutOrder::BumpBeforeLand, false, true));
+    red("bump before land", gc::fork_then_cut_with(CutOrder::BumpBeforeLand, false, true));
 }
 
 /// The cut does not hold its head's flush lock: the head drops the pack between the cut's read and its landing.
 #[test]
 fn order_a_cut_without_the_flush_lock_loses_the_pack_expected_red() {
-    red("cut unlocked", gc::cut_in_flight_with(CutOrder::Unlocked, false, true));
+    red("cut unlocked", gc::cut_in_flight_with(CutOrder::Unlocked, true));
 }
 
 /// The pass reads the epoch after its scan's LISTs: a cut that landed during the scan has already moved it.
 #[test]
 fn order_a_pass_that_reads_the_epoch_late_loses_the_pack_expected_red() {
-    red("epoch late", gc::cut_in_flight_with(CutOrder::Production, true, true));
+    red("epoch late", gc::fork_then_cut_with(CutOrder::Production, true, true));
 }
