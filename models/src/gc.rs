@@ -20,7 +20,7 @@ use crate::store::{Body, Class, Cond, Key, ListToken, Op, PackSet, Prefix, Reply
 use glidefs_kernels::copy_verdict::{self as cv, Head as CvHead, Phase as CvPhase, SObs, Sameness, SourceRead, Verdict as CvVerdict, Via};
 use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
 use glidefs_kernels::gc_liveness::{
-    self as gcl, Def, FinalAction, GcAction, Kind, Root, Slot as ClaimSlot, UploadVerdict,
+    self as gcl, Def, FinalAction, GcAction, HeadVerdict, Kind, Root, Slot as ClaimSlot, UploadVerdict,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +60,10 @@ enum Wpc {
     Complete(u8),
     Claims { tok: Option<ListToken>, claimed: bool },
     Release(After),
+    /// Takes the volume's flush lock; it holds it until the manifest commit is acknowledged or abandoned.
+    Lock,
+    /// The claims listing found no claim: HEAD the pack (`pack_present`), it may have been deleted between its upload and the listing.
+    Head,
     CommitGet,
     CommitPut { etag: u32, packs: PackSet },
     Finish,
@@ -75,12 +79,14 @@ pub struct Writer {
     attempt: u8,
     /// Create-only pack PUTs of this upload that answered "already exists".
     failed: u8,
+    /// HEADs of this upload that found the pack gone (`head_verdict`'s `failed`).
+    absent: u8,
     pc: Wpc,
 }
 
 impl Writer {
     pub fn new(vol: u8, token: u8, jobs: Vec<Job>) -> Role {
-        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, pc: Wpc::Start })
+        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start })
     }
     fn job(&self) -> Option<&Job> {
         self.jobs.get(self.idx as usize)
@@ -95,7 +101,7 @@ impl Writer {
         Key::marker(self.pack(), self.vol, self.token)
     }
     fn next_job(&self) -> Writer {
-        Writer { idx: self.idx + 1, attempt: 0, failed: 0, pc: Wpc::Start, ..self.clone() }
+        Writer { idx: self.idx + 1, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, ..self.clone() }
     }
     fn at(&self, pc: Wpc) -> Writer {
         Writer { pc, ..self.clone() }
@@ -106,7 +112,8 @@ impl Writer {
         let v = self.vol;
         match (&self.pc, job) {
             (Wpc::Start, Job::Add(_)) => vec![Move::local(Site::WrMarkerPut, "begin a flush that adds a pack", self.at(Wpc::Marker))],
-            (Wpc::Start, Job::Drop(_)) => vec![Move::local(Site::WrManifestGet, "begin a flush that drops packs", self.at(Wpc::CommitGet))],
+            (Wpc::Start, Job::Drop(_)) => vec![Move::local(Site::WrManifestGet, "begin a flush that drops packs", self.at(Wpc::Lock))],
+            (Wpc::Lock, _) => vec![Move::local(Site::WrFlushLock, format!("take volume {v}'s flush lock"), self.at(Wpc::CommitGet))],
             (Wpc::Marker, _) => vec![Move::call(Site::WrMarkerPut, Op::Put { key: self.marker(), body: Body::Marker, cond: Cond::Overwrite }, self.clone())],
             (Wpc::Upload, _) => {
                 let key = Key::chunk(self.pack());
@@ -122,6 +129,7 @@ impl Writer {
                 Op::ListPage { prefix: Prefix::of(Class::Claim, self.pack()), token: tok.clone() },
                 self.clone(),
             )],
+            (Wpc::Head, _) => vec![Move::call(Site::WrPackHead, Op::Get { key: Key::chunk(self.pack()) }, self.clone())],
             (Wpc::Release(_), _) => vec![Move::call(Site::WrMarkerRelease, Op::Delete { key: self.marker() }, self.clone())],
             (Wpc::CommitGet, _) => vec![Move::call(Site::WrManifestGet, Op::Get { key: Key::manifest(v) }, self.clone())],
             (Wpc::CommitPut { etag, packs }, _) => vec![Move::call(
@@ -169,13 +177,24 @@ impl Writer {
                     _ => 1,
                 };
                 match gcl::upload_verdict(slot, self.attempt as u32, max) {
-                    UploadVerdict::Proceed => self.at(Wpc::CommitGet),
+                    UploadVerdict::Proceed => self.at(Wpc::Head),
                     UploadVerdict::FreshId => self.at(Wpc::Release(After::Fresh)),
                     UploadVerdict::GiveUp => abort(),
                 }
             }
             (Wpc::Claims { .. }, _) => abort(),
-            (Wpc::Release(After::Fresh), _) => Writer { attempt: self.attempt + 1, failed: 0, pc: Wpc::Marker, ..self.clone() },
+            (Wpc::Head, Reply::Got { .. } | Reply::NotFound) => {
+                let present = matches!(reply, Reply::Got { .. });
+                let absent = self.absent + u8::from(!present);
+                match gcl::head_verdict(present, u32::from(absent)) {
+                    HeadVerdict::Commit => self.at(Wpc::Lock),
+                    // The pack was deleted between its upload and the listing: upload it again under the same marker.
+                    HeadVerdict::Reupload => Writer { absent, failed: 0, pc: Wpc::Upload, ..self.clone() },
+                    HeadVerdict::GiveUp => abort(),
+                }
+            }
+            (Wpc::Head, _) => abort(),
+            (Wpc::Release(After::Fresh), _) => Writer { attempt: self.attempt + 1, failed: 0, absent: 0, pc: Wpc::Marker, ..self.clone() },
             (Wpc::Release(After::Abort), _) => self.next_job(),
             (Wpc::CommitGet, Reply::Got { etag, body: Body::Manifest { packs, fence } }) => {
                 if *fence > self.token {
@@ -198,7 +217,7 @@ impl Writer {
             (Wpc::CommitPut { .. }, Reply::PutOk { .. }) => return self.ack(),
             (Wpc::CommitPut { .. }, _) => self.at(Wpc::CommitGet),
             (Wpc::Finish, _) => self.next_job(),
-            (Wpc::Start, _) => self.clone(),
+            (Wpc::Start, _) | (Wpc::Lock, _) => self.clone(),
         };
         to.into()
     }
@@ -219,18 +238,18 @@ impl Writer {
                 PutVerdict::Create => self.at(Wpc::Upload),
                 PutVerdict::Fail => self.at(Wpc::Release(After::Abort)),
             },
-            Wpc::Marker | Wpc::Upload | Wpc::Complete(_) | Wpc::Claims { .. } => self.at(Wpc::Release(After::Abort)),
+            Wpc::Marker | Wpc::Upload | Wpc::Complete(_) | Wpc::Claims { .. } | Wpc::Head => self.at(Wpc::Release(After::Abort)),
             // The answer is lost: read the head again; if the commit landed it is there, else it is retried.
             Wpc::CommitGet | Wpc::CommitPut { .. } => self.at(Wpc::CommitGet),
-            Wpc::Release(After::Fresh) => Writer { attempt: self.attempt + 1, failed: 0, pc: Wpc::Marker, ..self.clone() },
+            Wpc::Release(After::Fresh) => Writer { attempt: self.attempt + 1, failed: 0, absent: 0, pc: Wpc::Marker, ..self.clone() },
             Wpc::Release(After::Abort) | Wpc::Finish => self.next_job(),
-            Wpc::Start => self.clone(),
+            Wpc::Start | Wpc::Lock => self.clone(),
         }
     }
 
     fn restart(&self) -> Writer {
         // The flush in flight is abandoned: an upload's pack id is never reused; a drop is retried.
-        let base = if matches!(self.job(), Some(Job::Add(_))) { self.next_job() } else { Writer { attempt: 0, failed: 0, pc: Wpc::Start, ..self.clone() } };
+        let base = if matches!(self.job(), Some(Job::Add(_))) { self.next_job() } else { Writer { attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, ..self.clone() } };
         Writer { token: self.token + 1, ..base }
     }
 
@@ -328,40 +347,60 @@ impl Forker {
     }
 }
 
+/// Where a cut is: the head's flush lock from its read to its landing (`snapshot_owned` holds `flush_lock` throughout), so the head cannot
+/// change in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Cpc {
+    Lock,
+    SourceGet,
+    SnapshotPut,
+    Done,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Cutter {
     after: Option<usize>,
     ok: bool,
     vol: u8,
     snap: u8,
-    pc: u8,
+    pc: Cpc,
     packs: PackSet,
 }
 
 impl Cutter {
     pub fn new(vol: u8, snap: u8) -> Role {
-        Role::Cutter(Cutter { after: None, ok: false, vol, snap, pc: 0, packs: 0 })
+        Role::Cutter(Cutter { after: None, ok: false, vol, snap, pc: Cpc::Lock, packs: 0 })
     }
     fn done(&self) -> Cutter {
-        Cutter { pc: 2, packs: 0, ..self.clone() }
+        Cutter { pc: Cpc::Done, packs: 0, ..self.clone() }
+    }
+    fn at(&self, pc: Cpc) -> Cutter {
+        Cutter { pc, ..self.clone() }
     }
     fn moves(&self) -> Vec<Move<Cutter>> {
         match self.pc {
-            0 => vec![Move::call(Site::CutSourceGet, Op::Get { key: Key::manifest(self.vol) }, self.clone())],
-            1 => vec![Move::call(
+            Cpc::Lock => vec![Move::local(Site::CutFlushLock, format!("take volume {}'s flush lock", self.vol), self.at(Cpc::SourceGet))],
+            Cpc::SourceGet => vec![Move::call(Site::CutSourceGet, Op::Get { key: Key::manifest(self.vol) }, self.clone())],
+            Cpc::SnapshotPut => vec![Move::call(
                 Site::CutSnapshotPut,
                 Op::Put { key: Key::snapshot(self.snap), body: Body::Snapshot { packs: self.packs }, cond: Cond::Create },
                 self.clone(),
             )],
-            _ => vec![],
+            Cpc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Cutter {
         match (self.pc, reply) {
-            (0, Reply::Got { body, .. }) => Cutter { pc: 1, packs: body.names(), ..self.clone() },
-            (1, Reply::PutOk { .. }) => Cutter { ok: true, ..self.done() },
+            (Cpc::SourceGet, Reply::Got { body, .. }) => Cutter { pc: Cpc::SnapshotPut, packs: body.names(), ..self.clone() },
+            (Cpc::SnapshotPut, Reply::PutOk { .. }) => Cutter { ok: true, ..self.done() },
             _ => self.done(),
         }
+    }
+    fn holds_lock(&self) -> Option<u8> {
+        (!matches!(self.pc, Cpc::Lock | Cpc::Done)).then_some(self.vol)
+    }
+    fn wants_lock(&self) -> Option<u8> {
+        (self.pc == Cpc::Lock).then_some(self.vol)
     }
 }
 
@@ -545,7 +584,7 @@ impl Mb {
     fn on_reply(&mut self, reply: Option<&Reply>) {
         let verdict = |me: &mut Mb, stamp: Option<(u64, u64)>, def: Def| {
             let k = me.keys[me.j];
-            if gcl::marker_reclaimable(stamp, def, (u64::from(k.c), 0)) {
+            if gcl::marker_reclaimable(stamp, gcl::Holder::Volume, def, (u64::from(k.c), 0)) {
                 me.reclaim.push(k);
             } else {
                 me.blocking = true;
@@ -978,6 +1017,23 @@ impl Actor for Role {
             _ => None,
         }
     }
+
+    fn holds_lock(&self) -> Option<u8> {
+        match self {
+            Role::Writer(a) => matches!(a.pc, Wpc::CommitGet | Wpc::CommitPut { .. }).then_some(a.vol),
+            Role::Cutter(a) => a.holds_lock(),
+            _ => None,
+        }
+    }
+
+    fn wants_lock(&self) -> Option<u8> {
+        match self {
+            // A drop's first move folds into taking the lock, so the gate is on it.
+            Role::Writer(a) => (a.pc == Wpc::Lock || (a.pc == Wpc::Start && matches!(a.job(), Some(Job::Drop(_))))).then_some(a.vol),
+            Role::Cutter(a) => a.wants_lock(),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1036,10 +1092,26 @@ pub fn evacuation(only_p1: bool) -> Gc {
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
 
-/// A cut whose PUT is still in flight when the volume's guest overwrites the blocks and flushes (V4-REVIEW CE-C: "a cut checks
-/// nothing"): the snapshot names a pack no manifest names, and lands after both scans of a pass have looked.
+/// A cut whose PUT is still in flight when the volume's guest overwrites the blocks and flushes (V4-REVIEW CE-C: "a cut checks nothing"). The
+/// cut holds its head's flush lock from its read to its landing, and the guest's flush waits for it: the pack is still named by the head when
+/// the snapshot lands, and the pass's second LIST of the snapshots (it starts after the first scan has read the head) finds it. Safe.
 pub fn cut_in_flight(only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![Collector::new(1), Cutter::new(1, 1), Writer::new(1, 1, vec![Job::Drop(bit(0))])];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+}
+
+/// The cut that is not safe: a fork C of V lands after the pass's LIST of the manifests (V drops the pack), and C is then cut into S
+/// (after the pass's LIST of the snapshots) and drops the pack. The pass's second scan reads C before the drop and sees no snapshot: the
+/// pack is named by S alone. A re-LIST of the manifests cannot find S; only a cut's own mark can (`gc_hop`'s copy epoch).
+pub fn fork_then_cut(only_p1: bool) -> Gc {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Collector::new(1),
+        Forker::new(Key::manifest(1), 2),                        // 1: fork V -> C
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]),              // 2: V drops the pack
+        Cutter::new(2, 1).after(1),                              // 3: cut C -> S
+        Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1),     // 4: C drops the pack (it waits for the cut's lock)
+    ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }

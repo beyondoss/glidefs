@@ -2390,6 +2390,15 @@ impl ContentStore {
         self.delete_bulk(keys, paths).await
     }
 
+    /// Remove claims an EARLIER pass left, in bulk: `(chunk, pack, token)` of claims `gc_liveness::stale_claim_reapable` approved (the pack is
+    /// gone and the claim's pass can no longer act). Idempotent (404 is done). A claim the store did not confirm gone is returned in `failed`
+    /// (as its pack key) and logged at error by `delete_bulk`; it stays and the next pass judges it again.
+    pub async fn clear_stale_claims(&self, claims: &[(u32, super::pack::PackId, u64)]) -> BulkDelete {
+        let keys: Vec<(u32, super::pack::PackId)> = claims.iter().map(|&(c, p, _)| (c, p)).collect();
+        let paths: Vec<ObjectPath> = claims.iter().map(|&(c, p, t)| self.claim_path(c, p, t)).collect();
+        self.delete_bulk(&keys, paths).await
+    }
+
     /// Delete the packs a pass decided `Delete`, in bulk (S3 `DeleteObjects`, at most 1000 keys per request). `batch_keys` picks exactly the
     /// `Delete` decisions: no pack decided `Release` is ever sent. A pack already gone is gone (404 is done). Per-key outcomes: `failed` holds
     /// every key the store did not confirm gone (logged at error); the pack stays and the next pass reclaims it.

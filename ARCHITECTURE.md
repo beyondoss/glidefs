@@ -745,6 +745,12 @@ conditional PUT and seeded from the clock, so tokens never repeat):
            a cleared claim has no DELETE open): only a confirmed DELETE, or one never sent (decided Release, past the lease window,
            or the circuit breaker open: `Deletes not sent`, nothing in flight), clears it. Keys the store has not confirmed gone are
            held in `ContentStore::unconfirmed_deletes` (observability only: never retried blindly, a late retry could delete a re-uploaded pack).
+           A claim an EARLIER pass left (kept above, or a crashed pass's) is removed by a later pass (`clear_stale_claims`, one bulk DELETE,
+           `Stale claims removed`) only when `gc_liveness::stale_claim_reapable` allows: its pack is gone (this pass's DELETE was
+           confirmed, or the start-of-pass listing no longer had the pack) AND its pass can no longer act (the token's time, `token >> 16`,
+           plus the lease TTL and the clock margin has passed, so no decision of that pass is open). A claim on a pack that stands stays.
+           Claims are found by the pass's own chunk listing (no extra requests). Verus: `thm_a_claim_on_a_standing_pack_is_never_reaped`,
+           `thm_a_claim_of_a_pass_that_may_act_is_never_reaped`; liveness `lemma_a_stale_claim_of_a_gone_pack_is_reaped`.
            Per reclaimed pack: PUT claim + LIST markers + 2/1000 bulk DELETEs (it was PUT, LIST, GET, DELETE, DELETE, one pack at
            a time). The batch is only a grouping of decisions already made: a collector's decision and its DELETE are separate
            events in the model, so Theorem G is unchanged.

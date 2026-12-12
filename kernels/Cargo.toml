@@ -283,6 +283,8 @@ mut_never_claims = []
 mut_lease_always = []
 # The lone-lease reaper (`lone_lease_reapable`): deletes a lease beside other objects / another collector's unexpired lease / never deletes a lone lease. glidefs `test_a_lone_lease_*`.
 mut_reap_not_lone = []
+mut_reap_claim_pack_present = []
+mut_reap_claim_unexpired = []
 mut_reap_unexpired = []
 mut_lone_lease_kept = []
 # A token issued after the lease was deleted restarts at 1 (tokens repeat) / a pass claims or deletes after its lease expired.
@@ -420,6 +422,13 @@ mut_async_delete_counts_as_deleted = []
 mut_reissue_delete_on_retry = []
 # ublk_admit_kernel: an export may ask for any positive number of queues: `device_kernels.rs` ua7 and the API's 400 test.
 mut_queues_unbounded = []
+# ublk_reserve_kernel: a built device is published with no reservation (mut_register_under_no_reservation) / under another add's (mut_publish_under_other_reservation) / a failed register keeps its reservation / a delete passes a pending name / a recovery inserts over a reservation / a delete or swap waits for ever: `ublk_reserve.rs` ur2..ur6.
+mut_register_under_no_reservation = []
+mut_failed_register_keeps_slots = []
+mut_delete_ignores_pending = []
+mut_publish_under_other_reservation = []
+mut_recover_ignores_reservation = []
+mut_wait_never_gives_up = []
 # `-EBUSY` is success for every control command: Verus red on `ublk_ctrl_kernel::ctrl_verdict`.
 mut_dv10_today = []
 mut_legacy_retries_any_error = []
