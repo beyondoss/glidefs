@@ -5744,8 +5744,11 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     let h = V2Harness::new().await;
     let peer = h.rival(0, 0).await;
     let inc = h.stored_head().await.head().inc;
-    // The predecessor's last flush: its pack at slot 1 of the shared token, named by its commit.
-    let theirs = PackRef::vol("test", inc, 0, 1, 0xfeed);
+    // The predecessor's last flush: its pack (one block, 100) at slot 1 of the shared token, stored and named by its commit.
+    let their_data = vec![0x77u8; 4096];
+    let their_blocks = vec![(crate::block::block_map::blake3_128(&their_data), 100u32, Bytes::from(crate::block::block_map::lz4_compress(&their_data)))];
+    let theirs = PackRef::vol("test", inc, 0, 1, crate::block::pack::content_pack_id(&their_blocks));
+    h.content_store.put_volume_pack(theirs, &their_blocks, 4096).await.unwrap();
     let mut m = h.manifest();
     m.append_pack(0, theirs, None);
     let (head, _) = peer.current().await;
@@ -5773,6 +5776,7 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     assert_eq!(crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest).unwrap().chunks[&0].packs, packs);
     assert_eq!(h.cache.dirty_block_count(), 0);
     assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
+    assert_eq!(h.read(100 * 4096, 4096).await.as_ref(), their_data.as_slice(), "the predecessor's acknowledged write is kept");
 }
 
 /// With no V_own to name a pack under, a flush uploads nothing and says so.
