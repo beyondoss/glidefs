@@ -143,7 +143,7 @@ fn a_commit_naming_a_passed_other_token_or_foreign_slot_is_refused() {
 fn a_superseded_holder_is_fenced_on_every_holder_write() {
     let h = head();
     assert_eq!(step_owned(&attach(&h), &commit(&h, 9, vec![])), Err(Refusal::Fenced));
-    for e in [FreshEvent::Resize { inc: INC, held: 9, def: 5 }, FreshEvent::Promote { inc: INC, held: 9 }] {
+    for e in [FreshEvent::Resize { inc: INC, held: 9, def: 5 }] {
         assert_eq!(step_fresh(&fresh(&h), &e), Err(Refusal::Fenced), "{e:?}");
     }
 }
@@ -174,7 +174,6 @@ fn a_foreign_incarnation_is_refused_for_every_event_and_reread_says_lineage_lost
         FreshEvent::Seize { inc: 8, tok: 11 },
         FreshEvent::Claim { inc: 8 },
         FreshEvent::Resize { inc: 8, held: 10, def: 1 },
-        FreshEvent::Promote { inc: 8, held: 10 },
     ];
     for e in f {
         assert_eq!(step_fresh(&fresh(&h), &e), Err(Refusal::WrongIncarnation), "{e:?}");
@@ -199,7 +198,6 @@ fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating(
         FreshEvent::Seize { inc: INC, tok: 11 },
         FreshEvent::Claim { inc: INC },
         FreshEvent::Resize { inc: INC, held: 10, def: 1 },
-        FreshEvent::Promote { inc: INC, held: 10 },
     ] {
         assert_eq!(step_fresh(&fresh(&p), &e), Err(Refusal::Purging), "{e:?}");
     }
@@ -210,12 +208,10 @@ fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating(
 }
 
 #[test]
-fn a_writer_changes_only_the_fields_it_owns_and_resize_and_promote_never_raise_the_fence() {
+fn a_writer_changes_only_the_fields_it_owns_and_resize_never_raises_the_fence() {
     let h = Head { indexed: true, cut_hw: 9, ..head() };
     let r = ok(step_fresh(&fresh(&h), &FreshEvent::Resize { inc: INC, held: 12, def: 5 }));
     assert_eq!(*r.head(), Head { ver: 6, def: 5, ..h }, "a resize holding 12 over a stored 10 leaves the token at 10");
-    let p = ok(step_fresh(&fresh(&h), &FreshEvent::Promote { inc: INC, held: 12 }));
-    assert_eq!(*p.head(), Head { ver: 6, ..h }, "a promote holding 12 over a stored 10 leaves the token at 10");
     let s = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 12 }));
     assert_eq!(*s.head(), Head { ver: 6, tok: 12, ..h });
 }
@@ -227,7 +223,6 @@ fn a_write_on_a_fresh_read_never_moves_the_chain_of_commits() {
         FreshEvent::Seize { inc: INC, tok: 11 },
         FreshEvent::Claim { inc: INC },
         FreshEvent::Resize { inc: INC, held: 10, def: 5 },
-        FreshEvent::Promote { inc: INC, held: 10 },
     ] {
         let g = *ok(step_fresh(&fresh(&h), &e)).head();
         assert_eq!((g.published, g.manifest, g.cut_hw), (h.published, h.manifest, h.cut_hw), "{e:?}");
@@ -403,7 +398,6 @@ fn every_admitted_write_keeps_the_invariants() {
                                 FreshEvent::Seize { inc: INC, tok: held },
                                 FreshEvent::Claim { inc: INC },
                                 FreshEvent::Resize { inc: INC, held, def: 1 },
-                                FreshEvent::Promote { inc: INC, held },
                             ];
                             let mut results: Vec<(Option<&OwnedEvent>, Option<&FreshEvent>, Checked)> = vec![];
                             for e in &owned_evs {
@@ -432,9 +426,7 @@ fn every_admitted_write_keeps_the_invariants() {
                                     if !matches!(e, FreshEvent::Resize { .. }) {
                                         assert_eq!(g.def, h.def);
                                     }
-                                    if !matches!(e, FreshEvent::Promote { .. }) {
-                                        assert_eq!(g.indexed, h.indexed);
-                                    }
+                                    assert_eq!(g.indexed, h.indexed);
                                     if matches!(e, FreshEvent::Claim { .. }) {
                                         assert_eq!(h.life, Life::Live, "a claim needs a live head");
                                     }

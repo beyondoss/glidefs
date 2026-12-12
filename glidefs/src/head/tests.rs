@@ -376,6 +376,11 @@ async fn an_ambiguous_delete_is_read_again_and_decided() {
 /// a call of `adopt(` (the one wrapper over `head_kernel::attach`, `Owned::from_attach`), or of the kernel's `attach` / `from_attach` itself.
 fn mint_sites(src: &str) -> Vec<String> {
     let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+    // `use glidefs_kernels::head_kernel::attach;` (or inside a braced list) makes a bare `attach(` the kernel's mint.
+    let direct = prod.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("use ") && l.contains("head_kernel::") && l.split(['{', '}', ',', ';', ' ', ':']).any(|w| w == "attach")
+    });
     let mut sites = Vec::new();
     let mut current = String::new();
     for line in prod.lines() {
@@ -386,7 +391,8 @@ fn mint_sites(src: &str) -> Vec<String> {
         if let Some(rest) = t.split("fn ").nth(1).filter(|_| t.contains("fn ") && !t.contains("\"")) {
             current = rest.split(['(', '<']).next().unwrap_or("").to_string();
         }
-        let calls = t.contains("adopt(") || t.contains("from_attach(") || t.contains("hk::attach(");
+        let bare_attach = t.contains("attach(") && !t.contains("_attach(") && !t.contains("::attach(") && !t.contains("fn attach") && !t.contains("pub use");
+        let calls = t.contains("adopt(") || t.contains("from_attach(") || t.contains("hk::attach(") || t.contains("head_kernel::attach(") || (direct && bare_attach);
         let defines = t.contains("fn adopt(") || t.contains("pub async fn attach<") || t.contains("fn from_attach(");
         if calls && !defines && current != "adopt" && !sites.contains(&current) {
             sites.push(current.clone());
@@ -418,6 +424,8 @@ fn owned_is_minted_only_at_the_designed_sites() {
         }
     }
     assert!(elsewhere.is_empty(), "a mint site outside head.rs: {elsewhere:?}");
+    // The walk sees a direct import of the kernel's `attach` too (`use ...head_kernel::attach;` then `attach(&store)`): a bare call is a mint.
+    assert_eq!(mint_sites("use glidefs_kernels::head_kernel::attach;\nasync fn sneaky2() { let o = attach(&s).await; }"), ["sneaky2"]);
     let mut here = mint_sites(include_str!("../head.rs"));
     here.sort();
     assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
