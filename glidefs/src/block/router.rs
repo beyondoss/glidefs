@@ -128,6 +128,11 @@ pub enum RouterError {
     #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
     ForkSourceChanged { name: String, source_name: String, cached: bool },
 
+    /// A fork of a snapshot into the name of the volume the snapshot was cut from (restore in place) would rewrite the live head with an older
+    /// state. Refused (D29): no production state does it, and allowing it widens the hop-chain proof. A restore forks to a new name.
+    #[error("restore in place refused: '{0}' cannot be forked from its own snapshot; fork it to a new name")]
+    RestoreInPlace(String),
+
     /// A resize holds the export (`export_lifecycle::lifecycle_gate`): create, attach, detach, purge and promote of it wait for the resize to end.
     #[error("Export '{0}' is being resized")]
     Resizing(String),
@@ -2158,6 +2163,10 @@ impl ExportRouter {
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
+        // D29: refused before anything is read or written, whether or not the export is attached here.
+        if snapshot_sequence.is_some() && manifest_name == Some(name.as_str()) {
+            return Err(RouterError::RestoreInPlace(name));
+        }
         // A pool is one path segment: `purge_gate`'s proofs (a purge's keys are never a pack's) take `{db}/exports/{pool}` with a slash-free pool.
         if let Some(pool) = &config.s3_prefix
             && (pool.is_empty() || pool.contains('/'))
@@ -7662,6 +7671,22 @@ mod tests {
             RouterError::ExportNotFound(name) => assert_eq!(name, "nonexistent"),
             e => panic!("Expected ExportNotFound, got {:?}", e),
         }
+    }
+
+    /// D29: a fork of a snapshot into the volume's own name is refused, attached or not, and nothing is written; a fork to a new name works.
+    #[tokio::test]
+    async fn test_restore_in_place_is_refused() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let snap = router.snapshot_export("vol1", None).await.unwrap();
+        let before = router.get_export_info("vol1").await.unwrap().size;
+        let r = router.create_export(test_export_config("vol1"), false, Some("vol1"), Some(snap.sequence)).await;
+        assert!(matches!(r, Err(RouterError::RestoreInPlace(ref n)) if n == "vol1"), "{r:?}");
+        assert_eq!(router.get_export_info("vol1").await.unwrap().size, before, "the volume is untouched");
+        let mut fork = test_export_config("vol2");
+        fork.s3_prefix = Some("vol1".to_string()); // the source's pool, as the API gives a fork
+        router.create_export(fork, false, Some("vol1"), Some(snap.sequence)).await.expect("a restore to a new name");
     }
 
     #[tokio::test]
