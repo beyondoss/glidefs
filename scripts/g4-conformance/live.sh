@@ -50,6 +50,7 @@ cargo test -p glidefs --test store_contract --no-run 2>&1 | tail -5
 eval "\$(aws configure export-credentials --format env)"  # the production builder reads no environment; the leg passes these as options, as a hosted runner does
 for leg in "tests::live_tests::live_s3_standard_conforms BEYOND_S3_TEST_BUCKET=$STD" "tests::live_tests::live_s3_multipart_create_only BEYOND_S3_TEST_BUCKET=$STD" "tests::live_tests::live_dynamodb_conforms BEYOND_DDB_TEST_TABLE=$TBL" "meta_tests::live_tests::live_s3_standard_conforms BEYOND_S3_TEST_BUCKET=$STD" "meta_tests::live_tests::live_startup_probe_passes BEYOND_S3_TEST_BUCKET=$STD"; do
   set -- \$leg
+  case \$1 in *${G4_ONLY:-}*) ;; *) continue;; esac   # G4_ONLY=dynamodb runs the DynamoDB leg alone
   n=\$(echo \$1 | sed 's/::/_/g')
   env \$2 cargo test -p glidefs --test store_contract -- --ignored --exact \$1 --nocapture > /root/leg-\$n.log 2>&1 || true
   aws s3 cp /root/leg-\$n.log s3://$STD/leg-\$n.log >/dev/null
