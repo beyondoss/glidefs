@@ -4797,6 +4797,7 @@ mod tests {
             }
             // `req` is dropped here: the client went away with the join in flight.
         }
+        store.stall_live.store(false, std::sync::atomic::Ordering::SeqCst); // the unwind's own head PUTs answer
         for _ in 0..500 {
             if !router.is_going_live("vol1") {
                 break;
