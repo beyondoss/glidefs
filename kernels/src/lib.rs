@@ -36,6 +36,7 @@ pub mod object_owner;
 pub mod handoff_phase;
 pub mod flushing_file;
 pub mod pack_liveness;
+pub mod pack_window;
 pub mod preimage;
 pub mod promote;
 pub mod promote_base;
