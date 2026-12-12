@@ -11,6 +11,10 @@
 use std::fmt::Display;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Handoff control socket listeners that exited with an error (`glidefs_handoff_ctl_socket_failures_total`): no handoff can be requested of this
+/// daemon while it is down, so an operator sees the count, not only a log line.
+pub static HANDOFF_CTL_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What a failed effect left behind. One counter each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leak {
@@ -26,15 +30,18 @@ pub enum Leak {
     PackIndexCache,
     /// A probe object of the storage compatibility check was not removed.
     ProbeObject,
+    /// A sandbox host mount (`HostMount`) could not be detached on drop: the mount stays until an operator unmounts it.
+    HostMount,
 }
 
-const KINDS: [(Leak, &str); 6] = [
+const KINDS: [(Leak, &str); 7] = [
     (Leak::ScratchManifest, "scratch_manifest"),
     (Leak::PendingMarker, "pending_marker"),
     (Leak::OciMarker, "oci_marker"),
     (Leak::Sidecar, "sidecar"),
     (Leak::PackIndexCache, "pack_index_cache"),
     (Leak::ProbeObject, "probe_object"),
+    (Leak::HostMount, "host_mount"),
 ];
 
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];

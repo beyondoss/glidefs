@@ -253,3 +253,30 @@ mod tests {
         assert!(panic_count() > before);
     }
 }
+
+/// The outcome of stopping a pool of worker threads: a thread that panicked (counted by the caller with [`record_panic`]) or whose join could
+/// not be completed fails the stop, naming each, so the caller does not report a clean shutdown (`mut_worker_panic_forgiven`).
+pub fn worker_stop_result(panicked: &[usize], join_failed: usize) -> std::io::Result<()> {
+    if (panicked.is_empty() && join_failed == 0) || cfg!(feature = "mut_worker_panic_forgiven") {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "{} worker thread(s) panicked during shutdown: {panicked:?}; {join_failed} join task(s) failed (outcome unknown)",
+        panicked.len()
+    )))
+}
+
+#[cfg(test)]
+mod worker_stop_tests {
+    use super::*;
+
+    /// `mut_worker_panic_forgiven`: a worker thread that panicked, or whose join failed, fails the stop, each named truthfully.
+    #[test]
+    fn a_worker_that_panicked_fails_the_shutdown() {
+        worker_stop_result(&[], 0).expect("no panic is a clean stop");
+        let err = worker_stop_result(&[2, 5], 0).expect_err("a panicked worker is not a clean stop");
+        assert!(err.to_string().contains("2 worker thread(s) panicked") && err.to_string().contains("[2, 5]"), "{err}");
+        let err = worker_stop_result(&[], 1).expect_err("a join that failed is not a clean stop");
+        assert!(err.to_string().contains("0 worker thread(s) panicked") && err.to_string().contains("1 join task(s) failed"), "{err}");
+    }
+}

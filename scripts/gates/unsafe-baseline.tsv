@@ -13,7 +13,6 @@ glidefs/src/block/block_map.rs	6
 glidefs/src/block/capacity_monitor.rs	2
 glidefs/src/block/nbd/netlink.rs	8
 glidefs/src/block/ublk/buffer_pool.rs	6
-glidefs/src/block/ublk/device.rs	22
 glidefs/src/block/ublk/numa.rs	1
 glidefs/src/block/ublk/worker_pool.rs	3
 glidefs/src/block/wal.rs	3
@@ -27,7 +26,6 @@ glidefs/src/oci/block_adapter.rs	2
 glidefs/src/oci/boot_capture.rs	7
 glidefs/src/oci/sandbox/caps_seccomp.rs	4
 glidefs/src/oci/sandbox/mod.rs	1
-glidefs/src/oci/sandbox/namespaces.rs	14
 glidefs/tests/blktests.rs	1
 glidefs/tests/handoff_durability.rs	10
 glidefs/tests/zc_glidefs.rs	8
