@@ -15,3 +15,25 @@ fn a_copy_never_writes_the_untouched_token() {
     assert_ne!(epoch_token(0), 0, "0 is what a pool no copy touched reads: a first copy writing it would not move the epoch");
     assert_eq!(epoch_token(42), 42);
 }
+
+use glidefs_kernels::gc_hop::{publish_fence, unfenced_after_cut, unfenced_on_open, Fence};
+
+#[test]
+fn a_cut_whose_bump_failed_owes_the_epoch_whatever_its_take_back_did() {
+    assert!(unfenced_after_cut(false), "a failed bump leaves a root the epoch never covered (the take-back delete may not be confirmed)");
+    assert!(!unfenced_after_cut(true));
+}
+
+#[test]
+fn a_store_opened_on_an_existing_head_owes_the_epoch() {
+    assert!(unfenced_on_open(true), "the process that held the head may have died between a landing and its bump");
+    assert!(!unfenced_on_open(false), "a new head has no root of its own");
+}
+
+#[test]
+fn a_head_that_owes_a_bump_moves_the_epoch_before_it_publishes_and_publishes_nothing_if_it_cannot() {
+    assert_eq!(publish_fence(false, None), Fence::Publish);
+    assert_eq!(publish_fence(true, None), Fence::BumpFirst);
+    assert_eq!(publish_fence(true, Some(true)), Fence::Publish);
+    assert_eq!(publish_fence(true, Some(false)), Fence::Refuse);
+}

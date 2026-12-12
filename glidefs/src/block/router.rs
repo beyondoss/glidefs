@@ -112,7 +112,9 @@ async fn publish_tag(
         if cfg!(feature = "mut_hop_bump_before_land") {
             return Ok(());
         }
-        if let Err(e) = content_store.note_copy().await {
+        let bumped = content_store.note_copy().await;
+        content_store.note_cut_bump(bumped.is_ok());
+        if let Err(e) = bumped {
             content_store.take_back_tag(tag).await;
             return Err(e.into());
         }
@@ -1611,6 +1613,8 @@ impl ExportRouter {
                             })?;
                             *volume_manifest.write() = vm;
                             cache.set_manifest_seen(ManifestSeen::read(true, etag));
+                    // The process that held this head may have died between landing a cut and moving the copy epoch (`gc_hop::unfenced_on_open`).
+                    content_store.opened_on_existing_head();
                         }
                         Ok(None) => {
                             // Manifest vanished mid-seize; hold it as absent so the next attempt creates it (create-only).
@@ -7732,6 +7736,8 @@ mod tests {
         probe: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
         held: parking_lot::Mutex<Vec<(String, bool)>>,
         fail_epoch: AtomicU32,
+    /// Fail the next DELETEs (a take-back that the store does not confirm).
+    fail_delete: AtomicU32,
         /// When a key ending in `.0` is PUT, delete the key `.1`.
         vanish_on_put: parking_lot::Mutex<Option<(String, String)>>,
     }
@@ -7793,6 +7799,9 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            if self.fail_delete.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(object_store::Error::Generic { store: "CopyStore", source: Box::new(std::io::Error::other("503: the DELETE failed")) });
+            }
             self.log.lock().push(format!("DELETE {}", location.as_ref()));
             self.inner.delete(location).await
         }
@@ -7869,6 +7878,58 @@ mod tests {
         store.fail_epoch.store(0, Ordering::SeqCst);
         let again = router.snapshot_export("src", None).await.unwrap();
         assert!(again.snapshot_persisted);
+    }
+
+    /// A cut whose epoch cannot move AND whose take-back delete fails leaves its snapshot in the store. The head then publishes nothing (it
+    /// could drop a pack the unfenced snapshot names while a pass that listed the snapshots before it landed trusts its scan) until the epoch
+    /// moves; the publish after that moves it first (`gc_hop::publish_fence`; red under `mut_hop_cut_failure_forgotten`, `mut_hop_unfenced_published`).
+    #[tokio::test]
+    async fn a_head_with_an_unfenced_snapshot_publishes_nothing_until_the_epoch_moves() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        store.fail_epoch.store(1000, Ordering::SeqCst);
+        store.fail_delete.store(1000, Ordering::SeqCst);
+        let snap = router.snapshot_export("src", None).await;
+        assert!(!snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false), "an unfenced cut was acknowledged");
+        assert!(store.keys().await.iter().any(|k| k.contains("/snapshots/src/")), "the take-back should have failed and left the snapshot");
+        // The head drops nothing while it cannot fence: its next publish fails and writes no manifest.
+        let handler = router.get_handler("src").await.unwrap();
+        handler.write(0, &[0xBB; 4096], false).await.unwrap();
+        store.log.lock().clear();
+        assert!(router.drain_export("src").await.is_err(), "a head with an unfenced snapshot published a manifest");
+        assert!(!store.puts().iter().any(|p| p.contains("/manifests/src")), "a manifest was written: {:?}", store.puts());
+        // The store recovers: the next publish moves the epoch first, then publishes.
+        store.fail_epoch.store(0, Ordering::SeqCst);
+        store.fail_delete.store(0, Ordering::SeqCst);
+        store.log.lock().clear();
+        router.drain_export("src").await.unwrap();
+        let moved = store.position("/copy.epoch").expect("the publish moved the epoch");
+        let published = store.position("/manifests/src").expect("the manifest was published");
+        assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
+    }
+
+    /// The process died between a cut's landing and its bump: a new process opening the same head owes the epoch a bump before its first
+    /// publish (`gc_hop::unfenced_on_open`; red under `mut_hop_open_trusted`).
+    #[tokio::test]
+    async fn a_head_reopened_after_a_crash_between_put_and_note_copy_moves_the_epoch_before_it_publishes() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        // The crash: the snapshot landed, the process died before `note_copy`.
+        let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
+        let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
+        cs.put_snapshot("src", 99, bytes).await.unwrap();
+        assert!(store.position("/copy.epoch").is_none(), "the crash was after the landing, before the bump");
+        // A new process opens the head.
+        let temp2 = TempDir::new().unwrap();
+        let restarted = create_test_router_on(&temp2, store.clone()).await;
+        restarted.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        assert!(restarted.exports.get("src").unwrap().content_store.is_unfenced(), "a reopened head trusted its predecessor to have bumped");
+        restarted.get_handler("src").await.unwrap().write(0, &[0xCC; 4096], false).await.unwrap();
+        store.log.lock().clear();
+        restarted.drain_export("src").await.unwrap();
+        let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
+        let published = store.position("/manifests/src").expect("the manifest was published");
+        assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
     }
 
     /// A tag of the live manifest whose epoch cannot move is taken back: the call fails and no tag is left for a fork to name.

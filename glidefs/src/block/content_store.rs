@@ -34,6 +34,10 @@ pub enum ContentStoreError {
     #[error("S3 concurrency semaphore closed")]
     SemaphoreClosed,
 
+    /// A root this head landed has not been covered by the copy epoch and the epoch cannot be moved: nothing is published (`gc_hop::publish_fence`).
+    #[error("a landed copy is not covered by the copy epoch and the epoch cannot be moved: {0}")]
+    CopyUnfenced(String),
+
     #[error("purge refused to delete {0}: it is a pack's key")]
     PurgeRefused(String),
 
@@ -439,6 +443,9 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// This head owes the copy epoch a bump (`gc_hop::unfenced_after_cut`, `unfenced_on_open`): a root it landed may not be covered. Its next
+    /// manifest publish moves the epoch first, and publishes nothing if it cannot, so the head cannot drop a pack that root names.
+    unfenced: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
@@ -502,6 +509,7 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            unfenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -574,6 +582,7 @@ impl ContentStore {
     ) -> Result<ManifestSeen, ContentStoreError> {
         use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
+        self.fence_before_publish().await?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
         let opts = match publish_mode(seen.kind()) {
@@ -2130,6 +2139,49 @@ impl ContentStore {
         }
         self.settle_takebacks().await;
         self.owed_takebacks.lock().contains(&path)
+    }
+
+    /// This store is opened on a head that already exists: the process that held it may have died between landing a cut and moving the epoch.
+    pub fn opened_on_existing_head(&self) {
+        if glidefs_kernels::gc_hop::unfenced_on_open(true) {
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A cut landed its snapshot and its bump's result is `bump_ok`: a failed bump leaves a root the epoch never covered, whatever became of
+    /// the take-back.
+    pub fn note_cut_bump(&self, bump_ok: bool) {
+        if glidefs_kernels::gc_hop::unfenced_after_cut(bump_ok) {
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether this head still owes the epoch a bump.
+    pub fn is_unfenced(&self) -> bool {
+        self.unfenced.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Before a manifest publish (the head may drop a pack): move the epoch if a landed root is not covered, and publish nothing if it cannot
+    /// (`gc_hop::publish_fence`). The bump follows every root that owed it, so it covers them.
+    async fn fence_before_publish(&self) -> Result<(), ContentStoreError> {
+        use glidefs_kernels::gc_hop::{Fence, publish_fence};
+        let owed = self.is_unfenced();
+        match publish_fence(owed, None) {
+            Fence::Publish => Ok(()),
+            Fence::Refuse => Err(ContentStoreError::CopyUnfenced("refused".into())),
+            Fence::BumpFirst => {
+                let bumped = self.note_copy().await;
+                match publish_fence(owed, Some(bumped.is_ok())) {
+                    Fence::Publish => {
+                        if bumped.is_ok() {
+                            self.unfenced.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Ok(())
+                    }
+                    _ => Err(ContentStoreError::CopyUnfenced(bumped.err().map(|e| e.to_string()).unwrap_or_default())),
+                }
+            }
+        }
     }
 
     /// The pool's copy epoch (`{base}/copy.epoch`): 8 bytes, a fresh random nonzero value per copy, absent until the first copy.

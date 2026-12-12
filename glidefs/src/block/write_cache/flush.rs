@@ -2532,7 +2532,9 @@ impl WriteCache<Active> {
         if cfg!(feature = "mut_hop_bump_before_land") {
             return Ok(acked);
         }
-        if let Err(e) = content_store.note_copy().await {
+        let bumped = content_store.note_copy().await;
+        content_store.note_cut_bump(bumped.is_ok());
+        if let Err(e) = bumped {
             let owed = content_store.take_back_snapshot(&self.inner.export_name, sequence).await;
             tracing::error!(sequence, owed, error = %e, "cut not acknowledged: the copy epoch could not be moved, the snapshot is taken back");
             return Err(CutPutError::Unfenced(e));

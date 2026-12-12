@@ -1711,4 +1711,86 @@ pub proof fn thm_h_from_the_empty_store(t: Seq<HEv>)
     thm_h_no_live_pack_is_deleted(init_state(), t);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// A root the epoch never covered. A cut lands its snapshot and then moves the epoch; if the bump fails, or the process dies between the
+// two, the snapshot is a root a pass that LISTed the snapshots before it landed has not seen, and the head may drop the pack it names.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// Whether the store owes the epoch a bump for a root it landed: a cut whose bump failed (whatever happened to its take-back: a delete
+/// that is not confirmed leaves the root there), or a store opened on a head that already exists (the process that held it may have died
+/// between a landing and its bump). `mut_hop_cut_failure_forgotten`: a failed bump owes nothing once the take-back was tried.
+/// `mut_hop_open_trusted`: an existing head is trusted to have bumped.
+pub open spec fn unfenced_after_cut_spec(bump_ok: bool) -> bool {
+    !bump_ok && !cfg!(feature = "mut_hop_cut_failure_forgotten")
+}
+
+pub fn unfenced_after_cut(bump_ok: bool) -> (r: bool)
+    ensures
+        r == unfenced_after_cut_spec(bump_ok),
+{
+    !bump_ok && !cfg!(feature = "mut_hop_cut_failure_forgotten")
+}
+
+pub open spec fn unfenced_on_open_spec(existing_head: bool) -> bool {
+    existing_head && !cfg!(feature = "mut_hop_open_trusted")
+}
+
+pub fn unfenced_on_open(existing_head: bool) -> (r: bool)
+    ensures
+        r == unfenced_on_open_spec(existing_head),
+{
+    existing_head && !cfg!(feature = "mut_hop_open_trusted")
+}
+
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub enum Fence {
+    /// Nothing is owed: publish.
+    Publish,
+    /// A root is owed a bump: move the epoch, then ask again with its result.
+    BumpFirst,
+    /// The bump failed: the head publishes nothing (it could drop a pack the unfenced root names).
+    Refuse,
+}
+
+/// What a head does before it publishes a manifest: `owed` is [`unfenced_after_cut`] or [`unfenced_on_open`] and not yet cleared; `bump`
+/// is the result of the bump this publish already tried. `mut_hop_unfenced_published`: a head publishes whatever it owes.
+pub open spec fn publish_fence_spec(owed: bool, bump: Option<bool>) -> Fence {
+    if !owed || cfg!(feature = "mut_hop_unfenced_published") {
+        Fence::Publish
+    } else {
+        match bump {
+            None => Fence::BumpFirst,
+            Some(true) => Fence::Publish,
+            Some(false) => Fence::Refuse,
+        }
+    }
+}
+
+pub fn publish_fence(owed: bool, bump: Option<bool>) -> (r: Fence)
+    ensures
+        r == publish_fence_spec(owed, bump),
+{
+    if !owed || cfg!(feature = "mut_hop_unfenced_published") {
+        Fence::Publish
+    } else {
+        match bump {
+            None => Fence::BumpFirst,
+            Some(true) => Fence::Publish,
+            Some(false) => Fence::Refuse,
+        }
+    }
+}
+
+/// Liveness partner: a head that owes a bump publishes once the store takes it (the refusal is not permanent).
+pub proof fn lemma_an_owed_bump_that_lands_lets_the_head_publish()
+    requires
+        !cfg!(feature = "mut_hop_unfenced_published"),
+    ensures
+        publish_fence_spec(true, Some(true)) == Fence::Publish,
+        publish_fence_spec(true, None) == Fence::BumpFirst,
+        publish_fence_spec(true, Some(false)) == Fence::Refuse,
+{
+}
+
+
 } // verus!
