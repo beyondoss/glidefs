@@ -362,7 +362,7 @@ async fn test_purge_export_deletes_snapshots() {
     router.snapshot_export("vm1", None).await.unwrap();
 
     // Verify snapshot exists
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     assert!(!cs.list_snapshots("vm1").await.unwrap().is_empty());
 
     // Remove with purge
@@ -637,7 +637,7 @@ async fn test_remove_without_purge_preserves_snapshots() {
 
     router.snapshot_export("vm1", None).await.unwrap();
 
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     assert_eq!(cs.list_snapshots("vm1").await.unwrap().len(), 1);
 
     // Remove WITHOUT purge
@@ -1000,13 +1000,13 @@ async fn test_fork_during_compaction_sees_consistent_data() {
 
     // Run compaction and "fork" (manifest load from S3) concurrently
     let blocks_per_chunk = volume_manifest.read().blocks_per_chunk();
-    let cs2 = ContentStore::new(Arc::clone(&s3), "test");
+    let cs2 = ContentStore::new_for_test(Arc::clone(&s3), "test");
 
     let compact_handle = {
         let packs = packs_before.clone();
         let pic = Arc::clone(&pack_index_cache);
         let vm = Arc::clone(&volume_manifest);
-        let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
+        let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
         tokio::spawn(async move {
             let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
             compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
@@ -1034,7 +1034,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
     // Regardless of timing, the fork manifest should produce correct reads.
     // Create a cold reader using the fork manifest.
     let fork_dir = TempDir::new().unwrap();
-    let fork_cs = ContentStore::new(Arc::clone(&s3), "test");
+    let fork_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let fork_vm = Arc::new(parking_lot::RwLock::new(fork_manifest));
     let fork_cc = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let fork_config = glidefs::block::write_cache::WriteCacheConfig {
@@ -1107,7 +1107,7 @@ async fn test_snapshot_concurrent_with_flush_and_compaction() {
 
     // Spawn concurrent flush_to_s3 (triggers compact_if_needed) + snapshot
     let cache2 = Arc::clone(&cache);
-    let cs2 = ContentStore::new(Arc::clone(&s3), "test");
+    let cs2 = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic2 = Arc::clone(&pack_index_cache);
     let vm2 = Arc::clone(&volume_manifest);
 
@@ -1119,7 +1119,7 @@ async fn test_snapshot_concurrent_with_flush_and_compaction() {
 
     let snapshot_handle = {
         let cache3 = Arc::clone(&cache);
-        let cs3 = ContentStore::new(Arc::clone(&s3), "test");
+        let cs3 = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic3 = Arc::clone(&pack_index_cache);
         let vm3 = Arc::clone(&volume_manifest);
         tokio::spawn(async move {
@@ -2230,8 +2230,8 @@ async fn test_snapshot_gc_race() {
         .unwrap();
 
     // Start GC and delete the snapshot concurrently
-    let cs_delete = ContentStore::new(Arc::clone(&s3), "test");
-    let cs_gc = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_delete = ContentStore::new_for_test(Arc::clone(&s3), "test");
+    let cs_gc = ContentStore::new_for_test(Arc::clone(&s3), "test");
 
     let mut gc_state = new_gc_state_for_test();
 

@@ -2357,7 +2357,7 @@ mod tests {
             .unwrap();
         // A real fork persists its manifest at creation (a forked volume with
         // no manifest is refused as LineageLost); seed the one this fork has.
-        let cs = crate::block::content_store::ContentStore::new(
+        let cs = crate::block::content_store::ContentStore::new_for_test(
             Arc::clone(&shared),
             "test/exports/custompool",
         );
@@ -2423,7 +2423,7 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
 
-        let cs = crate::block::content_store::ContentStore::new(
+        let cs = crate::block::content_store::ContentStore::new_for_test(
             Arc::clone(&shared),
             "test/exports/vol1",
         );

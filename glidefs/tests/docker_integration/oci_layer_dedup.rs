@@ -268,7 +268,7 @@ async fn merged_stored_bytes(
     let ext4 = convert_oci_layers_to_ext4(&mut layers, Cursor::new(Vec::new()), &opts)
         .unwrap()
         .into_inner();
-    let cs = Arc::new(ContentStore::new(
+    let cs = Arc::new(ContentStore::new_for_test(
         Arc::clone(object_store),
         &format!("{db_path}/exports/{name}"),
     ));

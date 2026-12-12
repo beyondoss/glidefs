@@ -8,6 +8,8 @@ on and demands a failure). scripts/gates/mutants.tsv is the registry: `mutant<TA
          -        no Verus claim
   rust   kernels            `cargo test -p glidefs-kernels --features <mutant>` goes red
          glidefs:<filter>   `cargo test -p glidefs --features test-utils,<mutant> -- <filter>` goes red (filter names a test fn or module)
+         models:<test fn>   `cargo test -p glidefs-models --features <mutant> -- <test fn>` goes red (models/Cargo.toml forwards the mutant to the kernels)
+         a+b                a mutant with more than one red leg (glidefs:..+models:..): every leg must go red
          -                  no Rust test with teeth: tracked (ref), never a new row
 Checks: the registry is exactly the declared mutants; every kernels mutant is forwarded by glidefs/Cargo.toml; every mutant has a cfg site
 in the code (a mutant that changes nothing is vacuous) and every cfg'd feature is declared (a typo is silently off); a glidefs filter
@@ -27,6 +29,7 @@ def feats(text):
     for m in re.finditer(r"^(mut_\w+)\s*=\s*\[([^\]]*)\]", text, re.M): out[m.group(1)] = m.group(2)
     return out
 K, G = feats(rd("kernels/Cargo.toml")), feats(rd("glidefs/Cargo.toml"))
+MODELS_TOML = rd("models/Cargo.toml")
 declared = set(K) | set(G)
 rows = {}
 for l in rd(REG).split("\n"):
@@ -41,7 +44,7 @@ for m in sorted(set(rows) - declared): bad.append(f"STALE-ROW {m}: no such featu
 for m in sorted(K):
     if f"glidefs-kernels/{m}" not in G.get(m, ""): bad.append(f"NOT-FORWARDED {m}: glidefs/Cargo.toml must have `{m} = [\"glidefs-kernels/{m}\"]` (a glidefs test cannot turn it on)")
 # cfg sites: strip comments, find feature = "mut_x" / cfg!(feature = "mut_x")
-files = [f for f in subprocess.check_output(["git", "-C", tree, "ls-files", "*.rs"]).decode().split() if f.startswith(("kernels/", "glidefs/", "oci-registry/", "ext4/"))]
+files = [f for f in subprocess.check_output(["git", "-C", tree, "ls-files", "*.rs"]).decode().split() if f.startswith(("kernels/", "glidefs/", "models/", "oci-registry/", "ext4/"))]
 used = {}; srcs = {}
 for f in files:
     t = re.sub(r"//[^\n]*", "", rd(f)); srcs[f] = t
@@ -54,14 +57,20 @@ for f, t in srcs.items():
     for m in re.finditer(r"#\[(?:tokio::)?test[^\]]*\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+(\w+)", t): tests.add((f, m.group(1)))
 for m, r in sorted(rows.items()):
     rust = r[2]
-    if rust.startswith("glidefs:"):
-        flt = rust[8:]; last = flt.split("::")[-1]
-        if not flt or not any(n == last for _, n in tests): bad.append(f"NO-TEST {m}: filter `{flt}` names no test fn")
+    legs = rust.split("+")
+    for leg in legs:
+        if leg.startswith(("glidefs:", "models:")):
+            flt = leg.split(":", 1)[1]; last = flt.split("::")[-1]
+            if not flt or not any(n == last for _, n in tests): bad.append(f"NO-TEST {m}: filter `{flt}` names no test fn")
+            if leg.startswith("models:") and f"glidefs-kernels/{m}" not in MODELS_TOML: bad.append(f"NOT-FORWARDED {m}: models/Cargo.toml must have `{m} = [\"glidefs-kernels/{m}\"]` (a model test cannot turn it on)")
+        elif leg not in ("kernels", "-", "verus-only"): bad.append(f"BAD-ROW {m}: rust leg {leg!r}")
+    if len(legs) > 1 and any(l in ("kernels", "-", "verus-only") for l in legs): bad.append(f"BAD-ROW {m}: `+` joins glidefs:/models: legs only")
+    if rust.startswith(("glidefs:", "models:")) or "+" in rust:
+        pass
     elif rust == "verus-only":
         # A mutant of a spec fn: no executable decision differs, so no Rust test can see it. Verus is its red; the ref says why.
         if r[1] != "y": bad.append(f"BAD-ROW {m}: verus-only needs verus `y` (Verus must sweep it red)")
         if len(r[3]) < 20: bad.append(f"BAD-ROW {m}: verus-only needs a reason (>= 20 chars) in ref")
-    elif rust not in ("kernels", "-"): bad.append(f"BAD-ROW {m}: rust column {rust!r}")
     if (rust == "-" or r[1] == "claimed") and not re.match(r"^(GAPS:[A-D]\d+|[A-Za-z]+-\d+|#\d+)$", r[3]): bad.append(f"NO-TRACKER {m}: rust `-` or verus `claimed` needs a tracker row in ref")
 # CI holds no hand-written mutant list
 for wf in ("rust.yml",):

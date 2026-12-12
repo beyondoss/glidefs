@@ -168,10 +168,10 @@ pub proof fn lemma_a_conflict_ends_by_naming_a_free_base(snapshot: Seq<u8>)
 // claim is taken, like a name holding a base.
 //
 // * [`thm_a_scratch_publish_writes_only_over_its_own_claim`]: a scratch's bless writes only as `IfMatchClaim`, and only when the name holds its own claim.
-// * [`thm_a_reaped_claim_refuses_the_late_put`]: once the claim is gone (the name is free) a scratch's bless writes nothing.
+// * [`thm_a_reaped_scratch_cannot_write_the_name`]: after the reaper has run for a scratch, that scratch's bless writes nothing, whatever the slot held.
 // * [`thm_a_name_with_a_claim_is_taken`]: a claim is written only into a free name and resumed only by the token that wrote it.
 // * [`thm_the_reaper_never_deletes_a_base`]: the reaper deletes a claim of the token named, never a base and never another bless's claim.
-// Liveness partners: [`lemma_a_free_name_is_claimed`], [`lemma_a_refused_late_put_ends_by_a_rerun`], [`lemma_a_dead_blesss_claim_is_reaped`].
+// Liveness partners: [`lemma_a_free_name_is_claimed`], [`lemma_a_reaped_claim_frees_the_name_for_a_rerun`], [`lemma_a_dead_blesss_claim_is_reaped`].
 //
 // Mutation (`--features mut_bless_put_plain` must go red): the bless's publish is a plain PUT, not `If-Match` on its claim.
 
@@ -256,14 +256,6 @@ pub proof fn thm_a_scratch_publish_writes_only_over_its_own_claim(slot: Slot, to
 {
 }
 
-/// A scratch whose claim is gone writes nothing: a PUT already in flight carries `If-Match` (above), a new one is not started.
-pub proof fn thm_a_reaped_claim_refuses_the_late_put(token: u64)
-    ensures
-        bless_put_spec(Slot::Free, Some(token)) == Put::Refused,
-        !put_writes(bless_put_spec(Slot::Free, Some(token))),
-{
-}
-
 /// A bless with no scratch publishes as before (OCI-8): create-only into a free name, never over a claim or another base.
 pub proof fn thm_a_plain_bless_never_writes_over_a_claim_or_a_base(slot: Slot)
     ensures
@@ -330,14 +322,6 @@ pub proof fn lemma_a_free_name_is_claimed(token: u64)
 {
 }
 
-/// Liveness: a bless refused because its claim was reaped leaves the name free, so a rerun (a fresh token) claims it.
-pub proof fn lemma_a_refused_late_put_ends_by_a_rerun(token: u64, rerun: u64)
-    ensures
-        bless_put_spec(Slot::Free, Some(token)) == Put::Refused,
-        claim_spec(Slot::Free, rerun) == Claim::Create,
-{
-}
-
 /// What the collector does with the slot of a scratch whose markers it is about to reclaim (`token`: the scratch's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reap {
@@ -368,6 +352,29 @@ pub fn reap_verdict(slot: Slot, token: u64) -> (r: Reap)
 pub proof fn thm_the_reaper_never_deletes_a_base(slot: Slot, token: u64)
     ensures
         reap_spec(slot, token) == Reap::Delete ==> slot == Slot::Claimed(token),
+{
+}
+
+/// The slot once the collector has run its verdict (`reap_spec`) for `token`'s scratch: the claim is deleted, anything else stands.
+pub open spec fn after_reap(slot: Slot, token: u64) -> Slot {
+    match reap_spec(slot, token) {
+        Reap::Delete => Slot::Free,
+        Reap::Leave => slot,
+    }
+}
+
+/// The rule: whatever `bases/{name}` held, once the collector has reaped a scratch's slot that scratch's bless cannot write the name. The store
+/// refuses its `If-Match` PUT (the claim it names is gone), a late one included, and a new publish starts from the slot read and finds nothing of its own.
+pub proof fn thm_a_reaped_scratch_cannot_write_the_name(slot: Slot, token: u64)
+    ensures
+        !put_writes(bless_put_spec(after_reap(slot, token), Some(token))),
+{
+}
+
+/// Liveness: a dead bless's own claim, once reaped, leaves a name any fresh bless claims (no fairness needed): the refused bless ends by a rerun.
+pub proof fn lemma_a_reaped_claim_frees_the_name_for_a_rerun(token: u64, rerun: u64)
+    ensures
+        claim_spec(after_reap(Slot::Claimed(token), token), rerun) == Claim::Create,
 {
 }
 

@@ -611,8 +611,9 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
-    /// The store's conditional DELETE, which the pool's head register needs (`heads`). Tests get the stand-in; production passes S3's.
-    cond_delete: Option<Arc<dyn crate::metastore::CondDelete>>,
+    /// The store's conditional DELETE (S3's `If-Match` DELETE): the pool's head register (`heads`) and a base claim (`drop_base_claim`) need it. Every
+    /// constructor passes one: a store without it is refused where it is built, not at its first use.
+    cond_delete: Arc<dyn crate::metastore::CondDelete>,
     /// This head owes the copy epoch a bump (`gc_hop::unfenced_after_cut`, `unfenced_on_open`): a root it landed may not be covered. Its next
     /// manifest publish moves the epoch first, and publishes nothing if it cannot, so the head cannot drop a pack that root names.
     unfenced: Arc<std::sync::atomic::AtomicBool>,
@@ -670,10 +671,18 @@ pub fn is_manifest_sidecar(relative: &str) -> bool {
     glidefs_kernels::manifest_names::manifest_sidecar(relative.as_bytes())
 }
 
+/// The stand-in conditional DELETE over `object_store` that tests pass to [`ContentStore::new`].
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_cond_delete(object_store: &Arc<dyn ObjectStore>) -> Arc<dyn crate::metastore::CondDelete> {
+    Arc::new(crate::metastore::StoreCondDelete(Arc::clone(object_store)))
+}
+
 impl ContentStore {
-    pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str) -> Self {
+    /// A store over `object_store` at `base_path`. `cond_delete` is the store's own conditional DELETE (`parse_object_store::s3_conditional_delete`):
+    /// the daemon, the collector and every CLI pass S3's, a test passes [`test_cond_delete`]. There is one constructor and no default.
+    pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str, cond_delete: Arc<dyn crate::metastore::CondDelete>) -> Self {
         Self {
-            object_store: Arc::clone(&object_store),
+            object_store,
             base_path: base_path.trim_end_matches('/').to_string(),
             circuit_breaker: None,
             upload_semaphore: None,
@@ -681,24 +690,22 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            #[cfg(any(test, feature = "test-utils"))]
-            cond_delete: Some(Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&object_store)))),
-            #[cfg(not(any(test, feature = "test-utils")))]
-            cond_delete: None,
+            cond_delete,
             unfenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scratch_claims: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
-    /// The conditional DELETE this pool's heads use (`ExportRouter::with_cond_delete`).
-    pub fn with_cond_delete(mut self, cd: Option<Arc<dyn crate::metastore::CondDelete>>) -> Self {
-        self.cond_delete = cd.or(self.cond_delete);
-        self
+    /// [`ContentStore::new`] with the test stand-in conditional DELETE (HEAD, compare, DELETE: not atomic, which is why only tests build it).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_for_test(object_store: Arc<dyn ObjectStore>, base_path: &str) -> Self {
+        let cd = test_cond_delete(&object_store);
+        Self::new(object_store, base_path, cd)
     }
 
     /// The head register of this pool: `h/{h}/{vol}` under the pool prefix (DESIGN-v5.1 s1). A store with no conditional DELETE has none.
     pub fn heads(&self) -> Result<crate::head::HeadRegister, ContentStoreError> {
-        let cd = self.cond_delete.clone().ok_or_else(|| ContentStoreError::PurgeIncomplete("no conditional DELETE: the head register needs S3's"))?;
+        let cd = Arc::clone(&self.cond_delete);
         let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
         Ok(crate::head::HeadRegister::new(Arc::new(meta)))
     }
@@ -1044,7 +1051,7 @@ impl ContentStore {
     /// base landed, or another bless took the name) is read again; rounds are bounded (`ManifestRaced`).
     pub async fn drop_base_claim(&self, name: &str, token: u64) -> Result<(), ContentStoreError> {
         use glidefs_kernels::promote_base::{Reap, reap_verdict};
-        let cd = self.cond_delete.clone().ok_or_else(|| ContentStoreError::PurgeIncomplete("no conditional DELETE: a base claim is deleted `If-Match`"))?;
+        let cd = Arc::clone(&self.cond_delete);
         let mut tries = 0u32;
         loop {
             let existing = self.get_bless_slot(name).await?;
@@ -2946,7 +2953,7 @@ mod tests {
 
     fn test_store(base_path: &str) -> ContentStore {
         let object_store = Arc::new(InMemory::new());
-        ContentStore::new(object_store, base_path)
+        ContentStore::new_for_test(object_store, base_path)
     }
 
     /// An in-memory store that refuses every conditional PUT (a writer that is always raced) and/or every DELETE, counting both.
@@ -3011,7 +3018,7 @@ mod tests {
     async fn a_publish_that_is_always_raced_gives_up_after_its_bound() {
         use std::sync::atomic::Ordering;
         let store = faulty(true, false);
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         let mut held = VolumeManifest::new(1024 * 1024, 4096);
         held.generation = 4;
         held.lease_revision = 9;
@@ -3055,7 +3062,7 @@ mod tests {
         }
         // A healthy store: the named pack's marker goes, the other's stays pending and in the store.
         let store = faulty(false, false);
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         pack(&cs, 0xa1).await;
         pack(&cs, 0xa2).await;
         assert_eq!(markers(&store), 2);
@@ -3066,7 +3073,7 @@ mod tests {
         assert_eq!(cs.pending_markers.lock()[0].2, 0xa2);
         // A store that refuses deletes: nothing is confirmed, so the named marker comes back too.
         let store = faulty(false, true);
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         pack(&cs, 0xb1).await;
         let ticket = cs.begin_publish();
         cs.end_publish(ticket, &[(0, PackRef::Chunk(0xb1))]).await;
@@ -3188,25 +3195,25 @@ mod tests {
         };
         // Always conflicting: the key stays absent; the upload fails after exactly the bound's PUTs.
         let always = mk(u32::MAX, false);
-        let cs = ContentStore::new(Arc::clone(&always) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&always) as Arc<dyn ObjectStore>, "db");
         let r = cs.upload_pack(&blocks, 4096, &path).await;
         assert!(r.is_err(), "an absent pack was reported stored");
         assert!(always.inner.head(&path).await.is_err(), "nothing landed");
         assert_eq!(always.puts.load(SeqCst), glidefs_kernels::attempts::bound(Site::PackCreate), "creates before it gave up");
         // One conflict, then the create lands: success, and the pack is in the store.
         let once = mk(1, false);
-        let cs = ContentStore::new(Arc::clone(&once) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&once) as Arc<dyn ObjectStore>, "db");
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         assert!(once.inner.head(&path).await.is_ok(), "the pack landed");
         assert_eq!(once.puts.load(SeqCst), 2);
         // The HEAD cannot answer: no proof, an error.
         let blind = mk(u32::MAX, true);
-        let cs = ContentStore::new(Arc::clone(&blind) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&blind) as Arc<dyn ObjectStore>, "db");
         assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err());
         assert_eq!(blind.puts.load(SeqCst), 1, "an unverified conflict is not retried");
         // A pack already there at its size is a dedup hit (a re-upload of the same bytes).
         let dup = mk(0, false);
-        let cs = ContentStore::new(Arc::clone(&dup) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&dup) as Arc<dyn ObjectStore>, "db");
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         // ...and one of another size is a conflict, not a hit.
@@ -3239,7 +3246,7 @@ mod tests {
             let ledger = Arc::new(Ledger::default());
             *ledger.fail_part.lock() = fail_part;
             ledger.fail_complete.store(fail_complete, SeqCst);
-            let store = ContentStore::new(Arc::new(LedgerStore { inner: InMemory::new(), ledger: Arc::clone(&ledger) }), "db");
+            let store = ContentStore::new_for_test(Arc::new(LedgerStore { inner: InMemory::new(), ledger: Arc::clone(&ledger) }), "db");
             let r = store.upload_pack(&blocks, 131072, &path).await;
             assert_eq!(r.is_err(), fail_part.is_some() || fail_complete, "part {fail_part:?}, complete failing {fail_complete}");
             for _ in 0..200 {
@@ -3258,7 +3265,7 @@ mod tests {
     async fn a_purge_leaves_every_pack_in_the_store() {
         use futures::TryStreamExt;
         let object_store = Arc::new(InMemory::new());
-        let store = ContentStore::new(Arc::clone(&object_store) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&object_store) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.put_chunk_pack(3, 0xab, vec![1, 2, 3]).await.unwrap();
         store.seed_manifest("vol", b"m".to_vec()).await.unwrap();
         store.put_snapshot("vol", 7, b"s".to_vec()).await.unwrap();
@@ -3397,7 +3404,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Force the circuit breaker open by recording a failure
         cb.record_failure();
@@ -3425,7 +3432,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Successful operation should record success
         store.seed_manifest("test", vec![1, 2, 3]).await.unwrap();
@@ -3447,7 +3454,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Getting a missing manifest returns Ok(None), not an error
         let result = store.get_manifest("nonexistent").await.unwrap();
@@ -3469,7 +3476,7 @@ mod tests {
     async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
         use glidefs_kernels::copy_verdict::{Verdict, Why};
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store), "test/exports/p");
         let vm = VolumeManifest::new(1024 * 1024, 4096);
         cs.put_manifest("src", vm.serialize().unwrap(), None).await.unwrap();
         cs.put_snapshot("src", 1, vm.serialize().unwrap()).await.unwrap();
@@ -3836,7 +3843,7 @@ mod tests {
     #[tokio::test]
     async fn a_create_only_put_that_landed_and_errored_is_owned() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         let ours = manifest_at(1, 0);
         let seen = store.publish_manifest("vol", ours.clone(), &ManifestSeen::Absent, 0).await.expect("the landed PUT is adopted, not reported failed");
@@ -3849,7 +3856,7 @@ mod tests {
     #[tokio::test]
     async fn a_conditional_put_that_landed_and_errored_is_owned() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         arm(&raw.effect_then_err);
         let next = manifest_at(2, 0);
@@ -3862,7 +3869,7 @@ mod tests {
     #[tokio::test]
     async fn a_put_that_errored_before_it_landed_stays_an_error() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let theirs = manifest_at(1, 7);
         let seen = store.publish_manifest("vol", theirs.clone(), &ManifestSeen::Absent, 0).await.unwrap();
         arm(&raw.err_before);
@@ -3879,7 +3886,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_store_after_a_503_surfaces_the_error() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         raw.reads_down.store(true, std::sync::atomic::Ordering::SeqCst);
         let err = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
@@ -3894,7 +3901,7 @@ mod tests {
     #[tokio::test]
     async fn a_marker_put_that_landed_and_errored_is_taken_back() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         let owner = PublishOwner::new("vol", 1, 1);
         store.stream_chunk_pack(0, 0xabc, vec![], 4096, &owner).await.err().expect("503");
@@ -3906,7 +3913,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_put_that_landed_and_errored_is_taken_back() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         store.claim_pack(0, 0xabc, 7).await.unwrap_err();
         assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "no claim outlives the failed claim");
@@ -3934,7 +3941,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_that_landed_under_a_retried_put_is_held() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.landed_then_resent);
         store.claim_pack(0, 0xabc, 7).await.expect("the claim landed: it is ours");
         assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1);
@@ -3956,7 +3963,7 @@ mod tests {
     #[tokio::test]
     async fn a_head_opened_new_owes_no_bump_and_one_opened_existing_does() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         store.opened_on_head(false);
         assert!(!store.is_unfenced(), "a new head owes a bump");
         store.opened_on_head(true);
@@ -3968,7 +3975,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_take_back_is_owed_counted_and_removed_on_retry() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let before = take_backs_failed();
         arm(&raw.effect_then_err);
         raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3995,7 +4002,7 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_put_that_landed_and_errored_is_an_idempotent_retry() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         store.put_snapshot("vol", 7, b"cut".to_vec()).await.err().expect("503");
         let acked = store.put_snapshot("vol", 7, b"cut".to_vec()).await.expect("the retry of a landed cut acks");
@@ -4036,7 +4043,7 @@ mod tests {
     #[tokio::test]
     async fn a_delete_that_took_effect_and_errored_is_done_on_the_retry() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.seed_manifest("vol", manifest_at(1, 0)).await.unwrap();
         arm(&raw.effect_then_err);
         store.delete_manifest("db", "vol").await.unwrap_err();
@@ -4144,13 +4151,13 @@ mod tests {
         use crate::failloud::{Leak, count};
         use glidefs_kernels::promote_base::Promote;
         let token = (crate::block::lease::now_ms() << 16) | 1;
-        let slow = ContentStore::new(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET * 2 }), "db");
+        let slow = ContentStore::new_for_test(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET * 2 }), "db");
         slow.claim_base("bases/x", token).await.unwrap();
         let before = count(Leak::BlessExpired);
         let r = slow.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await;
         assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
         assert_eq!(count(Leak::BlessExpired), before + 1, "the abandoned publish is counted");
-        let fast = ContentStore::new(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET / 2 }), "db");
+        let fast = ContentStore::new_for_test(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET / 2 }), "db");
         fast.claim_base("bases/x", token).await.unwrap();
         assert_eq!(fast.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await.unwrap().0, Promote::Publish);
     }
@@ -4208,7 +4215,7 @@ mod tests {
         use crate::failloud::{Leak, count};
         let token = (crate::block::lease::now_ms() << 16) | 1;
         let inner = Arc::new(ReapOnPut { inner: InMemory::new(), armed: parking_lot::Mutex::new(None) });
-        let store = ContentStore::new(Arc::clone(&inner) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&inner) as Arc<dyn ObjectStore>, "db");
         store.claim_base("bases/x", token).await.unwrap();
         *inner.armed.lock() = Some(ObjectPath::from("db/manifests/bases/x"));
         let before = count(Leak::BlessExpired);
@@ -4276,9 +4283,16 @@ mod tests {
         store.end_scratch("db", "bless-oci-x").await.unwrap();
         assert!(store.get_bless_slot("bases/x").await.unwrap().is_none(), "the claim outlived the scratch");
         store.end_scratch("db", "bless-oci-x").await.unwrap();
-        // A store with no conditional DELETE cannot drop it: the end fails, loudly, with the marker still held.
+        // A store whose conditional DELETE fails cannot drop it: the end fails, loudly, with the marker still held.
+        struct Down;
+        #[async_trait::async_trait]
+        impl crate::metastore::CondDelete for Down {
+            async fn delete_if_match(&self, _: &ObjectPath, _: &str) -> Result<bool, String> {
+                Err("store down".into())
+            }
+        }
         let mut stuck = test_store("db/exports/p");
-        stuck.cond_delete = None;
+        stuck.cond_delete = Arc::new(Down);
         stuck.claim_base("bases/z", token).await.unwrap();
         stuck.pending_markers.lock().push((ObjectPath::from("db/exports/p/chunks/0/m.mk"), 0, 1));
         assert!(stuck.end_scratch("db", "bless-oci-z").await.is_err());
@@ -4349,7 +4363,7 @@ mod tests {
         use crate::block::block_map::{blake3_128, lz4_compress};
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new(".mk"));
-        let store = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
         let data = vec![7u8; 4096];
         let blocks = vec![(blake3_128(&data), 0u32, bytes::Bytes::from(lz4_compress(&data)))];
         let (pack, _) = store.stream_chunk_pack(3, 0xab, blocks, 4096, &PublishOwner::new("t", 0, 0)).await.unwrap();
@@ -4432,7 +4446,7 @@ mod tests {
     async fn a_marker_whose_delete_failed_is_deleted_by_the_next_publish() {
         use futures::TryStreamExt;
         let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into() });
-        let store = ContentStore::new(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         let chunk_size: u32 = 128 * 1024;
         let data = vec![7u8; chunk_size as usize];
         let blocks = vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))];
@@ -4612,7 +4626,7 @@ mod tests {
 
     fn collector_store(deletes: u32) -> (Arc<CollectorBetweenPutAndList>, ContentStore) {
         let fault = Arc::new(CollectorBetweenPutAndList { inner: InMemory::new(), deletes: deletes.into(), claim: parking_lot::Mutex::new(None) });
-        let store = ContentStore::new(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         (fault, store)
     }
 

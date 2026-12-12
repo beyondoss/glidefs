@@ -198,7 +198,7 @@ async fn test_pressure_flush_syncs_manifest() {
 
     // Verify manifest exists in S3 with chunk references.
     // Router's ContentStore base path is "{db_path}/exports/{export_name}".
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     let (manifest_data, _etag) = cs
         .get_manifest("vm1")
         .await
@@ -258,7 +258,7 @@ async fn test_pressure_flush_concurrent_with_drain() {
     // Verify data integrity: cold reader can read all blocks.
     // Router's ContentStore base path is "{db_path}/exports/{export_name}".
     let reader_dir = TempDir::new().unwrap();
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     let (manifest_data, _etag) = cs
         .get_manifest("vm1")
         .await
@@ -429,7 +429,7 @@ async fn test_drain_all_returns_errors_on_s3_failure() {
 
     // Verify data integrity from a cold reader for both exports
     for name in &["vm1", "vm2"] {
-        let cs = ContentStore::new(Arc::clone(&s3) as _, &format!("test/exports/{name}"));
+        let cs = ContentStore::new_for_test(Arc::clone(&s3) as _, &format!("test/exports/{name}"));
         let (manifest_data, _etag) = cs
             .get_manifest(name)
             .await
@@ -715,7 +715,7 @@ async fn test_save_export_failure_makes_export_undiscoverable() {
     );
 
     // But the manifest and packs ARE in S3 — the data exists, just no pointer.
-    let cs = ContentStore::new(Arc::clone(&s3) as _, "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as _, "test/exports/vm1");
     let manifest = cs.get_manifest("vm1").await.expect("should succeed");
     assert!(
         manifest.is_some(),
@@ -809,7 +809,7 @@ async fn test_failed_drain_preserves_data_for_retry() {
 
     // Verify data integrity from cold reader
     let reader_dir = TempDir::new().unwrap();
-    let cs = ContentStore::new(Arc::clone(&s3) as _, "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as _, "test/exports/vm1");
     let (manifest_data, _etag) = cs
         .get_manifest("vm1")
         .await
@@ -895,7 +895,7 @@ async fn test_sub_block_write_to_syncing_block_preserves_data() {
     // Spawn flush_to_s3 concurrently. This will rotate (DIRTY→SYNCING),
     // upload the pack, and eventually transition SYNCING→NOT_PRESENT.
     let cache_clone = Arc::clone(&cache);
-    let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_clone = Arc::clone(&pack_index_cache);
     let vm_clone = Arc::clone(&volume_manifest);
     let flush_handle = tokio::spawn(async move {

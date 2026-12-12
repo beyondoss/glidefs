@@ -199,7 +199,13 @@ pub async fn run_bless(
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     info!(image = %image_path.display(), name = %name, "starting bless");
 
@@ -301,7 +307,13 @@ pub async fn run_bless_oci(
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Resolve OCI image to get layer sizes for device size estimation ---
     let registry_client = RegistryClient::new();
@@ -578,7 +590,13 @@ pub async fn run_bless_oci_erofs(
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
     let db_path = path_from_url.to_string();
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Resolve image + estimate device size (same headroom as ext4 path) ---
     let registry_client = RegistryClient::new();
@@ -828,6 +846,12 @@ pub async fn run_bless_oci_layered(
         Some(settings.storage.request_timeout()),
     )?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
     let db_path = path_from_url.to_string();
 
     // --- Resolve image ---
@@ -857,7 +881,7 @@ pub async fn run_bless_oci_layered(
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
                 .await
                 .with_context(|| format!("pull layer {}", layer.digest))?;
-        let stored = ensure_layer_stored(&object_store, &db_path, &layer.digest, decompressed)
+        let stored = ensure_layer_stored(&object_store, &db_path, &layer.digest, decompressed, Arc::clone(&cond_delete))
             .await
             .with_context(|| format!("store layer {}", layer.digest))?;
         if stored.already_present {
@@ -933,7 +957,7 @@ mod tests {
         image_data: &[u8],
     ) -> Result<crate::oci::ext4_store::StoreStats> {
         let device_size = image_data.len() as u64;
-        let content_store = Arc::new(ContentStore::new(
+        let content_store = Arc::new(ContentStore::new_for_test(
             content_store.object_store().clone(),
             content_store.base_path(),
         ));
@@ -949,7 +973,7 @@ mod tests {
 
     fn test_store() -> (Arc<InMemory>, ContentStore) {
         let store = Arc::new(InMemory::new());
-        let cs = ContentStore::new(store.clone(), "test");
+        let cs = ContentStore::new_for_test(store.clone(), "test");
         (store, cs)
     }
 
@@ -995,7 +1019,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         let store = Arc::new(InMemory::new());
-        let cs = Arc::new(ContentStore::new(store.clone(), "test"));
+        let cs = Arc::new(ContentStore::new_for_test(store.clone(), "test"));
         let device_size = 16 * 1024 * 1024u64;
         let temp = tempfile::TempDir::new().unwrap();
 
@@ -1358,7 +1382,7 @@ mod tests {
     async fn a_scratch_manifest_that_cannot_be_removed_fails_a_successful_bless() {
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new("bless-oci-"));
-        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
         cs.put_manifest("bless-oci-x", b"scratch".to_vec(), None).await.unwrap();
         let before = count(Leak::ScratchManifest);
         let r = drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(())).await;
@@ -1376,7 +1400,7 @@ mod tests {
     async fn a_sidecar_that_does_not_land_fails_the_bless() {
         use crate::failloud::{Leak, count};
         let store = Arc::new(PutFailing { inner: InMemory::new() });
-        let cs = ContentStore::new(store as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let cs = ContentStore::new_for_test(store as Arc<dyn ObjectStore>, "db/exports/pfx");
         let before = count(Leak::Sidecar);
         let r = record_profile_sidecars(&cs, "base", Some("fp"), "ext4", 0, &[], &[], "/", &[], None).await;
         assert!(r.is_err(), "the runspec could not be written");

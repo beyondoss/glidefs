@@ -76,13 +76,14 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         Some(settings.storage.request_timeout()),
     )?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
-    // S3's conditional DELETE (the sweeps rely on it); other providers have none.
+    // S3's conditional DELETE: the head register, the bless claims and the sweeps all rely on it. A store without one is refused here, at startup.
     let cond_delete = crate::parse_object_store::s3_conditional_delete(
         &url.parse()?,
         settings.cloud_provider_env_vars().into_iter(),
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
-    )?;
+    )?
+    .ok_or_else(|| anyhow::anyhow!("this store has no conditional DELETE: the server needs S3's `If-Match` DELETE"))?;
 
     let db_path = path_from_url.to_string();
 
@@ -98,9 +99,9 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     // yet (see `wait_for_if_match_support`).
     crate::storage_compatibility::wait_for_if_match_support(
         &object_store,
-        cond_delete.as_ref().map(|c| c as &dyn crate::metastore::CondDelete),
+        Some(&cond_delete as &dyn crate::metastore::CondDelete),
         // S3 Std packs are multipart objects: the completion must be create-only (DESIGN-v5.1 s3.4, C1-mp), or the daemon does not start.
-        cond_delete.as_ref().map(|c| c as &dyn crate::metastore::CreateOnlyMultipart),
+        Some(&cond_delete as &dyn crate::metastore::CreateOnlyMultipart),
         &db_path,
         std::time::Duration::from_secs(1),
         std::time::Duration::from_secs(30),
@@ -192,7 +193,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         })
         .await
         .context("Failed to initialize export router")?
-        .with_cond_delete(cond_delete.clone().map(|c| Arc::new(c) as Arc<dyn crate::metastore::CondDelete>)),
+        .with_cond_delete(Some(Arc::new(cond_delete.clone()))),
     );
 
     let nbd_connection_limiter = Arc::new(Semaphore::new(nbd_config.max_connections()));

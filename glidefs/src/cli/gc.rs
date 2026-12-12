@@ -354,16 +354,21 @@ pub async fn run_gc(
     )?;
     let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
         std::sync::Arc::from(object_store);
-    let index_delete = crate::parse_object_store::s3_conditional_delete(
+    // The collector deletes `If-Match` (dead blesses' claims, index entries): a store with no such DELETE is refused here, before any pass.
+    let s3_delete = crate::parse_object_store::s3_conditional_delete(
         &url.parse()?,
         settings.cloud_provider_env_vars().into_iter(),
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
-    )?;
+    )?
+    .ok_or_else(|| anyhow::anyhow!("this store has no conditional DELETE: the collector needs S3's `If-Match` DELETE"))?;
+    let s3_delete = Arc::new(s3_delete);
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = s3_delete.clone();
+    let index_delete = Some(&*s3_delete);
     let db_path = path_from_url.to_string();
 
     if let Some(base) = abandon_bless {
-        let removed = abandon_bless_markers(&object_store, &db_path, &base).await?;
+        let removed = abandon_bless_markers(&object_store, &db_path, &base, &cond_delete).await?;
         println!("Abandoned {removed} pending-publish markers of base '{base}'");
         return Ok(());
     }
@@ -378,7 +383,8 @@ pub async fn run_gc(
         grace_period,
         max_deletes,
         dry_run,
-        index_delete.as_ref(),
+        index_delete,
+        &cond_delete,
     )
     .await?;
 
@@ -455,6 +461,7 @@ async fn gc_orchestrate(
     max_deletes: usize,
     dry_run: bool,
     index_delete: Option<&crate::parse_object_store::S3Delete>,
+    cond_delete: &Arc<dyn crate::metastore::CondDelete>,
 ) -> Result<GcStats> {
     let prefixes = discover_s3_prefixes(&**object_store, db_path).await?;
     info!(count = prefixes.len(), "discovered S3 prefixes");
@@ -467,8 +474,9 @@ async fn gc_orchestrate(
             let store = Arc::clone(object_store);
             let budget = Arc::clone(&budget);
             let state_ref = &*state;
+            let cond_delete = Arc::clone(cond_delete);
             async move {
-                let content_store = ContentStore::new(store, prefix);
+                let content_store = ContentStore::new(store, prefix, cond_delete);
                 reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run).await
             }
         })
@@ -491,7 +499,7 @@ async fn gc_orchestrate(
     stats.merge(layer_stats);
 
     // Sweep the snapshot index entries whose manifest is gone (see `reconcile_snapshot_index`).
-    stats.merge(reconcile_snapshot_index(object_store, db_path, grace_period, &budget, dry_run, index_delete).await?);
+    stats.merge(reconcile_snapshot_index(object_store, db_path, grace_period, &budget, dry_run, index_delete, cond_delete).await?);
 
     Ok(stats)
 }
@@ -515,6 +523,7 @@ async fn reconcile_snapshot_index(
     budget: &AtomicUsize,
     dry_run: bool,
     index_delete: Option<&crate::parse_object_store::S3Delete>,
+    cond_delete: &Arc<dyn crate::metastore::CondDelete>,
 ) -> Result<GcStats> {
     use glidefs_kernels::purge_index::{ManifestState, sweep_orphan};
     let root = ObjectPath::from(format!("{db_path}/index/snapshots"));
@@ -525,10 +534,11 @@ async fn reconcile_snapshot_index(
         .list(Some(&root))
         .map(|listed| {
             let store = Arc::clone(object_store);
+            let cond_delete = Arc::clone(cond_delete);
             async move {
                 let meta = listed.map_err(|e| anyhow::anyhow!("failed to list the snapshot index: {e}"))?;
                 let aged = now.signed_duration_since(meta.last_modified) >= grace;
-                let (state, read_etag) = snapshot_manifest_state(&store, db_path, &meta.location).await;
+                let (state, read_etag) = snapshot_manifest_state(&store, cond_delete, db_path, &meta.location).await;
                 Ok::<_, anyhow::Error>((meta.location, state, aged, read_etag))
             }
         })
@@ -624,6 +634,7 @@ async fn head_then_delete(
 /// entry its key names, and the manifest's HEAD answered. With it, the version (ETag) of the entry that was read.
 async fn snapshot_manifest_state(
     object_store: &Arc<dyn object_store::ObjectStore>,
+    cond_delete: Arc<dyn crate::metastore::CondDelete>,
     db_path: &str,
     entry_path: &ObjectPath,
 ) -> (glidefs_kernels::purge_index::ManifestState, Option<String>) {
@@ -657,7 +668,7 @@ async fn snapshot_manifest_state(
         error!(key = %entry_path, "a snapshot index entry does not name its own key; it is left");
         return (ManifestState::Unknown, etag);
     }
-    let cs = ContentStore::new(Arc::clone(object_store), &format!("{db_path}/exports/{}", entry.pool));
+    let cs = ContentStore::new(Arc::clone(object_store), &format!("{db_path}/exports/{}", entry.pool), cond_delete);
     match cs.head_snapshot_etag(&entry.volume, entry.sequence).await {
         Ok(StoreHead::Absent) => (ManifestState::Absent, etag),
         Ok(_) => (ManifestState::Present, etag),
@@ -1008,7 +1019,7 @@ async fn list_all_packs(
 /// the base is running (a live one could still publish, which is what a marker guards); this is the same removal a newer bless's publish
 /// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
 /// rescans and deletes only what nothing names.
-pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str) -> Result<usize> {
+pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>) -> Result<usize> {
     // The base's own markers and those of its bless scratch caches (`bless-oci-{base}`, `bless-erofs-{base}`): a scratch cache has no
     // definition, so a crashed bless's scratch markers stand until this removes them (`marker_reclaimable`: no manifest is "not published yet").
     let owners = [format!("bases/{base}"), format!("bless-oci-{base}"), format!("bless-erofs-{base}")];
@@ -1048,18 +1059,16 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
         }
         let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
         let mut stream = store.list(Some(&chunks));
-        // The claim of the base's bless (`bases/{base}` holding `base_trailer::claim_bytes`) goes FIRST, before any marker: a late base PUT must be
-        // refused before the packs can go. An object there that is not a claim (a published base) stays.
+        // The claim of the base's bless goes FIRST, before any marker: a late base PUT must be refused before the packs can go. It goes by the same
+        // `If-Match` delete the bless's own end and the collector use (`drop_base_claim`), at the version read here: a base that landed since, or
+        // another bless's claim, is not the claim read, and is left. An object there that is not a claim (a published base) stays.
         let mut keys = Vec::new();
-        let claim = ObjectPath::from(format!("{prefix}/manifests/bases/{base}"));
-        match store.get(&claim).await {
-            Ok(r) => {
-                if crate::block::base_trailer::claim_token(&r.bytes().await?).is_some() {
-                    keys.push(claim);
-                }
-            }
-            Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
+        let cs = ContentStore::new(Arc::clone(store), &prefix, Arc::clone(cond_delete));
+        if let Some((bytes, _)) = cs.get_bless_slot(&format!("bases/{base}")).await?
+            && let Some(token) = crate::block::base_trailer::claim_token(&bytes)
+        {
+            cs.drop_base_claim(&format!("bases/{base}"), token).await?;
+            removed += 1;
         }
         while let Some(meta) = stream.next().await {
             let key = meta?.location;
@@ -2515,7 +2524,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_reconciliation_deletes_orphaned_packs() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         // Create 3 packs: pack_a (live), pack_b (dead), pack_c (dead)
         let pack_a: PackId = 0xAAAAAAAAAAAAAAAA;
@@ -2585,7 +2594,7 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_child_disk_keeps_its_packs_after_the_snapshot_disk_is_deleted() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/pool");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/pool");
         let chunk_idx = 0u32;
         let (shared, parent_only): (PackId, PackId) = (0x1111_1111_1111_1111, 0x2222_2222_2222_2222);
         for pack in [shared, parent_only] {
@@ -2617,7 +2626,7 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_clone_keeps_its_packs_after_the_source_and_its_snapshots_are_deleted() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/pool");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/pool");
         let chunk_idx = 0u32;
         let (captured, later, other_snapshot, nobody): (PackId, PackId, PackId, PackId) =
             (0x1111_1111_1111_1111, 0x2222_2222_2222_2222, 0x3333_3333_3333_3333, 0x4444_4444_4444_4444);
@@ -2655,7 +2664,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_dry_run_doesnt_delete() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         let dead_pack: PackId = 0xDEADDEADDEADDEAD;
         let chunk_idx = 0u32;
@@ -2704,8 +2713,8 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
 
         // Create objects under two different exports
-        let cs1 = ContentStore::new(Arc::clone(&s3), "db/exports/vm1");
-        let cs2 = ContentStore::new(Arc::clone(&s3), "db/exports/vm2");
+        let cs1 = ContentStore::new_for_test(Arc::clone(&s3), "db/exports/vm1");
+        let cs2 = ContentStore::new_for_test(Arc::clone(&s3), "db/exports/vm2");
 
         cs1.put_manifest("vm1", b"test".to_vec(), None).await.unwrap();
         cs2.put_manifest("vm2", b"test".to_vec(), None).await.unwrap();
@@ -2732,7 +2741,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_grace_period_blocks_new_dead() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         let dead_pack: PackId = 0xDEAD000000000001;
         let chunk_idx = 0u32;
@@ -2806,10 +2815,10 @@ mod tests {
         let keep = format!("sha256:{}", "aa".repeat(32));
         let orphan = format!("sha256:{}", "bb".repeat(32));
 
-        ensure_layer_stored(&s3, db, &keep, std::io::Cursor::new(tiny_tar(1)))
+        ensure_layer_stored(&s3, db, &keep, std::io::Cursor::new(tiny_tar(1)), crate::block::content_store::test_cond_delete(&s3))
             .await
             .unwrap();
-        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(tiny_tar(2)))
+        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(tiny_tar(2)), crate::block::content_store::test_cond_delete(&s3))
             .await
             .unwrap();
 
@@ -2856,7 +2865,7 @@ mod tests {
     async fn test_gc_reclaims_unnamed_oci_blobs_and_keeps_named_ones() {
         use crate::oci::blob_pool::{blob_claim_key, blob_key, hold_blob, hold_blob_for_publish, release_blobs, Hold};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/pfx");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/pfx");
         let oci = "test/exports/pfx/oci";
         let put = |key: String, body: Vec<u8>| {
             let s3 = Arc::clone(&s3);
@@ -2922,7 +2931,7 @@ mod tests {
         // A publish that crashed leaves its marker; the operator's abandon removes it and the blob is collectable again.
         s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
         hold_blob(&s3, oci, "layer", "crashed", 1).await.unwrap();
-        assert_eq!(abandon_bless_markers(&s3, "test", "crashed").await.unwrap(), 1);
+        assert_eq!(abandon_bless_markers(&s3, "test", "crashed", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), 1);
         assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().is_empty());
     }
 
@@ -2945,7 +2954,7 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let db = "test";
         let digest = format!("sha256:{}", "cc".repeat(32));
-        ensure_layer_stored(&s3, db, &digest, std::io::Cursor::new(tiny_tar()))
+        ensure_layer_stored(&s3, db, &digest, std::io::Cursor::new(tiny_tar()), crate::block::content_store::test_cond_delete(&s3))
             .await
             .unwrap();
 
@@ -2987,7 +2996,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_zero_grace_period_deletes_immediately() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         let dead_pack: PackId = 0xDEAD000000000002;
         let chunk_idx = 0u32;
@@ -3025,7 +3034,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_revives_packs_that_become_live() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         let pack_id: PackId = 0xAAAA000000000001;
         let chunk_idx = 0u32;
@@ -3083,7 +3092,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_multi_chunk_packs() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         // Packs in different chunks.
         let pack_0a: PackId = 0x0A0A0A0A0A0A0A0A;
@@ -3135,7 +3144,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_snapshot_packs_are_live() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         let pack_main: PackId = 0x1111111111111111;
         let pack_snap: PackId = 0x2222222222222222;
@@ -3186,7 +3195,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_max_deletes_cap() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         let chunk_idx = 0u32;
 
@@ -3230,7 +3239,7 @@ mod tests {
     #[tokio::test]
     async fn test_list_all_packs_parsing() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         // Upload packs in different chunks.
         content_store
@@ -3430,7 +3439,7 @@ mod tests {
         h.set_entry_type(tar::EntryType::Regular);
         h.set_cksum();
         b.append(&h, &b"abcd"[..]).unwrap();
-        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(b.into_inner().unwrap())).await.unwrap();
+        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(b.into_inner().unwrap()), crate::block::content_store::test_cond_delete(&s3)).await.unwrap();
         put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "sha256:c".into(), layers: vec![], layer_sizes: vec![] })
             .await
             .unwrap();
@@ -3462,7 +3471,7 @@ mod tests {
         s3.put(&orphan_path, serde_json::to_vec(&entry("orphan", 5)).unwrap().into()).await.unwrap();
         s3.put(&crate::block::registry::snapshot_index_path(db, "junk@1"), b"not json".to_vec().into()).await.unwrap();
         faulty.fail_delete.lock().unwrap().push("index/snapshots/orphan".into());
-        let stats = reconcile_snapshot_index(&s3, db, Duration::ZERO, &AtomicUsize::new(100), false, None).await.unwrap();
+        let stats = reconcile_snapshot_index(&s3, db, Duration::ZERO, &AtomicUsize::new(100), false, None, &crate::block::content_store::test_cond_delete(&s3)).await.unwrap();
         assert_eq!(stats.index_unreadable, 1, "the entry that does not parse is counted");
         assert_eq!(stats.index_deletes_failed, 1, "the orphan whose delete failed is counted");
         assert!(s3.head(&orphan_path).await.is_ok(), "and it is left for the next pass");
@@ -3479,7 +3488,7 @@ mod tests {
     async fn test_gc_aborts_when_snapshot_read_fails() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
 
         let pack_main: PackId = 0x1111111111111111;
         let pack_snap_only: PackId = 0x2222222222222222;
@@ -3560,7 +3569,7 @@ mod tests {
     #[tokio::test]
     async fn test_g1_a_claimed_key_is_not_reused_by_a_writer() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x1010101010101010;
         let (id1, _) = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
         assert_eq!(id1, pack, "no claim: the content id");
@@ -3581,7 +3590,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_pending_publish_marker_blocks_the_delete_until_its_manifest_is_published() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x2020202020202020;
         cs.stream_chunk_pack(0, pack, one_block_pack(2), 4096, &owner("vm1", 1)).await.unwrap();
         // The volume's head (token 1) exists and its manifest names nothing yet.
@@ -3617,7 +3626,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_marker_is_reclaimed_only_when_its_holder_cannot_publish() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let mut state = new_gc_state_for_test();
         // Superseded: marker under token 1, the manifest carries token 2.
         let p1: PackId = 0x3131313131313131;
@@ -3661,7 +3670,7 @@ mod tests {
     async fn test_a_failing_definition_head_keeps_the_pack_of_a_volume_with_no_manifest() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = faulty.clone();
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3636363636363636;
         cs.stream_chunk_pack(0, pack, one_block_pack(6), 4096, &owner("vmnew", 1)).await.unwrap();
@@ -3680,7 +3689,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_marker_whose_manifest_does_not_parse_keeps_the_pack_and_is_counted() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3838383838383838;
         cs.stream_chunk_pack(0, pack, one_block_pack(8), 4096, &owner("vmbad", 1)).await.unwrap();
@@ -3713,7 +3722,7 @@ mod tests {
         h.set_entry_type(tar::EntryType::Regular);
         h.set_cksum();
         b.append(&h, &b"abcd"[..]).unwrap();
-        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(b.into_inner().unwrap())).await.unwrap();
+        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(b.into_inner().unwrap()), crate::block::content_store::test_cond_delete(&s3)).await.unwrap();
         put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "sha256:c".into(), layers: vec![], layer_sizes: vec![] })
             .await
             .unwrap();
@@ -3767,7 +3776,7 @@ mod tests {
     async fn test_a_marker_that_cannot_be_judged_keeps_the_pack_and_shows_in_the_count() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = faulty.clone();
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3737373737373737;
         cs.stream_chunk_pack(0, pack, one_block_pack(7), 4096, &owner("vmnew", 1)).await.unwrap();
@@ -3783,7 +3792,7 @@ mod tests {
     #[tokio::test]
     async fn test_another_collectors_claim_blocks_no_collector_and_is_not_removed() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3434343434343434;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let other = (now_ms() - 60_000) << 16; // a live pass (its lease window is 15 min), not the token this pass takes
@@ -3803,7 +3812,7 @@ mod tests {
     #[tokio::test]
     async fn a_pack_claim_under_a_standing_token_keeps_the_pack_and_the_claim() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x4545454545454545;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         // The next pass's lease token is 2^60 + 1 (the lease stands at 2^60, above any clock seed): a claim stands there already.
@@ -3823,7 +3832,7 @@ mod tests {
     async fn test_gc_counts_a_pack_claim_it_could_not_remove() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x5656565656565656;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         faulty.fail_delete.lock().unwrap().push(".claim.".into());
@@ -3841,7 +3850,7 @@ mod tests {
     async fn test_a_pack_the_bulk_delete_did_not_confirm_keeps_its_claim_and_is_reclaimed_next_pass() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let (a, b): (PackId, PackId) = (0x6767676767676701, 0x6767676767676702);
         // Real packs of one content (a writer re-uploading the same bytes under a key must find them verified), each with its marker: the
         // holder has no manifest and no definition, so the markers are reclaimable and the packs are unnamed.
@@ -3881,7 +3890,7 @@ mod tests {
     #[tokio::test]
     async fn test_an_earlier_passs_claim_goes_only_with_its_pack_gone_and_its_pass_over() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let live: PackId = 0x7171717171717101;
         cs.put_chunk_pack(0, live, vec![0u8; 100]).await.unwrap();
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
@@ -3910,7 +3919,7 @@ mod tests {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
         let cb = Arc::new(CircuitBreaker::new(CircuitBreakerConfig::consecutive(100)));
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_circuit_breaker(Arc::clone(&cb));
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1").with_circuit_breaker(Arc::clone(&cb));
         let pack: PackId = 0x6969696969696901;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
@@ -3954,7 +3963,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_bulk_delete_reclaims_every_unnamed_pack_and_spares_the_named_one() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let live: PackId = 0x6868686868686800;
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm.append_pack(0, crate::block::pack_ref::PackRef::Chunk(live), None);
@@ -3991,7 +4000,7 @@ mod tests {
         h.set_entry_type(tar::EntryType::Regular);
         h.set_cksum();
         b.append(&h, &b"abcd"[..]).unwrap();
-        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(b.into_inner().unwrap())).await.unwrap();
+        ensure_layer_stored(&s3, db, &orphan, std::io::Cursor::new(b.into_inner().unwrap()), crate::block::content_store::test_cond_delete(&s3)).await.unwrap();
         put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "sha256:c".into(), layers: vec![], layer_sizes: vec![] })
             .await
             .unwrap();
@@ -4029,7 +4038,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_crashed_blesss_markers_are_superseded_by_the_next_bless() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3737373737373737;
         cs.stream_chunk_pack(0, pack, one_block_pack(7), 4096, &owner("bases/x", 3)).await.unwrap();
         let mut state = new_gc_state_for_test();
@@ -4050,7 +4059,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_bless_scratchs_marker_blocks_the_delete_of_a_pack_marked_dead_before_it() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x4040404040404040;
         // The pack is unnamed and was marked dead 25 h ago; the grace is the default 24 h.
         cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner("vm9", 1)).await.unwrap();
@@ -4085,7 +4094,7 @@ mod tests {
     #[tokio::test]
     async fn a_crashed_bless_scratch_marker_is_reclaimed_once_its_token_is_dead() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let (live, dead): (PackId, PackId) = (0x4a4a4a4a4a4a4a4a, 0x4b4b4b4b4b4b4b4b);
         let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
         let (g_live, l) = gc_liveness::scratch_token(((now_ms() - 60_000) << 16) | 1);
@@ -4114,7 +4123,7 @@ mod tests {
     async fn a_dead_blesss_claim_is_deleted_before_its_marker_and_a_live_one_is_left() {
         use crate::block::content_store::PublishOwner;
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let (live, dead): (PackId, PackId) = (0x5a5a5a5a5a5a5a5a, 0x5b5b5b5b5b5b5b5b);
         let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
         let (g_live, l) = gc_liveness::scratch_token(((now_ms() - 60_000) << 16) | 1);
@@ -4150,7 +4159,7 @@ mod tests {
             }
         }
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1").with_cond_delete(Some(Arc::new(NoDelete)));
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::new(NoDelete));
         let dead: PackId = 0x5c5c5c5c5c5c5c5c;
         let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
         let (g_dead, l) = gc_liveness::scratch_token(((now_ms() - ttl - 60_000) << 16) | 1);
@@ -4172,7 +4181,7 @@ mod tests {
     #[tokio::test]
     async fn the_sweep_reaps_a_dead_blesss_claim_and_nothing_else() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
         let dead = ((now_ms() - ttl - 60_000) << 16) | 1;
         let live = ((now_ms() - 60_000) << 16) | 2;
@@ -4194,7 +4203,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_does_not_stop_a_pass() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x5d5d5d5d5d5d5d5d;
         cs.claim_base("bases/pending", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
         cs.stream_chunk_pack(0, pack, one_block_pack(28), 4096, &owner("bases/real", 1)).await.unwrap();
@@ -4211,6 +4220,61 @@ mod tests {
         assert!(cs.get_bless_slot("bases/pending").await.unwrap().is_some(), "a live bless's claim is not touched");
     }
 
+    /// A conditional DELETE of the shape production passes (`S3Delete`): the version compare and the delete are one call, here over a store of this
+    /// test's own, not the test-utils stand-in. Built by hand, so the stores below go through [`ContentStore::new`] exactly as the daemon's do.
+    struct HandCd {
+        store: Arc<dyn object_store::ObjectStore>,
+        /// Run once, before the compare: a writer landing between the read and the delete.
+        before: parking_lot::Mutex<Option<(ObjectPath, Vec<u8>)>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::metastore::CondDelete for HandCd {
+        async fn delete_if_match(&self, key: &ObjectPath, etag: &str) -> std::result::Result<bool, String> {
+            if let Some((k, body)) = self.before.lock().take() {
+                self.store.put(&k, body.into()).await.map_err(|e| e.to_string())?;
+            }
+            match self.store.head(key).await {
+                Err(object_store::Error::NotFound { .. }) => Ok(true),
+                Err(e) => Err(e.to_string()),
+                Ok(m) if m.e_tag.as_deref() == Some(etag) => self.store.delete(key).await.map(|()| true).map_err(|e| e.to_string()),
+                Ok(_) => Ok(false),
+            }
+        }
+    }
+
+    /// The collector's entry (`gc_orchestrate`) builds its stores with the conditional DELETE it is given, and a dead bless's claim goes through it:
+    /// the claim is reaped, the pass does not fail. (Before the constructor took the DELETE, a production build had none, so the claim could never be
+    /// dropped and every pass failed.)
+    #[tokio::test]
+    async fn the_collector_entry_reaps_a_dead_blesss_claim_through_the_constructor_it_is_given() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cd: Arc<dyn crate::metastore::CondDelete> = Arc::new(HandCd { store: Arc::clone(&s3), before: parking_lot::Mutex::new(None) });
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
+        let ttl = gc_liveness::SCRATCH_MARKER_TTL_MS + gc_liveness::REAP_MARGIN_MS;
+        cs.claim_base("bases/dead", ((now_ms() - ttl - 60_000) << 16) | 1).await.unwrap();
+        cs.claim_base("bases/live", ((now_ms() - 60_000) << 16) | 2).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, &cd).await.unwrap();
+        assert_eq!((stats.base_claims_reaped, stats.base_claims_failed), (1, 0));
+        assert!(cs.get_bless_slot("bases/dead").await.unwrap().is_none());
+        assert!(cs.get_bless_slot("bases/live").await.unwrap().is_some());
+    }
+
+    /// The operator's abandon deletes the claim `If-Match` on the version it read: a base that lands between the read and the delete is not the claim,
+    /// and stays (a plain delete would remove it).
+    #[tokio::test]
+    async fn abandon_does_not_delete_a_base_that_landed_after_it_read_the_claim() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let key = ObjectPath::from("test/exports/vm1/manifests/bases/x");
+        let base = VolumeManifest::new(1 << 20, 4096).serialize().unwrap();
+        let cd: Arc<dyn crate::metastore::CondDelete> =
+            Arc::new(HandCd { store: Arc::clone(&s3), before: parking_lot::Mutex::new(Some((key, base))) });
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
+        cs.claim_base("bases/x", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
+        abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap();
+        assert!(cs.get_manifest("bases/x").await.unwrap().is_some(), "the base that landed after the read was deleted");
+    }
+
     /// The scratch holder's own end releases its markers: a bless that failed after its uploads (a pack no manifest names, its marker pending in
     /// the bless's store) ends with `end_scratch`; the scratch's token (a bless's, never superseded) would otherwise pin the pack for ever
     /// (the collector counts it). The collector then deletes the pack. Red under
@@ -4218,7 +4282,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_scratchs_end_releases_the_markers_its_store_holds() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let scratch: PackId = 0x4141414141414141;
         let (g, l) = gc_liveness::scratch_token((now_ms() << 16) | 7);
         cs.stream_chunk_pack(0, scratch, one_block_pack(12), 4096, &crate::block::content_store::PublishOwner::new("bless-oci-img", g, l)).await.unwrap();
@@ -4241,7 +4305,7 @@ mod tests {
     #[tokio::test]
     async fn test_two_blesses_of_a_name_write_different_scratch_markers() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x4343434343434343;
         for bless_token in [5u64, 6] {
             let (g, l) = gc_liveness::scratch_token(bless_token);
@@ -4254,7 +4318,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_marker_with_an_unknown_holder_name_blocks_and_is_counted() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x4444444444444444;
         cs.stream_chunk_pack(0, pack, one_block_pack(15), 4096, &owner("a/b", 1)).await.unwrap();
         let mut state = new_gc_state_for_test();
@@ -4296,14 +4360,14 @@ mod tests {
     #[tokio::test]
     async fn test_abandoning_a_bless_removes_only_its_markers() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let (p1, p2): (PackId, PackId) = (0x3838383838383838, 0x3939393939393939);
         cs.stream_chunk_pack(0, p1, one_block_pack(8), 4096, &owner("bases/x", 3)).await.unwrap();
         cs.stream_chunk_pack(0, p2, one_block_pack(9), 4096, &owner("vm9", 3)).await.unwrap();
         // The bless scratch caches of the base have no definition: their markers stand until the abandon (or their publish) releases them.
         let p3: PackId = 0x3a3a3a3a3a3a3a3a;
         cs.stream_chunk_pack(0, p3, one_block_pack(11), 4096, &owner("bless-oci-x", 0)).await.unwrap();
-        let removed = abandon_bless_markers(&s3, "test", "x").await.unwrap();
+        let removed = abandon_bless_markers(&s3, "test", "x", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap();
         assert_eq!(removed, 2);
         assert!(cs.list_markers(0, p3).await.unwrap().is_empty(), "the abandoned bless's scratch marker is released");
         assert!(cs.list_markers(0, p1).await.unwrap().is_empty());
@@ -4318,7 +4382,7 @@ mod tests {
         let layer = format!("sha256:{}", "dd".repeat(32));
         s3.put(&ObjectPath::from(layer_claim_key("test", &layer, 4)), object_store::PutPayload::from_static(b"4")).await.unwrap();
         assert!(hold_layer_for_publish(&s3, "test", &layer, "img").await.is_err(), "the stale claim blocks the bless");
-        assert_eq!(abandon_bless_markers(&s3, "test", "img").await.unwrap(), 1);
+        assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), 1);
         hold_layer_for_publish(&s3, "test", &layer, "img").await.unwrap();
     }
 
@@ -4326,7 +4390,7 @@ mod tests {
     #[tokio::test]
     async fn test_new5_manifest_sidecars_do_not_stop_the_collector() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3535353535353535;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         for name in ["bases/x.boot-set.meta", "bases/x.runspec", "bases/x.boot-set", "bases/x.hot-set"] {
@@ -4377,7 +4441,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_prefix_with_nothing_to_claim_gets_no_lease() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let gone = ContentStore::new(Arc::clone(&s3), "test/exports/gone");
+        let gone = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/gone");
         let mut state = GcState::default();
         let report = reconcile_prefix_for_test(&gone, &mut state, Duration::ZERO, 100, false)
             .await
@@ -4437,7 +4501,7 @@ mod tests {
         .unwrap();
         let mut state = GcState::default();
         let mut run = async |name: &str, dry: bool| {
-            let cs = ContentStore::new(Arc::clone(&s3), &format!("test/exports/{name}"));
+            let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("test/exports/{name}"));
             reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, dry)
                 .await
                 .unwrap()
@@ -4490,7 +4554,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_lease_a_pass_took_is_left_to_expire() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1))
             .await
             .unwrap();
@@ -4532,7 +4596,7 @@ mod tests {
         );
 
         // The reaper path: the lease expires, its prefix is lone, the reaper deletes it, a later pass takes a fresh token above every old one.
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let late = t0 + 1001 + gc_liveness::LEASE_TTL_MS + gc_liveness::REAP_MARGIN_MS + 1;
         let mut stats = GcStats::default();
         settle_lease(&cs, late, false, &mut stats).await;
@@ -4549,7 +4613,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_pass_never_claims_past_its_lease_expiry() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner("vm1", 1))
             .await
             .unwrap();
@@ -4611,7 +4675,7 @@ mod tests {
     #[tokio::test]
     async fn test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x3030303030303030;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
@@ -4629,7 +4693,7 @@ mod tests {
     async fn test_g4_a_manifest_that_cannot_be_read_keeps_every_pack() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x4040404040404040;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
@@ -4652,7 +4716,7 @@ mod tests {
         assert_eq!(gc_liveness::scan_after(gc_liveness::Kind::Pack, Some(Root::Manifests)), None);
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
-        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
         let pack: PackId = 0x5050505050505050;
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
@@ -4681,7 +4745,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_shared_prefix_base_packs_survive_fork_cleanup() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/bases");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/bases");
 
         let chunk_idx = 0u32;
         let pack_a: PackId = 0xAAAAAAAAAAAAAAAA;
@@ -4766,7 +4830,7 @@ mod tests {
     #[tokio::test]
     async fn test_gc_never_deletes_live_packs() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = ContentStore::new(Arc::clone(&s3), "test/exports/bases");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/bases");
 
         let chunk_idx = 0u32;
         let base_pack: PackId = 0x1111111111111111;
@@ -4851,7 +4915,7 @@ mod tests {
 
         // Each prefix: one dead pack + an empty manifest that references no packs.
         for &p in &exports {
-            let cs = ContentStore::new(Arc::clone(&s3), p);
+            let cs = ContentStore::new_for_test(Arc::clone(&s3), p);
             cs.put_chunk_pack(chunk_idx, dead, vec![0u8; 100])
                 .await
                 .unwrap();
@@ -4870,6 +4934,7 @@ mod tests {
             2,              // global budget across all 3 prefixes
             false,
             None,
+            &crate::block::content_store::test_cond_delete(&s3),
         )
         .await
         .unwrap();
@@ -4885,7 +4950,7 @@ mod tests {
         // Exactly one of the three packs should survive — confirms the cap.
         let mut survivors = 0;
         for &p in &exports {
-            let cs = ContentStore::new(Arc::clone(&s3), p);
+            let cs = ContentStore::new_for_test(Arc::clone(&s3), p);
             if list_all_packs(&cs).await.unwrap().contains(&(chunk_idx, dead)) {
                 survivors += 1;
             }
@@ -4995,7 +5060,7 @@ mod tests {
         // Create 5 distinct export prefixes, each with one manifest.
         let count = 5usize;
         for i in 0..count {
-            let cs = ContentStore::new(Arc::clone(&s3), &format!("db/exports/vm{i:03}"));
+            let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("db/exports/vm{i:03}"));
             cs.put_manifest("m", b"x".to_vec(), None).await.unwrap();
         }
 
@@ -5019,7 +5084,7 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let count = 1500usize;
         for i in 0..count {
-            let cs = ContentStore::new(Arc::clone(&s3), &format!("db/exports/vm{i:06}"));
+            let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("db/exports/vm{i:06}"));
             cs.put_manifest("m", b"x".to_vec(), None).await.unwrap();
         }
         let prefixes = discover_s3_prefixes(&*s3, "db").await.unwrap();
@@ -5066,7 +5131,7 @@ mod tests {
         let orphan = snapshot_index_path(db, "orphan@5");
         let sweep = |grace: Duration, max: usize, dry_run: bool| {
             let s3 = Arc::clone(&s3);
-            async move { reconcile_snapshot_index(&s3, db, grace, &AtomicUsize::new(max), dry_run, None).await.unwrap() }
+            async move { reconcile_snapshot_index(&s3, db, grace, &AtomicUsize::new(max), dry_run, None, &crate::block::content_store::test_cond_delete(&s3)).await.unwrap() }
         };
 
         // Inside the grace period nothing goes.
