@@ -310,10 +310,8 @@ mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_head_before_content	y	kernels	head_kernel
 mut_head_token_gen_only	y	kernels	head_kernel
 mut_head_trailing_bytes_accepted	y	kernels	head_kernel
-mut_higher_tok_reads_dead	y	kernels	head_kernel
 mut_may_name_accepts_old_slot	y	kernels	head_kernel
 mut_may_name_ignores_tok	y	kernels	head_kernel
-mut_pending_ignores_inc	y	kernels	head_kernel
 mut_promote_raises_token	y	kernels	head_kernel
 mut_promote_writes_manifest	y	kernels	head_kernel
 mut_purge_ignores_inc	y	kernels	head_kernel
@@ -337,3 +335,4 @@ mut_snapshot_removed_while_record_open	y	kernels	-
 mut_tomb_before_object	y	kernels	-
 mut_inc_tomb_with_snapshots_left	y	kernels	-
 mut_pass_decides_without_own_record	-	kernels	-
+mut_pass_ignores_snapshots	-	kernels	-

@@ -42,6 +42,8 @@ mut_tomb_before_object = []
 mut_inc_tomb_with_snapshots_left = []
 # `mut_pass_decides_without_own_record`: a lost own record still counts as the recheck (no Verus claim: `rec_checked` is a flag the pass sets, not a spec of the read).
 mut_pass_decides_without_own_record = []
+# `mut_pass_ignores_snapshots`: the packs a snapshot names are not read as named (red in `kernels/tests/gc_pass.rs` and in the v5.1 model's hop chain; no Verus claim).
+mut_pass_ignores_snapshots = []
 
 # manifest_publish: today's put_manifest(None) overwrites an absent object (glidefs `ContentStore::publish_manifest` tests `a_first_put_never_replaces_an_object`).
 mut_m1_today = []

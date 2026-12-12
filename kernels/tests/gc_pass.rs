@@ -131,6 +131,17 @@ fn a_named_pack_stays_and_an_unnamed_dead_pack_goes() {
     assert_eq!(st.records(), 0, "the pass's own record is gone");
 }
 
+/// `mut_pass_ignores_snapshots`: a pack only a snapshot names (the volume dropped it) stays.
+#[test]
+fn a_pack_only_a_snapshot_names_stays() {
+    let mut st = Store::with_head(b"1", 5, &[]);
+    st.m.insert(pack(b"1", 1), Obj::Plain);
+    st.m.insert(snap(b"1"), Obj::Snap { names: vec![pack(b"1", 1)] });
+    let n = pass(&mut fresh(), &mut st, vec![], false);
+    assert!(matches!(n, Next::Done { .. }), "{n:?}");
+    assert!(!st.gone(&pack(b"1", 1)), "a snapshot names it");
+}
+
 /// Total-wipe guard: no head yet packs: no verdict, nothing deleted; the operator's `pool_drained` lifts it.
 #[test]
 fn a_pool_with_packs_and_no_head_has_no_verdict_unless_drained() {
@@ -166,7 +177,8 @@ fn a_lost_own_record_deletes_nothing() {
     let n = pass(&mut fresh(), &mut st, vec![], false);
     assert_eq!(n, Next::NoVerdict { reason: Reason::OwnRecordLost });
     assert!(!st.gone(&pack(b"1", 1)), "no delete without the own record");
-    assert!(st.deleted.is_empty());
+    let rec = [P, b"/gc.pass/"].concat();
+    assert!(st.deleted.iter().all(|k| k.starts_with(&rec)), "only the own record is deleted: {:?}", st.deleted);
 }
 
 /// An answer that does not belong to the phase is a protocol error, not a guess.

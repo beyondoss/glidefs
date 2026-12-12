@@ -94,6 +94,7 @@ mut_snapshot_removed_while_record_open = ["glidefs-kernels/mut_snapshot_removed_
 mut_tomb_before_object = ["glidefs-kernels/mut_tomb_before_object"]
 mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots_left"]
 mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
+mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
 mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]

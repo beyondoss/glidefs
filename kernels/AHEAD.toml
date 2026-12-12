@@ -34,3 +34,15 @@ fn = "key_grammar::parse"
 tracker = "gfs-key-grammar-wiring"
 wired_by = "G3 key grammar wiring lane"
 since = "2026-12-11"
+
+[[ahead]]
+fn = "gc_pass"
+tracker = "gfs-gc-pass-wiring"
+wired_by = "the lane that replaces run_gc's scan with gc_pass::Gc (production loop)"
+since = "2026-12-12"
+
+[[ahead]]
+fn = "key_map"
+tracker = "gfs-gc-pass-wiring"
+wired_by = "gc_pass wiring (key_map is gc_pass's set type)"
+since = "2026-12-12"

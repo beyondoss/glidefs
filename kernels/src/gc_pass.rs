@@ -1153,7 +1153,9 @@ impl Gc {
                 }
                 match dec {
                     Dec::Snap { names } => {
-                        self.add_names(names);
+                        if !cfg!(feature = "mut_pass_ignores_snapshots") {
+                            self.add_names(names);
+                        }
                         self.next_get2(i)
                     },
                     Dec::Undecodable => match self.unreadable(key.as_slice(), Reason::Undecodable) {
