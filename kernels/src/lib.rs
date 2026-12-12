@@ -7,6 +7,7 @@ pub mod attempts;
 pub mod backfill_kernel;
 pub mod block_counters;
 pub mod claim_kernel;
+pub mod compaction_kernel;
 pub mod completion_kernel;
 pub mod cut_hold;
 pub mod cut_publish;
