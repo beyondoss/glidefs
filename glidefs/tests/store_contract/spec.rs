@@ -46,7 +46,7 @@
 //! * **C14 retryable conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write (create-only or
 //!   If-Match) that races another request on the key. object_store retries it on an If-Match write only; a create-only 409 is NOT retried
 //!   and reads at once as `AlreadyExists`, as does an If-Match 409 when its retries run out. So on S3 a create-only `AlreadyExists`
-//!   does not prove the key exists: a caller must re-read (finding F4). That answer is a retryable conflict, not a contract failure: the write was not applied (or was applied by its own
+//!   does not prove the key exists: S3 answers a create-only 409 when a concurrent DELETE of the key succeeded first ("a delete happened concurrently"; S3 user guide, conditional writes), so the key may be absent and the caller must re-read or verify (finding F5). The spec models it so: the DELETE is a recorded call that linearizes first, and the rejected create leaves the state as it is. That answer is a retryable conflict, not a contract failure: the write was not applied (or was applied by its own
 //!   earlier attempt, C10). A 409 never reads as `Precondition`, which therefore stays strict.
 //! * **C1-mp multipart create-only**: a multipart upload whose `CompleteMultipartUpload` carries `If-None-Match: *` is a create-only
 //!   write whose condition is tested AT COMPLETE, not at initiate: it is applied iff the key is absent when Complete lands, so a key
