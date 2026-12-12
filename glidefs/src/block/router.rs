@@ -2117,6 +2117,16 @@ impl ExportRouter {
         self.create_live_failures.load(Ordering::Relaxed)
     }
 
+    /// A create whose head never went `Live` has saved its definition beside the head's PUT: remove it, so the unwind that follows finds the name
+    /// undefined and deletes the head (`unwind_purge` keeps a volume defined since the attach began), and a retry of the name creates afresh instead of
+    /// re-attaching a head that is still `Creating`. A definition that cannot be removed is counted and logged (`fail_cleanup`): the retry then meets
+    /// a `Creating` head, and the collector's reaper deletes it after `CREATING_REAP_MS`.
+    pub async fn withdraw_definition_of_unlive_create(&self, name: &str) {
+        if let Err(e) = self.delete_export_definition(name).await {
+            self.fail_cleanup(name, &format!("delete the definition of a create whose head never went live: {e}"));
+        }
+    }
+
     /// Count a failed `Creating -> Live` PUT of a create that was unwound for it.
     pub fn count_create_live_failure(&self) {
         self.create_live_failures.fetch_add(1, Ordering::Relaxed);

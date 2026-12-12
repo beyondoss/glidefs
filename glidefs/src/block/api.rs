@@ -715,6 +715,11 @@ async fn create_or_attach_volume(
             attach.live = live_result.is_ok();
             if let Err(e) = &live_result {
                 router.count_create_live_failure();
+                if attach.saved {
+                    // Before the await: a client that goes away during it leaves the guard asking with the definition already counted gone.
+                    attach.saved = false;
+                    router.withdraw_definition_of_unlive_create(name).await;
+                }
                 error!(export = %name, error = %e, "the head's Creating -> Live PUT failed beside the attach's io: unwinding the create");
             }
             #[cfg(target_os = "linux")]
@@ -872,10 +877,16 @@ impl Drop for AttachGuard {
         let router = Arc::clone(&self.router);
         let (name, transport, attempt) = (std::mem::take(&mut self.name), std::mem::take(&mut self.transport), self.attempt.take());
         let pending = self.pending.take();
+        // A head still `Creating` with a definition saved beside its PUT: the unwind keeps a volume defined since the attach began, so the
+        // definition goes first (`withdraw_definition_of_unlive_create`).
+        let unlive = !self.live && pending.is_some();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // The attempt moves into the task: it stays live (the sweep leaves its intent) until the unwind has run. So does the head's hold on the
             // name: a re-PUT is not handed an export whose head is still `Creating` until the unwind has removed it.
             handle.spawn(async move {
+                if unlive {
+                    router.withdraw_definition_of_unlive_create(&name).await;
+                }
                 unwind_unsaved(&router, &name, &transport, attempt.as_ref()).await;
                 drop(pending);
             });
