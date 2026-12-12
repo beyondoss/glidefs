@@ -3565,11 +3565,19 @@ impl ExportRouter {
         credentials: oci_registry::Credentials,
         insecure: bool,
     ) -> Result<(), RouterError> {
-        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure).await;
+        // The bless's own store: the scratch's pending markers live in it, so its end releases them (`ContentStore::end_scratch`).
+        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        if let Some(sem) = &self.upload_semaphore {
+            cs = cs.with_upload_semaphore(Arc::clone(sem));
+        }
+        if let Some(sem) = &self.download_semaphore {
+            cs = cs.with_download_semaphore(Arc::clone(sem));
+        }
+        let cs = Arc::new(cs);
+        let outcome = self.run_bless_oci_task_inner(s3_prefix, name, oci_image, credentials, insecure, Arc::clone(&cs)).await;
         // The scratch cache's manifest `manifests/bless-oci-{name}` is no root once the base is published, and a failed bless must not pin
         // the packs it uploaded: removed on every exit (idempotent).
-        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if cfg!(feature = "mut_oci3_today") {
             // Today (`flush.rs:1625`, `router.rs:3101`): the scratch manifest stays in the pool.
             return outcome;
@@ -3577,9 +3585,9 @@ impl ExportRouter {
         // A scratch manifest that cannot be removed is a root that pins the bless's packs: counted, and it fails a bless that succeeded
         // (`failloud::settle`). The base is published by then, so a rerun answers `BaseConflict` (a bless draws a fresh uuid); its own
         // cleanup still runs on that exit and removes the scratch manifest: the error says so.
-        let cleanup = cs.delete_manifest(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
+        let cleanup = cs.end_scratch(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
             RouterError::Manifest(format!(
-                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} (it pins the bless's packs): {e}; \
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} or release its markers (they pin the bless's packs): {e}; \
                  a second bless of '{name}' answers BaseConflict and removes it"
             ))
         });
@@ -3593,6 +3601,7 @@ impl ExportRouter {
         oci_image: &str,
         credentials: oci_registry::Credentials,
         insecure: bool,
+        content_store: Arc<ContentStore>,
     ) -> Result<(), RouterError> {
         use crate::block::handler::BlockHandler;
         use crate::block::metrics::ExportMetrics;
@@ -3647,6 +3656,7 @@ impl ExportRouter {
             device_size,
             block_size: self.block_size,
         })?);
+        crate::block::lease::install_scratch_token(&self.object_store, &self.db_path, name, &cache).await.map_err(|e| RouterError::Manifest(e.to_string()))?;
         // Bless is offline + write-once/read-many: use the highest zstd level.
         cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -3657,17 +3667,6 @@ impl ExportRouter {
             block_size_u32,
         )));
 
-        // Build ContentStore reusing router's shared infra.
-        let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base)
-            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-        if let Some(sem) = &self.upload_semaphore {
-            cs = cs.with_upload_semaphore(Arc::clone(sem));
-        }
-        if let Some(sem) = &self.download_semaphore {
-            cs = cs.with_download_semaphore(Arc::clone(sem));
-        }
-        let content_store = Arc::new(cs);
 
         let metrics = Arc::new(ExportMetrics::new());
         let flush_notify = Arc::new(Notify::const_new());
