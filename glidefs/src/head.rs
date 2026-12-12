@@ -24,6 +24,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use glidefs_kernels::attempts::{Next, Site, next_try};
 use glidefs_kernels::fence_kernel::{Fence, attach_seize};
 use glidefs_kernels::head_kernel::{self as hk, Cas, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Reread, WIRE_LEN, Written};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 pub use glidefs_kernels::head_kernel::{Head as KernelHead, Life as HeadLife, PackKey as HeadPackKey, Refusal};
@@ -91,6 +92,37 @@ pub fn content_id(bytes: &[u8]) -> u128 {
 /// The kernel's volume id: the 128-bit blake3 of the name.
 pub fn vol_id(name: &str) -> u128 {
     content_id(name.as_bytes())
+}
+
+/// `glidefs_same_token_live_peer_total{volume}`: commits refused as `Conflict::LivePeer` (s4.3), by volume. Two live writers on one name is rare and
+/// never routine, so the label set is the volumes it has happened to, not the fleet.
+static LIVE_PEER: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// A commit that halted as a live peer: the kernel's ending for it (`manifest_publish::head_ending_of`) is `HaltLoud`, which is this count and
+/// an `error!` the alert pages on (`GlidefsSameTokenLivePeer`). A kernel that ended it quietly (`mut_live_peer_silent`) counts nothing.
+fn live_peer_halt(key: &str) {
+    use glidefs_kernels::manifest_publish::{HeadEnding, HeadFailure, head_ending_of};
+    let vol = key.rsplit('/').next().unwrap_or(key);
+    if head_ending_of(HeadFailure::LivePeer) == HeadEnding::HaltLoud {
+        *LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(vol.to_string()).or_default() += 1;
+    }
+    tracing::error!(volume = vol, "a live peer commits under this writer's token: two live writers on one volume; this writer halts");
+}
+
+/// The Prometheus text for the head register's counters.
+pub fn write_prometheus(out: &mut String) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "# HELP glidefs_same_token_live_peer_total Commits that halted because another live writer holds the same token (DESIGN-v5.1 s4.3), by volume");
+    let _ = writeln!(out, "# TYPE glidefs_same_token_live_peer_total counter");
+    for (vol, n) in LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        let _ = writeln!(out, "glidefs_same_token_live_peer_total{{volume=\"{vol}\"}} {n}");
+    }
+}
+
+/// How many times `vol`'s commits halted as a live peer (tests).
+#[cfg(test)]
+fn live_peer_count(vol: &str) -> u64 {
+    LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(vol).copied().unwrap_or(0)
 }
 
 /// `h/{h}/{vol}` (s1): `{h}` is 4 hex of blake3(vol), the random-first component.
@@ -685,7 +717,10 @@ impl HeadHandle {
                         Conflict::Gone => return Err(Error::Gone),
                         Conflict::Fenced => return Err(Error::Fenced { stored: stored.map_or(0, |f| f.head().tok) }),
                         Conflict::HaltConflict => return Err(Error::HaltConflict),
-                        Conflict::LivePeer => return Err(Error::LivePeer),
+                        Conflict::LivePeer => {
+                            live_peer_halt(&self.key);
+                            return Err(Error::LivePeer);
+                        }
                         Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost => {
                             let (Some(f), Some(o)) = (stored, v.adopted) else { return Err(Error::Gone) };
                             let r = io.last_read(&f)?;

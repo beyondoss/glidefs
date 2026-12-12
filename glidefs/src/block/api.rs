@@ -1728,6 +1728,7 @@ where
             // Effects that failed and left something behind (failloud): alert on any increase.
             crate::failloud::write_prometheus(&mut output);
             crate::metastore::write_prometheus(&mut output);
+            crate::head::write_prometheus(&mut output);
             #[cfg(all(feature = "ublk", target_os = "linux"))]
             {
                 use std::fmt::Write;
