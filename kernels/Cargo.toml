@@ -625,6 +625,8 @@ mut_nonce_dropped_from_key = []
 mut_inc_tomb_parses_as_snapshot = []
 # K2 key_grammar: the purge gate admits a key the grammar does not know (it is an allowlist): `thm_a_key_the_grammar_does_not_know_is_refused`; test `kernels/tests/key_grammar.rs`.
 mut_purge_admits_foreign = []
+# K2 key_grammar: the purge gate refuses a manifest, a key today's purge deletes (the liveness partner of the refusals): Verus red on `thm_the_legacy_purge_keys_are_not_refused`, `thm_the_keys_a_purge_deletes_today_are_allowed`; test `kernels/tests/key_grammar.rs`.
+mut_purge_refuses_manifest = []
 # K3 pack_window: a key above the head's token is not pending: `thm_pending_fails_closed_above_head`, `thm_a_commit_names_only_pending_keys`; test `kernels/tests/pack_window.rs`.
 mut_pw_higher_tok_reads_dead = []
 # K3 pack_window: a head of another incarnation still holds the key: `lemma_a_pack_of_another_incarnation_is_dead`; test `kernels/tests/pack_window.rs`.

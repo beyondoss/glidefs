@@ -192,6 +192,7 @@ mut_nonce_dropped_from_key	y	kernels	-
 mut_pending_gt	y	kernels	-
 mut_pw_pending_ignores_inc	y	kernels	-
 mut_purge_admits_foreign	y	kernels	-
+mut_purge_refuses_manifest	y	kernels	-
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_probe_applied_write_rejected	y	kernels	-
 mut_probe_foreign_match_accepted	y	kernels	-

@@ -18,7 +18,8 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red; each is also red in `kernels/tests/key_grammar.rs`):
 //! `mut_purge_gate_admits_packs`, `mut_purge_deletes_snapshot_object` (the gate), `mut_classify_ignores_suffix` (`.tomb` reads as a snapshot),
-//! `mut_nonce_dropped_from_key` (two incarnations' keys read alike), `mut_inc_tomb_parses_as_snapshot`.
+//! `mut_nonce_dropped_from_key` (two incarnations' keys read alike), `mut_inc_tomb_parses_as_snapshot`, `mut_purge_refuses_manifest` (the gate refuses a
+//! manifest, which today's purge deletes).
 
 use vstd::prelude::*;
 
@@ -2593,7 +2594,7 @@ pub fn build(p: &[u8], d: &[u8], a: &KeyArgs) -> (out: Vec<u8>)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// A purge deletes no pack, spill or snapshot object (D13): the families only GC removes.
-#[cfg(not(feature = "mut_purge_deletes_snapshot_object"))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest")))]
 pub open spec fn purge_refused(f: Fam) -> bool {
     f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Snap || f == Fam::Tomb || f == Fam::IncTomb
 }
@@ -2602,6 +2603,12 @@ pub open spec fn purge_refused(f: Fam) -> bool {
 #[cfg(feature = "mut_purge_deletes_snapshot_object")]
 pub open spec fn purge_refused(f: Fam) -> bool {
     f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk
+}
+
+/// Mutation `mut_purge_refuses_manifest`: the gate also refuses a manifest, which today's purge deletes (the liveness partner of the refusals).
+#[cfg(feature = "mut_purge_refuses_manifest")]
+pub open spec fn purge_refused(f: Fam) -> bool {
+    f == Fam::Pack || f == Fam::Spill || f == Fam::Chunk || f == Fam::Snap || f == Fam::Tomb || f == Fam::IncTomb || f == Fam::Manifest
 }
 
 /// `/exports/`
@@ -2669,12 +2676,22 @@ pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
     true
 }
 
-#[cfg(not(feature = "mut_purge_deletes_snapshot_object"))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest")))]
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
     match f {
         Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb => true,
+        _ => false,
+    }
+}
+
+#[cfg(feature = "mut_purge_refuses_manifest")]
+fn is_refused_fam(f: Fam) -> (r: bool)
+    ensures r == purge_refused(f),
+{
+    match f {
+        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb | Fam::Manifest => true,
         _ => false,
     }
 }
