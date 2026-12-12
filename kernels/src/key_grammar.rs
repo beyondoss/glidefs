@@ -3305,13 +3305,14 @@ proof fn lemma_shape_tree(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u
     }
 }
 
-/// `shape_ok` over bytes.
-pub fn purge_shape_ok(db: &[u8], key: &[u8]) -> (r: bool)
-    ensures r == shape_ok(db@, key@),
+/// `is_refused` over bytes: `key` is a refused family's key (a pack, spill, chunk or snapshot object), whatever its shape.
+pub fn purge_family_refused(db: &[u8], key: &[u8]) -> (r: bool)
+    ensures r == is_refused(db@, key@),
 {
-    shape_ok_impl(db, key)
+    !purge_allowed_impl(db, key)
 }
 
+/// `shape_ok` over bytes.
 #[verifier::spinoff_prover]
 fn shape_ok_impl(db: &[u8], key: &[u8]) -> (r: bool)
     ensures r == shape_ok(db@, key@),
