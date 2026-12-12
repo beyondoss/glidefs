@@ -158,6 +158,8 @@ mut_keep_omits_clock_skew = []
 mut_purge_gate_admits_packs = []
 # key_grammar::purge_allowed: a key under `{db}/` but not under `{db}/exports/` (an index entry, an image) is refused (mut_purge_refuses_d_keys): Verus red on `purge_allowed_impl`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
 mut_purge_refuses_d_keys = []
+# key_grammar::is_refused_fam (exec only): the gate refuses a manifest the spec set does not; Verus red on its `ensures r == purge_refused(f)`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
+mut_purge_gate_family_set_drifts = []
 # key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
 mut_family_name_forgets_ix = []
 

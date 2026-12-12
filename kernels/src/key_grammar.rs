@@ -2676,7 +2676,7 @@ pub fn purge_allowed(db: &[u8], key: &[u8]) -> (r: bool)
     true
 }
 
-#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest")))]
+#[cfg(not(any(feature = "mut_purge_deletes_snapshot_object", feature = "mut_purge_refuses_manifest", feature = "mut_purge_gate_family_set_drifts")))]
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
@@ -2687,6 +2687,18 @@ fn is_refused_fam(f: Fam) -> (r: bool)
 }
 
 #[cfg(feature = "mut_purge_refuses_manifest")]
+fn is_refused_fam(f: Fam) -> (r: bool)
+    ensures r == purge_refused(f),
+{
+    match f {
+        Fam::Pack | Fam::Spill | Fam::Chunk | Fam::Snap | Fam::Tomb | Fam::IncTomb | Fam::Manifest => true,
+        _ => false,
+    }
+}
+
+/// Mutation `mut_purge_gate_family_set_drifts`: the gate's family match refuses a manifest while `purge_refused` (the set the theorem
+/// `thm_the_keys_a_purge_deletes_are_not_packs_or_snapshots` equates the gate with) does not.
+#[cfg(feature = "mut_purge_gate_family_set_drifts")]
 fn is_refused_fam(f: Fam) -> (r: bool)
     ensures r == purge_refused(f),
 {
