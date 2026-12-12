@@ -132,6 +132,9 @@ mut_h_serves_unreaped	-	kernels	-
 mut_h_succeeded_reopens	-	kernels	-
 mut_index_off_by_one	claimed	kernels	GATES-1
 mut_index_skips_listed	claimed	kernels	GATES-1
+mut_json_definite_rereads	y	kernels	-
+mut_json_deleted_is_conflict	y	kernels	-
+mut_json_foreign_refusal_done	y	kernels	-
 mut_keep_omits_clock_skew	y	kernels	-
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
@@ -157,6 +160,11 @@ mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	kernels	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
+mut_probe_applied_write_rejected	y	kernels	-
+mut_probe_foreign_match_accepted	y	kernels	-
+mut_probe_landed_match_rejected	y	kernels	-
+mut_probe_reread_unbounded	y	kernels	-
+mut_probe_unreadable_retries	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
