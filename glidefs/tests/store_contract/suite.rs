@@ -21,10 +21,13 @@ pub struct SuiteCfg {
     pub nkeys: usize,
     /// Half the create-only writes are multipart (C1-mp): needs a backend with a `MultipartCreate`.
     pub multipart: bool,
+    /// Send only the five operations of the production `MetaStore` (create, put_if, delete_if, get, list): an overwrite, a ranged read and an
+    /// unconditional delete become a create and a get.
+    pub metastore: bool,
 }
 
 impl SuiteCfg {
-    pub const CI: SuiteCfg = SuiteCfg { clients: 4, ops_per_client: 9, histories: 40, seed: 1, spec: SpecCfg { lost_retry_rejects: false, conflict_409: false }, nkeys: 6, multipart: false };
+    pub const CI: SuiteCfg = SuiteCfg { clients: 4, ops_per_client: 9, histories: 40, seed: 1, spec: SpecCfg { lost_retry_rejects: false, conflict_409: false }, nkeys: 6, multipart: false, metastore: false };
 }
 
 struct Clock(AtomicU64);
@@ -53,7 +56,7 @@ impl Rng {
     }
 }
 
-async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize, cfg_mp: bool) -> Vec<Event> {
+async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize, cfg_mp: bool, metastore: bool) -> Vec<Event> {
     let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
     let mut etags: HashMap<Key, Vec<String>> = HashMap::new(); // what this client has seen of each key, to condition on later
     let mut out = Vec::with_capacity(n);
@@ -89,6 +92,11 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize, c
             }
             _ => Op::List { group: [None, Some(0), Some(1)][rng.below(3)] },
         };
+        let op = match op {
+            Op::Put { key, val, cond: Cond::Overwrite } if metastore => Op::Put { key, val, cond: Cond::Create },
+            Op::GetRange { key, .. } | Op::Delete { key } if metastore => Op::Get { key },
+            o => o,
+        };
         let call = sh.clock.tick();
         let outcome = sh.store.call(&op).await;
         let ret = sh.clock.tick();
@@ -104,7 +112,7 @@ async fn client(sh: Arc<Shared>, id: usize, seed: u64, n: usize, nkeys: usize, c
 /// One history on `store` under `base`: `cfg.clients` tasks of `cfg.ops_per_client` random calls each.
 pub async fn run_history(store: Arc<dyn ContractStore>, cfg: SuiteCfg, seed: u64) -> Vec<Event> {
     let sh = Arc::new(Shared { store, clock: Clock(AtomicU64::new(1)), next_val: AtomicU64::new(seed.wrapping_mul(1_000_003) << 8 | 1) });
-    let tasks: Vec<_> = (0..cfg.clients).map(|c| tokio::spawn(client(sh.clone(), c, seed * 31 + c as u64, cfg.ops_per_client, cfg.nkeys, cfg.multipart))).collect();
+    let tasks: Vec<_> = (0..cfg.clients).map(|c| tokio::spawn(client(sh.clone(), c, seed * 31 + c as u64, cfg.ops_per_client, cfg.nkeys, cfg.multipart, cfg.metastore))).collect();
     let mut h = Vec::new();
     for t in tasks {
         h.extend(t.await.expect("client task"));
@@ -201,8 +209,8 @@ pub async fn stale_incarnation_is_refused(store: &dyn ContractStore, val_base: V
     let put = |val, cond| Op::Put { key, val, cond };
     let first = store.call(&put(a, Cond::Create)).await;
     let Outcome::Reply(Reply::PutOk { etag: e1 }) = first else { return Err(format!("first create answered {first:?}")) };
-    let del = store.call(&Op::Delete { key }).await;
-    if del != Outcome::Reply(Reply::Deleted) {
+    let del = store.call(&Op::DeleteIfMatch { key, etag: e1.clone() }).await;
+    if del != Outcome::Reply(Reply::CondDeleted(true)) {
         return Err(format!("delete answered {del:?}"));
     }
     let second = store.call(&put(b, Cond::Create)).await;

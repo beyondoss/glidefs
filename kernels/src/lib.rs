@@ -47,6 +47,7 @@ pub mod seq_counter;
 pub mod snapshot_objects;
 pub mod snapshot_owner;
 pub mod snapshot_put;
+pub mod metastore_reply;
 pub mod store_probe;
 pub mod write_guard;
 pub mod write_order;

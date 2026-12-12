@@ -6,6 +6,7 @@ mod cli;
 mod config;
 mod block;
 mod oci;
+mod metastore;
 mod parse_object_store;
 mod sd_notify;
 mod storage_compatibility;
