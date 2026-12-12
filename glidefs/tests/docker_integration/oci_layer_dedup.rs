@@ -219,7 +219,7 @@ async fn bless_layered(
         let tmp = pull_layer_to_tempfile(client, &image, layer, &auth)
             .await
             .unwrap();
-        let stored = ensure_layer_stored(object_store, db_path, &layer.digest, tmp)
+        let stored = ensure_layer_stored(object_store, db_path, &layer.digest, tmp, glidefs::block::content_store::test_cond_delete(object_store))
             .await
             .unwrap();
         digests.push(layer.digest.clone());

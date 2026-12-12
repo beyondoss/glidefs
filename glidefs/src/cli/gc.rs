@@ -4230,7 +4230,8 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::metastore::CondDelete for HandCd {
         async fn delete_if_match(&self, key: &ObjectPath, etag: &str) -> std::result::Result<bool, String> {
-            if let Some((k, body)) = self.before.lock().take() {
+            let landing = self.before.lock().take();
+            if let Some((k, body)) = landing {
                 self.store.put(&k, body.into()).await.map_err(|e| e.to_string())?;
             }
             match self.store.head(key).await {
