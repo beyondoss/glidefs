@@ -3159,7 +3159,7 @@ impl ExportRouter {
                 ))
             })?;
         // The decisions are `promote_plan::step` (read, PUT, recheck, index, rollback); this loop performs the action it names and feeds back the reply.
-        use glidefs_kernels::promote_plan::{Act, Ev, Found, Guard, Idx, IxOut, Nonce, Outcome, Ph, PutOut, step};
+        use glidefs_kernels::promote_plan::{Act, Ev, Found, Guard, Idx, IxOut, Nonce, Outcome, Ph, PutOut, owner_of, pick_nonce, start, step};
         let idx_of = |entry: Option<ImageEntry>| match entry {
             None => Idx::Absent,
             Some(e) if e.pool == pool && e.manifest == manifest_name => Idx::Base,
@@ -3168,27 +3168,22 @@ impl ExportRouter {
         let present = Some(version.clone());
         // This attempt's nonce: derived from the caller's request id, so a retry after a crash finds its own base (`promote_plan::pick_nonce`); a
         // caller with no stable id gets a fresh one and the base is held (409) to a retry after a crash until its operator removes it.
-        let request_id = request_id.map(str::to_string).unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
-        let nonce = crate::block::base_trailer::attempt_nonce(&pool, base_name, &request_id);
+        let derived = request_id.map_or(0, |r| crate::block::base_trailer::derived_nonce(&pool, base_name, r));
+        let nonce = pick_nonce(request_id.map(|_| derived), derived, rand::random::<u128>());
         let snapshot_manifest = {
             let (m, _) = crate::block::base_trailer::split(&snapshot_bytes);
             m.to_vec()
         };
         // The version of the base this attempt wrote (the PUT's ETag, or the one read back with our nonce): the only version the rollback deletes.
         let mut base_etag: Option<String> = None;
-        let (mut puts, mut indexes) = (0u32, 0u32);
         let mut pre_existing = false;
-        let (mut ph, mut act) = step(Ph::Start, Ev::Source(fork_source_read(version.as_deref(), &present)));
+        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present)));
         let outcome = loop {
             let ev = match act {
                 Act::Done(o) => break o,
                 Act::PutBase => {
                     // Create-only: a base another writer created since is not replaced. A refused or ambiguous PUT reads the base at the name
-                    // (`ReadBase`), and the round is bounded (`attempts::Site::PromoteRound`): a base that keeps appearing and vanishing is an error.
-                    if puts > 0 && next_try(Site::PromoteRound, puts, true) == Next::GiveUp {
-                        return Err(promote_gave_up(name, sequence, base_name, "the base at the name kept appearing and vanishing"));
-                    }
-                    puts += 1;
+                    // (`ReadBase`); the kernel spends one of its `TRIES` per round and ends `Exhausted` when none is left.
                     match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce).await.map_err(RouterError::ContentStore)? {
                         BaseCreate::Landed(etag) => {
                             base_etag = etag;
@@ -3210,11 +3205,11 @@ impl ExportRouter {
                             let same = glidefs_kernels::promote_base::promote_verdict(Some(manifest), &snapshot_manifest) == glidefs_kernels::promote_base::Promote::AlreadyThere;
                             let idx = idx_of(self.load_image_entry(base_name).await?);
                             // A base with no trailer (a bless, or one written before the trailer) is no attempt's: foreign.
-                            let ours = found_nonce == Some(nonce);
-                            if ours {
+                            let owner = found_nonce.map_or(Nonce::Foreign, |t| owner_of(t, nonce));
+                            if owner == Nonce::Ours {
                                 base_etag = etag;
                             }
-                            Ev::Read(Some(Found { same_manifest: same, nonce: if ours { Nonce::Ours } else { Nonce::Foreign }, idx }))
+                            Ev::Read(Some(Found { same_manifest: same, nonce: owner, idx }))
                         }
                     }
                 }
@@ -3223,12 +3218,6 @@ impl ExportRouter {
                     Ev::Recheck(fork_source_read(version.as_deref(), &now))
                 }
                 Act::IndexCas => {
-                    if indexes > 0 && next_try(Site::PromoteRound, indexes, true) == Next::GiveUp {
-                        // The base is this attempt's and unindexed: counted, and a retry with the same request id resumes at the recheck.
-                        self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
-                        return Err(promote_gave_up(name, sequence, base_name, "the index entry could not be written or read back"));
-                    }
-                    indexes += 1;
                     match self.index_image(base_name, &pool, &manifest_name).await {
                         Ok(()) => Ev::Ix(IxOut::Created),
                         Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
@@ -3246,8 +3235,9 @@ impl ExportRouter {
                     // Roll back: delete the base this attempt wrote, at the version of its PUT (`promote_plan`'s `Delete`, `Guard::IfEtag`). A
                     // failed delete leaves the base unindexed and counted: it pins the packs it names until a retry with the same request id
                     // indexes it or deletes it, or an operator removes it.
-                    debug_assert!(guard == Guard::IfEtag);
+                    // Only the kernel's `IfEtag` guard is executable: an unguarded delete of "whatever is at the name" is refused (fail closed).
                     let deleted = match (&base_etag, &self.cond_delete) {
+                        _ if guard != Guard::IfEtag => Err("the plan named an unguarded delete".to_string()),
                         (Some(etag), Some(cd)) => content_store.delete_base_if(cd.as_ref(), &manifest_name, etag).await.map_err(|e| e.to_string()),
                         (None, _) => Err("the base's PUT returned no ETag to delete at".to_string()),
                         (_, None) => Err("the store has no conditional DELETE".to_string()),
@@ -3277,6 +3267,14 @@ impl ExportRouter {
                 Ok(false)
             }
             Outcome::Conflict | Outcome::Held | Outcome::IndexHeld => Err(RouterError::BaseConflict(base_name.to_string())),
+            Outcome::Exhausted => {
+                // The store kept answering ambiguously or with nothing: fail visibly. A base this attempt wrote stays, unindexed and counted; a retry
+                // with the same request id resumes at the recheck.
+                if base_etag.is_some() {
+                    self.unindexed_bases.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(promote_gave_up(name, sequence, base_name, "the store kept answering ambiguously or with nothing"))
+            }
             Outcome::SourceRefused(why) => Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' refused: {why:?}"))),
         }
     }
@@ -7842,7 +7840,7 @@ mod tests {
         let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/composed");
         let bytes = cs.get_snapshot("composed", snap.sequence).await.unwrap().unwrap();
         // Another attempt's base: same manifest, its own nonce, no index entry.
-        let theirs = crate::block::base_trailer::attempt_nonce("composed", "held", "their-request");
+        let theirs = crate::block::base_trailer::derived_nonce("composed", "held", "their-request");
         assert!(matches!(cs.create_base("bases/held", &bytes, &theirs).await.unwrap(), BaseCreate::Landed(_)));
 
         let held = router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("my-request")).await;

@@ -3479,7 +3479,7 @@ mod tests {
     /// names the nonce, the create-only PUT answers `Refused` for a second writer, and the delete-if removes only the version it names.
     #[tokio::test]
     async fn a_promoted_base_carries_its_attempts_nonce_and_is_deleted_only_at_its_version() {
-        use crate::block::base_trailer::attempt_nonce;
+        use crate::block::base_trailer::derived_nonce;
         use crate::metastore::CondDelete;
         struct Cd(Arc<dyn ObjectStore>);
         #[async_trait::async_trait]
@@ -3496,7 +3496,7 @@ mod tests {
         let store = test_store("db");
         let cd = Cd(Arc::clone(&store.object_store));
         let manifest = manifest_at(1, 0);
-        let (mine, theirs) = (attempt_nonce("p", "img", "a"), attempt_nonce("p", "img", "b"));
+        let (mine, theirs) = (derived_nonce("p", "img", "a"), derived_nonce("p", "img", "b"));
         let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &manifest, &mine).await.unwrap() else { panic!("the PUT lands") };
         assert_eq!(store.create_base("bases/img", &manifest, &theirs).await.unwrap(), BaseCreate::Refused, "create-only");
         assert_eq!(store.get_manifest("bases/img").await.unwrap().unwrap().0, manifest, "decoders see no trailer");

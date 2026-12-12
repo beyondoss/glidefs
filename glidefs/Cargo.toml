@@ -384,6 +384,7 @@ mut_ver_not_bumped = ["glidefs-kernels/mut_ver_not_bumped"]
 mut_zero_held_below_is_fenced = ["glidefs-kernels/mut_zero_held_below_is_fenced"]
 # `copy_verdict` mutants (kernels/Cargo.toml).
 mut_promote_no_recheck = ["glidefs-kernels/mut_promote_no_recheck"]
+mut_promote_retries_forever = ["glidefs-kernels/mut_promote_retries_forever"]
 mut_tag_fork_skips_recheck = ["glidefs-kernels/mut_tag_fork_skips_recheck"]
 mut_fork_ignores_tomb = ["glidefs-kernels/mut_fork_ignores_tomb"]
 mut_fork_ignores_inc_tomb = ["glidefs-kernels/mut_fork_ignores_inc_tomb"]

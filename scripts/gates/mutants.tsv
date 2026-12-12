@@ -182,6 +182,7 @@ mut_purge_admits_foreign	y	kernels	-
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_promote_indexes_before_recheck	y	kernels	-
 mut_promote_no_recheck	y	kernels	-
+mut_promote_retries_forever	y	kernels	-
 mut_promote_nonce_random	y	kernels	-
 mut_promote_rollback_ignores_etag	y	kernels	-
 mut_reap_not_lone	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-

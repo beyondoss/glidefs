@@ -599,6 +599,8 @@ mut_may_name_any_tok = []
 # copy_verdict (K6): `kernels/tests/copy_verdict.rs` and Verus red under each.
 # A fork commits without re-reading its source.
 mut_g3_no_recheck = []
+# An attempt's retry loops never give up (liveness: a store that keeps answering ambiguously keeps the promote looping for ever).
+mut_promote_retries_forever = []
 mut_promote_no_recheck = []
 mut_tag_fork_skips_recheck = []
 mut_fork_ignores_tomb = []
