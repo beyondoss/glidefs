@@ -34,7 +34,7 @@ type Vm = Arc<parking_lot::RwLock<VolumeManifest>>;
 /// Truth from the object store: per chunk, merge the pack indexes oldest ->
 /// newest and count entries with comp_length > 0.
 async fn oracle_live_blocks(cs: &ContentStore, vm: &Vm) -> u64 {
-    let chunks: Vec<(u32, Vec<u64>)> = vm
+    let chunks: Vec<(u32, Vec<glidefs::block::pack_ref::PackRef>)> = vm
         .read()
         .chunks
         .iter()
@@ -186,7 +186,7 @@ async fn compaction_preserves_count_and_tombstones() {
     assert!(vm.read().chunk_pack_ids(0).unwrap().len() > 16);
 
     let compact_cc: Arc<dyn BlockCache> = cc.clone();
-    let results = compact_if_needed(16, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    let results = compact_if_needed(16, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
         .await
         .unwrap();
     assert!(!results.is_empty(), "compaction should have run");
@@ -218,7 +218,7 @@ async fn flush_racing_compaction_keeps_count_exact() {
 
         let compact_cc: Arc<dyn BlockCache> = cc.clone();
         let no_idle = HashMap::new();
-        let test_owner = glidefs::block::content_store::PublishOwner::new("test", 0, 0);
+        let test_owner = glidefs::block::write_cache::compact::test_namer("test");
         let (compacted, flushed) = tokio::join!(
             compact_if_needed(16, 0.5, 0, &no_idle, &cs, &pic, &vm, &compact_cc, &test_owner),
             async {
@@ -333,7 +333,7 @@ async fn random_ops_match_model_and_oracle() {
                         if nz { live.insert(b); } else { live.remove(&b); }
                     }
                     if op == 5 {
-                        let _ = compact_if_needed(2, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
+                        let _ = compact_if_needed(2, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
                     }
                     assert_stored(&cs, &vm, live.len() as u64, &format!("seed {seed} step {step}")).await;
                 }
@@ -348,8 +348,8 @@ async fn fresh_index_cache() -> (Arc<PackIndexCache>, TempDir) {
     (pic, dir)
 }
 
-fn pack_key(chunk: u32, pack: u64) -> object_store::path::Path {
-    object_store::path::Path::from(format!("test/chunks/{chunk:04}/{pack:016x}.pack"))
+fn pack_key(chunk: u32, pack: glidefs::block::pack_ref::PackRef) -> object_store::path::Path {
+    object_store::path::Path::from(pack.key("test", chunk))
 }
 
 /// A flush whose pack indexes are not in the cache fetches them: the count

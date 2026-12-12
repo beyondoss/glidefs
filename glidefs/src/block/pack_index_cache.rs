@@ -1,7 +1,7 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 //! Two-tier pack index cache backed by foyer HybridCache.
 //!
-//! Keyed by PackId (u64). Each entry stores the block index for one pack,
+//! Keyed by `PackRef::cache_key` (128 bits). Each entry stores the block index for one pack,
 //! enabling block-level resolution without round-tripping to S3.
 //!
 //! Memory tier holds parsed `Vec<PackIndexEntry>` directly (~100ns lookup).
@@ -18,7 +18,8 @@ use foyer::{
 };
 
 use super::block_map::Blake3Hash;
-use super::pack::{PackId, PackIndexEntry, PACK_HEADER_SIZE};
+use super::pack::{PackIndexEntry, PACK_HEADER_SIZE};
+use super::pack_ref::PackRef;
 
 /// Default memory tier: 64MB.
 const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
@@ -85,7 +86,7 @@ impl Code for CachedPackIndex {
 /// process. The cache therefore owns the runtime its tasks run on: dropping the cache closes it
 /// (flushing the SSD tier) and shuts the runtime down, which drops the tasks and the fd.
 pub struct PackIndexCache {
-    inner: HybridCache<PackId, CachedPackIndex>,
+    inner: HybridCache<u128, CachedPackIndex>,
     /// `Some` until `Drop` hands it to the closing thread.
     runtime: Option<OwnedRuntime>,
     /// Tests: while set, every read answers an error, as a failing disk tier does.
@@ -197,7 +198,7 @@ impl PackIndexCache {
                         .with_name("glidefs-pack-index-cache")
                         .memory(memory_bytes)
                         .with_eviction_config(EvictionConfig::S3Fifo(S3FifoConfig::default()))
-                        .with_weighter(|_key: &PackId, value: &CachedPackIndex| {
+                        .with_weighter(|_key: &u128, value: &CachedPackIndex| {
                             value.0.len() * std::mem::size_of::<PackIndexEntry>()
                         })
                         .storage()
@@ -222,27 +223,27 @@ impl PackIndexCache {
     }
 
     /// The one read of the cache: an error is a counted miss (`failloud::cache_read`), the caller fetches the index from the store.
-    async fn read(&self, pack_id: PackId) -> Option<foyer::HybridCacheEntry<PackId, CachedPackIndex>> {
+    async fn read(&self, pack: PackRef) -> Option<foyer::HybridCacheEntry<u128, CachedPackIndex>> {
         #[cfg(test)]
         if self.read_fails.load(std::sync::atomic::Ordering::SeqCst) {
-            return crate::failloud::cache_read::<_, &str>(Err("injected read error"), &|| format!("pack {pack_id:016x}"));
+            return crate::failloud::cache_read::<_, &str>(Err("injected read error"), &|| format!("pack {pack}"));
         }
-        crate::failloud::cache_read(self.inner.get(&pack_id).await, &|| format!("pack {pack_id:016x}"))
+        crate::failloud::cache_read(self.inner.get(&pack.cache_key()).await, &|| format!("pack {pack}"))
     }
 
     /// Get all index entries for a pack.
     ///
     /// Returns an `Arc<[PackIndexEntry]>` — callers share the cached slice
     /// without cloning ~14 KB of entry data per call.
-    pub async fn get_entries(&self, pack_id: PackId) -> Option<Arc<[PackIndexEntry]>> {
-        let entry = self.read(pack_id).await?;
+    pub async fn get_entries(&self, pack: PackRef) -> Option<Arc<[PackIndexEntry]>> {
+        let entry = self.read(pack).await?;
         Some(Arc::clone(&entry.value().0))
     }
 
     /// Insert pack index entries into the cache (fire-and-forget).
-    pub fn insert_entries(&self, pack_id: PackId, entries: &[PackIndexEntry]) {
+    pub fn insert_entries(&self, pack: PackRef, entries: &[PackIndexEntry]) {
         self.inner
-            .insert(pack_id, CachedPackIndex(Arc::from(entries)));
+            .insert(pack.cache_key(), CachedPackIndex(Arc::from(entries)));
     }
 
     /// Look up a single block by chunk_offset within a cached pack index.
@@ -250,11 +251,11 @@ impl PackIndexCache {
     /// Returns `(hash, pack_offset, comp_length)` on hit.
     pub async fn lookup_block(
         &self,
-        pack_id: PackId,
+        pack: PackRef,
         chunk_offset: u32,
     ) -> Option<(Blake3Hash, u32, u32)> {
         // A disk-cache read error is served as a miss (the caller fetches the index from the store), counted so a failing disk shows.
-        let entry = self.read(pack_id).await?;
+        let entry = self.read(pack).await?;
         let entries = &entry.value().0;
         entries
             .binary_search_by_key(&chunk_offset, |e| e.chunk_offset)
@@ -272,10 +273,10 @@ impl PackIndexCache {
     }
 
     /// Collect all block hashes across multiple packs (for flush dedup).
-    pub async fn known_hashes(&self, pack_ids: &[PackId]) -> HashSet<Blake3Hash> {
+    pub async fn known_hashes(&self, packs: &[PackRef]) -> HashSet<Blake3Hash> {
         let mut hashes = HashSet::new();
-        for &pack_id in pack_ids {
-            if let Some(entries) = self.get_entries(pack_id).await {
+        for &pack in packs {
+            if let Some(entries) = self.get_entries(pack).await {
                 for entry in entries.iter() {
                     hashes.insert(entry.hash);
                 }
@@ -297,10 +298,10 @@ impl PackIndexCache {
     /// incomplete map could cause the caller to skip a necessary upload
     /// (e.g., treating a zero block as deduped when a non-zero entry exists
     /// in the uncached pack). Callers must treat `None` as "dedup unsafe."
-    pub async fn existing_blocks(&self, pack_ids: &[PackId]) -> Option<ExistingBlocks> {
+    pub async fn existing_blocks(&self, packs: &[PackRef]) -> Option<ExistingBlocks> {
         let mut map = ExistingBlocks::new();
-        for &pack_id in pack_ids {
-            let entries = self.get_entries(pack_id).await?;
+        for &pack in packs {
+            let entries = self.get_entries(pack).await?;
             for entry in entries.iter() {
                 map.insert(entry.chunk_offset, (entry.hash, entry.comp_length));
             }
@@ -414,7 +415,9 @@ fn extent_decode(data: &[u8]) -> Option<Vec<PackIndexEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::pack::new_pack_id;
+    fn new_pack_id() -> PackRef {
+        PackRef::Chunk(crate::block::pack::new_pack_id())
+    }
     use tempfile::TempDir;
 
     /// Small cache sizes for tests (foyer needs real directories).
@@ -480,7 +483,7 @@ mod tests {
     async fn test_miss_returns_none() {
         let tmp = TempDir::new().unwrap();
         let cache = open_test_cache(tmp.path()).await;
-        assert!(cache.get_entries(0xDEADBEEF).await.is_none());
+        assert!(cache.get_entries(PackRef::Chunk(0xDEADBEEF)).await.is_none());
     }
 
     #[tokio::test]
@@ -531,7 +534,7 @@ mod tests {
         cache.insert_entries(pack1, &[make_entry(0)]);
 
         // One real pack + one missing pack — should not error.
-        let hashes = cache.known_hashes(&[pack1, 0xDEADBEEF]).await;
+        let hashes = cache.known_hashes(&[pack1, PackRef::Chunk(0xDEADBEEF)]).await;
         assert_eq!(hashes.len(), 1);
     }
 
@@ -684,8 +687,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cache = open_test_cache(tmp.path()).await;
 
-        let pack_a = 0xAAAA;
-        let pack_b = 0xBBBB;
+        let pack_a = PackRef::Chunk(0xAAAA);
+        let pack_b = PackRef::Chunk(0xBBBB);
         cache.insert_entries(pack_a, &[make_entry(0), make_entry(1)]);
         cache.insert_entries(pack_b, &[make_entry(1), make_entry(2)]);
 
@@ -703,8 +706,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cache = open_test_cache(tmp.path()).await;
 
-        let pack_a = 0xAAAA;
-        let pack_missing = 0xDEAD;
+        let pack_a = PackRef::Chunk(0xAAAA);
+        let pack_missing = PackRef::Chunk(0xDEAD);
         cache.insert_entries(pack_a, &[make_entry(0)]);
         // pack_missing is NOT in the cache.
 
@@ -732,8 +735,8 @@ mod tests {
     async fn test_live_blocks_after_overwrite_zero_and_unzero() {
         let tmp = TempDir::new().unwrap();
         let cache = open_test_cache(tmp.path()).await;
-        cache.insert_entries(0xA, &[make_entry(0), make_entry(1), make_entry(2)]);
-        let existing = cache.existing_blocks(&[0xA]).await.unwrap();
+        cache.insert_entries(PackRef::Chunk(0xA), &[make_entry(0), make_entry(1), make_entry(2)]);
+        let existing = cache.existing_blocks(&[PackRef::Chunk(0xA)]).await.unwrap();
         assert_eq!(live_blocks_after(&existing, []), Some(3));
         // overwrite 1 with new data: still 3
         assert_eq!(live_blocks_after(&existing, [(1, true)]), Some(3));
@@ -745,8 +748,8 @@ mod tests {
         assert_eq!(live_blocks_after(&existing, [(9, false)]), Some(3));
 
         // zero -> data: tombstone at 1 in a newer pack, then written again.
-        cache.insert_entries(0xB, &[tombstone(1)]);
-        let existing = cache.existing_blocks(&[0xA, 0xB]).await.unwrap();
+        cache.insert_entries(PackRef::Chunk(0xB), &[tombstone(1)]);
+        let existing = cache.existing_blocks(&[PackRef::Chunk(0xA), PackRef::Chunk(0xB)]).await.unwrap();
         assert_eq!(live_blocks_after(&existing, []), Some(2));
         assert_eq!(live_blocks_after(&existing, [(1, true)]), Some(3));
         // zeroing the tombstone again: unchanged
