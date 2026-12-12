@@ -117,7 +117,7 @@ pub fn info(s: Site) -> SiteInfo {
         GcClaimTakeBack => s!("collector: a claim PUT that errored may have landed: DELETE it", CS, "self.take_back(&path, \"pack claim\").await;"),
         GcReclaimMarkerDelete => s!("collector: DELETE a reclaimable marker", GC, "content_store.delete_marker(&key).await"),
         GcDeleteDecision => s!("collector: delete or release after the second scan (gc_liveness::delete_decision)", GC, "gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)"),
-        GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_chunk_pack(chunk_idx, pack_id).await?"),
+        GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_chunk_pack(chunk_idx, crate::block::pack_ref::PackRef::Chunk(pack_id)).await?"),
         GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claim(chunk_idx, pack_id, token).await {"),
         GcPassFails => s!("collector: an I/O error ends the pass (`?`)", GC, "let (token, expires_ms) = if leased { acquire_lease(content_store.object_store(), &lease_key, now_ms()).await? }"),
         WrMarkerPut => s!("writer: PUT the pending-publish marker before the first byte of the pack", CS, "let marker = self.put_marker(chunk_idx, id, owner).await?;"),
