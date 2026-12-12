@@ -4,3 +4,9 @@
 # tracker = "QUEUE row id"
 # wired_by = "lane/PR that will wire it"
 # since = "YYYY-MM-DD"
+
+[[ahead]]
+fn = "pack_window"
+tracker = "gfs-pack-window-wiring"
+wired_by = "G3 pack window wiring lane"
+since = "2026-12-11"
