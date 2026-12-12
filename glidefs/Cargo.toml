@@ -227,6 +227,7 @@ mut_publish_under_other_reservation = ["glidefs-kernels/mut_publish_under_other_
 mut_recover_ignores_reservation = ["glidefs-kernels/mut_recover_ignores_reservation"]
 mut_wait_never_gives_up = ["glidefs-kernels/mut_wait_never_gives_up"]
 mut_wait_ignores_deadline = ["glidefs-kernels/mut_wait_ignores_deadline"]
+mut_unknown_version_is_same = ["glidefs-kernels/mut_unknown_version_is_same"]
 mut_release_before_late_register_returns = ["glidefs-kernels/mut_release_before_late_register_returns"]
 mut_reserve_grants_a_taken_name = ["glidefs-kernels/mut_reserve_grants_a_taken_name"]
 mut_reserve_overcommits = ["glidefs-kernels/mut_reserve_overcommits"]
