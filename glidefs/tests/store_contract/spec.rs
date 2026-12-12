@@ -46,7 +46,7 @@
 //! * **C14 retryable conflict** ([`SpecCfg::conflict_409`], real S3 only): S3 answers 409 to a conditional write (create-only or
 //!   If-Match) that races another request on the key. object_store retries it on an If-Match write only; a create-only 409 is NOT retried
 //!   and reads at once as `AlreadyExists`, as does an If-Match 409 when its retries run out. So on S3 a create-only `AlreadyExists`
-//!   does not prove the key exists: S3 answers a create-only 409 when a concurrent DELETE of the key succeeded first ("a delete happened concurrently"; S3 user guide, conditional writes), so the key may be absent and the caller must re-read or verify (finding F5). The spec models it so: the DELETE is a recorded call that linearizes first, and the rejected create leaves the state as it is. That answer is a retryable conflict, not a contract failure: the write was not applied (or was applied by its own
+//!   does not prove the key exists: S3 answers a create-only 409 ONLY when a concurrent DELETE of the key succeeded first (the checker admits the key absent only if a Delete or DeleteIfMatch of that key was called before the create returned, else the reply is strict, `Reply::ExistsNoDelete`) ("a delete happened concurrently"; S3 user guide, conditional writes), so the key may be absent and the caller must re-read or verify (finding F5). The spec models it so: the DELETE is a recorded call that linearizes first, and the rejected create leaves the state as it is. That answer is a retryable conflict, not a contract failure: the write was not applied (or was applied by its own
 //!   earlier attempt, C10). A 409 never reads as `Precondition`, which therefore stays strict.
 //! * **C1-mp multipart create-only**: a multipart upload whose `CompleteMultipartUpload` carries `If-None-Match: *` is a create-only
 //!   write whose condition is tested AT COMPLETE, not at initiate: it is applied iff the key is absent when Complete lands, so a key
@@ -133,6 +133,9 @@ pub enum Op {
 pub enum Reply {
     PutOk { etag: String },
     AlreadyExists,
+    /// A create-only `AlreadyExists` that no DELETE of the key can explain (C14): made by the checker from an `AlreadyExists` under
+    /// `conflict_409`, never by a store. It is strict: the key exists.
+    ExistsNoDelete,
     Precondition,
     NotFound,
     Got { val: Val, etag: String },
@@ -313,6 +316,7 @@ impl State {
                 vec![s]
             }
             (Op::Put { key, cond, .. }, Reply::AlreadyExists) if matches!(cond, Cond::Create | Cond::CreateMultipart) || (cfg.conflict_409 && matches!(cond, Cond::IfMatch(_))) => self.rejected(book, cfg, op, *key, cond, true),
+            (Op::Put { key, cond, .. }, Reply::ExistsNoDelete) if matches!(cond, Cond::Create | Cond::CreateMultipart) => self.rejected(book, SpecCfg { conflict_409: false, ..cfg }, op, *key, cond, true),
             (Op::Put { key, cond, .. }, Reply::Precondition) if matches!(cond, Cond::IfMatch(_)) => self.rejected(book, cfg, op, *key, cond, false),
             (Op::Get { key }, Reply::Got { val, etag }) => self.shows(book, *key, Some(*val), etag).into_iter().collect(),
             (Op::Head { key }, Reply::Head { etag }) => self.shows(book, *key, None, etag).into_iter().collect(),

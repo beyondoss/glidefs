@@ -51,7 +51,9 @@ async fn every_mutant_store_makes_the_suite_red() {
     for m in Mutant::ALL {
         // few keys: the racing mutants need two writers on one key
         let cfg = SuiteCfg { histories: 200, seed: 9000, nkeys: 3, multipart: true, ..SuiteCfg::CI };
-        let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_err();
+        // red under the CI spec AND under the S3 spec (C14: a 409 on a create is admitted only behind a delete)
+        let s3 = SuiteCfg { spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..cfg };
+        let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_err() && conformance(s3, fresh(Faults::SOME, Some(m))).await.is_err();
         let red_scenario = stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(m))(1), 1 << 40).await.is_err();
         if !red_suite && !red_scenario {
             green.push(m);
@@ -309,7 +311,7 @@ async fn a_store_that_refuses_every_conditional_write_passes_the_checker_and_fai
     impl ContractStore for Always409 {
         async fn call(&self, op: &Op) -> Outcome {
             match op {
-                Op::Put { cond: Cond::Create | Cond::CreateMultipart | Cond::IfMatch(_), .. } => Outcome::Reply(Reply::AlreadyExists),
+                Op::Put { cond: Cond::IfMatch(_), .. } => Outcome::Reply(Reply::AlreadyExists),
                 _ => self.0.call(op).await,
             }
         }
@@ -317,7 +319,20 @@ async fn a_store_that_refuses_every_conditional_write_passes_the_checker_and_fai
     let s3 = SpecCfg { lost_retry_rejects: true, conflict_409: true };
     let cfg = SuiteCfg { histories: 20, multipart: true, spec: s3, ..SuiteCfg::CI };
     let sum = conformance(cfg, |seed| Arc::new(Always409(backend(FaultStore::new(seed, Faults::NONE, None))))).await.expect("the checker accepts it (C14)");
-    assert!(sum.landed_at_least(&["put:create", "put:if-match"], 3).is_err(), "{sum:?}");
+    assert!(sum.landed_at_least(&["put:if-match"], 3).is_err(), "{sum:?}");
+    // a store that 409s CREATES with no delete anywhere is not C14 (a create-only 409 needs a concurrent delete): the checker refuses it
+    struct Spurious(Arc<dyn ContractStore>);
+    #[async_trait::async_trait]
+    impl ContractStore for Spurious {
+        async fn call(&self, op: &Op) -> Outcome {
+            match op {
+                Op::Put { key, cond: Cond::Create, .. } if key % 3 == 0 => Outcome::Reply(Reply::AlreadyExists),
+                _ => self.0.call(op).await,
+            }
+        }
+    }
+    let nodel = SuiteCfg { histories: 20, ..cfg };
+    assert!(conformance(nodel, |seed| Arc::new(Spurious(backend(FaultStore::new(seed, Faults::NONE, None))))).await.is_err(), "a create 409 with no delete was admitted");
     let honest = conformance(cfg, |seed| backend(FaultStore::new(seed, Faults::NONE, None))).await.unwrap();
     honest.landed_at_least(&["put:overwrite", "put:create", "put:if-match", "delete-if", "put:create-mp"], 3).unwrap();
 }
@@ -330,6 +345,23 @@ fn a_409_is_a_retryable_conflict_and_never_a_precondition() {
     check(&[first.clone(), cas(Reply::AlreadyExists)], s3).unwrap(); // object_store reads an exhausted 409 as AlreadyExists
     assert!(check(&[first.clone(), cas(Reply::AlreadyExists)], NO).is_err(), "only a backend that can 409 may refuse a true condition so");
     assert!(check(&[first, cas(Reply::Precondition)], s3).is_err(), "a 412 at the CURRENT version is not a conflict");
+}
+
+/// Review M1: a create-only 409 means a concurrent DELETE won (S3 user guide), so the key may be absent only behind a delete of that key.
+#[test]
+fn a_create_409_is_admitted_only_behind_a_delete_of_the_key() {
+    let s3 = SpecCfg { conflict_409: true, ..NO };
+    let create = |o| ev(1, 5, 8, put(0, 2, Cond::Create), r(o));
+    // no delete anywhere: the key is absent and the 409 has no cause
+    assert!(check(&[create(Reply::AlreadyExists)], s3).is_err());
+    // a delete of ANOTHER key does not explain it
+    assert!(check(&[ev(0, 1, 2, Op::Delete { key: 1 }, r(Reply::NotFound)), create(Reply::AlreadyExists)], s3).is_err());
+    // a delete of the key, called before the create returned (it overlaps), does
+    check(&[ev(0, 6, 9, Op::Delete { key: 0 }, r(Reply::NotFound)), create(Reply::AlreadyExists)], s3).unwrap();
+    // a delete called only after the create returned does not
+    assert!(check(&[create(Reply::AlreadyExists), ev(0, 9, 10, Op::Delete { key: 0 }, r(Reply::NotFound))], s3).is_err());
+    // with the key present the 409 is just a refusal
+    check(&[ev(0, 1, 2, put(0, 1, Cond::Overwrite), ok("e1")), create(Reply::AlreadyExists)], s3).unwrap();
 }
 
 #[test]
@@ -401,9 +433,9 @@ mod live_tests {
     /// Every put kind and the conditional delete must have been ANSWERED YES some times: a store that 409s or refuses every conditional
     /// write passes the checker (C14) and fails here.
     const LANDED: [&str; 4] = ["put:overwrite", "put:create", "put:if-match", "delete-if"];
-    /// object_store retries 5xx and 409 on a conditional write (C10 second half, C14).
+    /// The live S3 client has `max_retries` 0, so no retry can reject a write's own landing (`lost_retry_rejects` off); a 409 is C14.
     fn s3_cfg() -> SuiteCfg {
-        SuiteCfg { histories: histories(20), multipart: true, spec: SpecCfg { lost_retry_rejects: true, conflict_409: true }, ..SuiteCfg::CI }
+        SuiteCfg { histories: histories(20), multipart: true, spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..SuiteCfg::CI }
     }
     /// Run `body`; then ALWAYS `cleanup`, whether `body` passed or panicked; then give `body`'s result back.
     async fn guarded<T>(body: impl std::future::Future<Output = T>, cleanup: impl std::future::Future<Output = ()>) -> T {
@@ -446,16 +478,18 @@ mod live_tests {
                 let base = Path::from(format!("glidefs-store-contract/{run}"));
                 // the cleanup is requests too: one LIST page per 1,000 keys, one DELETE each, all spent
                 cleanup_budget.spend();
-                let keys: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_default();
+                let keys: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_else(|e| panic!("cleanup: LIST of glidefs-store-contract/{run} failed ({e}): its objects may remain"));
+                let mut undeleted = 0;
                 for m in keys {
                     cleanup_budget.spend();
                     if let Err(e) = store.delete(&m.location).await {
                         eprintln!("cleanup: could not delete {}: {e}", m.location);
+                        undeleted += 1;
                     }
                 }
                 cleanup_budget.spend();
-                let left: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_default();
-                assert!(left.is_empty(), "cleanup left {} objects under glidefs-store-contract/{run}", left.len());
+                let left: Vec<_> = store.list(Some(&base)).try_collect().await.unwrap_or_else(|e| panic!("cleanup: the final LIST failed ({e}): objects may remain"));
+                assert!(left.is_empty() && undeleted == 0, "cleanup left {} objects ({undeleted} deletes failed) under glidefs-store-contract/{run}", left.len());
             },
         )
         .await;

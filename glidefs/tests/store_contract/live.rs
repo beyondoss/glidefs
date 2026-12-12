@@ -77,7 +77,7 @@ fn s3_options() -> Vec<(String, String)> {
 /// The store and conditional delete for a bucket, under a random prefix `run`. The conditional delete is the production one; the store is
 /// built with the production options and ONE difference: `max_retries` 0 (production keeps the default 10), because `object_store` retries
 /// inside one call, where nothing can count the requests: with none, one call is one request and [`Budget`] counts requests, not calls. A 5xx or
-/// a timeout is then an ambiguous answer (C10) at once, which the spec already allows (`lost_retry_rejects` stays on: a superset).
+/// a timeout is then an ambiguous answer (C10) at once, which the spec already allows (the leg's spec has `lost_retry_rejects` off: no retry exists to reject a write's own landing).
 pub fn s3(bucket: &str, run: &str) -> (Arc<dyn ObjectStore>, Arc<dyn ConditionalDelete>, Path) {
     let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}").parse().unwrap();
     let mut b = AmazonS3Builder::new().with_url(url.to_string()).with_retry(object_store::RetryConfig { max_retries: 0, ..Default::default() });

@@ -56,6 +56,12 @@ pub fn check(h: &[Event], cfg: SpecCfg) -> Result<(), Violation> {
                 book.bind(*val, etag).map_err(|m| fail(m))?;
                 es.push(e.clone());
             }
+            // C14: a create-only 409 means a concurrent DELETE won. With no delete of the key called before this create returned, the key exists.
+            (Op::Put { key, cond: Cond::Create | Cond::CreateMultipart, .. }, Outcome::Reply(Reply::AlreadyExists))
+                if cfg.conflict_409 && !h.iter().any(|d| matches!(&d.op, Op::Delete { key: k } | Op::DeleteIfMatch { key: k, .. } if k == key) && d.call < e.ret) =>
+            {
+                es.push(Event { outcome: Outcome::Reply(Reply::ExistsNoDelete), ..e.clone() });
+            }
             (_, Outcome::Reply(Reply::Corrupt)) => return Err(fail("C4: a read returned bytes no write produced".into())),
             _ => es.push(e.clone()),
         }

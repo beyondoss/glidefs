@@ -64,12 +64,14 @@ pub enum Mutant {
     MultipartIgnoresCondition,
     /// C1-mp: a multipart create-only upload tests the key at INITIATE and writes at Complete: a key created in between is overwritten.
     MultipartCondAtInitiate,
+    /// C14: a third of the create-only PUTs on an ABSENT key answer `AlreadyExists` with no delete anywhere (S3 409s only for a concurrent delete).
+    Spurious409OnCreate,
     /// C11: a quarter of the acknowledged writes are lost right after the acknowledgement.
     DropsAckedWrite,
 }
 
 impl Mutant {
-    pub const ALL: [Mutant; 14] = [
+    pub const ALL: [Mutant; 15] = [
         Mutant::IfMatchIgnoresEtag,
         Mutant::CreateOverwrites,
         Mutant::CasNotAtomic,
@@ -83,6 +85,7 @@ impl Mutant {
         Mutant::RangeOffByOne,
         Mutant::MultipartIgnoresCondition,
         Mutant::MultipartCondAtInitiate,
+        Mutant::Spurious409OnCreate,
         Mutant::DropsAckedWrite,
     ];
 }
@@ -240,6 +243,9 @@ impl ObjectStore for FaultStore {
         match &opts.mode {
             PutMode::Update(_) if self.is(Mutant::IfMatchIgnoresEtag) => opts = PutOptions::default(),
             PutMode::Create if self.is(Mutant::CreateOverwrites) => opts = PutOptions::default(),
+            PutMode::Create if self.is(Mutant::Spurious409OnCreate) && self.rand() % 3 == 0 && self.0.mem.head(location).await.is_err() => {
+                return Err(Error::AlreadyExists { path: location.to_string(), source: "409 with no delete".into() });
+            }
             PutMode::Update(v) if self.is(Mutant::CasNotAtomic) => {
                 // test, yield, write: not one step
                 let cur = self.0.mem.head(location).await.ok().and_then(|m| m.e_tag);
