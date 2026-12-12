@@ -1025,7 +1025,7 @@ impl ContentStore {
     }
 
     /// Download a versioned snapshot manifest and its ETag. None if not found.
-    async fn get_snapshot_versioned(
+    pub async fn get_snapshot_versioned(
         &self,
         name: &str,
         sequence: u64,
