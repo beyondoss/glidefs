@@ -3444,8 +3444,10 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::clone(&faulty) as _;
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let (a, b): (PackId, PackId) = (0x6767676767676701, 0x6767676767676702);
-        cs.put_chunk_pack(0, a, vec![0u8; 100]).await.unwrap();
-        cs.put_chunk_pack(0, b, vec![0u8; 100]).await.unwrap();
+        // Real packs of one content (a writer re-uploading the same bytes under a key must find them verified), each with its marker: the
+        // holder has no manifest and no definition, so the markers are reclaimable and the packs are unnamed.
+        cs.stream_chunk_pack(0, a, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
+        cs.stream_chunk_pack(0, b, one_block_pack(1), 4096, &owner("vm1", 1)).await.unwrap();
         // The first matching delete is a pack's (the packs go before the claims): it fails, once.
         faulty.flaky_delete.lock().unwrap().push((".pack".into(), 1));
         let mut state = new_gc_state_for_test();
