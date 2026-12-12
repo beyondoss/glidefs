@@ -295,6 +295,7 @@ mut_reap_unexpired	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_a
 mut_rebase_overwrites_counters	y	kernels	head_kernel
 mut_rebase_when_manifest_moved	y	kernels	head_kernel
 mut_reclaim_skips_recheck	y	kernels	-
+mut_reclaim_without_id_claim	-	glidefs:test_a_sweep_never_stops_a_device_a_register_holds	-
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
 mut_reissue_delete_on_retry	y	kernels	-

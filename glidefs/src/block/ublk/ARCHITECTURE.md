@@ -264,7 +264,7 @@ returns recovered_count
         │
         ▼
 for each ublk-char device NOT recovered and NOT in API exports:
-        kill_dev(dev_id) + del_dev(dev_id)  (parallel, ORPHAN_SWEEP_CONCURRENCY)
+        claim the id (try_claim_id; a register holding it wins) -> re-read -> reclaim_verdict -> kill_dev + del_dev  (parallel, ORPHAN_SWEEP_CONCURRENCY)
 ```
 
 ### Worker lifecycle
