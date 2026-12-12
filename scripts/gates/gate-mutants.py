@@ -29,7 +29,7 @@ def feats(text):
     for m in re.finditer(r"^(mut_\w+)\s*=\s*\[([^\]]*)\]", text, re.M): out[m.group(1)] = m.group(2)
     return out
 K, G = feats(rd("kernels/Cargo.toml")), feats(rd("glidefs/Cargo.toml"))
-MODELS_TOML = rd("models/Cargo.toml")
+MODELS_TOML = rd("models/Cargo.toml") if os.path.exists(os.path.join(tree, "models/Cargo.toml")) else ""
 declared = set(K) | set(G)
 rows = {}
 for l in rd(REG).split("\n"):
