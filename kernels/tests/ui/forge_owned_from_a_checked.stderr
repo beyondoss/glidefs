@@ -1,0 +1,5 @@
+error[E0599]: no function or associated item named `applied` found for struct `glidefs_kernels::head_kernel::Owned` in the current scope
+ --> tests/ui/forge_owned_from_a_checked.rs:5:12
+  |
+5 |     Owned::applied(c)
+  |            ^^^^^^^ function or associated item not found in `glidefs_kernels::head_kernel::Owned`

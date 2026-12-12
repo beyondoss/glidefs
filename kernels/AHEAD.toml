@@ -1,0 +1,12 @@
+# Kernels built ahead of their production wiring (gate-mutants.py, KERNEL-UNUSED). One entry per kernel module or fn allowed to have no production caller.
+# [[ahead]]
+# fn = "module" or "module::fn"
+# tracker = "QUEUE row id"
+# wired_by = "lane/PR that will wire it"
+# since = "YYYY-MM-DD"
+
+[[ahead]]
+fn = "head_kernel"
+tracker = "gfs-head-register-wiring"
+wired_by = "#236"
+since = "2026-12-12"

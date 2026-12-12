@@ -1,6 +1,6 @@
 //! How many times a loop tries before it gives up, and how long it waits between tries: pure over the count of failed tries, proven with
 //! Verus, called verbatim by every bounded retry in `glidefs` (the publish's rebase, the attach seize, the purge claim, the drain pass,
-//! the zero-copy backfill, the blob hold, the NBD connect, the ublk device-map write). Each loop used to carry its own literal (`for _ in 0..3`), so "gives up after
+//! the zero-copy backfill, the blob hold, the NBD connect, the ublk device-map write, the pack re-upload). Each loop used to carry its own literal (`for _ in 0..3`), so "gives up after
 //! N" was a comment; now the bound is one named [`Site`] and the verdict one function.
 //!
 //! `failed` is the number of tries that have failed so far, counting the one that just did. [`next_try`] says [`Next::Again`] only while
@@ -44,6 +44,11 @@ pub enum Site {
     /// `cli::gc::remove_own_claim`: the collector's delete of its own layer or blob claim failed; then the claim is counted and left (only the
     /// owner's token may remove it, so a later pass cannot).
     ClaimRelease,
+    /// `ContentStore::stream_chunk_pack`: the HEAD after the claims listing found the pack gone (a collector deleted it between our upload and
+    /// the listing); the writer uploads it again, then gives up with `PackMissing`.
+    PackReupload,
+    /// `ContentStore::upload_pack`'s single PUT: a create-only PUT answered `AlreadyExists` and the HEAD found the key absent (`pack_put`); then an error.
+    PackCreate,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -57,6 +62,8 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::PackReupload => 3,
+        Site::PackCreate => 3,
     }
 }
 
@@ -76,6 +83,8 @@ pub fn bound(s: Site) -> (n: u32)
         Site::NbdConnect => 10,
         Site::DeviceMapWrite => 8,
         Site::ClaimRelease => 3,
+        Site::PackReupload => 3,
+        Site::PackCreate => 3,
     }
 }
 
