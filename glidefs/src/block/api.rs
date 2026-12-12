@@ -586,6 +586,11 @@ async fn create_or_attach_volume(
             }
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
+        // D29: a restore in place (a snapshot of this very volume as its own source) is refused. The collector's soundness (Theorem H)
+        // covers a copy into a NEW manifest name; no production state reaches this, and a refusal is cheaper than a proof for it.
+        if src.snapshot_sequence.is_some() && src.manifest_name.as_deref() == Some(name) {
+            return error_response(StatusCode::CONFLICT, &format!("restore in place is not supported: {name} cannot be restored from its own snapshot"));
+        }
         let config = ExportConfig {
             name: name.to_string(),
             size_gb: req.size_gb,
@@ -4412,6 +4417,31 @@ mod tests {
         // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// D29: a snapshot restored into its own volume's name is refused with 409 and writes nothing.
+    #[tokio::test]
+    async fn restore_in_place_is_refused_with_409() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        // A node that holds no definition of `base` (the definition is read from the store, so drop it): the name is new to it.
+        use futures::TryStreamExt;
+        use object_store::ObjectStore as _;
+        let defs: Vec<_> = store.inner.list(None).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|m| m.location.as_ref().ends_with("base/export.json")).collect();
+        assert_eq!(defs.len(), 1, "{defs:?}");
+        store.inner.delete(&defs[0].location).await.unwrap();
+        let router = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        store.reset();
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{}", store.table());
+        assert_eq!(store.total("PUT"), 0, "a refused restore writes nothing:\n{}", store.table());
     }
 
     /// The fleet's create and delete: a fork of a source (the index GET is the one `index/images/` is for an image) carrying an attach token, then its purge under that token, against a counting store.
