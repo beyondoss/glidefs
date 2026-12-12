@@ -8207,6 +8207,9 @@ mod tests {
         probe: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
         held: parking_lot::Mutex<Vec<(String, bool)>>,
         fail_epoch: AtomicU32,
+        /// Capture (head bytes, snapshot bytes) as a snapshot PUT lands.
+        capture_at_snapshot: std::sync::atomic::AtomicBool,
+        at_snapshot: parking_lot::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     /// Fail the next DELETEs (a take-back that the store does not confirm).
     fail_delete: AtomicU32,
         /// When a key ending in `.0` is PUT, delete the key `.1`.
@@ -8254,7 +8257,16 @@ mod tests {
                 self.held.lock().push((key.clone(), probe()));
             }
             self.log.lock().push(format!("PUT {key}"));
+            let snap = (key.contains("/snapshots/") && self.capture_at_snapshot.load(Ordering::SeqCst)).then(|| bytes::Bytes::from(payload.clone()));
             let put = self.inner.put_opts(location, payload, opts).await;
+            if let Some(snap) = snap.filter(|_| put.is_ok()) {
+                use futures::TryStreamExt;
+                let head_key = crate::head::key_of("src");
+                let all: Vec<object_store::ObjectMeta> = self.inner.list(None).try_collect().await.unwrap();
+                let at = all.into_iter().find(|m| m.location.as_ref().ends_with(&head_key)).expect("the head is stored");
+                let head = self.inner.get(&at.location).await.unwrap().bytes().await.unwrap();
+                *self.at_snapshot.lock() = Some((head.to_vec(), snap.to_vec()));
+            }
             let vanish = self.vanish_on_put.lock().clone();
             if let Some((when, victim)) = vanish {
                 if key.ends_with(&when) {
@@ -8464,25 +8476,31 @@ mod tests {
         assert!(moved < published, "the epoch moved after the head: {:?}", store.puts());
     }
 
-    /// Pins why the owed bump may live in memory (gc_hop `lemma_a_root_the_epoch_never_covered_is_owed`): a cut lands its snapshot only after
-    /// its flush committed the head under the same lock, so at the landing (and at any crash before the bump) the STORED head names every
-    /// pack the snapshot names. Nothing but a head publish (which `fence_before_publish` gates on the owed bump) can drop one, so a snapshot
-    /// the epoch never covered cannot lose a pack to a stale pass or a fork before the reopened writer's first publish.
+    /// Pins why the owed bump may live in memory (gc_hop `lemma_a_root_the_epoch_never_covered_is_owed`). The process dies after a cut's
+    /// snapshot PUT, before its epoch bump: the store captures, as the snapshot lands, the head it stores at that instant, and the bump and
+    /// the take-back then fail (the stored state a crash leaves). Every pack the landed snapshot names must be named by that stored head, so
+    /// nothing but a head publish (gated on the owed bump, `fence_before_publish`) can drop one. Red under `mut_hop_snapshot_before_head`
+    /// (the cut lands its snapshot before the head commits).
     #[tokio::test]
-    async fn a_landed_snapshots_packs_are_all_named_by_the_stored_head() {
+    async fn a_snapshot_that_lands_names_only_packs_the_stored_head_names() {
         let temp = TempDir::new().unwrap();
-        let (router, _store) = copy_setup(&temp).await;
+        let (router, store) = copy_setup(&temp).await;
         router.get_handler("src").await.unwrap().write(4096, &[0xBB; 4096], false).await.unwrap();
-        let snap = router.snapshot_export("src", None).await.unwrap();
-        let cs = Arc::clone(&router.exports.get("src").unwrap().content_store);
-        let head = cs.heads().unwrap().read("src").await.unwrap().expect("the head stands");
-        let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&head.body.manifest).unwrap();
-        let snapshot = cs.get_snapshot_object("src", snap.sequence).await.unwrap().expect("the snapshot landed");
+        store.capture_at_snapshot.store(true, Ordering::SeqCst);
+        store.fail_epoch.store(10, Ordering::SeqCst);
+        store.fail_delete.store(10, Ordering::SeqCst);
+        // The cut dies at the bump: its snapshot stands, the epoch never moved.
+        let _ = router.snapshot_export("src", None).await;
+        assert!(store.position("/copy.epoch").is_none(), "the epoch moved: this is not the crash window");
+        let (head_bytes, snap_bytes) = store.at_snapshot.lock().clone().expect("the snapshot PUT was seen");
+        let (_, body) = crate::head::decode("head", &bytes::Bytes::from(head_bytes)).expect("the stored head decodes");
+        let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest).unwrap();
+        let snapshot = crate::block::volume_manifest::VolumeManifest::deserialize(&snap_bytes).unwrap();
         let named: Vec<_> = stored.all_pack_ids().iter().map(|p| format!("{p:?}")).collect();
-        let cut = snapshot.get().all_pack_ids();
+        let cut = snapshot.all_pack_ids();
         assert!(!cut.is_empty());
         for p in cut {
-            assert!(named.contains(&format!("{p:?}")), "snapshot names {p:?}, which the stored head does not");
+            assert!(named.contains(&format!("{p:?}")), "the landed snapshot names {p:?}, which the stored head did not name");
         }
     }
 
