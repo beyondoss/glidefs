@@ -10,10 +10,12 @@
 //! compile on layout-v51, loudly, and that is the one function to port.
 //!
 //! create: fork a child of a promoted base (the instd create path's glidefs half).
-//! wake:   a volume written and flushed on node A, detached, then attached on node B (a fresh node, no local state) and its first block read.
+//! wake:   a volume written and flushed on node A, detached, then attached on a NEW node B per sample (fresh router, empty cache dir, empty caches) and its first block read.
+//!         Node construction is outside the timed window (boot, not wake).
 //! gc:     one reconcile pass over a fixed pool (50 volumes x 25 live packs, 5 dead, 3 snapshots), the `benches/gc.rs` "small" scenario.
 //!
-//! Modelled latency applies to get/head/put/delete and list_with_delimiter; a streaming `list` is counted but not delayed.
+//! Requests are counted as S3 bills them: each multipart create, part PUT and complete is one PUT; a LIST is one request per 1000-key page (min 1).
+//! Modelled latency applies to get/head/put/delete and list_with_delimiter (per page); a streaming `list` is counted but not delayed.
 //! Output: `key=value` lines (diff them between refs). Run: `g4_bench [--n 30] [--model-ms get,head,put,del,list] [--out file]`.
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -51,7 +53,7 @@ impl Counts {
 #[derive(Debug)]
 struct Bench {
     inner: InMemory,
-    c: Counts,
+    c: Arc<Counts>,
     model: AtomicBool,
     ms: [u64; 5],
 }
@@ -75,8 +77,10 @@ impl ObjectStore for Bench {
         self.inner.put_opts(l, p, o).await
     }
     async fn put_multipart_opts(&self, l: &Path, o: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.c.put.fetch_add(1, Relaxed);
-        self.inner.put_multipart_opts(l, o).await
+        self.c.put.fetch_add(1, Relaxed); // CreateMultipartUpload
+        self.lat(2).await;
+        let inner = self.inner.put_multipart_opts(l, o).await?;
+        Ok(Box::new(CountedUpload { inner, c: Arc::clone(&self.c) }))
     }
     async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
         if o.head { self.c.head.fetch_add(1, Relaxed) } else { self.c.get.fetch_add(1, Relaxed) };
@@ -89,13 +93,19 @@ impl ObjectStore for Bench {
         self.inner.delete(l).await
     }
     fn list(&self, p: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        // One request for the first page (even if empty), one more each time the stream crosses a 1000-key page boundary.
         self.c.list.fetch_add(1, Relaxed);
-        self.inner.list(p)
+        let c = Arc::clone(&self.c);
+        self.inner.list(p).enumerate().inspect(move |(i, _)| if *i > 0 && *i % LIST_PAGE == 0 { c.list.fetch_add(1, Relaxed); }).map(|(_, m)| m).boxed()
     }
     async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
-        self.c.list.fetch_add(1, Relaxed);
-        self.lat(4).await;
-        self.inner.list_with_delimiter(p).await
+        let r = self.inner.list_with_delimiter(p).await?;
+        let pages = ((r.objects.len() + r.common_prefixes.len()).div_ceil(LIST_PAGE)).max(1) as u64;
+        self.c.list.fetch_add(pages, Relaxed);
+        for _ in 0..pages {
+            self.lat(4).await;
+        }
+        Ok(r)
     }
     async fn copy(&self, a: &Path, b: &Path) -> object_store::Result<()> {
         self.c.put.fetch_add(1, Relaxed);
@@ -104,6 +114,29 @@ impl ObjectStore for Bench {
     async fn copy_if_not_exists(&self, a: &Path, b: &Path) -> object_store::Result<()> {
         self.c.put.fetch_add(1, Relaxed);
         self.inner.copy_if_not_exists(a, b).await
+    }
+}
+
+const LIST_PAGE: usize = 1000;
+
+/// A multipart upload that counts each part PUT and the complete as one request (S3 bills both).
+#[derive(Debug)]
+struct CountedUpload {
+    inner: Box<dyn MultipartUpload>,
+    c: Arc<Counts>,
+}
+#[async_trait]
+impl MultipartUpload for CountedUpload {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        self.c.put.fetch_add(1, Relaxed);
+        self.inner.put_part(data)
+    }
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        self.c.put.fetch_add(1, Relaxed);
+        self.inner.complete().await
+    }
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.inner.abort().await
     }
 }
 
@@ -233,7 +266,7 @@ async fn main() {
     assert!(n >= 30, "G4 needs n >= 30 samples per arm");
     let ms: Vec<u64> = arg("--model-ms").unwrap_or("20,15,30,20,60".into()).split(',').map(|v| v.parse().unwrap()).collect();
     let ms: [u64; 5] = ms.try_into().expect("--model-ms get,head,put,del,list");
-    let new_store = || Arc::new(Bench { inner: InMemory::new(), c: Counts::default(), model: AtomicBool::new(false), ms });
+    let new_store = || Arc::new(Bench { inner: InMemory::new(), c: Arc::new(Counts::default()), model: AtomicBool::new(false), ms });
     let mut out = format!("g4_bench_model_ms(get,head,put,del,list)={ms:?}\n");
 
     // create + wake share one pool.
@@ -254,8 +287,6 @@ async fn main() {
     s.model.store(false, Relaxed);
     create.report("create", &mut out);
 
-    let dir_b = tempfile::TempDir::new().unwrap();
-    let b = node(&dir_b, s.clone()).await;
     let mut wake = Arm::new();
     for i in 0..n {
         let v = format!("w{i}");
@@ -265,6 +296,8 @@ async fn main() {
         a.snapshot_export(&v, None).await.unwrap();
         drop(h);
         a.detach_export(&v).await.unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap(); // a cold node per wake: new router, empty cache dir, empty in-memory caches
+        let b = node(&dir_b, s.clone()).await;
         s.model.store(true, Relaxed);
         let got = timed(&s, &mut wake, async {
             b.create_export(cfg(&v, None), false, None, None).await.unwrap();

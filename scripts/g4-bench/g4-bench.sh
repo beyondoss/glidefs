@@ -17,6 +17,7 @@ BEFORE=main AFTER=layout-v51 N=30 MS=20,15,30,20,60 OUT=${G4_BENCH_OUT:-$HOME/.c
 while [ $# -gt 0 ]; do case $1 in --before) BEFORE=$2; shift 2;; --after) AFTER=$2; shift 2;; --n) N=$2; shift 2;; --model-ms) MS=$2; shift 2;; --out) OUT=$2; shift 2;; *) echo "unknown $1" >&2; exit 2;; esac; done
 [ "$N" -ge 30 ] || { echo "n must be >= 30" >&2; exit 2; }
 mkdir -p "$OUT"
+trap 'for w in "$OUT"/wt-*; do [ -d "$w" ] && git -C "$REPO" worktree remove --force "$w"; done' EXIT
 git -C "$REPO" fetch -q origin "$BEFORE" "$AFTER"
 run() { # label ref
   local label=$1 ref=$2 wt=$OUT/wt-$1

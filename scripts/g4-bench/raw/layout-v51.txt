@@ -1,0 +1,13 @@
+g4_bench_model_ms(get,head,put,del,list)=[20, 15, 30, 20, 60]
+create_n=30
+create_p50_ms=49.8
+create_p95_ms=50.9
+create_requests_per_op=3.0 (GET 1.0, HEAD 1.0, PUT 1.0, LIST 0.0, DEL 0.0)
+wake_n=30
+wake_p50_ms=72.0
+wake_p95_ms=72.9
+wake_requests_per_op=4.9 (GET 2.9, HEAD 0.0, PUT 0.0, LIST 2.0, DEL 0.0)
+gc_n=30
+gc_p50_ms=843.6
+gc_p95_ms=846.7
+gc_requests_per_op=1800.0 (GET 450.0, HEAD 0.0, PUT 300.0, LIST 550.0, DEL 500.0)
