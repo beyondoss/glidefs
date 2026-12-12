@@ -10,3 +10,15 @@ fn = "copy_verdict::cut_recheck"
 tracker = "G3-K6"
 wired_by = "G3 cut wiring (flush:2510 recheck, MetaStore head read)"
 since = "2026-12-11"
+
+[[ahead]]
+fn = "promote_plan::pick_nonce"
+tracker = "G3-K5"
+wired_by = "G3 promote wiring (base trailer nonce, MetaStore delete_if)"
+since = "2026-12-11"
+
+[[ahead]]
+fn = "promote_plan::owner_of"
+tracker = "G3-K5"
+wired_by = "G3 promote wiring (base trailer nonce, MetaStore delete_if)"
+since = "2026-12-11"
