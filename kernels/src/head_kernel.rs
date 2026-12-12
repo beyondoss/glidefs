@@ -105,17 +105,7 @@ pub struct Fresh {
 
 /// A head version THIS writer wrote or adopted. Not `Clone`, no public constructor from a head: see the module doc for the three ways to make one.
 ///
-/// Neither of these compiles (F2, CE-5): the field is private, and a commit takes an `Owned`, not a read.
-///
-/// ```compile_fail
-/// use glidefs_kernels::head_kernel::{Head, Owned};
-/// fn forge(h: Head) -> Owned { Owned { head: h } }
-/// ```
-///
-/// ```compile_fail
-/// use glidefs_kernels::head_kernel::{Fresh, OwnedEvent, step_owned};
-/// fn commit_on_a_read(f: Fresh, ev: OwnedEvent) { let _ = step_owned(&f, &ev); }
-/// ```
+/// None of these compiles (F2, CE-5): the field is private, and a commit takes an `Owned`, not a read. `tests/ui/*.rs` (trybuild) proves each.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Owned {
     head: Head,
