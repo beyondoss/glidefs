@@ -66,8 +66,11 @@ async fn create(r: &ExportRouter, name: &str) {
 
 async fn timed_add(r: Arc<ExportRouter>, name: String) -> (f64, bool) {
     let t = Instant::now();
-    let ok = r.register_device(&name, "ublk").await.is_ok();
-    (t.elapsed().as_secs_f64() * 1000.0, ok)
+    let res = r.register_device(&name, "ublk").await;
+    if let Err(e) = &res {
+        eprintln!("BENCH add {name} refused: {e}");
+    }
+    (t.elapsed().as_secs_f64() * 1000.0, res.is_ok())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -75,10 +78,12 @@ async fn timed_add(r: Arc<ExportRouter>, name: String) -> (f64, bool) {
 async fn ublk_add_bench() {
     assert!(std::path::Path::new("/dev/ublk-control").exists(), "/dev/ublk-control absent");
     assert_eq!(unsafe { libc::geteuid() }, 0, "not root");
-    let (r, _dir) = router().await;
     for n in [1usize, 16, 64] {
         let (mut adds, mut spans) = (Vec::new(), Vec::new());
         for round in 0..30 {
+            // A fresh router per round: its shutdown takes the round's devices down (a device holds its export's handler, so an export cannot be
+            // detached under it), and every round starts from an empty server.
+            let (r, _dir) = router().await;
             let names: Vec<String> = (0..n).map(|i| format!("c{n}-{round}-{i}")).collect();
             for nm in &names {
                 create(&r, nm).await;
@@ -91,9 +96,7 @@ async fn ublk_add_bench() {
                 adds.push(ms);
             }
             spans.push(t.elapsed().as_secs_f64() * 1000.0);
-            for nm in &names {
-                r.detach_export(nm).await.expect("detach");
-            }
+            let _ = r.shutdown().await;
         }
         eprintln!(
             "BENCH conc {n} rounds 30 adds {} add_p50_ms {:.1} add_p95_ms {:.1} round_p50_ms {:.1} round_p95_ms {:.1}",
@@ -105,6 +108,7 @@ async fn ublk_add_bench() {
         );
     }
     // Scan: waves of 16 concurrent adds on pre-created exports, until BENCH_MAX live devices or a refusal.
+    let (r, _dir) = router().await;
     let max: usize = std::env::var("BENCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
     let deadline = Instant::now() + Duration::from_secs(1500);
     let mut lat: Vec<f64> = Vec::new();
@@ -145,8 +149,5 @@ async fn ublk_add_bench() {
         eprintln!("BENCH scan devices {}..{} add_p50_ms {p50:.1} add_p95_ms {p95:.1}", i * 32, i * 32 + 32);
     }
     eprintln!("BENCH scan live {} refused_at {:?} stall_at {:?}", live.len(), refused_at, stall);
-    for nm in &live {
-        let _ = r.detach_export(nm).await;
-    }
     let _ = r.shutdown().await;
 }
