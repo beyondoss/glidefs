@@ -101,6 +101,15 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn committed_snapshot(&self) -> Option<u8> {
         None
     }
+    /// The volume whose flush lock this actor holds in its current state (a flush that commits a manifest, a cut, a live tag). The lock is
+    /// in-process: a killed actor holds none.
+    fn holds_lock(&self) -> Option<u8> {
+        None
+    }
+    /// The volume whose flush lock this actor's next move takes: it may not move while another live actor holds it.
+    fn wants_lock(&self) -> Option<u8> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -268,7 +277,10 @@ impl<A: Actor> Model for GcModel<A> {
         for (i, s) in w.slots.iter().enumerate() {
             match s.phase {
                 Phase::Idle => {
-                    let ready = s.actor.needs().is_none_or(|j| w.slots[j].actor.committed());
+                    let free = s.actor.wants_lock().is_none_or(|v| {
+                        !w.slots.iter().enumerate().any(|(j, o)| j != i && o.phase != Phase::Dead && o.actor.holds_lock() == Some(v))
+                    });
+                    let ready = free && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed());
                     for m in 0..s.actor.moves().len() {
                         if !ready {
                             break;
