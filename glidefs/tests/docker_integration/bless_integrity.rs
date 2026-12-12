@@ -223,11 +223,11 @@ async fn bless_image_to_s3(
     // Upload each chunk's pack
     for (chunk_idx, blocks) in chunks {
         let pack_id = content_pack_id(&blocks);
-        content_store
-            .stream_chunk_pack(chunk_idx, pack_id, blocks, block_size, &glidefs::block::write_cache::compact::test_namer("test"))
+        let (pack_id, _) = content_store
+            .stream_chunk_pack(chunk_idx, pack_id, blocks, block_size, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
             .await
             .expect("pack upload failed");
-        volume_manifest.append_pack(chunk_idx, pack_id, None);
+        volume_manifest.append_pack(chunk_idx, glidefs::block::pack_ref::PackRef::Chunk(pack_id), None);
     }
 
     // Save manifest as base (index warming on fork comes from the manifest's
