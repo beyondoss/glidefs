@@ -679,6 +679,11 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
   1. PUT the marker  chunks/{c}/{pack}.pack.{hex(volume)}@{gen}.{lease}.mk      (before the first byte of the pack)
   2. upload the pack, then LIST {pack}.pack.claim.*: gc_liveness::upload_verdict: any claim on the key -> the key is retired for
      this writer: its marker is removed and the same bytes go under a fresh id (PackId + attempt * golden), which the caller names
+     The single-PUT pack is create-only, and `AlreadyExists` is not proof the pack is stored: S3 answers 409 ConditionalRequestConflict to a create
+     that overlaps another operation on the key, and the client maps it to `AlreadyExists`. `upload_pack` HEADs the key and `pack_put::after_exists`
+     decides: present at the pack's size is a dedup hit; absent is created again, at most `attempts::Site::PackCreate` (3) times; another size,
+     a HEAD that fails, or the creates running out is an error (logged at error, the marker released as for any failed upload). Mutants:
+     `mut_alreadyexists_is_present`, `mut_absent_after_conflict_is_ok`. The multipart pack has no create-only mode (its `complete` replaces).
   3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
      A marker whose upload failed (the pack PUT, the claim listing, a retired key) is deleted at once; a delete the store did not
