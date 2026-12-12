@@ -13,6 +13,9 @@ STD=$STD
 TBL=$TBL
 R=$R
 S
+# A failure after any create leaves tagged resources: tear down via down.sh (tolerates never-created ones). Success keeps them: the spot instance is still running the legs.
+export G4_CONF_DIR=$D
+trap 'rc=$?; if [ $rc -ne 0 ]; then bash "$(dirname "${BASH_SOURCE[0]}")/down.sh" || true; fi; exit $rc' EXIT
 aws s3api create-bucket --bucket $STD --create-bucket-configuration LocationConstraint=us-west-2 >/dev/null
 aws s3api put-bucket-tagging --bucket $STD --tagging 'TagSet=[{Key=beyond-proof,Value=g4-conformance}]'
 aws dynamodb create-table --table-name $TBL --billing-mode PAY_PER_REQUEST --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE --tags Key=beyond-proof,Value=g4-conformance >/dev/null
