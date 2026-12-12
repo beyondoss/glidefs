@@ -653,7 +653,7 @@ async fn create_or_attach_volume(
                 Ok(crate::block::fence::Fence::Grant) => {}
                 Ok(crate::block::fence::Fence::Reject) => {
                     attach.finish();
-                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
+                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref(), false).await;
                     return error_response(
                         StatusCode::CONFLICT,
                         &format!(
@@ -664,7 +664,7 @@ async fn create_or_attach_volume(
                 }
                 Err(e) => {
                     attach.finish();
-                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
+                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref(), false).await;
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &format!("attach fence failed for '{name}': {e}"),
@@ -715,11 +715,6 @@ async fn create_or_attach_volume(
             attach.live = live_result.is_ok();
             if let Err(e) = &live_result {
                 router.count_create_live_failure();
-                if attach.saved {
-                    // Before the await: a client that goes away during it leaves the guard asking with the definition already counted gone.
-                    attach.saved = false;
-                    router.withdraw_definition_of_unlive_create(name).await;
-                }
                 error!(export = %name, error = %e, "the head's Creating -> Live PUT failed beside the attach's io: unwinding the create");
             }
             #[cfg(target_os = "linux")]
@@ -737,7 +732,7 @@ async fn create_or_attach_volume(
             // is not a failure.
             if attach_kernel::attach_fate(needs_device, attach.registered, attach.saved, attach.live) == attach_kernel::Fate::Unwind {
                 attach.finish();
-                unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
+                unwind_unsaved(router, name, &transport, attach.attempt.as_ref(), !attach.live && attach.saved).await;
                 if let Err(e) = live_result {
                     return error_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -813,8 +808,9 @@ async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: 
 /// Unwind a failed attach (`unwind_failed_create`): a volume this create made (no definition before it: `defined` false) also loses the store
 /// state the create wrote, decided by `attach_kernel::unwind_purge`; a re-attach of a defined volume only leaves the map. A failed purge is
 /// counted and its durable intent stays for the sweep.
-async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) {
-    if let Err(e) = router.unwind_failed_create(name, transport, attempt).await {
+/// `saved_here`: the attach's head never went `Live` and it saved the definition itself (see `unwind_failed_create_with`); else false.
+async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>, saved_here: bool) {
+    if let Err(e) = router.unwind_failed_create_with(name, transport, attempt, saved_here).await {
         error!(export = %name, error = %e, "unwind of a failed create left its store state to the sweep");
     }
 }
@@ -877,17 +873,11 @@ impl Drop for AttachGuard {
         let router = Arc::clone(&self.router);
         let (name, transport, attempt) = (std::mem::take(&mut self.name), std::mem::take(&mut self.transport), self.attempt.take());
         let pending = self.pending.take();
-        // A head still `Creating` with a definition saved beside its PUT: the unwind keeps a volume defined since the attach began, so the
-        // definition goes first (`withdraw_definition_of_unlive_create`).
-        let unlive = !self.live && pending.is_some();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // The attempt moves into the task: it stays live (the sweep leaves its intent) until the unwind has run. So does the head's hold on the
             // name: a re-PUT is not handed an export whose head is still `Creating` until the unwind has removed it.
             handle.spawn(async move {
-                if unlive {
-                    router.withdraw_definition_of_unlive_create(&name).await;
-                }
-                unwind_unsaved(&router, &name, &transport, attempt.as_ref()).await;
+                unwind_unsaved(&router, &name, &transport, attempt.as_ref(), false).await;
                 drop(pending);
             });
         } else {
@@ -1753,7 +1743,7 @@ where
                 let _ = writeln!(output, "glidefs_local_file_remove_failures_total {}", router.local_file_remove_failures());
                 let _ = writeln!(output, "# HELP glidefs_create_live_failures_total Creates unwound because the head's Creating -> Live PUT, run beside the attach's io, failed");
                 let _ = writeln!(output, "# TYPE glidefs_create_live_failures_total counter");
-                let _ = writeln!(output, "glidefs_create_live_failures_total {}", router.create_live_failures());
+                let _ = writeln!(output, "glidefs_create_live_failures_total {}", router.unlive_creates());
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
@@ -4653,7 +4643,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a head that is not Live is never answered 201");
         assert!(router.get_export_info("vol1").await.is_none(), "the export (and its device) left the map");
         assert!(!router.is_going_live("vol1"), "the name is released");
-        assert_eq!(router.create_live_failures(), 1, "the compensation is counted, once");
+        assert_eq!(router.unlive_creates(), 1, "the compensation is counted, once");
         assert_eq!(store.fail_live_puts.load(std::sync::atomic::Ordering::SeqCst), 0, "the fault fired");
         let mut after = keys(&store).await;
         after.sort();
@@ -4661,7 +4651,7 @@ mod tests {
 
         let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "the retry creates the volume");
-        assert_eq!(router.create_live_failures(), 1);
+        assert_eq!(router.unlive_creates(), 1);
     }
 
     /// A fork copies a cached source with no HEAD of its own. When the store's object moved since it was cached, the recheck after the child

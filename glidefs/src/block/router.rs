@@ -801,7 +801,7 @@ pub struct ExportRouter {
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
     /// Creates whose `Creating -> Live` PUT, run beside the attach's local io, failed: the attach was unwound (`glidefs_create_live_failures_total`).
-    create_live_failures: AtomicU64,
+    unlive_creates: AtomicU64,
     /// Names whose fork head is `Creating` while its `Live` PUT runs beside the attach's io: a re-PUT of the name is told to retry, never handed the
     /// export (`LiveHold`).
     going_live: Arc<dashmap::DashSet<String>>,
@@ -1208,7 +1208,7 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
-            create_live_failures: AtomicU64::new(0),
+            unlive_creates: AtomicU64::new(0),
             going_live: Arc::new(dashmap::DashSet::new()),
             unindexed_bases: AtomicU64::new(0),
             cond_delete,
@@ -2113,23 +2113,13 @@ impl ExportRouter {
     }
 
     /// Creates whose head `Live` PUT failed beside the attach's io (`glidefs_create_live_failures_total`).
-    pub fn create_live_failures(&self) -> u64 {
-        self.create_live_failures.load(Ordering::Relaxed)
-    }
-
-    /// A create whose head never went `Live` has saved its definition beside the head's PUT: remove it, so the unwind that follows finds the name
-    /// undefined and deletes the head (`unwind_purge` keeps a volume defined since the attach began), and a retry of the name creates afresh instead of
-    /// re-attaching a head that is still `Creating`. A definition that cannot be removed is counted and logged (`fail_cleanup`): the retry then meets
-    /// a `Creating` head, and the collector's reaper deletes it after `CREATING_REAP_MS`.
-    pub async fn withdraw_definition_of_unlive_create(&self, name: &str) {
-        if let Err(e) = self.delete_export_definition(name).await {
-            self.fail_cleanup(name, &format!("delete the definition of a create whose head never went live: {e}"));
-        }
+    pub fn unlive_creates(&self) -> u64 {
+        self.unlive_creates.load(Ordering::Relaxed)
     }
 
     /// Count a failed `Creating -> Live` PUT of a create that was unwound for it.
     pub fn count_create_live_failure(&self) {
-        self.create_live_failures.fetch_add(1, Ordering::Relaxed);
+        self.unlive_creates.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The name's fork head is `Creating`, its `Live` PUT not yet acknowledged: a re-PUT must not be answered with the export.
@@ -5347,11 +5337,19 @@ impl ExportRouter {
     ///
     /// **Idempotent**: an export that is gone and a manifest already deleted are `Ok`.
     pub async fn unwind_failed_create(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) -> Result<(), RouterError> {
+        self.unwind_failed_create_with(name, transport, attempt, false).await
+    }
+
+    /// [`Self::unwind_failed_create`] for an attach that saved the volume's definition itself (`saved_here`: create-only, after reading the name
+    /// undefined, so it is this attempt's own) beside a head that never went `Live`: the definition is not a reason to keep the volume (`unwind_purge`
+    /// keeps one defined since the attach began), the purge deletes it with the rest, and a retry of the name creates afresh instead of
+    /// re-attaching a head still `Creating`.
+    pub async fn unwind_failed_create_with(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>, saved_here: bool) -> Result<(), RouterError> {
         use glidefs_kernels::object_owner::Owed;
         self.cleanup_failed_create(name, transport).await;
         match attempt {
             Some(a) => {
-                let settled = self.decide_unsaved(&a.intent).await;
+                let settled = self.decide_unsaved(&a.intent, saved_here).await;
                 self.book(Self::unwind_cleanup(&a.intent), if settled.is_err() { Owed::Failed } else { Owed::Settled });
                 settled
             }
@@ -5414,7 +5412,7 @@ impl ExportRouter {
                 let done = if c.purge {
                     self.purge_export(&c.name, c.generation, c.lease_revision).await
                 } else {
-                    self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }).await
+                    self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }, false).await
                 };
                 match done {
                     Ok(()) => Owed::Settled,
@@ -5488,11 +5486,11 @@ impl ExportRouter {
 
     /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
     /// purge is claimed with the attempt's identity, then [`Self::finish_unsaved`] re-reads the definition and applies the kernel's verdict.
-    async fn decide_unsaved(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
+    async fn decide_unsaved(&self, i: &UnsavedIntent, saved_here: bool) -> Result<(), RouterError> {
         use glidefs_kernels::attach_kernel::Know;
         use glidefs_kernels::export_lifecycle::Mutation;
         let cs = self.unsaved_store(&i.pool);
-        let admitted = if matches!(self.export_defined(&i.name).await, Ok(false)) {
+        let admitted = if saved_here || matches!(self.export_defined(&i.name).await, Ok(false)) {
             match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce)).await {
                 Ok(()) => Know::Yes,
                 Err(RouterError::Fenced { .. }) => Know::No,
@@ -5501,7 +5499,7 @@ impl ExportRouter {
         } else {
             Know::Unknown
         };
-        self.finish_unsaved(i, &cs, admitted).await
+        self.finish_unsaved(i, &cs, admitted, saved_here).await
     }
 
     /// Apply the kernel's verdict for an unsaved create's store state, and settle its intent. `Delete` runs `purge_s3_state` then removes the
@@ -5512,12 +5510,16 @@ impl ExportRouter {
     /// record with an If-Match PUT, and every writer of that key is conditional (`publish_mode`; nothing is a plain overwrite), so after the
     /// claim no attach is granted (`thm_no_attach_after_a_purge_claim`), no definition is saved by one, and the DELETE removes our own record.
     /// A writer that read the manifest before the claim fails its If-Match; one that seized first changed the nonce and the claim refused.
-    async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, fence_claim: glidefs_kernels::attach_kernel::Know) -> Result<(), RouterError> {
+    async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, fence_claim: glidefs_kernels::attach_kernel::Know, saved_here: bool) -> Result<(), RouterError> {
         use glidefs_kernels::attach_kernel::{Know, Purge, unwind_purge};
-        let defined_now = match self.export_defined(&i.name).await {
-            Ok(true) => Know::Yes,
-            Ok(false) => Know::No,
-            Err(_) => Know::Unknown,
+        let defined_now = if saved_here {
+            Know::No
+        } else {
+            match self.export_defined(&i.name).await {
+                Ok(true) => Know::Yes,
+                Ok(false) => Know::No,
+                Err(_) => Know::Unknown,
+            }
         };
         match unwind_purge(false, defined_now, fence_claim) {
             Purge::Delete => {
