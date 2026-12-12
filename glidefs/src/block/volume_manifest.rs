@@ -330,38 +330,39 @@ impl VolumeManifest {
     /// diverged (e.g., a concurrent drain appended packs during compaction).
     /// On `false`, the caller should abort — the orphaned new base pack in S3
     /// will be cleaned up by GC.
+    #[cfg(test)]
     pub fn replace_packs_cas(
         &mut self,
         chunk_idx: u32,
         old_packs: &[PackId],
         new_packs: Vec<PackId>,
     ) -> bool {
-        let Some(entry) = self.chunks.get_mut(&chunk_idx) else {
-            // Chunk vanished (concurrent remove). Abort.
-            return false;
-        };
+        self.replace_packs_cas_listing(chunk_idx, old_packs, new_packs).is_some()
+    }
 
-        // old_packs must be an exact prefix of the current pack list.
-        // If not, a concurrent operation modified the chunk.
-        if entry.packs.len() < old_packs.len()
-            || entry.packs[..old_packs.len()] != *old_packs
-        {
-            return false;
-        }
-
-        // Preserve any packs appended after the snapshot.
-        let tail: Vec<PackId> = entry.packs[old_packs.len()..].to_vec();
-        let mut merged = new_packs;
-        merged.extend(tail);
+    /// `replace_packs_cas`, answering the chunk's pack list after the swap (`None`: aborted, nothing changed).
+    pub fn replace_packs_cas_listing(
+        &mut self,
+        chunk_idx: u32,
+        old_packs: &[PackId],
+        new_packs: Vec<PackId>,
+    ) -> Option<Vec<PackId>> {
+        // The kernel decides: `old_packs` must be the head of the current list (else a concurrent operation
+        // modified the chunk, or it vanished); packs appended after the snapshot stay named.
+        let merged = glidefs_kernels::compaction_kernel::swap_packs(
+            self.chunks.get(&chunk_idx).map(|e| e.packs.as_slice()),
+            old_packs,
+            &new_packs,
+        )?;
 
         if merged.is_empty() {
             self.chunks.remove(&chunk_idx);
-        } else {
-            entry.packs = merged;
+        } else if let Some(entry) = self.chunks.get_mut(&chunk_idx) {
+            entry.packs = merged.clone();
         }
         self.pack_epoch = PackEpoch::next();
 
-        true
+        Some(merged)
     }
 
     /// Serialize to binary GLVM format.
