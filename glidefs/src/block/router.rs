@@ -1772,7 +1772,8 @@ impl ExportRouter {
     async fn purge_head(&self, cs: &ContentStore, name: &str) -> Result<(), RouterError> {
         let heads = cs.heads()?;
         let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
-        let claim = match self.purge_claims.lock().remove(name) {
+        let owed = self.purge_claims.lock().remove(name);
+        let claim = match owed {
             Some(c) => Some(c),
             None => match heads.resume_claim(name).await.map_err(map_err)? {
                 Some(c) => Some(c),
