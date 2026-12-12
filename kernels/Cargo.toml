@@ -400,6 +400,8 @@ mut_failed_write_marked_written = []
 mut_corrupt_is_fresh = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
+# The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
+mut_scan_skips_dead = []
 # ublk_admit_kernel: a device is admitted while one slot is free / the delete runs with queues still hosted: glidefs `ublk` tests.
 mut_admit_ignores_need = []
 mut_del_before_removed = []

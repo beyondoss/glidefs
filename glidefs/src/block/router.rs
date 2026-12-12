@@ -4179,7 +4179,11 @@ impl ExportRouter {
         };
         {
             let mut ublk = self.ublk_server.lock().await;
-            drop(ublk.commit_device(reservation, Err(outcome)));
+            // A failed register settles to its own error: that is the late register's outcome, and it is logged here (nobody else holds it).
+            match ublk.commit_device(reservation, Err(outcome)) {
+                Err(e) => warn!(export = %name, error = %e, "a ublk register returned after its deadline and failed; its name is released"),
+                Ok(_) => error!(export = %name, "settling a failed late register published or handed back a device (impossible: `settle` of an error is Release or Nothing)"),
+            }
         }
         self.ublk_settled.notify_waiters();
         crate::block::ublk::LATE_REGISTER_CLEANUPS.fetch_add(1, Ordering::Relaxed);

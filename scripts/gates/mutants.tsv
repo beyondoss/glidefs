@@ -270,6 +270,7 @@ mut_s2_snapshot_overwrites	claimed	glidefs:a_published_snapshot_is_never_replace
 mut_s4_purge_swallows	claimed	kernels	GATES-1
 mut_s9_live_by_delta	claimed	glidefs:a_block_zeroed_twice_is_counted_once	GATES-1
 mut_scan_ignores_ownership	claimed	kernels	GATES-1
+mut_scan_skips_dead	claimed	kernels	GATES-1
 mut_seed_ignores_store	-	glidefs:test_a_relocated_export_cuts_above_every_earlier_cut	-
 mut_seize_stamps_the_lower	y	kernels	-
 mut_serial_resolve	-	glidefs:s3_requests_of_a_fork_and_of_its_purge	-

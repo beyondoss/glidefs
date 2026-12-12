@@ -64,9 +64,19 @@ fn dv4_a_device_recorded_for_another_export_is_not_recovered() {
 fn the_scan_never_touches_a_foreign_or_serving_device() {
     assert_eq!(scan_verdict(b"loop-ublk", QUIESCED, false, false), Scan::Skip);
     assert_eq!(scan_verdict(b"glidefs", 1, true, false), Scan::Skip);
+    assert_eq!(scan_verdict(b"loop-ublk", 0, false, false), Scan::Skip);
     assert_eq!(scan_verdict(b"glidefs", QUIESCED, false, false), Scan::Kill);
     assert_eq!(scan_verdict(b"glidefs", QUIESCED, true, true), Scan::Skip);
     assert_eq!(scan_verdict(b"none", QUIESCED, true, false), Scan::Recover);
+}
+
+#[test]
+fn the_scan_reclaims_a_dead_device() {
+    // A reservation dropped at shutdown leaves a DEAD device (added, never started or already stopped): nothing can recover it, so it is deleted.
+    assert_eq!(scan_verdict(b"glidefs", 0, false, false), Scan::Kill);
+    assert_eq!(scan_verdict(b"none", 0, true, false), Scan::Kill, "a DEAD device cannot be recovered, placed or not");
+    assert_eq!(scan_verdict(b"glidefs", 0, true, true), Scan::Skip, "an export that already has a device keeps it");
+    assert_eq!(scan_verdict(b"glidefs", 3, false, false), Scan::Skip, "a state the kernel does not define is left alone");
 }
 
 #[test]

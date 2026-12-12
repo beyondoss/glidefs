@@ -246,7 +246,8 @@ add_device returns PathBuf (/dev/ublkbN)
 recover_quiesced_devices(get_handler)
         │ scan /sys/class/ublk-char/ for ublk devices owned by "glidefs"
         │ probe each in parallel (buffer_unordered(RECOVERY_CONCURRENCY))
-        │ filter: state == QUIESCED && has matching handler
+        │ scan_verdict: QUIESCED && placed && not registered -> recover; DEAD, or QUIESCED with nothing to recover onto -> reclaim;
+        │ LIVE, foreign, or an export that already has a device -> skip
         │
         ▼
 for each match (in parallel):
