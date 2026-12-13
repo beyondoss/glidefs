@@ -82,14 +82,14 @@ fn a_snapshot_delete_racing_a_fork_loses_no_pack() {
 /// already holds, never change an entry's kind, in any order, and the tag adds no root. Red under `glidefs-models/mut_tag_replaces_base_entry`.
 #[test]
 fn a_tag_never_replaces_a_base_entry() {
-    green("tag races a promote", v51::tag_races_a_promote(false));
+    green("tag races a promote", v51::tag_races_a_promote(true));
 }
 
 /// A promote's base names the snapshot it was read from (`promote_plan::trailer_source`, CT 3.11), through the plan's retries and a retried attempt
 /// (`promote_plan::step`), and a retag with the same target is nothing. Red under `glidefs-models/mut_promote_trailer_source_inc_zero`.
 #[test]
 fn a_promoted_base_names_the_snapshot_it_was_read_from() {
-    green("promote and retag", v51::promote_then_retag(false));
+    green("promote and retag", v51::promote_then_retag(true));
 }
 
 /// A head of another fmt is refused by the decoder the purge reads it with (`head_kernel::decode`, T0.2 b): no claim, no delete. Red under

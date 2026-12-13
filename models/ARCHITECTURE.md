@@ -14,7 +14,7 @@ production runs, not a copy of it.
   atomic multi-root read that made Theorem G false (V4-REVIEW s2). Each call has its own life: it lands (the linearization point),
   its reply may be lost, its caller may give up and it may still land later or never; an actor can be killed at any step with its
   calls still in flight, and restarted.
-* `src/recorder.rs`: P1..P8 and the liveness hook L1, read from the store's truth and the acks actors report.
+* `src/recorder.rs`: P1..P11 and the liveness hook L1, read from the store's truth and the acks actors report.
 
 | property | meaning |
 |---|---|
@@ -26,6 +26,9 @@ production runs, not a copy of it.
 | P6 | a `Creating` head inside the reap margin is never reaped |
 | P7 | (v5.1) no two cuts of one volume name the same snapshot seq; the seq is `head_kernel::cut_slot` of the W-cut's published and the node's WAL counter |
 | P8 | (v5.1) a cut's seq is above every earlier cut's of its volume, across a relocation (a fresh WAL counter) and a crashed cut that is cut again |
+| P9 | (v5.1) an image-index entry never changes kind: a tag never replaces a base's entry, nothing turns a tag into a base (`promote_plan::index_plan`, called by the model's `Tagger` and `Promoter`) |
+| P10 | (v5.1) a promoted base's trailer names the snapshot it was copied from: its source incarnation is the source volume's (`promote_plan::trailer_source`, called by `Promoter`); the model's bases are no GC roots, so P10 checks the trailer only |
+| P11 | (v5.1) a head of another fmt is never claimed or deleted by a purge that read it: `head_kernel::decode` refuses its fmt (T0.2 b), and the model's `Purger` decodes as production does |
 | L1 | (`Bounds::liveness`) a run that ends leaves no pack nothing names, holds or marks |
 
 ## What is a protocol (`src/gc.rs`)
