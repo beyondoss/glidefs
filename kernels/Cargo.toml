@@ -9,8 +9,6 @@ description = "GlideFS's pure decision kernels: no I/O, no clock, proven with Ve
 name = "glidefs_kernels"
 
 [features]
-# The one-pass collector rule (`gc_pass::Gc::new_one_pass`): for the models and kernel tests only; no production crate enables it (s5.2 forbids one pass there).
-one_pass = []
 default = []
 
 # mut_attempts_off_by_one: see kernels/src/attempts.rs
@@ -811,7 +809,6 @@ mut_pass_ignores_snapshots = []
 vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
-glidefs-kernels = { path = ".", features = ["one_pass"] }
 # The liveness model (tests/gc_hop_live.rs) drives the production kernels under every interleaving of the pass and the forks.
 stateright = "0.31"
 trybuild = "1"

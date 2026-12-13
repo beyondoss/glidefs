@@ -7,7 +7,7 @@ description = "Stateright models of GlideFS's storage protocols. Every decision 
 publish = false
 
 [dependencies]
-glidefs-kernels = { path = "../kernels", features = ["one_pass"] }
+glidefs-kernels = { path = "../kernels" }
 stateright = "0.31.0"
 
 [lints]

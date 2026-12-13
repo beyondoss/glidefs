@@ -89,7 +89,7 @@ fn store(spill_key: Option<Vec<u8>>) -> Store {
 }
 
 fn fresh() -> Gc {
-    Gc::new_one_pass(P, D, b"coll1", 1)
+    Gc::new(P, D, b"coll1", 1)
 }
 
 /// A head's spill is a root and so are the packs it names; a pack nothing names goes.

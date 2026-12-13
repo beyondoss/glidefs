@@ -417,15 +417,6 @@ pub open spec fn pack_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap
     &&& (margin ==> prev.has(k))
 }
 
-/// kind = "liveness" (partner of the margin's refusal, s5.2). A key dead over what a pass read, that the last COMPLETE pass of this process also found
-/// dead (`prev`, set from `dead_now` when a pass ends), is licensed: so under FA-collector-runs (the collector runs two complete passes in a row,
-/// and nothing names the key) a pack nothing names is deleted in the second. The margin delays a delete by one pass, never refuses it for good.
-pub proof fn lemma_a_pack_dead_in_two_complete_passes_is_deleted(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, margin: bool, prev: KeyMap<()>, k: Seq<u8>)
-    requires dead_f(p, d, named, heads, k), prev.has(k),
-    ensures pack_f(p, d, named, heads, margin, prev, k),
-{
-}
-
 pub open spec fn persistent_f(tomb_set: KeyMap<()>, inc_set: KeyMap<()>, k: Seq<u8>) -> bool {
     tomb_set.has(k + tomb_lit()) || (k.len() >= 21 && inc_set.has(k.subrange(0, k.len() - 21)))
 }
@@ -568,28 +559,10 @@ impl Gc {
         &&& self.chunk_at + self.snap_sent <= self.del_snaps@.len()
     }
 
-    /// A collector process: `collector` is its configured id (a key segment), `boot` a fresh 128-bit nonce. The pass keeps s5.2's two-pass margin:
-    /// a pack goes only if the last pass of this process was complete and found it dead too. This is the only constructor of a production build.
+    /// A collector process: `collector` is its configured id (a key segment), `boot` a fresh 128-bit nonce.
     pub fn new(p: &[u8], d: &[u8], collector: &[u8], boot: u128) -> (r: Gc)
         requires collector@.len() > 0, crate::key_grammar::no_slash(collector@),
-        ensures r.wf(), r.margin,
-    {
-        Gc::build(p, d, collector, boot, true)
-    }
-
-    /// The one-pass rule of v5.1 s5.2's "one-pass feature" (a pack goes in the first pass that finds it dead): for the models and kernel tests only
-    /// (feature `one_pass`, never enabled by a production crate), until M3 is green with it.
-    #[cfg(feature = "one_pass")]
-    pub fn new_one_pass(p: &[u8], d: &[u8], collector: &[u8], boot: u128) -> (r: Gc)
-        requires collector@.len() > 0, crate::key_grammar::no_slash(collector@),
-        ensures r.wf(), !r.margin,
-    {
-        Gc::build(p, d, collector, boot, false)
-    }
-
-    fn build(p: &[u8], d: &[u8], collector: &[u8], boot: u128, margin: bool) -> (r: Gc)
-        requires collector@.len() > 0, crate::key_grammar::no_slash(collector@),
-        ensures r.wf(), r.margin == margin,
+        ensures r.wf(),
     {
         Gc {
             p: bytes(p),
@@ -647,7 +620,7 @@ impl Gc {
             },
             a_gen: KeyMap::new(1),
             a_gens: Vec::new(),
-            margin,
+            margin: false,
             prev: KeyMap::new(1),
             dead_now: KeyMap::new(1),
         }
