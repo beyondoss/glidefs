@@ -273,6 +273,9 @@ struct GcStats {
     pass_tombs_removed: usize,
     pass_deletes_failed: usize,
     pass_snapshots_waiting: usize,
+    /// What the last pass of each pool left unnamed and undeleted (summed over pools): `glidefs_gc_pending_unnamed_packs` and its bytes (s4.6).
+    pass_pending_unnamed: usize,
+    pass_pending_unnamed_bytes: u64,
     /// Keys of a licensed delete the run's `--max-deletes` budget refused (left for the next run).
     pass_budget_denied: usize,
 }
@@ -340,6 +343,8 @@ impl GcStats {
         self.pass_tombs_removed += other.pass_tombs_removed;
         self.pass_deletes_failed += other.pass_deletes_failed;
         self.pass_snapshots_waiting += other.pass_snapshots_waiting;
+        self.pass_pending_unnamed += other.pass_pending_unnamed;
+        self.pass_pending_unnamed_bytes = self.pass_pending_unnamed_bytes.saturating_add(other.pass_pending_unnamed_bytes);
         self.pass_budget_denied += other.pass_budget_denied;
     }
 }
@@ -358,6 +363,7 @@ pub async fn run_gc(
     pool_drained: Vec<String>,
     collector_id: Option<String>,
     quarantine: Vec<String>,
+    metrics_file: Option<PathBuf>,
 ) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -499,6 +505,9 @@ pub async fn run_gc(
     println!("Index entries unreadable:{}", stats.index_unreadable);
     println!("Index deletes failed:    {}", stats.index_deletes_failed);
 
+    if let Some(path) = &metrics_file {
+        write_metrics_file(path, gauge_of(&stats))?;
+    }
     if stats.total_wipe_refused > 0 {
         anyhow::bail!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused);
     }
@@ -506,6 +515,51 @@ pub async fn run_gc(
         anyhow::bail!("{} p/ pass(es) had no verdict (a read or listing failed, the own record was lost, or the pool holds old-layout snapshots): nothing was deleted by them", stats.pass_no_verdict);
     }
     Ok(())
+}
+
+/// The run's pending-unnamed gauge (DESIGN-v5.1 s4.6: "computed by every GC pass"): packs and spills no root names that the pass did not delete, and their
+/// bytes. The kernel says whether it is a number to report: none unless every pool's last pass had a verdict (a pool without one has no number, and a partial
+/// sum would read as complete). The spec's `{state}` label is not here: the spec names no values for it.
+fn gauge_of(stats: &GcStats) -> Option<glidefs_kernels::gc_pass::Gauge> {
+    glidefs_kernels::gc_pass::gauge(stats.passes_done, stats.pass_no_verdict, stats.total_wipe_refused, stats.pass_pending_unnamed, stats.pass_pending_unnamed_bytes)
+}
+
+fn metrics_text(g: &glidefs_kernels::gc_pass::Gauge) -> String {
+    format!(
+        "# HELP glidefs_gc_pending_unnamed_packs Packs and manifest spills no root names that the last GC pass did not delete (pending under their holder, quarantined or inside the margin)\n\
+         # TYPE glidefs_gc_pending_unnamed_packs gauge\n\
+         glidefs_gc_pending_unnamed_packs {}\n\
+         # HELP glidefs_gc_pending_unnamed_pack_bytes The size of those objects in bytes\n\
+         # TYPE glidefs_gc_pending_unnamed_pack_bytes gauge\n\
+         glidefs_gc_pending_unnamed_pack_bytes {}\n",
+        g.packs, g.bytes
+    )
+}
+
+/// Write the metrics textfile atomically: a temp file in the same directory, then a rename over `path` (a scraper reads the old file or the new one, never
+/// half of one). Without a gauge to report the file is removed. Any failure is the run's error: a metric that silently stops updating is worse than a failed run.
+fn write_metrics_file(path: &Path, gauge: Option<glidefs_kernels::gc_pass::Gauge>) -> Result<()> {
+    let Some(gauge) = gauge else {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("failed to remove the stale metrics file {}: {e}", path.display())),
+        };
+    };
+    let text = metrics_text(&gauge);
+    let name = path.file_name().ok_or_else(|| anyhow::anyhow!("--metrics-file {} names no file", path.display()))?;
+    let tmp = path.with_file_name(format!(".{}.tmp.{}", name.to_string_lossy(), std::process::id()));
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let cleanup = std::fs::remove_file(&tmp);
+        anyhow::anyhow!("failed to write the metrics file {}: {e} (removing {}: {cleanup:?})", path.display(), tmp.display())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2682,6 +2736,37 @@ mod tests {
     fn test_parse_duration_invalid() {
         assert!(parse_duration("24").is_err());
         assert!(parse_duration("abc").is_err());
+    }
+
+    fn stats_with(done: usize, no_verdict: usize, pending: usize, bytes: u64) -> GcStats {
+        GcStats { passes_done: done, pass_no_verdict: no_verdict, pass_pending_unnamed: pending, pass_pending_unnamed_bytes: bytes, ..GcStats::default() }
+    }
+
+    /// Row 2.8: `--metrics-file` writes the gauges as a Prometheus textfile, atomically (no temp file is left, the old file is replaced whole), and with no
+    /// verdict to report it removes the file rather than leave a stale number. Red under `mut_gauge_reported_without_a_verdict` (the no-verdict run writes).
+    #[test]
+    fn a_run_without_a_verdict_reports_no_pending_gauge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glidefs_gc.prom");
+        write_metrics_file(&path, gauge_of(&stats_with(2, 0, 3, 4096))).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# TYPE glidefs_gc_pending_unnamed_packs gauge\nglidefs_gc_pending_unnamed_packs 3\n"), "{text}");
+        assert!(text.contains("# TYPE glidefs_gc_pending_unnamed_pack_bytes gauge\nglidefs_gc_pending_unnamed_pack_bytes 4096\n"), "{text}");
+        assert!(!text.contains('{'), "no label: the spec names no {{state}} values");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["glidefs_gc.prom"], "the temp file was renamed over the target, none is left");
+        // A pool without a verdict: no number, so the old one is removed.
+        write_metrics_file(&path, gauge_of(&stats_with(1, 1, 9, 9))).unwrap();
+        assert!(!path.exists(), "a stale number is never left standing");
+        write_metrics_file(&path, gauge_of(&stats_with(1, 1, 9, 9))).unwrap();
+    }
+
+    /// A metrics file that cannot be written fails the run (a metric that silently stops updating is worse).
+    #[test]
+    fn an_unwritable_metrics_file_fails_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("glidefs_gc.prom");
+        assert!(write_metrics_file(&path, gauge_of(&stats_with(1, 0, 0, 0))).is_err());
     }
 
     #[test]

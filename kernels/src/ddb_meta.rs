@@ -218,6 +218,61 @@ pub proof fn lemma_the_largest_value_fits_the_longest_key()
 }
 
 
+// ---- the manifest's form (s2, s9.6; row 1.22) ----
+
+/// How a head holds its manifest: the GLVM bytes in the head object (`Inline`), or in an `m/` object the head names (`Spill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Inline,
+    Spill,
+}
+
+/// The largest manifest a DynamoDB head holds inline: 8 KB is 8 WRU = the price of a spill's S3 PUT, so inline wins up to it and a spill above it.
+pub const INLINE_MAX: u64 = 8192;
+
+#[cfg(not(feature = "mut_ddb_inline_unbounded"))]
+pub open spec fn manifest_form_spec(ddb: bool, len: u64) -> Form {
+    if ddb && len > INLINE_MAX { Form::Spill } else { Form::Inline }
+}
+
+#[cfg(feature = "mut_ddb_inline_unbounded")]
+pub open spec fn manifest_form_spec(ddb: bool, len: u64) -> Form {
+    Form::Inline
+}
+
+/// The form of a manifest of `len` bytes on a backend (`ddb`: DynamoDB). S3 holds every manifest inline (a head is one object up to its own limit);
+/// DynamoDB holds one inline up to [`INLINE_MAX`] and spills above it (an item is at most 400 KB).
+pub fn manifest_form(ddb: bool, len: u64) -> (f: Form)
+    ensures
+        f == manifest_form_spec(ddb, len),
+{
+    #[cfg(not(feature = "mut_ddb_inline_unbounded"))]
+    { if ddb && len > INLINE_MAX { Form::Spill } else { Form::Inline } }
+    #[cfg(feature = "mut_ddb_inline_unbounded")]
+    { Form::Inline }
+}
+
+/// A DynamoDB head never holds more than [`INLINE_MAX`] of manifest inline, so its item stays far below the 400 KB limit however large the volume grows;
+/// S3 never spills.
+pub proof fn thm_a_ddb_head_spills_what_inline_cannot_hold(ddb: bool, len: u64)
+    ensures
+        ddb && manifest_form_spec(ddb, len) == Form::Inline ==> len <= INLINE_MAX,
+        !ddb ==> manifest_form_spec(ddb, len) == Form::Inline,
+{
+}
+
+/// Liveness partner: a manifest of any size has a form that fits (inline within [`INLINE_MAX`] on DynamoDB, and an inline head of that size and a
+/// definition of up to 100 KB fits an item under the longest key), so a growing manifest never reaches the service's own refusal.
+pub proof fn lemma_a_ddb_manifest_of_any_size_has_a_form_that_fits(len: u64, def_len: u64)
+    requires
+        def_len <= 100000,
+    ensures
+        manifest_form_spec(true, len) == Form::Inline ==> fits_spec(MAX_KEY, (def_len + len + 200) as u64),
+        manifest_form_spec(true, len) == Form::Spill ==> len > INLINE_MAX,
+{
+}
+
+
 fn is_ddb(b: Backend) -> (r: bool)
     ensures
         r == (b is Ddb),
