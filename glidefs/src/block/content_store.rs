@@ -517,9 +517,11 @@ impl From<crate::head::Error> for ContentStoreError {
             H::HaltConflict | H::Refused(crate::head::Refusal::Fenced) => Self::ManifestFenced { generation: 0, lease_revision: 0 },
             H::Gone | H::NotFound => Self::ManifestGone("head".to_string()),
             H::Raced => Self::ManifestRaced("head".to_string()),
-            H::LivePeer | H::SlotLost(_) | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
+            H::LivePeer | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
             H::Store(f) => Self::HeadStore(f.to_string()),
             H::Corrupt { key, why } => Self::Undecodable(format!("head {key}: {why}")),
+            // `HeadHandle::commit` is the only call that returns it, and `WriteCache::commit_head` takes it before this conversion.
+            H::SlotLost(_) => Self::HeadRefused("a slot-lost commit reached a caller that does not restage".to_string()),
             H::Refused(r) => Self::HeadRefused(format!("{r:?}")),
         }
     }
@@ -586,6 +588,19 @@ pub struct ContentStore {
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
 static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writers fenced because a `SlotLost` stored manifest could not be read (process-wide, `glidefs_slot_lost_unreadable_total`).
+static SLOT_LOST_UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count one unreadable slot-lost manifest.
+pub(crate) fn count_slot_lost_unreadable() {
+    SLOT_LOST_UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Total unreadable slot-lost manifests since start.
+pub fn slot_lost_unreadable() -> u64 {
+    SLOT_LOST_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Total failed take-back DELETEs since start.
 pub fn take_backs_failed() -> u64 {
@@ -1451,33 +1466,6 @@ impl ContentStore {
         let mut sequences = glidefs_kernels::snapshot_owner::owned_sequences(&markers, owner.as_bytes());
         sequences.sort_unstable();
         Ok(sequences)
-    }
-
-    /// Every sequence the export has cut: each snapshot manifest and each owner marker (a cut that crashed before its manifest still took its
-    /// sequence). A restarted or relocated export seeds its write counter above all of them (`glidefs_kernels::seq_counter::seeded_value`).
-    pub async fn cut_sequences(&self, name: &str) -> Result<Vec<u64>, ContentStoreError> {
-        let mut cuts = self.list_snapshots(name).await?;
-        self.check_circuit()?;
-        let prefix = ObjectPath::from(format!("{}/snapshot-owners/{}/", self.base_path, name));
-        let mut stream = self.object_store.list(Some(&prefix));
-        while let Some(result) = stream.next().await {
-            let meta = match result {
-                Ok(m) => m,
-                Err(e) => {
-                    self.record_s3_list_error(&e);
-                    return Err(e.into());
-                }
-            };
-            if let Some(rel) = meta.location.prefix_match(&prefix) {
-                let parts: Vec<_> = rel.collect();
-                if let [_owner, filename] = parts.as_slice()
-                    && let Ok(seq) = filename.as_ref().parse::<u64>()
-                {
-                    cuts.push(seq);
-                }
-            }
-        }
-        Ok(cuts)
     }
 
     /// Delete a versioned snapshot manifest from S3 (idempotent), then every owner marker of that sequence.
