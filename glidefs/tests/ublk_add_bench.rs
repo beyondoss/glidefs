@@ -77,6 +77,7 @@ async fn timed_add(r: Arc<ExportRouter>, name: String) -> (f64, bool) {
 #[ignore]
 async fn ublk_add_bench() {
     assert!(std::path::Path::new("/dev/ublk-control").exists(), "/dev/ublk-control absent");
+    // SAFETY: geteuid has no preconditions and cannot fail.
     assert_eq!(unsafe { libc::geteuid() }, 0, "not root");
     for n in [1usize, 16, 64] {
         let (mut adds, mut spans) = (Vec::new(), Vec::new());
