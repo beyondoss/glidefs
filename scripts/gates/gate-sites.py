@@ -15,6 +15,13 @@ behind an old listing. The row's status:
         now guarded or gone is STALE).
   ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
         is ALLOW-GREW unless it was a gap there: guard the site); a new failloud/bound `ok` row (or a gap flipped to ok) must carry why = `visible: metric|error ...`, the outcome a reviewer sees.
+Two narrow effect exceptions, nothing broader:
+  pass-through  a method whose whole body (comments/whitespace stripped) is exactly one call `self.<field>.<its own name>(<its own params, same
+                order>)`, optionally `.await`, is not an effect site: the effect is the inner store's call site, guarded or tracked where its
+                caller is. A branch, another call, or changed/reordered args keeps it a normal site.
+  performer     an effect site is GUARDED, no lock/CAS word needed, when its fn takes a parameter whose type is listed in the reviewed
+                allow-list scripts/gates/performer-types.txt (`type<TAB>kernel fn that produces it<TAB>why >= 20 chars`) AND that type is
+                defined (struct/enum/type) under kernels/src. An unlisted type, or one defined outside kernels/src, stays NEW.
 Limits (documented, not hidden; the reviewer reads the fn): the key is a COUNT of calls per fn, so it cannot see an argument: swapping what a
 `delete(..)` deletes, in a fn that keeps the same kind and count, keeps its row and its verdict (test-gate-sites.sh "key limit"). GUARDED is a
 text check: release_marker (content_store.rs) counts as guarded because it names a kernel and a `.lock(`, though that lock guards the owed list,
@@ -65,8 +72,44 @@ def strip_logs(b):  # the body without its log macro calls (their `error = ?e` a
         b = b[:m.start()] + b[j:]
 sys.dont_write_bytecode = True   # the shared parser is imported, never compiled into the tree
 from _parse import TOK, code, span, drop_tests, FNRE  # noqa: E402 (shared with gate-design.py)
+PERF = "scripts/gates/performer-types.txt"
+def split_top(x):  # split on top-level commas
+    out, d, cur = [], 0, ""
+    for c in x:
+        if c in "([{<": d += 1
+        elif c in ")]}>": d -= 1
+        if c == "," and d == 0: out.append(cur); cur = ""
+        else: cur += c
+    if cur.strip(): out.append(cur)
+    return [o.strip() for o in out]
+def sig_params(sig):  # -> [(name, type)] of a fn signature text (`fn name<..>(..) -> R`), self excluded; None if unparsable
+    i = sig.find("(")
+    if i < 0: return None
+    d, j = 1, i + 1
+    while j < len(sig) and d: d += (sig[j] == "(") - (sig[j] == ")"); j += 1
+    ps = []
+    for p in split_top(sig[i + 1:j - 1]):
+        if re.fullmatch(r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self(?:\s*:.*)?|mut\s+self", p, re.S): continue
+        m = re.fullmatch(r"(?:mut\s+)?(\w+)\s*:\s*(.+)", p, re.S)
+        if not m: return None
+        ps.append((m.group(1), m.group(2)))
+    return ps
+def passthrough(name, sig, body):
+    ps = sig_params(sig)
+    if ps is None: return False
+    m = re.fullmatch(r"\s*self\s*\.\s*\w+\s*\.\s*" + re.escape(name.split("#")[0]) + r"\s*\((.*?)\)\s*(?:\.\s*await)?\s*;?\s*", body, re.S)
+    return bool(m) and [a.strip() for a in split_top(m.group(1))] == [n for n, _ in ps]
+def performers(read, files):  # listed types that are defined under kernels/src
+    try: txt = read(PERF)
+    except Exception: return set()
+    listed = {r[0].strip() for r in tab(txt) if len(r) >= 3 and len(r[2].strip()) >= 20}
+    defd = set()
+    for f in files:
+        if f.startswith("kernels/src/") and f.endswith(".rs"):
+            defd |= {m.group(1) for m in re.finditer(r"\b(?:struct|enum|type|union)\s+(\w+)", code(read(f)))}
+    return listed & defd
 def scan(read, files, MODS):
-    KERNEL = kernel_re(MODS)
+    KERNEL = kernel_re(MODS); PERFT = performers(read, files)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
     out = {}
     for f in files:
@@ -107,7 +150,12 @@ def scan(read, files, MODS):
                 hits[("failloud", fname, "log_only", s_, e_)].append((t.count("\n", 0, m.start()) + 1, m.group(0)))
         for (fam, fname, kind, s, e), ms in hits.items():
             body = t[s:e]
-            if fam == "effect": v = "GUARDED" if KERNEL.search(body) and LOCK.search(body) else "OPEN"
+            fm = FNRE.match(t, s); sig = fm.group(0) if fm else ""; inner = t[fm.end():e - 1] if fm else ""
+            if fam == "effect" and passthrough(fname, sig, inner): continue
+            if fam == "effect":
+                ps = sig_params(sig) or []
+                perf = any(re.search(r"\b" + re.escape(x) + r"\b", ty) for _, ty in ps for x in PERFT)
+                v = "GUARDED" if perf or (KERNEL.search(body) and LOCK.search(body)) else "OPEN"
             elif fam == "bound": v = "GUARDED" if any(re.search(r"(?:" + "|".join(MODS or ["_no_"]) + r")::\w+|_kernel::", m[1]) for m in ms) else "OPEN"
             else: v = "OPEN"
             out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
