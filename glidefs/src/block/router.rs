@@ -11109,12 +11109,12 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn ublk_reserve_a_late_register_holds_its_name_until_it_returns() {
             let temp = TempDir::new().unwrap();
-            let router = router_with_export(&temp, "h").await;
+            let router = router_with_export(&temp, "hv").await;
             let fault = router.ublk_server.lock().await.register_fault();
             fault.mode.store(1, Relaxed); // the gate stays shut: the register hangs
-            let handler = router.get_handler("h").await.unwrap();
+            let handler = router.get_handler("hv").await.unwrap();
             let (expired, late) = (crate::block::ublk::ADD_DEADLINES_EXPIRED.load(Relaxed), crate::block::ublk::LATE_REGISTER_CLEANUPS.load(Relaxed));
-            let err = tokio::time::timeout(Duration::from_secs(10), router.register_ublk("h", Arc::clone(&handler), None, 200))
+            let err = tokio::time::timeout(Duration::from_secs(10), router.register_ublk("hv", Arc::clone(&handler), None, 200))
                 .await
                 .expect("the add is bounded by its deadline")
                 .unwrap_err();
@@ -11123,7 +11123,7 @@ mod tests {
             assert!(crate::block::ublk::ADD_DEADLINES_EXPIRED.load(Relaxed) > expired, "the expiry is counted");
             assert_eq!(pending(&router).await, 1, "the name stays reserved while the register runs");
             assert_eq!(router.ublk_server.lock().await.queues_held(), 1, "and so do its slots");
-            let again = router.ublk_server.lock().await.reserve_device("h", Arc::clone(&handler), None, &router.ublk_settled).await;
+            let again = router.ublk_server.lock().await.reserve_device("hv", Arc::clone(&handler), None, &router.ublk_settled).await;
             assert!(again.is_err(), "no one else can take the name");
 
             fault.gate.add_permits(1); // the register returns late (a failure here; a built device is torn down by the same path)
@@ -11131,7 +11131,7 @@ mod tests {
             assert_eq!(pending(&router).await, 0, "the name is released once the register has returned");
             assert_eq!(router.ublk_server.lock().await.queues_held(), 0, "its slots are back");
             fault.mode.store(0, Relaxed);
-            let again = router.ublk_server.lock().await.reserve_device("h", handler, None, &router.ublk_settled).await;
+            let again = router.ublk_server.lock().await.reserve_device("hv", handler, None, &router.ublk_settled).await;
             assert!(again.is_ok(), "the name can be reserved again");
         }
 
