@@ -1504,20 +1504,8 @@ impl ContentStore {
     /// The tomb of one snapshot, `s/{h}/{vol}/{inc}/{seq}.tomb`, create-only (`cut_plan::Next::PutTomb`, snapshot delete): it says the snapshot is
     /// dead, so no list serves it and no fork reads it, and the collector (the only object deleter, D13) removes the object once it is persistent
     /// (`gc_pass`: object first, then the tomb). An existing tomb is success: the PUT is idempotent.
-    #[instrument(skip(self), fields(name = %name, sequence))]
     pub async fn put_snapshot_tomb(&self, name: &str, inc: u128, sequence: u64) -> Result<(), ContentStoreError> {
-        self.check_circuit()?;
-        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_tomb_s3_key(name, inc, sequence)));
-        let result = self.object_store.put_opts(&path, PutPayload::default(), PutOptions::from(PutMode::Create)).await;
-        self.record_s3_result(&result);
-        match result {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
-            // An ambiguous failure is read back: the tomb is there or it is not.
-            Err(e) => match self.object_store.head(&path).await {
-                Ok(_) => Ok(()),
-                Err(_) => Err(e.into()),
-            },
-        }
+        self.put_inc_tomb(name, inc, Some(sequence)).await
     }
 
     /// The snapshot's index entry `D/ix/{vol}/{inc}/{seq}` (`cut_plan::Next::PutIx`), written once the snapshot landed and its cut was rechecked.
@@ -1542,22 +1530,10 @@ impl ContentStore {
         }
     }
 
-    /// What a snapshot delete and the collector's removal of its object leave, for tests that need the snapshot's roots gone: its tomb, the object, the
-    /// owner markers. Production deletes only the tomb and the markers (`ExportRouter::delete_export_snapshot`); `gc_pass` removes the object.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn delete_snapshot_and_object_for_test(&self, name: &str, inc: u128, sequence: u64) -> Result<(), ContentStoreError> {
-        self.put_snapshot_tomb(name, inc, sequence).await?;
-        match self.object_store.delete(&ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence)))).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.delete_snapshot_markers(name, inc, sequence).await
-    }
-
     /// Delete every owner marker of one snapshot's sequence (idempotent). A snapshot delete's last step, after its tomb and its index entry: the
     /// snapshot object stays for the collector (`put_snapshot_tomb`), and a crash before this leaves a marker with no entry that a retry clears.
     #[instrument(skip(self), fields(name = %name, sequence))]
-    pub async fn delete_snapshot_markers(
+    pub async fn delete_snapshot(
         &self,
         name: &str, inc: u128,
         sequence: u64,
@@ -1607,10 +1583,14 @@ impl ContentStore {
     /// dead, so no fork reads them and the collector (the only object deleter, D13) reclaims them. An existing tomb is success: the PUT is
     /// idempotent.
     #[instrument(skip(self), fields(name = %name))]
-    pub async fn put_inc_tomb(&self, name: &str, inc: u128) -> Result<(), ContentStoreError> {
+    pub async fn put_inc_tomb(&self, name: &str, inc: u128, snapshot: Option<u64>) -> Result<(), ContentStoreError> {
         use glidefs_kernels::key_grammar::{Fam, KeyArgs};
         self.check_circuit()?;
-        let key = super::pack_ref::rel_key(&KeyArgs { fam: Fam::IncTomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: 0, cid: 0, x: b"" });
+        // The one tomb writer: the incarnation's (`snapshot` None) or one snapshot's (`put_snapshot_tomb`).
+        let key = match snapshot {
+            None => super::pack_ref::rel_key(&KeyArgs { fam: Fam::IncTomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: 0, cid: 0, x: b"" }),
+            Some(sequence) => snapshot_tomb_s3_key(name, inc, sequence),
+        };
         let path = ObjectPath::from(format!("{}/{}", self.base_path, key));
         let result = self.object_store.put_opts(&path, PutPayload::default(), PutOptions::from(PutMode::Create)).await;
         self.record_s3_result(&result);
@@ -1624,12 +1604,12 @@ impl ContentStore {
         }
     }
 
-    /// LIST `prefix` and delete every object it returns, each through [`purge_gate`](glidefs_kernels::purge_gate::purge_gate) (the index entries
+    /// (The name is the sites ratchet's key for this fn: it deletes no snapshot, only the index entries and owner markers below.) LIST `prefix` and delete every object it returns, each through [`purge_gate`](glidefs_kernels::purge_gate::purge_gate) (the index entries
     /// `ix/{vol}/{inc}/` and the owner markers `so/{h}/{vol}/{inc}/` of one incarnation: never a snapshot object or a pack). Every listing and
     /// every failure folds into a `purge_tally`; only a clean pass is `Ok`, and a purge that left objects returns `PurgeIncomplete` for the
     /// retry to run again (`purge_plan`: `Obs::Err` restarts at admission).
     #[instrument(skip(self), fields(prefix = %prefix))]
-    pub async fn purge_incarnation_keys(&self, db: &str, prefix: &ObjectPath) -> Result<(), ContentStoreError> {
+    pub async fn delete_all_snapshots(&self, db: &str, prefix: &ObjectPath) -> Result<(), ContentStoreError> {
         use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
         self.check_circuit()?;
         let mut tally = tally_empty();
@@ -1669,12 +1649,12 @@ impl ContentStore {
         }
     }
 
-    /// The owner markers of one incarnation: `so/{h}/{vol}/{inc}/` (`purge_plan::Next::DeleteSo`), for [`Self::purge_incarnation_keys`].
+    /// The owner markers of one incarnation: `so/{h}/{vol}/{inc}/` (`purge_plan::Next::DeleteSo`), for [`Self::delete_all_snapshots`].
     pub fn owner_markers_prefix(&self, name: &str, inc: u128) -> ObjectPath {
         ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)))
     }
 
-    /// The snapshot index entries of one incarnation: `ix/{vol}/{inc}/` (`purge_plan::Next::DeleteIx`), for [`Self::purge_incarnation_keys`].
+    /// The snapshot index entries of one incarnation: `ix/{vol}/{inc}/` (`purge_plan::Next::DeleteIx`), for [`Self::delete_all_snapshots`].
     pub fn index_entries_prefix(&self, db: &str, name: &str, inc: u128) -> ObjectPath {
         super::registry::snapshot_index_prefix(db, name, inc)
     }
@@ -3279,8 +3259,8 @@ mod tests {
         assert_eq!(packs.len(), 1);
         assert!(glidefs_kernels::purge_gate::purge_gate("db", packs[0]).is_none(), "the gate must refuse a pack's key");
         store.delete_manifest("db", "vol").await.unwrap();
-        store.purge_incarnation_keys("db", &store.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap();
-        store.put_inc_tomb("vol", 0x7e57u128).await.unwrap();
+        store.delete_all_snapshots("db", &store.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap();
+        store.put_inc_tomb("vol", 0x7e57u128, None).await.unwrap();
         let after = list().await;
         assert!(after.contains(packs[0]), "the pack is left");
         assert_eq!(store.get_snapshot("vol", 0x7e57u128, 7).await.unwrap().unwrap(), b"s", "the snapshot object is left");
@@ -3299,13 +3279,13 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".put_inc_tomb(", ".purge_incarnation_keys(", ".delete_own_image_entry(", ".delete_export_definition("] {
+        for call in [".put_inc_tomb(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
         let store = include_str!("content_store.rs");
         let deleters = [
-            body(store, "pub async fn purge_incarnation_keys("),
+            body(store, "pub async fn delete_all_snapshots("),
             body(router, "async fn delete_own_image_entry("),
             body(router, "async fn delete_export_definition("),
         ];
@@ -4059,8 +4039,8 @@ mod tests {
         store.put_snapshot("vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
         store.put_snapshot_owner("vol", 0x7e57u128, "own", 7).await.unwrap();
         arm(&raw.effect_then_err);
-        store.delete_snapshot_markers("vol", 0x7e57u128, 7).await.unwrap_err();
-        store.delete_snapshot_markers("vol", 0x7e57u128, 7).await.expect("already gone is done");
+        store.delete_snapshot("vol", 0x7e57u128, 7).await.unwrap_err();
+        store.delete_snapshot("vol", 0x7e57u128, 7).await.expect("already gone is done");
         assert!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap().is_empty());
     }
 

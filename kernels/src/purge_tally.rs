@@ -1,4 +1,4 @@
-//! When a snapshot purge may report done (`ContentStore::purge_incarnation_keys`): a tally proven with Verus and folded verbatim by the
+//! When a snapshot purge may report done (`ContentStore::delete_all_snapshots`): a tally proven with Verus and folded verbatim by the
 //! purge, over every listing and delete it issues.
 //!
 //! A purge lists the objects under a disk's snapshot and owner-marker prefixes and deletes each. Each listing entry's outcome, and each

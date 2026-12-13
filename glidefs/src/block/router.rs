@@ -1956,21 +1956,21 @@ impl ExportRouter {
                     last_err = Some(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
                     Obs::Err
                 }
-                P::PutIncTomb { inc } => match cs.put_inc_tomb(name, inc).await {
+                P::PutIncTomb { inc } => match cs.put_inc_tomb(name, inc, None).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(RouterError::ContentStore(e));
                         Obs::Err
                     }
                 },
-                P::DeleteIx { inc } => match cs.purge_incarnation_keys(&self.db_path, &cs.index_entries_prefix(&self.db_path, name, inc)).await {
+                P::DeleteIx { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.index_entries_prefix(&self.db_path, name, inc)).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(RouterError::ContentStore(e));
                         Obs::Err
                     }
                 },
-                P::DeleteSo { inc } => match cs.purge_incarnation_keys(&self.db_path, &cs.owner_markers_prefix(name, inc)).await {
+                P::DeleteSo { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.owner_markers_prefix(name, inc)).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(RouterError::ContentStore(e));
@@ -4274,7 +4274,7 @@ impl ExportRouter {
                         Err(e) => Err(e.into()),
                     }
                 }
-                Next::DeleteMarkers => cs.delete_snapshot_markers(name, inc, sequence).await.map_err(RouterError::ContentStore),
+                Next::DeleteMarkers => cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore),
                 Next::Done => return Ok(()),
                 Next::Fail(f) => {
                     return Err(failure.take().unwrap_or_else(|| RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}' ended without an answer ({f:?})"))));
@@ -8151,7 +8151,7 @@ mod tests {
         assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
         // The marker goes with its export.
         router.close_snapshot_owner("gc-vol", "cap-b").await.unwrap();
-        cs.purge_incarnation_keys("test", &cs.owner_markers_prefix("gc-vol", router.export_inc("gc-vol").unwrap())).await.unwrap();
+        cs.delete_all_snapshots("test", &cs.owner_markers_prefix("gc-vol", router.export_inc("gc-vol").unwrap())).await.unwrap();
         assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-b").await.unwrap());
     }
 
