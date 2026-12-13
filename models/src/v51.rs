@@ -1029,6 +1029,10 @@ enum Ypc {
     Start,
     Snap,
     Tomb,
+    /// The fresh head, to recheck the snapshot against.
+    Head,
+    /// The tomb of a snapshot the recheck refused.
+    PutTomb,
     Done,
 }
 
@@ -1041,29 +1045,52 @@ pub struct Retrier {
     vol: u8,
     seq: u8,
     pc: Ypc,
+    /// The packs the snapshot names.
+    packs: PackSet,
     ok: bool,
 }
 
 impl Retrier {
     /// A retry of the owner's cut of volume `vol` that took slot `seq`, once the cut in slot `cut` has ended: the retry takes the flush lock the cut held.
     pub fn new(vol: u8, seq: u8, cut: usize) -> Role {
-        Role::Retrier(Retrier { after: Some(cut), vol, seq, pc: Ypc::Start, ok: false })
+        Role::Retrier(Retrier { after: Some(cut), vol, seq, pc: Ypc::Start, packs: 0, ok: false })
     }
     fn moves(&self) -> Vec<Move<Retrier>> {
         match self.pc {
             Ypc::Start => vec![Move::local(Site::CutFlushLock, "retry: take the head's flush lock", Retrier { pc: Ypc::Snap, ..self.clone() })],
             Ypc::Snap => vec![Move::call(Site::V51RetrySnapshotHead, Op::Get { key: Key::snapshot_at(self.vol, self.seq) }, self.clone())],
             Ypc::Tomb => vec![Move::call(Site::V51RetryTombHead, Op::Get { key: Key::tomb_at(self.vol, self.seq) }, self.clone())],
+            Ypc::Head => vec![Move::call(Site::V51CutHead, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Ypc::PutTomb => vec![Move::call(Site::V51CutTomb, Op::Put { key: Key::tomb_at(self.vol, self.seq), body: Body::Tomb, cond: Cond::Create }, self.clone())],
             Ypc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Retrier {
         match (self.pc, reply) {
-            (Ypc::Snap, Reply::Got { .. }) => Retrier { pc: Ypc::Tomb, ..self.clone() },
+            (Ypc::Snap, Reply::Got { body, .. }) => Retrier { pc: Ypc::Tomb, packs: body.names(), ..self.clone() },
             (Ypc::Snap, _) => Retrier { pc: Ypc::Done, ..self.clone() },
-            // A tomb there: the owner cut no snapshot at this slot, the retry cuts again. No tomb: the retry answers the slot.
+            // A tomb there: the owner cut no snapshot at this slot, the retry cuts again. No tomb: the snapshot has no index entry (the model has none), so it is
+            // answered only after its recheck (`cut_plan::retry_plan`).
             (Ypc::Tomb, Reply::Got { .. }) => Retrier { pc: Ypc::Done, ..self.clone() },
-            (Ypc::Tomb, _) => Retrier { pc: Ypc::Done, ok: true, ..self.clone() },
+            (Ypc::Tomb, _) => Retrier { pc: Ypc::Head, ..self.clone() },
+            (Ypc::Head, r) => {
+                let head = match r {
+                    Reply::Got { body: Body::Head { packs, inc, tok, published, .. }, .. } => CutHead::Present {
+                        inc: u128::from(*inc),
+                        purging: *tok == PURGING,
+                        published: u64::from(*published),
+                        man: u128::from(*packs),
+                        ver: 0,
+                    },
+                    _ => CutHead::Absent,
+                };
+                let commit = CutCommit { inc: u128::from(self.vol), published: u64::from(self.seq), man: u128::from(self.packs), ver: 0 };
+                match cp::retry_plan(false, cv::cut_recheck(commit, head)) {
+                    cp::Retry2::Answer => Retrier { pc: Ypc::Done, ok: true, ..self.clone() },
+                    cp::Retry2::TombAndCut => Retrier { pc: Ypc::PutTomb, ..self.clone() },
+                }
+            }
+            (Ypc::PutTomb, _) => Retrier { pc: Ypc::Done, ..self.clone() },
             (Ypc::Start | Ypc::Done, _) => self.clone(),
         }
     }
@@ -1312,7 +1339,7 @@ impl Actor for Role {
     fn holds_lock(&self) -> Option<u8> {
         match self {
             Role::Cutter(a) => a.holds_lock(),
-            Role::Retrier(a) => matches!(a.pc, Ypc::Snap | Ypc::Tomb).then_some(a.vol),
+            Role::Retrier(a) => matches!(a.pc, Ypc::Snap | Ypc::Tomb | Ypc::Head | Ypc::PutTomb).then_some(a.vol),
             _ => None,
         }
     }
@@ -1419,8 +1446,8 @@ pub fn cut_in_flight(only_p1: bool) -> V51 {
 /// A cut whose snapshot PUT is given up on (every try times out, `attempts::Site::CutSnapshotPut` = 3) while the volume's guest drops the pack and the
 /// collector passes: the abandoned requests stay in flight and one may land at any time, after the collector deleted the pack. The owner's retry then
 /// answers a snapshot that is there and not tombed, as persisted, with no recheck (`Retrier`): a root naming the deleted pack. `cut_plan` tombs the slot
-/// before it ends the cut (`Phase::Abandon`), so whatever lands while the tomb stands is hidden and the retry cuts again. KNOWN GAP: the collector removes
-/// the orphan tomb (`gc_pass::tomb_f`) and a request still in flight then lands unhidden (P1 is violated through that DELETE: `gc_pass_v51.rs`).
+/// before it ends the cut (`Phase::Abandon`), so whatever lands while the tomb stands is hidden and the retry cuts again. The collector may remove the orphan
+/// tomb (`gc_pass::tomb_f`) and a request still in flight then land unhidden: the retry rechecks it (`cut_plan::retry_plan`), the head has moved, and it is tombed again.
 pub fn late_cut_put() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
@@ -1433,6 +1460,15 @@ pub fn late_cut_put() -> V51 {
     // The cut's three snapshot PUTs are the calls that time out; every other actor's answers arrive.
     m.init.only_flagged_timeouts = true;
     m
+}
+
+/// A cut killed between its snapshot PUT and its index entry (a crash before the entry): the writer drops the pack, the collector deletes it, and the owner's
+/// retry finds the snapshot with no entry and no tomb. The retry rechecks it against the moved head and tombs it (P1). Red under
+/// `mut_cut_plan_retry_answers_unchecked`.
+pub fn crash_before_index() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Cutter::new(1), Writer::new(1, bit(0)), Retrier::new(1, 2, 1)];
+    scenario(store, actors, Bounds { kills: 1, timeouts: 0, page: 2, liveness: false, only_p1: true })
 }
 
 /// A writer that drops the pack and a fork of a snapshot cut before: no chain.

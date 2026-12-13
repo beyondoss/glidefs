@@ -21,14 +21,14 @@
 //! A snapshot PUT that is given up on (its tries ran out, or an owned cut expired after one failed) may still land later: the request is abandoned, not
 //! cancelled. It is closed by a tomb of its slot first (`Abandon`, `AbandonExpired`): a snapshot under a tomb is hidden from list, fork and an owned retry's answer
 //! (`owned_cut_view`), so what lands later is never reported or indexed. Only the landed tomb ends the cut (`Done { persisted: false }`, or `Fail::Expired`); a tomb that
-//! cannot be written in its tries is `Fail::TombOwed`, counted and alerted ([`thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends`]). The tomb holds while it stands: the
-//! collector removes a tomb whose snapshot is not listed (`gc_pass::tomb_f`), and an abandoned request still in flight can land after that (known gap, pinned by the
-//! model's expected-red test `a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_the_pack_expected_red`).
+//! cannot be written in its tries is `Fail::TombOwed`, counted and alerted ([`thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends`]). The tomb holds while it stands; the collector may remove a tomb whose snapshot is not listed (`gc_pass::tomb_f`) and an abandoned request still in flight can then land. So
+//! an owned retry answers a snapshot with no index entry (a late landing, or a cut that crashed before its entry) only after its recheck commits ([`retry_plan`]); a refused one is tombed and cut again
+//! ([`thm_an_unindexed_snapshot_is_answered_only_after_a_committing_recheck`]).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/cut_plan.rs` calls the real kernel red):
 //! `mut_cut_plan_snapshot_before_cut_commit`, `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`,
-//! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`, `mut_cut_plan_gives_up_untombed`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
-//! `mut_cut_plan_expires_early`, `mut_cut_plan_gives_up_at_once`.
+//! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`, `mut_cut_plan_gives_up_untombed`, `mut_cut_plan_retry_answers_unchecked`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
+//! `mut_cut_plan_expires_early`, `mut_cut_plan_gives_up_at_once`, `mut_cut_plan_retry_never_answers`.
 
 use crate::attempts::{next_try, Next as Retry, Site};
 #[cfg(verus_only)]
@@ -713,6 +713,68 @@ pub proof fn lemma_an_abandon_tomb_retries_until_its_bound(c: Cut, may_write: bo
     ensures
         step_spec(c, Obs::Err, may_write).1 == (Next::PutTomb { slot: c.slot }),
         step_spec(c, Obs::Put, may_write).1 == (Next::Done { slot: c.slot, persisted: false }),
+{
+}
+
+/// What an owned retry does with the snapshot an earlier cut left (its manifest is there, no tomb).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry2 {
+    /// Answer it: the router saves its index entry and reports it persisted.
+    Answer,
+    /// Tomb it and cut again above its slot: the snapshot may name packs the head dropped since.
+    TombAndCut,
+}
+
+/// A snapshot with an index entry passed its recheck when its cut wrote the entry: answered as is. One without (its cut gave up, or crashed before the entry)
+/// may have landed late or after the head moved on: answered only if the recheck of its manifest against the fresh head commits (`copy_verdict::cut_recheck`).
+pub open spec fn retry_plan_spec(indexed: bool, v: Verdict) -> Retry2 {
+    if cfg!(feature = "mut_cut_plan_retry_answers_unchecked") {
+        Retry2::Answer
+    } else if cfg!(feature = "mut_cut_plan_retry_never_answers") {
+        if indexed { Retry2::Answer } else { Retry2::TombAndCut }
+    } else if indexed || v == Verdict::Commit {
+        Retry2::Answer
+    } else {
+        Retry2::TombAndCut
+    }
+}
+
+pub fn retry_plan(indexed: bool, v: Verdict) -> (r: Retry2)
+    ensures
+        r == retry_plan_spec(indexed, v),
+{
+    if cfg!(feature = "mut_cut_plan_retry_answers_unchecked") {
+        Retry2::Answer
+    } else if cfg!(feature = "mut_cut_plan_retry_never_answers") {
+        if indexed { Retry2::Answer } else { Retry2::TombAndCut }
+    } else if indexed || matches!(v, Verdict::Commit) {
+        Retry2::Answer
+    } else {
+        Retry2::TombAndCut
+    }
+}
+
+/// Safety (the late landing, the crash before the index entry): an owned retry answers a snapshot with no index entry only if its recheck committed.
+pub proof fn thm_an_unindexed_snapshot_is_answered_only_after_a_committing_recheck(v: Verdict)
+    ensures
+        retry_plan_spec(false, v) == Retry2::Answer ==> v == Verdict::Commit,
+{
+}
+
+/// Partners (liveness): an indexed snapshot, and one whose recheck committed, are answered; a refused one is tombed and cut again.
+pub proof fn lemma_a_committed_or_indexed_snapshot_is_answered(indexed: bool, v: Verdict)
+    requires
+        indexed || v == Verdict::Commit,
+    ensures
+        retry_plan_spec(indexed, v) == Retry2::Answer,
+{
+}
+
+pub proof fn lemma_a_refused_unindexed_snapshot_is_cut_again(v: Verdict)
+    requires
+        v != Verdict::Commit,
+    ensures
+        retry_plan_spec(false, v) == Retry2::TombAndCut,
 {
 }
 

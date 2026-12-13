@@ -45,20 +45,21 @@ fn a_single_evacuation_loses_no_pack() {
     green("one evacuation", v51::evacuation(true));
 }
 
-/// KNOWN GAP, pinned (DESIGN-v5.2-delta T2.2; the cut's give-up is `cut_plan::Phase::Abandon`): a cut whose snapshot PUT times out three times is given
-/// up on, and it tombs its slot first, so what lands later is hidden and no owned retry answers it (`a_snapshot_put_given_up_on_is_tombed_before_the_cut_
-/// ends`, `kernels/tests/cut_plan.rs`; red under `mut_cut_plan_gives_up_untombed`). But the collector removes a tomb whose snapshot is not in its `s/`
-/// listing (`gc_pass::tomb_f`, "orphan tomb"), and the abandoned requests are still in flight: one lands after the tomb is gone, and the retry answers it
-/// with no recheck, naming a pack the collector deleted. Every counterexample passes through that tomb's DELETE, which this test asserts. This test PASSES
-/// while the loss exists; when the collector keeps a tomb past a landing's last moment, or the retry rechecks what it answers, flip it to `green`.
+/// DESIGN-v5.2-delta T2.2: a cut whose snapshot PUT times out three times is given up on (it tombs its slot first, `cut_plan::Phase::Abandon`), and the
+/// abandoned requests are still in flight. The collector may remove that tomb (an orphan: `gc_pass::tomb_f`) and one request then land unhidden, after the
+/// collector deleted the pack the head dropped. The owned retry answers a snapshot with no index entry only after its recheck committed (`cut_plan::retry_plan`,
+/// `cut_recheck`), and the head has moved: it tombs the snapshot and cuts again, so no root names the missing pack (P1). Red under
+/// `glidefs-kernels/mut_cut_plan_retry_answers_unchecked`.
 #[test]
-fn a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_the_pack_expected_red() {
-    let c = v51::late_cut_put().checker().threads(8).spawn_bfs().join();
-    println!("late cut put: {} unique states, {} generated", c.unique_state_count(), c.state_count());
-    let found = c.discovery("P1 no pack a root names is deleted").expect("expected a loss, none found");
-    let steps = trace(found);
-    println!("COUNTEREXAMPLE ({} steps):\n{}", steps.len(), steps.join("\n"));
-    assert!(steps.iter().any(|l| l.contains("DELETE tomb/1")), "the loss needs the collector to remove the tomb first");
+fn a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_no_pack() {
+    green("late cut put", v51::late_cut_put());
+}
+
+/// The same retry after a cut that crashed (was killed) between its snapshot PUT and its index entry: the snapshot is there, untombed, with no entry, and the
+/// head has moved on. Without the recheck the retry would answer it. Red under `glidefs-kernels/mut_cut_plan_retry_answers_unchecked`.
+#[test]
+fn a_cut_that_crashed_before_its_index_entry_loses_no_pack() {
+    green("crash before index", v51::crash_before_index());
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`, `mut_cut_plan_retries_forever`,
 //! `mut_cut_plan_unfenced_is_persisted`, and the liveness partners `mut_cut_plan_refuses_a_cut_commit`, `mut_cut_plan_expires_early`,
 //! `mut_cut_plan_gives_up_at_once`.
-use glidefs_kernels::cut_plan::{start, step, Cut, Fail, Next, Obs, Req};
+use glidefs_kernels::cut_plan::{retry_plan, start, step, Cut, Fail, Next, Obs, Req, Retry2};
 use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict, Why};
 
 const INC: u128 = 7;
@@ -283,4 +283,18 @@ fn a_tomb_that_cannot_be_written_is_owed_loudly_after_its_bound() {
     }
     assert_eq!(puts, 3);
     assert_eq!(n, Next::Fail(Fail::TombOwed));
+}
+
+/// An owned retry answers a snapshot with no index entry (its cut gave up and the PUT landed late, or its cut crashed before the entry) only after its
+/// recheck committed; a refused one is tombed and cut again; an indexed one is answered as it stands. Red under `mut_cut_plan_retry_answers_unchecked`,
+/// and `mut_cut_plan_retry_never_answers` as the liveness partner.
+#[test]
+fn an_unindexed_snapshot_is_answered_only_after_a_committing_recheck() {
+    let refused = [Why::CutHeadMoved, Why::CutHeadGone, Why::HeadPurging, Why::HeadOfAnotherInc];
+    for why in refused {
+        assert_eq!(retry_plan(false, Verdict::Refuse(why)), Retry2::TombAndCut, "{why:?}");
+        assert_eq!(retry_plan(true, Verdict::Refuse(why)), Retry2::Answer, "an indexed snapshot passed its recheck when its entry was written");
+    }
+    assert_eq!(retry_plan(false, Verdict::Commit), Retry2::Answer);
+    assert_eq!(retry_plan(true, Verdict::Commit), Retry2::Answer);
 }
