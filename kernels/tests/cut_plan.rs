@@ -170,8 +170,8 @@ fn a_snapshot_put_given_up_on_is_tombed_before_the_cut_ends() {
 /// An owned cut past its bound whose snapshot PUT failed once may not write again, but that PUT may have landed: it is tombed, then the cut is expired.
 #[test]
 fn an_expired_cut_tombs_its_failed_snapshot_put() {
-    let (mut c, mut n) = committed(OWNED, 1, 2, 2, true);
-    (c, n) = step(c, Obs::Put, true);
+    let (c, _) = committed(OWNED, 1, 2, 2, true);
+    let (c, n) = step(c, Obs::Put, true);
     assert_eq!(n, Next::PutSnapshot { slot: 2 });
     let (c, n) = step(c, Obs::Err, false);
     assert_eq!(n, Next::PutTomb { slot: 2 }, "a failed PUT of an expired cut is tombed, not left");

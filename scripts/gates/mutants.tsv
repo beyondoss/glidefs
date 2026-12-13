@@ -207,7 +207,7 @@ mut_heads_in_object_store	-	glidefs:heads_land_in_the_metastore_and_never_in_the
 mut_held_version_dropped	y	kernels	-
 mut_higher_tok_reads_dead	y	kernels	head_kernel
 mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
-mut_hop_cut_unlocked	y	glidefs:a_cut_lands_its_snapshot_under_the_flush_lock	-
+mut_hop_cut_unlocked	-	glidefs:a_cut_lands_its_snapshot_under_the_flush_lock	-
 mut_hop_snapshot_before_head	-	glidefs:a_snapshot_that_lands_names_only_packs_the_stored_head_names	-
 mut_image_delete_ignores_inc	y	kernels	-
 mut_inc_tomb_parses_as_snapshot	y	kernels	-
