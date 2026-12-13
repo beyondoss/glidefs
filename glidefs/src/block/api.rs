@@ -592,6 +592,7 @@ async fn create_or_attach_volume(
             Err(RouterError::SourceNotFound(s)) => {
                 return error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}"));
             }
+            Err(e @ RouterError::InvalidFromRef(_)) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
         // D29: a restore in place (a snapshot of this very volume as its own source) is refused. The collector's soundness (Theorem H)
@@ -3624,13 +3625,15 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::CREATED);
             let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
             assert_eq!(resp.status(), StatusCode::OK);
+            // The tag writes no index entry now; the entry a release before this one wrote for it is what the purge still cleans.
+            node_a.save_image_entry(&crate::block::registry::ImageEntry { name: name.into(), pool: name.into(), manifest: name.into() }).await.unwrap();
             let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
         assert_eq!(kind_of(&node_b, "vol1").await, Some(ExportKind::DataVolume), "the definition records the kind");
 
         // A re-attach that declares no kind keeps the stored one.
-        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "from": "image:vol1"}"#)).await;
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
         // So does a resize, which rewrites the definition.
         let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.02}"#)).await;
@@ -4305,7 +4308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tag_is_forkable_as_image() {
+    async fn test_a_tag_is_not_forkable_as_image() {
         let temp = TempDir::new().unwrap();
         let router = create_test_router(&temp).await;
 
@@ -4326,11 +4329,9 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // The tag is registered in the image index and resolvable by name.
+        // The tag has no index entry, so it is not resolvable and not a create source.
         let resp = request(&router, Method::GET, "/api/images/setup-v1", None).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        // And forkable via `from: "image:<tag>"`.
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let resp = request(
             &router,
             Method::PUT,
@@ -4338,7 +4339,7 @@ mod tests {
             Some(r#"{"size_gb": 0.01, "from": "image:setup-v1"}"#),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     // =========================================================================
@@ -4599,6 +4600,23 @@ mod tests {
         // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 2, "{}", store.table());
+    }
+
+    /// P6a-1: a create from an index entry that names a tag is refused 400 and writes nothing.
+    #[tokio::test]
+    async fn a_create_from_a_tag_is_refused_400() {
+        use object_store::ObjectStore as _;
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/src", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let entry = serde_json::json!({"name": "old", "pool": "src", "manifest": "old"}).to_string();
+        store.inner.put(&object_store::path::Path::from("test/index/images/old.json"), entry.into_bytes().into()).await.unwrap();
+        store.reset();
+        let resp = request(&router, Method::PUT, "/api/exports/kid", Some(r#"{"size_gb": 0.01, "from": "image:old"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{}", store.table());
+        assert_eq!(store.total("PUT"), 0, "a refused source writes nothing:\n{}", store.table());
     }
 
     /// D29: a snapshot restored into its own volume's name is refused with 409 and writes nothing.
@@ -5070,29 +5088,36 @@ mod tests {
     /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
     const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
 
+    /// P6a-1 moved two numbers: a detach's tag writes no `index/images/{tag}` entry (GET 1 -> 0, PUT 2 -> 1), and the held purge has no such entry
+    /// to delete (DELETE 5 -> 4).
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
     /// Measured on layout-v51 e538b334 (n = 1: the in-memory store is deterministic). Against T-COUNTS "today": a clean detach is 7 PUTs here (drain 1, tag
     /// 2, retaining delete 4: the four head writes of T7.1 are the delete's), create from a base is R4 H1 W3 (the head twice and `export.json`), and the
     /// held purge is R2 H1 W1 L2 D5. The cold node reads the same objects as the warm one: this store has no latency to hide a cache behind, so a cache
     /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
+    ///
+    /// Re-pinned after #308/#314 (the base went red at 337d7c5c): "cut, nothing dirty" is PUT 4 because #314's W-cut (`commit_cut`, CE-11) commits
+    /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is `copy.epoch`, the snapshot
+    /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
+    /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: tag", (0, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 5)),
+        ("purge, held on this node", (2, 1, 1, 2, 4)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: tag", (0, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 5)),
+        ("purge, held on this node", (2, 1, 1, 2, 4)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach

@@ -15,6 +15,10 @@ categories = ["filesystem", "network-programming"]
 default = []
 # The pack name takes the held token as the head's: `block::pack_ref::tests::a_writer_whose_token_is_not_the_heads_names_nothing` must fail.
 mut_pack_name_passes_held = []
+# The content id drops the GLPK format version as its domain: `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version` must fail.
+mut_cid_no_domain = ["glidefs-kernels/mut_cid_no_domain"]
+# The pack trailer's reserved bytes are not zero on either upload path: `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object` must fail.
+mut_pack_trailer_diverges = ["glidefs-kernels/mut_pack_trailer_diverges"]
 # The head register ignores the daemon's metadata store and writes the object store: `block::router::tests::heads_land_in_the_metastore_and_never_in_the_object_store` must fail.
 mut_heads_in_object_store = ["test-utils"]
 # The bless scratch's publish does not ask `scratch_marker_expired` again before its PUT: `block::content_store::tests::a_bless_scratch_past_its_ttl_does_not_publish` must fail.
@@ -50,6 +54,8 @@ mut_oci1_today = []
 mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]
 # OCI-9: an image-index write that fails is only logged (today): `test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it` fails.
 mut_oci9_today = []
+# P6a-1: a create from `image:<tag>` is accepted (a tag is movable): `a_tag_is_not_a_create_source` fails.
+mut_tag_source_accepted = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
 # Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
 mut_c2_today = ["glidefs-kernels/mut_c2_today"]
@@ -121,6 +127,7 @@ mut_tomb_before_object = ["glidefs-kernels/mut_tomb_before_object"]
 mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots_left"]
 mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
 mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
+mut_pass_margin_ignored = ["glidefs-kernels/mut_pass_margin_ignored"]
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
 mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
