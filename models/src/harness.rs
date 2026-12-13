@@ -97,11 +97,14 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn writer_token(&self) -> Option<(u8, u8)> {
         None
     }
-    /// This actor cuts snapshots (layout v5.1): a snapshot object is a root a pack is owed to from the moment it lands until its tomb does, whether or not
-    /// its cut is still running or gave up. A cut whose PUT was given up on can still land, and an owned retry of that cut answers the landed manifest
-    /// as persisted and writes its index entry with no recheck (`router.rs` `answer_owned_cut`, `owned_cut_view`): only a tomb hides it.
+    /// This actor cuts snapshots (layout v5.1): a snapshot object is a root a pack is owed to only once its cut has passed its recheck
+    /// (`committed_snapshot`), because only then is its id reported, so only then can a fork or a tag name it.
     fn cuts_snapshots(&self) -> bool {
         false
+    }
+    /// The snapshot `(volume, seq)` whose cut this actor has committed.
+    fn committed_snapshot(&self) -> Option<(u8, u8)> {
+        None
     }
     /// This actor as it starts once `src` (the actor in its `needs()` slot) has committed: a fork names the snapshot id the cut returned.
     fn sees(&self, _src: &Self) -> Self {
@@ -216,7 +219,9 @@ impl<A: Actor> World<A> {
             .filter(|(k, _)| {
                 k.class != Class::Snapshot
                     || !cuts
-                        || (self.store.get(&crate::store::Key::tomb_at(k.a, k.b)).is_none() && self.store.get(&crate::store::Key::inc_tomb(k.a)).is_none())
+                        || (self.slots.iter().any(|s| s.actor.committed_snapshot() == Some((k.a, k.b)))
+                            && self.store.get(&crate::store::Key::tomb_at(k.a, k.b)).is_none()
+                            && self.store.get(&crate::store::Key::inc_tomb(k.a)).is_none())
             })
             .fold(0, |acc, (_, o)| acc | o.body.names())
     }

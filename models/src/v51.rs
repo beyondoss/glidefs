@@ -1020,6 +1020,53 @@ impl Deleter {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Retrier: an owned cut's retry answering a snapshot an earlier cut left (`WriteCache::owned_cut_view`, `ExportRouter::answer_owned_cut`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Ypc {
+    Snap,
+    Tomb,
+    Done,
+}
+
+/// The retry of an owned cut under the head's flush lock: it HEADs the snapshot at the slot of the owner's marker and, if the snapshot is there and not
+/// tombed, answers it: the router saves its index entry and reports it persisted, with no recheck. That is how a snapshot PUT its cut gave up on, landed
+/// late, becomes a root a reader can name: only the tomb `cut_plan` writes before it gives up hides it from the retry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Retrier {
+    after: Option<usize>,
+    vol: u8,
+    seq: u8,
+    pc: Ypc,
+    ok: bool,
+}
+
+impl Retrier {
+    /// A retry of the owner's cut of volume `vol` that took slot `seq`.
+    pub fn new(vol: u8, seq: u8) -> Role {
+        Role::Retrier(Retrier { after: None, vol, seq, pc: Ypc::Snap, ok: false })
+    }
+    fn moves(&self) -> Vec<Move<Retrier>> {
+        match self.pc {
+            Ypc::Snap => vec![Move::call(Site::V51RetrySnapshotHead, Op::Get { key: Key::snapshot_at(self.vol, self.seq) }, self.clone())],
+            Ypc::Tomb => vec![Move::call(Site::V51RetryTombHead, Op::Get { key: Key::tomb_at(self.vol, self.seq) }, self.clone())],
+            Ypc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Retrier {
+        match (self.pc, reply) {
+            (Ypc::Snap, Reply::Got { .. }) => Retrier { pc: Ypc::Tomb, ..self.clone() },
+            (Ypc::Snap, _) => Retrier { pc: Ypc::Done, ..self.clone() },
+            // A tomb there: the owner cut no snapshot at this slot, the retry cuts again. No tomb: the retry answers the slot.
+            (Ypc::Tomb, Reply::Got { .. }) => Retrier { pc: Ypc::Done, ..self.clone() },
+            (Ypc::Tomb, _) => Retrier { pc: Ypc::Done, ok: true, ..self.clone() },
+            (Ypc::Done, _) => self.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // The actor type of the v5.1 world
 // ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -1035,6 +1082,7 @@ pub enum Role {
     Spiller(Spiller),
     SpillReader(SpillReader),
     Deleter(Deleter),
+    Retrier(Retrier),
 }
 
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
@@ -1069,6 +1117,7 @@ impl Role {
             Role::Spiller(a) => a.after = Some(slot),
             Role::SpillReader(a) => a.after = Some(slot),
             Role::Deleter(a) => a.after = Some(slot),
+            Role::Retrier(a) => a.after = Some(slot),
             Role::Collector(_) => {}
         }
         self
@@ -1088,6 +1137,7 @@ impl Actor for Role {
             Role::Spiller(a) => lift(a.moves(), Role::Spiller),
             Role::SpillReader(a) => lift(a.moves(), Role::SpillReader),
             Role::Deleter(a) => lift(a.moves(), Role::Deleter),
+            Role::Retrier(a) => lift(a.moves(), Role::Retrier),
         }
     }
 
@@ -1124,6 +1174,7 @@ impl Actor for Role {
                 Reacted { to: Role::SpillReader(r.to), note: r.note }
             }
             Role::Deleter(a) => Role::Deleter(a.on_reply(reply)).into(),
+            Role::Retrier(a) => Role::Retrier(a.on_reply(reply)).into(),
         }
     }
 
@@ -1147,6 +1198,8 @@ impl Actor for Role {
             },
             // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
             Role::Deleter(a) => Role::Deleter(a.clone()),
+            Role::Retrier(a) => Role::Retrier(Retrier { pc: Ypc::Done, ..a.clone() }),
+            Role::Retrier(a) => Role::Retrier(Retrier { pc: Ypc::Done, ..a.clone() }),
         }
     }
 
@@ -1164,6 +1217,7 @@ impl Actor for Role {
             Role::SpillReader(a) => Role::SpillReader(SpillReader { pc: Rdc::Head, tried: 0, ..a.clone() }),
             // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
             Role::Deleter(a) => Role::Deleter(a.clone()),
+            Role::Retrier(a) => Role::Retrier(Retrier { pc: Ypc::Done, ..a.clone() }),
         }
     }
 
@@ -1179,6 +1233,7 @@ impl Actor for Role {
             Role::Spiller(a) => format!("spiller(v{}, {} B)", a.vol, a.len),
             Role::SpillReader(a) => format!("spill-reader(v{})", a.vol),
             Role::Deleter(a) => format!("delete(s{})", a.snap),
+            Role::Retrier(a) => format!("retry(v{}@{})", a.vol, a.seq),
         }
     }
 
@@ -1204,6 +1259,7 @@ impl Actor for Role {
             Role::Spiller(a) => a.after,
             Role::SpillReader(a) => a.after,
             Role::Deleter(a) => a.after,
+            Role::Retrier(a) => a.after,
             Role::Collector(_) => None,
         }
     }
@@ -1227,9 +1283,19 @@ impl Actor for Role {
         matches!(self, Role::Cutter(_))
     }
 
+    /// The snapshot `(volume, seq)` a cut reported (its index entry saved after the recheck), or a retry answered (`Retrier`).
+    fn committed_snapshot(&self) -> Option<(u8, u8)> {
+        match self {
+            Role::Cutter(a) if a.ok => Some((a.vol, a.seq())),
+            Role::Retrier(a) if a.ok => Some((a.vol, a.seq)),
+            _ => None,
+        }
+    }
+
     fn holds_lock(&self) -> Option<u8> {
         match self {
             Role::Cutter(a) => a.holds_lock(),
+            Role::Retrier(a) => matches!(a.pc, Ypc::Tomb).then_some(a.vol),
             _ => None,
         }
     }
@@ -1237,6 +1303,7 @@ impl Actor for Role {
     fn wants_lock(&self) -> Option<u8> {
         match self {
             Role::Cutter(a) => a.wants_lock(),
+            Role::Retrier(a) => matches!(a.pc, Ypc::Snap).then_some(a.vol),
             _ => None,
         }
     }
@@ -1333,12 +1400,17 @@ pub fn cut_in_flight(only_p1: bool) -> V51 {
 }
 
 /// A cut whose snapshot PUT is given up on (every try times out, `attempts::Site::CutSnapshotPut` = 3) while the volume's guest drops the pack and the
-/// collector passes: the abandoned requests stay in flight and one may land at any time, after the collector deleted the pack. `cut_plan` tombs the slot
-/// before it ends the cut (`Phase::Abandon`), and the tomb hides whatever lands, so no root names the missing pack (P1). Red under
-/// `mut_cut_plan_gives_up_untombed`.
+/// collector passes: the abandoned requests stay in flight and one may land at any time, after the collector deleted the pack. The owner's retry then
+/// answers a snapshot that is there and not tombed, as persisted, with no recheck (`Retrier`): a root naming the deleted pack. `cut_plan` tombs the slot
+/// before it ends the cut (`Phase::Abandon`), so whatever lands is hidden and the retry cuts again (P1). Red under `mut_cut_plan_gives_up_untombed`.
 pub fn late_cut_put() -> V51 {
     let store = Store::with(volume(1, bit(0)));
-    let actors = vec![Collector::new(1), Cutter::new(1), Writer::new(1, bit(0))];
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1),               // 1: cut V1 at slot 2 (the head's published 1, the W-cut's 2): the snapshot PUT is given up on
+        Writer::new(1, bit(0)),       // 2: V1's guest drops P0
+        Retrier::new(1, 2),           // 3: the owner's retry of that cut answers slot 2 if a snapshot is there and not tombed
+    ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 3, page: 2, liveness: false, only_p1: true })
 }
 
