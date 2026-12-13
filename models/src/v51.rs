@@ -21,6 +21,8 @@ use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHe
 use glidefs_kernels::gc_liveness::creating_head_reapable;
 use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
+use glidefs_kernels::promote_plan::{self as pt, Kind};
+use glidefs_kernels::head_kernel as hk;
 use glidefs_kernels::purge_plan as pp;
 
 pub const P: &[u8] = b"db/exports/pool";
@@ -721,16 +723,28 @@ impl Purger {
         let done = matches!(next, pp::Next::Done | pp::Next::AlreadyGone | pp::Next::Stale | pp::Next::Failed);
         Purger { plan, next, etag, claim, done, ..self.clone() }
     }
+    /// The purge read a head it decoded: its plan names the incarnation the head names, and claims the head.
+    fn read_head(&self, etag: u32, packs: PackSet, inc: u8, tok: u8, published: u8) -> Purger {
+        use pp::Obs;
+        // The plan's purge names the incarnation it destroys: the model's purger names the one it reads (the request's `inc` is the head's).
+        let mut p = self.clone();
+        p.plan.req.inc = u128::from(inc);
+        let h = pp::HeadRead { inc: u128::from(inc), tok: u128::from(tok), ver: u64::from(etag), cut_hw: u64::from(published).max(1), indexed: false };
+        let claim = Body::Head { packs, inc, tok: PURGING, published, creating: false };
+        p.advance_from(Some(pp::Source::Read(Some(h))), Obs::Head(Some(h)), etag, Some(claim))
+    }
     fn on_reply(&self, reply: &Reply) -> Reacted<Purger> {
         use pp::Obs;
         let to = match (self.next, reply) {
-            (pp::Next::ReadHead, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, .. } }) => {
-                // The plan's purge names the incarnation it destroys: the model's purger names the one it reads (the request's `inc` is the head's).
-                let mut p = self.clone();
-                p.plan.req.inc = u128::from(*inc);
-                let h = pp::HeadRead { inc: u128::from(*inc), tok: u128::from(*tok), ver: u64::from(*etag), cut_hw: u64::from(*published).max(1), indexed: false };
-                let claim = Body::Head { packs: *packs, inc: *inc, tok: PURGING, published: *published, creating: false };
-                p.advance_from(Some(pp::Source::Read(Some(h))), Obs::Head(Some(h)), *etag, Some(claim))
+            (pp::Next::ReadHead, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, .. } }) => self.read_head(*etag, *packs, *inc, *tok, *published),
+            // A head an older release wrote decodes as production decodes it (`head::decode`): the kernel refuses its fmt and the purge ends there (T0.2 b: the
+            // head is neither claimed nor deleted). A decoder that accepted it would purge it as any head.
+            (pp::Next::ReadHead, Reply::Got { etag, body: Body::LegacyHead }) => {
+                let w = hk::Wire { fmt: hk::FMT - 1, vol: 1, inc: 1, ver: u64::from(*etag), tok: 1, life_tag: 1, def: 0, published: 1, cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0 };
+                match hk::decode(&w, hk::WIRE_LEN, true) {
+                    None => Purger { next: pp::Next::Failed, done: true, ..self.clone() },
+                    Some(_) => self.read_head(*etag, 0, 1, 1, 1),
+                }
             }
             (pp::Next::ReadHead, _) => self.advance(Obs::Head(None), self.etag, None),
             (pp::Next::Claim { .. }, Reply::PutOk { etag }) => self.advance(Obs::Applied(u64::from(*etag)), *etag, None),
@@ -834,6 +848,251 @@ impl Deleter {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Tagger: a tag is a pointer to a snapshot (`promote_plan::index_plan`, CT 3.5 and CT 4.8)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Tpc {
+    Get,
+    Put { cond: Cond },
+    Done,
+}
+
+/// A tag of the snapshot a cut returned: the image-index entry `name` pointing at `(snap, seq)`, written as production writes it
+/// (`registry::index_image_entry`): read the entry, ask `index_plan` what the write is, and make it (create-only, a conditional replace of a tag, or nothing).
+/// No manifest is copied and no head is read: the tag adds no root, the snapshot it names is the root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Tagger {
+    after: Option<usize>,
+    snap: u8,
+    seq: u8,
+    name: u8,
+    pc: Tpc,
+}
+
+impl Tagger {
+    pub fn new(snap: u8, name: u8) -> Role {
+        Role::Tagger(Tagger { after: None, snap, seq: 0, name, pc: Tpc::Get })
+    }
+    fn moves(&self) -> Vec<Move<Tagger>> {
+        match &self.pc {
+            Tpc::Get => vec![Move::call(Site::V51TagGet, Op::Get { key: Key::ix(self.name) }, self.clone())],
+            Tpc::Put { cond } => {
+                vec![Move::call(Site::V51TagPut, Op::Put { key: Key::ix(self.name), body: Body::IxTag { vol: self.snap, seq: self.seq }, cond: *cond }, self.clone())]
+            }
+            Tpc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Tagger {
+        let at = |pc| Tagger { pc, ..self.clone() };
+        match (&self.pc, reply) {
+            (Tpc::Get, reply) => {
+                let (existing, same, etag) = match reply {
+                    Reply::Got { etag, body: Body::IxBase } => (Some(Kind::Base), false, *etag),
+                    Reply::Got { etag, body: Body::IxTag { vol, seq } } => (Some(Kind::Tag), *vol == self.snap && *seq == self.seq, *etag),
+                    _ => (None, false, 0),
+                };
+                match pt::index_plan(Kind::Tag, same, existing) {
+                    pt::IxPlan::Create => at(Tpc::Put { cond: Cond::Create }),
+                    pt::IxPlan::Replace => at(Tpc::Put { cond: Cond::IfMatch(etag) }),
+                    pt::IxPlan::Same | pt::IxPlan::Refuse => at(Tpc::Done),
+                }
+            }
+            (Tpc::Put { .. }, Reply::PutOk { .. }) => at(Tpc::Done),
+            // Refused: the entry moved; read it again.
+            (Tpc::Put { .. }, _) => at(Tpc::Get),
+            (Tpc::Done, _) => self.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Promoter: a snapshot promoted to a base (`promote_plan::step`, `trailer_source`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Ppc {
+    /// The source read, first (`Phase::First`) or recheck: the snapshot, its tomb, the head, the incarnation tomb.
+    Read(Phase, Rd),
+    /// The request the plan's action names: PUT the base, or delete the one this attempt wrote.
+    Do,
+    /// The base at the name, then the entry of that name: `base` is `(same manifest, etag)` of what the first GET found.
+    BaseGet,
+    BaseIx { base: (bool, u32) },
+    /// The entry, for the index write (`Plan`) or read after an ambiguous write (`Read`).
+    IxGet { plan: bool },
+    IxPut,
+    Done,
+}
+
+/// One attempt to promote the snapshot `(snap, seq)` to the base `name`, driven by `promote_plan::step` as production drives it
+/// (`ExportRouter::promote_snapshot_to_base`): the model performs the request the action names and feeds the reply back. The base it PUTs carries a
+/// trailer whose source is `promote_plan::trailer_source` of the snapshot read; the index write goes through `index_plan`. The model's one nonce is
+/// this attempt's (a base found is `Nonce::Ours`: one promoter per name).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Promoter {
+    after: Option<usize>,
+    snap: u8,
+    seq: u8,
+    name: u8,
+    pc: Ppc,
+    ph: pt::Ph,
+    act: pt::Act,
+    s: SObs,
+    tomb: bool,
+    first_etag: Option<u32>,
+    /// The incarnation the head read named (the snapshot's own when no head is there): `trailer_source`'s `now_inc`.
+    now_inc: u8,
+    /// The version of the base this attempt wrote: the only one its rollback deletes.
+    base_etag: Option<u32>,
+    outcome: Option<pt::Outcome>,
+}
+
+impl Promoter {
+    pub fn new(snap: u8, name: u8) -> Role {
+        Role::Promoter(Promoter {
+            after: None,
+            snap,
+            seq: 0,
+            name,
+            pc: Ppc::Read(Phase::First, Rd::Snap),
+            ph: pt::start(),
+            act: pt::Act::Stay,
+            s: SObs::Absent,
+            tomb: false,
+            first_etag: None,
+            now_inc: snap,
+            base_etag: None,
+            outcome: None,
+        })
+    }
+    fn at(&self, pc: Ppc) -> Promoter {
+        Promoter { pc, ..self.clone() }
+    }
+    fn moves(&self) -> Vec<Move<Promoter>> {
+        let s = self.clone();
+        match &self.pc {
+            Ppc::Read(_, Rd::Snap) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::snapshot_at(self.snap, self.seq) }, s)],
+            Ppc::Read(_, Rd::Tomb) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::tomb_at(self.snap, self.seq) }, s)],
+            Ppc::Read(_, Rd::Head) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::head(self.snap) }, s)],
+            Ppc::Read(_, Rd::IncTomb) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::inc_tomb(self.snap) }, s)],
+            Ppc::Do => match self.act {
+                pt::Act::PutBase => match self.base_body() {
+                    Some(body) => vec![Move::call(Site::V51PromoteBasePut, Op::Put { key: Key::base(self.name), body, cond: Cond::Create }, s)],
+                    None => vec![],
+                },
+                pt::Act::Delete(..) => match self.base_etag {
+                    Some(etag) => vec![Move::call(Site::V51PromoteBaseDelete, Op::DeleteIfMatch { key: Key::base(self.name), etag }, s)],
+                    None => vec![],
+                },
+                _ => vec![],
+            },
+            Ppc::BaseGet => vec![Move::call(Site::V51PromoteBaseGet, Op::Get { key: Key::base(self.name) }, s)],
+            Ppc::BaseIx { .. } | Ppc::IxGet { .. } => vec![Move::call(Site::V51PromoteIxGet, Op::Get { key: Key::ix(self.name) }, s)],
+            Ppc::IxPut => vec![Move::call(Site::V51PromoteIxPut, Op::Put { key: Key::ix(self.name), body: Body::IxBase, cond: Cond::Create }, s)],
+            Ppc::Done => vec![],
+        }
+    }
+    /// The base this attempt writes: the snapshot's manifest and a trailer naming its source (`trailer_source`). `None`: the volume's incarnation
+    /// moved since the read, and the attempt fails visibly with nothing written.
+    fn base_body(&self) -> Option<Body> {
+        let read = pt::SnapId { inc: u128::from(self.snap), seq: u64::from(self.seq) };
+        let src = pt::trailer_source(read, u128::from(self.now_inc))?;
+        Some(Body::Base { vol: self.snap, inc: u8::try_from(src.inc).ok()?, seq: u8::try_from(src.seq).ok()? })
+    }
+    /// The attempt after the plan answered `(ph, act)`: where the action sends it.
+    fn acting(&self, (ph, act): (pt::Ph, pt::Act)) -> Promoter {
+        let to = Promoter { ph, act, ..self.clone() };
+        match act {
+            pt::Act::PutBase | pt::Act::Delete(..) => to.at(Ppc::Do),
+            pt::Act::ReadBase => to.at(Ppc::BaseGet),
+            pt::Act::ReadSource => to.at(Ppc::Read(Phase::Recheck, Rd::Snap)),
+            pt::Act::IndexCas => to.at(Ppc::IxGet { plan: true }),
+            pt::Act::ReadIndex => to.at(Ppc::IxGet { plan: false }),
+            pt::Act::Done(o) => Promoter { outcome: Some(o), ..to.at(Ppc::Done) },
+            pt::Act::Stay => to.at(Ppc::Done),
+        }
+    }
+    fn source_read(&self, head: CvHead) -> pt::Ev {
+        let r = SourceRead { s_inc: u128::from(self.snap), s: self.s, tomb: self.tomb, head };
+        match self.pc {
+            Ppc::Read(Phase::First, _) => pt::Ev::Source(r),
+            _ => pt::Ev::Recheck(r),
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Promoter {
+        match &self.pc {
+            Ppc::Read(ph, Rd::Snap) => {
+                let (s, etag) = match reply {
+                    Reply::Got { etag, .. } => {
+                        let sameness = if *ph == Phase::Recheck { cv::sameness(self.first_etag.map(|e| e.to_le_bytes()).as_ref().map(|b| b.as_slice()), Some(&etag.to_le_bytes())) } else { cv::Sameness::Same };
+                        (SObs::Present { sameness }, Some(*etag))
+                    }
+                    _ => (SObs::Absent, None),
+                };
+                let first_etag = if *ph == Phase::First { etag } else { self.first_etag };
+                Promoter { s, first_etag, ..self.at(Ppc::Read(*ph, Rd::Tomb)) }
+            }
+            Ppc::Read(ph, Rd::Tomb) => Promoter { tomb: matches!(reply, Reply::Got { .. }), ..self.at(Ppc::Read(*ph, Rd::Head)) },
+            Ppc::Read(ph, Rd::Head) => match reply {
+                Reply::Got { body: Body::Head { inc, tok, .. }, .. } => {
+                    let me = Promoter { now_inc: *inc, ..self.clone() };
+                    me.acting(pt::step(me.ph, me.source_read(CvHead::Present { inc: u128::from(*inc), purging: *tok == PURGING })))
+                }
+                // No head: the incarnation tomb says whether the volume was purged.
+                _ => self.at(Ppc::Read(*ph, Rd::IncTomb)),
+            },
+            Ppc::Read(_, Rd::IncTomb) => self.acting(pt::step(self.ph, self.source_read(CvHead::Absent { inc_tomb: matches!(reply, Reply::Got { .. }) }))),
+            Ppc::Do => match (self.act, reply) {
+                (pt::Act::PutBase, Reply::PutOk { etag }) => Promoter { base_etag: Some(*etag), ..self.clone() }.acting(pt::step(self.ph, pt::Ev::Put(pt::PutOut::Landed))),
+                (pt::Act::PutBase, _) => self.acting(pt::step(self.ph, pt::Ev::Put(pt::PutOut::Refused))),
+                // The delete-if answered (deleted, or the base moved): the attempt reports its outcome either way.
+                (pt::Act::Delete(o, _), _) => Promoter { outcome: Some(o), ..self.at(Ppc::Done) },
+                _ => self.at(Ppc::Done),
+            },
+            Ppc::BaseGet => match reply {
+                Reply::Got { etag, body: Body::Base { vol, seq, .. } } => self.at(Ppc::BaseIx { base: (*vol == self.snap && *seq == self.seq, *etag) }),
+                _ => self.acting(pt::step(self.ph, pt::Ev::Read(None))),
+            },
+            Ppc::BaseIx { base: (same_manifest, etag) } => {
+                let idx = match reply {
+                    Reply::Got { body: Body::IxBase, .. } => pt::Idx::Base,
+                    Reply::Got { .. } => pt::Idx::Other,
+                    _ => pt::Idx::Absent,
+                };
+                let me = Promoter { base_etag: Some(*etag), ..self.clone() };
+                me.acting(pt::step(me.ph, pt::Ev::Read(Some(pt::Found { same_manifest: *same_manifest, nonce: pt::Nonce::Ours, idx }))))
+            }
+            Ppc::IxGet { plan: true } => {
+                let (existing, same) = match reply {
+                    Reply::Got { body: Body::IxBase, .. } => (Some(Kind::Base), true),
+                    Reply::Got { body: Body::IxTag { .. }, .. } => (Some(Kind::Tag), false),
+                    _ => (None, false),
+                };
+                match pt::index_plan(Kind::Base, same, existing) {
+                    pt::IxPlan::Create => self.at(Ppc::IxPut),
+                    pt::IxPlan::Same => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Held(pt::Idx::Base)))),
+                    pt::IxPlan::Replace | pt::IxPlan::Refuse => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Held(pt::Idx::Other)))),
+                }
+            }
+            Ppc::IxGet { plan: false } => {
+                let idx = match reply {
+                    Reply::Got { body: Body::IxBase, .. } => pt::Idx::Base,
+                    Reply::Got { .. } => pt::Idx::Other,
+                    _ => pt::Idx::Absent,
+                };
+                self.acting(pt::step(self.ph, pt::Ev::IxRead(idx)))
+            }
+            Ppc::IxPut => match reply {
+                Reply::PutOk { .. } => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Created))),
+                _ => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Ambiguous))),
+            },
+            Ppc::Done => self.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // The actor type of the v5.1 world
 // ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -847,6 +1106,8 @@ pub enum Role {
     Purger(Purger),
     Reaper(Reaper),
     Deleter(Deleter),
+    Tagger(Tagger),
+    Promoter(Promoter),
 }
 
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
@@ -879,6 +1140,8 @@ impl Role {
             Role::Purger(a) => a.after = Some(slot),
             Role::Reaper(a) => a.after = Some(slot),
             Role::Deleter(a) => a.after = Some(slot),
+            Role::Tagger(a) => a.after = Some(slot),
+            Role::Promoter(a) => a.after = Some(slot),
             Role::Collector(_) => {}
         }
         self
@@ -896,6 +1159,8 @@ impl Actor for Role {
             Role::Purger(a) => lift(a.moves(), Role::Purger),
             Role::Reaper(a) => lift(a.moves(), Role::Reaper),
             Role::Deleter(a) => lift(a.moves(), Role::Deleter),
+            Role::Tagger(a) => lift(a.moves(), Role::Tagger),
+            Role::Promoter(a) => lift(a.moves(), Role::Promoter),
         }
     }
 
@@ -924,6 +1189,8 @@ impl Actor for Role {
                 Reacted { to: Role::Reaper(r.to), note: r.note }
             }
             Role::Deleter(a) => Role::Deleter(a.on_reply(reply)).into(),
+            Role::Tagger(a) => Role::Tagger(a.on_reply(reply)).into(),
+            Role::Promoter(a) => Role::Promoter(a.on_reply(reply)).into(),
         }
     }
 
@@ -941,6 +1208,9 @@ impl Actor for Role {
             Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
             // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
             Role::Deleter(a) => Role::Deleter(a.clone()),
+            // A lost answer: the tagger reads the entry again; the promoter gives up visibly (its base, if any, is the retry's to find).
+            Role::Tagger(a) => Role::Tagger(Tagger { pc: Tpc::Get, ..a.clone() }),
+            Role::Promoter(a) => Role::Promoter(Promoter { pc: Ppc::Done, ..a.clone() }),
         }
     }
 
@@ -956,6 +1226,8 @@ impl Actor for Role {
             Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
             // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
             Role::Deleter(a) => Role::Deleter(a.clone()),
+            Role::Tagger(a) => Role::Tagger(Tagger { pc: Tpc::Get, ..a.clone() }),
+            Role::Promoter(a) => Role::Promoter(Promoter { pc: Ppc::Done, ..a.clone() }),
         }
     }
 
@@ -969,6 +1241,8 @@ impl Actor for Role {
             Role::Purger(a) => format!("purge(v{})", a.vol),
             Role::Reaper(a) => format!("reap(v{}, age {} ms)", a.vol, a.age_ms),
             Role::Deleter(a) => format!("delete(s{})", a.snap),
+            Role::Tagger(a) => format!("tag(s{} as {})", a.snap, a.name),
+            Role::Promoter(a) => format!("promote(s{} to base {})", a.snap, a.name),
         }
     }
 
@@ -990,6 +1264,8 @@ impl Actor for Role {
             Role::Purger(a) => a.after,
             Role::Reaper(a) => a.after,
             Role::Deleter(a) => a.after,
+            Role::Tagger(a) => a.after,
+            Role::Promoter(a) => a.after,
             Role::Collector(_) => None,
         }
     }
@@ -1028,6 +1304,8 @@ impl Actor for Role {
             // The fork names the snapshot id its cut returned.
             (Role::Forker(f), Role::Cutter(c)) if f.snap == c.vol && c.ok => Role::Forker(Forker { seq: c.seq(), ..f.clone() }),
             (Role::Deleter(d), Role::Cutter(c)) if d.snap == c.vol && c.ok => Role::Deleter(Deleter { seq: c.seq(), ..d.clone() }),
+            (Role::Tagger(t), Role::Cutter(c)) if t.snap == c.vol && c.ok => Role::Tagger(Tagger { seq: c.seq(), ..t.clone() }),
+            (Role::Promoter(p), Role::Cutter(c)) if p.snap == c.vol && c.ok => Role::Promoter(Promoter { seq: c.seq(), ..p.clone() }),
             _ => self.clone(),
         }
     }
@@ -1184,4 +1462,43 @@ pub fn crashed_cut_is_cut_again() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![Cutter::on_wal(1, 1), Cutter::on_wal(1, 1)];
     scenario(store, actors, Bounds { kills: 1, timeouts: 0, page: 2, liveness: false, only_p1: false })
+}
+
+/// A tag of a cut's snapshot racing a promote of the same snapshot to a base of the SAME NAME, and a tag over a base entry that was there from the
+/// start: whichever lands first, the entry never changes kind (P9; `index_plan`), the base's trailer names the snapshot it was read from (P10;
+/// `trailer_source`), and no pack a root names is missing (P1: a tag is a pointer, it adds no root and holds no pack).
+pub fn tag_races_a_promote(only_p1: bool) -> V51 {
+    let mut objs = volume(1, bit(0));
+    // Name 1 is a base already indexed: a tag of that name is refused. Name 0 is free: the tag and the promote race for it.
+    objs.push((Key::ix(1), Body::IxBase));
+    let store = Store::with(objs);
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1),               // 1: cut V1 -> S1
+        Tagger::new(1, 0).after(1),   // 2: tag S1 as 0
+        Promoter::new(1, 0).after(1), // 3: promote S1 to base 0
+        Tagger::new(1, 1).after(1),   // 4: tag S1 as 1 (a base's name)
+        Writer::new(1, bit(0)),       // 5: V1's guest drops P0
+    ];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// A promote that is retried: the base's entry is created once; a tag moves between two cuts' snapshots (a retag is a replace of a tag entry).
+pub fn promote_then_retag(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Cutter::new(1),               // 0: cut V1 -> S1
+        Promoter::new(1, 0).after(0), // 1: promote S1 to base 0
+        Promoter::new(1, 0).after(0), // 2: the same promote, retried
+        Tagger::new(1, 2).after(0),   // 3: tag S1 as 2
+        Tagger::new(1, 2).after(0),   // 4: the same tag again (the same target)
+    ];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// A head an older release wrote sits where a volume's head belongs, and a purge reads it: `head_kernel::decode` refuses its fmt, so the purge ends
+/// without claiming or deleting it (P11).
+pub fn legacy_head_is_not_purged() -> V51 {
+    let store = Store::with([(Key::head(1), Body::LegacyHead)]);
+    scenario(store, vec![Purger::new(1)], bounds(false))
 }

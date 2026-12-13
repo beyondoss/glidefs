@@ -77,3 +77,24 @@ fn a_crashed_cut_is_cut_again_above_its_slot() {
 fn a_snapshot_delete_racing_a_fork_loses_no_pack() {
     green("delete races a fork", v51::delete_races_a_fork(true));
 }
+
+/// A tag is a pointer (`promote_plan::index_plan`, DESIGN-v5.2-delta CT 3.5 and CT 4.8): a tag racing a promote for one name, and a tag of a name a base
+/// already holds, never change an entry's kind, in any order, and the tag adds no root. Red under `glidefs-models/mut_tag_replaces_base_entry`.
+#[test]
+fn a_tag_never_replaces_a_base_entry() {
+    green("tag races a promote", v51::tag_races_a_promote(false));
+}
+
+/// A promote's base names the snapshot it was read from (`promote_plan::trailer_source`, CT 3.11), through the plan's retries and a retried attempt
+/// (`promote_plan::step`), and a retag with the same target is nothing. Red under `glidefs-models/mut_promote_trailer_source_inc_zero`.
+#[test]
+fn a_promoted_base_names_the_snapshot_it_was_read_from() {
+    green("promote and retag", v51::promote_then_retag(false));
+}
+
+/// A head of another fmt is refused by the decoder the purge reads it with (`head_kernel::decode`, T0.2 b): no claim, no delete. Red under
+/// `glidefs-models/mut_head_fmt_unchecked`.
+#[test]
+fn a_head_of_another_fmt_is_never_purged() {
+    green("legacy head", v51::legacy_head_is_not_purged());
+}

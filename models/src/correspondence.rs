@@ -77,6 +77,14 @@ pub enum Site {
     V51CutSnapshotPut,
     V51CutTomb,
     V51DeleteTomb,
+    V51TagGet,
+    V51TagPut,
+    V51PromoteRead,
+    V51PromoteBasePut,
+    V51PromoteBaseGet,
+    V51PromoteIxGet,
+    V51PromoteIxPut,
+    V51PromoteBaseDelete,
     V51ForkSnapshotGet,
     V51ForkTombGet,
     V51ForkHeadGet,
@@ -108,6 +116,7 @@ const GP: &str = "kernels/src/gc_pass.rs";
 const HK: &str = "kernels/src/head_kernel.rs";
 const CV: &str = "kernels/src/copy_verdict.rs";
 const CP: &str = "kernels/src/cut_plan.rs";
+const RG: &str = "glidefs/src/block/registry.rs";
 const FL: &str = "glidefs/src/block/write_cache/flush.rs";
 
 macro_rules! s {
@@ -183,6 +192,14 @@ pub fn info(s: Site) -> SiteInfo {
         V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)`", CP, "pub fn step("),
         V51CutTomb => s!("v5.1 cut: a refused recheck tombs the snapshot", CV, "if ver == c.ver { Verdict::Commit } else { Verdict::Refuse(Why::CutHeadMoved) }"),
         V51DeleteTomb => s!("v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it)", RT, "cs.put_snapshot_tomb(name, inc, sequence)"),
+        V51TagGet => s!("tag: read the image-index entry of the tag's name (registry::index_image_entry: `promote_plan::index_plan` decides what the write is)", RG, "pub async fn index_image_entry("),
+        V51TagPut => s!("tag: the entry write `index_plan` named: create-only, or a conditional replace of a tag entry (a tag never replaces a base)", RG, "pub async fn index_image_entry("),
+        V51PromoteRead => s!("promote: the source read, first and recheck: the snapshot, its tomb, the head, the incarnation tomb (`promote_plan::step` Ev::Source / Ev::Recheck)", RT, "fork_source_read(version.as_deref(), &present, source_head)"),
+        V51PromoteBasePut => s!("promote: PUT the base, create-only, its trailer naming `promote_plan::trailer_source` of the snapshot read", RT, "promote_plan::trailer_source("),
+        V51PromoteBaseGet => s!("promote: GET the base at the name after a refused or ambiguous PUT", RT, "get_base_object(&manifest_name)"),
+        V51PromoteIxGet => s!("promote: read the entry of the base's name (the found base's index state, the index write's `index_plan`, the read after an ambiguous write)", RT, "Act::ReadIndex =>"),
+        V51PromoteIxPut => s!("promote: the base's image-index entry, create-only, after the recheck", RT, "Act::IndexCas =>"),
+        V51PromoteBaseDelete => s!("promote: delete the base this attempt wrote, if it is still the version of its PUT", RT, "Act::Delete(o, guard) =>"),
         V51ForkSnapshotGet => s!("v5.1 fork: the source snapshot, first read and recheck (version compared)", CV, "pub fn sameness"),
         V51ForkTombGet => s!("v5.1 fork: the source snapshot's tomb, first read and recheck", CV, "pub struct SourceRead"),
         V51ForkHeadGet => s!("v5.1 fork: the source volume's head, then its incarnation tomb when absent", CV, "pub enum Head"),
@@ -214,7 +231,8 @@ pub const ALL: &[Site] = &{
         WrMultipartComplete, WrClaimsList, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrBaseClaimPut, WrBlessSlotGet, WrBlessPut, WrMarkerConfirm,
         WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
         PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
-        V51CutSnapshotPut, V51CutTomb, V51DeleteTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
+        V51CutSnapshotPut, V51CutTomb, V51DeleteTomb, V51TagGet, V51TagPut, V51PromoteRead, V51PromoteBasePut, V51PromoteBaseGet, V51PromoteIxGet, V51PromoteIxPut,
+        V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
     ]
 };

@@ -187,13 +187,15 @@ pub struct GcModel<A: Actor> {
 
 impl<A: Actor> World<A> {
     pub fn new(store: Store, actors: Vec<A>, b: Bounds) -> World<A> {
+        let mut rec = Recorder::default();
+        rec.seed(&store);
         World {
             store,
             reqs: BTreeMap::new(),
             slots: actors.into_iter().map(|actor| Slot { actor, phase: Phase::Idle, restarts: 0, sent: 0 }).collect(),
             kills_left: b.kills,
             timeouts_left: b.timeouts,
-            rec: Recorder::default(),
+            rec,
         }
     }
 
@@ -438,10 +440,13 @@ impl<A: Actor> Model for GcModel<A> {
             Property::always("P6 a Creating head inside the reap margin is never reaped", |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0),
             Property::always("P7 no two cuts of one volume share a seq", |_, w: &World<A>| w.rec.violations & crate::recorder::P7 == 0),
             Property::always("P8 a cut's seq is above every earlier cut's of its volume", |_, w: &World<A>| w.rec.violations & crate::recorder::P8 == 0),
+            Property::always("P9 an image-index entry never changes kind", |_, w: &World<A>| w.rec.violations & crate::recorder::P9 == 0),
+            Property::always("P10 a base's trailer names the snapshot it was copied from", |_, w: &World<A>| w.rec.violations & crate::recorder::P10 == 0),
+            Property::always("P11 a head of another fmt is never served, claimed or deleted", |_, w: &World<A>| w.rec.violations & crate::recorder::P11 == 0),
         ];
         if self.bounds.only_p1 {
             // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
-            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8"));
+            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8") || q.name.starts_with("P9") || q.name.starts_with("P10") || q.name.starts_with("P11"));
         }
         if self.bounds.liveness {
             p.push(Property::eventually("L1 a pack nothing names, holds or marks is deleted", |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held())));
