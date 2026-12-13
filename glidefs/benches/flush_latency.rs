@@ -47,7 +47,7 @@ impl BenchHarness {
             block_size: BLOCK_SIZE,
         };
 
-        let content_store = ContentStore::new(Arc::clone(&s3), "bench");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "bench");
         let volume_manifest = Arc::new(RwLock::new(
             VolumeManifest::new(device_size, BLOCK_SIZE as u32),
         ));

@@ -25,6 +25,8 @@ mut_heads_in_object_store = ["test-utils"]
 mut_bless_publish_ungated = []
 # The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.
 mut_bless_publish_unbounded = []
+# The bless scratch publishes its base with a plain PUT, not `If-Match` on its claim: `block::content_store::tests::a_base_put_that_lands_after_the_claim_was_reaped_is_refused` must fail.
+mut_bless_put_plain = ["glidefs-kernels/mut_bless_put_plain"]
 # The purge keeps the disk's own image-index entry: `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` must fail.
 mut_purge_gate_skips_image_index = ["glidefs-kernels/mut_purge_gate_skips_image_index"]
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.
@@ -157,7 +159,18 @@ mut_gc_pass_list_error_is_empty = []
 # A DynamoDB pool's pairing check is answered Paired whatever the table.
 mut_gc_pass_pair_is_paired = []
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
-mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
+mut_cache_serves_without_revalidation = ["glidefs-kernels/mut_cache_serves_without_revalidation"]
+mut_cache_keeps_on_200 = ["glidefs-kernels/mut_cache_keeps_on_200"]
+mut_entry_base_deletable = ["glidefs-kernels/mut_entry_base_deletable"]
+mut_stage_unconditioned = ["glidefs-kernels/mut_stage_unconditioned"]
+mut_promote_over_claim = ["glidefs-kernels/mut_promote_over_claim"]
+# registry::index_image_entry: a refused write over a base entry is written anyway (the bless CLI repoints image:<n>).
+mut_cli_bless_repoints = []
+# router: a base fork takes the Creating path (+1 PUT +1 HEAD) / a `bases/` manifest name is forked from a volume or snapshot source.
+mut_base_fork_creating = []
+# router: a blank create's head is not born by `create_kernel::step` (a Creating head nothing completes).
+mut_blank_bypasses_step = []
+mut_born_live_without_base_entry = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
 mut_new7_today = ["glidefs-kernels/mut_new7_today"]

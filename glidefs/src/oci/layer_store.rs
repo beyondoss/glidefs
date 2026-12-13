@@ -163,9 +163,10 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
     db_path: &str,
     digest: &str,
     mut decompressed_tar: R,
+    cond_delete: Arc<dyn crate::metastore::CondDelete>,
 ) -> Result<StoredLayer> {
     let base = layer_base_path(db_path, digest);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(object_store), &base));
+    let content_store = Arc::new(ContentStore::new(Arc::clone(object_store), &base, cond_delete));
 
     // Idempotent skip: the layer is content-addressed, so an existing manifest
     // means the identical bytes are already stored.
@@ -310,7 +311,7 @@ mod tests {
         let digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
         let tar = tar_with(&[("a.txt", b"hello"), ("b.txt", b"world")]);
 
-        let r1 = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar.clone()))
+        let r1 = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar.clone()), crate::block::content_store::test_cond_delete(&store))
             .await
             .unwrap();
         assert!(!r1.already_present);
@@ -319,7 +320,7 @@ mod tests {
         assert!(n1 >= 2, "expected manifest + ≥1 pack, got {n1}");
 
         // Re-store the same digest → idempotent skip, no new objects.
-        let r2 = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar))
+        let r2 = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar), crate::block::content_store::test_cond_delete(&store))
             .await
             .unwrap();
         assert!(r2.already_present);
@@ -336,13 +337,13 @@ mod tests {
         let digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
         let tar = tar_with(&[("bin/sh", &[7u8; 200_000])]);
 
-        ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar.clone()))
+        ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar.clone()), crate::block::content_store::test_cond_delete(&store))
             .await
             .unwrap();
         let after_first = count_objects(&store, &format!("{db}/layers/")).await;
 
         // A second image references the same layer digest: skipped, no growth.
-        let r = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar))
+        let r = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar), crate::block::content_store::test_cond_delete(&store))
             .await
             .unwrap();
         assert!(r.already_present);

@@ -173,7 +173,7 @@ async fn run_scenario(scenario: &Scenario) -> Result {
     for exp_idx in 0..scenario.exports {
         let export_name = format!("vm{exp_idx}");
         let prefix = format!("bench/exports/{export_name}");
-        let cs = ContentStore::new(Arc::clone(&store) as _, &prefix);
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as _, &prefix);
 
         let mut vm = VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE);
         let chunk_idx = 0u32;
@@ -216,7 +216,7 @@ async fn run_scenario(scenario: &Scenario) -> Result {
             async move {
                 let export_name = format!("vm{exp_idx}");
                 let prefix = format!("bench/exports/{export_name}");
-                let cs = ContentStore::new(Arc::clone(&store) as _, &prefix);
+                let cs = ContentStore::new_for_test(Arc::clone(&store) as _, &prefix);
                 let mut state = new_gc_state_for_test();
                 // Zero grace period: newly-discovered dead packs are immediately eligible.
                 reconcile_prefix_for_test(

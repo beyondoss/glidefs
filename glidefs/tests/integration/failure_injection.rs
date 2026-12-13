@@ -198,7 +198,7 @@ async fn create_test_cache(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -237,7 +237,7 @@ async fn create_reader_from_manifest(
     Arc<SimpleBlockCache>,
     Arc<ExportMetrics>,
 ) {
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
 
     // Fetch VolumeManifest from S3
     let (manifest_bytes, _etag) = content_store

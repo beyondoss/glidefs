@@ -47,8 +47,12 @@ pub async fn run_orphan(config_path: PathBuf, list: bool, purge: Option<String>,
     let env = settings.cloud_provider_env_vars();
     let (object_store, path) = crate::parse_object_store::parse_url_opts(&url, env.clone().into_iter(), Some(settings.storage.connect_timeout()), Some(settings.storage.request_timeout()))?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let cond_delete: Arc<dyn crate::metastore::CondDelete> = Arc::new(
+        crate::parse_object_store::s3_conditional_delete(&url, env.clone().into_iter(), Some(settings.storage.connect_timeout()), Some(settings.storage.request_timeout()))?
+            .ok_or_else(|| anyhow::anyhow!("this store has no conditional DELETE"))?,
+    );
     let meta = crate::metastore::open(&settings.metastore.clone().unwrap_or_default(), &url, env, Some(settings.storage.connect_timeout()), Some(settings.storage.request_timeout())).await?;
-    let store_of = |pool: &str| ContentStore::new(Arc::clone(&object_store), &format!("{path}/exports/{pool}")).with_metastore(Some(Arc::clone(&meta)));
+    let store_of = |pool: &str| ContentStore::new(Arc::clone(&object_store), &format!("{path}/exports/{pool}"), Arc::clone(&cond_delete)).with_metastore(Some(Arc::clone(&meta)));
     match (list, purge) {
         (true, None) => {
             let mut found = 0usize;

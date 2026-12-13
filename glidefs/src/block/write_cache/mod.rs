@@ -133,7 +133,7 @@ pub struct SnapshotResult {
     /// Whether the versioned snapshot was persisted to S3.
     /// `false` means the manifest was saved but the versioned snapshot key wasn't.
     pub snapshot_persisted: bool,
-    /// The manifest as the store acknowledged its PUT (`Some` only when `snapshot_persisted`): the only thing the manifest cache is seeded with.
+    /// The manifest as the store acknowledged its PUT (`Some` only when `snapshot_persisted`). No reader since DESIGN-v5.2 T5 deleted the snapshot manifest cache; P7 (cut_plan) removes it with the cut path it lives in.
     pub acked_manifest: Option<crate::block::content_store::StoreObject<std::sync::Arc<crate::block::volume_manifest::VolumeManifest>>>,
     /// Flush statistics.
     pub stats: FlushStats,

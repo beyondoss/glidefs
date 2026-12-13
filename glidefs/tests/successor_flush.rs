@@ -46,7 +46,7 @@ async fn export(name: &str) -> Export {
         block_size: BLOCK as u32 as _,
     };
     let s3 = Arc::new(InMemory::new());
-    let content_store = Arc::new(ContentStore::new(s3.clone() as _, "test"));
+    let content_store = Arc::new(ContentStore::new_for_test(s3.clone() as _, "test"));
     let pic = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as _)));
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));

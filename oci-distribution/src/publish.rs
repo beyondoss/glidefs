@@ -29,7 +29,8 @@ pub async fn run_publish(
     let (object_store, db_path) = config::setup_object_store(&settings)?;
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = config::setup_cond_delete(&settings)?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, cond_delete));
 
     let layers = if let Some(ref base_name) = base_manifest {
         // Delta publish: base + delta layers in parallel.

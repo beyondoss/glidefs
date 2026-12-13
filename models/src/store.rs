@@ -191,6 +191,8 @@ pub enum Body {
     Epoch(u8),
     /// The time, as an index into the scenario's instants (`gc::instant`).
     Clock(u8),
+    /// A bless's claim on its base name (`base_trailer::claim_bytes`): the scratch's token. Names no pack.
+    BaseClaim(u8),
 }
 
 /// The token of a Purging head (`u128::MAX` in the layout).
@@ -484,6 +486,7 @@ impl Body {
             Body::IncTomb => "inc-tomb".into(),
             Body::Rec => "record".into(),
             Body::Epoch(t) => format!("epoch#{t}"),
+            Body::BaseClaim(t) => format!("base-claim#{t}"),
             Body::Clock(t) => format!("clock@{t}"),
         }
     }

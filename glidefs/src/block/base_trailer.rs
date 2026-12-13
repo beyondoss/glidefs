@@ -46,6 +46,34 @@ pub fn derived_nonce(pool: &str, base_name: &str, request_id: &str) -> Nonce {
     u128::from_be_bytes(n)
 }
 
+/// The magic that opens a bless's claim on a base name (`promote_base::Slot::Claimed`).
+pub const CLAIM_MAGIC: &[u8; 8] = b"GLCLAIM\x01";
+/// A claim is the magic and the scratch token: no manifest is this short, so a HEAD's size tells a claim from a base (`is_claim_size`).
+pub const CLAIM_LEN: usize = CLAIM_MAGIC.len() + 8;
+
+/// The placeholder a bless PUTs at `bases/{name}` before it uploads anything: its scratch token, so the version a bless publishes over, and the one
+/// the collector deletes, name the bless that holds the name. Not a manifest: every reader of a base goes through `ContentStore::get_manifest`, which
+/// answers "no base" for it.
+pub fn claim_bytes(token: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CLAIM_LEN);
+    out.extend_from_slice(CLAIM_MAGIC);
+    out.extend_from_slice(&token.to_be_bytes());
+    out
+}
+
+/// The scratch token of a claim, `None` for anything else (a manifest, a trailered base).
+pub fn claim_token(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() != CLAIM_LEN || !bytes.starts_with(CLAIM_MAGIC) {
+        return None;
+    }
+    Some(u64::from_be_bytes(bytes[CLAIM_MAGIC.len()..].try_into().ok()?))
+}
+
+/// An object this size may be a claim: a HEAD that finds another size need not read the object.
+pub fn is_claim_size(size: usize) -> bool {
+    size == CLAIM_LEN
+}
+
 /// `manifest` + source + nonce + magic. A volume name longer than a `u16` is cut by the caller's own name validation long before this.
 pub fn attach(manifest: &[u8], nonce: &Nonce, source: &Source) -> Vec<u8> {
     let mut out = Vec::with_capacity(manifest.len() + FIXED_LEN + source.vol.len());
@@ -105,6 +133,15 @@ mod tests {
             assert_eq!(t.expect("a trailer").source, src);
         }
         assert_ne!(attach(b"m", &n, &Source { vol: "a".into(), inc: 1, seq: 1 }), attach(b"m", &n, &Source { vol: "a".into(), inc: 2, seq: 1 }));
+    }
+
+    #[test]
+    fn a_claim_round_trips_and_nothing_else_is_one() {
+        assert_eq!(claim_token(&claim_bytes(0xAB_CDEF_0123)), Some(0xAB_CDEF_0123));
+        assert_eq!(claim_token(b"GLCLAIM\x01"), None);
+        assert_eq!(claim_token(&attach(b"manifest-bytes", &7, &Source { vol: "a".into(), inc: 1, seq: 1 })), None);
+        assert_eq!(claim_token(&[0u8; CLAIM_LEN]), None);
+        assert!(is_claim_size(claim_bytes(1).len()));
     }
 
     #[test]
