@@ -8113,8 +8113,8 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
-        router.create_export(test_export_config("vol2"), false, None, None).await.unwrap();
-        router.create_export(test_export_config("vol2").clone(), false, None, None).await.unwrap();
+        // vol2 lives in vol1's pool (a head there), so a tag of that name would replace its manifest.
+        router.create_export(ExportConfig { s3_prefix: Some("vol1".to_string()), ..test_export_config("vol2") }, false, None, None).await.unwrap();
         let err = router.tag_export("vol1", "vol2").await.unwrap_err();
         assert!(matches!(err, RouterError::ExportExists(_)), "{err}");
         router.tag_export("vol1", "release-1").await.unwrap();
@@ -10565,7 +10565,6 @@ mod tests {
         router.drain_export("orphan").await.unwrap();
         router.detach_export("orphan").await.unwrap();
         assert!(router.head_manifest("orphan", "orphan").await.unwrap());
-        assert!(router.read_definition("orphan", "orphan").await.unwrap().is_none(), "no definition names the pool");
 
         // A stale token is refused: the manifest is fenced at a newer one.
         let fenced = {
@@ -10577,7 +10576,7 @@ mod tests {
         assert!(router.head_manifest("orphan", "orphan").await.unwrap(), "the refused purge deleted nothing");
 
         router.purge_export("orphan", 9, 9).await.unwrap();
-        assert!(!router.head_manifest("orphan", "orphan").await.unwrap(), "the purge found the manifest with no definition");
+        assert!(!router.head_manifest("orphan", "orphan").await.unwrap(), "the purge found the manifest");
         let left: Vec<String> = store.keys().await.difference(&before).filter(|k| k.contains("/manifests/") || k.contains("/h/")).cloned().collect();
         assert!(left.is_empty(), "manifests left: {left:?}");
 

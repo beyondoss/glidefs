@@ -2325,7 +2325,7 @@ mod tests {
     /// The query of an attach of `name` at `pool`: the incarnation is the head's, read through `router` (any router over the store).
     async fn attach_q(router: &Arc<ExportRouter>, name: &str, pool: &str) -> String {
         let inc = router.head_incarnation(name, pool).await.unwrap().expect("a head to attach");
-        format!("intent=attach&pool={pool}&inc={}", inc_hex(inc))
+        format!("intent=attach&pool={pool}&inc={}&holder=1:1&class=instance", inc_hex(inc))
     }
 
     async fn request_raw(
@@ -2519,7 +2519,7 @@ mod tests {
 
         let temp_a = TempDir::new().unwrap();
         let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
-        let created = request(&node_a, Method::PUT, "/api/exports/vol1?pool=custompool", Some(r#"{"size_gb": 0.01}"#)).await;
+        let created = request(&node_a, Method::PUT, "/api/exports/vol1?pool=custompool&intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(created.status(), StatusCode::CREATED);
         let info = body_json(created).await;
         assert_eq!(info["pool"], "custompool");
@@ -2529,7 +2529,7 @@ mod tests {
         // Node B attaches with the record it was given (no name lookup exists).
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
-        let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?intent=attach&pool=custompool&inc={inc}"), Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?intent=attach&pool=custompool&inc={inc}&holder=1:1&class=instance"), Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_json(resp).await["pool"], "custompool");
         let keys: Vec<String> = futures::TryStreamExt::try_collect::<Vec<_>>(shared.list(None)).await.unwrap().into_iter().map(|m| m.location.to_string()).collect();
@@ -3355,7 +3355,7 @@ mod tests {
     /// An attempt as the handler runs it: begin, create, stamp, seize. Its manifest carries its nonce.
     async fn attempt_through_seize(router: &Arc<ExportRouter>) -> crate::block::router::UnsavedAttempt {
         let a = router.begin_unsaved("vol1", "vol1", 1, 1);
-        router.create_export(blank_config(), false, None, None).await.unwrap();
+        router.create_export_for(blank_config(), false, None, None, Some(&a), None).await.unwrap();
         router.stamp_writer("vol1", &a);
         assert_eq!(router.enforce_attach_fence("vol1", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
         a
@@ -3706,10 +3706,11 @@ mod tests {
         assert_eq!(kind_of(&node_b, "vol1").await, Some(ExportKind::DataVolume), "the definition records the kind");
 
         // A re-attach that declares no kind keeps the stored one.
-        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "from": "image:vol1"}"#)).await;
+        let q = attach_q(&node_a, "vol1", "vol1").await;
+        let resp = request(&node_a, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01}"#)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
         // So does a resize, which rewrites the definition.
-        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.02}"#)).await;
+        let resp = request(&node_a, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.02}"#)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
         let resp = request(&node_a, Method::DELETE, "/api/exports/vol1", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -4225,10 +4226,11 @@ mod tests {
         let resp = request(&router, Method::DELETE, "/api/exports/vol1", None).await;
         assert!(resp.status().is_success());
         // Reconstitute it from its own manifest at a lower generation: refused.
+        let inc = inc_hex(router.head_incarnation("vol1", "vol1").await.unwrap().unwrap());
         let resp = request(
             &router,
             Method::PUT,
-            "/api/exports/vol1",
+            &format!("/api/exports/vol1?intent=create&holder=1:1&class=instance&from_pool=vol1&from_inc={inc}&pool=vol1"),
             Some(r#"{"size_gb": 0.01, "from": "volume:vol1", "generation": 3}"#),
         )
         .await;
@@ -4237,7 +4239,7 @@ mod tests {
         let resp = request(
             &router,
             Method::PUT,
-            "/api/exports/vol1",
+            &format!("/api/exports/vol1?intent=create&holder=1:1&class=instance&from_pool=vol1&from_inc={inc}&pool=vol1"),
             Some(r#"{"size_gb": 0.01, "from": "volume:vol1", "generation": 5}"#),
         )
         .await;
@@ -4669,12 +4671,7 @@ mod tests {
         let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
         let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let id = body["snapshot_id"].as_str().unwrap().to_string();
-        // A node that holds no definition of `base` (the definition is read from the store, so drop it): the name is new to it.
-        use futures::TryStreamExt;
-        use object_store::ObjectStore as _;
-        let defs: Vec<_> = store.inner.list(None).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|m| m.location.as_ref().ends_with("base/export.json")).collect();
-        assert_eq!(defs.len(), 1, "{defs:?}");
-        store.inner.delete(&defs[0].location).await.unwrap();
+        // A node that does not hold `base`: the name is new to it, and the head in the store is the only record.
         let router = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
         store.reset();
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
