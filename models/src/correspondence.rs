@@ -182,7 +182,7 @@ pub fn info(s: Site) -> SiteInfo {
         V51AdderPackPut => s!("v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes)", CS, "pub async fn put_volume_pack("),
         V51AdderCommit => s!("v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1)", FL, "match handle.commit(crate::head::Commit {"),
         V51CutHead => s!("v5.1 cut: GET the head (W-cut's predecessor, then the recheck read)", CV, "pub fn cut_recheck"),
-        V51CutCommit => s!("v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)`", CP, "pub fn step("),
+        V51CutCommit => s!("v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step`", CP, "pub fn step("),
         V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)`", CP, "pub fn step("),
         V51CutTomb => s!("v5.1 cut: a refused recheck tombs the snapshot", CV, "pub fn cut_recheck"),
         V51ForkSnapshotGet => s!("v5.1 fork: the source snapshot, first read and recheck (version compared)", CV, "pub fn sameness"),

@@ -14,7 +14,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `GcScanIncomplete` | collector: a root that cannot be read ends the scans, the pass is incomplete | `glidefs/src/cli/gc.rs:1871` |
 | `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1412` |
 | `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1969` |
-| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:4850` |
+| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:4860` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
 | `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:1915` |
 | `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:1924` |
@@ -44,29 +44,29 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2703` |
 | `WrFenced` | writer: a manifest stamped by a newer holder fences this writer out (axiom E-fence) | `kernels/src/gc_liveness.rs:13` |
 | `WrJobDone` | writer: a flush that was not acked is abandoned; the next one starts afresh | `glidefs/src/block/content_store.rs:1959` |
-| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2353` |
-| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2637` |
-| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2609` |
-| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2643` |
+| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2354` |
+| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2647` |
+| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2619` |
+| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2653` |
 | `ForkVerdict` | fork: commit only if the source is found at the version read (copy_verdict::copy_verdict, Phase::Recheck) | `glidefs/src/block/content_store.rs:375` |
-| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2187` |
+| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2197` |
 | `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:1140` |
 | `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:1140` |
-| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to its epoch bump | `glidefs/src/block/write_cache/flush.rs:2495` |
+| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to its epoch bump | `glidefs/src/block/write_cache/flush.rs:2496` |
 | `CutEpochPut` | cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token) | `glidefs/src/block/content_store.rs:2516` |
 | `CutTakeBack` | cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged | `glidefs/src/block/content_store.rs:2423` |
-| `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1884` |
-| `PurgeSnapshot` | purge: DELETE a snapshot manifest at once | `glidefs/src/block/router.rs:1865` |
-| `PurgeDef` | purge: DELETE the export definition, last (the retry handle) | `glidefs/src/block/router.rs:1879` |
-| `V51RecordPut` | v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`) | `kernels/src/gc_pass.rs:797` |
-| `V51List` | v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`) | `kernels/src/gc_pass.rs:644` |
-| `V51Get` | v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`) | `kernels/src/gc_pass.rs:652` |
-| `V51Delete` | v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE) | `kernels/src/gc_pass.rs:1897` |
+| `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1894` |
+| `PurgeSnapshot` | purge: DELETE a snapshot manifest at once | `glidefs/src/block/router.rs:1875` |
+| `PurgeDef` | purge: DELETE the export definition, last (the retry handle) | `glidefs/src/block/router.rs:1889` |
+| `V51RecordPut` | v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`) | `kernels/src/gc_pass.rs:822` |
+| `V51List` | v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`) | `kernels/src/gc_pass.rs:668` |
+| `V51Get` | v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`) | `kernels/src/gc_pass.rs:676` |
+| `V51Delete` | v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE) | `kernels/src/gc_pass.rs:1925` |
 | `V51WriterGet` | v5.1 writer: GET the head it commits over (Owned head) | `kernels/src/head_kernel.rs:1915` |
 | `V51WriterCommit` | v5.1 writer: the head CAS that drops packs (published + 1) | `kernels/src/head_kernel.rs:1915` |
-| `V51AdderGet` | v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost) | `glidefs/src/block/write_cache/flush.rs:716` |
+| `V51AdderGet` | v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost) | `glidefs/src/block/write_cache/flush.rs:717` |
 | `V51AdderPackPut` | v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes) | `glidefs/src/block/content_store.rs:2065` |
-| `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:661` |
+| `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:662` |
 | `V51CutHead` | v5.1 cut: GET the head (W-cut's predecessor, then the recheck read) | `kernels/src/copy_verdict.rs:309` |
 | `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step` | `kernels/src/cut_plan.rs:237` |
 | `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)` | `kernels/src/cut_plan.rs:237` |
@@ -79,7 +79,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51ForkRollback` | v5.1 fork: delete the child head it PUT after a refused recheck | `kernels/src/copy_verdict.rs:177` |
 | `V51PurgeGet` | v5.1 purge: GET the head | `kernels/src/head_kernel.rs:969` |
 | `V51PurgeClaim` | v5.1 purge: the claim, a head CAS to Purging (token MAX) | `kernels/src/head_kernel.rs:969` |
-| `V51PurgeIncTomb` | v5.1 purge: the incarnation tomb, create-only, before the head goes | `kernels/src/gc_pass.rs:1274` |
+| `V51PurgeIncTomb` | v5.1 purge: the incarnation tomb, create-only, before the head goes | `kernels/src/gc_pass.rs:1299` |
 | `V51PurgeHead` | v5.1 purge: DELETE the head if it is still the claim | `kernels/src/head_kernel.rs:969` |
 | `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2092` |
 | `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2095` |
