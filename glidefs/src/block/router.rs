@@ -1925,44 +1925,6 @@ impl ExportRouter {
         }
     }
 
-    /// Delete every `index/snapshots/{name}@*` entry (idempotent). Export names
-    /// cannot contain `@` or `/`, so the prefix names exactly one volume
-    /// (`vm1@` never matches `vm10@`). Lists from the prefix as a start-after
-    /// offset and stops at the first key past it, so cost tracks this volume's
-    /// entries, not the bucket's. Returns how many it deleted; a failure is
-    /// returned and the caller retries the whole (idempotent) purge.
-    async fn delete_snapshot_index_entries(&self, name: &str) -> Result<usize, RouterError> {
-        use futures::StreamExt;
-        let root = Path::from(format!("{}/index/snapshots", self.db_path));
-        let prefix = format!("{root}/{name}@");
-        let offset = Path::from(prefix.as_str());
-        let mut list = self.object_store.list_with_offset(Some(&root), &offset);
-        let mut found = Vec::new();
-        while let Some(meta) = list.next().await {
-            let meta = meta?;
-            if !meta.location.as_ref().starts_with(&prefix) {
-                break; // keys are sorted: past the prefix, nothing more matches
-            }
-            found.push(meta.location);
-        }
-        drop(list);
-        let mut deleted = 0;
-        for path in found {
-            let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
-                return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
-            };
-            match self.object_store.delete(&Path::from(target.key())).await {
-                Ok(()) => deleted += 1,
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if deleted > 0 {
-            info!(export = %name, deleted, "deleted snapshot index entries");
-        }
-        Ok(deleted)
-    }
-
     /// Purge an export's durable S3 state: manifest, snapshot manifests, snapshot
     /// index entries, its own image-index entry, and last the export definition. The definition is the
     /// retry handle: a purge that fails part-way leaves it in place, so the
@@ -6301,7 +6263,6 @@ impl ExportRouter {
                         (OrphanPurge::Refuse, None) => unreachable!("Refuse is only for an unreadable pool"),
                     }
                 }
-                self.delete_snapshot_index_entries(name).await?;
             }
             Err(e) => {
                 warn!("Failed to load export definition for S3 cleanup: {}", e);
@@ -7306,6 +7267,8 @@ mod tests {
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
         assert_eq!(router.enforce_attach_fence("vol1", 5, 2, None).await.unwrap(), crate::block::fence::Fence::Grant);
 
+        // A cut volume (`cut_hw > 0`) takes the slow path, which claims; an uncut one is deleted by one conditional DELETE and claims nothing.
+        router.snapshot_export("vol1", None).await.unwrap();
         router.admit_mutation(Mutation::Purge, "vol1", 5, 2).await.unwrap();
 
         assert_eq!(router.enforce_attach_fence("vol1", 6, 0, None).await.unwrap(), crate::block::fence::Fence::Reject, "a higher token is refused after the claim");
@@ -7342,6 +7305,7 @@ mod tests {
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
         assert_eq!(router.enforce_attach_fence("vol1", 5, 2, None).await.unwrap(), crate::block::fence::Fence::Grant);
+        router.snapshot_export("vol1", None).await.unwrap(); // cut first: only a head with cuts is claimed
         router.admit_mutation(Mutation::Purge, "vol1", 5, 2).await.unwrap();
 
         assert_eq!(router.enforce_attach_fence("vol1", 9, 0, None).await.unwrap(), crate::block::fence::Fence::Reject);
@@ -8345,7 +8309,7 @@ mod tests {
             payload: object_store::PutPayload,
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
-            let down = (location.as_ref().contains("index/snapshots/") && self.fail_index.load(Ordering::SeqCst))
+            let down = (location.as_ref().contains("/ix/") && self.fail_index.load(Ordering::SeqCst))
                 || (location.as_ref().contains("index/images/") && self.fail_images.load(Ordering::SeqCst));
             if down {
                 return Err(object_store::Error::Generic {
@@ -8775,7 +8739,7 @@ mod tests {
                 self.held.lock().push((key.clone(), probe()));
             }
             self.log.lock().push(format!("PUT {key}"));
-            let snap = (key.contains("/snapshots/") && self.capture_at_snapshot.load(Ordering::SeqCst)).then(|| bytes::Bytes::from(payload.clone()));
+            let snap = (key.contains("/s/") && self.capture_at_snapshot.load(Ordering::SeqCst)).then(|| bytes::Bytes::from(payload.clone()));
             let put = self.inner.put_opts(location, payload, opts).await;
             if let Some(snap) = snap.filter(|_| put.is_ok()) {
                 use futures::TryStreamExt;
@@ -8841,10 +8805,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         let snap = router.snapshot_export("src", None).await.unwrap();
-        let landed = store.position(&format!("/snapshots/src/{:020}", snap.sequence)).expect("the cut put its snapshot");
+        let landed = store.position(&format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence)).expect("the cut put its snapshot");
         let moved = store.position("/copy.epoch").expect("the cut moved the epoch");
         assert!(landed < moved, "the epoch moved before the snapshot landed: {:?}", store.puts());
-        assert_eq!(store.held_at(&format!("/snapshots/src/{:020}", snap.sequence)), Some(true), "the snapshot landed without the flush lock");
+        assert_eq!(store.held_at(&format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence)), Some(true), "the snapshot landed without the flush lock");
         assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
     }
 
@@ -8873,8 +8837,8 @@ mod tests {
         let persisted = snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false);
         assert!(!persisted, "a cut with no fence was acknowledged: {snap:?}");
         let keys = store.keys().await;
-        assert!(!keys.iter().any(|k| k.contains("/snapshots/src/")), "the unfenced snapshot is still in the store: {keys:?}");
-        assert!(!keys.iter().any(|k| k.contains("/snapshot-index/") || k.contains("index/snapshots")), "an index entry names it: {keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("/s/")), "the unfenced snapshot is still in the store: {keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("/snapshot-index/") || k.contains("/ix/")), "an index entry names it: {keys:?}");
         // The fence works again: the next cut is acknowledged.
         store.fail_epoch.store(0, Ordering::SeqCst);
         let again = router.snapshot_export("src", None).await.unwrap();
@@ -8892,7 +8856,7 @@ mod tests {
         store.fail_delete.store(1000, Ordering::SeqCst);
         let snap = router.snapshot_export("src", None).await;
         assert!(!snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false), "an unfenced cut was acknowledged");
-        assert!(store.keys().await.iter().any(|k| k.contains("/snapshots/src/")), "the take-back should have failed and left the snapshot");
+        assert!(store.keys().await.iter().any(|k| k.contains("/s/")), "the take-back should have failed and left the snapshot");
         // The head drops nothing while it cannot fence: its next publish fails and writes no manifest.
         let handler = router.get_handler("src").await.unwrap();
         handler.write(0, &[0xBB; 4096], false).await.unwrap();
@@ -8923,7 +8887,7 @@ mod tests {
         let snap = router.snapshot_export("src", None).await;
         assert!(snap.is_err(), "a refused cut whose take-back is owed did not fail: {snap:?}");
         assert!(crate::block::content_store::take_backs_failed() > failed_before, "the owed take-back is not counted");
-        let key = store.keys().await.into_iter().find(|k| k.contains("/snapshots/src/")).expect("the take-back should have failed and left the manifest");
+        let key = store.keys().await.into_iter().find(|k| k.contains("/s/")).expect("the take-back should have failed and left the manifest");
         let seq: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
         let cs = router.exports.get("src").unwrap().content_store.clone();
         assert!(cs.list_snapshots("src", router.export_inc("src").unwrap()).await.unwrap().is_empty(), "a refused snapshot is listed");
@@ -8936,7 +8900,7 @@ mod tests {
         store.fail_epoch.store(0, Ordering::SeqCst);
         store.fail_delete.store(0, Ordering::SeqCst);
         cs.settle_takebacks().await;
-        assert!(!store.keys().await.iter().any(|k| k.contains("/snapshots/src/")), "the owed take-back did not land");
+        assert!(!store.keys().await.iter().any(|k| k.contains("/s/")), "the owed take-back did not land");
     }
 
     /// The process died between a cut's landing and its bump: a new process opening the same head owes the epoch a bump before its first
@@ -9042,7 +9006,7 @@ mod tests {
         // slot after the probe's, so its snapshot's key is known once the probe is cut.
         let probe = router.snapshot_export("src", None).await.unwrap();
         let seq = probe.sequence + 1;
-        let victim = format!("test/exports/src/snapshots/src/{seq:020}");
+        let victim = format!("test/exports/src/{}", crate::block::manifest::snapshot_s3_key("src", router.export_inc("src").unwrap(), seq));
         *store.vanish_on_put.lock() = Some(("/manifests/rel2".to_string(), victim));
         let tagged = router.snapshot_export("src", Some("rel2")).await;
         // The second cut's snapshot is the one the tag's recheck reads.

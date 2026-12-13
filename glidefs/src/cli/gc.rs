@@ -566,7 +566,7 @@ async fn reconcile_snapshot_index(
         if !sweep_orphan(state, aged) {
             continue;
         }
-        let Some(target) = glidefs_kernels::purge_gate::purge_gate_in(db_path, db_path, path.as_ref()) else {
+        let Some(target) = glidefs_kernels::purge_gate::purge_gate_in(db_path, &format!("{db_path}/exports"), path.as_ref()) else {
             warn!(key = %path, "the snapshot index sweep was refused a key");
             continue;
         };
@@ -3755,7 +3755,7 @@ mod tests {
             .unwrap();
 
         // Make the snapshot GET fail (simulates network error mid-read).
-        faulty.fail_on_get("test/exports/vm1/snapshots/vm1/00000000000000000001");
+        faulty.fail_on_get(&format!("test/exports/vm1/{}", crate::block::manifest::snapshot_s3_key("vm1", 0x7e57u128, 1)));
 
         // Run GC with zero grace period — would delete immediately if it
         // incorrectly skips the failed snapshot.
@@ -4808,7 +4808,7 @@ mod tests {
         let mut state = new_gc_state_for_test();
         reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
         let gets = faulty.gets.lock().unwrap().clone();
-        let snap = gets.iter().position(|k| k.contains("/snapshots/")).expect("the snapshot is read");
+        let snap = gets.iter().position(|k| k.contains("/s/")).expect("the snapshot is read");
         let manifest = gets.iter().position(|k| k.contains("/manifests/")).expect("the manifest is read");
         assert!(snap < manifest, "snapshots first, manifests last: {gets:?}");
     }

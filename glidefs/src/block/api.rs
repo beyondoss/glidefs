@@ -3506,7 +3506,9 @@ mod tests {
         store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst); // the outage ends
 
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
-        assert!(resp.status().is_success(), "{}", resp.status());
+        let status = resp.status();
+        let body = http_body_util::BodyExt::collect(resp.into_body()).await.map(|b| b.to_bytes()).unwrap_or_default();
+        assert!(status.is_success(), "{status} {}", String::from_utf8_lossy(&body));
         assert!(keys(&store).await.is_empty(), "the purge left objects: {:?}", keys(&store).await);
     }
 
@@ -4023,7 +4025,7 @@ mod tests {
         let keys: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         // A pack the zombie uploaded before its publish was refused is garbage by the slot rule (no root names it, its incarnation has no head):
         // a purge deletes no pack (D13) and the `p/` collector reclaims it. Every other key family of the volume stays gone.
-        let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && !k.contains("/p/") && k.contains("vol1")).collect();
+        let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && !k.contains("/p/") && !k.ends_with(".purged") && k.contains("vol1")).collect();
         assert!(named.is_empty(), "no key of the purged volume is re-created: {named:?}");
         assert!(purger.resolve_export("vol1").await.unwrap().is_none());
     }
@@ -5408,8 +5410,8 @@ mod tests {
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("detach clean: tag", (2, 0, 3, 0, 0)),
+        ("detach clean: retaining delete", (1, 0, 5, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 3)),
     ];
@@ -5417,8 +5419,8 @@ mod tests {
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("detach clean: tag", (2, 0, 3, 0, 0)),
+        ("detach clean: retaining delete", (1, 0, 5, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 3)),
     ];
