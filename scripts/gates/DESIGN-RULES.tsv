@@ -32,7 +32,7 @@
 2.3	s3.2	-	-	-	-	-	-	n	CONF:2.3	[W2 LIVE] single PUT create-only; AlreadyExists -> HEAD -> stored
 2.4	s3.3	-	-	-	-	-	-	n	CONF:2.4	[W2 MISSING] cid = content id over (offset, hash, len, bytes) with the GLPK format version as a domain prefix
 2.5	s3.3	-	-	-	-	-	-	n	CONF:2.5	[W2 MISSING] small-path and multipart-path produce byte-identical objects (test + lemma)
-2.6	s3.4	-	-	-	-	-	-	n	CONF:2.6	[W2 CONTRADICTED] multipart completion is `If-None-Match: *` (C1-mp), no unconditional fallback
+2.6	s3.4	pack_put::after_exists	glidefs/src/block/content_store.rs::upload_pack	-	the_multipart_completion_is_create_only_on_the_pack_path	-	s3	n	CONF:2.6	[W2 WIRED, no model actor] every pack >= 5 MiB completes with `If-None-Match: *` through the one create-only uploader (parse_object_store::S3CreateOnly); 412 -> HEAD -> after_exists (same size: dedup hit, else error), the refused upload aborted; no unconditional fallback; mutant mut_multipart_unconditional (glidefs test, not a kernel mutant)
 2.7	s4.3	-	-	-	-	-	-	n	CONF:2.7	[W2 PROVEN-UNWIRED] restage after SlotLost
 2.8	s4.6	-	-	-	-	-	-	n	CONF:2.8	[W2 MISSING] metric `glidefs_gc_pending_unnamed_packs{state}` computed by every GC pass
 2.9	s1 (D14)	pack_window::pending_exec	-	-	-	-	-	n	CONF:2.9	[W2 LIVE] p/ packs need no marker or claim
