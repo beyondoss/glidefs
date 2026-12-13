@@ -2059,7 +2059,7 @@ impl ExportRouter {
                             }
                         }
                         // A head a crashed purge left `Purging`: its claim is adopted for the delete that ends the purge.
-                        (None, _) => match heads.resume_claim(name, inc).await {
+                        (None, _) => match heads.resume_claim(name, inc, None).await {
                             Ok(Some(c)) => {
                                 let v = c.head().ver;
                                 let d = if v == ver { heads.delete_claimed(&c, inc, 0).await } else { Ok(false) };
@@ -2812,7 +2812,7 @@ impl ExportRouter {
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                 let t_head = Instant::now();
-                let handle = match heads.create_as(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into(), holder_of(who)?).await {
+                let handle = match heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into(), holder_of(who)?).await {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
                         let life = match read.head().life {
@@ -3007,7 +3007,7 @@ impl ExportRouter {
                     let tok = stamp.map_or(held, |(g, l, _)| crate::block::fence::compose_token(g, l));
                     let bytes = vm.serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                     let def = def_bytes(&config);
-                    match heads.create_as(&name, tok, crate::head::HeadLife::Live, def, bytes.into(), holder_of(who)?).await {
+                    match heads.create(&name, tok, crate::head::HeadLife::Live, def, bytes.into(), holder_of(who)?).await {
                         Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
                         Ok(crate::head::Created::Exists(_)) => return Err(RouterError::ContentStore(crate::head::Error::Exists.into())),
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
@@ -5301,7 +5301,7 @@ impl ExportRouter {
             if expect.is_some()
                 && let (Some(read), Some(cs)) = (&held.read, &held.cs)
                 && read.head().life == crate::head::HeadLife::Purging
-                && let Some(claim) = cs.heads()?.adopt_claim_at(name, read, read.head().inc).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                && let Some(claim) = cs.heads()?.resume_claim(name, read.head().inc, Some(read)).await.map_err(|e| RouterError::Manifest(format!("head store: {e}")))?
             {
                 self.purge_claims.lock().insert(name.to_string(), claim);
                 return Ok(());
@@ -8537,7 +8537,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, snap_inc, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find("heads.create_as(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
+        let put = fork.find("heads.create(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -11369,7 +11369,7 @@ mod tests {
         // Another writer's volume under the child's name (a different definition), held at a token above the fork's.
         let foreign = crate::block::volume_manifest::VolumeManifest::new(4 << 20, 131072).serialize().unwrap();
         let cs = ContentStore::new(store.clone(), "test/exports/src");
-        let made = cs.heads().unwrap().create("child", crate::block::fence::compose_token(7, 1), crate::head::HeadLife::Live, bytes::Bytes::from_static(br#"{"foreign":true}"#), foreign.clone().into()).await.unwrap();
+        let made = cs.heads().unwrap().create_unheld("child", crate::block::fence::compose_token(7, 1), crate::head::HeadLife::Live, bytes::Bytes::from_static(br#"{"foreign":true}"#), foreign.clone().into()).await.unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));
         let theirs = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
 
