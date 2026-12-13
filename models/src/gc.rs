@@ -23,6 +23,7 @@ use glidefs_kernels::gc_liveness::{
     self as gcl, Def, FinalAction, GcAction, HeadVerdict, Holder, Kind, Root, Slot as ClaimSlot, UploadVerdict,
 };
 use glidefs_kernels::copy_verdict::{self, Phase, Via};
+use glidefs_kernels::promote_base::{self as pb, Claim, Put, Reap, Slot};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The wall clock of a scenario that has one: `Body::Clock(i)` is [`instant`]`(i)`. The instants are the ones the kernels' constants split: a
@@ -50,8 +51,12 @@ fn bless_token(n: u8) -> u64 {
     (BLESS_T0_MS << 16) | u64::from(n)
 }
 
-/// Where a scratch bless asks the kernel whether it may still publish: `BeforeGet` is production (`bless_may_publish`, then `publish_base` reads
-/// the existing base and PUTs); `BeforePut` is the check moved to after that read, immediately before the PUT.
+/// The base a scratch's holder name stands for (`bless-oci-{base}`): the model's scenarios have one base, `v1`.
+pub const BLESS_BASE: u8 = 1;
+
+/// Where a scratch bless asks the kernel whether it may still publish: `BeforeGet` asks once, before `publish_base` reads the name
+/// (`bless_may_publish`); `BeforePut` is production: that check, and again after the read, immediately before the PUT
+/// (`scratch_may_publish`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Gate {
     BeforeGet,
@@ -100,9 +105,12 @@ enum Wpc {
     Lock,
     /// A scratch bless reads the clock and asks `scratch_marker_expired`: `Some(etag)` the check sits after the base was read (the next move is
     /// the PUT of `packs`), `None` before (the next is the read).
-    Clock { gate: Option<(u32, PackSet)> },
+    Clock { gate: Option<(u32, PackSet, bool)> },
+    /// A scratch bless PUTs its claim on the base name, create-only (`ContentStore::claim_base`), before anything else.
+    Claim,
     CommitGet,
-    CommitPut { etag: u32, packs: PackSet },
+    /// `plain`: the PUT is not `If-Match` (`mut_bless_put_plain`: `promote_base::Put::Overwrite`).
+    CommitPut { etag: u32, packs: PackSet, plain: bool },
     Finish,
 }
 
@@ -121,15 +129,17 @@ pub struct Writer {
     pc: Wpc,
     /// A bless scratch: its markers are the scratch holder's and it asks the clock before it publishes.
     scratch: Option<Gate>,
+    /// The store refused this scratch's `If-Match` PUT of its base (the claim it was over is gone): nothing was written.
+    refused: bool,
 }
 
 impl Writer {
     pub fn new(vol: u8, token: u8, jobs: Vec<Job>) -> Role {
-        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: None })
+        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: None, refused: false })
     }
     /// A bless of base `vol`: one scratch whose token is the bless's, taken at [`BLESS_T0_MS`] (`n` = `token`).
     pub fn bless(vol: u8, token: u8, jobs: Vec<Job>, gate: Gate) -> Role {
-        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: Some(gate) })
+        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: Some(gate), refused: false })
     }
     fn job(&self) -> Option<&Job> {
         self.jobs.get(self.idx as usize)
@@ -154,10 +164,20 @@ impl Writer {
         let Some(job) = self.job() else { return vec![] };
         let v = self.vol;
         match (&self.pc, job) {
+            // A scratch takes its base name first; the kernel says what to write into a free name (`claim_verdict`).
+            (Wpc::Start, Job::Add(_)) if self.scratch.is_some() => {
+                assert_eq!(pb::claim_verdict(Slot::Free, bless_token(self.token)), Claim::Create);
+                vec![Move::local(Site::WrBaseClaimPut, "begin a bless: claim the base name", self.at(Wpc::Claim))]
+            }
+            (Wpc::Claim, _) => vec![Move::call(
+                Site::WrBaseClaimPut,
+                Op::Put { key: Key::manifest(BLESS_BASE), body: Body::BaseClaim(self.token), cond: Cond::Create },
+                self.clone(),
+            )],
             (Wpc::Start, Job::Add(_)) => vec![Move::local(Site::WrMarkerPut, "begin a flush that adds a pack", self.at(Wpc::Marker))],
             (Wpc::Start, Job::Drop(_)) => vec![Move::local(Site::WrManifestGet, "begin a flush that drops packs", self.at(Wpc::Lock))],
             (Wpc::Lock, _) => {
-                let next = if self.scratch == Some(Gate::BeforeGet) { Wpc::Clock { gate: None } } else { Wpc::CommitGet };
+                let next = if self.scratch.is_some() { Wpc::Clock { gate: None } } else { Wpc::CommitGet };
                 vec![Move::local(Site::WrFlushLock, format!("take volume {v}'s flush lock"), self.at(next))]
             }
             (Wpc::Clock { .. }, _) => vec![Move::call(Site::WrClockGet, Op::Get { key: Key::clock() }, self.clone())],
@@ -178,10 +198,15 @@ impl Writer {
             )],
             (Wpc::Head, _) => vec![Move::call(Site::WrPackHead, Op::Get { key: Key::chunk(self.pack()) }, self.clone())],
             (Wpc::Release(_), _) => vec![Move::call(Site::WrMarkerRelease, Op::Delete { key: self.marker() }, self.clone())],
+            (Wpc::CommitGet, _) if self.scratch.is_some() => vec![Move::call(Site::WrBlessSlotGet, Op::Get { key: Key::manifest(v) }, self.clone())],
             (Wpc::CommitGet, _) => vec![Move::call(Site::WrManifestGet, Op::Get { key: Key::manifest(v) }, self.clone())],
-            (Wpc::CommitPut { etag, packs }, _) => vec![Move::call(
-                Site::WrManifestPut,
-                Op::Put { key: Key::manifest(v), body: Body::Manifest { packs: *packs, fence: self.token }, cond: Cond::IfMatch(*etag) },
+            (Wpc::CommitPut { etag, packs, plain }, _) => vec![Move::call(
+                if self.scratch.is_some() { Site::WrBlessPut } else { Site::WrManifestPut },
+                Op::Put {
+                    key: Key::manifest(v),
+                    body: Body::Manifest { packs: *packs, fence: self.token },
+                    cond: if *plain { Cond::Overwrite } else { Cond::IfMatch(*etag) },
+                },
                 self.clone(),
             )],
             (Wpc::Finish, _) => vec![Move::call(Site::WrMarkerConfirm, Op::Delete { key: self.marker() }, self.clone())],
@@ -192,6 +217,9 @@ impl Writer {
         let abort = || self.at(Wpc::Release(After::Abort));
         let add = matches!(self.job(), Some(Job::Add(_)));
         let to = match (&self.pc, reply) {
+            // The claim landed: the name is held. A refusal means a claim or a base stands (`BaseClaimed`): the bless ends, visibly.
+            (Wpc::Claim, Reply::PutOk { .. }) => self.at(Wpc::Marker),
+            (Wpc::Claim, _) => self.next_job(),
             (Wpc::Marker, Reply::PutOk { .. }) => self.at(Wpc::Upload),
             (Wpc::Marker, _) => abort(),
             (Wpc::Upload, Reply::PutOk { .. }) => self.at(Wpc::Claims { tok: None, claimed: false }),
@@ -250,10 +278,36 @@ impl Writer {
                 }
                 match gate {
                     None => self.at(Wpc::CommitGet),
-                    Some((etag, packs)) => self.at(Wpc::CommitPut { etag: *etag, packs: *packs }),
+                    Some((etag, packs, plain)) => self.at(Wpc::CommitPut { etag: *etag, packs: *packs, plain: *plain }),
                 }
             }
             (Wpc::Clock { .. }, _) => abort(),
+            // A scratch bless reads what its base name holds and `bless_put` decides: its own claim is published over `If-Match`, a base is
+            // `AlreadyThere` or a conflict, and a name no longer holding anything (the collector reaped the claim) is refused.
+            (Wpc::CommitGet, Reply::Got { etag, body }) if self.scratch.is_some() => {
+                let ours = bit(self.pack());
+                let slot = match body {
+                    Body::BaseClaim(t) => Slot::Claimed(bless_token(*t)),
+                    Body::Manifest { packs, .. } => Slot::Base { same: *packs == ours },
+                    _ => return abort().into(),
+                };
+                match pb::bless_put(slot, Some(bless_token(self.token))) {
+                    put @ (Put::IfMatchClaim | Put::Overwrite) => {
+                        let plain = put == Put::Overwrite;
+                        if self.scratch == Some(Gate::BeforePut) {
+                            return Reacted { to: self.at(Wpc::Clock { gate: Some((*etag, ours, plain)) }), note: None };
+                        }
+                        self.at(Wpc::CommitPut { etag: *etag, packs: ours, plain })
+                    }
+                    Put::AlreadyThere => return self.ack(),
+                    Put::Conflict | Put::Refused | Put::CreateOnly => abort(),
+                }
+            }
+            (Wpc::CommitGet, Reply::NotFound) if self.scratch.is_some() => {
+                // `Slot::Free`: the claim is gone. Nothing is written, and the bless fails visibly.
+                debug_assert_eq!(pb::bless_put(Slot::Free, Some(bless_token(self.token))), Put::Refused);
+                abort()
+            }
             (Wpc::CommitGet, Reply::Got { etag, body: Body::Manifest { packs, fence } }) => {
                 if *fence > self.token {
                     // Fenced out by a newer holder: nothing it publishes counts. (E-fence)
@@ -268,15 +322,12 @@ impl Writer {
                     // Already published (an earlier attempt's answer was lost): acknowledge.
                     return self.ack();
                 }
-                if self.scratch == Some(Gate::BeforePut) {
-                    return Reacted { to: self.at(Wpc::Clock { gate: Some((*etag, target)) }), note: None };
-                }
-                self.at(Wpc::CommitPut { etag: *etag, packs: target })
+                self.at(Wpc::CommitPut { etag: *etag, packs: target, plain: false })
             }
             (Wpc::CommitGet, Reply::NotFound) => if add { abort() } else { self.next_job() },
             (Wpc::CommitGet, _) => self.at(Wpc::CommitGet),
             (Wpc::CommitPut { .. }, Reply::PutOk { .. }) => return self.ack(),
-            (Wpc::CommitPut { .. }, _) => self.at(Wpc::CommitGet),
+            (Wpc::CommitPut { .. }, _) => Writer { refused: self.scratch.is_some() || self.refused, ..self.at(Wpc::CommitGet) },
             (Wpc::Finish, _) => self.next_job(),
             (Wpc::Start, _) | (Wpc::Lock, _) => self.clone(),
         };
@@ -300,6 +351,8 @@ impl Writer {
                 PutVerdict::Fail => self.at(Wpc::Release(After::Abort)),
             },
             Wpc::Marker | Wpc::Upload | Wpc::Complete(_) | Wpc::Claims { .. } | Wpc::Head | Wpc::Clock { .. } => self.at(Wpc::Release(After::Abort)),
+            // The claim PUT's answer is lost: production re-reads and adopts a landed claim; the model ends the bless (the claim stands, and is reaped).
+            Wpc::Claim => self.next_job(),
             // The answer is lost: read the head again; if the commit landed it is there, else it is retried.
             Wpc::CommitGet | Wpc::CommitPut { .. } => self.at(Wpc::CommitGet),
             Wpc::Release(After::Fresh) => Writer { attempt: self.attempt + 1, failed: 0, absent: 0, pc: Wpc::Marker, ..self.clone() },
@@ -316,7 +369,7 @@ impl Writer {
 
     fn holds(&self) -> PackSet {
         match (self.job(), &self.pc) {
-            (Some(Job::Add(_)), pc) if *pc != Wpc::Start => bit(self.pack()),
+            (Some(Job::Add(_)), pc) if !matches!(pc, Wpc::Start | Wpc::Claim) => bit(self.pack()),
             _ => 0,
         }
     }
@@ -671,11 +724,24 @@ struct Mb {
     blocking: bool,
     reclaim: Vec<Key>,
     failed: bool,
+    /// This call deletes the markers it judges reclaimable (the claim step, not the first scan's judgement): a scratch's marker is then
+    /// reclaimable only once its claim on the base name is deleted (`markers_block`'s `reap`).
+    reap: bool,
+    /// Where the claim's reap stands for the marker at `j`.
+    claim: Option<ClaimStep>,
+}
+
+/// The collector's reap of a scratch's claim on its base name (`ContentStore::drop_base_claim`): read the name, then delete the claim it holds
+/// `If-Match` (`promote_base::reap_verdict`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ClaimStep {
+    Get,
+    Delete { etag: u32 },
 }
 
 impl Mb {
-    fn new(pack: u8) -> Mb {
-        Mb { pack, tok: None, listed: false, keys: vec![], j: 0, blocking: false, reclaim: vec![], failed: false }
+    fn new(pack: u8, reap: bool) -> Mb {
+        Mb { pack, tok: None, listed: false, keys: vec![], j: 0, blocking: false, reclaim: vec![], failed: false, reap, claim: None }
     }
     fn finished(&self) -> bool {
         self.failed || (self.listed && self.j >= self.keys.len())
@@ -687,6 +753,11 @@ impl Mb {
     fn moves(&self) -> Option<(Site, Op)> {
         if self.finished() {
             None
+        } else if let Some(step) = self.claim {
+            Some(match step {
+                ClaimStep::Get => (Site::GcBaseClaimGet, Op::Get { key: Key::manifest(BLESS_BASE) }),
+                ClaimStep::Delete { etag } => (Site::GcBaseClaimReap, Op::DeleteIfMatch { key: Key::manifest(BLESS_BASE), etag }),
+            })
         } else if self.listed && self.keys[self.j].b == SCRATCH_VOL {
             // A scratch's marker has no manifest to stamp it (`stamp_source` = Nowhere): only the time decides.
             Some((Site::GcClockGet, Op::Get { key: Key::clock() }))
@@ -706,15 +777,52 @@ impl Mb {
             }
             me.j += 1;
         };
+        if let Some(step) = self.claim {
+            let k = self.keys[self.j];
+            let done = |me: &mut Mb, reclaim: bool| {
+                if reclaim {
+                    me.reclaim.push(k);
+                } else {
+                    me.blocking = true;
+                }
+                me.j += 1;
+                me.claim = None;
+            };
+            match (step, reply) {
+                (ClaimStep::Get, Some(Reply::Got { etag, body })) => {
+                    let slot = match body {
+                        Body::BaseClaim(t) => Slot::Claimed(bless_token(*t)),
+                        _ => Slot::Base { same: false },
+                    };
+                    match pb::reap_verdict(slot, bless_token(k.c)) {
+                        Reap::Delete => self.claim = Some(ClaimStep::Delete { etag: *etag }),
+                        Reap::Leave => done(self, true),
+                    }
+                }
+                // No claim there: nothing of this scratch's to delete.
+                (ClaimStep::Get, Some(Reply::NotFound)) => done(self, pb::reap_verdict(Slot::Free, bless_token(k.c)) == Reap::Leave),
+                (ClaimStep::Delete { .. }, Some(Reply::CondDeleted(true))) => done(self, true),
+                // The version changed under the delete (the base landed, or another bless took the name): the marker stays, the next pass reads again.
+                (ClaimStep::Delete { .. }, Some(Reply::CondDeleted(false))) => done(self, false),
+                _ => self.failed = true,
+            }
+            return;
+        }
         match (self.listed, reply) {
             (true, Some(Reply::Got { body: Body::Clock(t), .. })) if self.keys[self.j].b == SCRATCH_VOL => {
                 let k = self.keys[self.j];
                 if gcl::marker_reclaimable_at(None, Holder::Scratch, Def::Found, (bless_token(k.c), 0), instant(*t)) {
-                    self.reclaim.push(k);
+                    if self.reap {
+                        // The claim goes before the marker.
+                        self.claim = Some(ClaimStep::Get);
+                    } else {
+                        self.reclaim.push(k);
+                        self.j += 1;
+                    }
                 } else {
                     self.blocking = true;
+                    self.j += 1;
                 }
-                self.j += 1;
             }
             (false, Some(Reply::Listed { keys, next, .. })) => {
                 self.keys.extend(keys.iter().copied());
@@ -872,7 +980,7 @@ impl Collector {
                     let (in_m, in_s) = self.flags[&p];
                     let rest = queue[1..].to_vec();
                     if self.marked.contains(&p) && !in_m && !in_s {
-                        let ph = Ph::Decide { queue: queue.clone(), mb: Some(Mb::new(p)) };
+                        let ph = Ph::Decide { queue: queue.clone(), mb: Some(Mb::new(p, false)) };
                         vec![Move::local(Site::GcMarkersList, format!("P{p} is unnamed and has a marker: markers_block"), self.at(ph))]
                     } else {
                         vec![Move::local(Site::GcAction, format!("P{p} named_by(manifest={in_m}, snapshot={in_s})"), self.decided(p, self.marked.contains(&p), rest))]
@@ -1122,12 +1230,12 @@ impl Collector {
                 let p = self.to_claim[*i];
                 let (st, own) = match st {
                     ClaimSt::Put => match reply {
-                        Some(Reply::PutOk { .. }) => (ClaimSt::Markers(Mb::new(p)), true),
-                        Some(_) => (ClaimSt::Markers(Mb::new(p)), false),
+                        Some(Reply::PutOk { .. }) => (ClaimSt::Markers(Mb::new(p, true)), true),
+                        Some(_) => (ClaimSt::Markers(Mb::new(p, true)), false),
                         // An errored claim PUT may have landed: it is taken back, and the pack counts as unclaimed.
                         None => (ClaimSt::TakeBack, false),
                     },
-                    ClaimSt::TakeBack => (ClaimSt::Markers(Mb::new(p)), false),
+                    ClaimSt::TakeBack => (ClaimSt::Markers(Mb::new(p, true)), false),
                     ClaimSt::Markers(m) => {
                         let mut m = m.clone();
                         m.on_reply(reply);
@@ -1199,6 +1307,11 @@ fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
 }
 
 impl Role {
+    /// A scratch bless whose `If-Match` PUT of its base the store refused (its claim was reaped), and which has ended with nothing published.
+    pub fn bless_refused_and_ended(&self) -> bool {
+        matches!(self, Role::Writer(a) if a.refused && a.job().is_none())
+    }
+
     /// This actor starts only once the actor in `slot` has committed (a fork returned): its volume exists from then on.
     pub fn after(mut self, slot: usize) -> Role {
         match &mut self {
@@ -1438,14 +1551,13 @@ pub fn tag_of_a_cut(only_p1: bool) -> Gc {
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
 
-/// A bless of base `v1` (one scratch, one pack `P1` uploaded under the scratch's marker) against a pass of the collector, with a clock that
-/// runs to instant `last` (`instant`: 0 token time, 1 the last instant the bless may publish, 2 the TTL, 3 the last instant before the collector
-/// may reclaim the scratch's markers, 4 the first). The bless asks the kernel (`scratch_marker_expired`) at `gate`; the PUT it issues after
-/// may land at any later instant (the model has no bound on a request's latency: that is the margin the code assumes).
+/// A bless of base `v1` (one scratch that claims the name first, one pack `P1` uploaded under the scratch's marker) against a pass of the
+/// collector, with a clock that runs to instant `last` (`instant`: 0 token time, 1 the last instant the bless may publish, 2 the TTL, 3 the last
+/// instant before the collector may reclaim the scratch's markers, 4 the first). The bless asks the kernel (`scratch_marker_expired`) at `gate`;
+/// the PUT it issues after may land at any later instant (the model has no bound on a request's latency). The collector deletes the scratch's claim
+/// before it reclaims a marker, and the PUT is `If-Match` on the claim: a PUT that lands after is refused.
 pub fn bless_against_collector(last: u8, gate: Gate) -> Gc {
-    let mut objs = volume(1, 0);
-    objs.push((Key::clock(), Body::Clock(0)));
-    let store = Store::with(objs);
-    let actors = vec![Collector::new(1), Clock::new(last), Writer::bless(1, 1, vec![Job::Add(vec![1])], gate)];
+    let store = Store::with(vec![(Key::clock(), Body::Clock(0))]);
+    let actors = vec![Collector::new(1), Clock::new(last), Writer::bless(BLESS_BASE, 1, vec![Job::Add(vec![1])], gate)];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: true })
 }

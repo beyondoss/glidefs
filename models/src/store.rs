@@ -38,6 +38,8 @@ pub enum Class {
     // --- layout v5.1 (`v51.rs`) ---
     /// `h/{h}/{vol}`: a volume's head register.
     Head,
+    /// `m/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`: a DynamoDB head's spilled manifest (DESIGN-v5.1 s2).
+    Spill,
     /// `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`
     Pack,
     /// `s/{h}/{vol}/{inc}/{seq}.tomb`
@@ -109,6 +111,10 @@ impl Key {
     }
     pub const fn head(vol: u8) -> Key {
         Key { class: Class::Head, a: vol, b: 0, c: 0 }
+    }
+    /// The `m/` object of volume `vol` written at slot `seq` (incarnation `vol`, token 1: `v51::volume`'s).
+    pub const fn spill(vol: u8, seq: u8) -> Key {
+        Key { class: Class::Spill, a: vol, b: seq, c: 0 }
     }
     pub const fn pack(pack: u8) -> Key {
         Key { class: Class::Pack, a: pack, b: 0, c: 0 }
@@ -184,6 +190,11 @@ pub enum Body {
     Snapshot { packs: PackSet },
     /// A v5.1 head: the packs it names, its incarnation, token (`PURGING` = the purge claim), published count and whether it is still Creating.
     Head { packs: PackSet, inc: u8, tok: u8, published: u8, creating: bool },
+    /// A DynamoDB head whose manifest is spilled: it holds the key of its `m/` (`Key::spill(vol, spill)`), not the manifest. `packs` is what that `m/` names
+    /// (the model's truth, for the properties: the collector learns it only by reading the `m/`).
+    SpillHead { packs: PackSet, inc: u8, tok: u8, published: u8, spill: u8 },
+    /// A spilled manifest: the packs it names. It names nothing by itself: only the head that names it makes them roots.
+    Spill { packs: PackSet },
     Tomb,
     IncTomb,
     Rec,
@@ -191,6 +202,8 @@ pub enum Body {
     Epoch(u8),
     /// The time, as an index into the scenario's instants (`gc::instant`).
     Clock(u8),
+    /// A bless's claim on its base name (`base_trailer::claim_bytes`): the scratch's token. Names no pack.
+    BaseClaim(u8),
 }
 
 /// The token of a Purging head (`u128::MAX` in the layout).
@@ -200,7 +213,7 @@ impl Body {
     /// The packs a root names (`VolumeManifest::all_pack_ids`).
     pub fn names(&self) -> PackSet {
         match self {
-            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } => *packs,
+            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } | Body::SpillHead { packs, .. } => *packs,
             _ => 0,
         }
     }
@@ -446,6 +459,7 @@ impl Key {
             Class::Marker => "marker",
             Class::Snapshot => "snapshot",
             Class::Head => "head",
+            Class::Spill => "m",
             Class::Pack => "p",
             Class::Tomb => "tomb",
             Class::IncTomb => "inc-tomb",
@@ -456,6 +470,7 @@ impl Key {
         match self.class {
             Class::Epoch | Class::Clock => n.to_string(),
             Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb => format!("{n}/{}", self.a),
+            Class::Spill => format!("{n}/v{}.#{}", self.a, self.b),
             Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
             Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),
@@ -480,10 +495,13 @@ impl Body {
             Body::Head { packs, inc, tok, published, creating } => {
                 format!("head{}@i{inc}.t{}.p{published}{}", packs_short(*packs), if *tok == PURGING { "MAX".to_string() } else { tok.to_string() }, if *creating { " creating" } else { "" })
             }
+            Body::SpillHead { packs, inc, tok, published, spill } => format!("head{}@i{inc}.t{tok}.p{published}.m#{spill}", packs_short(*packs)),
+            Body::Spill { packs } => format!("m{}", packs_short(*packs)),
             Body::Tomb => "tomb".into(),
             Body::IncTomb => "inc-tomb".into(),
             Body::Rec => "record".into(),
             Body::Epoch(t) => format!("epoch#{t}"),
+            Body::BaseClaim(t) => format!("base-claim#{t}"),
             Body::Clock(t) => format!("clock@{t}"),
         }
     }

@@ -9,6 +9,12 @@ description = "GlideFS's pure decision kernels: no I/O, no clock, proven with Ve
 name = "glidefs_kernels"
 
 [features]
+# `Gc::new_one_pass`: a pass collector without the s5.2 two-pass margin. For models and kernel tests; production never enables it.
+gc_one_pass = []
+# `mut_gc_new_without_margin`: `Gc::new` has the margin off, so production gets the one-pass rule (red: `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`).
+mut_gc_new_without_margin = ["gc_one_pass"]
+# `mut_pack_margin_never_goes`: the margin is never met, so a pack never goes: red in Verus on `thm_a_pack_dead_in_two_passes_goes` and in `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`.
+mut_pack_margin_never_goes = []
 default = []
 
 # mut_attempts_off_by_one: see kernels/src/attempts.rs
@@ -37,10 +43,15 @@ mut_m2_today = []
 # A conflict adopts another writer's version: `a_foreign_version_is_a_conflict_not_adopted`.
 mut_adopt_foreign = []
 mut_ambiguous_not_landed = []
-# A cached manifest is served without asking the store: `a_cached_manifest_is_served_only_at_the_stores_etag`.
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
-mut_cache_serves_unchecked = []
+# cache_kernel: a cached base is used whatever the store answered / a body does not replace the entry (see kernels/src/cache_kernel.rs).
+mut_cache_serves_without_revalidation = []
+mut_cache_keeps_on_200 = []
+# base_entry: see kernels/src/base_entry.rs
+mut_entry_base_deletable = []
+mut_stage_unconditioned = []
+mut_promote_over_claim = []
 
 # manifest_publish (K7, head register conflict rows, design v5.1 s4.3, F1)
 # SlotLost on every equal-token foreign commit (v5's rule): `a_second_equal_token_commit_is_a_live_peer`.
@@ -384,6 +395,10 @@ mut_ddb_probe_skips_ttl = []
 mut_ddb_probe_skips_protection = []
 # An m/ 404 is LineageLost without the head re-read (CE-J): Verus red on `ddb_meta::thm_a_missing_spill_is_lost_only_if_the_current_head_names_it`; kernels test `a_moving_head_is_not_lineage_lost`.
 mut_m404_is_lineage_lost = []
+# A DynamoDB head holds every manifest inline, however large (row 1.22): Verus red on `ddb_meta::thm_a_ddb_head_spills_what_inline_cannot_hold`; kernels test `a_ddb_manifest_over_8_kb_spills_and_s3_never_does`; glidefs `a_large_manifest_on_ddb_spills_before_the_head_names_it`.
+mut_ddb_inline_unbounded = []
+# A run reports its pending-unnamed gauge although a pool's pass had no verdict (a partial sum read as the whole; row 2.8): Verus red on `gc_pass::thm_a_gauge_is_never_reported_for_a_pool_without_a_verdict`; kernels test `a_gauge_is_reported_only_when_every_pool_had_a_verdict`; glidefs `a_run_without_a_verdict_reports_no_pending_gauge`.
+mut_gauge_reported_without_a_verdict = []
 # A matching update that landed (its re-send was rejected) reads as a rejection: Verus red on `store_probe::thm_a_landed_update_whose_response_was_lost_passes`; kernels test `a_landed_matching_update_passes`; glidefs `a_matching_update_that_landed_and_was_resent_passes`.
 mut_probe_landed_match_rejected = []
 # A create-only or stale write the store applied reads as a rejection (a store that applies every write and answers 412 passes): Verus red on `store_probe::thm_an_applied_create_or_stale_write_is_unsupported`; kernels test `a_store_that_applies_a_rejected_write_is_unsupported`; glidefs `a_store_that_applies_every_write_and_answers_412_is_unsupported`.
@@ -642,6 +657,8 @@ mut_oci11_today = []
 mut_oci11_ignores_config = []
 # `promote_base` (area O, OCI-8): the bless replaces whatever base is there (today): Verus red on `promote_base::thm_a_bless_never_replaces_another_base`; `kernels/tests/promote_base.rs`.
 mut_oci8_today = []
+# `promote_base`: the scratch bless's publish is a plain PUT, not `If-Match` on its claim: Verus red on `promote_base::thm_a_scratch_publish_writes_only_over_its_own_claim`; the test `a_scratch_publishes_only_over_its_own_claim_and_conditionally`.
+mut_bless_put_plain = []
 # A collector pass over an `oci/` blob scans no root, so a named blob looks unnamed (OCI-11): Verus red on `gc_liveness::thm_g_no_named_pack_is_deleted` (the blob object runs the same steps); `kernels/tests/oci_blobs.rs::a_blob_pass_scans_the_oci_manifests`.
 mut_oci11_blob_scan_skips_manifests = []
 # `write_order` (area X). Each is red in Verus on `write_order` and in `kernels/tests/write_order.rs`.
@@ -758,9 +775,22 @@ mut_claim_admitted_on_creating = []
 mut_claim_ignores_inc = []
 mut_commit_accepts_fresh = []
 mut_commit_conditions_on_fresh_read = []
+mut_commit_elided_when_manifest_moved = []
 mut_create_takes_caller_inc = []
+mut_cut_commit_elided = []
+mut_commit_elided_when_not_live = []
 mut_delete_ignores_fence = []
 mut_cut_names_by_wal_counter = []
+# cut_plan (P7a, design v5.2 T2): see kernels/src/cut_plan.rs
+mut_cut_plan_snapshot_before_cut_commit = []
+mut_cut_plan_accepts_a_non_cut_commit = []
+mut_cut_plan_slot_is_wal = []
+mut_cut_plan_expired_cut_writes = []
+mut_cut_plan_retries_forever = []
+mut_cut_plan_unfenced_is_persisted = []
+mut_cut_plan_refuses_a_cut_commit = []
+mut_cut_plan_expires_early = []
+mut_cut_plan_gives_up_at_once = []
 mut_empty_cut_skips_commit = []
 mut_fence_admits_older_tok = []
 mut_head_before_content = []
@@ -823,6 +853,7 @@ mut_pass_ignores_snapshots = []
 vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
+glidefs-kernels = { path = ".", features = ["gc_one_pass"] }
 # The liveness model (tests/gc_hop_live.rs) drives the production kernels under every interleaving of the pass and the forks.
 stateright = "0.31"
 trybuild = "1"

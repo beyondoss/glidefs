@@ -70,17 +70,36 @@ fn a_bless_publish_that_lands_inside_the_margin_loses_no_pack() {
     }
 }
 
-/// The gap, as a counterexample: the check passes at instant 1, the PUT (after the base's read, or alone) is still in flight when the clock
-/// reaches the collector's reclaim instant, the collector reclaims the scratch's marker and deletes the pack, and then the PUT lands naming it.
-/// Nothing in the code bounds the PUT's latency below the margin (`REAP_MARGIN_MS`, the client's request timeout is 300 s too), so this is the
-/// state the margin assumption excludes. Pinned: the day the code enforces the bound this test turns green-with-no-discovery and must be
-/// rewritten as the proof.
+/// The gap the #304 model found, closed. The check passes at instant 1, the PUT (after the base's read, or alone) is still in flight when the clock
+/// reaches the collector's reclaim instant, and the collector reclaims the scratch's marker and deletes the pack. What the model found then was the
+/// PUT landing and naming the deleted pack. Now the bless PUT is `If-Match` on the claim it holds on the base name, and the collector deletes that claim
+/// BEFORE it reclaims the marker (`promote_base::reap_verdict`): the PUT that lands after is refused, so no root ever names the deleted pack (P1).
+/// The visitor asserts the trace the old counterexample ended in is still reached, and now ends so: the late PUT refused, the pack deleted, no base
+/// names it. Red under `mut_bless_put_plain` (the PUT is unconditional: it lands over the reaped name and names the deleted pack).
 #[test]
-fn a_bless_publish_that_lands_after_the_margin_is_a_counterexample() {
+fn a_bless_publish_that_lands_after_the_margin_is_refused_and_no_base_names_the_deleted_pack() {
+    use glidefs_models::store::{Body, Key};
     for gate in [Gate::BeforeGet, Gate::BeforePut] {
-        let (n, found) = bless_run(4, gate);
-        println!("bless {gate:?}, clock to 4: {n} unique states");
-        let p1 = found.iter().find(|(name, _)| name.starts_with("P1")).unwrap_or_else(|| panic!("{gate:?}: the margin gap is no longer reachable: {found:#?}"));
-        println!("{gate:?} counterexample:\n{}", p1.1.join("\n"));
+        let seen = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&seen);
+        let c = gc::bless_against_collector(4, gate)
+            .checker()
+            .threads(8)
+            .visitor(move |path: Path<<gc::Gc as Model>::State, Act>| {
+                let w = path.last_state();
+                let bless = &w.slots[2].actor;
+                let named = w.store.get(&Key::manifest(gc::BLESS_BASE)).map_or(0, |o| o.body.names());
+                let clock_at_4 = matches!(w.store.get(&Key::clock()).map(|o| &o.body), Some(Body::Clock(4)));
+                if clock_at_4 && bless.bless_refused_and_ended() && !w.store.has_pack(1) && named == 0 {
+                    probe.store(true, Ordering::Relaxed);
+                }
+            })
+            .spawn_bfs()
+            .join();
+        println!("bless {gate:?}, clock to 4: {} unique states", c.unique_state_count());
+        for (prop, p) in c.discoveries() {
+            panic!("{gate:?}: {prop} is violated:\n{}", gc_trace(p).join("\n"));
+        }
+        assert!(seen.load(Ordering::Relaxed), "{gate:?}: the model must reach the late PUT refused with the pack deleted (else the scenario proves nothing)");
     }
 }

@@ -1,6 +1,6 @@
 //! How a volume's manifest object is replaced, and when a node's cached copy of a manifest may be served, as pure functions proven with
 //! Verus, called verbatim by `glidefs`'s `ContentStore::publish_manifest` (every writer of `manifests/{name}`: the flush, the attach fence's
-//! seize, `publish_tag`, a fork's first put, `glidefs bless`) and by `ExportRouter::create_export_inner` (the base and snapshot manifest caches).
+//! seize, `publish_tag`, a fork's first put, `glidefs bless`) and by `ExportRouter::create_export_inner` (the base manifest through `BaseCache`).
 //!
 //! A writer holds what it last read of the manifest object ([`Seen`]: absent, at an ETag, or present with no ETag to name). Theorem M: a
 //! manifest replaces only the version its writer read; a missing ETag refuses; a cache serves only a version the store still holds.
@@ -19,9 +19,8 @@
 //!   `Abandon`s it (a drain ends and drops its dirty blocks, the flush scheduler stops): the volume belongs to another holder or is gone. A
 //!   `Conflict` (a version under a lower or no token) and a refusal to publish over an unversioned object `Halt` it: nothing proves the
 //!   writer superseded, so its dirty blocks stay on the local SSD (WAL recovery) and the failure is surfaced, not swallowed.
-//! * [`cache_verdict`]: a cached manifest is served only when its ETag equals the store's current ETag (one HEAD per fork); no ETag to compare,
-//!   or no cached entry, fetches. Neither a base (a re-bless replaces it) nor a snapshot (a purge and recreate of the same name restarts its
-//!   sequences, so `(name, sequence)` names two objects) is immutable by construction: both are validated.
+//! * [`verdict_spec`]: the model's cached-manifest read (the production decision is `cache_kernel::serve`, over the store's own answer to a
+//!   conditional GET): a cached manifest is served only when its ETag equals the store's current ETag; else it is fetched.
 //!
 //! The model ([`World`], [`step`]) is every writer of the key (this node's flush, another node's, a bless, a seize, a fork's first put), the
 //! store (one object, its ETags naming bytes, a conditional PUT applied atomically) and one node's cache. Its transitions call [`seen_spec`],
@@ -49,8 +48,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_m1_today` (an absent object is overwritten, as `put_manifest(None)`
 //! was), `mut_m5_today` (an unversioned object is overwritten), `mut_m2_today` (the writer never adopts its own landed PUT: the retry wedges),
-//! `mut_adopt_foreign` (a conflict adopts another writer's version), `mut_ambiguous_not_landed` (an errored PUT that landed is reported failed), `mut_cache_serves_unchecked` (a cached manifest is served without
-//! asking the store).
+//! `mut_adopt_foreign` (a conflict adopts another writer's version), `mut_ambiguous_not_landed` (an errored PUT that landed is reported failed).
 
 use vstd::prelude::*;
 
@@ -519,43 +517,11 @@ pub enum CacheVerdict {
     Fetch,
 }
 
-/// What a HEAD of the object returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Head<'a> {
-    Absent,
-    NoEtag,
-    Etag(&'a [u8]),
-}
-
-pub open spec fn head_spec(h: Head<'_>) -> Option<Option<Seq<u8>>> {
-    match h {
-        Head::Absent => None,
-        Head::NoEtag => Some(None),
-        Head::Etag(e) => Some(Some(e@)),
-    }
-}
-
-/// `cached`: the ETag the cached entry was fetched at; `store`: the HEAD now (`None`: not there; `Some(None)`: there, no ETag).
+/// The model of a revalidated cache read (production decides it in the store, by `If-None-Match`, and acts on the answer through
+/// `cache_kernel::serve`). `cached`: the ETag the cached entry was fetched at; `store`: the object now (`None`: not there; `Some(None)`: there, no ETag).
 pub open spec fn verdict_spec(cached: Option<Seq<u8>>, store: Option<Option<Seq<u8>>>) -> CacheVerdict {
-    if cfg!(feature = "mut_cache_serves_unchecked") && cached is Some {
-        CacheVerdict::Serve
-    } else {
-        match (cached, store) {
-            (Some(c), Some(Some(s))) => if c == s { CacheVerdict::Serve } else { CacheVerdict::Fetch },
-            _ => CacheVerdict::Fetch,
-        }
-    }
-}
-
-pub fn cache_verdict(cached: Option<&[u8]>, store: Head<'_>) -> (v: CacheVerdict)
-    ensures
-        v == verdict_spec(opt_view(cached), head_spec(store)),
-{
-    if cfg!(feature = "mut_cache_serves_unchecked") && cached.is_some() {
-        return CacheVerdict::Serve;
-    }
     match (cached, store) {
-        (Some(c), Head::Etag(s)) => if bytes_eq(c, s) { CacheVerdict::Serve } else { CacheVerdict::Fetch },
+        (Some(c), Some(Some(s))) => if c == s { CacheVerdict::Serve } else { CacheVerdict::Fetch },
         _ => CacheVerdict::Fetch,
     }
 }
@@ -1775,12 +1741,4 @@ mod tests {
         assert_eq!(on_conflict(Some(b"newer-own"), b"ours", 5, 5), Resolution::Rebase);
     }
 
-    #[test]
-    fn a_cached_manifest_is_served_only_at_the_stores_etag() {
-        assert_eq!(cache_verdict(Some(b"e1"), Head::Etag(b"e1")), CacheVerdict::Serve);
-        assert_eq!(cache_verdict(Some(b"e1"), Head::Etag(b"e2")), CacheVerdict::Fetch);
-        assert_eq!(cache_verdict(Some(b"e1"), Head::NoEtag), CacheVerdict::Fetch);
-        assert_eq!(cache_verdict(Some(b"e1"), Head::Absent), CacheVerdict::Fetch);
-        assert_eq!(cache_verdict(None, Head::Etag(b"e1")), CacheVerdict::Fetch);
-    }
 }

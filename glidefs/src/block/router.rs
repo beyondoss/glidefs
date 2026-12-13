@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, SourceHead, cached_source_serves, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, SourceHead, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
 use crate::block::content_store::BaseCreate;
@@ -38,11 +38,6 @@ use tokio::task::JoinHandle;
 use serde::Deserialize;
 use tracing::{debug, error, info, trace, warn};
 
-/// Default memory budget (bytes) for the manifest cache.
-/// 64 MiB fits ~1000 small-volume manifests or ~10 manifests for 10TB
-/// volumes — see `VolumeManifest::size_estimate` for the math.
-pub const DEFAULT_MANIFEST_CACHE_BYTES: usize = 64 * 1024 * 1024;
-
 /// Per-transport device-map filenames in `cache_dir`. Each maps
 /// `export_name → dev_id` and is rewritten on every device add/remove, so it
 /// names exactly the exports this node currently owns a device for. Boot uses
@@ -55,10 +50,7 @@ const UBLK_DEVICE_MAP_FILE: &str = "ublk_devices.json";
 const NBD_DEVICE_MAP_FILE: &str = "nbd_devices.json";
 
 
-/// Encodes a base-manifest key for the foyer manifest cache.
-fn base_manifest_cache_key(s3_prefix: &str, manifest_name: &str) -> String {
-    format!("b:{s3_prefix}:{manifest_name}")
-}
+
 
 /// Publish the manifest `tag` of export `name`.
 ///
@@ -144,13 +136,6 @@ fn def_bytes(config: &ExportConfig) -> bytes::Bytes {
     bytes::Bytes::from(serde_json::to_vec(config).expect("an ExportConfig serializes"))
 }
 
-/// Encodes a snapshot-manifest key for the foyer manifest cache.
-/// The triple `(s3_prefix, manifest_name, sequence)` is immutable by
-/// construction (sequences are monotonic + never reused for a name),
-/// so the bytes for a given key are byte-identical forever.
-fn snapshot_manifest_cache_key(s3_prefix: &str, manifest_name: &str, sequence: u64) -> String {
-    format!("s:{s3_prefix}:{manifest_name}:{sequence}")
-}
 
 tokio::task_local! {
     /// The export this task is resizing, if any: its own steps are the resize's, not foreign operations (`export_lifecycle::lifecycle_gate`: `mine`).
@@ -205,11 +190,15 @@ pub enum RouterError {
     #[error("expect_mismatch: the head of '{0}' is not what the purge expected")]
     ExpectMismatch(String),
 
+    /// A `bases/...` manifest name reached a fork through anything but an `image:` source (DESIGN-v5.2 T1.2): a base is forked only by its image
+    /// name, so a volume or snapshot whose name begins `bases/` is not one.
+    #[error("'{0}' names a base's manifest: a base is forked as `image:<name>` only")]
+    BaseNotByImage(String),
+
     /// A fork's source was rewritten or deleted between its read and the recheck after the child manifest was PUT (`fork_source_verdict`
-    /// is `Rollback`); the child is deleted. `cached`: the source was read from `manifest_cache` without a HEAD, so the entry was stale and
-    /// is evicted: one retry reads the store.
+    /// is `Rollback`); the child is deleted.
     #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
-    ForkSourceChanged { name: String, source_name: String, cached: bool },
+    ForkSourceChanged { name: String, source_name: String },
 
     /// A fork of a snapshot into the name of the volume the snapshot was cut from (restore in place) would rewrite the live head with an older
     /// state. Refused (D29): no production state does it, and allowing it widens the hop-chain proof. A restore forks to a new name.
@@ -758,10 +747,10 @@ pub struct RouterConfig {
     /// this cap returns `RouterError::ExportLimitReached`. Caps the cost
     /// of a tenant repeatedly POSTing /api/exports.
     pub max_exports: usize,
-    /// Memory budget (bytes) for the in-memory manifest cache. See
-    /// `DEFAULT_MANIFEST_CACHE_BYTES`. Sized for the volume scale of
+    /// Memory budget (bytes) for the base manifest and boot-set cache. See
+    /// `DEFAULT_BASE_CACHE_BYTES`. Sized for the volume scale of
     /// the deployment — 10TB volumes need MB-per-manifest headroom.
-    pub manifest_cache_bytes: usize,
+    pub base_cache_bytes: usize,
     /// `[profile]` settings for the daemon profile API (`POST /api/profile/…`).
     /// `None` disables the API (requests are rejected with an explanatory error).
     pub profile: Option<crate::config::ProfileConfig>,
@@ -848,8 +837,6 @@ pub struct ExportRouter {
     /// Shared with BlockHandler instances for write rejection at high utilization.
     ssd_utilization: Arc<AtomicU64>, // f64 bits via to_bits()/from_bits()
 
-    /// Forks that found their cached source stale at the recheck and retried against the store (`glidefs_fork_stale_cache_retries_total`).
-    fork_stale_cache_retries: AtomicU64,
     /// Failed steps of an unsaved create's unwind (`glidefs_unsaved_unwind_failures_total`).
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
@@ -923,18 +910,8 @@ pub struct ExportRouter {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     ublk_settled: Arc<tokio::sync::Notify>,
 
-    /// Memory-bounded cache for deserialized volume manifests — both
-    /// blessed bases (`b:{s3_prefix}:{name}`) and versioned snapshots
-    /// (`s:{s3_prefix}:{name}:{seq}`). Both populations are immutable
-    /// once written (bless seals a base; sequences are monotonic and
-    /// never reused for a name) so cached bytes never go stale.
-    ///
-    /// Foyer's S3-FIFO eviction handles working-set drift better than
-    /// the previous refusal-on-full HashMap, which froze the first N
-    /// distinct entries and silently dropped everything after — fine
-    /// for tiny base-set fleets, broken once snapshot churn or large
-    /// volumes (10TB+) entered the mix.
-    manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,
+    /// The per-node cache of base manifests and boot-sets, revalidated by the read that uses it (DESIGN-v5.2 T5; `block::base_cache`).
+    base_cache: Arc<crate::block::base_cache::BaseCache>,
 
     /// In-flight OCI bless tasks: "{s3_prefix}/{name}" → status.
     /// Entries exist only while in-flight. Removed on completion or failure.
@@ -1182,11 +1159,27 @@ fn promote_gave_up(name: &str, sequence: u64, base_name: &str, why: &str) -> Rou
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 pub(crate) const UBLK_SWAP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(glidefs_kernels::ublk_reserve_kernel::WAIT_DEADLINE_MS);
 
+/// The conditional DELETE of a router that was given none: every call answers `Err`, so the delete it guards is counted and left, never skipped.
+struct NoCondDelete;
+
+#[async_trait::async_trait]
+impl crate::metastore::CondDelete for NoCondDelete {
+    async fn delete_if_match(&self, _: &object_store::path::Path, _: &str) -> Result<bool, String> {
+        Err("the store has no conditional DELETE".to_string())
+    }
+}
+
 impl ExportRouter {
     /// The store's conditional DELETE (`parse_object_store::s3_conditional_delete`), which the promote rollback needs.
     pub fn with_cond_delete(mut self, cd: Option<Arc<dyn crate::metastore::CondDelete>>) -> Self {
         self.cond_delete = cd;
         self
+    }
+
+    /// The conditional DELETE every content store this router builds is given. The server refuses to start without S3's (`cli/server.rs`), so a router
+    /// with none exists only where a test removed it: its stores then fail each conditional DELETE, loudly (`NoCondDelete`).
+    fn store_cond_delete(&self) -> Arc<dyn crate::metastore::CondDelete> {
+        self.cond_delete.clone().unwrap_or_else(|| Arc::new(NoCondDelete))
     }
 
     /// The metadata store every pool's head register lives in (S3 Standard or DynamoDB, as `[metastore]` says).
@@ -1232,12 +1225,7 @@ impl ExportRouter {
         };
 
 
-        let manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>> =
-            foyer::Cache::builder(config.manifest_cache_bytes)
-                .with_name("glidefs-manifest-cache")
-                .with_eviction_config(foyer::EvictionConfig::S3Fifo(foyer::S3FifoConfig::default()))
-                .with_weighter(|_k: &String, v: &StoreObject<Arc<VolumeManifest>>| v.get().size_estimate())
-                .build();
+        let base_cache = Arc::new(crate::block::base_cache::BaseCache::new(config.base_cache_bytes));
 
         // Build device managers before moving config.cache_dir.
         #[cfg(target_os = "linux")]
@@ -1287,7 +1275,6 @@ impl ExportRouter {
             download_semaphore,
             flush_semaphore,
             ssd_utilization: Arc::new(AtomicU64::new(0f64.to_bits())),
-            fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
             unlive_creates: AtomicU64::new(0),
@@ -1322,7 +1309,7 @@ impl ExportRouter {
             ublk_server,
             #[cfg(all(target_os = "linux", feature = "ublk"))]
             ublk_settled: Arc::new(tokio::sync::Notify::new()),
-            manifest_cache,
+            base_cache,
             bless_tasks: RwLock::new(HashMap::new()),
             profile_tasks: RwLock::new(HashMap::new()),
             profile_config: config.profile,
@@ -1336,68 +1323,9 @@ impl ExportRouter {
         &self.clean_cache
     }
 
-    /// Pre-warm the base manifest cache for a given S3 prefix.
-    ///
-    /// Lists all `bases/*` manifests under `{s3_prefix}/manifests/` and loads
-    /// them into memory. Call after router construction (e.g. after
-    /// `discover_exports`) so the first fork from each base avoids an S3
-    /// round-trip.
-    pub async fn prewarm_base_caches(&self, s3_prefix: &str) {
-        use futures::stream::{self, StreamExt};
-
-        let cs = ContentStore::new(Arc::clone(&self.object_store), s3_prefix).with_metastore(self.meta.clone())
-            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-
-        let manifests = match cs.list_all_manifests().await {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("prewarm: failed to list manifests: {}", e);
-                return;
-            }
-        };
-
-        let bases: Vec<_> = manifests
-            .into_iter()
-            .filter(|name| name.starts_with("bases/"))
-            .collect();
-        if bases.is_empty() {
-            debug!("prewarm: no base manifests found under {}", s3_prefix);
-            return;
-        }
-
-        info!(
-            count = bases.len(),
-            s3_prefix = %s3_prefix,
-            "pre-warming base manifest caches"
-        );
-
-        // Fetch all base manifests concurrently.
-        let cs = Arc::new(cs);
-        stream::iter(bases)
-            .for_each_concurrent(8, |manifest_name| {
-                let cs = Arc::clone(&cs);
-                async move {
-                    let cache_key = base_manifest_cache_key(s3_prefix, &manifest_name);
-                    if self.manifest_cache.get(&cache_key).is_none() {
-                        match cs.get_manifest_object(&manifest_name).await {
-                            Ok(Some(fetched)) => {
-                                self.manifest_cache.insert(cache_key, fetched);
-                            }
-                            Ok(None) => debug!(manifest = %manifest_name, "prewarm: manifest not found"),
-                            Err(e) => warn!(
-                                manifest = %manifest_name,
-                                "prewarm: failed to fetch manifest: {}", e
-                            ),
-                        }
-                    }
-                }
-            })
-            .await;
-
-        info!(
-            manifest_cache_bytes = self.manifest_cache.usage(),
-            "base manifest cache pre-warm complete"
-        );
+    /// The node's base manifest and boot-set cache (`glidefs_base_cache_*`).
+    pub fn base_cache(&self) -> &crate::block::base_cache::BaseCache {
+        &self.base_cache
     }
 
     /// Get the shared scrubber metrics (for scrubber + prometheus).
@@ -1840,6 +1768,9 @@ impl ExportRouter {
                     return Err(RouterError::SourceNotFound(format!("volume:{name}")));
                 }
                 // Fork from the volume's current committed manifest, which lives at `manifests/{name}` within the volume's pool.
+                if name.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
+                    return Err(RouterError::BaseNotByImage(format!("volume:{name}")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(pool.to_string()),
                     manifest_name: Some(name.clone()),
@@ -1855,6 +1786,9 @@ impl ExportRouter {
                 );
                 // Snapshots are read via `get_snapshot(volume, sequence)`, so the
                 // fork "manifest name" is the owning volume's name.
+                if entry.volume.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
+                    return Err(RouterError::BaseNotByImage(format!("snapshot:{id}")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.volume),
@@ -1977,7 +1911,7 @@ impl ExportRouter {
                     Some(r) => r.head().inc,
                     None => return Ok(()),
                 },
-            }).await.map_err(map_err)? {
+            }, None).await.map_err(map_err)? {
                 Some(c) => Some(c),
                 // The claim is on the version just read (`claim_at`), so it names the incarnation read and no other: a head moved since is
                 // `Raced`, loud, and the redelivered purge decides again.
@@ -2204,11 +2138,6 @@ impl ExportRouter {
         Ok(LocalExports { configs, map_unreadable, load_failed })
     }
 
-    /// Forks that retried once after a stale cached source (`glidefs_fork_stale_cache_retries_total`).
-    pub fn fork_stale_cache_retries(&self) -> u64 {
-        self.fork_stale_cache_retries.load(Ordering::Relaxed)
-    }
-
     /// Forks whose rollback left a child manifest it could not remove or read (`glidefs_fork_rollback_failures_total`).
     pub fn fork_rollback_failures(&self) -> u64 {
         self.fork_rollback_failures.load(Ordering::Relaxed)
@@ -2347,12 +2276,6 @@ impl ExportRouter {
         Ok(Some(StoreObject::new(Arc::new(vm), Some(read.etag))))
     }
 
-    /// The manifest cached at `key`, with no check against the store: a fork's recheck after its child is PUT (`fork_source_verdict`)
-    /// is the check, and `create_export` retries once on a stale entry.
-    fn cached_manifest(&self, key: &str) -> Option<StoreObject<Arc<VolumeManifest>>> {
-        self.manifest_cache.get(key).map(|e| e.value().clone())
-    }
-
     /// Create a new export.
     ///
     /// If `readonly` is true, the export will reject writes. Used during live migration to
@@ -2415,17 +2338,7 @@ impl ExportRouter {
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
-        // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
-        // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
-        // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
-        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp, defer_live, who).await {
-            Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
-                self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
-                warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
-                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who).await
-            }
-            r => r,
-        }
+        self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who).await
     }
 
     async fn create_export_once(
@@ -2508,7 +2421,7 @@ impl ExportRouter {
         let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
 
         // Content-addressed pack storage with circuit breaker + concurrency limits
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone())
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -2527,7 +2440,6 @@ impl ExportRouter {
 
         let t_create_inner = Instant::now();
         let mut t_manifest_fetch_ms: u128 = 0;
-        let mut manifest_cache_hit: Option<bool> = None;
         let mut t_cache_init_ms: u128 = 0;
 
         let mut seen_inc: Option<u128> = None;
@@ -2538,9 +2450,8 @@ impl ExportRouter {
             let t_manifest = Instant::now();
             // Every arm yields a `StoreObject`: what the store returned (or acknowledged, for a cached entry), never a manifest this node
             // holds alone. `fork_manifest` is the fork's only intake of it.
-            // A cached entry is served only while the store's object still has the ETag it was fetched at (one HEAD,
-            // `manifest_publish::cache_verdict`): a re-bless replaces a base, and a purge and recreate of a name restarts its snapshot
-            // sequences, so neither key names one object for ever.
+            // A base's manifest is read through the node's `BaseCache`: one GET conditional on the cached ETag (304: the cached bytes, 200: the new
+            // ones), so the source read here is the store's answer at this moment. A snapshot, a tag and a volume are never cached.
             if manifest_name != name.as_str() {
                 self.settle_owed_child(&content_store, &name).await?;
             }
@@ -2553,60 +2464,22 @@ impl ExportRouter {
             {
                 return Err(RouterError::SourceNotLive(manifest_name.to_string()));
             }
-            let mut source_cache_key: Option<String> = None;
             let mut source_is_tag = false;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
-                let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
-                source_cache_key = Some(snap_key.clone());
-                if let Some(obj) = self.cached_manifest(&snap_key) {
-                    debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
-                    manifest_cache_hit = Some(true);
-                    obj
-                } else {
-                    manifest_cache_hit = Some(false);
-                    let fetched = match content_store.get_snapshot_object(manifest_name, seq).await {
-                        Ok(Some(fetched)) => fetched,
-                        Ok(None) => {
-                            return Err(RouterError::Manifest(format!(
-                                "snapshot '{}' seq={} not found",
-                                manifest_name, seq
-                            )));
-                        }
-                        Err(e) => {
-                            return Err(RouterError::Manifest(format!(
-                                "snapshot '{}' seq={} fetch error: {}",
-                                manifest_name, seq, e
-                            )));
-                        }
-                    };
-                    let obj = fetched.clone();
-                    self.manifest_cache.insert(snap_key, fetched);
-                    obj
+                match content_store.get_snapshot_object(manifest_name, seq).await {
+                    Ok(Some(fetched)) => fetched,
+                    Ok(None) => {
+                        return Err(RouterError::Manifest(format!("snapshot '{}' seq={} not found", manifest_name, seq)));
+                    }
+                    Err(e) => {
+                        return Err(RouterError::Manifest(format!("snapshot '{}' seq={} fetch error: {}", manifest_name, seq, e)));
+                    }
                 }
             } else if is_base {
-                let cache_key = base_manifest_cache_key(&s3_prefix, manifest_name);
-                source_cache_key = Some(cache_key.clone());
-                if let Some(obj) = self.cached_manifest(&cache_key) {
-                    debug!(manifest = %manifest_name, "base manifest cache hit");
-                    manifest_cache_hit = Some(true);
-                    obj
-                } else {
-                    manifest_cache_hit = Some(false);
-                    let fetched = match content_store.get_manifest_object(manifest_name).await {
-                        Ok(Some(fetched)) => fetched,
-                        Ok(None) => {
-                            return Err(RouterError::ManifestMissing(manifest_name.to_string()));
-                        }
-                        Err(e) => {
-                            return Err(RouterError::Manifest(format!(
-                                "manifest '{}' fetch error: {}",
-                                manifest_name, e
-                            )));
-                        }
-                    };
-                    let obj = fetched.clone();
-                    self.manifest_cache.insert(cache_key, fetched);
-                    obj
+                match self.base_cache.manifest(&content_store, manifest_name).await {
+                    Ok(Some(fetched)) => fetched,
+                    Ok(None) => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
+                    Err(e) => return Err(RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e))),
                 }
             } else {
                 // A volume's own manifest is its head's (DESIGN-v5.1 s2): always read fresh, never cached. A name with no head is a tag,
@@ -2689,8 +2562,21 @@ impl ExportRouter {
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
+                // `create_kernel::step` decides how the child is born (DESIGN-v5.2 T1.2): a fork of a Base entry's manifest needs no recheck (a base is
+                // immutable by name), so its head is PUT `Live` in one create; a snapshot, tag or volume source is `Creating` until its recheck commits.
+                let req = if snapshot_sequence.is_some() {
+                    create_kernel::Req::Snapshot
+                } else if is_base {
+                    create_kernel::Req::Base
+                } else if source_is_tag {
+                    create_kernel::Req::Tag
+                } else {
+                    create_kernel::Req::Snapshot
+                };
+                let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
+                let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
                 let t_head = Instant::now();
-                let handle = match heads.create_as(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into(), holder_of(who)?).await {
+                let handle = match heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
                         let life = match read.head().life {
@@ -2740,8 +2626,6 @@ impl ExportRouter {
                         (Err(e), _) | (_, Err(e)) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
                     };
                     recheck_ms = t_recheck.elapsed().as_millis() as u64;
-                    let cached = manifest_cache_hit == Some(true);
-                    // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
                     // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
                     // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
                     let refused = if snapshot_sequence.is_some() {
@@ -2751,12 +2635,8 @@ impl ExportRouter {
                     } else {
                         fork_source_verdict(source_version.as_deref(), &recheck) != CopyVerdict::Commit
                     };
-                    if refused || (cached && !cached_source_serves(source_version.as_deref(), &recheck)) {
-                        // Evict the stale entry so the retry reads the store.
-                        if let (true, Some(key)) = (cached, &source_cache_key) {
-                            self.manifest_cache.remove(key);
-                        }
-                        let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string(), cached };
+                    if refused {
+                        let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string() };
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, changed).await);
                     }
                     if defer_live {
@@ -2802,9 +2682,13 @@ impl ExportRouter {
             // error, corruption), we MUST fail rather than start with an empty manifest: the first commit would then replace the real one and
             // lose every block reference.
             let heads = content_store.heads()?;
-            let stored = heads.read(&name).await.map_err(|e| RouterError::Manifest(format!(
-                "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
-            )))?;
+            let stored = heads.read(&name).await.map_err(|e| match e {
+                // The head names an `m/` that is gone (s9.6): the disk's block map is lost. Never start blank.
+                crate::head::Error::LineageLost => RouterError::LineageLost { name: name.clone(), source_ref: config.source.clone().unwrap_or_default() },
+                e => RouterError::Manifest(format!(
+                    "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
+                )),
+            })?;
             seen_inc = stored.as_ref().map(|r| r.head().inc);
             let stored_vm = match &stored {
                 Some(read) => {
@@ -2907,9 +2791,27 @@ impl ExportRouter {
                     let tok = stamp.map_or(held, |(g, l, _)| crate::block::fence::compose_token(g, l));
                     let bytes = vm.serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                     let def = def_bytes(&config);
-                    match heads.create_as(&name, tok, crate::head::HeadLife::Live, def, bytes.into(), holder_of(who)?).await {
+                    // `create_kernel::step` decides how the head is born, as for a fork: a blank create needs no recheck, so it is born `Live`.
+                    let (_, born) = create_kernel::step(create_kernel::Req::Blank, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
+                    let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_blank_bypasses_step") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
+                    match heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await {
                         Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
-                        Ok(crate::head::Created::Exists(_)) => return Err(RouterError::ContentStore(crate::head::Error::Exists.into())),
+                        // A head stands: it is this create's own (a retry whose first put landed) only when it records this definition and is not
+                        // being purged (`create_kernel::retry_of`); anything else is another writer's volume.
+                        Ok(crate::head::Created::Exists(read)) => {
+                            let life = match read.head().life {
+                                crate::head::HeadLife::Creating => create_kernel::HLife::Creating,
+                                crate::head::HeadLife::Live => create_kernel::HLife::Live,
+                                crate::head::HeadLife::Purging => create_kernel::HLife::Purging,
+                            };
+                            if create_kernel::retry_of(life, read.body.def == def) != create_kernel::Retry::Own {
+                                return Err(RouterError::ContentStore(crate::head::Error::Exists.into()));
+                            }
+                            let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
+                            vm = stored;
+                            let handle = content_store.attach_head(&name, tok).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                            cache.set_head(Arc::new(handle)).await;
+                        }
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                         Err(e) => return Err(RouterError::ContentStore(e.into())),
                     }
@@ -2953,6 +2855,7 @@ impl ExportRouter {
             let cmc = Arc::clone(&pack_index_cache);
             let vm = Arc::clone(&volume_manifest);
             let cs = Arc::clone(&content_store);
+            let base_cache = Arc::clone(&self.base_cache);
             let clean_cache_clone = Arc::clone(&clean_cache);
             let metrics_clone = Arc::clone(&metrics);
             let prefetch_len = volume_manifest.read().prefetch_len;
@@ -2972,7 +2875,7 @@ impl ExportRouter {
                 // including EROFS once its exact blocks are captured at bless. Fall
                 // back to the contiguous `[0, prefetch_len)` range warm for EROFS
                 // bases that carry only the reorder hint (no captured block list).
-                let boot_set = match cs.get_boot_set(&boot_set_name).await {
+                let boot_set = match base_cache.boot_set(&cs, &boot_set_name).await {
                     Ok(d) => d,
                     Err(e) => {
                         warn!("failed to fetch boot set: {e}");
@@ -2980,7 +2883,7 @@ impl ExportRouter {
                     }
                 };
                 if let Some(data) = boot_set {
-                    match crate::block::manifest::deserialize_block_list(&data) {
+                    match crate::block::manifest::deserialize_block_list(data.as_slice()) {
                         Ok(blocks) => {
                             info!(blocks = blocks.len(), "warming precise boot block set (coalesced)");
                             cache_clone
@@ -3173,7 +3076,6 @@ impl ExportRouter {
             fork = manifest_name.is_some(),
             total_ms = t_create_inner.elapsed().as_millis() as u64,
             manifest_fetch_ms,
-            manifest_cache_hit = ?manifest_cache_hit,
             cache_init_ms,
             "create_export timing"
         );
@@ -3344,20 +3246,6 @@ impl ExportRouter {
             name, result.sequence, result.stats.blocks_claimed, result.stats.packs_uploaded,
         );
 
-        // Pre-populate the snapshot cache: the next fork from
-        // (this export, this sequence) — almost certain to follow in box-
-        // manager's ensure_derived_snapshot flow — skips the S3 GET entirely.
-        // Cache-miss path only deserializes once; this is the only place
-        // where the daemon that *wrote* the snapshot also has the bytes
-        // already in memory, so cache hand-off is essentially free.
-        // The cache is seeded only with the manifest the store acknowledged (`PutAcked`), never with bytes this node made.
-        if let Some(acked) = result.acked_manifest.take() {
-            let snap_key = snapshot_manifest_cache_key(content_store.base_path(), name, result.sequence);
-            if self.manifest_cache.get(&snap_key).is_none() {
-                self.manifest_cache.insert(snap_key, acked);
-            }
-        }
-
         // If a tag was provided, publish the manifest under that name too.
         // Uses manifest_bytes captured under the flush lock inside snapshot()
         // to ensure the tag is a consistent point-in-time snapshot.
@@ -3454,6 +3342,20 @@ impl ExportRouter {
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
         self.refuse_tag_of_export(name, &pool, tag).await?;
+        // A tag is a manifest nobody CASes: only the volume's holder may name one. Mutant `mut_tag_unconditional` skips the question.
+        if !cfg!(feature = "mut_tag_unconditional") {
+            if let Some(handle) = cache.head_handle() {
+                let (g, l) = cache.held_token();
+                let held = glidefs_kernels::fence_kernel::compose_token(g, l);
+                match handle.holds(held).await {
+                    Ok(()) => {}
+                    Err(crate::head::Error::Fenced { .. }) => {
+                        return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
+                    }
+                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                }
+            }
+        }
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
         // No index entry: a tag is a movable manifest and never a create source (`resolve_source`), so no `index/images/{tag}` is written
         // (the entry of a detach's tag of the volume's own name was the "self-tag").
@@ -3626,29 +3528,12 @@ impl ExportRouter {
     /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
     async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
-        use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
         let entry = ImageEntry::new(name, pool, manifest);
-        // The entry never changes kind and a base entry is never replaced (`promote_plan::index_plan`): a base promoted or blessed under a name a tag's
-        // entry holds is refused, not written over it.
-        // The existing entry's kind is the one it stores (CT 3.12), not one read off its manifest name.
-        let kind_of = |k: crate::block::registry::ImageKind| match k {
-            crate::block::registry::ImageKind::Base => Kind::Base,
-            crate::block::registry::ImageKind::Tag => Kind::Tag,
-        };
-        let existing = self.load_image_entry(name).await?;
-        let (ek, same) = match &existing {
-            None => (None, false),
-            Some(e) => (Some(kind_of(e.kind)), e.pool == pool && e.manifest == manifest),
-        };
-        let saved = match index_plan(kind_of(entry.kind), same, ek) {
-            IxPlan::Same => Ok(()),
-            IxPlan::Refuse => Err(RouterError::BaseConflict(name.to_string())),
-            IxPlan::Create => {
-                let json = serde_json::to_vec(&entry)?;
-                crate::block::content_store::put_json_create(self.object_store.as_ref(), &self.index_image_path(name), json).await.map_err(RouterError::from)
-            }
-            IxPlan::Replace => self.save_image_entry(&entry).await,
-        };
+        let saved = crate::block::registry::index_image_entry(&self.object_store, &self.db_path, &entry).await.map_err(|e| match e {
+            crate::block::registry::IndexError::Refused(n) => RouterError::BaseConflict(n),
+            crate::block::registry::IndexError::Store(e) => RouterError::from(e),
+            crate::block::registry::IndexError::Codec(e) => RouterError::from(e),
+        });
         let saved = saved.inspect_err(|e| warn!(image = %name, error = %e, "failed to persist image index entry"));
         if cfg!(feature = "mut_oci9_today") {
             // Today (`router.rs:2640`): the failure is only logged and the base is published.
@@ -3672,7 +3557,7 @@ impl ExportRouter {
         manifest_name: &str,
     ) -> Result<bool, RouterError> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &base).with_metastore(self.meta.clone())
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         // A name with no `/` may be a volume (its manifest is its head's) or a tag (a `manifests/{tag}` object): the head first, then the object.
         if !manifest_name.contains('/') && !manifest_name.starts_with("bless-oci-")
@@ -3704,7 +3589,7 @@ impl ExportRouter {
 
     fn content_store_for_prefix(&self, s3_prefix: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base).with_metastore(self.meta.clone())
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -3965,7 +3850,7 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         // The bless's own store: the scratch's pending markers live in it, so its end releases them (`ContentStore::end_scratch`).
         let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
         }
@@ -3985,7 +3870,7 @@ impl ExportRouter {
         // cleanup still runs on that exit and removes the scratch manifest: the error says so.
         let cleanup = cs.end_scratch(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
             RouterError::Manifest(format!(
-                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} or release its markers (they pin the bless's packs): {e}; \
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name}, drop its claim or release its markers (they pin the bless's packs): {e}; \
                  a second bless of '{name}' answers BaseConflict and removes it"
             ))
         });
@@ -4055,6 +3940,12 @@ impl ExportRouter {
             block_size: self.block_size,
         })?);
         crate::block::lease::install_scratch_token(&self.object_store, &self.db_path, name, &cache).await.map_err(|e| RouterError::Manifest(e.to_string()))?;
+        // The name is claimed before anything is uploaded (`ContentStore::claim_base`): the base is published `If-Match` on the claim and the
+        // collector deletes it before it reclaims this scratch's markers, so a late PUT is refused. `end_scratch` drops it.
+        content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| match e {
+            crate::block::content_store::ContentStoreError::BaseClaimed(_) => RouterError::BaseConflict(name.to_string()),
+            e => RouterError::ContentStore(e),
+        })?;
         // Bless is offline + write-once/read-many: use the highest zstd level.
         cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -5171,7 +5062,7 @@ impl ExportRouter {
             if expect.is_some()
                 && let (Some(read), Some(cs)) = (&held.read, &held.cs)
                 && read.head().life == crate::head::HeadLife::Purging
-                && let Some(claim) = cs.heads()?.adopt_claim_at(name, read).await
+                && let Some(claim) = cs.heads()?.resume_claim(name, read.head().inc, Some(read)).await.map_err(|e| RouterError::Manifest(format!("head store: {e}")))?
             {
                 self.purge_claims.lock().insert(name.to_string(), claim);
                 return Ok(());
@@ -5486,7 +5377,7 @@ impl ExportRouter {
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
 
         let retain = false;
-        let torn = Self::teardown_export(name, state, true, retain).await;
+        let torn = Self::teardown_export(name, state, true, false, retain).await;
         if torn.owed > 0 {
             self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
         }
@@ -5665,7 +5556,7 @@ impl ExportRouter {
 
     fn unsaved_store(&self, pool: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, pool);
-        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
+        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
     }
 
     /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
@@ -5814,6 +5705,16 @@ impl ExportRouter {
     /// Shared hold on the export set, taken by the API's create and remove.
     pub(crate) async fn export_set_changing(&self) -> tokio::sync::RwLockReadGuard<'_, ()> {
         self.lifecycle.read().await
+    }
+
+    /// Test hook (T8.3): wait for `name`'s boot-prefetch / backfill task to finish, so its requests are all in the store's log before a request
+    /// budget is read (the task is otherwise unawaited and lands in whichever op's window it happens to run in).
+    #[cfg(test)]
+    pub(crate) async fn settle_boot_prefetch(&self, name: &str) {
+        let handle = self.exports.get_mut(name).and_then(|mut e| e.prefetch_handle.take());
+        if let Some(h) = handle {
+            h.await.expect("boot prefetch joined").expect("boot prefetch did not panic");
+        }
     }
 
     /// Drop an export from this process without writing anything: no drain,
@@ -5982,6 +5883,8 @@ impl ExportRouter {
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
+        // Whether that drain finished and the final sync landed: the teardown below then drains only what is dirty again (T7.2: a detach drains once).
+        let mut pre_drained = false;
         if !purge {
             let parts = self.exports.get(name).map(|e| {
                 let s = e.value();
@@ -5996,6 +5899,7 @@ impl ExportRouter {
                     let remaining = crate::block::detach::remaining_after_drain(end, dirty, syncing, final_sync_ok);
                     return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() });
                 }
+                pre_drained = true;
             }
         }
         // Remove the kernel block device before the export leaves the map (a device that is gone admits no write).
@@ -6042,7 +5946,7 @@ impl ExportRouter {
                 let task_name = name.to_string();
                 let retain = !purge;
                 let handle = tokio::spawn(async move {
-                    let t = Self::teardown_export(&task_name, *state, purge, retain).await;
+                    let t = Self::teardown_export(&task_name, *state, purge, pre_drained, retain).await;
                     let owed = t.owed;
                     mark.finish(t.strand);
                     owed
@@ -6054,7 +5958,7 @@ impl ExportRouter {
                 let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
                 let task_name = name.to_string();
                 let handle = tokio::spawn(async move {
-                    let t = Self::close_export(&task_name, None, strand, false, true).await;
+                    let t = Self::close_export(&task_name, None, strand, false, false, true).await;
                     let owed = t.owed;
                     mark.finish(t.strand);
                     owed
@@ -6097,7 +6001,7 @@ impl ExportRouter {
     async fn purge_absent_export(&self, name: &str, pool: &str) -> Result<(), RouterError> {
         self.remove_local_files(name)?;
         let s3_prefix = format!("{}/exports/{}", self.db_path, pool);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         self.purge_s3_state(name, pool, &cs).await
     }
 
@@ -6132,7 +6036,7 @@ impl ExportRouter {
                 info!("Shutting down export '{}'...", name);
                 // A process shutdown closes whatever it holds: nothing is retained for a retry that cannot come.
                 let retain = false;
-                let remaining = Self::teardown_export(&name, state, false, retain).await.owed;
+                let remaining = Self::teardown_export(&name, state, false, false, retain).await.owed;
                 (name, remaining)
             })
             .buffer_unordered(16)
@@ -6269,12 +6173,15 @@ impl ExportRouter {
     /// Drain dirty blocks, stop flush scheduler, and transition cache through
     /// the Draining typestate. Shared by `remove_export` and `shutdown`.
     ///
+    /// `pre_drained`: the caller drained and synced before the device was removed (`remove_export`); the teardown then skips its own drain unless a
+    /// block is dirty, syncing or unpublished again (T7.2).
+    ///
     /// When `skip_drain` is true, dirty blocks are discarded without flushing
     /// to S3. Used when purging — the S3 data will be deleted anyway, so
     /// draining is wasted work.
     ///
     /// Returns the number of dirty blocks remaining (0 = fully drained or skipped).
-    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, retain: bool) -> Teardown {
+    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
         let ExportState {
             handler,
             cache,
@@ -6342,17 +6249,23 @@ impl ExportRouter {
             }
         }
 
-        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, retain).await
+        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, pre_drained, retain).await
     }
 
     /// The rest of a teardown, once the scheduler is gone: drain, close the handler, close the cache. A detach (`retain`) that owes keeps the cache
     /// (`detach_handoff::teardown_end`) so its retry runs this again with `handler: None`; a process shutdown closes whatever it holds.
-    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, retain: bool) -> Teardown {
+    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
         let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics } = parts;
         let remaining = if skip_drain {
             // Purge path: skip drain entirely — dirty blocks are discarded.
             // No manifest sync needed since S3 data will be deleted.
             info!("Skipping drain for '{}' (purge)", name);
+            0
+        } else if pre_drained && glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()) && !cache.manifest_ahead(&volume_manifest) {
+            // A detach drains once (T7.2): `remove_export` drained and synced before the device went, and nothing is dirty, syncing or unpublished
+            // since (`detach_kernel::drained`), so a second drain would only re-publish what is stored. A write that did land in between is dirty
+            // and takes the drain below.
+            info!("Skipping the second drain for '{}' (drained and synced before the device was removed)", name);
             0
         } else {
             // 3. V2 drain: flush remaining dirty data.
@@ -6479,7 +6392,7 @@ impl ExportRouter {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -6535,7 +6448,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_failed_bless_removes_its_scratch_manifest() {
         let router = ExportRouter::new_for_test().await;
-        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), "test/exports/pfx");
         cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.unwrap();
         assert!(cs.head_manifest("bless-oci-img").await.unwrap());
         let r = router.run_bless_oci_task("pfx", "img", "127.0.0.1:1/never/there:tag", oci_registry::Credentials::Anonymous, true).await;
@@ -6549,7 +6462,7 @@ mod tests {
     #[tokio::test]
     async fn a_bless_never_replaces_a_base_another_writer_published() {
         let router = ExportRouter::new_for_test().await;
-        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), "test/exports/pfx");
         let bytes = |size: u64, generation: u64| {
             let mut vm = VolumeManifest::new(size, 131072);
             vm.generation = generation;
@@ -6713,7 +6626,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 2,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -6805,7 +6718,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -7477,7 +7390,7 @@ mod tests {
         no_h_in_objects().await;
 
         // The collector's root scan reads the heads from the metadata store: both volumes' packs are named.
-        let cs = ContentStore::new(objects.clone(), "test/exports/src").with_metastore(Some(meta.clone()));
+        let cs = ContentStore::new_for_test(objects.clone(), "test/exports/src").with_metastore(Some(meta.clone()));
         assert_eq!(cs.heads().unwrap().names().await.unwrap().len(), 2);
         assert_eq!(crate::cli::gc::scan_heads_for_test(&cs).await, (true, 2), "the root scan read both heads from the metadata store");
 
@@ -8205,8 +8118,8 @@ mod tests {
 
         // The types are the proof that a fork reads only the store (`tests/store_object.rs`, compile-fail); these name where it is used.
         assert!(
-            src.contains("manifest_cache: foyer::Cache<String, StoreObject<Arc<VolumeManifest>>>,"),
-            "the manifest cache holds only what the store returned or acknowledged"
+            src.contains("base_cache: Arc<crate::block::base_cache::BaseCache>,"),
+            "the only manifest cache is the revalidated base cache"
         );
         assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
         let create = body(src, "async fn create_export_once(");
@@ -8214,7 +8127,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find("heads.create_as(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
+        let put = fork.find("heads.create(&name, tok, born_life").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -8371,7 +8284,7 @@ mod tests {
         router.create_export(test_export_config("src"), false, None, None).await.unwrap();
         let handler = router.get_handler("src").await.unwrap();
         handler.write(0, &vec![0xAB; 128 * 1024], false).await.unwrap();
-        let cs = ContentStore::new(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
         let mut last = cs.copy_epoch().await.unwrap();
         assert_eq!(last, 0, "no copy has landed in the pool");
 
@@ -8626,7 +8539,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         // The crash: the snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
+        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
         let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
         cs.put_snapshot("src", 99, bytes).await.unwrap();
         assert!(store.position("/copy.epoch").is_none(), "the crash was after the landing, before the bump");
@@ -8658,7 +8571,7 @@ mod tests {
         };
         router.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
         // The crash: a snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
+        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
         let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
         cs.put_snapshot("src", 99, bytes).await.unwrap();
         // A new process retries the fork: its head stands, so it is attached, not created.
@@ -8763,7 +8676,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/composed");
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), "test/exports/composed");
         let bytes = cs.get_snapshot("composed", snap.sequence).await.unwrap().unwrap();
         // Another attempt's base: same manifest, its own nonce, no index entry.
         let theirs = crate::block::base_trailer::derived_nonce("composed", "held", "their-request");
@@ -9814,7 +9727,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -9847,7 +9760,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -9951,7 +9864,7 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -10268,7 +10181,7 @@ mod tests {
                 let temp = TempDir::new().unwrap();
                 let store = Arc::new(SlowHeadReads { inner: object_store::memory::InMemory::new() });
                 let router = Arc::new(create_test_router_on(&temp, store.clone()).await);
-                let cs = Arc::new(ContentStore::new(store, "test/exports/p"));
+                let cs = Arc::new(ContentStore::new_for_test(store, "test/exports/p"));
                 let tasks: Vec<_> = (0..16)
                     .map(|i| {
                         let (router, cs) = (Arc::clone(&router), Arc::clone(&cs));
@@ -10310,7 +10223,7 @@ mod tests {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             };
             async move { ExportRouter::new(cfg).await.expect("router") }
@@ -10341,6 +10254,38 @@ mod tests {
         let h = other.get_handler("durable").await.unwrap();
         let got = h.read(0, 4096).await.unwrap();
         assert_eq!(&got[..4], &[0xAB; 4], "the written block is in the store for the next attach");
+    }
+
+    /// T7.2: a detach after a write lands it. The detach drains once and elides every commit that would change nothing, so the one commit a dirty volume
+    /// owes must be the one that is written: the next node's attach reads the block. A volume detached clean after that writes no head at all. Red
+    /// under `mut_commit_elided_when_manifest_moved` (the drain's manifest is a changed manifest and is dropped).
+    #[tokio::test]
+    async fn a_detach_after_a_write_lands_it() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("landed").await.unwrap();
+        handler.write(0, &[0xCD; 4096], false).await.unwrap();
+        drop(handler);
+        router.detach_export("landed").await.unwrap();
+
+        let temp2 = TempDir::new().unwrap();
+        let other = create_test_router_on(&temp2, store.clone()).await;
+        other.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        let got = other.get_handler("landed").await.unwrap().read(0, 4096).await.unwrap();
+        assert_eq!(&got[..4], &[0xCD; 4], "the block written before the detach is in the store for the next attach");
+        // A clean detach of the volume the second node attached adds no head version.
+        let head = |r: &ExportRouter| {
+            let cs = Arc::clone(&r.exports.get("landed").unwrap().value().content_store);
+            async move { cs.heads().unwrap().read("landed").await.unwrap().unwrap().head().ver }
+        };
+        let before = head(&other).await;
+        other.detach_export("landed").await.unwrap();
+        let temp3 = TempDir::new().unwrap();
+        let third = create_test_router_on(&temp3, store.clone()).await;
+        third.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        assert_eq!(head(&third).await, before, "a clean detach wrote no head version");
     }
 
     /// A holder of the cache (a handoff clone, a snapshot, a bless) outlives the teardown's wait: the detach is owed, not reported, and the retry
@@ -10423,8 +10368,10 @@ mod tests {
         assert!(done.is_ok(), "the handoff ended: the retry flushes and is reported: {done:?}");
     }
 
-    /// A clean drain pass, then the FINAL manifest sync fails: the detach is not reported, the export is still in the map, and the retry
-    /// resumes it and is reported (P.volume.a-glidefs-detach-flushes-the-device-to-the-store; Verus: `detach_kernel::leaves_the_map`).
+    /// A detach drains once and its final sync commits nothing (T7.2: the manifest is the one the drain's commit stored), so a dirty detach is ONE head
+    /// PUT. When that PUT fails the detach is not reported, the export is still in the map, and the retry resumes it and is reported
+    /// (P.volume.a-glidefs-detach-flushes-the-device-to-the-store; Verus: `detach_kernel::leaves_the_map`). The final-sync failure this test used to inject
+    /// is not reachable from a drained export any more: there is no PUT left to fail.
     #[tokio::test(start_paused = true)]
     async fn test_a_failed_final_sync_keeps_the_export_for_the_retry() {
         let temp_dir = TempDir::new().unwrap();
@@ -10448,32 +10395,30 @@ mod tests {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         };
         let router = ExportRouter::new(cfg).await.unwrap();
-        // Probe: how many manifest PUTs one clean detach of one written block makes (the last is the final sync).
+        // Probe: how many manifest PUTs one detach of one written block makes: the drain's commit, and nothing after it.
         router.create_export(test_export_config("probe"), false, None, None).await.unwrap();
         router.get_handler("probe").await.unwrap().write(0, &[0x11; 128 * 1024], false).await.unwrap();
         let before = store.manifest_puts.load(Ordering::SeqCst);
         router.detach_export("probe").await.unwrap();
         let per_detach = store.manifest_puts.load(Ordering::SeqCst) - before;
-        assert!(per_detach >= 2, "a detach drains and then syncs: {per_detach} manifest PUTs");
+        assert_eq!(per_detach, 1, "a detach drains once; its final sync and the teardown's pass commit nothing (T7.2): {per_detach} manifest PUTs");
 
         router.create_export(test_export_config("durable"), false, None, None).await.unwrap();
         router.get_handler("durable").await.unwrap().write(0, &[0xCD; 128 * 1024], false).await.unwrap();
-        // A detach's manifest PUTs: the drain's, the gate's final sync, then the teardown's own pass and sync (two). Everything passes except the
-        // gate's final sync, the third from the end, and what follows it.
-        assert!(per_detach >= 4, "{per_detach} manifest PUTs per detach");
+        // The drain's commit and everything after it fails.
         let start = store.manifest_puts.load(Ordering::SeqCst);
-        store.fail_from.store(start + per_detach - 2, Ordering::SeqCst);
+        store.fail_from.store(start + 1, Ordering::SeqCst);
         let first = router.detach_export("durable").await;
-        assert!(first.is_err(), "the final manifest sync failed, so the detach must not be reported: {first:?}");
+        assert!(first.is_err(), "the manifest commit failed, so the detach must not be reported: {first:?}");
         assert!(router.get_export_info("durable").await.is_some(), "the export stays in the map so the retry finds it");
 
         store.fail_from.store(usize::MAX, Ordering::SeqCst);
         let again = router.detach_export("durable").await;
-        assert!(again.is_ok(), "the retry resumes the owed sync and is reported: {again:?}");
+        assert!(again.is_ok(), "the retry resumes the owed flush and is reported: {again:?}");
         assert!(router.get_export_info("durable").await.is_none());
     }
 
@@ -10789,7 +10734,7 @@ mod tests {
         assert_eq!(restarted.owed_fork_children(), 0, "the owed list died with the process");
         assert!(store.keys().await.contains(&child_head_key()), "the child's head still pins its packs");
 
-        let cs = ContentStore::new(store.clone(), "test/exports/src");
+        let cs = ContentStore::new_for_test(store.clone(), "test/exports/src");
         let now = chrono::Utc::now();
         let young = crate::cli::gc::reap_stale_creating_heads_at(&cs, now).await;
         assert_eq!(young, (0, 0), "a Creating head inside the margin may be a create still running");
@@ -10825,8 +10770,8 @@ mod tests {
 
         // Another writer's volume under the child's name (a different definition), held at a token above the fork's.
         let foreign = crate::block::volume_manifest::VolumeManifest::new(4 << 20, 131072).serialize().unwrap();
-        let cs = ContentStore::new(store.clone(), "test/exports/src");
-        let made = cs.heads().unwrap().create("child", crate::block::fence::compose_token(7, 1), crate::head::HeadLife::Live, bytes::Bytes::from_static(br#"{"foreign":true}"#), foreign.clone().into()).await.unwrap();
+        let cs = ContentStore::new_for_test(store.clone(), "test/exports/src");
+        let made = cs.heads().unwrap().create_unheld("child", crate::block::fence::compose_token(7, 1), crate::head::HeadLife::Live, bytes::Bytes::from_static(br#"{"foreign":true}"#), foreign.clone().into()).await.unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));
         let theirs = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
 
@@ -10879,7 +10824,7 @@ mod tests {
 
         // A stale token is refused: the manifest is fenced at a newer one.
         let fenced = {
-            let cs = ContentStore::new(store.clone(), "test/exports/orphan");
+            let cs = ContentStore::new_for_test(store.clone(), "test/exports/orphan");
             cs.heads().unwrap().attach("orphan", crate::block::fence::compose_token(9, 9)).await.unwrap();
             router.purge_export("orphan", 1, 1).await
         };
@@ -10903,7 +10848,7 @@ mod tests {
         assert_eq!(bless_uuid("sha256:abc"), bless_uuid("sha256:abc"), "the same image, the same uuid");
         assert_ne!(bless_uuid("sha256:abc"), bless_uuid("sha256:def"));
         let fail = Arc::new(DeleteFailing::new("bless-oci-"));
-        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
         let data = VolumeManifest::new(1 << 20, 4096).serialize().unwrap();
         async fn run(cs: &ContentStore, data: &[u8]) -> Result<(), String> {
             cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.ok();

@@ -333,6 +333,24 @@ where
     s3_conditional_delete_on(url, options, connect_timeout, request_timeout, SharedHttp::default())
 }
 
+/// [`s3_conditional_delete`] for a caller that cannot run without one (the collector, every CLI that builds a `ContentStore`): a store with none is
+/// refused here, where the caller is built, not at the first delete.
+pub fn required_cond_delete<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+) -> Result<Arc<dyn crate::metastore::CondDelete>, object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    let d = s3_conditional_delete(url, options, connect_timeout, request_timeout)?
+        .ok_or_else(|| object_store::Error::Generic { store: "S3", source: "this store has no conditional DELETE: GlideFS needs S3's `If-Match` DELETE".into() })?;
+    Ok(Arc::new(d))
+}
+
 /// [`s3_conditional_delete`] sending over the HTTP client `http` holds (see [`SharedHttp`]).
 pub fn s3_conditional_delete_on<I, K, V>(
     url: &Url,
@@ -874,19 +892,24 @@ pub(crate) mod slack_tests {
         assert!(lock[at..].lines().nth(1).unwrap().contains("version = \"0.12.5\""), "object_store moved: re-read its signing (see this test's doc)");
     }
 
-    /// A write is signed after the gate: `snapshot_owned` checks `may_write` before each store write (the marker, the manifest and each manifest
-    /// retry), and the signing happens inside the store call that follows (`a_removed_closed_marker_has_no_late_cut_to_stop`: `write_at <=
-    /// signed_at`). Moving a write above its gate turns this red.
+    /// A write is signed after the gate: `snapshot_owned` feeds `may_write` (`cut_may_write`) to `cut_plan::step` before every step, and the plan emits
+    /// a marker or snapshot write only while the request may write (`cut_plan::thm_an_expired_cut_writes_nothing`); the signing happens inside the
+    /// store call that follows (`a_removed_closed_marker_has_no_late_cut_to_stop`: `write_at <= signed_at`). A store write outside the plan's `Next`
+    /// arms, or a step that does not take `may_write`, turns this red.
     #[test]
     fn every_owned_write_is_gated_before_it_is_signed() {
         let flush = include_str!("block/write_cache/flush.rs");
         let start = flush.find("pub async fn snapshot_owned").expect("snapshot_owned");
         let body = &flush[start..];
         let body = &body[..body.find("pub(crate) async fn owned_cut_answer").expect("end")];
-        for write in ["put_cut_marker(", "put_cut_manifest("] {
+        let gate = body.find("snapshot_owner::cut_may_write(").expect("no cut_may_write gate");
+        let step = body.find("step(cut, obs, may_write)").expect("the plan is not stepped with the gate");
+        assert!(gate < step, "the gate is read before the plan is stepped");
+        for (write, arm) in [("put_cut_marker(", "Next::PutMarker {"), ("put_cut_manifest(", "Next::PutSnapshot {")] {
             let w = body.find(write).unwrap_or_else(|| panic!("no {write}"));
-            let gate = body[..w].rfind("may_write(started)").unwrap_or_else(|| panic!("no gate before {write}"));
-            assert!(body[gate..w].lines().count() < 12, "the gate must sit right before {write}");
+            let at = body[..w].rfind("Next::").unwrap_or_else(|| panic!("no plan arm before {write}"));
+            assert!(body[at..].starts_with(arm), "{write} must sit in the plan's {arm} arm");
+            assert!(body[at..w].lines().count() < 12, "the write must be the arm's own step: {write}");
         }
     }
 
@@ -1231,6 +1254,16 @@ pub(crate) mod slack_tests {
 
     /// Against real S3 (`BEYOND_S3_TEST_BUCKET`, ambient AWS credentials; a live test outside the gate, run with `-- --ignored`): a delete at a
     /// stale ETag is refused and leaves the object, and at the current one removes it.
+    /// A store with no conditional DELETE is refused where its caller is built (the daemon, the collector, every CLI), not at its first delete.
+    #[test]
+    fn a_store_with_no_conditional_delete_is_refused_at_construction() {
+        for u in ["memory:///", "file:///tmp/glidefs-no-such-store"] {
+            let url: Url = u.parse().unwrap();
+            let err = required_cond_delete(&url, std::iter::empty::<(String, String)>(), None, None).err().expect("a store with no conditional DELETE is refused");
+            assert!(err.to_string().contains("no conditional DELETE"), "{u}: {err}");
+        }
+    }
+
     #[tokio::test]
     #[ignore = "live: needs a real S3 bucket (BEYOND_S3_TEST_BUCKET)"]
     async fn if_match_delete_against_real_s3() {

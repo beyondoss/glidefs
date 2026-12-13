@@ -403,7 +403,7 @@ impl V2Harness {
             block_size,
         };
         let content_store =
-            crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+            crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
@@ -415,7 +415,7 @@ impl V2Harness {
         // The volume's head, created blank and held at token 0 (a writer that has attached with no token): V_own and V_a.
         let heads = content_store.heads().unwrap();
         let blank = volume_manifest.read().serialize().unwrap();
-        match heads.create("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+        match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
             crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
             _ => panic!("the harness volume already has a head"),
         }
@@ -631,7 +631,7 @@ async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     head.tok = crate::block::fence::compose_token(4, 0);
     head.ver += 1;
     head.manifest = glidefs_kernels::head_kernel::Manifest::Inline(crate::head::content_id(&theirs_bytes));
-    let body = crate::head::Body { def: r.body.def.clone(), manifest: theirs_bytes.clone() };
+    let body = crate::head::Body { def: r.body.def.clone(), manifest: theirs_bytes.clone(), ..Default::default() };
     let key = crate::head::key_of("test");
     let ms = crate::metastore::objects::ObjectMetaStore::new(
         Arc::clone(h.content_store.object_store()),
@@ -777,13 +777,11 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     h.cache.write(12288, &[0xD4; 4096]).expect("the owner is not fenced: writes are still acked");
 }
 
-/// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no
-/// atomic-flush manifest sync) used to PUT the manifest through the bare
-/// `flush_to_s3` path and surface a raw ETag `PreconditionFailed` -- an
-/// evacuated source's release-time drain looked like a storage fault. It must
-/// classify as `Fenced` exactly like the dirty path, and must not write.
+/// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no manifest change) commits nothing (T7.2, `head_kernel::commit_needed`):
+/// it owes nothing, so it cannot learn that it was fenced, and it must not write. A DIRTY writer still hears `Fenced` (the second half). Before T7.2
+/// the idle drain PUT the manifest unconditionally and surfaced a raw ETag `PreconditionFailed`, then `Fenced`.
 #[tokio::test]
-async fn test_idle_drain_of_superseded_writer_is_fenced() {
+async fn test_idle_drain_of_superseded_writer_is_ok_and_writes_nothing() {
     let h = V2Harness::new().await;
     h.attach(5, 0).await;
     h.cache.write(0, b"first").unwrap();
@@ -793,17 +791,19 @@ async fn test_idle_drain_of_superseded_writer_is_fenced() {
     // A newer generation seizes the head.
     let _b = h.rival(6, 0).await;
 
-    // No new writes: nothing dirty, nothing to upload.
-    match h.try_flush().await {
-        Err(CacheError::Fenced { held, superseded_by }) => {
-            assert_eq!((held, superseded_by), (5, 6));
-        }
-        other => panic!("expected Fenced from an idle drain, got {other:?}"),
-    }
-    // Repeatable, and the new owner's manifest is byte-identical.
-    assert!(matches!(h.try_flush().await, Err(CacheError::Fenced { .. })));
+    // No new writes: nothing dirty, nothing to upload, nothing to commit.
+    h.try_flush().await.expect("an idle drain owes nothing and is not refused");
+    h.try_flush().await.expect("repeatable");
     let after = h.stored_head().await;
     assert_eq!(after.body, before.body, "superseded writer must not write");
+
+    // A write makes it owe blocks, and then the fence is heard, as it always was.
+    h.cache.write(4096, b"second").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::Fenced { held, superseded_by }) => assert_eq!((held, superseded_by), (5, 6)),
+        other => panic!("expected Fenced from a dirty drain, got {other:?}"),
+    }
+    assert_eq!(h.stored_head().await.body, before.body, "superseded writer must not write");
 }
 
 #[tokio::test]
@@ -1388,7 +1388,7 @@ async fn test_concurrent_flush_and_writes() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-conc",
     ));
@@ -1552,7 +1552,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-converge",
     ));
@@ -1807,7 +1807,7 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-crc32-conc",
     ));
@@ -1972,7 +1972,7 @@ impl BottomlessHarness {
             };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
-            crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+            crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
@@ -2554,7 +2554,7 @@ async fn test_bottomless_clean_cache_warming() {
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store =
-        crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -2764,7 +2764,7 @@ async fn test_bottomless_flush_failure_recovery() {
     let config = bottomless_config(dir.path());
     let failing_store: Arc<dyn object_store::ObjectStore> = Arc::new(AlwaysFailStore);
     let content_store =
-        crate::block::content_store::ContentStore::new(failing_store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(failing_store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -3628,7 +3628,7 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
     });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
     let content_store =
-        crate::block::content_store::ContentStore::new(store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -3755,14 +3755,14 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     let config = bottomless_config(dir.path());
     let toggle = Arc::new(ManifestToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     let heads = content_store.heads().unwrap();
     let blank = volume_manifest.read().serialize().unwrap();
-    match heads.create("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+    match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
         crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
         _ => panic!("fresh volume"),
     }
@@ -3867,7 +3867,7 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     let config = bottomless_config(dir.path());
     let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
@@ -4365,7 +4365,7 @@ impl CrashDir {
         let dir = TempDir::new().unwrap();
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         Self {
-            content_store: crate::block::content_store::ContentStore::new(object_store, "test-bucket"),
+            content_store: crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket"),
             pack_index_cache: Arc::new(PackIndexCache::open(dir.path()).await.unwrap()),
             volume_manifest: Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
                 1024 * 1024,
@@ -5210,7 +5210,7 @@ fn the_counter_kernel_names_the_block_phases() {
 async fn lifecycle_cache(dir: &Path, n: u8) -> (WriteCache<Active>, V2Parts) {
     let config = bottomless_config(dir);
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
@@ -5315,7 +5315,7 @@ async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() 
     let config = bottomless_config(dir.path());
     let failing = Arc::new(FailingStore { inner: InMemory::new(), fail: std::sync::atomic::AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = failing.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();

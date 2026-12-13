@@ -131,7 +131,7 @@ fn epoch_key() -> String {
 }
 
 async fn pass(store: &Arc<HopStore>) -> (ContentStore, super::GcTestReport) {
-    let cs = ContentStore::new(Arc::clone(store) as Arc<dyn ObjectStore>, BASE);
+    let cs = ContentStore::new_for_test(Arc::clone(store) as Arc<dyn ObjectStore>, BASE);
     let mut state = new_gc_state_for_test();
     let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
     (cs, report)
@@ -147,7 +147,7 @@ async fn names_p(store: &HopStore, key: &str) -> bool {
 #[tokio::test]
 async fn a_fork_chain_never_loses_a_named_pack() {
     let store = Arc::new(HopStore::new());
-    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    let cs0 = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
     let hop = |child: &str, source: &str| {
@@ -169,7 +169,7 @@ async fn a_fork_chain_never_loses_a_named_pack() {
 #[tokio::test]
 async fn a_manifest_overwritten_after_it_was_read_is_read_again() {
     let store = Arc::new(HopStore::new());
-    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    let cs0 = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("A", manifest(&[]), None).await.unwrap();
     cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
@@ -187,7 +187,7 @@ async fn a_manifest_overwritten_after_it_was_read_is_read_again() {
 #[tokio::test]
 async fn a_cut_that_lands_during_the_second_scan_keeps_the_pack_the_cut_names() {
     let store = Arc::new(HopStore::new());
-    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    let cs0 = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
     store.before_first_get(&head_key("V"), vec![Hop::Put(head_key("C1"), manifest(&[P])), Hop::Put(head_key("V"), manifest(&[]))]);
@@ -210,7 +210,7 @@ async fn a_cut_that_lands_during_the_second_scan_keeps_the_pack_the_cut_names() 
 #[tokio::test]
 async fn a_pass_no_copy_touched_reclaims_an_unnamed_pack() {
     let store = Arc::new(HopStore::new());
-    let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs.put_manifest("V", manifest(&[]), None).await.unwrap();
     let (cs, report) = pass(&store).await;
@@ -224,7 +224,7 @@ async fn a_pass_no_copy_touched_reclaims_an_unnamed_pack() {
 #[tokio::test]
 async fn a_pass_under_forks_that_keep_landing_is_verified_and_reclaims() {
     let store = Arc::new(HopStore::new());
-    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    let cs0 = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("V", manifest(&[]), None).await.unwrap();
     // Batch b has 32 >> b children `f{b}_{i}`; the first read of f{b}_0 lands batch b+1.
@@ -252,7 +252,7 @@ async fn a_pass_under_forks_that_keep_landing_is_verified_and_reclaims() {
 #[tokio::test]
 async fn a_pass_that_forks_outrun_gives_up_and_keeps_every_pack() {
     let store = Arc::new(HopStore::new());
-    let cs0 = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
+    let cs0 = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("V", manifest(&[]), None).await.unwrap();
     let rounds = glidefs_kernels::gc_hop::MAX_RELIST_ROUNDS as usize + 2;

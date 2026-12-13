@@ -185,8 +185,11 @@ async fn async_main() -> Result<()> {
             state_file,
             abandon_bless,
             pool_drained,
+            collector_id,
+            metrics_file,
+            quarantine,
         } => {
-            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless, pool_drained)
+            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless, pool_drained, collector_id, quarantine, metrics_file)
                 .await?;
         }
     }

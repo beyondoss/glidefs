@@ -51,7 +51,7 @@ fn pass(gc: &mut Gc, st: &mut Store) -> Next {
                 st.m.insert(key.clone(), Obj::Plain);
                 Obs::Put { key: key.clone(), end: PutEnd::Applied }
             }
-            Next::List { prefix, .. } => Obs::Page { prefix: prefix.clone(), keys: st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone() }).collect(), next: None },
+            Next::List { prefix, .. } => Obs::Page { prefix: prefix.clone(), keys: st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0 }).collect(), next: None },
             Next::Get { key } | Next::Head { key } => {
                 let is_rec = key.starts_with(&[P, b"/gc.pass/"].concat());
                 if !st.m.contains_key(key) && key.starts_with(&[P, b"/m/"].concat()) {
@@ -89,7 +89,7 @@ fn store(spill_key: Option<Vec<u8>>) -> Store {
 }
 
 fn fresh() -> Gc {
-    Gc::new(P, D, b"coll1", 1)
+    Gc::new_one_pass(P, D, b"coll1", 1)
 }
 
 /// A head's spill is a root and so are the packs it names; a pack nothing names goes.
@@ -181,7 +181,7 @@ fn an_s3_pass_refuses_a_spill() {
         let obs = match &n {
             Next::Head { key } => Obs::NotFound { key: key.clone() },
             Next::PutCreate { key } => Obs::Put { key: key.clone(), end: PutEnd::Applied },
-            Next::List { prefix, .. } if prefix.starts_with(&[P, b"/h/"].concat()) => Obs::Page { prefix: prefix.clone(), keys: vec![Listed { key: h.clone() }], next: None },
+            Next::List { prefix, .. } if prefix.starts_with(&[P, b"/h/"].concat()) => Obs::Page { prefix: prefix.clone(), keys: vec![Listed { key: h.clone(), size: 0 }], next: None },
             Next::List { prefix, .. } => Obs::Page { prefix: prefix.clone(), keys: vec![], next: None },
             Next::Get { key } if *key == h => Obs::Got { key: key.clone(), dec: Dec::Head { rec: HeadRec { inc: 1, tok: 1, published: 1 }, names: vec![], spill: Some(spill(1)) } },
             Next::Get { key } => Obs::NotFound { key: key.clone() },

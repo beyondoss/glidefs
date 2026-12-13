@@ -7,8 +7,12 @@ description = "Stateright models of GlideFS's storage protocols. Every decision 
 publish = false
 
 [dependencies]
-glidefs-kernels = { path = "../kernels" }
+glidefs-kernels = { path = "../kernels", features = ["gc_one_pass"] }
 stateright = "0.31.0"
+
+[features]
+# A mutant of a kernel the models drive, turned on for a model's red run (scripts/gates/mutants.tsv `models:` legs).
+mut_bless_put_plain = ["glidefs-kernels/mut_bless_put_plain"]
 
 [lints]
 workspace = true

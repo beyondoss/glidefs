@@ -145,7 +145,7 @@ async fn test_trim_fork_semantics() {
             block_size: BLOCK_SIZE,
         };
         let cache = WriteCache::open_fresh_active(config).unwrap();
-        let cs = ContentStore::new(Arc::clone(&s3), "test");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let vm = Arc::new(parking_lot::RwLock::new(parent_manifest));
         let cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let metrics = Arc::new(ExportMetrics::new());

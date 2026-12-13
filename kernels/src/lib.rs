@@ -3,13 +3,16 @@
 //! in each module's `verus!` block and `scripts/verify-kernels.sh` checks them.
 
 pub mod attach_kernel;
+pub mod base_entry;
 pub mod attempts;
 pub mod backfill_kernel;
 pub mod block_counters;
 pub mod claim_kernel;
 pub mod compaction_kernel;
 pub mod completion_kernel;
+pub mod cache_kernel;
 pub mod cut_hold;
+pub mod cut_plan;
 pub mod cut_publish;
 pub mod detach_handoff;
 pub mod device_map_kernel;

@@ -15,8 +15,10 @@ use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store, PURGING};
+use glidefs_kernels::cut_plan as cp;
 use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via};
 use glidefs_kernels::gc_liveness::creating_head_reapable;
+use glidefs_kernels::ddb_meta::{Form, HeadNow, Spill as SpillVerdict, after_404, manifest_form};
 use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
 
@@ -51,6 +53,8 @@ pub fn real(k: &Key) -> Vec<u8> {
         Snapshot => a(Fam::Snap, k.a, &vol_of(k.a), u128::from(k.a), 0, u64::from(k.b), 0, b""),
         Tomb => a(Fam::Tomb, k.a, &vol_of(k.a), u128::from(k.a), 0, u64::from(k.b), 0, b""),
         IncTomb => a(Fam::IncTomb, k.a, &vol_of(k.a), u128::from(k.a), 0, 0, 0, b""),
+        // An `m/`: volume `a`'s incarnation `a`, token 1, slot `b`.
+        Spill => a(Fam::Spill, k.a, &vol_of(k.a), u128::from(k.a), 1, u64::from(k.b), 0, b""),
         Rec => a(Fam::GcPass, 0, b"", u128::from(k.b), 0, u64::from(k.c), 0, COLLECTOR),
         // `P/store.pair`.
         Def => a(Fam::StorePair, 0, b"", 0, 0, 0, 0, b""),
@@ -67,6 +71,7 @@ pub fn model(text: &[u8]) -> Option<Key> {
         Fam::Pack => Key::pack(u8::try_from(r.seq).ok()?.checked_sub(1)?),
         Fam::Snap => Key::snapshot_at(vol(&r)?, u8::try_from(r.seq).ok()?),
         Fam::Tomb => Key::tomb_at(vol(&r)?, u8::try_from(r.seq).ok()?),
+        Fam::Spill => Key::spill(vol(&r)?, u8::try_from(r.seq).ok()?),
         Fam::IncTomb => Key::inc_tomb(vol(&r)?),
         Fam::GcPass => Key::rec(1, u8::try_from(r.inc).ok()?, u8::try_from(r.seq).ok()?),
         Fam::StorePair => Key::def(0),
@@ -80,7 +85,7 @@ fn prefix_of(text: &[u8]) -> Prefix {
     let rest = text.strip_prefix(p.as_slice()).expect("a prefix under the pool");
     match rest {
         b"p/" => Prefix::class(crate::store::Class::Pack),
-        b"m/" => Prefix::class(crate::store::Class::Chunk),
+        b"m/" => Prefix::class(crate::store::Class::Spill),
         b"h/" => Prefix::class(crate::store::Class::Head),
         b"s/" => Prefix::snaps(),
         b"manifests/" => Prefix::class(crate::store::Class::Manifest),
@@ -110,29 +115,38 @@ pub struct Collector {
     pub verdict: Option<String>,
     pub deleted: Vec<Vec<u8>>,
     pool_drained: bool,
+    /// A DynamoDB pool: heads may name an `m/`, and the pass starts with the pairing check.
+    ddb: bool,
     /// Test-only: a second pass of the same process (restart keeps the record of the first).
     quarantine: Vec<Vec<u8>>,
 }
 
 impl Collector {
     pub fn new(boot: u8) -> Role {
-        Role::Collector(Collector::fresh(u128::from(boot), vec![], false))
+        Role::Collector(Collector::fresh(u128::from(boot), vec![], false, false))
     }
 
     pub fn with(boot: u8, quarantine: Vec<Key>, pool_drained: bool) -> Role {
-        Role::Collector(Collector::fresh(u128::from(boot), quarantine.iter().map(real).collect(), pool_drained))
+        Role::Collector(Collector::fresh(u128::from(boot), quarantine.iter().map(real).collect(), pool_drained, false))
     }
 
-    fn fresh(boot: u128, quarantine: Vec<Vec<u8>>, pool_drained: bool) -> Collector {
-        let mut gc = gp::Gc::new(P, D, COLLECTOR, boot);
-        let next = gc.step(Obs::Start { quarantine: quarantine.clone(), pool_drained, buckets: 4 });
-        Collector { gc, boot, next: Some(next), tok: None, del: None, verdict: None, deleted: vec![], pool_drained, quarantine }
+    /// The collector of a DynamoDB pool: a head may name an `m/`, which the pass reads in the same step as the head (s9.2, s9.6).
+    pub fn ddb(boot: u8) -> Role {
+        Role::Collector(Collector::fresh(u128::from(boot), vec![], false, true))
+    }
+
+    fn fresh(boot: u128, quarantine: Vec<Vec<u8>>, pool_drained: bool, ddb: bool) -> Collector {
+        let mut gc = gp::Gc::new_one_pass(P, D, COLLECTOR, boot);
+        let start = if ddb { Obs::StartDdb { quarantine: quarantine.clone(), pool_drained, buckets: 4 } } else { Obs::Start { quarantine: quarantine.clone(), pool_drained, buckets: 4 } };
+        let next = gc.step(start);
+        Collector { gc, boot, next: Some(next), tok: None, del: None, verdict: None, deleted: vec![], pool_drained, ddb, quarantine }
     }
 
     fn finish(&self, n: &Next) -> Option<String> {
         match n {
-            Next::Done { report } => Some(format!("done {report:?}")),
-            Next::NoVerdict { reason } => Some(format!("no verdict {reason:?}")),
+            // The run's pending-unnamed gauge is reported only for a pass that had a verdict (`gc_pass::gauge`, s4.6).
+            Next::Done { report } => Some(format!("done gauge={} {report:?}", gp::gauge(1, 0, 0, 0, 0).is_some())),
+            Next::NoVerdict { reason } => Some(format!("no verdict gauge={} {reason:?}", gp::gauge(0, 1, 0, 0, 0).is_some())),
             _ => None,
         }
     }
@@ -170,7 +184,12 @@ impl Collector {
                 c.del = Some((keys.clone(), 0, vec![]));
                 vec![Move::local(Site::V51Delete, format!("delete {} keys", keys.len()), c)]
             }
-            Next::PairCheck => unreachable!("the model runs an S3 pool"),
+            // The table is the paired one (a restore under the same name is the unpaired scenario, not modelled here).
+            Next::PairCheck => vec![Move::local(Site::V51PairCheck, "pairing check: paired".to_string(), {
+                let mut c = self.clone();
+                c.next = Some(c.gc.step(Obs::PairVerdict { v: glidefs_kernels::ddb_meta::PairVerdict::Paired }));
+                c
+            })],
             Next::Done { .. } | Next::NoVerdict { .. } => vec![],
         }
     }
@@ -180,6 +199,13 @@ impl Collector {
             Body::Head { packs, inc, tok, published, .. } => {
                 Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs), spill: None }
             }
+            // A spilled head names nothing itself: the `m/` it names is the next read (its GET answers `Dec::Spill`).
+            Body::SpillHead { inc, tok, published, spill, .. } => Dec::Head {
+                rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) },
+                names: vec![],
+                spill: Some(real(&Key::spill(key.a, *spill))),
+            },
+            Body::Spill { packs } => Dec::Spill { names: names_of(*packs) },
             Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs) },
             Body::Rec => Dec::Record,
             Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs) },
@@ -205,7 +231,7 @@ impl Collector {
                 let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("a LIST page answers a LIST") };
                 let mut c = self.feed(Obs::Page {
                     prefix: prefix.clone(),
-                    keys: keys.iter().map(|k| Listed { key: real(k) }).collect(),
+                    keys: keys.iter().map(|k| Listed { key: real(k), size: 0 }).collect(),
                     next: next.as_ref().map(|_| vec![1u8]),
                 });
                 c.tok = next.clone();
@@ -243,7 +269,7 @@ impl Collector {
     }
 
     fn restart(&self) -> Collector {
-        Collector::fresh(self.boot + 1, self.quarantine.clone(), self.pool_drained)
+        Collector::fresh(self.boot + 1, self.quarantine.clone(), self.pool_drained, self.ddb)
     }
 }
 
@@ -401,6 +427,8 @@ pub struct Cutter {
     pc: Cpc,
     /// What the cut commit published: `(inc, published, packs)`.
     commit: Option<(u8, u8, PackSet)>,
+    /// `cut_plan`'s state: it decides the order of the cut's writes (the W-cut, then the snapshot PUT) and names the slot; the model issues what it asks for.
+    plan: cp::Cut,
     /// The local WAL counter of the node that cuts (`wal_cutpoint`): it orders this node's writes and names nothing in the store. A relocated
     /// volume's counter restarts, so a cut on the new holder's node may read below every earlier slot.
     wal: u8,
@@ -409,19 +437,18 @@ pub struct Cutter {
 
 impl Cutter {
     pub fn new(vol: u8) -> Role {
-        Role::Cutter(Cutter { after: None, vol, pc: Cpc::Get, commit: None, wal: 1, ok: false })
+        Role::Cutter(Cutter::fresh(vol))
     }
     /// A cut whose node's WAL counter reads `wal`.
     pub fn on_wal(vol: u8, wal: u8) -> Role {
         Role::Cutter(Cutter { wal, ..Cutter::fresh(vol) })
     }
     fn fresh(vol: u8) -> Cutter {
-        Cutter { after: None, vol, pc: Cpc::Get, commit: None, wal: 1, ok: false }
+        Cutter { after: None, vol, pc: Cpc::Get, commit: None, plan: cp::start(cp::Req { owned: false }).0, wal: 1, ok: false }
     }
-    /// The snapshot's seq: production's `cut_slot` over the W-cut's published and the WAL counter.
+    /// The snapshot's seq: the slot `cut_plan` took from the W-cut's published (`head_kernel::cut_slot`) and the WAL counter.
     fn seq(&self) -> u8 {
-        let (_, published, _) = self.commit.expect("a cut commit");
-        u8::try_from(glidefs_kernels::head_kernel::cut_slot(u64::from(published), u64::from(self.wal))).expect("a model seq")
+        u8::try_from(self.plan.slot).expect("a model seq")
     }
     fn at(&self, pc: Cpc) -> Cutter {
         Cutter { pc, ..self.clone() }
@@ -447,8 +474,9 @@ impl Cutter {
     }
     fn on_reply(&self, reply: &Reply) -> Reacted<Cutter> {
         // The W-cut landed: the cut now owns its slot, and so its seq.
-        let note = matches!((&self.pc, reply), (Cpc::Cut { .. }, Reply::PutOk { .. })).then(|| Note::Cut { vol: self.vol, seq: self.seq() });
-        Reacted { to: self.step(reply), note }
+        let to = self.step(reply);
+        let note = matches!((&self.pc, reply), (Cpc::Cut { .. }, Reply::PutOk { .. })).then(|| Note::Cut { vol: self.vol, seq: to.seq() });
+        Reacted { to, note }
     }
     fn step(&self, reply: &Reply) -> Cutter {
         match (&self.pc, reply) {
@@ -456,15 +484,39 @@ impl Cutter {
                 if *tok == PURGING || *creating {
                     return self.at(Cpc::Done);
                 }
-                // W-cut: an empty commit when nothing is dirty, so every cut has its own `published` (s7.1).
+                // The flush ends clean (the model's writer commits every block it drops), so `cut_plan` asks for the W-cut: an empty commit when
+                // nothing is dirty, so every cut has its own `published` (s7.1).
+                let (plan, first) = cp::step(self.plan, cp::Obs::Flushed { wal: u64::from(self.wal) }, true);
+                assert_eq!(first, cp::Next::Commit, "a cut commits before it puts any object");
                 let body = Body::Head { packs: *packs, inc: *inc, tok: *tok, published: published + 1, creating: false };
-                Cutter { commit: Some((*inc, published + 1, *packs)), pc: Cpc::Cut { etag: *etag, body }, ..self.clone() }
+                Cutter { plan, commit: Some((*inc, published + 1, *packs)), pc: Cpc::Cut { etag: *etag, body }, ..self.clone() }
             }
             (Cpc::Get, _) => self.at(Cpc::Done),
-            (Cpc::Cut { .. }, Reply::PutOk { .. }) => self.at(Cpc::Put),
-            (Cpc::Cut { .. }, _) => self.at(Cpc::Done),
-            (Cpc::Put, Reply::PutOk { .. }) => self.at(Cpc::Recheck),
-            (Cpc::Put, _) => self.at(Cpc::Done),
+            (Cpc::Cut { .. }, Reply::PutOk { .. }) => {
+                // The head applied the commit: `published` is its slot and the commit set `cut_hw` to it (`head_kernel::thm_every_cut_has_its_own_commit`).
+                let (_, published, _) = self.commit.expect("a cut commit");
+                let (plan, next) = cp::step(self.plan, cp::Obs::Committed { published: u64::from(published), cut_hw: u64::from(published) }, true);
+                match next {
+                    cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
+                }
+            }
+            (Cpc::Cut { .. }, _) => Cutter { plan: cp::step(self.plan, cp::Obs::Err, true).0, ..self.at(Cpc::Done) },
+            (Cpc::Put, Reply::PutOk { .. }) => {
+                let (plan, next) = cp::step(self.plan, cp::Obs::Put, true);
+                match next {
+                    cp::Next::Done { persisted: true, .. } => Cutter { plan, ..self.at(Cpc::Recheck) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
+                }
+            }
+            (Cpc::Put, _) => {
+                // A refused create-only PUT: `cut_plan` sends it again until its bound, then reports the snapshot not persisted.
+                let (plan, next) = cp::step(self.plan, cp::Obs::Err, true);
+                match next {
+                    cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
+                }
+            }
             (Cpc::Recheck, r) => {
                 let (inc0, published0, packs0) = self.commit.expect("a cut commit");
                 let head = match r {
@@ -710,6 +762,152 @@ impl Reaper {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Spiller: a DynamoDB commit whose manifest is over 8 KB, and SpillReader: the wake that reads it (DESIGN-v5.1 s2, s9.6)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Spc {
+    Get,
+    /// The `m/` is PUT (create-only) before the head that names it.
+    MPut { etag: u32, m: Body, head: Body },
+    Commit { etag: u32, head: Body },
+    Done,
+}
+
+/// A flush of volume `vol` on DynamoDB whose manifest (`len` bytes, naming `packs`) is committed: `manifest_form` decides inline or spill; a spill is PUT as
+/// `m/` first, then the head is written naming it (`HeadHandle::commit`). A commit that loses its CAS reads the head again and goes on (the `m/` it PUT
+/// is an orphan the collector deletes like a pack).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Spiller {
+    after: Option<usize>,
+    vol: u8,
+    packs: PackSet,
+    len: u64,
+    pc: Spc,
+}
+
+impl Spiller {
+    pub fn new(vol: u8, packs: PackSet, len: u64) -> Role {
+        Role::Spiller(Spiller { after: None, vol, packs, len, pc: Spc::Get })
+    }
+    fn moves(&self) -> Vec<Move<Spiller>> {
+        let s = self.clone();
+        match &self.pc {
+            Spc::Get => vec![Move::call(Site::V51WriterGet, Op::Get { key: Key::head(self.vol) }, s)],
+            Spc::MPut { m, head, .. } => {
+                let Body::SpillHead { spill, .. } = head else { unreachable!("an m/ PUT is for a spilled head") };
+                vec![Move::call(Site::V51SpillPut, Op::Put { key: Key::spill(self.vol, *spill), body: m.clone(), cond: Cond::Create }, s)]
+            }
+            Spc::Commit { etag, head } => vec![Move::call(Site::V51AdderCommit, Op::Put { key: Key::head(self.vol), body: head.clone(), cond: Cond::IfMatch(*etag) }, s)],
+            Spc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Spiller> {
+        let at = |pc| Spiller { pc, ..self.clone() };
+        match (&self.pc, reply) {
+            (Spc::Get, Reply::Got { etag, body: Body::Head { inc, tok, published, creating: false, .. } | Body::SpillHead { inc, tok, published, .. } }) => {
+                let published = published + 1;
+                match manifest_form(true, self.len) {
+                    Form::Inline => Reacted::from(at(Spc::Commit { etag: *etag, head: Body::Head { packs: self.packs, inc: *inc, tok: *tok, published, creating: false } })),
+                    Form::Spill => {
+                        let head = Body::SpillHead { packs: self.packs, inc: *inc, tok: *tok, published, spill: published };
+                        Reacted::from(at(Spc::MPut { etag: *etag, m: Body::Spill { packs: self.packs }, head }))
+                    }
+                }
+            }
+            (Spc::Get, _) => Reacted::from(at(Spc::Done)),
+            // Applied, or the same key already there (a redo): the head may now name it.
+            (Spc::MPut { etag, head, .. }, Reply::PutOk { .. } | Reply::Refused) => Reacted::from(at(Spc::Commit { etag: *etag, head: head.clone() })),
+            (Spc::MPut { .. }, _) => Reacted::from(at(Spc::Done)),
+            (Spc::Commit { head, .. }, Reply::PutOk { .. }) => {
+                let note = match head {
+                    Body::Head { .. } => Note::AckedInline { vol: self.vol, packs: self.packs, len: self.len },
+                    _ => Note::Acked { vol: self.vol, packs: self.packs },
+                };
+                Reacted { to: at(Spc::Done), note: Some(note) }
+            }
+            // The head moved: read it again.
+            (Spc::Commit { .. }, _) => Reacted::from(at(Spc::Get)),
+            (Spc::Done, _) => Reacted::from(self.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Rdc {
+    Head,
+    /// GET the `m/` the head named at slot `n`.
+    Spill(u8),
+    /// The `m/` answered 404: read the head again; `n` is the slot it named.
+    Reread(u8),
+    Done,
+}
+
+/// A wake on another node reads the head and, when it names an `m/`, the `m/` (`HeadRegister::read`, `Spills::resolve`). A 404 is `ddb_meta::after_404`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpillReader {
+    after: Option<usize>,
+    vol: u8,
+    tried: u32,
+    pc: Rdc,
+    /// How it ended: the manifest was read (`Some(true)`), or lost/unavailable/absent.
+    pub served: Option<bool>,
+    /// It answered LineageLost without the head it read afterwards naming the missing `m/` (P9).
+    pub lost_unnamed: bool,
+}
+
+impl SpillReader {
+    pub fn new(vol: u8) -> Role {
+        Role::SpillReader(SpillReader { after: None, vol, tried: 0, pc: Rdc::Head, served: None, lost_unnamed: false })
+    }
+    fn moves(&self) -> Vec<Move<SpillReader>> {
+        let s = self.clone();
+        match &self.pc {
+            Rdc::Head => vec![Move::call(Site::V51WriterGet, Op::Get { key: Key::head(self.vol) }, s)],
+            Rdc::Spill(n) => vec![Move::call(Site::V51SpillGet, Op::Get { key: Key::spill(self.vol, *n) }, s)],
+            Rdc::Reread(_) => vec![Move::call(Site::V51SpillReread, Op::Get { key: Key::head(self.vol) }, s)],
+            Rdc::Done => vec![],
+        }
+    }
+    fn done(&self, served: Option<bool>, lost_unnamed: bool) -> Reacted<SpillReader> {
+        Reacted::from(SpillReader { pc: Rdc::Done, served, lost_unnamed, ..self.clone() })
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<SpillReader> {
+        let at = |pc| SpillReader { pc, ..self.clone() };
+        match (&self.pc, reply) {
+            (Rdc::Head, Reply::Got { body: Body::SpillHead { spill, .. }, .. }) => Reacted::from(at(Rdc::Spill(*spill))),
+            (Rdc::Head, Reply::Got { .. }) => self.done(Some(true), false),
+            (Rdc::Head, _) => self.done(None, false),
+            (Rdc::Spill(_), Reply::Got { body: Body::Spill { .. }, .. }) => self.done(Some(true), false),
+            (Rdc::Spill(n), Reply::NotFound) => Reacted::from(at(Rdc::Reread(*n))),
+            (Rdc::Spill(_), _) => self.done(None, false),
+            (Rdc::Reread(n), reply) => {
+                let (now, next) = match reply {
+                    Reply::Got { body: Body::SpillHead { spill, .. }, .. } if spill == n => (HeadNow::NamesSame, None),
+                    Reply::Got { body: Body::SpillHead { spill, .. }, .. } => (HeadNow::NamesOther, Some(Rdc::Spill(*spill))),
+                    Reply::Got { .. } => (HeadNow::Inline, None),
+                    Reply::NotFound => (HeadNow::Absent, None),
+                    _ => (HeadNow::Err, None),
+                };
+                match after_404(now, self.tried) {
+                    SpillVerdict::Lost => self.done(None, now != HeadNow::NamesSame),
+                    SpillVerdict::Retry | SpillVerdict::Purged => self.done(None, false),
+                    SpillVerdict::Reread => match next {
+                        Some(pc) => Reacted::from(SpillReader { tried: self.tried + 1, pc, ..self.clone() }),
+                        // The head holds its manifest inline now: the read is served by it.
+                        None => SpillReader { tried: self.tried + 1, ..self.clone() }.done_served(),
+                    },
+                }
+            }
+            (Rdc::Done, _) => Reacted::from(self.clone()),
+        }
+    }
+    fn done_served(self) -> Reacted<SpillReader> {
+        self.done(Some(true), false)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // The actor type of the v5.1 world
 // ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -722,6 +920,8 @@ pub enum Role {
     Forker(Forker),
     Purger(Purger),
     Reaper(Reaper),
+    Spiller(Spiller),
+    SpillReader(SpillReader),
 }
 
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
@@ -753,6 +953,8 @@ impl Role {
             Role::Forker(a) => a.after = Some(slot),
             Role::Purger(a) => a.after = Some(slot),
             Role::Reaper(a) => a.after = Some(slot),
+            Role::Spiller(a) => a.after = Some(slot),
+            Role::SpillReader(a) => a.after = Some(slot),
             Role::Collector(_) => {}
         }
         self
@@ -769,6 +971,8 @@ impl Actor for Role {
             Role::Forker(a) => lift(a.moves(), Role::Forker),
             Role::Purger(a) => lift(a.moves(), Role::Purger),
             Role::Reaper(a) => lift(a.moves(), Role::Reaper),
+            Role::Spiller(a) => lift(a.moves(), Role::Spiller),
+            Role::SpillReader(a) => lift(a.moves(), Role::SpillReader),
         }
     }
 
@@ -796,6 +1000,14 @@ impl Actor for Role {
                 let r = a.on_reply(reply);
                 Reacted { to: Role::Reaper(r.to), note: r.note }
             }
+            Role::Spiller(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::Spiller(r.to), note: r.note }
+            }
+            Role::SpillReader(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::SpillReader(r.to), note: r.note }
+            }
         }
     }
 
@@ -811,6 +1023,12 @@ impl Actor for Role {
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
             // An unanswered delete is read again next pass: the reaper reads the head afresh.
             Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
+            // A commit or read that lost its answer reads the head again; a reader whose re-read failed has the kernel's `Err` (see `on_reply`).
+            Role::Spiller(a) => Role::Spiller(Spiller { pc: Spc::Get, ..a.clone() }),
+            Role::SpillReader(a) => match &a.pc {
+                Rdc::Reread(_) => Role::SpillReader(a.on_reply(&Reply::Deleted).to),
+                _ => Role::SpillReader(SpillReader { pc: Rdc::Head, ..a.clone() }),
+            },
         }
     }
 
@@ -824,6 +1042,8 @@ impl Actor for Role {
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
             Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
+            Role::Spiller(a) => Role::Spiller(Spiller { pc: Spc::Get, ..a.clone() }),
+            Role::SpillReader(a) => Role::SpillReader(SpillReader { pc: Rdc::Head, tried: 0, ..a.clone() }),
         }
     }
 
@@ -836,6 +1056,8 @@ impl Actor for Role {
             Role::Forker(a) => format!("fork(s{} -> v{})", a.snap, a.child),
             Role::Purger(a) => format!("purge(v{})", a.vol),
             Role::Reaper(a) => format!("reap(v{}, age {} ms)", a.vol, a.age_ms),
+            Role::Spiller(a) => format!("spiller(v{}, {} B)", a.vol, a.len),
+            Role::SpillReader(a) => format!("spill-reader(v{})", a.vol),
         }
     }
 
@@ -844,6 +1066,8 @@ impl Actor for Role {
             Role::Forker(a) => a.packs,
             // The pack an uploaded-but-uncommitted flush holds is pending (`pack_window::pending`: its slot is not yet passed) until the commit or the next pass.
             Role::Adder(a) if !matches!(a.pc, Apc::Done) => a.staged.map_or(0, bit),
+            // The flush's packs are uploaded and pending until its head commit names them (the `m/` PUT, when it spills, comes first).
+            Role::Spiller(a) if !matches!(a.pc, Spc::Done) => a.packs,
             _ => 0,
         }
     }
@@ -856,6 +1080,8 @@ impl Actor for Role {
             Role::Forker(a) => a.after,
             Role::Purger(a) => a.after,
             Role::Reaper(a) => a.after,
+            Role::Spiller(a) => a.after,
+            Role::SpillReader(a) => a.after,
             Role::Collector(_) => None,
         }
     }
@@ -869,6 +1095,10 @@ impl Actor for Role {
             Role::Forker(a) if !a.ok => Some(a.child),
             _ => None,
         }
+    }
+
+    fn lost_unnamed(&self) -> bool {
+        matches!(self, Role::SpillReader(a) if a.lost_unnamed)
     }
 
     fn cuts_snapshots(&self) -> bool {
@@ -1035,4 +1265,39 @@ pub fn crashed_cut_is_cut_again() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![Cutter::on_wal(1, 1), Cutter::on_wal(1, 1)];
     scenario(store, actors, Bounds { kills: 1, timeouts: 0, page: 2, liveness: false, only_p1: false })
+}
+
+/// A DynamoDB flush whose manifest (20 KB) is over 8 KB: `manifest_form` says Spill, so the `m/` is PUT and then the head CAS names it. The collector of
+/// the pool reads the `m/` in the same step as the head (`Dec::Spill`): the packs only the `m/` names are roots, the `m/` is pending until the head
+/// names it, and no head ever names a missing `m/` (P11). Pack 1 is the flush's, at slot `published + 1`.
+pub fn spilled_commit(only_p1: bool) -> V51 {
+    let mut init = volume(1, bit(0));
+    init.push((Key::pack(1), Body::Pack));
+    let store = Store::with(init);
+    let actors = vec![Collector::ddb(1), Spiller::new(1, bit(0) | bit(1), 20_000)];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// The same flush with a manifest of 4 KB: inline, so no `m/` and the head names the packs itself (P10 holds: nothing over 8 KB is inline).
+pub fn inline_commit() -> V51 {
+    let mut init = volume(1, bit(0));
+    init.push((Key::pack(1), Body::Pack));
+    let store = Store::with(init);
+    let actors = vec![Collector::ddb(1), Spiller::new(1, bit(0) | bit(1), 4_000)];
+    scenario(store, actors, bounds(false))
+}
+
+/// A wake reads a spilled head while a flush moves it to a new `m/` and the collector deletes the old one (`m/` 404, s9.6): the reader re-reads the head and
+/// follows it, and is never told LineageLost unless the head it re-read still names the missing `m/` (P9). One request may lose its answer (the re-read
+/// failing is `Retry`, never `Lost`; red under `mut_m404_is_lineage_lost`).
+pub fn spill_moves() -> V51 {
+    let mut init = vec![
+        (Key::head(1), Body::SpillHead { packs: bit(0), inc: 1, tok: 1, published: 1, spill: 1 }),
+        (Key::spill(1, 1), Body::Spill { packs: bit(0) }),
+        (Key::pack(0), Body::Pack),
+    ];
+    init.push((Key::pack(1), Body::Pack));
+    let store = Store::with(init);
+    let actors = vec![SpillReader::new(1), Spiller::new(1, bit(0) | bit(1), 20_000), Collector::ddb(1)];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 1, page: 2, liveness: false, only_p1: false })
 }
