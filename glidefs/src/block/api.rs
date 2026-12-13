@@ -5679,12 +5679,12 @@ mod tests {
     const EPHEMERAL_WARM: &[(&str, Reqs)] = &[
         ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
         ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("ephemeral: purge, never cut", (0, 0, 0, 0, 1, 0)),
+        ("ephemeral: purge, never cut", (0, 1, 0, 0, 1, 0)),
     ];
     const EPHEMERAL_COLD: &[(&str, Reqs)] = &[
         ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
         ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("ephemeral: purge, never cut", (0, 0, 0, 0, 1, 0)),
+        ("ephemeral: purge, never cut", (0, 1, 0, 0, 1, 0)),
     ];
 
     /// One ephemeral sandbox on `router`: create from `image:ubuntu`, its boot prefetch, and the purge, each measured on `store`.
@@ -5719,6 +5719,26 @@ mod tests {
         let cold = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
         moved.extend(check_budget("ephemeral, cold node", &drive_ephemeral_life(&cold, &store, "eph-cold").await, EPHEMERAL_COLD));
         assert!(moved.is_empty(), "the ephemeral request budget moved (exact, in either direction):\n{}", moved.join("\n"));
+    }
+
+    /// The purge of an export this node holds deletes on the head version the node holds, with no GET (`held_purge`). A node whose head was taken by
+    /// a newer holder still holds the old version: its purge is refused 409 by the conditional DELETE (the version moved), the fresh read answers
+    /// `Fenced`, and the newer holder's head is untouched.
+    #[tokio::test]
+    async fn a_purge_on_a_held_version_that_moved_is_refused_and_deletes_nothing() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
+        assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
+        let resp = request(&node_a, Method::DELETE, "/api/exports/vol1?purge=true&generation=5&lease_revision=0", None).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "a purge on a held version that moved is refused");
+        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_some(), "the newer holder's head is untouched");
+        let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true&generation=6&lease_revision=0", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the holder's own purge lands");
+        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_none());
     }
 
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.

@@ -898,6 +898,9 @@ pub struct ExportRouter {
     purge_incs: parking_lot::Mutex<std::collections::HashMap<String, u128>>,
     /// A conditional purge's one read of a head with nothing to clean: `purge_head` deletes on it (`HeadRegister::delete_clean_at`), never re-reading.
     purge_clean_reads: parking_lot::Mutex<std::collections::HashMap<String, (crate::head::Read, bool)>>,
+    /// The head handle of an export attached here whose purge the gate admitted on the version the handle holds (`held_purge`): the purge deletes on it
+    /// (`HeadHandle::delete_held`) with no GET of the head. A moved head refuses the delete and the purge reads and decides again.
+    purge_held: parking_lot::Mutex<std::collections::HashMap<String, Arc<crate::head::HeadHandle>>>,
     /// Cleanups of failed creates and purges that could not finish after the store's retries, by name: owed, replayed by [`Self::settle_owed`]
     /// until the store accepts them, shown as `glidefs_owed_cleanups`, and kept in `owed_journal` so a restart resumes them.
     owed: parking_lot::Mutex<HashMap<String, crate::block::owed::Entry>>,
@@ -1309,6 +1312,7 @@ impl ExportRouter {
             purge_claims: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_incs: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_clean_reads: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            purge_held: parking_lot::Mutex::new(std::collections::HashMap::new()),
             owed: parking_lot::Mutex::new(owed.into_iter().map(|c| (c.key(), Self::new_entry(c))).collect()),
             owed_journal,
             owed_journal_failures: AtomicU64::new(unreadable.len() as u64),
@@ -1860,13 +1864,20 @@ impl ExportRouter {
         let clean = self.purge_clean_reads.lock().remove(name).filter(|_| !cfg!(feature = "mut_expect_path_rereads"));
         let mut claim = self.purge_claims.lock().remove(name);
         let purge_inc = self.purge_incs.lock().remove(name);
+        // The handle the gate admitted this purge on (`held_purge`): its version is the purge's read.
+        let mut held_handle = self.purge_held.lock().remove(name);
         let conditional = clean.as_ref().is_some_and(|(_, c)| *c) && !cfg!(feature = "mut_expect_path_rereads");
         let mut read: Option<crate::head::Read> = clean.map(|(r, _)| r);
-        let clean_or_claim = read.is_some() || claim.is_some();
+        let held_head = match (&held_handle, &read, &claim) {
+            (Some(h), None, None) => Some(h.current().await.0),
+            _ => None,
+        };
+        let clean_or_claim = read.is_some() || claim.is_some() || held_head.is_some();
         let to_read = |h: &crate::head::KernelHead| HeadRead { inc: h.inc, tok: h.tok, ver: h.ver, cut_hw: h.cut_hw, indexed: h.indexed };
         let first = match (&read, &claim) {
             (Some(r), _) => Some(to_read(r.head())),
             (None, Some(c)) => Some(HeadRead { tok: PURGING, ..to_read(c.head()) }),
+            (None, None) if held_head.is_some() => held_head.as_ref().map(to_read),
             (None, None) => {
                 read = heads.read(name).await.map_err(map_err)?;
                 read.as_ref().map(|r| to_read(r.head()))
@@ -1959,6 +1970,8 @@ impl ExportRouter {
                         (None, Some(r)) if r.head().ver == ver && r.head().life != crate::head::HeadLife::Purging => {
                             heads.delete_clean_at(name, r, inc, r.head().tok).await
                         }
+                        // The head this process holds, admitted by `held_purge`: deleted on its version, no GET (`delete_held`).
+                        (None, None) if held_handle.is_some() => held_handle.as_ref().expect("checked").delete_held(inc, ver).await,
                         // A head a crashed purge left `Purging`: its claim is adopted for the delete that ends the purge.
                         (None, _) => match heads.resume_claim(name, inc, None).await {
                             Ok(Some(c)) => {
@@ -2010,6 +2023,7 @@ impl ExportRouter {
                 }
                 claim = None;
                 read = None;
+                held_handle = None;
                 obs = Obs::Moved;
             }
             // A `Moved` the plan answers with `ReadHead`; the next iteration performs it.
@@ -5933,16 +5947,46 @@ impl ExportRouter {
         self.purge_export_at(name, name, generation, lease_revision, None, None).await
     }
 
+    /// The head handle of `name` when this process holds the export and the gate admits a purge by the token it holds (`export_lifecycle::lifecycle_gate`
+    /// on the handle's token) AND the held head has nothing to clean (`Live`, `cut_hw == 0`, not indexed): the purge then deletes on the held version
+    /// and reads nothing. Every other case is `None` and goes the read path, which decides on a fresh read (a stale or higher token, a head with cuts or
+    /// an image, a resize). The held version can be stale only if the head moved, and a moved head refuses the conditional DELETE (`delete_held`).
+    /// `mut_fast_path_claims` turns it off.
+    async fn held_purge(&self, name: &str, generation: u64, lease_revision: u64) -> Option<Arc<crate::head::HeadHandle>> {
+        use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Stored, lifecycle_gate};
+        if cfg!(feature = "mut_fast_path_claims") {
+            return None;
+        }
+        let handle = self.exports.get(name).and_then(|e| e.value().cache.head_handle())?;
+        let (head, _) = handle.current().await;
+        if head.life != crate::head::HeadLife::Live || head.cut_hw != 0 || head.indexed {
+            return None;
+        }
+        let (resizing, mine) = self.resize_state(name);
+        let stored = Stored::Token { generation: (head.tok >> 64) as u64, lease_revision: head.tok as u64 };
+        (lifecycle_gate(LifeOp::Purge, resizing, mine, stored, generation, lease_revision) == Gate::Claim).then_some(handle)
+    }
+
     /// [`Self::purge_export`] of the volume at `pool`: the caller's pool, never one found by name (T4.12).
     pub async fn purge_export_at(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<(), RouterError> {
         validate_export_name(name)?;
-        self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), None, expect).await?;
+        // An export attached here holds its head's version: a clean one is deleted on it, with no GET of the head (DESIGN-v5.1 s8).
+        let held = if expect.is_none() { self.held_purge(name, generation, lease_revision).await } else { None };
+        match held {
+            Some(handle) => {
+                self.purge_held.lock().insert(name.to_string(), handle);
+            }
+            None => {
+                self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), None, expect).await?;
+            }
+        }
         if let Some(i) = inc {
             self.purge_incs.lock().insert(name.to_string(), i);
         }
         use glidefs_kernels::object_owner::Owed;
         let purged = self.remove_export(name, true, Some(pool)).await;
         self.purge_incs.lock().remove(name);
+        self.purge_held.lock().remove(name);
         let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: 0 };
         match &purged {
             Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),

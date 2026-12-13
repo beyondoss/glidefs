@@ -829,27 +829,32 @@ impl HeadRegister {
     /// `delete_if` at `etag`. An ambiguous answer is read again and decided by `head_kernel::reread`: absent is deleted; another incarnation stands
     /// (`false`, left); the same incarnation at the same etag means the delete did not apply, so it is tried again (bounded); at another etag, left.
     async fn delete_at(&self, key: &str, etag: &str, inc: u128) -> Result<bool> {
-        let mut tries = 0u32;
-        loop {
-            match self.store.delete_if(key, etag).await {
-                Ok(done) => return Ok(done),
-                Err(Failure::Ambiguous(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
-            tries += 1;
-            if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
-                return Err(Error::Raced);
-            }
-            let io = Io::new(&*self.store, key, vec![], Body::default());
-            let stored = io.read().await?;
-            match hk::reread(&stored, inc) {
-                Reread::NotFound => return Ok(true),
-                Reread::LineageLost => return Ok(false),
-                Reread::Proceed => {
-                    let Some(f) = stored else { return Ok(true) };
-                    if io.last_read(&f)?.etag != etag {
-                        return Ok(false);
-                    }
+        delete_at_on(&*self.store, key, etag, inc).await
+    }
+}
+
+/// [`HeadRegister::delete_at`] on any store: the one delete of a head, whoever holds the version.
+async fn delete_at_on(store: &dyn MetaStore, key: &str, etag: &str, inc: u128) -> Result<bool> {
+    let mut tries = 0u32;
+    loop {
+        match store.delete_if(key, etag).await {
+            Ok(done) => return Ok(done),
+            Err(Failure::Ambiguous(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        tries += 1;
+        if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+            return Err(Error::Raced);
+        }
+        let io = Io::new(store, key, vec![], Body::default());
+        let stored = io.read().await?;
+        match hk::reread(&stored, inc) {
+            Reread::NotFound => return Ok(true),
+            Reread::LineageLost => return Ok(false),
+            Reread::Proceed => {
+                let Some(f) = stored else { return Ok(true) };
+                if io.last_read(&f)?.etag != etag {
+                    return Ok(false);
                 }
             }
         }
@@ -870,6 +875,20 @@ impl Claim {
 }
 
 impl HeadHandle {
+    /// `W-delete` of the head this writer holds (`V_own`, at `ver`) when it has nothing to clean (DESIGN-v5.1 s8: "none when the purger holds the head's
+    /// version"): no GET. The kernel decides on `V_own` (`delete_owned`: the incarnation, `cut_hw == 0`, not indexed, the token not below the stored one) and the
+    /// DELETE is conditional on `V_own`'s etag, so a head that moved since (a seize, a commit, another node's purge) is `Ok(false)` with nothing deleted: the caller
+    /// reads the head and decides again. The handle's lock is held across the delete, so no commit of this writer interleaves.
+    pub async fn delete_held(&self, expected_inc: u128, ver: u64) -> Result<bool> {
+        let st = self.st.lock().await;
+        let h = st.v_own.head();
+        if h.ver != ver || st.unresolved.is_some() {
+            return Ok(false);
+        }
+        hk::delete_owned(&st.v_own, expected_inc, h.tok).map_err(Error::Refused)?;
+        delete_at_on(&*self.store, &self.key, &st.etag, expected_inc).await
+    }
+
     /// The head this writer holds now (`V_own`) and its body.
     pub async fn current(&self) -> (Head, Body) {
         let st = self.st.lock().await;
