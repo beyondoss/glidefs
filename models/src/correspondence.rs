@@ -180,7 +180,7 @@ pub fn info(s: Site) -> SiteInfo {
         V51Get => s!("v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`)", GP, "Next::Get { key }"),
         V51Delete => s!("v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE)", GP, "Next::Delete { kind: DelKind::Pack, keys }"),
         V51WriterGet => s!("v5.1 writer: GET the head it commits over (Owned head)", HK, "pub async fn attach<S: HeadStore>"),
-        V51SpillPut => s!("v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key)", HD, "self.spills.put(&at, &req.manifest).await?;"),
+        V51SpillPut => s!("v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key)", HD, "self.spills.write_m(&at, &req.manifest).await?;"),
         V51SpillGet => s!("v5.1 DynamoDB wake: GET the `m/` the head names (a 404 is `after_404`)", HD, "match objects.get(&ObjectPath::from(key.as_str())).await {"),
         V51SpillReread => s!("v5.1 DynamoDB wake: the head read again after the `m/` answered 404; `ddb_meta::after_404` decides (Lost only if it still names the `m/`)", HD, "match after_404(now, tried) {"),
         V51PairCheck => s!("v5.1 DynamoDB collector: the pairing check at the start of every pass (gc_pass `Next::PairCheck`)", GP, "Next::PairCheck"),
