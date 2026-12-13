@@ -606,7 +606,7 @@ impl HeadRegister {
             return Ok(None);
         }
         if r.head().inc != expected_inc && !cfg!(feature = "mut_resume_claim_ignores_inc") {
-            return Err(Error::Refused(Refusal::WrongIncarnation));
+            return Err(Error::Refused(hk::Refusal::WrongIncarnation));
         }
         Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag.clone() }))
     }

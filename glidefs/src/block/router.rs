@@ -2542,11 +2542,11 @@ impl ExportRouter {
         // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
         // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
         // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
-        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp, who, defer_live).await {
+        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp, defer_live, who).await {
             Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
                 self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
                 warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
-                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, who, defer_live).await
+                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who).await
             }
             r => r,
         }
@@ -2559,8 +2559,8 @@ impl ExportRouter {
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
         stamp: Option<(u64, u64, u128)>,
-        who: Option<crate::head::Holder>,
         defer_live: bool,
+        who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
         let mut pending: Option<PendingLive> = None;

@@ -10,8 +10,8 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use glidefs_kernels::head_kernel::{Class, 
-    Cas, Checked, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
+use glidefs_kernels::head_kernel::{
+    Cas, Checked, Class, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
     attach as adopt_read, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, write,
 };
 

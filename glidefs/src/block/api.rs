@@ -542,19 +542,18 @@ async fn create_or_attach_volume(
     let my_gen = req.generation.unwrap_or(0);
     let my_lease = req.lease_revision.unwrap_or(0);
 
-    // Already attached on this node → resize-or-noop (idempotent create).
+    // Already attached on this node → resize-or-noop (idempotent create). The record the caller names, if it names one, is the export's.
     let looked_up = router.get_export_info(name).await;
     router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
     if let Some(export) = looked_up {
+        if req_pool.as_deref().is_some_and(|p| p != export.pool) || req_inc.is_some_and(|i| i != export.inc) {
+            return record_error(name, RouterError::StaleRecord(name.to_string()));
+        }
         // A create of this name is between its recheck and the acknowledgement of its head's `Live` PUT: its export is in the map but must not be
         // handed to a retry (a device, a 200) until the create answers. The map is read FIRST and the hold second: the create inserts the hold
         // before the export becomes visible and drops it after the `Live` ack, so an export seen here with no hold has an acknowledged head.
         if router.is_going_live(name) {
             return going_live_response(name);
-        }
-        // The record the caller names, if it names one, is the export's.
-        if req_pool.as_deref().is_some_and(|p| p != export.pool) || req_inc.is_some_and(|i| i != export.inc) {
-            return record_error(name, RouterError::StaleRecord(name.to_string()));
         }
         // Re-PUT of an already-attached export: re-run the fence. A strictly
         // higher composite token (the same instance re-placed cross-node OR
@@ -942,7 +941,7 @@ async fn create_or_attach_volume(
 /// prefix, a snapshot sequence or an owner is not a volume name.
 fn volume_name_of<'a>(parts: &[&'a str]) -> Option<&'a str> {
     match parts {
-        ["api", "exports", name, ..] | ["api", "resolve", name] | ["api", "images", name] => Some(name),
+        ["api", "exports", name, ..] | ["api", "images", name] => Some(name),
         ["api", "manifests", _, "bases", name] | ["api", "manifests", _, name] => Some(name),
         ["api", "bless" | "profile", _, name] => Some(name),
         _ => None,
@@ -1092,8 +1091,8 @@ where
     let path_parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
 
     // Every request that names a held name, other than the create's own PUT (which orders its own check after the map read), is refused while
-    // that name's create waits on its head's `Live` PUT: a DELETE (purge), drain, snapshot, tag, promote, a bless or profile, a manifest HEAD or a
-    // resolve must not read or act on a head still `Creating`. Only the segment that carries a volume name is read (`volume_name_of`): a pool
+    // that name's create waits on its head's `Live` PUT: a DELETE (purge), drain, snapshot, tag, promote, a bless or profile or a manifest HEAD
+    // must not read or act on a head still `Creating`. Only the segment that carries a volume name is read (`volume_name_of`): a pool
     // prefix, a snapshot sequence or an owner that equals a held name is not that volume. instd's cleanup DELETE of a held name gets this 503
     // only while the create is in flight; the hold is released when the create ends (acknowledged or unwound).
     let is_create_put = method == Method::PUT && matches!(path_parts.as_slice(), ["api", "exports", _]);
@@ -5221,7 +5220,7 @@ mod tests {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
         }
-        for (m, uri) in [(Method::GET, "/api/resolve/vol1"), (Method::HEAD, "/api/manifests/p/vol1"), (Method::HEAD, "/api/manifests/p/bases/vol1"), (Method::GET, "/api/bless/p/vol1"), (Method::GET, "/api/profile/p/vol1"), (Method::GET, "/api/exports/vol1/snapshots")] {
+        for (m, uri) in [(Method::HEAD, "/api/manifests/p/vol1"), (Method::HEAD, "/api/manifests/p/bases/vol1"), (Method::GET, "/api/bless/p/vol1"), (Method::GET, "/api/profile/p/vol1"), (Method::GET, "/api/exports/vol1/snapshots")] {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}");
         }
