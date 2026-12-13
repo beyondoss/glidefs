@@ -1,0 +1,151 @@
+//! `cut_plan::step`: a snapshot cut's writes, driven the way `WriteCache::snapshot_owned` drives them. Red under `mut_cut_plan_snapshot_before_cut_commit`,
+//! `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`, `mut_cut_plan_retries_forever`,
+//! `mut_cut_plan_unfenced_is_persisted`, and the liveness partners `mut_cut_plan_refuses_a_cut_commit`, `mut_cut_plan_expires_early`,
+//! `mut_cut_plan_gives_up_at_once`.
+use glidefs_kernels::cut_plan::{start, step, Cut, Fail, Next, Obs, Req};
+
+const OWNED: Req = Req { owned: true };
+const PLAIN: Req = Req { owned: false };
+
+/// Start a cut and feed it the flush and the commit: the state and the first write it asks for.
+fn committed(req: Req, wal: u64, published: u64, cut_hw: u64, may_write: bool) -> (Cut, Next) {
+    let (c, n) = start(req);
+    assert_eq!(n, Next::Flush, "a cut flushes first");
+    let (c, n) = step(c, Obs::Flushed { wal }, may_write);
+    assert_eq!(n, Next::Commit, "the W-cut follows the flush, always: no object is put before it");
+    step(c, Obs::Committed { published, cut_hw }, may_write)
+}
+
+#[test]
+fn a_cut_commits_its_own_w_cut_before_any_object() {
+    // Both an owned and an unowned cut: the flush's end asks for the commit, never for a PUT (red: mut_cut_plan_snapshot_before_cut_commit).
+    for req in [OWNED, PLAIN] {
+        let (c, n) = start(req);
+        assert_eq!(n, Next::Flush);
+        let (_, n) = step(c, Obs::Flushed { wal: 7 }, true);
+        assert_eq!(n, Next::Commit);
+    }
+}
+
+#[test]
+fn an_owned_cut_puts_its_marker_then_its_snapshot_at_the_commits_slot() {
+    let (c, n) = committed(OWNED, 3, 9, 9, true);
+    assert_eq!(n, Next::PutMarker { slot: 9 });
+    let (c, n) = step(c, Obs::Put, true);
+    assert_eq!(n, Next::PutSnapshot { slot: 9 });
+    let (_, n) = step(c, Obs::Put, true);
+    assert_eq!(n, Next::Done { slot: 9, persisted: true });
+}
+
+#[test]
+fn an_unowned_cut_puts_no_marker() {
+    let (c, n) = committed(PLAIN, 3, 4, 4, true);
+    assert_eq!(n, Next::PutSnapshot { slot: 4 });
+    let (_, n) = step(c, Obs::Put, true);
+    assert_eq!(n, Next::Done { slot: 4, persisted: true });
+}
+
+#[test]
+fn the_slot_is_the_commits_published_never_the_wal_counter() {
+    // A relocated volume's WAL counter restarts below every earlier slot (red: mut_cut_plan_slot_is_wal, mut_cut_names_by_wal_counter).
+    for wal in [0u64, 1, 9, 1000] {
+        let (_, n) = committed(PLAIN, wal, 9, 9, true);
+        assert_eq!(n, Next::PutSnapshot { slot: 9 }, "wal {wal}");
+    }
+}
+
+#[test]
+fn a_commit_that_is_not_a_cut_writes_nothing() {
+    // `cut_hw` below the slot, and slot 0: the head did not apply this cut's W-cut (red: mut_cut_plan_accepts_a_non_cut_commit).
+    for (published, cut_hw) in [(5u64, 4u64), (5, 0), (0, 0)] {
+        let (_, n) = committed(OWNED, 1, published, cut_hw, true);
+        assert_eq!(n, Next::Fail(Fail::NotACut), "published {published} cut_hw {cut_hw}");
+    }
+}
+
+#[test]
+fn a_commit_that_is_a_cut_proceeds() {
+    // Partner of the refusal above (red: mut_cut_plan_refuses_a_cut_commit): cut_hw at or above the slot goes on.
+    for (published, cut_hw) in [(1u64, 1u64), (5, 5), (5, 8)] {
+        let (_, n) = committed(PLAIN, 1, published, cut_hw, true);
+        assert_eq!(n, Next::PutSnapshot { slot: published });
+    }
+}
+
+#[test]
+fn a_refused_flush_or_commit_or_marker_ends_the_cut_without_a_later_write() {
+    let (c, _) = start(OWNED);
+    assert_eq!(step(c, Obs::Err, true).1, Next::Fail(Fail::Flush));
+    let (c, _) = start(OWNED);
+    let (c, _) = step(c, Obs::Flushed { wal: 1 }, true);
+    assert_eq!(step(c, Obs::Err, true).1, Next::Fail(Fail::Commit));
+    let (c, _) = committed(OWNED, 1, 2, 2, true);
+    let (c, n) = step(c, Obs::Err, true);
+    assert_eq!(n, Next::Fail(Fail::Marker));
+    assert_eq!(step(c, Obs::Put, true).1, Next::Fail(Fail::Ended), "an ended cut writes nothing more");
+}
+
+#[test]
+fn an_expired_owned_cut_writes_no_object() {
+    // Past the bound (`may_write` false): no marker, no snapshot, on any step (red: mut_cut_plan_expired_cut_writes).
+    let (_, n) = committed(OWNED, 1, 2, 2, false);
+    assert_eq!(n, Next::Fail(Fail::Expired));
+    let (c, _) = committed(OWNED, 1, 2, 2, true);
+    assert_eq!(step(c, Obs::Put, false).1, Next::Fail(Fail::Expired), "expired between the marker and the snapshot");
+    let (c, _) = committed(PLAIN, 1, 2, 2, true);
+    assert_eq!(step(c, Obs::Err, false).1, Next::PutSnapshot { slot: 2 }, "an unowned cut has no bound");
+}
+
+#[test]
+fn a_cut_inside_the_bound_is_never_expired() {
+    // Partner (red: mut_cut_plan_expires_early): an owned cut with `may_write` writes; an unowned cut writes whatever `may_write` says.
+    let (c, n) = committed(OWNED, 1, 2, 2, true);
+    assert_eq!(n, Next::PutMarker { slot: 2 });
+    assert_eq!(step(c, Obs::Put, true).1, Next::PutSnapshot { slot: 2 });
+    let (_, n) = committed(PLAIN, 1, 2, 2, false);
+    assert_eq!(n, Next::PutSnapshot { slot: 2 });
+}
+
+/// The snapshot PUTs a cut makes when every one fails, capped so a mutant that never gives up fails the test instead of hanging it.
+fn puts_until_done(req: Req) -> (u32, Next) {
+    let (mut c, mut n) = committed(req, 1, 2, 2, true);
+    if req.owned {
+        (c, n) = step(c, Obs::Put, true);
+    }
+    let mut puts = 0;
+    while matches!(n, Next::PutSnapshot { .. }) && puts < 20 {
+        puts += 1;
+        (c, n) = step(c, Obs::Err, true);
+    }
+    (puts, n)
+}
+
+#[test]
+fn a_failing_snapshot_put_is_tried_exactly_its_bound_then_reported_not_persisted() {
+    // `attempts::Site::CutSnapshotPut` = 3 (red: mut_cut_plan_retries_forever, and mut_cut_plan_gives_up_at_once as the partner).
+    for req in [OWNED, PLAIN] {
+        assert_eq!(puts_until_done(req), (3, Next::Done { slot: 2, persisted: false }));
+    }
+}
+
+#[test]
+fn a_snapshot_put_that_lands_after_failures_is_persisted() {
+    let (c, _) = committed(PLAIN, 1, 2, 2, true);
+    let (c, n) = step(c, Obs::Err, true);
+    assert_eq!(n, Next::PutSnapshot { slot: 2 }, "one failure: sent again");
+    assert_eq!(step(c, Obs::Put, true).1, Next::Done { slot: 2, persisted: true });
+}
+
+#[test]
+fn a_refused_cut_with_its_take_back_owed_is_an_error_and_one_taken_back_is_not_persisted() {
+    // red: mut_cut_plan_unfenced_is_persisted
+    let (c, _) = committed(PLAIN, 1, 2, 2, true);
+    assert_eq!(step(c, Obs::Unfenced { owed: true }, true).1, Next::Fail(Fail::Unfenced));
+    assert_eq!(step(c, Obs::Unfenced { owed: false }, true).1, Next::Done { slot: 2, persisted: false });
+}
+
+#[test]
+fn a_reply_the_machine_did_not_ask_for_ends_the_cut() {
+    let (c, _) = start(PLAIN);
+    assert_eq!(step(c, Obs::Put, true).1, Next::Fail(Fail::Protocol));
+}
