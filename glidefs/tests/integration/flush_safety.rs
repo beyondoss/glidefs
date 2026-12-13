@@ -135,7 +135,7 @@ fn create_router_config(s3: Arc<dyn ObjectStore>, dir: &TempDir) -> RouterConfig
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     }
 }
@@ -1011,7 +1011,7 @@ async fn test_readahead_prefetches_next_pack_index() {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -1075,7 +1075,7 @@ async fn test_readahead_prefetches_next_pack_index() {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await

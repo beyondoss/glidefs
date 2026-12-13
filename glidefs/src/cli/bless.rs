@@ -157,7 +157,7 @@ async fn register_image_index(
     manifest_key: &str,
 ) -> Result<()> {
     let entry = crate::block::registry::ImageEntry::new(name, s3_prefix, manifest_key);
-    crate::block::registry::put_image_entry(object_store, db_path, &entry)
+    crate::block::registry::index_image_entry(object_store, db_path, &entry)
         .await
         .with_context(|| format!("image index entry for '{name}' not written (the base is published; re-run the bless to register it)"))
 }
