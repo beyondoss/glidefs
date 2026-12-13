@@ -21,6 +21,7 @@
 //!   stays for the purge of the name), never a delete and never a drop.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_keeps_manifest` (an unwind never deletes the store state),
+//! `mut_attach_answers_before_live` (success is answered before the head's `Creating -> Live` PUT is acknowledged),
 //! `mut_attach_keeps_deviceless` (an export whose definition is saved
 //! is kept whether or not its device is registered), `mut_drop_counts_inflight_registration` (a registration still running counts as registered
 //! when the guard decides).
@@ -38,25 +39,34 @@ pub enum Fate {
 }
 
 /// The attach's progress when it ended: what had been done to the export that `create_export` put in the map.
-pub open spec fn fate_spec(needs_device: bool, registered: bool, saved: bool) -> Fate {
-    if saved && (!needs_device || registered) { Fate::Keep } else { Fate::Unwind }
+pub open spec fn fate_spec(needs_device: bool, registered: bool, saved: bool, live: bool) -> Fate {
+    if saved && live && (!needs_device || registered) { Fate::Keep } else { Fate::Unwind }
 }
 
-#[cfg(not(feature = "mut_attach_keeps_deviceless"))]
-pub fn attach_fate(needs_device: bool, registered: bool, saved: bool) -> (f: Fate)
+#[cfg(not(any(feature = "mut_attach_keeps_deviceless", feature = "mut_attach_answers_before_live")))]
+pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool) -> (f: Fate)
     ensures
-        f == fate_spec(needs_device, registered, saved),
+        f == fate_spec(needs_device, registered, saved, live),
 {
-    if saved && (!needs_device || registered) { Fate::Keep } else { Fate::Unwind }
+    if saved && live && (!needs_device || registered) { Fate::Keep } else { Fate::Unwind }
 }
 
 /// Mutation: the device is not asked for.
-#[cfg(feature = "mut_attach_keeps_deviceless")]
-pub fn attach_fate(needs_device: bool, registered: bool, saved: bool) -> (f: Fate)
+#[cfg(all(feature = "mut_attach_keeps_deviceless", not(feature = "mut_attach_answers_before_live")))]
+pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool) -> (f: Fate)
     ensures
-        f == fate_spec(needs_device, registered, saved),
+        f == fate_spec(needs_device, registered, saved, live),
 {
     if saved { Fate::Keep } else { Fate::Unwind }
+}
+
+/// Mutation: success is answered before the head's `Creating -> Live` is acknowledged.
+#[cfg(feature = "mut_attach_answers_before_live")]
+pub fn attach_fate(needs_device: bool, registered: bool, saved: bool, live: bool) -> (f: Fate)
+    ensures
+        f == fate_spec(needs_device, registered, saved, live),
+{
+    if saved && (!needs_device || registered) { Fate::Keep } else { Fate::Unwind }
 }
 
 /// What the unwind knows of a fact it needs: yes, no, or it could not read it.
@@ -170,6 +180,8 @@ pub struct Attach {
     pub registered: bool,
     /// Its definition (`export.json`) is saved.
     pub saved: bool,
+    /// Its head is `Live` (the `Creating -> Live` PUT acknowledged), or the create needed none.
+    pub live: bool,
     pub over: bool,
     pub pending: bool,
 }
@@ -181,6 +193,8 @@ pub enum AEvent {
     Save,
     /// `register_device` completed (the other arm of the join; either order).
     Register,
+    /// The head's `Creating -> Live` PUT was acknowledged (the third arm of the join; any order), or the create needed none.
+    GoLive,
     /// The handler reached its end: it asks the kernel and, on `Unwind`, tears the export down before it answers.
     Finish,
     /// The client went away at this await point (the future is dropped): the guard asks the kernel and, on `Unwind`, spawns the teardown.
@@ -192,39 +206,41 @@ pub enum AEvent {
 pub open spec fn enabled(a: Attach, e: AEvent) -> bool {
     match e {
         AEvent::Create => !a.in_map && !a.over,
-        AEvent::Save | AEvent::Register | AEvent::Finish | AEvent::ClientGone => a.in_map && !a.over,
+        AEvent::Save | AEvent::Register | AEvent::GoLive | AEvent::Finish | AEvent::ClientGone => a.in_map && !a.over,
         AEvent::Cleanup => a.pending,
     }
 }
 
 pub open spec fn astep(needs_device: bool, a: Attach, e: AEvent) -> Attach {
-    let fate = fate_spec(needs_device, a.registered, a.saved);
+    let fate = fate_spec(needs_device, a.registered, a.saved, a.live);
     match e {
         AEvent::Create => Attach { in_map: true, ..a },
         AEvent::Save => Attach { saved: true, ..a },
         AEvent::Register => Attach { registered: true, ..a },
+        AEvent::GoLive => Attach { live: true, ..a },
         AEvent::Finish => match fate {
             Fate::Keep => Attach { over: true, ..a },
-            Fate::Unwind => Attach { in_map: false, registered: false, over: true, ..a },
+            Fate::Unwind => Attach { in_map: false, registered: false, live: false, over: true, ..a },
         },
         AEvent::ClientGone => match fate {
             Fate::Keep => Attach { over: true, ..a },
             Fate::Unwind => Attach { over: true, pending: true, ..a },
         },
-        AEvent::Cleanup => Attach { in_map: false, registered: false, pending: false, ..a },
+        AEvent::Cleanup => Attach { in_map: false, registered: false, live: false, pending: false, ..a },
     }
 }
 
 pub open spec fn start() -> Attach {
-    Attach { in_map: false, registered: false, saved: false, over: false, pending: false }
+    Attach { in_map: false, registered: false, saved: false, live: false, over: false, pending: false }
 }
 
 /// The invariant over every reachable state: a device is registered only on an export in the map; an unwind in flight belongs to an ended
 /// attach; and once an attach ended with no unwind pending, an export that remains is saved and, if it needs its device, has it.
 pub open spec fn inv(needs_device: bool, a: Attach) -> bool {
     &&& a.registered ==> a.in_map
+    &&& a.live ==> a.in_map
     &&& a.pending ==> a.over
-    &&& (a.over && !a.pending && a.in_map) ==> (a.saved && (!needs_device || a.registered))
+    &&& (a.over && !a.pending && a.in_map) ==> (a.saved && a.live && (!needs_device || a.registered))
 }
 
 pub proof fn lemma_the_start_is_in_the_invariant(needs_device: bool)
@@ -256,6 +272,30 @@ pub proof fn thm_an_interrupted_attach_leaves_no_export_without_a_device(needs_d
 {
 }
 
+/// P.volume.an-attach-answers-success-only-for-a-live-head: an attach that ended with no unwind pending leaves an export in the map only if its
+/// head's `Creating -> Live` PUT was acknowledged (and its definition saved): the answer 201 is never given on a head still `Creating`, whatever
+/// order the join's three arms (`save`, `register`, `live`) finished in and wherever the client went away.
+pub proof fn thm_a_kept_export_is_saved_and_live(needs_device: bool, a: Attach)
+    requires
+        inv(needs_device, a),
+        a.over,
+        !a.pending,
+    ensures
+        a.in_map ==> (a.saved && a.live),
+{
+}
+
+/// Liveness partner: once the definition is saved, the device registered (if needed) and the head acknowledged live, the kernel says `Keep`.
+pub proof fn lemma_a_whole_attach_is_kept(needs_device: bool, a: Attach)
+    requires
+        a.saved,
+        a.live,
+        !needs_device || a.registered,
+    ensures
+        fate_spec(needs_device, a.registered, a.saved, a.live) == Fate::Keep,
+{
+}
+
 pub proof fn thm_a_pending_unwind_always_runs(needs_device: bool, a: Attach)
     requires
         inv(needs_device, a),
@@ -273,31 +313,31 @@ pub proof fn thm_a_pending_unwind_always_runs(needs_device: bool, a: Attach)
 /// What the guard's drop decides: the export's fate from what the attach had completed. `registering` (a `register_device` is in flight, its
 /// future dropped with the attach) is not part of it: a registration that has not completed is no device, and it may still fail.
 #[cfg(not(feature = "mut_drop_counts_inflight_registration"))]
-pub open spec fn drop_fate_spec(needs_device: bool, registered: bool, saved: bool, registering: bool) -> Fate {
-    fate_spec(needs_device, registered, saved)
+pub open spec fn drop_fate_spec(needs_device: bool, registered: bool, saved: bool, live: bool, registering: bool) -> Fate {
+    fate_spec(needs_device, registered, saved, live)
 }
 
 /// Mutation: a registration still running counts as registered.
 #[cfg(feature = "mut_drop_counts_inflight_registration")]
-pub open spec fn drop_fate_spec(needs_device: bool, registered: bool, saved: bool, registering: bool) -> Fate {
-    fate_spec(needs_device, registered || registering, saved)
+pub open spec fn drop_fate_spec(needs_device: bool, registered: bool, saved: bool, live: bool, registering: bool) -> Fate {
+    fate_spec(needs_device, registered || registering, saved, live)
 }
 
 #[cfg(not(feature = "mut_drop_counts_inflight_registration"))]
 #[allow(unused_variables)]
-pub fn drop_fate(needs_device: bool, registered: bool, saved: bool, registering: bool) -> (f: Fate)
+pub fn drop_fate(needs_device: bool, registered: bool, saved: bool, live: bool, registering: bool) -> (f: Fate)
     ensures
-        f == drop_fate_spec(needs_device, registered, saved, registering),
+        f == drop_fate_spec(needs_device, registered, saved, live, registering),
 {
-    attach_fate(needs_device, registered, saved)
+    attach_fate(needs_device, registered, saved, live)
 }
 
 #[cfg(feature = "mut_drop_counts_inflight_registration")]
-pub fn drop_fate(needs_device: bool, registered: bool, saved: bool, registering: bool) -> (f: Fate)
+pub fn drop_fate(needs_device: bool, registered: bool, saved: bool, live: bool, registering: bool) -> (f: Fate)
     ensures
-        f == drop_fate_spec(needs_device, registered, saved, registering),
+        f == drop_fate_spec(needs_device, registered, saved, live, registering),
 {
-    if saved && (!needs_device || registered || registering) { Fate::Keep } else { Fate::Unwind }
+    if saved && live && (!needs_device || registered || registering) { Fate::Keep } else { Fate::Unwind }
 }
 
 /// The attach with its registration as a step of its own. `registered` is the guard's flag (set when the join returns with the registration
@@ -309,6 +349,7 @@ pub struct RAttach {
     pub registered: bool,
     pub device: bool,
     pub saved: bool,
+    pub live: bool,
     pub over: bool,
     pub pending: bool,
 }
@@ -316,6 +357,8 @@ pub struct RAttach {
 pub enum REvent {
     Create,
     Save,
+    /// The head's `Creating -> Live` PUT was acknowledged (or the create needed none).
+    GoLive,
     /// `register_device` started (the join's other arm).
     StartRegister,
     /// The registration finished while the handler still ran: on success the device exists and the guard's flag is set.
@@ -333,7 +376,7 @@ pub enum REvent {
 pub open spec fn renabled(a: RAttach, e: REvent) -> bool {
     match e {
         REvent::Create => !a.in_map && !a.over,
-        REvent::Save => a.in_map && !a.over,
+        REvent::Save | REvent::GoLive => a.in_map && !a.over,
         REvent::StartRegister => a.in_map && !a.over && !a.registering && !a.registered,
         REvent::RegisterDone { .. } => a.registering && !a.over,
         REvent::Finish => a.in_map && !a.over && !a.registering,
@@ -344,10 +387,11 @@ pub open spec fn renabled(a: RAttach, e: REvent) -> bool {
 }
 
 pub open spec fn rstep(needs_device: bool, a: RAttach, e: REvent) -> RAttach {
-    let fate = drop_fate_spec(needs_device, a.registered, a.saved, a.registering);
+    let fate = drop_fate_spec(needs_device, a.registered, a.saved, a.live, a.registering);
     match e {
         REvent::Create => RAttach { in_map: true, ..a },
         REvent::Save => RAttach { saved: true, ..a },
+        REvent::GoLive => RAttach { live: true, ..a },
         REvent::StartRegister => RAttach { registering: true, ..a },
         REvent::RegisterDone { ok } => RAttach {
             registering: false,
@@ -357,19 +401,19 @@ pub open spec fn rstep(needs_device: bool, a: RAttach, e: REvent) -> RAttach {
         },
         REvent::Finish => match fate {
             Fate::Keep => RAttach { over: true, ..a },
-            Fate::Unwind => RAttach { in_map: false, registered: false, device: false, over: true, ..a },
+            Fate::Unwind => RAttach { in_map: false, registered: false, device: false, live: false, over: true, ..a },
         },
         REvent::ClientGone => match fate {
             Fate::Keep => RAttach { over: true, ..a },
             Fate::Unwind => RAttach { over: true, pending: true, ..a },
         },
-        REvent::Cleanup => RAttach { in_map: false, registered: false, device: false, pending: false, ..a },
+        REvent::Cleanup => RAttach { in_map: false, registered: false, device: false, live: false, pending: false, ..a },
         REvent::LateRegisterDone { ok } => RAttach { registering: false, device: ok || a.device, ..a },
     }
 }
 
 pub open spec fn rstart() -> RAttach {
-    RAttach { in_map: false, registering: false, registered: false, device: false, saved: false, over: false, pending: false }
+    RAttach { in_map: false, registering: false, registered: false, device: false, saved: false, live: false, over: false, pending: false }
 }
 
 /// The invariant over every reachable state: the guard's flag means a device exists and no registration is running; an unwind in flight belongs
@@ -378,8 +422,9 @@ pub open spec fn rstart() -> RAttach {
 pub open spec fn rinv(needs_device: bool, a: RAttach) -> bool {
     &&& a.registered ==> (a.device && !a.registering)
     &&& a.pending ==> a.over
+    &&& a.live ==> a.in_map
     &&& (a.registering && !a.over) ==> a.in_map
-    &&& (a.over && !a.pending && a.in_map) ==> (a.saved && (!needs_device || a.registered))
+    &&& (a.over && !a.pending && a.in_map) ==> (a.saved && a.live && (!needs_device || a.registered))
 }
 
 pub proof fn lemma_the_start_is_in_the_registration_invariant(needs_device: bool)
