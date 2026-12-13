@@ -2760,12 +2760,6 @@ impl ExportRouter {
             let cache = WriteCache::open(cache_config)?;
             info!("Recovering write cache for export '{}'...", name);
             let cache = cache.finish_recovery().await?;
-            // The local state file and WAL seed the counter; a relocated export has neither, so the store's cuts raise it above every
-            // sequence the export has cut (`seq_counter::seeded_value`; `mut_seed_ignores_store` turns it red).
-            {
-                let cuts = content_store.cut_sequences(&name).await.map_err(RouterError::ContentStore)?;
-                cache.seed_sequence(&cuts);
-            }
             info!("Export '{}' cache ready", name);
 
             let (g, l) = cache.held_token();
@@ -7858,10 +7852,11 @@ mod tests {
         router.snapshot_export_owned("fence-vol", None, Some("cap-other")).await.unwrap();
     }
 
-    /// A relocated export (the same store, a node with no local state file or WAL) cuts above every sequence the first node cut, so no later cut
-    /// reuses or sits below an earlier one (`seq_counter::seeded_value`; red under `mut_seed_ignores_store`).
+    /// A relocated volume (the same store, a node with no local state file or WAL, so a write counter that restarts) cuts above every slot the
+    /// first node cut: a snapshot is named by its W-cut's `published`, never by the WAL counter (`head_kernel::cut_slot`; red under
+    /// `mut_cut_names_by_wal_counter`, DESIGN-v5.2-delta T2.2a). A cut with no dirty block still has its own slot (CE-11).
     #[tokio::test]
-    async fn test_a_relocated_export_cuts_above_every_earlier_cut() {
+    async fn a_relocated_volume_cuts_above_every_earlier_slot() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (dir_a, dir_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let node_a = create_test_router_on(&dir_a, store.clone()).await;
@@ -7878,7 +7873,9 @@ mod tests {
         handler.write(4096, &[0xBB; 4096], false).await.unwrap();
         let second = node_b.snapshot_export_owned("move-vol", None, Some("cap-b")).await.unwrap();
         assert!(second.sequence > first.sequence, "{} must be above {}", second.sequence, first.sequence);
-        assert_eq!(node_b.list_export_snapshots("move-vol").await.unwrap(), vec![first.sequence, second.sequence]);
+        let empty = node_b.snapshot_export_owned("move-vol", None, Some("cap-c")).await.unwrap();
+        assert!(empty.sequence > second.sequence, "an empty cut still takes its own slot: {} must be above {}", empty.sequence, second.sequence);
+        assert_eq!(node_b.list_export_snapshots("move-vol").await.unwrap(), vec![first.sequence, second.sequence, empty.sequence]);
     }
 
     /// An owned cut whose request is older than the bound writes no marker and no manifest, so a closed tag's marker can expire.
@@ -8758,13 +8755,14 @@ mod tests {
     async fn a_snapshots_tag_whose_snapshot_vanishes_is_taken_back() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
-        // The cut's sequence is the write counter: the snapshot's key is known once it is cut, so cut first and tag that snapshot's bytes.
+        // A cut's sequence is its own W-cut's slot, and every cut takes the next one (CE-11), even with no write between: the tag's cut is the
+        // slot after the probe's, so its snapshot's key is known once the probe is cut.
         let probe = router.snapshot_export("src", None).await.unwrap();
-        let seq = probe.sequence;
+        let seq = probe.sequence + 1;
         let victim = format!("test/exports/src/snapshots/src/{seq:020}");
         *store.vanish_on_put.lock() = Some(("/manifests/rel2".to_string(), victim));
         let tagged = router.snapshot_export("src", Some("rel2")).await;
-        // The second cut shares the sequence (no write between): its snapshot is the one the tag's recheck reads.
+        // The second cut's snapshot is the one the tag's recheck reads.
         match tagged {
             Err(_) => {}
             Ok(r) => assert_eq!(r.sequence, seq),

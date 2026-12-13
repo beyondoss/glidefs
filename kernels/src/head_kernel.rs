@@ -38,7 +38,7 @@
 //! [`thm_head_inc_is_fixed`]; slot rule [`thm_may_name_is_strict`], [`thm_a_commit_names_only_pending_keys`], [`thm_a_passed_slot_is_never_named`],
 //! [`thm_a_higher_token_key_is_pending`], [`thm_a_lower_token_key_is_never_pending`], [`thm_a_late_key_of_a_superseded_holder_is_not_pending`];
 //! [`thm_purging_is_terminal`], [`thm_life_moves_forward_only`]; [`thm_step_keeps_unowned_fields`]; F2 [`thm_a_fresh_predecessor_never_moves_the_chain`],
-//! [`thm_an_owned_head_is_minted_only_by_adoption`], [`thm_a_cas_is_conditioned_on_its_predecessors_version`]; [`thm_every_cut_has_its_own_commit`];
+//! [`thm_an_owned_head_is_minted_only_by_adoption`], [`thm_a_cas_is_conditioned_on_its_predecessors_version`]; [`thm_every_cut_has_its_own_commit`], [`thm_a_cuts_slot_is_its_commits_published`];
 //! [`thm_head_names_only_stored_content`]; [`thm_head_codec_roundtrip`], [`thm_decode_admits_only_valid_heads`]; [`thm_create_mints_the_inc`];
 //! [`thm_a_purge_destroys_only_its_expected_incarnation`]; F1 [`thm_one_slot_lost_per_attach`], [`thm_rebase_only_if_the_commit_chain_is_unmoved`],
 //! [`thm_slot_lost_is_one_foreign_commit_on_the_attach_version`], [`thm_any_other_equal_token_move_is_a_live_peer`],
@@ -1305,6 +1305,45 @@ pub proof fn thm_every_cut_has_its_own_commit(pred: Head, ev: OwnedEvent)
         made_o(pred, ev).published == pred.published + 1,
         made_o(pred, ev).published >= 1,
         made_o(pred, ev).cut_hw >= made_o(pred, ev).published,
+{
+}
+
+/// The slot a cut names (DESIGN-v5.2-delta T2.2a): the `published` of its own W-cut commit and nothing else. The write counter of the local WAL
+/// (`wal`) orders this node's writes and names no store object.
+pub open spec fn cut_slot_spec(committed_published: u64, wal: u64) -> u64 {
+    committed_published
+}
+
+/// What every object a cut names (owner marker, snapshot, ...) is keyed by: the commit's `published`, whatever the WAL counter reads.
+#[cfg(not(feature = "mut_cut_names_by_wal_counter"))]
+pub fn cut_slot(committed_published: u64, wal: u64) -> (r: u64)
+    ensures
+        r == cut_slot_spec(committed_published, wal),
+{
+    committed_published
+}
+
+/// Mutation: the cut is named by the WAL counter (a relocated volume's counter restarts below an earlier node's slots).
+#[cfg(feature = "mut_cut_names_by_wal_counter")]
+pub fn cut_slot(committed_published: u64, wal: u64) -> (r: u64)
+    ensures
+        r == cut_slot_spec(committed_published, wal),
+{
+    wal
+}
+
+/// T2.2a: a cut's slot is its commit's `published`, whatever any WAL counter holds, and sits above every earlier cut's (`cut_hw <= published`
+/// holds of every head the chain makes).
+pub proof fn thm_a_cuts_slot_is_its_commits_published(pred: Head, ev: OwnedEvent, wal: u64)
+    requires
+        ev is Commit,
+        ev->Commit_cut,
+        step_owned_spec(pred, ev) is Ok,
+        pred.cut_hw <= pred.published,
+    ensures
+        cut_slot_spec(made_o(pred, ev).published, wal) == made_o(pred, ev).published,
+        cut_slot_spec(made_o(pred, ev).published, wal) > pred.cut_hw,
+        cut_slot_spec(made_o(pred, ev).published, wal) > pred.published,
 {
 }
 
