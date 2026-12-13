@@ -5411,11 +5411,7 @@ mod tests {
         ("detach clean: tag", (1, 0, 2, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-<<<<<<< HEAD
         ("purge, held on this node", (1, 1, 2, 2, 3)),
-=======
-        ("purge, held on this node", (2, 1, 1, 2, 5)),
->>>>>>> origin/layout-v51
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
@@ -5424,11 +5420,7 @@ mod tests {
         ("detach clean: tag", (1, 0, 2, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-<<<<<<< HEAD
         ("purge, held on this node", (1, 1, 2, 2, 3)),
-=======
-        ("purge, held on this node", (2, 1, 1, 2, 5)),
->>>>>>> origin/layout-v51
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach

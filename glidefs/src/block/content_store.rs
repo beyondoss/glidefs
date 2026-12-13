@@ -3057,11 +3057,6 @@ mod tests {
         }
     }
 
-<<<<<<< HEAD
-    /// A purge deletes no pack and no snapshot object (D13: the collector is the only deleter): the keys `ContentStore` writes a pack
-    /// under are the keys the gate refuses, and what a purge does delete (the owner markers `so/` of the incarnation) leaves the pack, the
-    /// manifest and the snapshot object in the store. The inc tomb is written for the collector.
-=======
     /// s3.3 through the production upload: a pack over the multipart cutoff and one under it land as the bytes `assemble_pack` makes of
     /// the same blocks, so a key's bytes do not depend on which path wrote it.
     #[tokio::test]
@@ -3098,9 +3093,9 @@ mod tests {
         }
     }
 
-    /// A purge deletes no pack (the refusal of `glidefs_kernels::purge_gate::purge_gate`): the keys `ContentStore` writes a pack
-    /// under are the keys the gate refuses, and purging a disk leaves its pool's packs in the store.
->>>>>>> origin/layout-v51
+    /// A purge deletes no pack and no snapshot object (D13: the collector is the only deleter): the keys `ContentStore` writes a pack
+    /// under are the keys the gate refuses, and what a purge does delete (the owner markers `so/` of the incarnation) leaves the pack, the
+    /// manifest and the snapshot object in the store. The inc tomb is written for the collector.
     #[tokio::test]
     async fn a_purge_leaves_every_pack_and_snapshot_in_the_store() {
         use futures::TryStreamExt;
