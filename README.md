@@ -117,8 +117,7 @@ PUT is idempotent. Same size → returns current state. Larger size → grows th
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/exports` | GET | List exports (includes transport + device path) |
-| `/api/exports/{name}` | PUT | Create or resize export by name. To fork, set `from` to `"image:<name>"`, `"volume:<name>"`, or `"snapshot:<id>"`. |
-| `/api/resolve/{name}` | GET | Resolve a volume's location (`s3_prefix`, `manifest_name`, …) by name — reads S3 directly, works on any node. |
+| `/api/exports/{name}` | PUT | Create or resize export by name. Every name route carries `?intent=create|attach` (PUT only), `pool`, `inc` (32-hex incarnation; stale gives 409 `stale_record`); a PUT also carries `holder=<node>:<incarnation>` and `class`. To fork, set `from` to `"image:<name>"`, `"volume:<name>"`, or `"snapshot:<id>"`. |
 | `/api/images/{name}` | GET | Resolve a blessed image's location (`pool`, `manifest`) by name. |
 | `/api/exports/{name}` | GET | Get export info |
 | `/api/exports/{name}` | DELETE | Remove export. `?purge=true` deletes local cache and all S3 snapshots. |
