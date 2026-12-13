@@ -7,7 +7,7 @@
 use crate::block::metrics::prometheus_header;
 use glidefs_kernels::attach_kernel;
 use crate::block::registry::FromRef;
-use crate::block::router::{ExportInfo, ExportRouter, RouterError, UnsavedAttempt};
+use crate::block::router::{ExportInfo, ExportRouter, PendingLive, RouterError, UnsavedAttempt};
 use crate::block::write_cache::CacheError;
 use crate::config::{ExportConfig, ExportKind};
 use crate::task;
@@ -458,7 +458,15 @@ async fn create_or_attach_volume(
     let my_lease = req.lease_revision.unwrap_or(0);
 
     // Already attached on this node → resize-or-noop (idempotent create).
-    if let Some(export) = router.get_export_info(name).await {
+    let looked_up = router.get_export_info(name).await;
+    router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
+    if let Some(export) = looked_up {
+        // A create of this name is between its recheck and the acknowledgement of its head's `Live` PUT: its export is in the map but must not be
+        // handed to a retry (a device, a 200) until the create answers. The map is read FIRST and the hold second: the create inserts the hold
+        // before the export becomes visible and drops it after the `Live` ack, so an export seen here with no hold has an acknowledged head.
+        if router.is_going_live(name) {
+            return going_live_response(name);
+        }
         // Re-PUT of an already-attached export: re-run the fence. A strictly
         // higher composite token (the same instance re-placed cross-node OR
         // re-forked same-node) seizes and is honored; a stale token is rejected.
@@ -621,19 +629,26 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_for(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref())
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref())
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
     match create_result {
-        Ok(()) => {
+        Ok(pending) => {
+            // The create found the export already in the map (another create of the name): the same rule as the re-PUT above, hold read after the map.
+            if pending.is_none() && router.is_going_live(name) {
+                return going_live_response(name);
+            }
             // From here the export is in the map without its definition or its device: if the client goes away (this future is dropped)
             // before the attach is whole, the guard asks `attach_kernel::attach_fate` and unwinds it.
             let needs_device = cfg!(target_os = "linux") && transport == "ublk";
             if let Some(a) = &attempt {
                 router.stamp_writer(name, a);
             }
-            let mut attach = AttachGuard::new(router, name, &transport, needs_device, attempt.take());
+            // A fork's head is still `Creating`: its `Live` PUT runs beside the io below, and nothing answers success until it is acknowledged.
+            let (head_create_ms, recheck_ms) = pending.as_ref().map_or((0, 0), |p| (p.head_create_ms, p.recheck_ms));
+            let live_handle = pending.as_ref().map(PendingLive::handle);
+            let mut attach = AttachGuard::new(router, name, &transport, needs_device, attempt.take(), pending);
             // Attach-time fence + seize, BEFORE persisting the index, registering
             // the device, or serving any I/O. A rejected attach has uploaded zero
             // data packs, so there is nothing to orphan — this is what prevents
@@ -643,7 +658,7 @@ async fn create_or_attach_volume(
                 Ok(crate::block::fence::Fence::Grant) => {}
                 Ok(crate::block::fence::Fence::Reject) => {
                     attach.finish();
-                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
+                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref(), false).await;
                     return error_response(
                         StatusCode::CONFLICT,
                         &format!(
@@ -654,7 +669,7 @@ async fn create_or_attach_volume(
                 }
                 Err(e) => {
                     attach.finish();
-                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
+                    unwind_unsaved(router, name, &transport, attach.attempt.as_ref(), false).await;
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &format!("attach fence failed for '{name}': {e}"),
@@ -678,18 +693,43 @@ async fn create_or_attach_volume(
             {
                 attach.registering = true;
             }
+            let saved_seen = Arc::clone(&attach.saved_seen);
+            let save = async {
+                let r = save_definition(router, &effective, defined).await;
+                if r.is_ok() {
+                    saved_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                r
+            };
+            let t_live = Instant::now();
+            let live = async {
+                match &live_handle {
+                    Some(h) => {
+                        let r = h.live().await;
+                        (r, t_live.elapsed().as_millis() as u64)
+                    }
+                    None => (Ok(()), 0),
+                }
+            };
             #[cfg(target_os = "linux")]
-            let (save_result, register_result) = tokio::join!(
-                save_definition(router, &effective, defined),
+            let (save_result, register_result, (live_result, live_ms)) = tokio::join!(
+                save,
                 router.register_device(name, &transport),
+                live,
             );
             #[cfg(target_os = "linux")]
             {
                 attach.registering = false;
             }
             #[cfg(not(target_os = "linux"))]
-            let save_result = save_definition(router, &effective, defined).await;
+            let (save_result, (live_result, live_ms)) = tokio::join!(save, live);
             attach.saved = save_result.is_ok();
+            // The head is `Live` (acknowledged), or the create needed no `Live`: the only state `attach_fate` keeps.
+            attach.live = live_result.is_ok();
+            if let Err(e) = &live_result {
+                router.count_create_live_failure();
+                error!(export = %name, error = %e, "the head's Creating -> Live PUT failed beside the attach's io: unwinding the create");
+            }
             #[cfg(target_os = "linux")]
             {
                 attach.registered = register_result.is_ok();
@@ -703,9 +743,15 @@ async fn create_or_attach_volume(
             // and never re-attempt the S3 write; a ublk export without its device is unusable and a retry would hit the same check:
             // tear it down and say why, never answer 201 with no device. An NBD export is also served over TCP, so a missing /dev/nbdN
             // is not a failure.
-            if attach_kernel::attach_fate(needs_device, attach.registered, attach.saved) == attach_kernel::Fate::Unwind {
+            if attach_kernel::attach_fate(needs_device, attach.registered, attach.saved, attach.live) == attach_kernel::Fate::Unwind {
                 attach.finish();
-                unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
+                unwind_unsaved(router, name, &transport, attach.attempt.as_ref(), !attach.live && attach.saved).await;
+                if let Err(e) = live_result {
+                    return error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &format!("Export head not made live ({e}); in-memory state cleaned up, retry the request"),
+                    );
+                }
                 if let Err(e) = save_result {
                     return error_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -736,6 +782,9 @@ async fn create_or_attach_volume(
                 export = %name,
                 fork = is_fork,
                 create_export_ms = create_ms,
+                head_create_ms,
+                recheck_ms,
+                live_ms,
                 io_ms = t_io.elapsed().as_millis() as u64,
                 total_ms = t_handler.elapsed().as_millis() as u64,
                 "PUT /api/exports timing"
@@ -756,12 +805,34 @@ async fn create_or_attach_volume(
         }
         // 409: restore in place is refused (D29); the caller forks the snapshot to a new name.
         Err(e @ RouterError::RestoreInPlace(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
+        // 503: the fork's source volume has a head its create has not made Live; the retry reads it once acknowledged.
+        Err(e @ RouterError::SourceNotLive(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         // 404: the volume's manifest is not in the store. Typed, so a client never reads the text of a 500.
         Err(e @ RouterError::ManifestMissing(_)) => {
             error_response(StatusCode::NOT_FOUND, &format!("{MANIFEST_MISSING_PREFIX} {e}"))
         }
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+/// The volume name a route carries, in the one segment position that carries it (the routes of `handle_request`): `exports/{name}[/..]`,
+/// `resolve/{name}`, `images/{name}`, `manifests/{prefix}/{name}`, `manifests/{prefix}/bases/{name}`, `bless|profile/{prefix}/{name}`. A pool
+/// prefix, a snapshot sequence or an owner is not a volume name.
+fn volume_name_of<'a>(parts: &[&'a str]) -> Option<&'a str> {
+    match parts {
+        ["api", "exports", name, ..] | ["api", "resolve", name] | ["api", "images", name] => Some(name),
+        ["api", "manifests", _, "bases", name] | ["api", "manifests", _, name] => Some(name),
+        ["api", "bless" | "profile", _, name] => Some(name),
+        _ => None,
+    }
+}
+
+/// A create of `name` has not yet acknowledged its head's `Live` PUT: every other request for the name is told to retry.
+fn going_live_response(name: &str) -> Response<BoxBody> {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &format!("create of '{name}' is still completing its head; retry the request"),
+    )
 }
 
 /// Write a volume's definition: create-only when the request read it as absent (`defined` false), else the read-and-compare save.
@@ -772,8 +843,9 @@ async fn save_definition(router: &ExportRouter, config: &ExportConfig, defined: 
 /// Unwind a failed attach (`unwind_failed_create`): a volume this create made (no definition before it: `defined` false) also loses the store
 /// state the create wrote, decided by `attach_kernel::unwind_purge`; a re-attach of a defined volume only leaves the map. A failed purge is
 /// counted and its durable intent stays for the sweep.
-async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) {
-    if let Err(e) = router.unwind_failed_create(name, transport, attempt).await {
+/// `saved_here`: the attach's head never went `Live` and it saved the definition itself (see `unwind_failed_create_with`); else false.
+async fn unwind_unsaved(router: &ExportRouter, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>, saved_here: bool) {
+    if let Err(e) = router.unwind_failed_create_with(name, transport, attempt, saved_here).await {
         error!(export = %name, error = %e, "unwind of a failed create left its store state to the sweep");
     }
 }
@@ -792,13 +864,19 @@ struct AttachGuard {
     attempt: Option<UnsavedAttempt>,
     registered: bool,
     saved: bool,
+    /// The head is `Live` (acknowledged), or its create left none pending. False while a fork's `Live` PUT is unacknowledged.
+    live: bool,
+    /// The definition's save completed (set by the save arm itself, so a cancelled join still tells): the drop's unwind owns what it wrote.
+    saved_seen: Arc<std::sync::atomic::AtomicBool>,
+    /// The fork head's pending `Live` (and its hold on the name): kept until the attach ends, and handed to the spawned unwind of a dropped one.
+    pending: Option<PendingLive>,
     /// `register_device` is in flight (set before the join, cleared after it): true at a drop means the registration was cut off.
     registering: bool,
     finished: bool,
 }
 
 impl AttachGuard {
-    fn new(router: &Arc<ExportRouter>, name: &str, transport: &str, needs_device: bool, attempt: Option<UnsavedAttempt>) -> Self {
+    fn new(router: &Arc<ExportRouter>, name: &str, transport: &str, needs_device: bool, attempt: Option<UnsavedAttempt>, pending: Option<PendingLive>) -> Self {
         Self {
             router: Arc::clone(router),
             name: name.to_string(),
@@ -807,6 +885,9 @@ impl AttachGuard {
             attempt,
             registered: false,
             saved: false,
+            live: pending.is_none(),
+            saved_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pending,
             registering: false,
             finished: false,
         }
@@ -823,20 +904,51 @@ impl Drop for AttachGuard {
         if self.finished {
             return;
         }
-        if attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.registering) == attach_kernel::Fate::Keep {
+        if attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.live, self.registering) == attach_kernel::Fate::Keep {
             return;
         }
         warn!(export = %self.name, "attach interrupted before it was whole; tearing the export down");
         let router = Arc::clone(&self.router);
         let (name, transport, attempt) = (std::mem::take(&mut self.name), std::mem::take(&mut self.transport), self.attempt.take());
+        let pending = self.pending.take();
+        // The head never went `Live` and the definition's save had completed: the unwind owns the definition (`unwind_failed_create_with`), counted
+        // with the live failures. A save still in flight when the join was cut off is not known to have landed: it stays for the retry, which
+        // completes the same head by its definition.
+        let unlive = !self.live && pending.is_some();
+        let saved_here = unlive && self.saved_seen.load(std::sync::atomic::Ordering::SeqCst);
+        if unlive {
+            router.count_create_live_failure();
+        }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // The attempt moves into the task: it stays live (the sweep leaves its intent) until the unwind has run.
-            handle.spawn(async move { unwind_unsaved(&router, &name, &transport, attempt.as_ref()).await });
+            // The attempt moves into the task: it stays live (the sweep leaves its intent) until the unwind has run. So does the head's hold on the
+            // name: a re-PUT is not handed an export whose head is still `Creating` until the unwind has removed it.
+            handle.spawn(async move {
+                unwind_unsaved(&router, &name, &transport, attempt.as_ref(), saved_here).await;
+                drop(pending);
+            });
         } else {
-            // No runtime to run the unwind on: the export stays in the map until restart. Never silent. The attempt's intent is already durable;
-            // it leaves the live set as `attempt` drops here, and the sweep (or the next start's) decides it.
-            router.count_skipped_unwind(&name, attempt.as_ref());
-            error!(export = %name, "attach interrupted with no runtime to unwind it on: its intent is left to the sweep");
+            // No runtime on this thread. The guard lives in the create's spawned task (`handle_request`), so this is reached only when the task is
+            // dropped off a runtime thread, i.e. while a runtime is being torn down (the process is exiting). Unwind it anyway, synchronously, on a
+            // private runtime: the export leaves the map, its device goes, the head and the definition are purged, and only then is the name
+            // released, so the same code is right if a server is still serving.
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => {
+                    rt.block_on(unwind_unsaved(&router, &name, &transport, attempt.as_ref(), saved_here));
+                    drop(pending);
+                }
+                Err(e) => {
+                    // Nothing can unwind it: owed whole to the sweep, counted (a registered device is left too), and the name stays held for the
+                    // life of the process, never released into a re-PUT that would be handed an export whose head is `Creating`.
+                    router.count_skipped_unwind(&name, attempt.as_ref());
+                    if self.registered {
+                        router.count_device_left(&name);
+                    }
+                    if let Some(p) = pending {
+                        std::mem::forget(p);
+                    }
+                    error!(export = %name, error = %e, "attach interrupted with no runtime and none could be built: its intent is left to the sweep, the name stays held");
+                }
+            }
         }
     }
 }
@@ -856,6 +968,19 @@ where
     let uri = req.uri().clone();
     let path = uri.path().to_string();
     let path_parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+
+    // Every request that names a held name, other than the create's own PUT (which orders its own check after the map read), is refused while
+    // that name's create waits on its head's `Live` PUT: a DELETE (purge), drain, snapshot, tag, promote, a bless or profile, a manifest HEAD or a
+    // resolve must not read or act on a head still `Creating`. Only the segment that carries a volume name is read (`volume_name_of`): a pool
+    // prefix, a snapshot sequence or an owner that equals a held name is not that volume. instd's cleanup DELETE of a held name gets this 503
+    // only while the create is in flight; the hold is released when the create ends (acknowledged or unwound).
+    let is_create_put = method == Method::PUT && matches!(path_parts.as_slice(), ["api", "exports", _]);
+    if !is_create_put
+        && let Some(held) = volume_name_of(&path_parts)
+        && router.is_going_live(held)
+    {
+        return Ok(going_live_response(held));
+    }
 
     let response = match (method.clone(), path_parts.as_slice()) {
         // GET /api/exports - List all exports
@@ -1693,6 +1818,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_local_file_remove_failures_total Exports whose local cache, WAL or metadata file could not be removed by a failed-create unwind or a handoff forget: the file stays until the name is purged (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_local_file_remove_failures_total counter");
                 let _ = writeln!(output, "glidefs_local_file_remove_failures_total {}", router.local_file_remove_failures());
+                let _ = writeln!(output, "# HELP glidefs_create_live_failures_total Creates unwound because the head's Creating -> Live PUT, run beside the attach's io, failed");
+                let _ = writeln!(output, "# TYPE glidefs_create_live_failures_total counter");
+                let _ = writeln!(output, "glidefs_create_live_failures_total {}", router.unlive_creates());
                 let _ = writeln!(output, "# HELP glidefs_fork_rollback_failures_total Failed forks whose child manifest could not be removed or read: it may remain and pins its packs");
                 let _ = writeln!(output, "# TYPE glidefs_fork_rollback_failures_total counter");
                 let _ = writeln!(output, "glidefs_fork_rollback_failures_total {}", router.fork_rollback_failures());
@@ -1729,6 +1857,7 @@ where
             // Effects that failed and left something behind (failloud): alert on any increase.
             crate::failloud::write_prometheus(&mut output);
             crate::metastore::write_prometheus(&mut output);
+            crate::head::write_prometheus(&mut output);
             #[cfg(all(feature = "ublk", target_os = "linux"))]
             {
                 use std::fmt::Write;
@@ -1752,6 +1881,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_take_back_failed_total Deletes of an object whose PUT errored (so it may have landed) that failed too; the key stays owed and is retried");
                 let _ = writeln!(output, "# TYPE glidefs_take_back_failed_total counter");
                 let _ = writeln!(output, "glidefs_take_back_failed_total {}", crate::block::content_store::take_backs_failed());
+                let _ = writeln!(output, "# HELP glidefs_slot_lost_unreadable_total Writers fenced because the stored manifest of a slot-lost commit could not be read");
+                let _ = writeln!(output, "# TYPE glidefs_slot_lost_unreadable_total counter");
+                let _ = writeln!(output, "glidefs_slot_lost_unreadable_total {}", crate::block::content_store::slot_lost_unreadable());
             }
             {
                 use crate::block::pack::{ABORT_ABANDONED, ABORT_ABORTED, ABORT_RETRIED, ABORT_SHUTDOWN_PENDING, ABORT_UNSCHEDULED};
@@ -2093,7 +2225,7 @@ mod tests {
         let src = include_str!("api.rs");
         let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("tests module")];
         let drop_impl = &prod[prod.find("impl Drop for AttachGuard").expect("Drop")..];
-        assert!(drop_impl.contains("attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.registering)"));
+        assert!(drop_impl.contains("attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.live, self.registering)"));
         assert!(!drop_impl[..drop_impl.find("\n}\n").unwrap()].contains("attach_kernel::attach_fate("));
         let set = prod.find("attach.registering = true;").expect("registering set");
         let join = prod.find("tokio::join!(").expect("join");
@@ -2753,6 +2885,13 @@ mod tests {
         fail_puts: std::sync::atomic::AtomicBool,
         /// The next this-many PUTs of the definition `vol1/export.json` fail without landing: the create has written its manifest, then cannot save.
         fail_definition_puts: std::sync::atomic::AtomicU32,
+        /// The next this-many If-Match PUTs of the volume `vol1`'s head (`Creating -> Live`) fail without landing.
+        fail_live_puts: std::sync::atomic::AtomicU32,
+        /// While set, the `Creating -> Live` PUT of `vol1`'s head never answers (it signals `live_stalled` first): the create's join is cut off there.
+        stall_live: std::sync::atomic::AtomicBool,
+        live_stalled: tokio::sync::Notify,
+        /// Signalled when `vol1`'s definition PUT has landed.
+        def_saved: tokio::sync::Notify,
         /// The next this-many DELETEs of the volume `vol1`'s head fail.
         fail_manifest_deletes: std::sync::atomic::AtomicU32,
     }
@@ -2763,6 +2902,10 @@ mod tests {
                 inner: object_store::memory::InMemory::new(),
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
                 fail_definition_puts: std::sync::atomic::AtomicU32::new(0),
+                fail_live_puts: std::sync::atomic::AtomicU32::new(0),
+                stall_live: std::sync::atomic::AtomicBool::new(false),
+                live_stalled: tokio::sync::Notify::new(),
+                def_saved: tokio::sync::Notify::new(),
                 fail_manifest_deletes: std::sync::atomic::AtomicU32::new(0),
             }
         }
@@ -2813,7 +2956,31 @@ mod tests {
                     source: Box::new(std::io::Error::other("503 SlowDown: the definition was not saved")),
                 });
             }
-            self.inner.put_opts(location, payload, opts).await
+            if location.as_ref().ends_with(&crate::head::key_of("vol1"))
+                && matches!(opts.mode, object_store::PutMode::Update(_))
+                && self.stall_live.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.live_stalled.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if location.as_ref().ends_with(&crate::head::key_of("vol1"))
+                && matches!(opts.mode, object_store::PutMode::Update(_))
+                && self
+                    .fail_live_puts
+                    .fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return Err(object_store::Error::Generic {
+                    store: "PutFailingStore",
+                    source: Box::new(std::io::Error::other("503 SlowDown: the head was not made live")),
+                });
+            }
+            let is_definition = location.as_ref().ends_with("/vol1/export.json");
+            let r = self.inner.put_opts(location, payload, opts).await;
+            if is_definition && r.is_ok() {
+                self.def_saved.notify_one();
+            }
+            r
         }
 
         async fn put_multipart_opts(
@@ -4404,10 +4571,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 3 GETs (the name's `export.json`, the source's index entry, the base's boot-set), 1 HEAD (the recheck of the
+        // Pin: a fork PUT is 4 GETs (the name's `export.json`, the source's index entry, the base's boot-set, and the source volume's head: a snapshot is read only through an acknowledged head, `SourceNotLive`), 1 HEAD (the recheck of the
         // snapshot's manifest after the child head is created: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
         // head `Creating`, the child head `Live`, the definition), 0 LISTs. v5.1 s6: one more PUT than the manifest-object fork it replaces (see the PR).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 3, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -4571,6 +4738,299 @@ mod tests {
         assert_eq!(after, before, "a failed tokened fork left objects in the store");
     }
 
+    /// The fork's `Creating -> Live` PUT runs beside the definition save and the device registration. When it fails, the create answers 503, the
+    /// export (and the device it registered, if any) leaves the map, the child head the create wrote is deleted, and the failure is counted: the
+    /// attach is kept only for a head acknowledged `Live` (`attach_kernel::attach_fate`). Red under `mut_attach_answers_before_live` (201 on a `Creating` head).
+    /// The same name then creates cleanly.
+    #[tokio::test]
+    async fn a_fork_whose_live_put_fails_is_unwound_and_answers_503() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        let mut before = keys(&store).await;
+        before.sort();
+
+        store.fail_live_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a head that is not Live is never answered 201");
+        assert!(router.get_export_info("vol1").await.is_none(), "the export (and its device) left the map");
+        assert!(!router.is_going_live("vol1"), "the name is released");
+        assert_eq!(router.unlive_creates(), 1, "the compensation is counted, once");
+        assert_eq!(store.fail_live_puts.load(std::sync::atomic::Ordering::SeqCst), 0, "the fault fired");
+        let mut after = keys(&store).await;
+        after.sort();
+        assert_eq!(after, before, "the child head the create wrote was deleted: nothing stays in the store");
+
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(&from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "the retry creates the volume");
+        assert_eq!(router.unlive_creates(), 1);
+    }
+
+    /// A fork's `Live` PUT is unacknowledged: every request that names the export other than the create's own is answered 503 (the PUT, a DELETE,
+    /// a GET), for an export that is in the map. The map is read before the hold (`create_or_attach_volume`), so an export seen with no hold is
+    /// acknowledged. Red before: the PUT and DELETE were answered with the export / purged it.
+    #[tokio::test]
+    async fn a_name_whose_head_is_not_yet_live_answers_503_to_every_request() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+
+        // The create stops where the handler's join starts: export in the map, head Creating, name held.
+        let config = crate::config::ExportConfig {
+            name: "vol1".to_string(),
+            size_gb: 0.01,
+            s3_prefix: Some("base".to_string()),
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        let pending = router
+            .create_export_deferred(config, false, Some("base"), Some(snap.sequence), None)
+            .await
+            .unwrap()
+            .expect("a fork into a new name is deferred");
+        assert!(router.get_export_info("vol1").await.is_some());
+        for (m, uri) in [(Method::PUT, "/api/exports/vol1"), (Method::DELETE, "/api/exports/vol1"), (Method::GET, "/api/exports/vol1"), (Method::POST, "/api/exports/vol1/drain")] {
+            let body = (m == Method::PUT).then_some(r#"{"size_gb": 0.01}"#);
+            let resp = request(&router, m.clone(), uri, body).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}");
+        }
+        assert!(router.get_export_info("vol1").await.is_some(), "the DELETE did not purge it");
+        drop(pending);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "released: the re-PUT is answered");
+    }
+
+    /// A fork whose source is a held name (`{"from":"volume:<held>"}`) is refused: its head is `Creating`, nobody has acknowledged it.
+    #[tokio::test]
+    async fn a_fork_from_a_held_volume_is_refused_until_its_head_is_live() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+        let config = crate::config::ExportConfig {
+            name: "vol1".to_string(),
+            size_gb: 0.01,
+            s3_prefix: Some("base".to_string()),
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        // The definition the create saves beside its `Live` PUT, so the source resolves by name and the request reaches the source read.
+        save_definition(&router, &crate::config::ExportConfig { name: "vol1".to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None }, false).await.unwrap();
+        let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
+        let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(router.get_export_info("child").await.is_none(), "nothing was forked from the held head");
+        // The handler holds no check of its own: the source read refuses a `Creating` head, so a fork that read the hold before the
+        // source's create inserted it (the window) still gets no copy. Called on the router, below the handler.
+        let child = |n: &str| crate::config::ExportConfig { name: n.to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None };
+        let e = router.create_export(child("direct"), false, Some("vol1"), None).await.unwrap_err();
+        assert!(matches!(e, RouterError::SourceNotLive(_)), "volume source: {e}");
+        let e = router.create_export(child("direct-snap"), false, Some("vol1"), Some(1)).await.unwrap_err();
+        assert!(matches!(e, RouterError::SourceNotLive(_)), "snapshot of the volume: {e}");
+        assert!(router.get_export_info("direct").await.is_none() && router.get_export_info("direct-snap").await.is_none());
+        // Released with the head still `Creating`: the source is still refused (no hold needed). Acknowledged `Live`: the fork is answered.
+        drop(pending);
+        let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a Creating head is refused even with no hold");
+    }
+
+    /// The gate reads the one segment that carries a volume name: a snapshot sequence or a manifest prefix equal to a held name is not that volume.
+    #[tokio::test]
+    async fn the_held_name_gate_reads_only_the_volume_name_segment() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+        let config = crate::config::ExportConfig {
+            name: "vol1".to_string(),
+            size_gb: 0.01,
+            s3_prefix: Some("base".to_string()),
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        for (m, uri) in [(Method::GET, "/api/exports/base/snapshots/vol1"), (Method::HEAD, "/api/manifests/vol1/other"), (Method::HEAD, "/api/manifests/vol1/bases/other"), (Method::GET, "/api/bless/vol1/other")] {
+            let resp = request(&router, m.clone(), uri, None).await;
+            assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
+        }
+        for (m, uri) in [(Method::GET, "/api/resolve/vol1"), (Method::HEAD, "/api/manifests/p/vol1"), (Method::HEAD, "/api/manifests/p/bases/vol1"), (Method::GET, "/api/bless/p/vol1"), (Method::GET, "/api/profile/p/vol1"), (Method::GET, "/api/exports/vol1/snapshots")] {
+            let resp = request(&router, m.clone(), uri, None).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}");
+        }
+        drop(pending);
+    }
+
+    /// A PUT that read the map before a create of the same name inserted its hold and export, and meets that export in `create_export`
+    /// (`Ok(None)`), is answered 503: the hold is read after the map. Pinned with a test-only seam between the two reads (`after_map_lookup`).
+    #[tokio::test]
+    async fn a_put_that_read_the_map_before_the_create_is_refused_while_the_head_is_creating() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+
+        let gate = Arc::new(crate::block::router::LookupGate::default());
+        router.set_lookup_gate(Some(Arc::clone(&gate)));
+        let put = {
+            let router = Arc::clone(&router);
+            let from = format!("snapshot:base@{}", snap.sequence);
+            tokio::spawn(async move {
+                let put_req: CreateVolumeRequest = serde_json::from_str(r#"{"size_gb": 0.01}"#).unwrap();
+                let from_ref = FromRef::parse(Some(&from)).unwrap();
+                create_or_attach_volume(&router, "vol1", &put_req, &from_ref).await.status()
+            })
+        };
+        gate.reached.notified().await; // the PUT has read the map: no export, and has not read the hold
+        router.set_lookup_gate(None);
+        let config = crate::config::ExportConfig {
+            name: "vol1".to_string(),
+            size_gb: 0.01,
+            s3_prefix: Some("base".to_string()),
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        gate.release.notify_one();
+        assert_eq!(put.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE, "the export is in the map with its head Creating");
+        drop(pending);
+    }
+
+    /// An attach dropped on a thread with no runtime (reached only while a runtime is torn down) unwinds synchronously on a private runtime,
+    /// then releases the name: the export leaves the map, the head is purged, the hold is released, and it is counted.
+    #[test]
+    fn a_guard_dropped_with_no_runtime_unwinds_then_releases_the_name() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let temp = TempDir::new().unwrap();
+        let (router, guard) = rt.block_on(async {
+            let store = Arc::new(PutFailingStore::new());
+            let router = create_test_router_with_store(&temp, store).await;
+            let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let snap = router.snapshot_export("base", None).await.unwrap();
+            let config = crate::config::ExportConfig {
+                name: "vol1".to_string(),
+                size_gb: 0.01,
+                s3_prefix: Some("base".to_string()),
+                block_size: None,
+                flush_threshold: None,
+                flush_mode: None,
+                transport: None,
+                compaction_cooldown: None,
+                source: None,
+                kind: None,
+                ublk_queues: None,
+            };
+            let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+            let guard = AttachGuard::new(&router, "vol1", "nbd", false, None, Some(pending));
+            (router, guard)
+        });
+        assert!(router.is_going_live("vol1"));
+        drop(guard); // this thread is in no runtime: the unwind runs on a private one
+        assert!(!router.is_going_live("vol1"), "released after the unwind");
+        assert!(rt.block_on(router.get_export_info("vol1")).is_none(), "the export left the map");
+        assert_eq!(router.unlive_creates(), 1, "counted");
+    }
+
+    /// The re-PUT reads the map first and the hold second (the create inserts the hold before the export is visible and drops it after the `Live`
+    /// ack), in the PUT's own lookup and after a create that found the export in the map. The order is the fix of a check-then-look race.
+    #[test]
+    fn the_put_reads_the_map_before_the_hold() {
+        let src = include_str!("api.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("tests module")];
+        let f = &prod[prod.find("async fn create_or_attach_volume(").unwrap()..];
+        let lookup = f.find("router.get_export_info(name).await").unwrap();
+        let hold = f.find("router.is_going_live(name)").unwrap();
+        assert!(lookup < hold, "the hold is read after the map");
+        assert!(f.contains("pending.is_none() && router.is_going_live(name)"), "a create that found the export in the map reads the hold after it");
+    }
+
+    /// A create cut off (its client gone) after its definition was saved and while its head's `Live` PUT is unacknowledged is unwound whole: the
+    /// export leaves the map, the definition and the head are deleted, the name is released, and it is counted with the live failures.
+    #[tokio::test]
+    async fn a_create_cut_off_before_its_head_is_live_unwinds_the_definition_it_saved() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/base/snapshot", None).await;
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        let mut before = keys(&store).await;
+        before.sort();
+
+        store.stall_live.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            // Called directly: the PUT handler runs the create in a spawned task that a client going away does not cancel
+            // (`handle_request`), so the guard's drop is reached by cancelling the create itself (task abort, shutdown, panic).
+            let put_req: CreateVolumeRequest = serde_json::from_str(&format!(r#"{{"size_gb": 0.01, "generation": 2, "lease_revision": 1}}"#)).unwrap();
+            let from_ref = FromRef::parse(Some(&format!("snapshot:{id}"))).unwrap();
+            let mut req = Box::pin(create_or_attach_volume(&router, "vol1", &put_req, &from_ref));
+            let both = async {
+                store.live_stalled.notified().await;
+                store.def_saved.notified().await;
+            };
+            tokio::select! {
+                _ = &mut req => panic!("the create answered while its Live PUT never does"),
+                _ = both => {}
+            }
+            drop(req); // the client went away with the join in flight
+        }
+        store.stall_live.store(false, std::sync::atomic::Ordering::SeqCst); // the unwind's own head PUTs answer
+        for _ in 0..500 {
+            if !router.is_going_live("vol1") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!router.is_going_live("vol1"), "the spawned unwind ran and released the name");
+        assert!(router.get_export_info("vol1").await.is_none(), "the export left the map");
+        assert_eq!(router.unlive_creates(), 1, "counted with the live failures");
+        let mut after = keys(&store).await;
+        after.sort();
+        assert_eq!(after, before, "the definition and the Creating head are gone");
+    }
+
     /// A fork copies a cached source with no HEAD of its own. When the store's object moved since it was cached, the recheck after the child
     /// is PUT rolls the child back, the stale entry is evicted, and one retry forks the source the store holds now.
     #[tokio::test]
@@ -4611,6 +5071,118 @@ mod tests {
         assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
     }
 
+    /// Requests of one op, as (GET, HEAD, PUT, LIST, DELETE).
+    type Reqs = (usize, usize, usize, usize, usize);
+
+    fn reqs_of(store: &CountingStore) -> Reqs {
+        (store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST"), store.total("DELETE"))
+    }
+
+    /// T8.3 request budget: the S3 requests of each op of a sandbox's life, driven through the HTTP API in the order instd sends them
+    /// (create from a base, detach = drain + tag + retaining delete, purge; a churn purges a detached volume by re-attaching it from its tag
+    /// first). Each op's budget is EXACT: a count below budget is a skipped fence or recheck, so it fails too (`mut_budget_at_most` in
+    /// gate-design.py is the gate that refuses a `<=` here). The numbers below are what layout-v51 does TODAY (DESIGN-v5.2-delta T-COUNTS,
+    /// "today" column); every PR that changes a request count changes a number here, deliberately, and says why.
+    ///
+    /// X (T7.6, the unattributed request of the measured AWS cycle) is NOT in these numbers and not in any hermetic run: it is a request
+    /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
+    const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
+
+    /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
+    /// Measured on layout-v51 e538b334 (n = 1: the in-memory store is deterministic). Against T-COUNTS "today": a clean detach is 7 PUTs here (drain 1, tag
+    /// 2, retaining delete 4: the four head writes of T7.1 are the delete's), create from a base is R4 H1 W3 (the head twice and `export.json`), and the
+    /// held purge is R2 H1 W1 L2 D5. The cold node reads the same objects as the warm one: this store has no latency to hide a cache behind, so a cache
+    /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
+    /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
+    const BUDGET_WARM: &[(&str, Reqs)] = &[
+        ("create from a base", (4, 1, 3, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 3, 0, 0)),
+        ("detach clean: drain", (0, 0, 1, 0, 0)),
+        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 5)),
+    ];
+    const BUDGET_COLD: &[(&str, Reqs)] = &[
+        ("create from a base", (4, 1, 3, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 3, 0, 0)),
+        ("detach clean: drain", (0, 0, 1, 0, 0)),
+        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 5)),
+    ];
+
+    /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
+    /// (drain, tag, retaining delete), the churn's re-attach from its tag, and the purge while held.
+    async fn drive_sandbox_life(router: &Arc<ExportRouter>, store: &CountingStore, vol: &str) -> Vec<(&'static str, Reqs)> {
+        let mut out = Vec::new();
+        let mut op = |label: &'static str, store: &CountingStore| {
+            out.push((label, reqs_of(store)));
+            store.reset();
+        };
+        store.reset();
+        let from = r#"{"size_gb": 0.01, "from": "image:ubuntu", "generation": 2, "lease_revision": 1}"#;
+        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "create {vol}:\n{}", store.table());
+        op("create from a base", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/snapshot"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "cut {vol}:\n{}", store.table());
+        op("cut, nothing dirty", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/drain"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "drain {vol}:\n{}", store.table());
+        op("detach clean: drain", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/tag"), Some(&format!(r#"{{"tag": "{vol}"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "tag {vol}:\n{}", store.table());
+        op("detach clean: tag", store);
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "retaining delete {vol}:\n{}", store.table());
+        op("detach clean: retaining delete", store);
+        let again = format!(r#"{{"size_gb": 0.01, "from": "image:{vol}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(&again)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "reattach {vol}:\n{}", store.table());
+        op("churn: reattach from the tag", store);
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}?purge=true&generation=2&lease_revision=1"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "purge {vol}:\n{}", store.table());
+        op("purge, held on this node", store);
+        out
+    }
+
+    /// The ops that moved off their budget, as one line each (empty: every op is exactly on budget). Prints the table either way.
+    fn check_budget(name: &str, got: &[(&'static str, Reqs)], want: &[(&str, Reqs)]) -> Vec<String> {
+        let mut table = String::new();
+        let mut bad = Vec::new();
+        for (i, (label, g)) in got.iter().enumerate() {
+            let (wl, w) = want[i];
+            assert_eq!(*label, wl, "{name}: the budget table and the drive are in the same order");
+            table.push_str(&format!("  {label:<34} GET {} HEAD {} PUT {} LIST {} DELETE {}   (budget {w:?})\n", g.0, g.1, g.2, g.3, g.4));
+            if *g != w {
+                bad.push(format!("{label}: got {g:?}, budget {w:?}"));
+            }
+        }
+        eprintln!("== request_budget ({name}); X: {X_UNATTRIBUTED} ==\n{table}");
+        bad.into_iter().map(|b| format!("{name}: {b}")).collect()
+    }
+
+    /// The request budget of the sandbox cycle (T8.3): exact counts per op on a warm node and on a cold one.
+    #[tokio::test]
+    async fn request_budget() {
+        let store = Arc::new(CountingStore::default());
+        let warm = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        // Setup, not budgeted: a blessed base (`ubuntu`).
+        assert_eq!(request(&warm, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let seq = body_json(request(&warm, Method::POST, "/api/exports/golden/snapshot", None).await).await["sequence"].as_u64().unwrap();
+        let promote = format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#);
+        assert_eq!(request(&warm, Method::POST, "/api/exports/golden/promote-base", Some(&promote)).await.status(), StatusCode::OK);
+
+        let mut moved = check_budget("warm node", &drive_sandbox_life(&warm, &store, "box-warm").await, BUDGET_WARM);
+
+        // A node that has read nothing: every cache is empty, the store is the same.
+        let cold = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        moved.extend(check_budget("cold node", &drive_sandbox_life(&cold, &store, "box-cold").await, BUDGET_COLD));
+        assert!(moved.is_empty(), "the request budget moved (exact, in either direction): update the number deliberately and say why:\n{}", moved.join("\n"));
+    }
+
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
     /// Prints p50 and p95 of the PUT's latency; `--features mut_serial_resolve` is the serial "before".
     #[tokio::test]
@@ -4649,11 +5221,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let resp = request(&router, Method::POST, "/api/exports/vol/snapshot", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        // The cut's sequence is its W-cut's slot: read it off the snapshot's id.
+        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = body["snapshot_id"].as_str().unwrap().to_string();
+        let seq: u64 = id.rsplit('@').next().unwrap().parse().unwrap();
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let entry = store.position("DELETE", "index/snapshots/vol@0.json").unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
-        let manifest = store.position("DELETE", "snapshots/vol/00000000000000000000").unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
+        let entry = store.position("DELETE", &format!("index/snapshots/vol@{seq}.json")).unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
+        let manifest = store.position("DELETE", &format!("snapshots/vol/{seq:020}")).unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
         assert!(entry < manifest, "the index entry goes before its manifest (entry at {entry}, manifest at {manifest})");
         assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
     }
