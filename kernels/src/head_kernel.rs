@@ -11,7 +11,7 @@
 //!
 //! A head write is conditioned on a predecessor, and the type of the predecessor decides what the write may change:
 //!
-//! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize, promote), none of which
+//! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize), none of which
 //!   owns the manifest or `published`, so a CAS conditioned on a fresh read can never unname a block ([`thm_a_fresh_predecessor_never_moves_the_chain`]).
 //! * [`Owned`]: a version THIS writer wrote or adopted. Its field is private and it has NO public constructor: it is minted only inside this module,
 //!   by [`attach`] (a read of the store the writer adopts: the attach/seize, the create's completion, the handoff successor's adopt), by [`write`]
@@ -168,8 +168,6 @@ pub enum FreshEvent {
     Claim { inc: u128 },
     /// Owns `def`; the held token only has to pass the fence.
     Resize { inc: u128, held: u128, def: u128 },
-    /// Owns `indexed`; the held token only has to pass the fence.
-    Promote { inc: u128, held: u128 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +214,6 @@ pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { inc, .. } => inc,
         FreshEvent::Claim { inc } => inc,
         FreshEvent::Resize { inc, .. } => inc,
-        FreshEvent::Promote { inc, .. } => inc,
     }
 }
 
@@ -233,13 +230,12 @@ pub open spec fn ev_held_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { tok, .. } => tok,
         FreshEvent::Claim { .. } => 0,
         FreshEvent::Resize { held, .. } => held,
-        FreshEvent::Promote { held, .. } => held,
     }
 }
 
 /// The fresh events that write under the fence: they carry a held token that must not be below the stored one.
 pub open spec fn fenced_write_f(ev: FreshEvent) -> bool {
-    ev is Resize || ev is Promote
+    ev is Resize
 }
 
 pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
@@ -254,7 +250,6 @@ pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
         FreshEvent::Seize { tok, .. } => FreshEvent::Seize { inc, tok },
         FreshEvent::Claim { .. } => FreshEvent::Claim { inc },
         FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
-        FreshEvent::Promote { held, .. } => FreshEvent::Promote { inc, held },
     }
 }
 
@@ -358,7 +353,19 @@ pub open spec fn step_owned_spec(pred: Head, ev: OwnedEvent) -> Result<Checked, 
     }
 }
 
-/// One write on any read: seize, claim, resize, promote. None owns the manifest or `published`.
+/// T7.2: must a commit be WRITTEN? False iff it is not a cut, the manifest it would write is the one `pred` (this writer's own version) already stores, and
+/// the sync would stamp the token `pred` already holds (`fence_kernel::sync_spec(pred.tok, held) == Some(pred.tok)`: `held == pred.tok`; a lower held token
+/// is a refusal the writer must hear, a higher one moves the token). Then the write would change nothing but `ver` and `published`
+/// ([`thm_an_elided_commit_changes_nothing_but_counters`]); a cut always commits (CE-11, `mut_cut_commit_elided`), and so does any head that is not `Live` (a `Creating` or `Purging` `V_own` is refused or
+/// moved by the commit's life check, never elided: `mut_commit_elided_when_not_live`).
+pub open spec fn commit_needed_spec(pred: Head, manifest_cid: u128, cut: bool, held: u128) -> bool {
+    (cut && !cfg!(feature = "mut_cut_commit_elided"))
+        || (pred.manifest != Manifest::Inline(manifest_cid) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
+        || fence_kernel::sync_spec(pred.tok as int, held as int) != Some(pred.tok as int)
+        || (pred.life != Life::Live && !cfg!(feature = "mut_commit_elided_when_not_live"))
+}
+
+/// One write on any read: seize, claim, resize. None owns the manifest or `published`.
 pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, Refusal> {
     match gate_spec(pred, ev_inc_f(ev)) {
         Some(r) => Err(r),
@@ -384,16 +391,6 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         tok: if cfg!(feature = "mut_resize_raises_token") { held } else { pred.tok },
                         def,
                         indexed: if cfg!(feature = "mut_step_takes_unowned_field_from_writer") { false } else { pred.indexed },
-                        ..pred
-                    }, pred.ver)),
-            },
-            FreshEvent::Promote { held, .. } => match fence_spec(pred, held) {
-                Some(r) => Err(r),
-                None => Ok(mk_checked(Head {
-                        ver: (pred.ver + 1) as u64,
-                        tok: if cfg!(feature = "mut_promote_raises_token") { held } else { pred.tok },
-                        indexed: true,
-                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
                         ..pred
                     }, pred.ver)),
             },
@@ -828,6 +825,18 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
     }
 }
 
+/// T7.2: whether a commit must be written (`commit_needed_spec`). `HeadHandle::commit` writes nothing and answers the handle's own version when this is false.
+pub fn commit_needed(v_own: &Owned, manifest_cid: u128, cut: bool, held: u128) -> (r: bool)
+    ensures
+        r == commit_needed_spec(ow_head(*v_own), manifest_cid, cut, held),
+{
+    let h = v_own.head();
+    (cut && !cfg!(feature = "mut_cut_commit_elided"))
+        || (!manifest_eq(&h.manifest, &Manifest::Inline(manifest_cid)) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
+        || held != h.tok
+        || (!life_eq(h.life, Life::Live) && !cfg!(feature = "mut_commit_elided_when_not_live"))
+}
+
 fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>)
     ensures
         r == step_owned_spec(*pred, *ev),
@@ -940,32 +949,10 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 }),
             },
         },
-        FreshEvent::Promote { inc, held } => match gate(pred, *inc) {
-            Some(x) => Err(x),
-            None => match fence(pred, *held) {
-                Some(x) => Err(x),
-                None => Ok(Checked {
-                    head: Head {
-                        fmt: pred.fmt,
-                        vol: pred.vol,
-                        inc: pred.inc,
-                        ver: pred.ver + 1,
-                        tok: if cfg!(feature = "mut_promote_raises_token") { *held } else { pred.tok },
-                        life: pred.life,
-                        def: pred.def,
-                        published: pred.published,
-                        cut_hw: pred.cut_hw,
-                        indexed: true,
-                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
-                    },
-                    cond: pred.ver,
-                }),
-            },
-        },
     }
 }
 
-/// One write on any read (seize, claim, resize, promote): none of them owns the manifest or `published`.
+/// One write on any read (seize, claim, resize): none of them owns the manifest or `published`.
 pub fn step_fresh(pred: &Fresh, ev: &FreshEvent) -> (r: Result<Checked, Refusal>)
     ensures
         r == step_fresh_spec(fr_head(*pred), *ev),
@@ -1211,7 +1198,7 @@ pub proof fn thm_step_preserves_validity(pred: Head, ev: OwnedEvent, ev2: FreshE
 }
 
 /// CE-B: each writer changes only the fields it owns; every other field is copied from `pred`. The token moves only for a commit (held, after the
-/// sync), a seize and a claim: a resize, a promote and a live never raise the fence.
+/// sync), a seize and a claim: a resize and a live never raise the fence.
 pub proof fn thm_step_keeps_unowned_fields(pred: Head, ev: OwnedEvent)
     requires
         step_owned_spec(pred, ev) is Ok,
@@ -1235,7 +1222,7 @@ pub proof fn thm_step_keeps_unowned_fields_fresh(pred: Head, ev: FreshEvent)
         !(ev is Claim) ==> made_f(pred, ev).life == pred.life,
         !(ev is Seize || ev is Claim) ==> made_f(pred, ev).tok == pred.tok,
         !(ev is Resize) ==> made_f(pred, ev).def == pred.def,
-        !(ev is Promote) ==> made_f(pred, ev).indexed == pred.indexed,
+        made_f(pred, ev).indexed == pred.indexed,
         ev is Seize ==> made_f(pred, ev).tok == ev_held_f(ev),
         ev is Claim ==> made_f(pred, ev).tok == TOK_MAX && made_f(pred, ev).life == Life::Purging,
 {
@@ -1305,6 +1292,34 @@ pub proof fn thm_every_cut_has_its_own_commit(pred: Head, ev: OwnedEvent)
         made_o(pred, ev).published == pred.published + 1,
         made_o(pred, ev).published >= 1,
         made_o(pred, ev).cut_hw >= made_o(pred, ev).published,
+{
+}
+
+/// T7.2, why eliding is safe: a commit that is not needed is no cut, and the commit the kernel would admit changes no field of the head but `ver` and
+/// `published`: the same manifest (so every block the manifest names is already named by `V_own`, the premise of eviction), the same token, definition,
+/// `cut_hw`, `indexed` and life.
+pub proof fn thm_an_elided_commit_changes_nothing_but_counters(pred: Head, held: u128, manifest_cid: u128, stored: bool, cut: bool, keys: Seq<PackKey>)
+    requires
+        !commit_needed_spec(pred, manifest_cid, cut, held),
+        commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys) is Ok,
+    ensures
+        !cut,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).manifest == pred.manifest,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).tok == pred.tok,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).def == pred.def,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).cut_hw == pred.cut_hw,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).indexed == pred.indexed,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).life == pred.life,
+{
+}
+
+/// T7.2: only a `Live` head's commit is elided. A `Creating` or `Purging` head always commits, so the kernel's life check (`BadLife`) answers it. Red
+/// under `mut_commit_elided_when_not_live`.
+pub proof fn thm_only_a_live_head_is_elided(pred: Head, held: u128, manifest_cid: u128, cut: bool)
+    requires
+        !commit_needed_spec(pred, manifest_cid, cut, held),
+    ensures
+        pred.life == Life::Live,
 {
 }
 

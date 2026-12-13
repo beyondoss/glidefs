@@ -276,46 +276,4 @@ pub proof fn lemma_our_own_claim_stages_and_goes_live()
 {
 }
 
-/// Liveness partner of the `Live` refusal: a claim that is ours but unstaged is refused `Live`; it is staged first, and then goes live.
-pub proof fn lemma_an_unstaged_claim_is_staged_then_live()
-    ensures
-        write_plan_spec(Op::Live, Some(Entry::Promoting { ours: true, staged: false })) is Refuse,
-        write_plan_spec(Op::Stage, Some(Entry::Promoting { ours: true, staged: false })) is PutIf,
-        after_spec(Op::Stage, Some(Entry::Promoting { ours: true, staged: false })) == Some(Entry::Promoting { ours: true, staged: true }),
-        write_plan_spec(Op::Live, after_spec(Op::Stage, Some(Entry::Promoting { ours: true, staged: false }))) is PutIf,
-{
-}
-
-/// Liveness partner of the `Abandon` refusal (anything but a Promoting): every Promoting claim, ours or not, staged or not, is abandoned by a
-/// conditional write, and an Abandoning entry is then deleted by the reaper, which frees the name.
-pub proof fn lemma_every_claim_is_abandonable(ours: bool, staged: bool, why: Why)
-    ensures
-        write_plan_spec(Op::Abandon, Some(Entry::Promoting { ours, staged })) is PutIf,
-        after_spec(Op::Abandon, Some(Entry::Promoting { ours, staged })) == Some(Entry::Abandoning),
-        abandon_plan_spec(Entry::Abandoning, why) is Delete,
-{
-}
-
-/// Liveness partner of the `Retire` refusal (anything but a Base): a Base is retired by a conditional write, and a Retired entry answers
-/// "image retired" (it is never forked, never deleted).
-pub proof fn lemma_a_base_is_retired(ours: bool)
-    ensures
-        write_plan_spec(Op::Retire, Some(Entry::Base { ours })) is PutIf,
-        after_spec(Op::Retire, Some(Entry::Base { ours })) == Some(Entry::Retired),
-        serves_fork_spec(Some(Entry::Base { ours })),
-        !serves_fork_spec(after_spec(Op::Retire, Some(Entry::Base { ours }))),
-{
-}
-
-/// Liveness partner of the `Claim` refusals (a foreign claim, an Abandoning or Retired entry, a foreign Base): the retry that follows an abandon
-/// and a delete finds the name free; our own Base answers `AlreadyThere` and our own claim is adopted.
-pub proof fn lemma_a_refused_claim_is_retried_to_a_create_or_adopt(staged: bool)
-    ensures
-        write_plan_spec(Op::Claim, Some(Entry::Promoting { ours: false, staged })) is Refuse,
-        write_plan_spec(Op::Claim, Some(Entry::Promoting { ours: true, staged })) is Adopt,
-        write_plan_spec(Op::Claim, Some(Entry::Base { ours: true })) is AlreadyThere,
-        write_plan_spec(Op::Claim, None) is Create,
-{
-}
-
 } // verus!

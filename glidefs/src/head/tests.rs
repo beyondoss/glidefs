@@ -185,6 +185,67 @@ async fn create_attach_and_commit_chain_published() {
     assert_eq!((read.body.manifest, read.body.def), (b("m2"), b("def0")));
 }
 
+/// T7.2: a commit of the manifest the head already stores, under the token it holds, writes nothing and answers the handle's own version. Red under
+/// nothing here (`a_detach_after_a_write_lands_it` and `a_cut_commit_is_never_elided` are the mutants' tests); this one pins the saving.
+#[tokio::test]
+async fn a_commit_that_changes_nothing_writes_nothing() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    let c1 = h.commit(commit("m1", 10)).await.unwrap();
+    let before = *m.writes.lock().unwrap();
+    let again = h.commit(commit("m1", 10)).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), before, "the same manifest under the same token is not written");
+    assert_eq!((again.published, again.ver, again.tok), (c1.published, c1.ver, c1.tok), "it answers the version the handle holds");
+    // The creating manifest counts too: a volume that never wrote anything commits nothing.
+    let (r2, m2) = reg();
+    let h2 = created(&r2, "idle", 10).await;
+    let w = *m2.writes.lock().unwrap();
+    assert_eq!(h2.commit(commit("m0", 10)).await.unwrap().published, 0);
+    assert_eq!(*m2.writes.lock().unwrap(), w);
+}
+
+/// T7.2: the elision never hides a write. A manifest that moved since the head's own version is committed (a detach after a write lands it), and the
+/// next unchanged commit is then the elided one. Red under `mut_commit_elided_when_manifest_moved`.
+#[tokio::test]
+async fn a_detach_after_a_write_lands_it() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    let c = h.commit(commit("m1", 10)).await.unwrap();
+    assert_eq!(c.published, 1, "a changed manifest is a commit");
+    assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, b("m1"), "the store holds what the writer committed");
+    let w = *m.writes.lock().unwrap();
+    h.commit(commit("m1", 10)).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), w, "and the repeat is not");
+    h.commit(commit("m2", 10)).await.unwrap();
+    assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, b("m2"));
+}
+
+/// T7.2, CE-11: a cut owns its commit even when the manifest did not move. Red under `mut_cut_commit_elided`.
+#[tokio::test]
+async fn a_cut_commit_is_never_elided() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    h.commit(commit("m1", 10)).await.unwrap();
+    let w = *m.writes.lock().unwrap();
+    let c = h.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), w + 1, "a cut commits");
+    assert_eq!(c.published, 2);
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().cut_hw, 2, "its own slot is its cut high-water");
+}
+
+/// T7.2: only an unchanged token is elided. A lower held token is the refusal the writer must hear; a higher one is a write (it moves the token).
+#[tokio::test]
+async fn a_commit_under_another_token_is_not_elided() {
+    let (r, m) = reg();
+    let h = created(&r, "vol", 10).await;
+    h.commit(commit("m1", 10)).await.unwrap();
+    assert!(matches!(h.commit(commit("m1", 9)).await, Err(Error::Refused(Refusal::Fenced))), "a lower token is refused, never answered from the handle");
+    let w = *m.writes.lock().unwrap();
+    let c = h.commit(commit("m1", 11)).await.unwrap();
+    assert_eq!(*m.writes.lock().unwrap(), w + 1, "a higher token is written");
+    assert_eq!(c.tok, 11);
+}
+
 #[tokio::test]
 async fn a_higher_attach_seizes_and_fences_the_old_holder() {
     let (r, _) = reg();
@@ -312,6 +373,15 @@ async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
     assert_eq!((read.body.def, read.body.manifest, published), (b("def2"), b("m3"), 3));
 }
 
+/// T7.2: only a `Live` head's commit is ever elided. A `Creating` head's repeat commit goes to the kernel and is refused `BadLife`, not answered from
+/// the handle. Red under `mut_commit_elided_when_not_live`.
+#[tokio::test]
+async fn a_commit_of_a_creating_head_is_never_elided() {
+    let (r, _) = reg();
+    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0")).await.unwrap() else { panic!() };
+    assert!(matches!(h.commit(commit("m0", 10)).await, Err(Error::Refused(Refusal::BadLife))), "the unchanged commit of a Creating head is refused, not elided");
+}
+
 #[tokio::test]
 async fn creating_goes_live_once() {
     let (r, _) = reg();
@@ -375,11 +445,11 @@ async fn claim_at_uses_the_callers_read_and_a_moved_head_is_raced() {
 }
 
 #[tokio::test]
-async fn a_clean_head_deletes_on_its_read_and_a_promoted_one_does_not() {
+async fn a_clean_head_deletes_on_its_read_and_a_cut_one_does_not() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
-    r.promote("vol", 10).await.unwrap();
+    a.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
     assert!(matches!(r.delete_clean("vol", inc, 10).await, Err(Error::Refused(Refusal::NotClean))));
     let c = created(&r, "other", 10).await;
     let inc = c.current().await.0.inc;
@@ -402,4 +472,97 @@ async fn an_ambiguous_delete_is_read_again_and_decided() {
     *m.lose.lock().unwrap() = true;
     assert!(r.delete_clean("other", inc, 10).await.unwrap());
     assert!(r.read("other").await.unwrap().is_none());
+}
+
+/// The sites in `src` (the production half of a source file: everything before its `#[cfg(test)]` module) whose enclosing `fn` mints an `Owned` from a read:
+/// a call of `adopt(` (the one wrapper over `head_kernel::attach`, `Owned::from_attach`), or of the kernel's `attach` / `from_attach` itself.
+fn mint_sites(src: &str) -> Vec<String> {
+    // The test module, not the first `#[cfg(test)]` item: a test-only helper above the code must not hide it.
+    let prod = src.split("#[cfg(test)]\nmod ").next().unwrap_or(src);
+    // `use glidefs_kernels::head_kernel::attach;` (or inside a braced list) makes a bare `attach(` the kernel's mint.
+    let direct = prod.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("use ") && l.contains("head_kernel::") && l.split(['{', '}', ',', ';', ' ', ':']).any(|w| w == "attach")
+    });
+    let mut sites = Vec::new();
+    let mut current = String::new();
+    for line in prod.lines() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = t.split("fn ").nth(1).filter(|_| t.contains("fn ") && !t.contains("\"")) {
+            current = rest.split(['(', '<']).next().unwrap_or("").to_string();
+        }
+        let bare_attach = t.contains("attach(") && !t.contains("_attach(") && !t.contains("::attach(") && !t.contains("fn attach") && !t.contains("pub use");
+        let calls = t.contains("adopt(") || t.contains("from_attach(") || t.contains("hk::attach(") || t.contains("head_kernel::attach(") || (direct && bare_attach);
+        let defines = t.contains("fn adopt(") || t.contains("pub async fn attach<") || t.contains("fn from_attach(");
+        if calls && !defines && current != "adopt" && !sites.contains(&current) {
+            sites.push(current.clone());
+        }
+    }
+    sites
+}
+
+/// DESIGN-v5.1 s2.1 (M8): `Owned::from_attach` is called at a short, named list of sites, so `step_owned` cannot be handed a version the writer did not write
+/// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_on` (the
+/// attach/seize and the create; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
+/// `resume_claim` is the fourth site (DESIGN v5.2 W1-ROWS 1.4): a crashed purge's `Purging` head of the purge's own incarnation, no kernel step can re-write it.
+#[test]
+fn owned_is_minted_only_at_the_designed_sites() {
+    let mut elsewhere = Vec::new();
+    let mut scanned = 0;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "head.rs") && !p.ends_with("tests.rs") {
+                let src = std::fs::read_to_string(&p).unwrap();
+                scanned += 1;
+                if !mint_sites(&src).is_empty() {
+                    elsewhere.push(p.strip_prefix(&root).unwrap().display().to_string());
+                }
+            }
+        }
+    }
+    assert!(scanned > 20, "the walk read {scanned} source files under {}: it no longer finds the code", root.display());
+    assert!(elsewhere.is_empty(), "a mint site outside head.rs: {elsewhere:?}");
+    // The walk sees a direct import of the kernel's `attach` too (`use ...head_kernel::attach;` then `attach(&store)`): a bare call is a mint.
+    assert_eq!(mint_sites("use glidefs_kernels::head_kernel::attach;\nasync fn sneaky2() { let o = attach(&s).await; }"), ["sneaky2"]);
+    let head_rs = include_str!("../head.rs");
+    assert!(head_rs.contains("#[cfg(test)]\nmod tests"), "head.rs's test module marker moved: the walk would read test code as production");
+    let mut here = mint_sites(head_rs);
+    assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
+    here.sort();
+    assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
+}
+
+/// The walker has teeth: a fourth function that adopts a read is a site.
+#[test]
+fn the_mint_walk_sees_a_new_site() {
+    let src = "async fn create() { adopt(&f).await; }\nasync fn sneaky() {\n    let o = adopt(&r.fresh).await;\n}\n#[cfg(test)]\nmod tests { fn t() { adopt(&x); } }";
+    assert_eq!(mint_sites(src), ["create", "sneaky"]);
+}
+
+/// A resumed purge adopts a `Purging` head of its own incarnation only. Red under `mut_resume_claim_ignores_inc`.
+#[tokio::test]
+async fn a_resume_never_adopts_another_incarnation() {
+    let (r, _) = reg();
+    let a = created(&r, "resume-inc", 10).await;
+    let inc = a.current().await.0.inc;
+    r.claim("resume-inc", inc).await.unwrap();
+    assert!(r.resume_claim("resume-inc", inc).await.unwrap().is_some(), "the purge's own claim resumes");
+    assert!(matches!(r.resume_claim("resume-inc", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
+}
+
+/// A resumed purge never adopts a head that is not claimed. Red under `mut_resume_claim_adopts_live`.
+#[tokio::test]
+async fn a_resume_never_adopts_a_live_head() {
+    let (r, _) = reg();
+    let a = created(&r, "resume-live", 10).await;
+    let inc = a.current().await.0.inc;
+    assert!(r.resume_claim("resume-live", inc).await.unwrap().is_none());
 }

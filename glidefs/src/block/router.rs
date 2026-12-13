@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, SourceHead, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
 use crate::block::content_store::BaseCreate;
@@ -1607,13 +1607,25 @@ impl ExportRouter {
         crate::block::registry::snapshot_index_path(&self.db_path, id)
     }
 
+    /// Persist an image-index entry (idempotent).
+    pub async fn save_image_entry(&self, entry: &ImageEntry) -> Result<(), RouterError> {
+        entry.check().map_err(RouterError::Manifest)?;
+        let path = self.index_image_path(&entry.name);
+        let json = serde_json::to_vec(entry)?;
+        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
+        debug!("Saved image index entry: {}", path);
+        Ok(())
+    }
+
     /// Load an image-index entry by logical name.
     pub async fn load_image_entry(&self, name: &str) -> Result<Option<ImageEntry>, RouterError> {
         let path = self.index_image_path(name);
         match self.object_store.get(&path).await {
             Ok(result) => {
                 let data = result.bytes().await?;
-                Ok(Some(serde_json::from_slice(&data)?))
+                let entry: ImageEntry = serde_json::from_slice(&data)?;
+                entry.check().map_err(RouterError::Manifest)?;
+                Ok(Some(entry))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -1653,6 +1665,12 @@ impl ExportRouter {
                     .load_image_entry(name)
                     .await?
                     .ok_or_else(|| RouterError::SourceNotFound(format!("image:{name}")))?;
+                // Only a base is a create source: its manifest never changes. An entry that names anything else (a tag a release before this one
+                // indexed) is movable, so a retry could meet another manifest: refused, loud.
+                #[cfg(not(feature = "mut_tag_source_accepted"))]
+                if !entry.manifest.starts_with("bases/") {
+                    return Err(RouterError::InvalidFromRef(format!("image:{name} is a tag, not a base: a tag is not a create source")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.manifest),
@@ -1806,7 +1824,11 @@ impl ExportRouter {
         let owed = self.purge_claims.lock().remove(name);
         let claim = match owed {
             Some(c) => Some(c),
-            None => match heads.resume_claim(name).await.map_err(map_err)? {
+            // The purge's incarnation is the one the head holds now: this process has no other (the create reply's `inc` reaches the purge with K10).
+            None => match match heads.read(name).await.map_err(map_err)? {
+                None => return Ok(()),
+                Some(r) => heads.resume_claim(name, r.head().inc).await.map_err(map_err)?,
+            } {
                 Some(c) => Some(c),
                 // The claim is on the version just read (`claim_at`), so it names the incarnation read and no other: a head moved since is
                 // `Raced`, loud, and the redelivered purge decides again.
@@ -2511,15 +2533,23 @@ impl ExportRouter {
                         None => ForkSource::Head(manifest_name),
                     };
                     let t_recheck = Instant::now();
-                    let recheck = match content_store.head_fork_source(fork_source).await {
-                        Ok(head) => head,
-                        Err(e) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
+                    // A snapshot's source is read as it is NOW: its object (a HEAD) and its volume's head (a GET), together. Nothing is assumed of
+                    // either (`fork_source_read`); a read that fails fails the fork and the child is rolled back.
+                    let (recheck, source_head) = if snapshot_sequence.is_some() {
+                        let (o, h) = tokio::join!(content_store.head_fork_source(fork_source), content_store.read_source_head(manifest_name));
+                        (o, h.map(Some))
+                    } else {
+                        (content_store.head_fork_source(fork_source).await, Ok(None))
+                    };
+                    let (recheck, source_head) = match (recheck, source_head) {
+                        (Ok(o), Ok(h)) => (o, h),
+                        (Err(e), _) | (_, Err(e)) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
                     };
                     recheck_ms = t_recheck.elapsed().as_millis() as u64;
                     // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
                     // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
                     let refused = if snapshot_sequence.is_some() {
-                        let read = fork_source_read(source_version.as_deref(), &recheck);
+                        let read = fork_source_read(source_version.as_deref(), &recheck, source_head.unwrap_or(SourceHead::Absent));
                         let (_, act) = create_kernel::step(create_kernel::Req::Snapshot, create_kernel::Ph::Created { w: create_kernel::Witness::None }, create_kernel::Ev::Recheck(read));
                         act != create_kernel::Act::GoLive
                     } else {
@@ -3100,8 +3130,7 @@ impl ExportRouter {
         if let Some(tag) = tag {
             self.refuse_tag_of_export(name, tag).await?;
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), result.sequence))).await?;
-            // Make the tag forkable by `from: "image:<tag>"`.
-            self.index_image(tag, &pool, tag).await?;
+            // No index entry: a tag is not a create source (`resolve_source` refuses one), and a tag has no `index/images` entry of its own.
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
         }
 
@@ -3191,10 +3220,23 @@ impl ExportRouter {
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
         self.refuse_tag_of_export(name, tag).await?;
+        // A tag is a manifest nobody CASes: only the volume's holder may name one. Mutant `mut_tag_unconditional` skips the question.
+        if !cfg!(feature = "mut_tag_unconditional") {
+            if let Some(handle) = cache.head_handle() {
+                let (g, l) = cache.held_token();
+                let held = glidefs_kernels::fence_kernel::compose_token(g, l);
+                match handle.holds(held).await {
+                    Ok(()) => {}
+                    Err(crate::head::Error::Fenced { .. }) => {
+                        return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
+                    }
+                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                }
+            }
+        }
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
-        // A tag is a named, forkable manifest — register it in the image index
-        // so it resolves via `from: "image:<tag>"`.
-        self.index_image(tag, &pool, tag).await?;
+        // No index entry: a tag is a movable manifest and never a create source (`resolve_source`), so no `index/images/{tag}` is written
+        // (the entry of a detach's tag of the volume's own name was the "self-tag").
         info!("Tagged export '{}' as '{}'", name, tag);
         Ok(())
     }
@@ -3258,7 +3300,8 @@ impl ExportRouter {
         // The version of the base this attempt wrote (the PUT's ETag, or the one read back with our nonce): the only version the rollback deletes.
         let mut base_etag: Option<String> = None;
         let mut pre_existing = false;
-        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present)));
+        let source_head = content_store.read_source_head(name).await.map_err(RouterError::ContentStore)?;
+        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present, source_head)));
         let outcome = loop {
             let ev = match act {
                 Act::Done(o) => break o,
@@ -3295,8 +3338,9 @@ impl ExportRouter {
                     }
                 }
                 Act::ReadSource => {
-                    let now = content_store.head_fork_source(ForkSource::Snapshot(name, sequence)).await.map_err(RouterError::ContentStore)?;
-                    Ev::Recheck(fork_source_read(version.as_deref(), &now))
+                    let (now, head) = tokio::join!(content_store.head_fork_source(ForkSource::Snapshot(name, sequence)), content_store.read_source_head(name));
+                    let (now, head) = (now.map_err(RouterError::ContentStore)?, head.map_err(RouterError::ContentStore)?);
+                    Ev::Recheck(fork_source_read(version.as_deref(), &now, head))
                 }
                 Act::IndexCas => {
                     match self.index_image(base_name, &pool, &manifest_name).await {
@@ -3362,7 +3406,7 @@ impl ExportRouter {
     /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
     async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
-        let entry = ImageEntry { name: name.to_string(), pool: pool.to_string(), manifest: manifest.to_string() };
+        let entry = ImageEntry::new(name, pool, manifest);
         let saved = crate::block::registry::index_image_entry(&self.object_store, &self.db_path, &entry).await.map_err(|e| match e {
             crate::block::registry::IndexError::Refused(n) => RouterError::BaseConflict(n),
             crate::block::registry::IndexError::Store(e) => RouterError::from(e),
@@ -5203,7 +5247,7 @@ impl ExportRouter {
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
 
         let retain = false;
-        let torn = Self::teardown_export(name, state, true, retain).await;
+        let torn = Self::teardown_export(name, state, true, false, retain).await;
         if torn.owed > 0 {
             self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
         }
@@ -5550,6 +5594,16 @@ impl ExportRouter {
         self.lifecycle.read().await
     }
 
+    /// Test hook (T8.3): wait for `name`'s boot-prefetch / backfill task to finish, so its requests are all in the store's log before a request
+    /// budget is read (the task is otherwise unawaited and lands in whichever op's window it happens to run in).
+    #[cfg(test)]
+    pub(crate) async fn settle_boot_prefetch(&self, name: &str) {
+        let handle = self.exports.get_mut(name).and_then(|mut e| e.prefetch_handle.take());
+        if let Some(h) = handle {
+            h.await.expect("boot prefetch joined").expect("boot prefetch did not panic");
+        }
+    }
+
     /// Drop an export from this process without writing anything: no drain,
     /// no metadata save, no S3 call. For a handoff successor that warmed an
     /// export the predecessor has since removed; the predecessor already
@@ -5708,6 +5762,8 @@ impl ExportRouter {
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
+        // Whether that drain finished and the final sync landed: the teardown below then drains only what is dirty again (T7.2: a detach drains once).
+        let mut pre_drained = false;
         if !purge {
             let parts = self.exports.get(name).map(|e| {
                 let s = e.value();
@@ -5722,6 +5778,7 @@ impl ExportRouter {
                     let remaining = crate::block::detach::remaining_after_drain(end, dirty, syncing, final_sync_ok);
                     return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() });
                 }
+                pre_drained = true;
             }
         }
         // Remove the kernel block device before the export leaves the map (a device that is gone admits no write).
@@ -5766,7 +5823,7 @@ impl ExportRouter {
                 let task_name = name.to_string();
                 let retain = !purge;
                 let handle = tokio::spawn(async move {
-                    let t = Self::teardown_export(&task_name, *state, purge, retain).await;
+                    let t = Self::teardown_export(&task_name, *state, purge, pre_drained, retain).await;
                     let owed = t.owed;
                     mark.finish(t.strand);
                     owed
@@ -5778,7 +5835,7 @@ impl ExportRouter {
                 let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
                 let task_name = name.to_string();
                 let handle = tokio::spawn(async move {
-                    let t = Self::close_export(&task_name, None, strand, false, true).await;
+                    let t = Self::close_export(&task_name, None, strand, false, false, true).await;
                     let owed = t.owed;
                     mark.finish(t.strand);
                     owed
@@ -5889,7 +5946,7 @@ impl ExportRouter {
                 info!("Shutting down export '{}'...", name);
                 // A process shutdown closes whatever it holds: nothing is retained for a retry that cannot come.
                 let retain = false;
-                let remaining = Self::teardown_export(&name, state, false, retain).await.owed;
+                let remaining = Self::teardown_export(&name, state, false, false, retain).await.owed;
                 (name, remaining)
             })
             .buffer_unordered(16)
@@ -6026,12 +6083,15 @@ impl ExportRouter {
     /// Drain dirty blocks, stop flush scheduler, and transition cache through
     /// the Draining typestate. Shared by `remove_export` and `shutdown`.
     ///
+    /// `pre_drained`: the caller drained and synced before the device was removed (`remove_export`); the teardown then skips its own drain unless a
+    /// block is dirty, syncing or unpublished again (T7.2).
+    ///
     /// When `skip_drain` is true, dirty blocks are discarded without flushing
     /// to S3. Used when purging — the S3 data will be deleted anyway, so
     /// draining is wasted work.
     ///
     /// Returns the number of dirty blocks remaining (0 = fully drained or skipped).
-    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, retain: bool) -> Teardown {
+    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
         let ExportState {
             handler,
             cache,
@@ -6099,17 +6159,23 @@ impl ExportRouter {
             }
         }
 
-        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, retain).await
+        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, pre_drained, retain).await
     }
 
     /// The rest of a teardown, once the scheduler is gone: drain, close the handler, close the cache. A detach (`retain`) that owes keeps the cache
     /// (`detach_handoff::teardown_end`) so its retry runs this again with `handler: None`; a process shutdown closes whatever it holds.
-    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, retain: bool) -> Teardown {
+    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
         let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics } = parts;
         let remaining = if skip_drain {
             // Purge path: skip drain entirely — dirty blocks are discarded.
             // No manifest sync needed since S3 data will be deleted.
             info!("Skipping drain for '{}' (purge)", name);
+            0
+        } else if pre_drained && glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()) && !cache.manifest_ahead(&volume_manifest) {
+            // A detach drains once (T7.2): `remove_export` drained and synced before the device went, and nothing is dirty, syncing or unpublished
+            // since (`detach_kernel::drained`), so a second drain would only re-publish what is stored. A write that did land in between is dirty
+            // and takes the drain below.
+            info!("Skipping the second drain for '{}' (drained and synced before the device was removed)", name);
             0
         } else {
             // 3. V2 drain: flush remaining dirty data.
@@ -8084,7 +8150,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find("heads.create(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
+        let put = fork.find("heads.create(&name, tok, born_life").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -8208,6 +8274,27 @@ mod tests {
         let err = router.tag_export("vol1", "vol2").await.unwrap_err();
         assert!(matches!(err, RouterError::ExportExists(_)), "{err}");
         router.tag_export("vol1", "release-1").await.unwrap();
+    }
+
+    /// P6a-1: a tag is never a create source and has no index entry. A tag (of the live manifest, of a snapshot, or the detach's tag of the
+    /// volume's own name) writes no `index/images/{tag}`; an entry a release before this one wrote for a tag is refused as a source.
+    /// `mut_tag_source_accepted` forks from it.
+    #[tokio::test]
+    async fn a_tag_is_not_a_create_source() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.tag_export("src", "rel").await.unwrap();
+        router.tag_export("src", "src").await.unwrap();
+        router.snapshot_export("src", Some("rel2")).await.unwrap();
+        for t in ["rel", "src", "rel2"] {
+            assert!(router.load_image_entry(t).await.unwrap().is_none(), "a tag wrote an index entry: {t}");
+        }
+        router.save_image_entry(&ImageEntry::new("old", "src", "old")).await.unwrap();
+        let err = router.resolve_source(&FromRef::Image("old".into())).await.unwrap_err();
+        assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
+        router.save_image_entry(&ImageEntry::new("b", "src", "bases/b")).await.unwrap();
+        assert!(router.resolve_source(&FromRef::Image("b".into())).await.is_ok(), "a base is a source");
     }
 
     /// A save of an export definition never repoints an existing definition's pool, and replaces only the version it read.
@@ -8610,7 +8697,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.tag_export("composed", "img").await.unwrap();
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         let before = router.load_image_entry("img").await.unwrap().unwrap();
         assert_eq!(before.manifest, "img", "the tag's entry names the tag");
 
@@ -8657,7 +8744,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.tag_export("composed", "img").await.unwrap();
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         assert!(matches!(router.promote_snapshot_to_base("composed", snap.sequence, "img", Some("r")).await, Err(RouterError::BaseConflict(_))));
         assert_eq!(router.unindexed_bases(), 1);
         assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays, counted");
@@ -8673,7 +8760,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.tag_export("composed", "img").await.unwrap();
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img", None).await.is_err());
         assert_eq!(router.unindexed_bases(), 0, "the rollback removed the base");
         assert!(!router.head_manifest("composed", "bases/img").await.unwrap(), "the refused promote's base was deleted");
@@ -10380,6 +10467,38 @@ mod tests {
         assert_eq!(&got[..4], &[0xAB; 4], "the written block is in the store for the next attach");
     }
 
+    /// T7.2: a detach after a write lands it. The detach drains once and elides every commit that would change nothing, so the one commit a dirty volume
+    /// owes must be the one that is written: the next node's attach reads the block. A volume detached clean after that writes no head at all. Red
+    /// under `mut_commit_elided_when_manifest_moved` (the drain's manifest is a changed manifest and is dropped).
+    #[tokio::test]
+    async fn a_detach_after_a_write_lands_it() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("landed").await.unwrap();
+        handler.write(0, &[0xCD; 4096], false).await.unwrap();
+        drop(handler);
+        router.detach_export("landed").await.unwrap();
+
+        let temp2 = TempDir::new().unwrap();
+        let other = create_test_router_on(&temp2, store.clone()).await;
+        other.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        let got = other.get_handler("landed").await.unwrap().read(0, 4096).await.unwrap();
+        assert_eq!(&got[..4], &[0xCD; 4], "the block written before the detach is in the store for the next attach");
+        // A clean detach of the volume the second node attached adds no head version.
+        let head = |r: &ExportRouter| {
+            let cs = Arc::clone(&r.exports.get("landed").unwrap().value().content_store);
+            async move { cs.heads().unwrap().read("landed").await.unwrap().unwrap().head().ver }
+        };
+        let before = head(&other).await;
+        other.detach_export("landed").await.unwrap();
+        let temp3 = TempDir::new().unwrap();
+        let third = create_test_router_on(&temp3, store.clone()).await;
+        third.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        assert_eq!(head(&third).await, before, "a clean detach wrote no head version");
+    }
+
     /// A holder of the cache (a handoff clone, a snapshot, a bless) outlives the teardown's wait: the detach is owed, not reported, and the retry
     /// is resumed against the cache the router kept (`detach_handoff`; on origin/main the export had already left the map, so the retry found
     /// nothing and answered `Ok`). While the cache is open a create of the name is refused, a second detach is refused (never `Ok`), and once the
@@ -10460,8 +10579,10 @@ mod tests {
         assert!(done.is_ok(), "the handoff ended: the retry flushes and is reported: {done:?}");
     }
 
-    /// A clean drain pass, then the FINAL manifest sync fails: the detach is not reported, the export is still in the map, and the retry
-    /// resumes it and is reported (P.volume.a-glidefs-detach-flushes-the-device-to-the-store; Verus: `detach_kernel::leaves_the_map`).
+    /// A detach drains once and its final sync commits nothing (T7.2: the manifest is the one the drain's commit stored), so a dirty detach is ONE head
+    /// PUT. When that PUT fails the detach is not reported, the export is still in the map, and the retry resumes it and is reported
+    /// (P.volume.a-glidefs-detach-flushes-the-device-to-the-store; Verus: `detach_kernel::leaves_the_map`). The final-sync failure this test used to inject
+    /// is not reachable from a drained export any more: there is no PUT left to fail.
     #[tokio::test(start_paused = true)]
     async fn test_a_failed_final_sync_keeps_the_export_for_the_retry() {
         let temp_dir = TempDir::new().unwrap();
@@ -10489,28 +10610,26 @@ mod tests {
             profile: None,
         };
         let router = ExportRouter::new(cfg).await.unwrap();
-        // Probe: how many manifest PUTs one clean detach of one written block makes (the last is the final sync).
+        // Probe: how many manifest PUTs one detach of one written block makes: the drain's commit, and nothing after it.
         router.create_export(test_export_config("probe"), false, None, None).await.unwrap();
         router.get_handler("probe").await.unwrap().write(0, &[0x11; 128 * 1024], false).await.unwrap();
         let before = store.manifest_puts.load(Ordering::SeqCst);
         router.detach_export("probe").await.unwrap();
         let per_detach = store.manifest_puts.load(Ordering::SeqCst) - before;
-        assert!(per_detach >= 2, "a detach drains and then syncs: {per_detach} manifest PUTs");
+        assert_eq!(per_detach, 1, "a detach drains once; its final sync and the teardown's pass commit nothing (T7.2): {per_detach} manifest PUTs");
 
         router.create_export(test_export_config("durable"), false, None, None).await.unwrap();
         router.get_handler("durable").await.unwrap().write(0, &[0xCD; 128 * 1024], false).await.unwrap();
-        // A detach's manifest PUTs: the drain's, the gate's final sync, then the teardown's own pass and sync (two). Everything passes except the
-        // gate's final sync, the third from the end, and what follows it.
-        assert!(per_detach >= 4, "{per_detach} manifest PUTs per detach");
+        // The drain's commit and everything after it fails.
         let start = store.manifest_puts.load(Ordering::SeqCst);
-        store.fail_from.store(start + per_detach - 2, Ordering::SeqCst);
+        store.fail_from.store(start + 1, Ordering::SeqCst);
         let first = router.detach_export("durable").await;
-        assert!(first.is_err(), "the final manifest sync failed, so the detach must not be reported: {first:?}");
+        assert!(first.is_err(), "the manifest commit failed, so the detach must not be reported: {first:?}");
         assert!(router.get_export_info("durable").await.is_some(), "the export stays in the map so the retry finds it");
 
         store.fail_from.store(usize::MAX, Ordering::SeqCst);
         let again = router.detach_export("durable").await;
-        assert!(again.is_ok(), "the retry resumes the owed sync and is reported: {again:?}");
+        assert!(again.is_ok(), "the retry resumes the owed flush and is reported: {again:?}");
         assert!(router.get_export_info("durable").await.is_none());
     }
 
@@ -10709,6 +10828,28 @@ mod tests {
         let mut expected = before.clone();
         expected.remove(&src_head_key());
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
+    }
+
+    /// A fork of a snapshot reads its source's head (CT 3.3): a source whose head is `Purging` is refused (`ForkSourceChanged`) and the child goes, where
+    /// the fabricated read (a live head of the source's incarnation, whatever the store held) committed it. A live head forks as before. Red under
+    /// `mut_fork_source_read_fabricated`.
+    #[tokio::test]
+    async fn a_fork_of_a_purging_source_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_on(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        let live = router.create_export(ExportConfig { s3_prefix: Some("src".to_string()), ..test_export_config("child-live") }, false, Some("src"), Some(snap.sequence)).await;
+        assert!(live.is_ok(), "a live source forks: {live:?}");
+
+        let content_store = Arc::clone(&router.exports.get("src").unwrap().value().content_store);
+        let heads = content_store.heads().unwrap();
+        let inc = heads.read("src").await.unwrap().unwrap().head().inc;
+        heads.claim("src", inc).await.unwrap();
+        let refused = router.create_export(ExportConfig { s3_prefix: Some("src".to_string()), ..test_export_config("child-purging") }, false, Some("src"), Some(snap.sequence)).await;
+        assert!(matches!(refused, Err(RouterError::ForkSourceChanged { .. })), "a Purging source is not forked: {refused:?}");
+        assert!(heads.read("child-purging").await.unwrap().is_none(), "the refused fork's child head is rolled back");
     }
 
     /// The pass never replays a cleanup against a name that is live in this process (a re-attached volume is its owner's): the entry leaves the

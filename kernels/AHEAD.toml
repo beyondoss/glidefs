@@ -25,18 +25,6 @@ wired_by = "G3 head wiring (Creating head, attach path router:2486-2495, MetaSto
 since = "2026-12-11"
 
 [[ahead]]
-fn = "gc_pass"
-tracker = "gfs-gc-pass-wiring"
-wired_by = "the lane that replaces run_gc's scan with gc_pass::Gc (production loop)"
-since = "2026-12-12"
-
-[[ahead]]
-fn = "key_map"
-tracker = "gfs-gc-pass-wiring"
-wired_by = "gc_pass wiring (key_map is gc_pass's set type)"
-since = "2026-12-12"
-
-[[ahead]]
 fn = "purge_plan"
 tracker = "gfs-purge-plan-wiring"
 wired_by = "W4 (layout-v51 cut/tag/purge wiring)"
@@ -51,5 +39,5 @@ since = "2026-12-11"
 [[ahead]]
 fn = "base_entry"
 tracker = "W4-P4"
-wired_by = "W4 P4b: promote and bless as entry claims (T1.9), gc --abandon, the fork's Base entry (T1.2); blocked on #305 and the 'rule B' definition. Not wired in P4a because `ImageEntry` (glidefs/src/block/registry.rs:106) carries no kind: every indexed entry is a Base by construction (index_plan writes it only after its recheck committed), so a `serves_fork(Some(Base))` call at resolve_source would restate a constant, not decide. The kind field (Promoting, Abandoning, Retired) arrives with the claims."
+wired_by = "W4 P4b: promote and bless as entry claims (T1.9), gc --abandon, the fork's Base entry (T1.2); blocked on #305 and the 'rule B' definition"
 since = "2026-12-12"

@@ -12,7 +12,7 @@
 //! * [`HeadHandle::commit`]: `W-commit` (flush, compaction, drain, publish_live) and, with `cut`, `W-cut`. A refused or ambiguous CAS goes through
 //!   `head_kernel::on_conflict`: a rebase is re-run here; [`Error::SlotLost`] hands the stored head to the caller to re-stage; the rest are errors.
 //! * [`HeadHandle::resize`], [`HeadHandle::live`]: `W-resize`, `W-live`.
-//! * [`HeadRegister::claim`], [`HeadRegister::delete_claimed`], [`HeadRegister::delete_clean`], [`HeadRegister::promote`]: `W-claim`, `W-delete`, `W-promote`.
+//! * [`HeadRegister::claim`], [`HeadRegister::delete_claimed`], [`HeadRegister::delete_clean`]: `W-claim`, `W-delete`. There is no `W-promote` writer: no index write names a volume's own manifest (DESIGN v5.2 W1-ROWS 1.11).
 //!
 //! # Encoding
 //!
@@ -115,9 +115,20 @@ fn live_peer_halt(key: &str) -> Error {
     }
 }
 
+/// `glidefs_tag_fenced_total`: tags refused because a newer holder owns the volume ([`HeadHandle::holds`]).
+static TAG_FENCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many tags were refused as a fenced holder's (tests, and the metric).
+pub fn tag_fenced_total() -> u64 {
+    TAG_FENCED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The Prometheus text for the head register's counters.
 pub fn write_prometheus(out: &mut String) {
     use std::fmt::Write;
+    let _ = writeln!(out, "# HELP glidefs_tag_fenced_total Tags refused because a newer holder owns the volume");
+    let _ = writeln!(out, "# TYPE glidefs_tag_fenced_total counter");
+    let _ = writeln!(out, "glidefs_tag_fenced_total {}", tag_fenced_total());
     let _ = writeln!(out, "# HELP glidefs_same_token_live_peer_total Commits that halted because another live writer holds the same token (DESIGN-v5.1 s4.3), by volume");
     let _ = writeln!(out, "# TYPE glidefs_same_token_live_peer_total counter");
     for (vol, n) in LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
@@ -377,6 +388,8 @@ struct State {
 pub struct Committed {
     /// The head's `published` after the commit: the slot of this commit.
     pub published: u64,
+    /// The head's `cut_hw` after the commit: a cut's W-cut leaves it at or above its slot (`cut_plan` refuses a commit that did not).
+    pub cut_hw: u64,
     pub ver: u64,
     /// The token the head holds now (the sync decides `tok'`).
     pub tok: u128,
@@ -492,7 +505,7 @@ impl HeadRegister {
         }
     }
 
-    /// One write on a fresh read (`W-claim`, `W-promote`): the step on the read, the CAS on the read's version. `on` is a read the caller made and
+    /// One write on a fresh read (`W-claim`): the step on the read, the CAS on the read's version. `on` is a read the caller made and
     /// decided on: the step and the CAS use it, with no second GET, and the write is that one attempt, never read again. A head that moved since
     /// is a refused CAS (a 412 on the read's etag), so the decision is only ever applied to the version it was made on: [`Error::Raced`] for the
     /// caller to decide again, or [`Error::NotFound`] when the key is gone. With no `on`, a refused CAS is read again and the step re-run,
@@ -533,11 +546,6 @@ impl HeadRegister {
         }
     }
 
-    /// `W-promote`: `indexed' = true`, before promote's index write. The held token only has to pass the fence.
-    pub async fn promote(&self, name: &str, held: u128) -> Result<()> {
-        self.fresh_write(name, None, |h| FreshEvent::Promote { inc: h.inc, held }).await.map(|_| ())
-    }
-
     /// `W-claim` (the slow-path purge's first step): `Purging`, token `MAX`. The claim is the purge's own version: delete it with [`Self::delete_claimed`].
     /// It names the incarnation the purge was issued for: a head of another incarnation (a redelivered purge of i1 meeting a re-created i2) is
     /// refused `Error::Refused(WrongIncarnation)`, loudly, and nothing is written.
@@ -554,12 +562,18 @@ impl HeadRegister {
         Ok(Claim { key: key_of(name), owned: o, etag })
     }
 
-    /// The claim a purge made before it crashed: the head stands `Purging` (a redelivered purge). `None`: no head, or one that is not claimed.
-    /// The claim is this purge's own (nothing else writes a `Purging` head), so it is adopted as `V_own` for the delete that ends the purge.
-    pub async fn resume_claim(&self, name: &str) -> Result<Option<Claim>> {
+    /// The claim a purge made before it crashed: the head stands `Purging` (a redelivered purge). `None`: no head, or one that is not claimed. This is
+    /// the fourth place an `Owned` is minted from a read (DESIGN v5.2 W1-ROWS 1.4), narrowly: only from a `Purging` head (written by `W-claim` alone,
+    /// so every purger of the incarnation is the claim's writer in role) and only of `expected_inc`; a `Purging` head of another incarnation is
+    /// `Refused(WrongIncarnation)` and nothing is adopted. The `Owned` is sealed inside the [`Claim`]: only `delete_claimed` reads it, so it cannot
+    /// carry a commit, a cut or a live.
+    pub async fn resume_claim(&self, name: &str, expected_inc: u128) -> Result<Option<Claim>> {
         let Some(r) = self.read(name).await? else { return Ok(None) };
-        if r.head().life != Life::Purging {
+        if r.head().life != Life::Purging && !cfg!(feature = "mut_resume_claim_adopts_live") {
             return Ok(None);
+        }
+        if r.head().inc != expected_inc && !cfg!(feature = "mut_resume_claim_ignores_inc") {
+            return Err(Error::Refused(Refusal::WrongIncarnation));
         }
         Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag }))
     }
@@ -684,11 +698,38 @@ impl HeadHandle {
         Ok(*st.v_own.head())
     }
 
+    /// Does this writer still hold the volume? The stored head is read now (not the handle's `V_own`) and its token compared with `held` by the
+    /// fence's own decision (`fence_kernel::attach_fence`: a token below the stored one is refused). A tag writes a manifest nobody CASes, so it asks
+    /// this first: a holder that was fenced out must not name a manifest under the volume. Writes nothing; a refusal is counted
+    /// (`glidefs_tag_fenced_total`).
+    pub async fn holds(&self, held: u128) -> Result<()> {
+        let _st = self.st.lock().await;
+        let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+        let Some(f) = io.read().await? else { return Err(Error::Gone) };
+        let stored = *f.head();
+        if stored.inc != _st.v_own.head().inc {
+            return Err(Error::Gone);
+        }
+        if glidefs_kernels::fence_kernel::attach_fence(stored.tok, held) == glidefs_kernels::fence_kernel::Fence::Reject {
+            TAG_FENCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::Fenced { stored: stored.tok });
+        }
+        Ok(())
+    }
+
     /// `W-commit`, or `W-cut` with `cut`. On a refused or ambiguous CAS the kernel's `on_conflict` decides: `Rebase` re-runs the commit on the adopted
     /// head (bounded); [`Error::SlotLost`] has adopted the stored head and returns it for the caller to re-stage and commit again.
     pub async fn commit(&self, req: Commit) -> Result<Committed> {
         let mut st = self.st.lock().await;
         self.settle(&mut st, req.held).await?;
+        let cid = content_id(&req.manifest);
+        // T7.2: a commit the kernel says would change nothing but `ver` and `published` (not a cut, the manifest `V_own` stores, the token it holds) is
+        // not written: `V_own` already names every block the manifest names, and answers the commit. A foreign write since is learned at the next
+        // real commit, as today.
+        if !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
+            let h = st.v_own.head();
+            return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok });
+        }
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
         // Whether any re-read showed a head other than this writer's own version: a foreign write, a lost race.
@@ -698,7 +739,7 @@ impl HeadHandle {
             let ev = OwnedEvent::Commit {
                 inc,
                 held: req.held,
-                manifest: Manifest::Inline(content_id(&man.manifest)),
+                manifest: Manifest::Inline(cid),
                 content_stored: true,
                 cut: req.cut,
                 keys: req.keys.clone(),
@@ -717,7 +758,7 @@ impl HeadHandle {
                 Written::Landed(o) => {
                     let ver = o.head().ver;
                     let (etag, _) = io.version(ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied commit left no etag" })?;
-                    let done = Committed { published: o.head().published, ver, tok: o.head().tok };
+                    let done = Committed { published: o.head().published, cut_hw: o.head().cut_hw, ver, tok: o.head().tok };
                     st.v_own = o;
                     st.etag = etag;
                     st.body = man;
@@ -740,7 +781,7 @@ impl HeadHandle {
                             }
                             if v.conflict == Conflict::Adopt {
                                 // The stored bytes are ours: the commit landed.
-                                return Ok(Committed { published: f.head().published, ver: f.head().ver, tok: f.head().tok });
+                                return Ok(Committed { published: f.head().published, cut_hw: f.head().cut_hw, ver: f.head().ver, tok: f.head().tok });
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
