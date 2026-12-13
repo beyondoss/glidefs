@@ -517,9 +517,11 @@ impl From<crate::head::Error> for ContentStoreError {
             H::HaltConflict | H::Refused(crate::head::Refusal::Fenced) => Self::ManifestFenced { generation: 0, lease_revision: 0 },
             H::Gone | H::NotFound => Self::ManifestGone("head".to_string()),
             H::Raced => Self::ManifestRaced("head".to_string()),
-            H::LivePeer | H::SlotLost(_) | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
+            H::LivePeer | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
             H::Store(f) => Self::HeadStore(f.to_string()),
             H::Corrupt { key, why } => Self::Undecodable(format!("head {key}: {why}")),
+            // `HeadHandle::commit` is the only call that returns it, and `WriteCache::commit_head` takes it before this conversion.
+            H::SlotLost(_) => Self::HeadRefused("a slot-lost commit reached a caller that does not restage".to_string()),
             H::Refused(r) => Self::HeadRefused(format!("{r:?}")),
         }
     }
@@ -575,8 +577,10 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
-    /// The store's conditional DELETE, which the pool's head register needs (`heads`). Tests get the stand-in; production passes S3's.
-    cond_delete: Option<Arc<dyn crate::metastore::CondDelete>>,
+    /// The pool's view of the daemon's metadata store (`heads`): the one store opened at startup (S3 Standard or DynamoDB), scoped to this pool.
+    /// Production sets it with `with_metastore`; a store without one cannot make a head register (`NoMetastore`). Tests get an object-store
+    /// stand-in under the pool prefix.
+    meta: Option<Arc<dyn crate::metastore::MetaStore>>,
     /// This head owes the copy epoch a bump (`gc_hop::unfenced_after_cut`, `unfenced_on_open`): a root it landed may not be covered. Its next
     /// manifest publish moves the epoch first, and publishes nothing if it cannot, so the head cannot drop a pack that root names.
     unfenced: Arc<std::sync::atomic::AtomicBool>,
@@ -584,6 +588,19 @@ pub struct ContentStore {
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
 static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writers fenced because a `SlotLost` stored manifest could not be read (process-wide, `glidefs_slot_lost_unreadable_total`).
+static SLOT_LOST_UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count one unreadable slot-lost manifest.
+pub(crate) fn count_slot_lost_unreadable() {
+    SLOT_LOST_UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Total unreadable slot-lost manifests since start.
+pub fn slot_lost_unreadable() -> u64 {
+    SLOT_LOST_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Total failed take-back DELETEs since start.
 pub fn take_backs_failed() -> u64 {
@@ -644,24 +661,48 @@ impl ContentStore {
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             #[cfg(any(test, feature = "test-utils"))]
-            cond_delete: Some(Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&object_store)))),
+            meta: Some(Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+                Arc::clone(&object_store),
+                Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&object_store))),
+                ObjectPath::from(base_path.trim_end_matches('/')),
+            ))),
             #[cfg(not(any(test, feature = "test-utils")))]
-            cond_delete: None,
+            meta: None,
             unfenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
-    /// The conditional DELETE this pool's heads use (`ExportRouter::with_cond_delete`).
-    pub fn with_cond_delete(mut self, cd: Option<Arc<dyn crate::metastore::CondDelete>>) -> Self {
-        self.cond_delete = cd.or(self.cond_delete);
+    /// The daemon's metadata store, which this pool's heads live in (`ExportRouter::with_metastore`). The pool's keys sit under its scope: the
+    /// path below `{db}` (`exports/{pool}`), so pools sharing one store never share a key. The scope deliberately omits `db_path`: pool (volume)
+    /// names are globally unique, and a volume's head must be found from any node (cross-node wake), whatever `db_path` that node runs under.
+    /// `None` keeps what the store has (the test stand-in).
+    pub fn with_metastore(mut self, store: Option<Arc<dyn crate::metastore::MetaStore>>) -> Self {
+        if let Some(store) = store {
+            let base = self.base_path.trim_matches('/');
+            let scope = match base.rsplit_once("/exports/") {
+                Some((_, pool)) => format!("exports/{pool}"),
+                None => base.to_string(),
+            };
+            self.meta = Some(Arc::new(crate::metastore::Scoped::new(store, &scope)));
+        }
         self
     }
 
-    /// The head register of this pool: `h/{h}/{vol}` under the pool prefix (DESIGN-v5.1 s1). A store with no conditional DELETE has none.
+    /// The head register of this pool: `h/{h}/{vol}` in the daemon's metadata store (DESIGN-v5.1 s1, s10). One path for every backend: a store
+    /// built without a metadata store has no register, and says so (never an object-store default).
     pub fn heads(&self) -> Result<crate::head::HeadRegister, ContentStoreError> {
-        let cd = self.cond_delete.clone().ok_or_else(|| ContentStoreError::PurgeIncomplete("no conditional DELETE: the head register needs S3's"))?;
-        let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
-        Ok(crate::head::HeadRegister::new(Arc::new(meta)))
+        // Mutation `mut_heads_in_object_store`: the head register ignores the metadata store and writes S3 (the object store), as before the wiring.
+        #[cfg(feature = "mut_heads_in_object_store")]
+        {
+            let cd = Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&self.object_store)));
+            let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
+            return Ok(crate::head::HeadRegister::new(Arc::new(meta)));
+        }
+        #[cfg(not(feature = "mut_heads_in_object_store"))]
+        {
+        let meta = self.meta.clone().ok_or(ContentStoreError::PurgeIncomplete("no metadata store: the head register lives in the daemon's [metastore]"))?;
+        Ok(crate::head::HeadRegister::new(meta))
+        }
     }
 
     /// Attach an existing head at `held`. The process that held it may have died between landing a cut and moving the copy epoch, so the
@@ -1420,33 +1461,6 @@ impl ContentStore {
         let mut sequences = glidefs_kernels::snapshot_owner::owned_sequences(&markers, owner.as_bytes());
         sequences.sort_unstable();
         Ok(sequences)
-    }
-
-    /// Every sequence the export has cut: each snapshot manifest and each owner marker (a cut that crashed before its manifest still took its
-    /// sequence). A restarted or relocated export seeds its write counter above all of them (`glidefs_kernels::seq_counter::seeded_value`).
-    pub async fn cut_sequences(&self, name: &str) -> Result<Vec<u64>, ContentStoreError> {
-        let mut cuts = self.list_snapshots(name).await?;
-        self.check_circuit()?;
-        let prefix = ObjectPath::from(format!("{}/snapshot-owners/{}/", self.base_path, name));
-        let mut stream = self.object_store.list(Some(&prefix));
-        while let Some(result) = stream.next().await {
-            let meta = match result {
-                Ok(m) => m,
-                Err(e) => {
-                    self.record_s3_list_error(&e);
-                    return Err(e.into());
-                }
-            };
-            if let Some(rel) = meta.location.prefix_match(&prefix) {
-                let parts: Vec<_> = rel.collect();
-                if let [_owner, filename] = parts.as_slice()
-                    && let Ok(seq) = filename.as_ref().parse::<u64>()
-                {
-                    cuts.push(seq);
-                }
-            }
-        }
-        Ok(cuts)
     }
 
     /// Delete a versioned snapshot manifest from S3 (idempotent), then every owner marker of that sequence.
@@ -3092,6 +3106,42 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             assert_eq!(ledger.open(), 0, "part {fail_part:?}, complete failing {fail_complete}: no multipart upload may stay open");
+        }
+    }
+
+    /// s3.3 through the production upload: a pack over the multipart cutoff and one under it land as the bytes `assemble_pack` makes of
+    /// the same blocks, so a key's bytes do not depend on which path wrote it.
+    #[tokio::test]
+    async fn upload_pack_writes_the_assembled_bytes_on_both_paths() {
+        let mk = |n: u32| -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
+            (0..n)
+                .map(|i| {
+                    let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
+                    let data: Vec<u8> = (0..128 * 1024)
+                        .map(|_| {
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            x as u8
+                        })
+                        .collect();
+                    (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
+                })
+                .collect()
+        };
+        for (n, multipart) in [(3u32, false), (48, true)] {
+            let blocks = mk(n);
+            let estimated = crate::block::pack::PACK_HEADER_SIZE + blocks.iter().map(|b| b.2.len()).sum::<usize>();
+            assert_eq!(estimated >= ContentStore::MULTIPART_CUTOFF, multipart, "{n} blocks pick the path the test names");
+            let owned = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
+            let (expected, expected_entries) = crate::block::pack::assemble_pack(owned, 131072).unwrap();
+            let store = Arc::new(InMemory::new());
+            let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "db");
+            let path = ObjectPath::from("db/p/x");
+            let entries = cs.upload_pack(&blocks, 131072, &path).await.unwrap();
+            assert_eq!(entries, expected_entries);
+            let got = store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(got.as_ref(), expected.as_slice(), "{n} blocks (multipart: {multipart})");
         }
     }
 

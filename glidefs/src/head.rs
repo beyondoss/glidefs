@@ -24,6 +24,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use glidefs_kernels::attempts::{Next, Site, next_try};
 use glidefs_kernels::fence_kernel::{Fence, attach_seize};
 use glidefs_kernels::head_kernel::{self as hk, Cas, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Reread, WIRE_LEN, Written};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 pub use glidefs_kernels::head_kernel::{Head as KernelHead, Life as HeadLife, PackKey as HeadPackKey, Refusal};
@@ -93,10 +94,47 @@ pub fn vol_id(name: &str) -> u128 {
     content_id(name.as_bytes())
 }
 
+/// `glidefs_same_token_live_peer_total{volume}`: commits refused as `Conflict::LivePeer` (s4.3), by volume. Two live writers on one name is rare and
+/// never routine, so the label set is the volumes it has happened to, not the fleet.
+static LIVE_PEER: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// A commit that met a live peer: what happens is the kernel's verdict (`manifest_publish::head_ending_of(HeadFailure::LivePeer)`). `HaltLoud` halts the
+/// writer, counts `glidefs_same_token_live_peer_total{volume}` and logs the error the alert pages on (`GlidefsSameTokenLivePeer`); `Halt` halts without the
+/// count (`mut_live_peer_silent`); `Abandon` ends the writer as a lost volume.
+fn live_peer_halt(key: &str) -> Error {
+    use glidefs_kernels::manifest_publish::{HeadEnding, HeadFailure, head_ending_of};
+    let vol = key.rsplit('/').next().unwrap_or(key);
+    let ending = head_ending_of(HeadFailure::LivePeer);
+    if ending == HeadEnding::HaltLoud {
+        *LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(vol.to_string()).or_default() += 1;
+    }
+    tracing::error!(volume = vol, ?ending, "a live peer commits under this writer's token: two live writers on one volume; this writer ends");
+    match ending {
+        HeadEnding::Abandon => Error::Gone,
+        HeadEnding::Halt | HeadEnding::HaltLoud => Error::LivePeer,
+    }
+}
+
+/// The Prometheus text for the head register's counters.
+pub fn write_prometheus(out: &mut String) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "# HELP glidefs_same_token_live_peer_total Commits that halted because another live writer holds the same token (DESIGN-v5.1 s4.3), by volume");
+    let _ = writeln!(out, "# TYPE glidefs_same_token_live_peer_total counter");
+    for (vol, n) in LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        let _ = writeln!(out, "glidefs_same_token_live_peer_total{{volume=\"{vol}\"}} {n}");
+    }
+}
+
+/// How many times `vol`'s commits halted as a live peer (tests).
+#[cfg(test)]
+fn live_peer_count(vol: &str) -> u64 {
+    LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(vol).copied().unwrap_or(0)
+}
+
 /// `h/{h}/{vol}` (s1): `{h}` is 4 hex of blake3(vol), the random-first component.
 pub fn key_of(name: &str) -> String {
-    let h = blake3::hash(name.as_bytes());
-    format!("h/{:02x}{:02x}/{name}", h.as_bytes()[0], h.as_bytes()[1])
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    crate::block::pack_ref::rel_key(&KeyArgs { fam: Fam::Head, h: crate::block::pack_ref::vol_h(name), vol: name.as_bytes(), inc: 0, tok: 0, seq: 0, cid: 0, x: b"" })
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -355,6 +393,12 @@ pub struct Commit {
 impl HeadRegister {
     pub fn new(store: Arc<dyn MetaStore>) -> Self {
         Self { store }
+    }
+
+    /// The name of every volume that has a head here, in no order (`list` is complete, C8: a failed listing is an error, never a short answer).
+    pub async fn names(&self) -> Result<Vec<String>> {
+        let keys = self.store.list("h").await?;
+        Ok(keys.iter().filter_map(|k| k.rsplit_once('/').map(|(_, name)| name.to_string())).collect())
     }
 
     /// The head of `name`, or `None`.
@@ -693,7 +737,7 @@ impl HeadHandle {
                         Conflict::Gone => return Err(Error::Gone),
                         Conflict::Fenced => return Err(Error::Fenced { stored: stored.map_or(0, |f| f.head().tok) }),
                         Conflict::HaltConflict => return Err(Error::HaltConflict),
-                        Conflict::LivePeer => return Err(Error::LivePeer),
+                        Conflict::LivePeer => return Err(live_peer_halt(&self.key)),
                         Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost => {
                             let (Some(f), Some(o)) = (stored, v.adopted) else { return Err(Error::Gone) };
                             let r = io.last_read(&f)?;

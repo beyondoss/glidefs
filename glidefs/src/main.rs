@@ -171,6 +171,9 @@ async fn async_main() -> Result<()> {
         } => {
             cli::push::run_push(manifest, image, s3_prefix, config, base_manifest).await?;
         }
+        cli::Commands::Metastore { command: cli::MetastoreCommand::Pair { config, repair } } => {
+            cli::metastore::run_pair(config, repair).await?;
+        }
         cli::Commands::Gc {
             config,
             dry_run,
@@ -178,8 +181,9 @@ async fn async_main() -> Result<()> {
             max_deletes,
             state_file,
             abandon_bless,
+            pool_drained,
         } => {
-            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless)
+            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless, pool_drained)
                 .await?;
         }
     }

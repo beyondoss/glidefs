@@ -3,13 +3,14 @@
 //! `Next` into one store call; it holds no set and decides nothing. Fork and cut decide with `copy_verdict`.
 //!
 //! The model's keys are small integers; [`real`] and [`model`] map them to the layout's key text (`key_grammar::build` and `parse`), which is
-//! what the kernel reads. Volume `v` is the byte `b'0' + v` with incarnation `v` (one incarnation per volume), snapshot `n` is the first cut
-//! of volume `n`, pack `p` is slot `p + 1` of volume 1's token 1.
+//! what the kernel reads. Volume `v` is the byte `b'0' + v` with incarnation `v` (one incarnation per volume), snapshot `n/s` is the cut of volume `n` whose
+//! W-cut published slot `s` (`head_kernel::cut_slot`), pack `p` is slot `p + 1` of volume 1's token 1.
 //!
 //! Abstractions (each over-approximates the production schedules, never under):
 //! * a bulk DELETE of up to 1000 keys is one DELETE per key, in the kernel's order, each its own step (`Op::Delete`);
 //! * a process reads and writes through single-key calls and one LIST page per step, as in `gc.rs`;
-//! * a writer drops packs through a head CAS (`published + 1`); the Add path (`may_name`, `head_kernel`) is not modelled here.
+//! * a writer drops packs through a head CAS (`published + 1`); the Add path is the `Adder`: one pack at slot `published + 1`, a head CAS naming it,
+//!   and after a refusal `manifest_publish::restage_plan` decides whether to upload it again (`may_name` itself is not modelled).
 use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
@@ -46,8 +47,9 @@ pub fn real(k: &Key) -> Vec<u8> {
         Head => a(Fam::Head, k.a, &vol_of(k.a), 0, 0, 0, 0, b""),
         // Pack `p` is volume 1's, incarnation 1, token 1, slot p + 1.
         Pack => a(Fam::Pack, 1, &vol_of(1), 1, 1, u64::from(k.a) + 1, 0, b""),
-        Snapshot => a(Fam::Snap, k.a, &vol_of(k.a), u128::from(k.a), 0, 1, 0, b""),
-        Tomb => a(Fam::Tomb, k.a, &vol_of(k.a), u128::from(k.a), 0, 1, 0, b""),
+        // A snapshot and its tomb are named by the cut's slot: `k.b` is the seq.
+        Snapshot => a(Fam::Snap, k.a, &vol_of(k.a), u128::from(k.a), 0, u64::from(k.b), 0, b""),
+        Tomb => a(Fam::Tomb, k.a, &vol_of(k.a), u128::from(k.a), 0, u64::from(k.b), 0, b""),
         IncTomb => a(Fam::IncTomb, k.a, &vol_of(k.a), u128::from(k.a), 0, 0, 0, b""),
         Rec => a(Fam::GcPass, 0, b"", u128::from(k.b), 0, u64::from(k.c), 0, COLLECTOR),
         // `P/store.pair`.
@@ -63,8 +65,8 @@ pub fn model(text: &[u8]) -> Option<Key> {
     Some(match r.fam {
         Fam::Head => Key::head(vol(&r)?),
         Fam::Pack => Key::pack(u8::try_from(r.seq).ok()?.checked_sub(1)?),
-        Fam::Snap => Key::snapshot(vol(&r)?),
-        Fam::Tomb => Key::tomb(vol(&r)?),
+        Fam::Snap => Key::snapshot_at(vol(&r)?, u8::try_from(r.seq).ok()?),
+        Fam::Tomb => Key::tomb_at(vol(&r)?, u8::try_from(r.seq).ok()?),
         Fam::IncTomb => Key::inc_tomb(vol(&r)?),
         Fam::GcPass => Key::rec(1, u8::try_from(r.inc).ok()?, u8::try_from(r.seq).ok()?),
         Fam::StorePair => Key::def(0),
@@ -178,9 +180,9 @@ impl Collector {
             Body::Head { packs, inc, tok, published, .. } => {
                 Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs), spill: None }
             }
-            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs), spill: None },
+            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs) },
             Body::Rec => Dec::Record,
-            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs), spill: None },
+            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs) },
             _ => {
                 let _ = key;
                 Dec::Undecodable
@@ -302,6 +304,83 @@ impl Writer {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Adder: a commit that names a new pack, and the re-stage after a lost slot (`manifest_publish::restage_plan`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Apc {
+    Get,
+    PackPut { etag: u32, pack: u8, body: Body },
+    Commit { etag: u32, body: Body },
+    Done,
+}
+
+/// The guest wrote a block and flushed: the writer uploads a pack at the slot after the head's `published` and commits a head naming it. When the
+/// commit is refused (another commit moved the head) it reads the head again and asks the production kernel which of its blocks to upload again:
+/// `restage_plan` over the packs the stored head names and its one block, whose key is the pack it uploaded. Named by the stored head: done. Not
+/// named: upload again at the new slot. (The pack key digest is the model's pack index: injective, as `LocalBlock::key` requires.)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Adder {
+    after: Option<usize>,
+    vol: u8,
+    /// The pack the writer's block was last uploaded in, unnamed so far.
+    staged: Option<u8>,
+    pc: Apc,
+}
+
+impl Adder {
+    pub fn new(vol: u8) -> Role {
+        Role::Adder(Adder { after: None, vol, staged: None, pc: Apc::Get })
+    }
+    fn moves(&self) -> Vec<Move<Adder>> {
+        match &self.pc {
+            Apc::Get => vec![Move::call(Site::V51AdderGet, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Apc::PackPut { pack, .. } => vec![Move::call(Site::V51AdderPackPut, Op::Put { key: Key::pack(*pack), body: Body::Pack, cond: Cond::Create }, self.clone())],
+            Apc::Commit { etag, body } => {
+                vec![Move::call(Site::V51AdderCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())]
+            }
+            Apc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Adder> {
+        use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
+        let done = |note| Reacted { to: Adder { pc: Apc::Done, ..self.clone() }, note };
+        match (&self.pc, reply) {
+            (Apc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
+                if *tok == PURGING || *creating || *published >= 15 {
+                    return done(None);
+                }
+                if let Some(m) = self.staged {
+                    let stored: Vec<u128> = packs_of(*packs).into_iter().map(u128::from).collect();
+                    let local = [LocalBlock { block: 0, state: BlockState::Syncing, key: Some(u128::from(m)) }];
+                    if restage_plan(&stored, &local).is_empty() {
+                        return done(None);
+                    }
+                }
+                // The slot after `published` is pack `published` (`real`: pack `p` is slot `p + 1`).
+                let pack = *published;
+                let body = Body::Head { packs: packs | bit(pack), inc: *inc, tok: *tok, published: published + 1, creating: false };
+                Reacted::from(Adder { staged: Some(pack), pc: Apc::PackPut { etag: *etag, pack, body }, ..self.clone() })
+            }
+            (Apc::Get, _) => done(None),
+            // `Refused`: the key exists, one byte string (`pack_put::after_exists`): stored.
+            (Apc::PackPut { etag, body, .. }, Reply::PutOk { .. } | Reply::Refused) => Reacted::from(Adder { pc: Apc::Commit { etag: *etag, body: body.clone() }, ..self.clone() }),
+            (Apc::PackPut { .. }, _) => done(None),
+            (Apc::Commit { body, .. }, Reply::PutOk { .. }) => {
+                let packs = match body {
+                    Body::Head { packs, .. } => *packs,
+                    _ => 0,
+                };
+                done(Some(Note::Acked { vol: self.vol, packs: self.staged.map_or(0, bit) & packs }))
+            }
+            // Refused: the head moved; read it again.
+            (Apc::Commit { .. }, _) => Reacted::from(Adder { pc: Apc::Get, ..self.clone() }),
+            (Apc::Done, _) => Reacted::from(self.clone()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // Cutter: W-cut, the snapshot PUT, the recheck (`copy_verdict::cut_recheck`)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -322,12 +401,27 @@ pub struct Cutter {
     pc: Cpc,
     /// What the cut commit published: `(inc, published, packs)`.
     commit: Option<(u8, u8, PackSet)>,
+    /// The local WAL counter of the node that cuts (`wal_cutpoint`): it orders this node's writes and names nothing in the store. A relocated
+    /// volume's counter restarts, so a cut on the new holder's node may read below every earlier slot.
+    wal: u8,
     ok: bool,
 }
 
 impl Cutter {
     pub fn new(vol: u8) -> Role {
-        Role::Cutter(Cutter { after: None, vol, pc: Cpc::Get, commit: None, ok: false })
+        Role::Cutter(Cutter { after: None, vol, pc: Cpc::Get, commit: None, wal: 1, ok: false })
+    }
+    /// A cut whose node's WAL counter reads `wal`.
+    pub fn on_wal(vol: u8, wal: u8) -> Role {
+        Role::Cutter(Cutter { wal, ..Cutter::fresh(vol) })
+    }
+    fn fresh(vol: u8) -> Cutter {
+        Cutter { after: None, vol, pc: Cpc::Get, commit: None, wal: 1, ok: false }
+    }
+    /// The snapshot's seq: production's `cut_slot` over the W-cut's published and the WAL counter.
+    fn seq(&self) -> u8 {
+        let (_, published, _) = self.commit.expect("a cut commit");
+        u8::try_from(glidefs_kernels::head_kernel::cut_slot(u64::from(published), u64::from(self.wal))).expect("a model seq")
     }
     fn at(&self, pc: Cpc) -> Cutter {
         Cutter { pc, ..self.clone() }
@@ -338,13 +432,25 @@ impl Cutter {
             Cpc::Cut { etag, body } => vec![Move::call(Site::V51CutCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())],
             Cpc::Put => {
                 let packs = self.commit.map_or(0, |c| c.2);
-                vec![Move::call(Site::V51CutSnapshotPut, Op::Put { key: Key::snapshot(self.vol), body: Body::Snapshot { packs }, cond: Cond::Create }, self.clone())]
+                vec![Move::call(Site::V51CutSnapshotPut, Op::Put { key: Key::snapshot_at(self.vol, self.seq()), body: Body::Snapshot { packs }, cond: Cond::Create }, self.clone())]
             }
-            Cpc::Tomb => vec![Move::call(Site::V51CutTomb, Op::Put { key: Key::tomb(self.vol), body: Body::Tomb, cond: Cond::Create }, self.clone())],
+            Cpc::Tomb => vec![Move::call(Site::V51CutTomb, Op::Put { key: Key::tomb_at(self.vol, self.seq()), body: Body::Tomb, cond: Cond::Create }, self.clone())],
             Cpc::Done => vec![],
         }
     }
-    fn on_reply(&self, reply: &Reply) -> Cutter {
+    /// The flush lock is taken for the whole cut, from its read of the head to its recheck (`flush.rs`): two cuts of a volume never interleave.
+    fn holds_lock(&self) -> Option<u8> {
+        matches!(self.pc, Cpc::Cut { .. } | Cpc::Put | Cpc::Recheck | Cpc::Tomb).then_some(self.vol)
+    }
+    fn wants_lock(&self) -> Option<u8> {
+        matches!(self.pc, Cpc::Get).then_some(self.vol)
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Cutter> {
+        // The W-cut landed: the cut now owns its slot, and so its seq.
+        let note = matches!((&self.pc, reply), (Cpc::Cut { .. }, Reply::PutOk { .. })).then(|| Note::Cut { vol: self.vol, seq: self.seq() });
+        Reacted { to: self.step(reply), note }
+    }
+    fn step(&self, reply: &Reply) -> Cutter {
         match (&self.pc, reply) {
             (Cpc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
                 if *tok == PURGING || *creating {
@@ -409,6 +515,8 @@ pub struct Forker {
     after: Option<usize>,
     /// The snapshot (and its volume) forked from, and the child volume.
     snap: u8,
+    /// The snapshot's seq: the id its cut returned (`Role::sees`).
+    seq: u8,
     child: u8,
     pc: Fpc,
     ok: bool,
@@ -425,6 +533,7 @@ impl Forker {
         Role::Forker(Forker {
             after: None,
             snap,
+            seq: 0,
             child,
             pc: Fpc::Read(Phase::First, Rd::Snap),
             ok: false,
@@ -444,8 +553,8 @@ impl Forker {
     fn moves(&self) -> Vec<Move<Forker>> {
         let s = self.clone();
         match &self.pc {
-            Fpc::Read(_, Rd::Snap) => vec![Move::call(Site::V51ForkSnapshotGet, Op::Get { key: Key::snapshot(self.snap) }, s)],
-            Fpc::Read(_, Rd::Tomb) => vec![Move::call(Site::V51ForkTombGet, Op::Get { key: Key::tomb(self.snap) }, s)],
+            Fpc::Read(_, Rd::Snap) => vec![Move::call(Site::V51ForkSnapshotGet, Op::Get { key: Key::snapshot_at(self.snap, self.seq) }, s)],
+            Fpc::Read(_, Rd::Tomb) => vec![Move::call(Site::V51ForkTombGet, Op::Get { key: Key::tomb_at(self.snap, self.seq) }, s)],
             Fpc::Read(_, Rd::Head) => vec![Move::call(Site::V51ForkHeadGet, Op::Get { key: Key::head(self.snap) }, s)],
             Fpc::Read(_, Rd::IncTomb) => vec![Move::call(Site::V51ForkHeadGet, Op::Get { key: Key::inc_tomb(self.snap) }, s)],
             Fpc::Put => vec![Move::call(Site::V51ForkChildPut, Op::Put { key: Key::head(self.child), body: self.child_head(true), cond: Cond::Create }, s)],
@@ -608,6 +717,7 @@ impl Reaper {
 pub enum Role {
     Collector(Collector),
     Writer(Writer),
+    Adder(Adder),
     Cutter(Cutter),
     Forker(Forker),
     Purger(Purger),
@@ -638,6 +748,7 @@ impl Role {
     pub fn after(mut self, slot: usize) -> Role {
         match &mut self {
             Role::Writer(a) => a.after = Some(slot),
+            Role::Adder(a) => a.after = Some(slot),
             Role::Cutter(a) => a.after = Some(slot),
             Role::Forker(a) => a.after = Some(slot),
             Role::Purger(a) => a.after = Some(slot),
@@ -653,6 +764,7 @@ impl Actor for Role {
         match self {
             Role::Collector(a) => lift(a.moves(), Role::Collector),
             Role::Writer(a) => lift(a.moves(), Role::Writer),
+            Role::Adder(a) => lift(a.moves(), Role::Adder),
             Role::Cutter(a) => lift(a.moves(), Role::Cutter),
             Role::Forker(a) => lift(a.moves(), Role::Forker),
             Role::Purger(a) => lift(a.moves(), Role::Purger),
@@ -667,7 +779,14 @@ impl Actor for Role {
                 let r = a.on_reply(reply);
                 Reacted { to: Role::Writer(r.to), note: r.note }
             }
-            Role::Cutter(a) => Role::Cutter(a.on_reply(reply)).into(),
+            Role::Adder(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::Adder(r.to), note: r.note }
+            }
+            Role::Cutter(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::Cutter(r.to), note: r.note }
+            }
             Role::Forker(a) => Role::Forker(a.on_reply(reply)).into(),
             Role::Purger(a) => {
                 let r = a.on_reply(reply);
@@ -686,6 +805,7 @@ impl Actor for Role {
             // A writer, cutter or purger that loses an answer reads the head again or gives up; a fork leaves what it did (it is not
             // committed, so nothing is owed to it).
             Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
+            Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, ..a.clone() }),
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
@@ -698,6 +818,8 @@ impl Actor for Role {
         match self {
             Role::Collector(a) => Role::Collector(a.restart()),
             Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
+            // A restarted process remembers no staged pack.
+            Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, staged: None, ..a.clone() }),
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
@@ -709,6 +831,7 @@ impl Actor for Role {
         match self {
             Role::Collector(_) => "collector".to_string(),
             Role::Writer(a) => format!("writer(v{})", a.vol),
+            Role::Adder(a) => format!("adder(v{})", a.vol),
             Role::Cutter(a) => format!("cut(v{})", a.vol),
             Role::Forker(a) => format!("fork(s{} -> v{})", a.snap, a.child),
             Role::Purger(a) => format!("purge(v{})", a.vol),
@@ -719,6 +842,8 @@ impl Actor for Role {
     fn holds(&self) -> PackSet {
         match self {
             Role::Forker(a) => a.packs,
+            // The pack an uploaded-but-uncommitted flush holds is pending (`pack_window::pending`: its slot is not yet passed) until the commit or the next pass.
+            Role::Adder(a) if !matches!(a.pc, Apc::Done) => a.staged.map_or(0, bit),
             _ => 0,
         }
     }
@@ -726,6 +851,7 @@ impl Actor for Role {
     fn needs(&self) -> Option<usize> {
         match self {
             Role::Writer(a) => a.after,
+            Role::Adder(a) => a.after,
             Role::Cutter(a) => a.after,
             Role::Forker(a) => a.after,
             Role::Purger(a) => a.after,
@@ -749,9 +875,31 @@ impl Actor for Role {
         matches!(self, Role::Cutter(_))
     }
 
-    fn committed_snapshot(&self) -> Option<u8> {
+    fn holds_lock(&self) -> Option<u8> {
         match self {
-            Role::Cutter(a) if a.ok => Some(a.vol),
+            Role::Cutter(a) => a.holds_lock(),
+            _ => None,
+        }
+    }
+
+    fn wants_lock(&self) -> Option<u8> {
+        match self {
+            Role::Cutter(a) => a.wants_lock(),
+            _ => None,
+        }
+    }
+
+    fn sees(&self, src: &Role) -> Role {
+        match (self, src) {
+            // The fork names the snapshot id its cut returned.
+            (Role::Forker(f), Role::Cutter(c)) if f.snap == c.vol && c.ok => Role::Forker(Forker { seq: c.seq(), ..f.clone() }),
+            _ => self.clone(),
+        }
+    }
+
+    fn committed_snapshot(&self) -> Option<(u8, u8)> {
+        match self {
+            Role::Cutter(a) if a.ok => Some((a.vol, a.seq())),
             _ => None,
         }
     }
@@ -857,4 +1005,34 @@ pub fn young_fork_not_reaped() -> V51 {
         Reaper::new(2, glidefs_kernels::gc_liveness::CREATING_REAP_MS - 1),
     ];
     scenario(store, actors, bounds(true))
+}
+
+/// A flush that names a new pack while another commit moves the head under it (a lost slot): the adder uploads at the slot it read, the commit is
+/// refused or lands, and after a refusal `restage_plan` decides whether the block is uploaded again at the new slot. A cut of the same volume is the other commit (an empty commit with its own `published`, which names no pack the
+/// adder's stale body drops); the collector runs. No pack a head names is ever missing (P1) and no acked pack is lost (P2).
+pub fn slot_lost(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Adder::new(1), Cutter::new(1)];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// A volume cut on one node and then by the node a relocation moved it to: the new holder's WAL counter restarts at 1, below the first cut's. Each
+/// snapshot is named by its W-cut's published (`head_kernel::cut_slot`): no two cuts share a seq (P7) and each is above the last (P8); red under
+/// `mut_cut_names_by_wal_counter`. The attach itself is not a step here: its only effect on a cut is the fresh counter, which `Cutter::on_wal` sets.
+/// No writer runs: an unlocked writer racing a cut is `cut_in_flight`'s scenario.
+pub fn relocated_cut() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Cutter::on_wal(1, 5), // 0: the old holder's cut
+        Cutter::on_wal(1, 1), // 1: the new holder's cut, its counter restarted
+    ];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: false })
+}
+
+/// A cut that crashes after its W-cut (its slot is taken, its snapshot may never be written) and is cut again: the re-cut takes a new slot above
+/// the crashed one's. One kill, anywhere; the volume's flush lock dies with the crashed cut.
+pub fn crashed_cut_is_cut_again() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Cutter::on_wal(1, 1), Cutter::on_wal(1, 1)];
+    scenario(store, actors, Bounds { kills: 1, timeouts: 0, page: 2, liveness: false, only_p1: false })
 }

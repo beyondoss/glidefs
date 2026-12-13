@@ -49,3 +49,23 @@ fn a_single_evacuation_loses_no_pack() {
 fn controls_a_pass_with_no_chain_loses_no_pack() {
     green("no chain", v51::control_no_chain());
 }
+
+/// The Add path with a lost slot (`manifest_publish::restage_plan`, called by the model's adder as production calls it in `restage_after_slot_lost`):
+/// a commit that names a new pack races another commit of the head; whichever order, no pack a head names is missing and no acked pack is lost.
+#[test]
+fn a_lost_slot_restages_and_loses_no_pack() {
+    green("slot lost", v51::slot_lost(false));
+}
+
+/// A snapshot's seq is its W-cut's published (`head_kernel::cut_slot`), never the node's WAL counter: across a relocation (a fresh counter) no two
+/// cuts of a volume share a seq (P7) and each is above the last (P8). Red under `glidefs-kernels/mut_cut_names_by_wal_counter`.
+#[test]
+fn a_relocated_volume_cuts_above_every_earlier_slot() {
+    green("relocated cut", v51::relocated_cut());
+}
+
+/// A cut that crashed after its W-cut and is cut again takes a new slot above the crashed one's (P7, P8; red under `mut_cut_names_by_wal_counter`).
+#[test]
+fn a_crashed_cut_is_cut_again_above_its_slot() {
+    green("crashed cut", v51::crashed_cut_is_cut_again());
+}

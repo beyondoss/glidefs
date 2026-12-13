@@ -1,5 +1,5 @@
 //! The metadata store: a per-key linearizable register and a complete listing, the one interface GlideFS's metadata layouts (v1 or v2)
-//! are written against. Nothing in the data path calls it yet; see `ARCHITECTURE.md` (section "Metadata store") for the contract table.
+//! are written against. The volume head register is its data-path caller (`ContentStore::heads`); see `ARCHITECTURE.md` (section "Metadata store") for the contract table.
 //!
 //! The trait is the object-store contract (`tests/store_contract/spec.rs`) in production terms, and nothing more:
 //!
@@ -30,7 +30,7 @@ pub use objects::{CondDelete, CreateOnlyMultipart};
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 #[cfg(any(test, feature = "test-utils"))]
-pub use test_utils::StoreCondDelete;
+pub use test_utils::{MemMetaStore, StoreCondDelete};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -108,6 +108,11 @@ pub trait MetaStore: Send + Sync {
     /// C8: every key under `prefix` (a whole-segment prefix: `a/b` matches `a/b/c`, not `a/bc`; `""` matches every key), in no order. A key
     /// present throughout the call is in the answer; a key written or removed during it may or may not be.
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// Whether ANY volume head exists in this store (`h/{4 hex}/{vol}` at the root or under `exports/{pool}/`): the CE-I question a DynamoDB process
+    /// asks of the S3 metastore. The default lists everything; the object store asks one LIST page per head prefix, not a scan.
+    async fn any_head(&self) -> Result<bool> {
+        Ok(self.list("").await?.iter().any(|k| is_head_key(k)))
+    }
     /// The backend's name, for logs and metrics.
     fn backend(&self) -> &'static str;
     /// The largest value this backend takes (a larger one is [`Failure::Refused`], never truncated). A head whose body is larger than it must
@@ -119,6 +124,58 @@ pub trait MetaStore: Send + Sync {
     /// process (DynamoDB: a same-name restore, CE-D1) validates it here and refuses the grant (before any write) when it is not the paired one. S3: nothing.
     async fn before_grant(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+/// One pool's view of the daemon's metadata store: every key lives under `scope/`, so pools that share one store (one DynamoDB table, one
+/// `metastore/` prefix) never share a key. A listing answers keys relative to the scope.
+pub struct Scoped {
+    store: Arc<dyn MetaStore>,
+    scope: String,
+}
+
+impl Scoped {
+    pub fn new(store: Arc<dyn MetaStore>, scope: &str) -> Self {
+        Self { store, scope: scope.trim_matches('/').to_string() }
+    }
+
+    fn key(&self, key: &str) -> String {
+        if self.scope.is_empty() { key.to_string() } else { format!("{}/{key}", self.scope) }
+    }
+}
+
+#[async_trait]
+impl MetaStore for Scoped {
+    async fn create(&self, key: &str, value: Bytes) -> Result<Created> {
+        self.store.create(&self.key(key), value).await
+    }
+    async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> Result<Cas> {
+        self.store.put_if(&self.key(key), etag, value).await
+    }
+    async fn delete_if(&self, key: &str, etag: &str) -> Result<bool> {
+        self.store.delete_if(&self.key(key), etag).await
+    }
+    async fn get(&self, key: &str) -> Result<Option<Versioned>> {
+        self.store.get(&self.key(key)).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let under = if prefix.is_empty() { self.scope.clone() } else { self.key(prefix) };
+        let keys = self.store.list(&under).await?;
+        if self.scope.is_empty() {
+            return Ok(keys);
+        }
+        keys.into_iter()
+            .map(|k| k.strip_prefix(&format!("{}/", self.scope)).map(str::to_string).ok_or_else(|| Failure::Ambiguous(format!("{k} is not under {}", self.scope))))
+            .collect()
+    }
+    fn backend(&self) -> &'static str {
+        self.store.backend()
+    }
+    fn max_value_bytes(&self) -> usize {
+        self.store.max_value_bytes()
+    }
+    async fn before_grant(&self) -> Result<()> {
+        self.store.before_grant().await
     }
 }
 
@@ -155,6 +212,13 @@ fn ambiguous(backend: &'static str, op: &str, why: impl std::fmt::Display) -> Fa
     Failure::Ambiguous(format!("{backend} {op}: {why}"))
 }
 
+/// `h/{4 hex}/{vol}` at the root of the metastore or under `exports/{pool}/`: a volume's head (`head.rs`).
+pub fn is_head_key(k: &str) -> bool {
+    let seg: Vec<&str> = k.split('/').collect();
+    let at = |i: usize| seg.len() > i + 2 && seg[i] == "h" && seg[i + 1].len() == 4 && seg[i + 1].bytes().all(|b| b.is_ascii_hexdigit());
+    at(0) || (seg.len() > 2 && seg[0] == "exports" && (1..seg.len()).any(|i| at(i)))
+}
+
 /// The Prometheus text for the metastore counters.
 pub fn write_prometheus(out: &mut String) {
     use std::fmt::Write;
@@ -164,6 +228,7 @@ pub fn write_prometheus(out: &mut String) {
         let _ = writeln!(out, "glidefs_metastore_ambiguous_total{{backend=\"{b}\"}} {}", AMBIGUOUS[i].load(Relaxed));
     }
     probe::write_prometheus(out);
+    dynamo::write_prometheus(out);
 }
 
 /// Which backend holds the metadata. S3 Standard is the default and the only required store.
@@ -194,15 +259,45 @@ pub async fn open(
             url.set_path(&path);
             Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
         }
-        MetaStoreConfig::Dynamodb { table, pool, region } => {
-            let mut url = storage_url.clone();
-            let path = format!("{}/metastore", url.path().trim_end_matches('/'));
-            url.set_path(&path);
-            let s3 = Arc::new(objects::ObjectMetaStore::s3(&url, options.clone(), connect_timeout, request_timeout)?);
-            let store = dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)?;
+        MetaStoreConfig::Dynamodb { .. } => {
+            let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
             // The table's clauses and the pairing hold before anything is built on it: a restored or foreign table is refused here.
             store.connect(Duration::from_secs(1), Duration::from_secs(30)).await?;
             Ok(Arc::new(store))
         }
     }
+}
+
+/// The DynamoDB store, not yet checked: `open` connects it; `pair` pairs it.
+fn ddb_store(
+    cfg: &MetaStoreConfig,
+    storage_url: &url::Url,
+    options: Vec<(String, String)>,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+) -> anyhow::Result<dynamo::DdbMetaStore> {
+    let MetaStoreConfig::Dynamodb { table, pool, region } = cfg else {
+        anyhow::bail!("pairing is for `[metastore] backend = \"dynamodb\"`; this config uses S3 Standard, which has no pairing");
+    };
+    let mut url = storage_url.clone();
+    let path = format!("{}/metastore", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    let s3 = Arc::new(objects::ObjectMetaStore::s3(&url, options.clone(), connect_timeout, request_timeout)?);
+    dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)
+}
+
+/// `glidefs metastore pair`: the explicit, idempotent first pairing of the configured DynamoDB table with the storage URL's S3 metastore
+/// (DESIGN-v5.1 s10). Refuses a table already paired to another store, a non-empty head store (either side) and a non-DynamoDB config.
+/// `repair`: the FA-operator re-pair instead ("restored, I accept the loss"; the way out of an item with no S3 copy).
+pub async fn pair(
+    cfg: &MetaStoreConfig,
+    storage_url: &url::Url,
+    options: Vec<(String, String)>,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+    repair: bool,
+) -> anyhow::Result<()> {
+    let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
+    if repair { store.repair().await? } else { store.pair().await? }
+    Ok(())
 }
