@@ -380,7 +380,7 @@ async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
 #[tokio::test]
 async fn a_commit_of_a_creating_head_is_never_elided() {
     let (r, _) = reg();
-    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0")).await.unwrap() else { panic!() };
+    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0"), Holder::new(0, 0, Class::Instance)).await.unwrap() else { panic!() };
     assert!(matches!(h.commit(commit("m0", 10)).await, Err(Error::Refused(Refusal::BadLife))), "the unchanged commit of a Creating head is refused, not elided");
 }
 
