@@ -3107,14 +3107,16 @@ mod tests {
         ];
         for d in deleters {
             let deletes = d.matches(".delete(").count();
-            assert_eq!(d.matches("purge_gate(").count(), deletes, "each delete has its gate: {d}");
-            assert!(d.find("purge_gate(").unwrap() < d.find(".delete(").unwrap(), "the gate comes before the delete");
+            let d = &d.replace("purge_gate::", "");
+            let d = d.as_str();
+            assert_eq!(d.matches("purge_gate").count(), deletes, "each delete has its gate: {d}");
+            assert!(d.find("purge_gate").unwrap() < d.find(".delete(").unwrap(), "the gate comes before the delete");
             assert!(d.matches("target.key()").count() >= deletes, "a delete's path comes from the gate's target");
             assert!(!d.contains("delete(&meta.location)"), "a delete takes the gate's target, not the listed location");
         }
         // `PurgeTarget` has one mint.
         let gate = include_str!("../../../kernels/src/purge_gate.rs");
-        assert_eq!(gate.matches("PurgeTarget {").count(), 3, "the struct, its impl and the one mint in purge_gate");
+        assert_eq!(gate.matches("PurgeTarget {").count(), 4, "the struct, its impl and the two mints: purge_gate and purge_gate_in");
         assert!(!gate.contains("derive(") || !gate[gate.find("pub struct PurgeTarget").unwrap() - 40..gate.find("pub struct PurgeTarget").unwrap()].contains("derive"));
     }
 
