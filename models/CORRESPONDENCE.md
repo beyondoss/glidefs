@@ -68,9 +68,9 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51AdderPackPut` | v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes) | `glidefs/src/block/content_store.rs:2260` |
 | `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:662` |
 | `V51CutHead` | v5.1 cut: GET the head (W-cut's predecessor, then the recheck read) | `kernels/src/copy_verdict.rs:309` |
-| `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step` | `kernels/src/cut_plan.rs:330` |
-| `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)` | `kernels/src/cut_plan.rs:330` |
-| `V51CutTomb` | v5.1 cut: the tomb of a refused recheck's snapshot, or of a snapshot PUT given up on (`cut_plan::Phase::Abandon`) | `kernels/src/cut_plan.rs:453` |
+| `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step` | `kernels/src/cut_plan.rs:332` |
+| `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)` | `kernels/src/cut_plan.rs:332` |
+| `V51CutTomb` | v5.1 cut: the tomb of a refused recheck's snapshot, or of a snapshot PUT given up on (`cut_plan::Phase::Abandon`) | `kernels/src/cut_plan.rs:455` |
 | `V51RetrySnapshotHead` | v5.1 owned cut retry: HEAD the snapshot at the owner's marker's slot, under the flush lock | `glidefs/src/block/write_cache/flush.rs:2752` |
 | `V51RetryTombHead` | v5.1 owned cut retry: HEAD the tomb of that snapshot; a tombed one is not answered | `glidefs/src/block/write_cache/flush.rs:2753` |
 | `V51DeleteTomb` | v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it) | `glidefs/src/block/router.rs:4168` |
