@@ -4683,9 +4683,9 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // The tag has no index entry, so it is not resolvable and not a create source.
+        // The tag is a pointer to the snapshot its cut landed (CT 3.5): an image-index entry of kind tag, resolvable by name, never a create source.
         let resp = request(&router, Method::GET, "/api/images/setup-v1", None).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::OK);
         let resp = request(
             &router,
             Method::PUT,
@@ -4693,7 +4693,7 @@ mod tests {
             Some(r#"{"size_gb": 0.01, "from": "image:setup-v1"}"#),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.status().is_client_error(), "a tag is refused as a create source: {}", resp.status());
     }
 
     // =========================================================================
@@ -4934,10 +4934,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 5 GETs (the name's `export.json`, the source's index entry, the base's boot-set, the source volume's head before the child (a snapshot is read only through an acknowledged head, `SourceNotLive`), and that head again with the recheck (P7c, CT 3.3: the source read is built from this call's replies, `fork_source_read`)), 1 HEAD (the recheck of the
-        // snapshot's manifest after the child head is created: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
+        // Pin: a fork PUT is 5 GETs (the name's `export.json`, the source's index entry, the base's boot-set, the source volume's head before the child (a snapshot is read only through an acknowledged head, `SourceNotLive`), and that head again with the recheck (P7c, CT 3.3: the source read is built from this call's replies, `fork_source_read`)), 2 HEADs (the recheck of the
+        // snapshot's manifest and of its tomb (P7d, CT 4.6: a tombed snapshot is no fork source) after the child head is created: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
         // head `Creating`, the child head `Live`, the definition), 0 LISTs. v5.1 s6: one more PUT than the manifest-object fork it replaces (see the PR).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (5, 1, 3, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (5, 2, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -5420,7 +5420,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED, "the fork survives a stale cache entry");
         assert_eq!(router.fork_stale_cache_retries(), 1, "the retry is counted");
         // Attempt 1 (cached): PUT child, HEAD recheck (moved), DELETE child. Attempt 2 (store): GET source, PUT child, HEAD recheck, PUT definition.
-        assert_eq!(store.count("HEAD", "/s/"), 2, "{}", store.table());
+        // Each recheck is the snapshot's HEAD and its tomb's HEAD (P7d): 2 attempts x 2.
+        assert_eq!(store.count("HEAD", "/s/"), 4, "{}", store.table());
         assert_eq!(store.count("DELETE", &format!("/{}", crate::head::key_of("stale1"))), 1, "the first child is rolled back:\n{}", store.table());
         assert_eq!(store.count("GET", "/s/"), 1, "the retry reads the store:\n{}", store.table());
         assert_eq!(store.count("PUT", "/stale1/export.json"), 1, "{}", store.table());
@@ -5472,7 +5473,7 @@ mod tests {
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
+        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (0, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
@@ -5483,7 +5484,7 @@ mod tests {
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
+        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (0, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),

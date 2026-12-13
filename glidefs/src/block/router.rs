@@ -8355,19 +8355,16 @@ mod tests {
         node_a.get_handler("source").await.unwrap().write(0, &data, false).await.unwrap();
 
         store.fail_index.store(true, Ordering::SeqCst);
-        let first = node_a.snapshot_export_owned("source", None, Some("cap-a")).await.unwrap();
-        assert!(!first.snapshot_persisted, "the index entry was not saved, so the snapshot is not reported persisted");
-        assert!(
-            matches!(node_b.resolve_source(&FromRef::Snapshot(first.snapshot_id.clone())).await, Err(RouterError::SourceNotFound(_))),
-            "the second node cannot resolve a snapshot with no index entry"
-        );
+        // The index entry is part of the cut (P7d, T2.2): its PUT failing past the bound tombs the snapshot and the cut fails loud, so a snapshot with
+        // no index entry is never reported and never a root.
+        let first = node_a.snapshot_export_owned("source", None, Some("cap-a")).await;
+        assert!(matches!(first, Err(RouterError::Cache(CacheError::CutRefused { .. }))), "{first:?}");
 
-        // The store recovers: the owner's retry answers the same cut and is now reported persisted.
+        // The store recovers: the owner's retry finds its marker's snapshot tombed (absent) and cuts anew, reported persisted.
         store.fail_index.store(false, Ordering::SeqCst);
         let retry = node_a.snapshot_export_owned("source", None, Some("cap-a")).await.unwrap();
-        assert_eq!(retry.sequence, first.sequence, "the retry answers the cut the first try made");
-        assert_eq!(retry.snapshot_id, first.snapshot_id);
         assert!(retry.snapshot_persisted, "the retry saved the index entry and is reported persisted");
+        let first = &retry;
 
         let src = node_b.resolve_source(&FromRef::Snapshot(retry.snapshot_id.clone())).await.unwrap();
         assert_eq!(src.snapshot_sequence, Some((node_a.export_inc("source").unwrap(), first.sequence)), "the second node resolves the snapshot from the store alone");
@@ -8472,11 +8469,9 @@ mod tests {
             cut.contains("snapshot_persisted: glidefs_kernels::snapshot_objects::snapshot_reported(result.snapshot_persisted, indexed)"),
             "the response's snapshot_persisted is the kernel's verdict"
         );
-        assert_eq!(cut.matches("indexed = true").count(), 1, "indexed is set once");
-        assert!(
-            cut.find("match self.save_snapshot_entry(&entry).await").unwrap() < cut.find("Ok(()) => indexed = true").unwrap(),
-            "indexed follows a successful save of the entry"
-        );
+        assert!(cut.contains("let indexed = result.snapshot_persisted;"), "indexed is the cut's own verdict: the index entry is part of the cut (P7d, T2.2)");
+        assert!(!cut.contains("save_snapshot_entry"), "the cut writes no second index entry after the recheck");
+        assert!(!cut.contains("publish_tag("), "a tag is a pointer to the snapshot, never a manifest copy (CT 3.5)");
 
         // The types are the proof that a fork reads only the store (`tests/store_object.rs`, compile-fail); these name where it is used.
         assert!(
