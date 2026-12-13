@@ -3463,12 +3463,28 @@ impl ExportRouter {
     pub async fn tag_export(&self, name: &str, tag: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
         validate_export_name(tag)?;
+        // Clone the Arc'd handles under the shard guard; the guard is dropped before any .await.
+        let (content_store, cache, volume_manifest) = {
+            let entry = self.exports.get(name).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
+            let s = entry.value();
+            (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest))
+        };
+        self.refuse_tag_of_export(name, tag).await?;
+        // A tag is named only by the volume's holder (a cut of a fenced holder is refused too). Mutant `mut_tag_unconditional` skips the question.
+        if !cfg!(feature = "mut_tag_unconditional") {
+            if let Some(handle) = cache.head_handle() {
+                let (g, l) = cache.held_token();
+                let held = glidefs_kernels::fence_kernel::compose_token(g, l);
+                match handle.holds(held).await {
+                    Ok(()) => {}
+                    Err(crate::head::Error::Fenced { .. }) => {
+                        return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
+                    }
+                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                }
+            }
+        }
         if tag == name {
-            let (content_store, cache, volume_manifest) = {
-                let entry = self.exports.get(name).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-                let s = entry.value();
-                (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest))
-            };
             publish_self_tag(&cache, &content_store, &volume_manifest).await?;
             info!("Tagged export '{}' as '{}'", name, tag);
             return Ok(());

@@ -18,7 +18,7 @@ mut_attach_keeps_deviceless	y	kernels	-
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
 mut_attach_serves_creating	y	kernels	-
 mut_attach_skips_holder_change	y	kernels	P6b
-mut_attach_stamp_unconditional	claimed	glidefs:test_an_attach_stamp_cannot_overwrite_a_purge_claim	GATES-1
+mut_attach_stamp_unconditional	claimed	kernels	GATES-1
 mut_attempts_off_by_one	-	kernels	-
 mut_attempts_retries_permanent	-	kernels	-
 mut_attempts_unbounded	-	kernels	-
@@ -254,6 +254,8 @@ mut_metastore_deleted_is_exists	y	kernels	-
 mut_metastore_other_is_rejected	y	kernels	-
 mut_metastore_retries	-	glidefs:a_conditional_write_that_applied_then_answered_5xx_is_ambiguous	-
 mut_pass_margin_ignored	y	kernels	-
+mut_gc_new_without_margin	-	kernels	-
+mut_pack_margin_never_goes	y	kernels	-
 mut_resolve_ungated	-	glidefs:a_resolve_on_a_restored_table_is_refused_with_no_write	-
 mut_move_forgets_syncing	claimed	kernels	GATES-1
 mut_mp_abort_never_gives_up	-	kernels	-
@@ -462,11 +464,14 @@ mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_cl
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	-
 mut_gc_pass_margin_off	-	glidefs:the_first_pass_of_a_run_deletes_nothing	-
+mut_gc_pass_memo_off	-	glidefs:a_second_pass_over_an_unchanged_pool_reads_no_root_it_read_before	-
+mut_gc_pass_memo_ignores_change	-	glidefs:a_root_that_changed_between_passes_is_read_again	-
 mut_gc_pass_dry_run_deletes	-	glidefs:a_dry_run_deletes_no_pack	-
 mut_gc_pass_budget_ignored	-	glidefs:the_delete_budget_caps_what_a_run_sends	-
 mut_gc_pass_base_unread	-	glidefs:a_pack_a_base_names_stays	-
 mut_gc_pass_legacy_snapshots_unchecked	-	glidefs:an_old_layout_snapshot_in_the_pool_means_no_verdict	-
 mut_gc_pass_list_error_is_empty	-	glidefs:a_failed_listing_is_no_verdict_never_an_empty_page	-
+mut_gc_pass_pair_is_paired	-	glidefs:a_dynamodb_pool_is_collected_only_while_its_table_is_the_paired_one	-
 mut_cut_plan_snapshot_before_cut_commit	y	kernels	cut_plan
 mut_cut_plan_accepts_a_non_cut_commit	y	kernels	cut_plan
 mut_cut_plan_slot_is_wal	y	kernels	cut_plan
@@ -484,3 +489,4 @@ mut_snapshot_delete_markers_before_ix	y	kernels	snapshot_delete
 mut_snapshot_delete_error_is_done	y	kernels	snapshot_delete
 mut_snapshot_delete_stops_after_the_tomb	y	kernels	snapshot_delete
 mut_head_fmt_unchecked	y	kernels	head_kernel
+mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-
