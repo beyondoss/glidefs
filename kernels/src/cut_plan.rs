@@ -19,9 +19,11 @@
 //! loud `Fail::CutRefused`. An entry that cannot be written in its tries is tombed likewise; a tomb that cannot be written is `Fail::TombOwed`.
 //!
 //! A snapshot PUT that is given up on (its tries ran out, or an owned cut expired after one failed) may still land later: the request is abandoned, not
-//! cancelled. It is closed by a tomb of its slot first (`Abandon`, `AbandonExpired`): a snapshot under a tomb is no root (`gc_pass`) and is hidden from list
-//! and fork, so the collector may drop the packs it names. Only the landed tomb ends the cut (`Done { persisted: false }`, or `Fail::Expired`); a tomb that
-//! cannot be written in its tries is `Fail::TombOwed`, counted and alerted ([`thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends`]).
+//! cancelled. It is closed by a tomb of its slot first (`Abandon`, `AbandonExpired`): a snapshot under a tomb is hidden from list, fork and an owned retry's answer
+//! (`owned_cut_view`), so what lands later is never reported or indexed. Only the landed tomb ends the cut (`Done { persisted: false }`, or `Fail::Expired`); a tomb that
+//! cannot be written in its tries is `Fail::TombOwed`, counted and alerted ([`thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends`]). The tomb holds while it stands: the
+//! collector removes a tomb whose snapshot is not listed (`gc_pass::tomb_f`), and an abandoned request still in flight can land after that (known gap, pinned by the
+//! model's expected-red test `a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_the_pack_expected_red`).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/cut_plan.rs` calls the real kernel red):
 //! `mut_cut_plan_snapshot_before_cut_commit`, `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`,
@@ -63,7 +65,7 @@ pub enum Phase {
     /// The tomb PUT is in flight (the recheck refused, or the entry could not be written).
     Tomb,
     /// The snapshot PUT was given up on (its tries ran out) and its tomb is in flight: the abandoned request may still land, and a snapshot under
-    /// a tomb is no root and is hidden, so the collector may drop the packs it names. Ends `Done { persisted: false }`.
+    /// a tomb hides it, so an owned retry does not answer it. Ends `Done { persisted: false }`.
     Abandon,
     /// The same, for an owned cut that expired after a failed snapshot PUT. Ends `Fail::Expired`.
     AbandonExpired,
@@ -306,7 +308,7 @@ pub open spec fn step_spec(c: Cut, o: Obs, may_write: bool) -> (Cut, Next) {
                 Retry::GiveUp => (ended(c), Next::Fail(Fail::TombOwed)),
             }
         },
-        // An abandoned snapshot PUT is closed by its tomb: the request may still land, hidden and no root. The tomb is retried to its tries, then owed loudly.
+        // An abandoned snapshot PUT is closed by its tomb: the request may still land, hidden while the tomb stands. The tomb is retried to its tries, then owed loudly.
         (Phase::Abandon, Obs::Put) => (ended(c), Next::Done { slot: c.slot, persisted: false }),
         (Phase::AbandonExpired, Obs::Put) => (ended(c), Next::Fail(Fail::Expired)),
         (Phase::Abandon, Obs::Err) | (Phase::AbandonExpired, Obs::Err) => {
@@ -669,7 +671,7 @@ pub proof fn lemma_a_tomb_put_retries_until_its_bound(c: Cut, may_write: bool)
 /// Safety (the late landing): a snapshot PUT is never given up on, nor left behind by an expired cut, without its tomb first. The step that gives up
 /// asks for the tomb of the slot, and only that tomb landing ends the cut (`Done { persisted: false }`, or `Fail::Expired` for an expired cut); a tomb
 /// that cannot be written is `Fail::TombOwed`, loud. So no cut ends having abandoned a snapshot PUT that may still land and is not tombed: whatever lands
-/// later is hidden and no root, and the packs it names may be collected.
+/// later, while the tomb stands, is hidden: no owned retry answers it.
 pub proof fn thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends(c: Cut, may_write: bool)
     requires
         c.phase is Snapshot,

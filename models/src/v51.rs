@@ -1419,7 +1419,8 @@ pub fn cut_in_flight(only_p1: bool) -> V51 {
 /// A cut whose snapshot PUT is given up on (every try times out, `attempts::Site::CutSnapshotPut` = 3) while the volume's guest drops the pack and the
 /// collector passes: the abandoned requests stay in flight and one may land at any time, after the collector deleted the pack. The owner's retry then
 /// answers a snapshot that is there and not tombed, as persisted, with no recheck (`Retrier`): a root naming the deleted pack. `cut_plan` tombs the slot
-/// before it ends the cut (`Phase::Abandon`), so whatever lands is hidden and the retry cuts again (P1). Red under `mut_cut_plan_gives_up_untombed`.
+/// before it ends the cut (`Phase::Abandon`), so whatever lands while the tomb stands is hidden and the retry cuts again. KNOWN GAP: the collector removes
+/// the orphan tomb (`gc_pass::tomb_f`) and a request still in flight then lands unhidden (P1 is violated through that DELETE: `gc_pass_v51.rs`).
 pub fn late_cut_put() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![

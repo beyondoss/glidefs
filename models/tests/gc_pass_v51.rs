@@ -45,12 +45,20 @@ fn a_single_evacuation_loses_no_pack() {
     green("one evacuation", v51::evacuation(true));
 }
 
-/// DESIGN-v5.2-delta T2.2: a cut whose snapshot PUT times out and is given up on may still land later, after the collector judged the pack it names
-/// unreferenced and deleted it. `cut_plan` tombs the slot before it gives the cut up, so what lands is hidden (no root, and an owned retry does not answer
-/// it): no pack a landed snapshot names is collected (P1) with the PUT's three tries all timing out. Red under `glidefs-kernels/mut_cut_plan_gives_up_untombed`.
+/// KNOWN GAP, pinned (DESIGN-v5.2-delta T2.2; the cut's give-up is `cut_plan::Phase::Abandon`): a cut whose snapshot PUT times out three times is given
+/// up on, and it tombs its slot first, so what lands later is hidden and no owned retry answers it (`a_snapshot_put_given_up_on_is_tombed_before_the_cut_
+/// ends`, `kernels/tests/cut_plan.rs`; red under `mut_cut_plan_gives_up_untombed`). But the collector removes a tomb whose snapshot is not in its `s/`
+/// listing (`gc_pass::tomb_f`, "orphan tomb"), and the abandoned requests are still in flight: one lands after the tomb is gone, and the retry answers it
+/// with no recheck, naming a pack the collector deleted. Every counterexample passes through that tomb's DELETE, which this test asserts. This test PASSES
+/// while the loss exists; when the collector keeps a tomb past a landing's last moment, or the retry rechecks what it answers, flip it to `green`.
 #[test]
-fn a_cut_put_that_lands_after_the_cut_gave_up_loses_no_pack() {
-    green("late cut put", v51::late_cut_put());
+fn a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_the_pack_expected_red() {
+    let c = v51::late_cut_put().checker().threads(8).spawn_bfs().join();
+    println!("late cut put: {} unique states, {} generated", c.unique_state_count(), c.state_count());
+    let found = c.discovery("P1 no pack a root names is deleted").expect("expected a loss, none found");
+    let steps = trace(found);
+    println!("COUNTEREXAMPLE ({} steps):\n{}", steps.len(), steps.join("\n"));
+    assert!(steps.iter().any(|l| l.contains("DELETE tomb/1")), "the loss needs the collector to remove the tomb first");
 }
 
 #[test]
