@@ -696,6 +696,8 @@ mut_zc6_clean_wait_proceeds_at_deadline = []
 # copy_verdict (K6): `kernels/tests/copy_verdict.rs` and Verus red under each.
 # A fork commits without re-reading its source.
 mut_g3_no_recheck = []
+# the fork's source read ignores the head reply and assumes a live head (the removed constructor): `a_fork_of_a_purging_source_is_refused`.
+mut_fork_source_read_fabricated = []
 mut_promote_no_recheck = []
 mut_tag_fork_skips_recheck = []
 mut_fork_ignores_tomb = []
@@ -773,8 +775,6 @@ mut_higher_tok_reads_dead = []
 mut_may_name_accepts_old_slot = []
 mut_may_name_ignores_tok = []
 mut_pending_ignores_inc = []
-mut_promote_raises_token = []
-mut_promote_writes_manifest = []
 mut_purge_ignores_inc = []
 mut_purging_reopens = []
 mut_rebase_overwrites_counters = []
@@ -808,6 +808,8 @@ mut_keymap_insert_drops = []
 # gc_pass (K9): `kernels/tests/gc_pass.rs`, red under each; Verus red where the proof ties the decision to what the pass read (`licensed`).
 # `mut_dead_ignores_named`: a pack is deleted though a head or manifest this pass read names it.
 mut_dead_ignores_named = []
+# `mut_pass_margin_ignored`: with `margin` on, a pack dead only in this pass is deleted (s5.2: two consecutive complete passes).
+mut_pass_margin_ignored = []
 # `mut_snapshot_removed_while_record_open`: a persistent snapshot is removed while a pass record open when it was first seen so is still open.
 mut_snapshot_removed_while_record_open = []
 # `mut_tomb_before_object`: a snapshot tomb is deleted while the snapshot object is still listed.

@@ -98,7 +98,11 @@ impl Key {
         Key { class: Class::Manifest, a: vol, b: 0, c: 0 }
     }
     pub const fn snapshot(name: u8) -> Key {
-        Key { class: Class::Snapshot, a: name, b: 0, c: 0 }
+        Key::snapshot_at(name, 0)
+    }
+    /// A snapshot of volume `name` at sequence `seq` (`s/{h}/{vol}/{inc}/{seq}`; v5.1 only, the older models name it by volume).
+    pub const fn snapshot_at(name: u8, seq: u8) -> Key {
+        Key { class: Class::Snapshot, a: name, b: seq, c: 0 }
     }
     pub const fn def(vol: u8) -> Key {
         Key { class: Class::Def, a: vol, b: 0, c: 0 }
@@ -110,7 +114,11 @@ impl Key {
         Key { class: Class::Pack, a: pack, b: 0, c: 0 }
     }
     pub const fn tomb(snap: u8) -> Key {
-        Key { class: Class::Tomb, a: snap, b: 0, c: 0 }
+        Key::tomb_at(snap, 0)
+    }
+    /// The tomb of the snapshot `snapshot_at(vol, seq)`.
+    pub const fn tomb_at(vol: u8, seq: u8) -> Key {
+        Key { class: Class::Tomb, a: vol, b: seq, c: 0 }
     }
     pub const fn inc_tomb(vol: u8) -> Key {
         Key { class: Class::IncTomb, a: vol, b: 0, c: 0 }
