@@ -39,5 +39,5 @@ since = "2026-12-11"
 [[ahead]]
 fn = "base_entry"
 tracker = "W4-P4"
-wired_by = "W4 P4b: promote and bless as entry claims (T1.9), gc --abandon, the fork's Base entry (T1.2); blocked on #305 and the 'rule B' definition"
+wired_by = "W4 P4b: promote and bless as entry claims (T1.9), gc --abandon, the fork's Base entry (T1.2); blocked on #305 and the 'rule B' definition. Not wired in P4a because `ImageEntry` (glidefs/src/block/registry.rs:106) carries no kind: every indexed entry is a Base by construction (index_plan writes it only after its recheck committed), so a `serves_fork(Some(Base))` call at resolve_source would restate a constant, not decide. The kind field (Promoting, Abandoning, Retired) arrives with the claims."
 since = "2026-12-12"
