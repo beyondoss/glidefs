@@ -525,7 +525,7 @@ pub struct Purger {
 }
 
 impl Purger {
-    /// Deletes the manifest, then each snapshot, then the definition (`purge_s3_state`).
+    /// Deletes the manifest, then each snapshot (`purge_s3_state`); the definition is the head, which the first step deletes (T4.1).
     pub fn new(vol: u8, snaps: Vec<u8>) -> Role {
         Role::Purger(Purger { after: None, vol, snaps, i: 0 })
     }
@@ -535,8 +535,6 @@ impl Purger {
             Some((Site::PurgeManifest, Key::manifest(self.vol)))
         } else if i <= self.snaps.len() {
             Some((Site::PurgeSnapshot, Key::snapshot(self.snaps[i - 1])))
-        } else if i == self.snaps.len() + 1 {
-            Some((Site::PurgeDef, Key::def(self.vol)))
         } else {
             None
         }
@@ -662,7 +660,7 @@ impl Scan {
     }
 }
 
-/// `markers_block` for one pack: LIST its markers, then for each GET its holder's manifest (and, if none, the definition).
+/// `markers_block` for one pack: LIST its markers, then for each GET its holder's manifest; none answered is a volume that is gone (the definition is the head).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Mb {
     pack: u8,
@@ -670,7 +668,6 @@ struct Mb {
     listed: bool,
     keys: Vec<Key>,
     j: usize,
-    def_stage: bool,
     blocking: bool,
     reclaim: Vec<Key>,
     failed: bool,
@@ -678,7 +675,7 @@ struct Mb {
 
 impl Mb {
     fn new(pack: u8) -> Mb {
-        Mb { pack, tok: None, listed: false, keys: vec![], j: 0, def_stage: false, blocking: false, reclaim: vec![], failed: false }
+        Mb { pack, tok: None, listed: false, keys: vec![], j: 0, blocking: false, reclaim: vec![], failed: false }
     }
     fn finished(&self) -> bool {
         self.failed || (self.listed && self.j >= self.keys.len())
@@ -695,8 +692,6 @@ impl Mb {
             Some((Site::GcClockGet, Op::Get { key: Key::clock() }))
         } else if !self.listed {
             Some((Site::GcMarkersList, Op::ListPage { prefix: Prefix::of(Class::Marker, self.pack), token: self.tok.clone() }))
-        } else if self.def_stage {
-            Some((Site::GcMarkerDefGet, Op::Get { key: Key::def(self.keys[self.j].b) }))
         } else {
             Some((Site::GcMarkerStampGet, Op::Get { key: Key::manifest(self.keys[self.j].b) }))
         }
@@ -710,10 +705,9 @@ impl Mb {
                 me.blocking = true;
             }
             me.j += 1;
-            me.def_stage = false;
         };
-        match (self.listed, self.def_stage, reply) {
-            (true, _, Some(Reply::Got { body: Body::Clock(t), .. })) if self.keys[self.j].b == SCRATCH_VOL => {
+        match (self.listed, reply) {
+            (true, Some(Reply::Got { body: Body::Clock(t), .. })) if self.keys[self.j].b == SCRATCH_VOL => {
                 let k = self.keys[self.j];
                 if gcl::marker_reclaimable_at(None, Holder::Scratch, Def::Found, (bless_token(k.c), 0), instant(*t)) {
                     self.reclaim.push(k);
@@ -722,16 +716,14 @@ impl Mb {
                 }
                 self.j += 1;
             }
-            (false, _, Some(Reply::Listed { keys, next, .. })) => {
+            (false, Some(Reply::Listed { keys, next, .. })) => {
                 self.keys.extend(keys.iter().copied());
                 self.tok = next.clone();
                 self.listed = next.is_none();
             }
-            (true, false, Some(Reply::Got { body: Body::Manifest { fence, .. }, .. })) => verdict(self, Some((u64::from(*fence), 0)), Def::Found),
-            (true, false, Some(Reply::NotFound)) => self.def_stage = true,
-            (true, true, Some(Reply::Got { .. })) => verdict(self, None, Def::Found),
-            (true, true, Some(Reply::NotFound)) => verdict(self, None, Def::Absent),
-            (true, true, _) => verdict(self, None, Def::Unknown),
+            (true, Some(Reply::Got { body: Body::Manifest { fence, .. }, .. })) => verdict(self, Some((u64::from(*fence), 0)), Def::Found),
+            // The volume's definition is its head (T4.1): the read that answers "no stamp" answers "gone", with no second read.
+            (true, Some(Reply::NotFound)) => verdict(self, None, Def::Absent),
             _ => self.failed = true,
         }
     }

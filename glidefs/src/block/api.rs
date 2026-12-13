@@ -2240,8 +2240,8 @@ impl ApiServer {
 mod tests {
     /// A registration still running when the attach is dropped is not a device (`attach_kernel::drop_fate`,
     /// `thm_a_registration_running_when_the_attach_is_dropped_leaves_no_export_without_a_device`): the guard's drop asks `drop_fate` (never
-    /// `attach_fate` alone), the handler sets `registering` before the join and clears it after, and sets `registered` only from the join's
-    /// result, after it.
+    /// `attach_fate` alone), the handler sets `registering` before the registration and clears it after, and sets `registered` only from the
+    /// registration's result, after it.
     #[test]
     fn the_guard_never_counts_a_running_registration() {
         let src = include_str!("api.rs");
@@ -2250,10 +2250,10 @@ mod tests {
         assert!(drop_impl.contains("attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.registering)"));
         assert!(!drop_impl[..drop_impl.find("\n}\n").unwrap()].contains("attach_kernel::attach_fate("));
         let set = prod.find("attach.registering = true;").expect("registering set");
-        let join = prod.find("tokio::join!(").expect("join");
+        let join = prod.find("router.register_device(name, &transport).await").expect("the registration");
         let clear = prod.find("attach.registering = false;").expect("registering cleared");
         let registered = prod.find("attach.registered = register_result.is_ok();").expect("registered set");
-        assert!(set < join && join < clear && clear < registered, "registering brackets the join; registered is set after it");
+        assert!(set < join && join < clear && clear < registered, "registering brackets the registration; registered is set after it");
     }
 
     use super::*;

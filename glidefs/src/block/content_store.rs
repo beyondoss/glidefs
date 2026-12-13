@@ -3877,7 +3877,7 @@ mod tests {
     }
 
     /// A definition or index PUT that landed and answered 503: the retry replaces its own version (HEAD then If-Match) and a create-only retry
-    /// is a PreconditionFailed the caller turns into the guarded save (`save_new_export`), never a lost definition.
+    /// is a PreconditionFailed the caller reads and decides (an index entry), never a lost write.
     #[tokio::test]
     async fn a_json_put_that_landed_and_errored_is_retried_cleanly() {
         let raw = EffectThenErr::new();
