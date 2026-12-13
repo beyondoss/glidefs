@@ -2562,6 +2562,14 @@ impl ExportRouter {
             }
             _ => snapshot_sequence,
         };
+        // Any other fork into a new name is a base or a snapshot: a volume with no head is a tag, and a tag is a pointer, never a source (CT 3.5).
+        if let Some(source) = manifest_name
+            && source != name.as_str()
+            && !source.starts_with("bases/")
+            && snapshot_sequence.is_none()
+        {
+            return Err(RouterError::SourceNotFound(format!("volume:{source}")));
+        }
         let (cache, volume_manifest) = if let Some(manifest_name) = manifest_name {
             // Fork path: load VolumeManifest, preferring in-memory cache for bases/*
             let is_base = manifest_name.starts_with("bases/");
@@ -2600,17 +2608,11 @@ impl ExportRouter {
                     Err(e) => return Err(RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e))),
                 }
             } else {
-                // The volume's own manifest is its head's (DESIGN-v5.1 s2): read fresh, never cached; only a reconstitute into the same name reads it
-                // (a fork of another volume was cut above and is a snapshot). Any other name with no head is a tag, whose manifest is a
-                // `manifests/{tag}` object (a tag is a frozen copy, not a volume).
-                let own = if manifest_name == name.as_str() { self.read_own_head_manifest(&content_store, manifest_name).await? } else { None };
-                match own {
+                // The volume's own manifest is its head's (DESIGN-v5.1 s2): read fresh, never cached. Only a reconstitute into the SAME name reads it
+                // (a copy of a head into itself, no hop); a fork into another name is a snapshot or a base, never a head's or a tag's manifest.
+                match self.read_own_head_manifest(&content_store, manifest_name).await? {
                     Some(fetched) => fetched,
-                    None => match content_store.get_manifest_object(manifest_name).await {
-                        Ok(Some(fetched)) => fetched,
-                        Ok(None) => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
-                        Err(e) => return Err(RouterError::Manifest(format!("manifest '{manifest_name}' fetch error: {e}"))),
-                    },
+                    None => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
                 }
             };
             // What the fork read, for its recheck after the child manifest is PUT.
@@ -2686,8 +2688,8 @@ impl ExportRouter {
                 } else if is_base {
                     create_kernel::Req::Base
                 } else {
-                    // Not a snapshot and not a base: a tag's manifest object (a fork of a live volume is a snapshot fork since CT 3.5).
-                    create_kernel::Req::Tag
+                    // A fork into a new name is a snapshot or a base (refused above otherwise).
+                    create_kernel::Req::Base
                 };
                 let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                 let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
@@ -10999,7 +11001,7 @@ mod tests {
     /// An object store for the fork's failure ends. Each knob is a count of faults left to inject, on the child's manifest
     /// (`.../h/{h}/child`) unless noted:
     /// * `land_then_fail`: the next PUTs land and answer with an error (a 503 whose PUT was applied);
-    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's manifest is deleted (the source changed before the recheck);
+    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's snapshot (the fork's source) is deleted (the source changed before the recheck);
     /// * `fail_source_head`: the recheck's HEAD of the source (`.../h/{h}/src`) fails once the child is in the store;
     /// * `fail_child_deletes`, `fail_child_gets`: the next deletes / GETs of the child fail.
     /// The object keys of the fork tests' heads: the child's and the source's (both live in the source's pool `test/exports/src`).
@@ -11049,7 +11051,11 @@ mod tests {
             if child && put.is_ok() {
                 self.child_in_store.store(true, Ordering::SeqCst);
                 if Self::take(&self.vanish_source_on_child_put) {
-                    self.inner.delete(&Path::from(src_head_key())).await.unwrap();
+                    use futures::TryStreamExt;
+                    let cut: Vec<object_store::ObjectMeta> = self.inner.list(Some(&Path::from("test/exports/src/s"))).try_collect().await.unwrap();
+                    for m in cut {
+                        self.inner.delete(&m.location).await.unwrap();
+                    }
                 }
                 if Self::take(&self.land_then_fail) {
                     return Err(Self::injected("503 SlowDown: the PUT was applied"));
@@ -11195,7 +11201,7 @@ mod tests {
         let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ForkSourceChanged { .. })), "{failed:?}");
         let mut expected = before.clone();
-        expected.remove(&src_head_key());
+        expected.retain(|k| !k.contains("/s/"));
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
     }
 
@@ -11405,6 +11411,16 @@ mod tests {
         // The source's tomb says the cut is gone; its object stays for the collector, which is the only deleter.
         let keys = store.keys().await;
         assert!(keys.iter().any(|k| k.contains("/s/") && k.ends_with(".tomb")), "the cut is tombed: {keys:?}");
+    }
+
+    /// A fork into a new name is a snapshot or a base: a name with no head is a tag (a pointer) or nothing, and is no source (CT 3.5).
+    #[tokio::test]
+    async fn a_fork_of_a_name_with_no_head_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let refused = router.create_export(ExportConfig { s3_prefix: Some("src".to_string()), ..test_export_config("child") }, false, Some("gone"), None).await;
+        assert!(matches!(refused, Err(RouterError::SourceNotFound(ref s)) if s == "volume:gone"), "{refused:?}");
+        assert_eq!(store.keys().await, before, "a refused fork wrote nothing");
     }
 
     /// Only the holder cuts: a fork of a volume this node does not hold is refused (`SourceNotHeld`, 409), and nothing is written for it: no
