@@ -52,6 +52,10 @@ pub enum Class {
     Epoch,
     /// The wall clock, one object a clock actor advances: an actor reads the time with a GET, so a read is a step like any other.
     Clock,
+    /// `bases/{name}`: a promoted base object (the snapshot's manifest and its trailer).
+    Base,
+    /// `D/index/images/{name}`: an image-index entry, a base's or a tag's pointer.
+    Ix,
 }
 
 /// A key: its class, then the fields its name carries, so byte order is `(class, a, b, c)`.
@@ -136,6 +140,14 @@ impl Key {
     pub const fn clock() -> Key {
         Key { class: Class::Clock, a: 0, b: 0, c: 0 }
     }
+    /// The base object of name `name`.
+    pub const fn base(name: u8) -> Key {
+        Key { class: Class::Base, a: name, b: 0, c: 0 }
+    }
+    /// The image-index entry of name `name`.
+    pub const fn ix(name: u8) -> Key {
+        Key { class: Class::Ix, a: name, b: 0, c: 0 }
+    }
     pub const fn epoch() -> Key {
         Key { class: Class::Epoch, a: 0, b: 0, c: 0 }
     }
@@ -204,6 +216,15 @@ pub enum Body {
     Clock(u8),
     /// A bless's claim on its base name (`base_trailer::claim_bytes`): the scratch's token. Names no pack.
     BaseClaim(u8),
+    /// A promoted base: the manifest of the snapshot `(vol, inc, seq)` the trailer names as its source. A base is no root in this model (its packs are
+    /// the snapshot's: the model checks the trailer's source, not the base's liveness).
+    Base { vol: u8, inc: u8, seq: u8 },
+    /// An image-index entry of kind Base naming `bases/{name}`.
+    IxBase,
+    /// An image-index entry of kind Tag pointing at the snapshot `(vol, seq)` (`Snapshot{vol, inc, seq}`; the model's one incarnation per volume).
+    IxTag { vol: u8, seq: u8 },
+    /// A head an older release wrote: its fmt is not this release's (`head_kernel::decode` refuses it). Names no pack: it is never served.
+    LegacyHead,
 }
 
 /// The token of a Purging head (`u128::MAX` in the layout).
@@ -466,10 +487,12 @@ impl Key {
             Class::Rec => "pass-record",
             Class::Epoch => "copy.epoch",
             Class::Clock => "clock",
+            Class::Base => "base",
+            Class::Ix => "ix",
         };
         match self.class {
             Class::Epoch | Class::Clock => n.to_string(),
-            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb => format!("{n}/{}", self.a),
+            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb | Class::Base | Class::Ix => format!("{n}/{}", self.a),
             Class::Spill => format!("{n}/v{}.#{}", self.a, self.b),
             Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
@@ -503,6 +526,10 @@ impl Body {
             Body::Epoch(t) => format!("epoch#{t}"),
             Body::BaseClaim(t) => format!("base-claim#{t}"),
             Body::Clock(t) => format!("clock@{t}"),
+            Body::Base { vol, inc, seq } => format!("base(src v{vol}@i{inc}#{seq})"),
+            Body::IxBase => "ix(base)".into(),
+            Body::IxTag { vol, seq } => format!("ix(tag -> v{vol}#{seq})"),
+            Body::LegacyHead => "legacy-head".into(),
         }
     }
 }

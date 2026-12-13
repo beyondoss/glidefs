@@ -14,7 +14,7 @@ production runs, not a copy of it.
   atomic multi-root read that made Theorem G false (V4-REVIEW s2). Each call has its own life: it lands (the linearization point),
   its reply may be lost, its caller may give up and it may still land later or never; an actor can be killed at any step with its
   calls still in flight, and restarted.
-* `src/recorder.rs`: P1..P10 and the liveness hook L1 (P9 is a state predicate over the wake reader, P11 over the store), read from the store's truth and the acks actors report.
+* `src/recorder.rs`: P1..P14 and the liveness hook L1 (P9 is a state predicate over the wake reader, P11 over the store), read from the store's truth and the acks actors report.
 
 | property | meaning |
 |---|---|
@@ -29,6 +29,9 @@ production runs, not a copy of it.
 | P9 | (v5.1, DynamoDB) a wake read answers LineageLost for a spilled manifest only when the head read after the `m/` answered 404 still names that `m/` (`ddb_meta::after_404`; a lost re-read is unavailable, never lost) |
 | P10 | (v5.1, DynamoDB) no head holds a manifest over `ddb_meta::INLINE_MAX` (8 KB) inline (`manifest_form`) |
 | P11 | (v5.1, DynamoDB) no head names an `m/` that is missing: the `m/` is PUT before the head CAS and the collector never deletes one a head names |
+| P12 | (v5.1) an image-index entry never changes kind: a tag never replaces a base's entry, nothing turns a tag into a base (`promote_plan::index_plan`, called by the model's `Tagger` and `Promoter`) |
+| P13 | (v5.1) a promoted base's trailer names the snapshot it was copied from: its source incarnation is the source volume's (`promote_plan::trailer_source`, called by `Promoter`); the model's bases are no GC roots, so P10 checks the trailer only |
+| P14 | (v5.1) a head of another fmt is never claimed or deleted by a purge that read it: `head_kernel::decode` refuses its fmt (T0.2 b), and the model's `Purger` decodes as production does |
 | L1 | (`Bounds::liveness`) a run that ends leaves no pack nothing names, holds or marks |
 
 ## What is a protocol (`src/gc.rs`)

@@ -191,13 +191,15 @@ pub struct GcModel<A: Actor> {
 
 impl<A: Actor> World<A> {
     pub fn new(store: Store, actors: Vec<A>, b: Bounds) -> World<A> {
+        let mut rec = Recorder::default();
+        rec.seed(&store);
         World {
             store,
             reqs: BTreeMap::new(),
             slots: actors.into_iter().map(|actor| Slot { actor, phase: Phase::Idle, restarts: 0, sent: 0 }).collect(),
             kills_left: b.kills,
             timeouts_left: b.timeouts,
-            rec: Recorder::default(),
+            rec,
         }
     }
 
@@ -450,10 +452,13 @@ impl<A: Actor> Model for GcModel<A> {
                     _ => true,
                 })
             }),
+            Property::always("P12 an image-index entry never changes kind", |_, w: &World<A>| w.rec.violations & crate::recorder::P12 == 0),
+            Property::always("P13 a base's trailer names the snapshot it was copied from", |_, w: &World<A>| w.rec.violations & crate::recorder::P13 == 0),
+            Property::always("P14 a head of another fmt is never served, claimed or deleted", |_, w: &World<A>| w.rec.violations & crate::recorder::P14 == 0),
         ];
         if self.bounds.only_p1 {
             // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
-            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8") || q.name.starts_with("P9"));
+            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8") || q.name.starts_with("P9") || q.name.starts_with("P12") || q.name.starts_with("P13") || q.name.starts_with("P14"));
         }
         if self.bounds.liveness {
             p.push(Property::eventually("L1 a pack nothing names, holds or marks is deleted", |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held())));

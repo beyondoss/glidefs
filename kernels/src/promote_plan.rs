@@ -11,6 +11,7 @@
 //!   be about to roll it back) and never deleted (its writer may be about to index it).
 //! * [`pick_nonce`]: the attempt nonce is derived from the caller's request id, so a retry after a crash finds "our nonce"; a caller with no stable
 //!   request id gets a fresh one per attempt. The hash is the caller's (`blake3("promote" || pool || n || request_id)`).
+//! * [`trailer_source`]: the source a base's trailer names (CT 3.11): the snapshot the promote read, refused when the volume's incarnation moved since.
 //! * [`index_plan`]: the image-index write for a base or a tag: create-only; an entry never changes kind (CE-7a); a base entry is immortal.
 //!
 //! Theorems (no bound on events): [`thm_a_base_is_indexed_only_after_its_recheck`], [`thm_only_the_writing_attempt_indexes_or_deletes_a_creating_base`],
@@ -27,7 +28,7 @@
 //!
 //! Mutations (Verus red and `kernels/tests/promote_plan.rs` red): `mut_promote_retries_forever` (liveness), `mut_promote_indexes_before_recheck`, `mut_promote_rollback_ignores_etag`,
 //! `mut_existing_base_indexed_unchecked` (today's AlreadyThere-then-index on an unindexed base), `mut_index_refusal_keeps_base`,
-//! `mut_tag_replaces_base_entry`, `mut_promote_nonce_random` (a retry after a crash is refused for ever: liveness).
+//! `mut_tag_replaces_base_entry`, `mut_promote_trailer_source_inc_zero`, `mut_promote_trailer_source_ignores_move`, `mut_promote_nonce_random` (a retry after a crash is refused for ever: liveness).
 
 #[cfg(verus_only)]
 use crate::copy_verdict::copy_spec;
@@ -78,7 +79,7 @@ pub enum IxOut {
     Ambiguous,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Outcome {
     /// The base is Live: indexed.
     Promoted,
@@ -95,7 +96,7 @@ pub enum Outcome {
     Exhausted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ph {
     /// `left`: the tries the put/read loop has left.
     Start { left: u32 },
@@ -116,7 +117,7 @@ pub fn start() -> (p: Ph)
     Ph::Start { left: TRIES }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Witness {
     None,
     Committed(SourceRead),
@@ -134,7 +135,7 @@ pub enum Ev {
     IxRead(Idx),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Guard {
     /// DELETE-if at the ETag of this attempt's PUT.
     IfEtag,
@@ -142,7 +143,7 @@ pub enum Guard {
     Unguarded,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Act {
     PutBase,
     ReadBase,
@@ -491,6 +492,61 @@ pub fn index_plan(new: Kind, same_target: bool, existing: Option<Kind>) -> (p: I
             }
         },
     }
+}
+
+// ---- The base trailer's source (CT 3.11) ----
+
+/// The snapshot a base was promoted from: its incarnation and its sequence (the volume is the promote's own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapId {
+    pub inc: u128,
+    pub seq: u64,
+}
+
+/// The source a base's trailer names: the snapshot the promote read (`read`), provided the volume's incarnation is still the one that read named when
+/// the trailer is written (`now_inc`). A volume that was purged and re-created between the read and the PUT has a new incarnation; the manifest in hand
+/// is the old one's, so a trailer naming the new one would name a snapshot the base is not a copy of. `None` refuses (the promote fails visibly, nothing
+/// is written). The incarnation is never the head's, never `0`: it is the one in the snapshot's own key.
+pub open spec fn trailer_source_spec(read: SnapId, now_inc: u128) -> Option<SnapId> {
+    if cfg!(feature = "mut_promote_trailer_source_ignores_move") {
+        Some(read)
+    } else if now_inc != read.inc {
+        None
+    } else if cfg!(feature = "mut_promote_trailer_source_inc_zero") {
+        Some(SnapId { inc: 0, seq: read.seq })
+    } else {
+        Some(read)
+    }
+}
+
+pub fn trailer_source(read: SnapId, now_inc: u128) -> (r: Option<SnapId>)
+    ensures
+        r == trailer_source_spec(read, now_inc),
+{
+    if cfg!(feature = "mut_promote_trailer_source_ignores_move") {
+        Some(read)
+    } else if now_inc != read.inc {
+        None
+    } else if cfg!(feature = "mut_promote_trailer_source_inc_zero") {
+        Some(SnapId { inc: 0, seq: read.seq })
+    } else {
+        Some(read)
+    }
+}
+
+/// A trailer names the snapshot that was read, or nothing: never another incarnation's, never another sequence.
+pub proof fn thm_a_trailer_names_the_snapshot_that_was_read(read: SnapId, now_inc: u128)
+    ensures
+        trailer_source_spec(read, now_inc) is Some ==> trailer_source_spec(read, now_inc) == Some(read),
+        now_inc != read.inc ==> trailer_source_spec(read, now_inc) is None,
+{
+}
+
+/// Liveness partner of the refusal: a volume whose incarnation did not move gets the trailer of the snapshot it read.
+pub proof fn lemma_an_unmoved_volume_gets_its_trailer(read: SnapId)
+    ensures
+        trailer_source_spec(read, read.inc) == Some(read),
+{
 }
 
 // ---- Theorems ----

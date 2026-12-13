@@ -3412,8 +3412,10 @@ impl ExportRouter {
         };
 
         let manifest_name = format!("bases/{}", base_name);
+        // The incarnation the snapshot is read under: the one the base's trailer names, unless the volume moved since (`promote_plan::trailer_source`).
+        let read_inc = self.export_inc(name)?;
         let (snapshot_bytes, version) = content_store
-            .get_snapshot_versioned(name, self.export_inc(name)?, sequence)
+            .get_snapshot_versioned(name, read_inc, sequence)
             .await
             .map_err(RouterError::ContentStore)?
             .ok_or_else(|| {
@@ -3448,7 +3450,11 @@ impl ExportRouter {
                 Act::PutBase => {
                     // Create-only: a base another writer created since is not replaced. A refused or ambiguous PUT reads the base at the name
                     // (`ReadBase`); the kernel spends one of its `TRIES` per round and ends `Exhausted` when none is left.
-                    match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce, &crate::block::base_trailer::Source { vol: name.to_string(), inc: self.export_inc(name)?, seq: sequence }).await.map_err(RouterError::ContentStore)? {
+                    // The trailer names the snapshot read, or the PUT does not happen: an export re-created since the read has another incarnation, and the
+                    // manifest in hand is the old one's (CT 3.11).
+                    let source = glidefs_kernels::promote_plan::trailer_source(glidefs_kernels::promote_plan::SnapId { inc: read_inc, seq: sequence }, self.export_inc(name)?)
+                        .ok_or_else(|| RouterError::Manifest(format!("export '{name}' changed incarnation while snapshot {sequence} was being promoted; retry")))?;
+                    match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce, &crate::block::base_trailer::Source { vol: name.to_string(), inc: source.inc, seq: source.seq }).await.map_err(RouterError::ContentStore)? {
                         BaseCreate::Landed(etag) => {
                             base_etag = etag;
                             Ev::Put(PutOut::Landed)
@@ -8924,6 +8930,22 @@ mod tests {
             &data[..],
             "fork of the promoted base should read the composed data"
         );
+    }
+
+    /// A promoted base's trailer names the snapshot it was read from: the export's own name, the incarnation in the snapshot's key (never `0`), and the
+    /// sequence promoted (DESIGN-v5.2-delta CT 3.11). Red under `mut_promote_trailer_source_inc_zero`.
+    #[tokio::test]
+    async fn a_promoted_base_names_the_snapshot_it_was_read_from() {
+        let temp = TempDir::new().unwrap();
+        let (router, _store) = copy_setup(&temp).await;
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        assert!(router.promote_snapshot_to_base("src", snap.sequence, "named", None).await.unwrap());
+        let inc = router.export_inc("src").unwrap();
+        let (bytes, _, _) = router.exports.get("src").unwrap().content_store.get_base_object("bases/named").await.unwrap().expect("the base");
+        let (_, trailer) = crate::block::base_trailer::split(&bytes);
+        let source = trailer.expect("a promoted base carries its trailer").source;
+        assert_eq!((source.vol.as_str(), source.inc, source.seq), ("src", inc, snap.sequence));
+        assert_ne!(source.inc, 0, "a trailer never names incarnation 0");
     }
 
     #[tokio::test]
