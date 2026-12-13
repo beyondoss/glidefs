@@ -155,6 +155,13 @@ fn key_text(pool: &str, args: &KeyArgs) -> String {
     String::from_utf8(build(pool.as_bytes(), b"", args)).expect("key_grammar::build writes ASCII")
 }
 
+/// The key below the pool prefix (`h/{h}/{vol}`, `manifests/{name}`): what a store that is already rooted at the pool takes. Built by
+/// `key_grammar::build` like every key; the pool prefix `build` is given is empty, so the text is `/` and the key.
+pub(crate) fn rel_key(args: &KeyArgs) -> String {
+    let full = key_text("", args);
+    full.strip_prefix('/').map_or(full.clone(), str::to_string)
+}
+
 impl fmt::Display for PackRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {

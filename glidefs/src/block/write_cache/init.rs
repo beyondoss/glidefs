@@ -418,6 +418,7 @@ impl WriteCache<Initializing> {
             current_generation: parking_lot::Mutex::new(held_token.0),
             current_lease_revision: parking_lot::Mutex::new(held_token.1),
             pack_slot: parking_lot::Mutex::new(None),
+            staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
@@ -629,6 +630,7 @@ impl WriteCache<Initializing> {
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
             pack_slot: parking_lot::Mutex::new(None),
+            staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
