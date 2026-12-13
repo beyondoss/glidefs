@@ -30,6 +30,14 @@ const BLOCK_SIZE: usize = 128 * 1024;
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The `(inc, sequence)` of the snapshot a tag points at: its image-index entry names `snap/{volume}@{inc}@{sequence}`.
+async fn tag_target(router: &glidefs::block::router::ExportRouter, tag: &str) -> (u128, u64) {
+    let entry = router.load_image_entry(tag).await.unwrap().expect("the tag has an index entry");
+    let id = entry.manifest.strip_prefix("snap/").unwrap_or_else(|| panic!("a tag points at a snapshot, got {}", entry.manifest));
+    let (_, inc, seq) = glidefs::block::registry::parse_snapshot_id(id).expect("a snapshot id");
+    (inc, seq)
+}
+
 fn write_blocks(
     cache: &glidefs::block::write_cache::WriteCache<glidefs::block::state::Active>,
     start: usize,
@@ -729,8 +737,11 @@ async fn test_snapshot_tag_and_fork() {
         kind: None,
         ublk_queues: None,
     };
+    // A tag is a pointer to a snapshot (P7d, T2.2: the image-index entry names `{vol, inc, seq}`), and a tag is not a create source: the fork
+    // names the snapshot the tag points at.
+    let (inc, seq) = tag_target(&router, "setup-abc123").await;
     router
-        .create_export(fork_config, false, Some("setup-abc123"), None)
+        .create_export(fork_config, false, Some("vm1"), Some((inc, seq)))
         .await
         .unwrap();
 
@@ -807,8 +818,11 @@ async fn test_standalone_tag() {
         kind: None,
         ublk_queues: None,
     };
+    // A tag is a pointer to a snapshot (P7d, T2.2: the image-index entry names `{vol, inc, seq}`), and a tag is not a create source: the fork
+    // names the snapshot the tag points at.
+    let (inc, seq) = tag_target(&router, "my-tag").await;
     router
-        .create_export(fork_config, false, Some("my-tag"), None)
+        .create_export(fork_config, false, Some("vm1"), Some((inc, seq)))
         .await
         .unwrap();
 
