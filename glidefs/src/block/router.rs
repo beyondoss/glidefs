@@ -71,7 +71,8 @@ async fn publish_self_tag(
     content_store: &crate::block::content_store::ContentStore,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
 ) -> Result<(), RouterError> {
-    let _flush_guard = cache.flush_lock().lock().await;
+    // Mutant `mut_hop_cut_unlocked`: the live manifest is published without the head's flush lock.
+    let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { None } else { Some(cache.flush_lock().lock().await) };
     cache.publish_live(content_store, volume_manifest).await?;
     Ok(())
 }
@@ -8807,6 +8808,17 @@ mod tests {
         assert!(landed < moved, "the epoch moved before the snapshot landed: {:?}", store.puts());
         assert_eq!(store.held_at(&format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence)), Some(true), "the snapshot landed without the flush lock");
         assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
+    }
+
+    /// A tag of a volume's own name publishes the live manifest, as one hold of the head's flush lock (`mut_hop_cut_unlocked`: no lock).
+    #[tokio::test]
+    async fn a_self_tag_publishes_the_live_head_under_the_flush_lock() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        router.get_handler("src").await.unwrap().write(0, &vec![0xCD; 128 * 1024], false).await.unwrap();
+        store.held.lock().clear();
+        router.tag_export("src", "src").await.unwrap();
+        assert_eq!(store.held_at(&crate::head::key_of("src")), Some(true), "the head was published without the flush lock: {:?}", store.puts());
     }
 
     /// A tag is a pointer, not a manifest copy (DESIGN-v5.2-delta CT 3.5/4.8): `tag_export` of another name is a cut plus an image-index entry
