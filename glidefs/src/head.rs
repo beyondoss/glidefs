@@ -698,7 +698,7 @@ impl HeadHandle {
         // real commit, as today.
         if !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
             let h = st.v_own.head();
-            return Ok(Committed { published: h.published, ver: h.ver, tok: h.tok });
+            return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok });
         }
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
