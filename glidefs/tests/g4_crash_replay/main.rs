@@ -21,7 +21,8 @@ mod journal;
 mod todo;
 
 use glidefs::block::cache::SimpleBlockCache;
-use glidefs::block::router::{ExportRouter, RouterConfig, RouterError, DEFAULT_MANIFEST_CACHE_BYTES};
+use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
+use glidefs::block::router::{ExportRouter, RouterConfig, RouterError};
 use glidefs::config::ExportConfig;
 use glidefs::metastore::CondDelete;
 use journal::JournalStore;
@@ -69,7 +70,7 @@ async fn node(dir: &TempDir, store: Arc<dyn ObjectStore>) -> ExportRouter {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -120,11 +121,11 @@ async fn base_serves(r: &ExportRouter, child: &str, want: u8) -> Check {
 enum Op {
     /// W3 promote_plan: read, create-only PUT of the base (nonce trailer), recheck, index entry (create-only).
     Promote,
-    /// W3 promote_plan rollback: the index name is held by a tag, so the promote deletes its own base (DELETE-if at its ETag) and answers 409.
+    /// W3 promote_plan rollback: the index name is held by another entry, so the promote deletes its own base (DELETE-if at its ETag) and answers 409.
     PromoteRefused,
     /// A cut: pack PUTs (pack_put), then the snapshot manifest, then the index entry. Owned, so a retry finds the first run's cut.
     Cut,
-    /// A tag: a cut plus its index entry (create-only).
+    /// A tag: the volume's manifest under the tag name, and the copy epoch bump (no index entry: #320).
     Tag,
     /// Fork of a promoted base: the child's Creating head (create_kernel), its source recheck, then the promotion to Live. A retry finds its own head.
     ForkOfBase,
@@ -152,8 +153,8 @@ async fn setup(op: Op, a: &ExportRouter) -> Fixture {
     fill(a, VOL, OLD).await;
     let snap = a.snapshot_export(VOL, None).await.expect("setup snapshot").sequence;
     match op {
-        // The index name is held by a tag entry (a release before this one indexed tags; a tag no longer writes one).
-        Op::PromoteRefused => a.save_image_entry(&glidefs::block::registry::ImageEntry::new(BASE, VOL, BASE)).await.expect("setup tag entry"),
+        // The name is held by an index entry that is not this snapshot's base (a tag no longer writes one: #320, DESIGN-v5.2-delta E3).
+        Op::PromoteRefused => a.save_image_entry(&glidefs::block::registry::ImageEntry::new(BASE, VOL, BASE)).await.expect("setup held entry"),
         Op::ForkOfBase => {
             assert!(a.promote_snapshot_to_base(VOL, snap, BASE, Some(REQ)).await.expect("setup promote"));
         }
@@ -205,7 +206,7 @@ async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
 /// A purge's recovery has no volume to attach first: the head is `Live`, claimed or gone, and a redelivered purge (the same incarnation, the
 /// token the first run held) must end it. Whatever prefix the crash left, the head and the definition end absent and the name is creatable again.
 async fn recover_purge(b: &ExportRouter, store: &Arc<dyn ObjectStore>) -> Check {
-    let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+    let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
     let live = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.is_some();
     if live {
         // The purge is redelivered at the token the first run held ((1, 0): the volume's create).
@@ -246,17 +247,26 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
             let r = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await;
             ensure(matches!(r, Err(RouterError::BaseConflict(_))), || format!("retry of a held name: {r:?}"))?;
             ensure(!b.head_manifest(VOL, &format!("bases/{BASE}")).await.map_err(|e| e.to_string())?, || "the refused promote left its base behind".into())?;
-            let e = b.load_image_entry(BASE).await.map_err(|e| e.to_string())?.ok_or("the tag's entry is gone")?;
-            ensure(e.manifest == BASE, || format!("the tag's entry now names {}", e.manifest))
+            let e = b.load_image_entry(BASE).await.map_err(|e| e.to_string())?.ok_or("the holder's entry is gone")?;
+            ensure(e.manifest == BASE, || format!("the holder's entry now names {}", e.manifest))
         }
         Op::Cut => {
             // The owned listing includes a cut that crashed after its marker and before its manifest (by design: the caller can find and
-            // delete it), so a listed sequence need not have a manifest yet; the retry must answer that same sequence, with a manifest.
+            // delete it), so a listed sequence need not have a manifest yet. A listed sequence WITH a manifest is the first run's cut and the
+            // retry answers it. One WITHOUT is burned: a cut's sequence is its W-cut commit's slot (#331, DESIGN-v5.2-delta E3), so the retry
+            // commits its own slot, above every marker, and the orphan marker stays listed for the caller to delete.
             let listed = b.list_export_snapshots_owned(VOL, Some("cap1")).await.map_err(|e| e.to_string())?;
-            let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
             let r = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("retry cut: {e}"))?;
-            if let Some(s) = listed.first() {
-                ensure(r.sequence == *s, || format!("retry cut {} but the first run's cut {s} stands", r.sequence))?;
+            let mut manifested = None;
+            for s in &listed {
+                if cs.get_snapshot(VOL, *s).await.map_err(|e| e.to_string())?.is_some() {
+                    manifested = Some(manifested.map_or(*s, |m: u64| m.max(*s)));
+                }
+            }
+            match manifested {
+                Some(s) => ensure(r.sequence == s, || format!("retry cut {} but the first run's cut {s} stands", r.sequence))?,
+                None => ensure(listed.iter().all(|s| r.sequence > *s), || format!("retry cut {} reuses a burned marker slot in {listed:?}", r.sequence))?,
             }
             // The unflushed 0xEE died with node A, so a retry with nothing dirty may answer the setup snapshot: never below it.
             ensure(r.sequence >= fx.snap, || format!("cut {} below the setup snapshot {}", r.sequence, fx.snap))?;
@@ -267,7 +277,8 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
         }
         Op::Tag => {
             b.tag_export(VOL, "t1").await.map_err(|e| format!("retry tag: {e}"))?;
-            // A tag writes no index entry (it is a movable manifest, never a create source): the retry's proof is the manifest it publishes.
+            // A tag is a movable manifest and writes no index entry (#320, DESIGN-v5.2-delta E3): the manifest itself is the tag.
+            ensure(b.load_image_entry("t1").await.map_err(|e| e.to_string())?.is_none(), || "a tag wrote an index entry".into())?;
             ensure(b.head_manifest(VOL, "t1").await.map_err(|e| e.to_string())?, || "the tag's manifest is absent after the retry".into())?;
             b.tag_export(VOL, "t1").await.map_err(|e| format!("second retry: {e}"))
         }
@@ -297,7 +308,7 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
         }
         Op::Resize => {
             b.resize_export(VOL, 0.02).await.map_err(|e| format!("retry resize: {e}"))?;
-            let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
             let r = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("the resized volume has no head")?;
             let vm = glidefs::block::volume_manifest::VolumeManifest::deserialize(&r.body.manifest).map_err(|e| e.to_string())?;
             ensure(vm.size == (0.02 * 1_073_741_824.0) as u64, || format!("the head's manifest is {} bytes after the retried resize", vm.size))?;

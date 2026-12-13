@@ -268,7 +268,7 @@ async fn create_cache_with_store(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(s3, "test");
+    let content_store = ContentStore::new_for_test(s3, "test");
     let pack_index_cache = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -609,7 +609,7 @@ async fn test_s3_download_semaphore_exhaustion() {
     };
 
     let cs = Arc::new(
-        ContentStore::new(Arc::clone(&s3), "test")
+        ContentStore::new_for_test(Arc::clone(&s3), "test")
             .with_download_semaphore(Arc::new(tokio::sync::Semaphore::new(2))),
     );
 
@@ -680,7 +680,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
     };
 
     // ContentStore with tiny upload semaphore (1 concurrent upload)
-    let cs = ContentStore::new(Arc::clone(&s3), "test")
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test")
         .with_upload_semaphore(Arc::new(tokio::sync::Semaphore::new(1)));
 
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);

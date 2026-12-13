@@ -43,10 +43,15 @@ mut_m2_today = []
 # A conflict adopts another writer's version: `a_foreign_version_is_a_conflict_not_adopted`.
 mut_adopt_foreign = []
 mut_ambiguous_not_landed = []
-# A cached manifest is served without asking the store: `a_cached_manifest_is_served_only_at_the_stores_etag`.
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
-mut_cache_serves_unchecked = []
+# cache_kernel: a cached base is used whatever the store answered / a body does not replace the entry (see kernels/src/cache_kernel.rs).
+mut_cache_serves_without_revalidation = []
+mut_cache_keeps_on_200 = []
+# base_entry: see kernels/src/base_entry.rs
+mut_entry_base_deletable = []
+mut_stage_unconditioned = []
+mut_promote_over_claim = []
 
 # manifest_publish (K7, head register conflict rows, design v5.1 s4.3, F1)
 # SlotLost on every equal-token foreign commit (v5's rule): `a_second_equal_token_commit_is_a_live_peer`.
@@ -650,6 +655,8 @@ mut_oci11_today = []
 mut_oci11_ignores_config = []
 # `promote_base` (area O, OCI-8): the bless replaces whatever base is there (today): Verus red on `promote_base::thm_a_bless_never_replaces_another_base`; `kernels/tests/promote_base.rs`.
 mut_oci8_today = []
+# `promote_base`: the scratch bless's publish is a plain PUT, not `If-Match` on its claim: Verus red on `promote_base::thm_a_scratch_publish_writes_only_over_its_own_claim`; the test `a_scratch_publishes_only_over_its_own_claim_and_conditionally`.
+mut_bless_put_plain = []
 # A collector pass over an `oci/` blob scans no root, so a named blob looks unnamed (OCI-11): Verus red on `gc_liveness::thm_g_no_named_pack_is_deleted` (the blob object runs the same steps); `kernels/tests/oci_blobs.rs::a_blob_pass_scans_the_oci_manifests`.
 mut_oci11_blob_scan_skips_manifests = []
 # `write_order` (area X). Each is red in Verus on `write_order` and in `kernels/tests/write_order.rs`.

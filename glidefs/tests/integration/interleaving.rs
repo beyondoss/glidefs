@@ -129,7 +129,7 @@ async fn setup_cold_fork_with_sync(
     );
 
     // ContentStore is moved into the handler, so create another for direct use.
-    let cs_direct = ContentStore::new(s3, "test");
+    let cs_direct = ContentStore::new_for_test(s3, "test");
 
     (
         handler,
@@ -843,7 +843,7 @@ async fn crash_recover_flush_cold_read() {
             WriteCache::open(config).unwrap()
                 .finish_recovery().await.unwrap()
         );
-        let cs = ContentStore::new(Arc::clone(&s3), "test");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
         let vm = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -1619,7 +1619,7 @@ async fn ms1_manifest_sync_retry_after_failure() {
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
         };
-        let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
         let vm = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -1775,7 +1775,7 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
     };
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -1884,7 +1884,7 @@ async fn ms4_etag_conflict_detected() {
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
     };
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -1979,7 +1979,7 @@ async fn state_clean_then_evicted_to_np() {
     let ssd_util = Arc::new(std::sync::atomic::AtomicU64::new(0f64.to_bits()));
     let handler = BlockHandler::new(
         Arc::clone(&cache),
-        Arc::new(ContentStore::new(Arc::clone(&s3), "test")),
+        Arc::new(ContentStore::new_for_test(Arc::clone(&s3), "test")),
         Arc::clone(&cc) as Arc<dyn glidefs::block::cache::BlockCache>,
         Arc::clone(&pic),
         Arc::clone(&vm),
@@ -2124,7 +2124,7 @@ async fn wf_write_during_syncing_with_flush_gate() {
 
     // Spawn flush in background.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2198,7 +2198,7 @@ async fn wf13_write_between_crc_and_rotation() {
 
     // Spawn flush.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2412,7 +2412,7 @@ async fn rf03_read_syncing_during_compute() {
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2575,7 +2575,7 @@ async fn wf01_write_during_crc_prepass() {
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2630,7 +2630,7 @@ async fn wf06_promote_concurrent_with_compute() {
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2684,7 +2684,7 @@ async fn wf12_transition_to_dirty_during_crc() {
     // Flush + write concurrently. The write may land during CRC pre-pass.
     // No gates needed — just verify data integrity after flush.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let cache_w = Arc::clone(&cache);
@@ -2860,8 +2860,8 @@ async fn ms3_concurrent_flush_to_s3_serialized() {
 
     let cache1 = Arc::clone(&cache);
     let cache2 = Arc::clone(&cache);
-    let cs1 = ContentStore::new(Arc::clone(&s3), "test");
-    let cs2 = ContentStore::new(Arc::clone(&s3), "test");
+    let cs1 = ContentStore::new_for_test(Arc::clone(&s3), "test");
+    let cs2 = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic1 = Arc::clone(&pic);
     let pic2 = Arc::clone(&pic);
     let vm1 = Arc::clone(&vm);

@@ -45,6 +45,8 @@ git checkout -q -- .
 printf 'mut_n\ty\t-\tGAPS:C2\n' >> $R; printf 'mut_n = []\n' >> kernels/Cargo.toml; printf 'mut_n = ["glidefs-kernels/mut_n"]\n' >> glidefs/Cargo.toml; echo 'fn n() { if cfg!(feature = "mut_n") {} }' >> kernels/src/purge_gate.rs
 red "a new mutant with no red Rust test" 'TRACKED-GREW mut_n'
 printf 'mut_a\ty\tglidefs:\t-\n' > $R; red "an empty filter matches no test" 'NO-TEST mut_a'
+printf 'mut_a\ty\tmodels:a_test_that_was_renamed\t-\n' > $R; red "a models leg naming no test" 'NO-TEST mut_a'
+mkdir -p models; printf '[package]\nname = "m"\n' > models/Cargo.toml; printf 'mut_a\ty\tkernels+models:a_model_test\t-\n' > $R; red "a + joining a kernels leg" 'BAD-ROW mut_a'
 printf 'mut_a\ty\tkernels\t-\n' > $R
 out=$(python3 "$here/gate-mutants.py" "$d" no-such-ref 2>&1 || true); if echo "$out" | grep -q BAD-BASE; then echo "red ok: a bad base ref"; else echo "FAIL: bad base must fail"; exit 1; fi
 out=$(python3 "$here/gate-mutants.py" "$d" 2>&1 || true); if echo "$out" | grep -q 'NO-BASE'; then echo "red ok: no base ref"; else echo "FAIL: no base must fail"; exit 1; fi

@@ -586,7 +586,7 @@ async fn test_ssd_corruption_detected_during_flush() {
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.skip_recovery_for_test();
 
-    let cs = ContentStore::new(Arc::clone(&s3), "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -700,7 +700,7 @@ async fn test_pack_index_corruption_returns_error() {
         .unwrap()
     });
 
-    let reader_cs = ContentStore::new(Arc::clone(&s3) as _, "test");
+    let reader_cs = ContentStore::new_for_test(Arc::clone(&s3) as _, "test");
 
     // Fetch the manifest to get the VolumeManifest
     let (manifest_data, _etag) = reader_cs
@@ -789,7 +789,7 @@ async fn test_concurrent_compaction_and_flush() {
 
     // Run compaction and flush concurrently
     let cache_clone = Arc::clone(&cache);
-    let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_clone = Arc::clone(&pic);
     let vm_clone = Arc::clone(&vm);
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
@@ -932,7 +932,7 @@ async fn test_multipart_finish_failure_preserves_dirty() {
     let cache = cache.skip_recovery_for_test();
 
     let _clean = Arc::new(SimpleBlockCache::new(1024));
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -1111,7 +1111,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     );
 
     // Run GC — should find dead packs (old packs replaced by compaction + orphan from failed compaction)
-    let gc_cs = ContentStore::new(Arc::clone(&s3), "test");
+    let gc_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let mut gc_state = new_gc_state_for_test();
     let report =
         reconcile_prefix_for_test(&gc_cs, &mut gc_state, Duration::ZERO, 10000, false)
@@ -1231,7 +1231,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
     let config = test_config_flushed(dir.path(), "manifest-drain-fail");
 
     let _clean = Arc::new(SimpleBlockCache::new(1024));
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -1407,7 +1407,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
             "3 writes to same block: WAL replay should give the last one"
         );
 
-        let cs = ContentStore::new(Arc::clone(&s3), "test");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
@@ -1928,7 +1928,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
 
     // Run compaction and flush concurrently
     let cache_clone = Arc::clone(&cache);
-    let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_clone = Arc::clone(&pic);
     let vm_clone = Arc::clone(&vm);
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
@@ -2060,7 +2060,7 @@ async fn test_full_chunk_cold_wake() {
         block_size: BLOCK_SIZE,
     };
 
-    let content_store = ContentStore::new(Arc::clone(&s3), "test");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(FULL_CHUNK_DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -2105,7 +2105,7 @@ async fn test_full_chunk_cold_wake() {
     let reader_dir = TempDir::new().unwrap();
 
     // Fetch manifest from S3
-    let reader_cs = ContentStore::new(Arc::clone(&s3), "test");
+    let reader_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let (manifest_data, _etag) = reader_cs
         .get_manifest("full-chunk")
         .await
@@ -2206,7 +2206,7 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2280,7 +2280,7 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2354,7 +2354,7 @@ async fn test_c1_flushing_file_deleted_before_manifest_sync_causes_data_loss() {
         block_size: BLOCK_SIZE,
     };
 
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&s3) as Arc<dyn ObjectStore>,
         "test",
     );
@@ -2447,7 +2447,7 @@ async fn test_c2_flush_error_recovery_preserves_data() {
         block_size: BLOCK_SIZE,
     };
 
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&s3) as Arc<dyn ObjectStore>,
         "test",
     );
@@ -2562,7 +2562,7 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2624,7 +2624,7 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
