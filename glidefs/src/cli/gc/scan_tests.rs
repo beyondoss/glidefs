@@ -61,9 +61,6 @@ impl HopStore {
     fn position(&self, line: &str) -> Option<usize> {
         self.log.lock().unwrap().iter().position(|l| l.contains(line))
     }
-    fn last(&self, line: &str) -> Option<usize> {
-        self.log.lock().unwrap().iter().rposition(|l| l.contains(line))
-    }
     fn count(&self, line: &str) -> usize {
         self.log.lock().unwrap().iter().filter(|l| l.contains(line)).count()
     }
@@ -83,7 +80,7 @@ impl std::fmt::Display for HopStore {
 impl ObjectStore for HopStore {
     async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> ObjectStoreResult<PutResult> {
         let key = location.as_ref();
-        if key.contains("gc.pass") {
+        if is_chunks_record(key) {
             self.log.lock().unwrap().push(format!("PUT {key}"));
         }
         if self.fail_put.lock().unwrap().as_deref().is_some_and(|f| key.contains(f)) {
@@ -96,7 +93,7 @@ impl ObjectStore for HopStore {
     }
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> ObjectStoreResult<GetResult> {
         let key = location.as_ref();
-        if key.contains("/h/") || key.contains("gc.pass") {
+        if key.contains("/h/") || is_chunks_record(key) {
             self.log.lock().unwrap().push(format!("GET {key}"));
         }
         let hops = {
@@ -123,7 +120,7 @@ impl ObjectStore for HopStore {
         self.inner.get_opts(location, options).await
     }
     async fn delete(&self, location: &ObjectPath) -> ObjectStoreResult<()> {
-        if location.as_ref().contains("gc.pass") {
+        if is_chunks_record(location.as_ref()) {
             self.log.lock().unwrap().push(format!("DELETE {}", location.as_ref()));
         }
         self.inner.delete(location).await
@@ -140,6 +137,11 @@ impl ObjectStore for HopStore {
     async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> ObjectStoreResult<()> {
         self.inner.copy_if_not_exists(from, to).await
     }
+}
+
+/// The chunks collector's record: a `gc.pass` key whose pass number has the top bit set (the `p/` pass's numbers are 1, 2, ...).
+fn is_chunks_record(key: &str) -> bool {
+    key.contains("gc.pass") && key.rsplit('/').next().and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n >= 1 << 63)
 }
 
 const BASE: &str = "test/exports/pool";
@@ -191,9 +193,10 @@ async fn a_pass_that_claims_holds_its_record_from_before_the_heads_to_after_the_
     let left = stored(&cs).await;
     assert!(!left.contains(&(CHUNK, ORPHAN)) && left.contains(&(CHUNK, P)), "{left:?}");
     let put = store.position("PUT ").expect("the pass wrote its record");
-    let second_heads = store.last("GET ").expect("the second scan read a head");
+    let back = store.position("GET test/exports/pool/gc.pass").expect("the pass read its record back");
     let del = store.position("DELETE ").expect("the pass deleted its record");
-    assert!(put < second_heads && second_heads < del, "record PUT {put}, last head GET {second_heads}, record DELETE {del}: {:?}", store.log.lock().unwrap());
+    let heads_between = store.log.lock().unwrap()[put..back].iter().filter(|l| l.contains("/h/")).count();
+    assert!(put < back && back < del && heads_between >= 1, "record PUT {put}, read back {back}, DELETE {del}, head reads between {heads_between}: {:?}", store.log.lock().unwrap());
     assert!(store.keys("gc.pass").await.is_empty(), "the record is gone");
     assert_eq!((report.chunks_record_not_begun(), report.chunks_record_lost(), report.chunks_record_undeleted()), (0, 0, 0));
 }
@@ -206,6 +209,7 @@ async fn a_pass_that_claims_nothing_writes_no_record() {
     cs.delete_decided_packs(&[(CHUNK, ORPHAN, glidefs_kernels::gc_liveness::FinalAction::Delete)]).await;
     pass(&cs).await;
     assert_eq!(store.count("PUT "), 0, "{:?}", store.log.lock().unwrap());
+    assert_eq!(store.count("DELETE "), 0);
 }
 
 /// A record that cannot be written did not begin the pass: no second scan stands on it, every claimed pack is kept.
@@ -224,8 +228,8 @@ async fn a_record_that_cannot_be_written_keeps_every_pack() {
 async fn a_record_that_vanishes_during_the_scan_keeps_every_pack() {
     let store = Arc::new(HopStore::new());
     let (cs, _head) = pool(&store).await;
-    // The first scan reads the head once; the second scan's read is the one after.
-    store.before_get("/h/", 1, vec![Hop::DeleteMatching("gc.pass".to_string())]);
+    // The record is read back after the second scan: gone by then.
+    store.before_get("gc.pass", 0, vec![Hop::DeleteMatching("gc.pass".to_string())]);
     let report = pass(&cs).await;
     assert!(stored(&cs).await.contains(&(CHUNK, ORPHAN)), "a pack was deleted though the record was gone");
     assert_eq!(report.chunks_record_lost(), 1);

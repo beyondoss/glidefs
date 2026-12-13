@@ -5651,6 +5651,8 @@ mod tests {
     /// (CT 4.6: PUT the tomb, DELETE the index entry, LIST the owner markers; no object DELETE, the collector removes the object). "cut, nothing dirty" is GET 2 (was 1):
     /// the `cut_recheck` re-reads the head (T2.2).
     ///
+    /// Row 5.5 (`gc_scan`): a cut writes no `copy.epoch`, so every op that cuts is one PUT cheaper than before (cut 4 -> 3, tag 5 -> 4, fork of a live volume 8 -> 7).
+    ///
     /// Re-pinned after #308/#314 (the base went red at 337d7c5c): "cut, nothing dirty" is PUT 4 because #314's W-cut (`commit_cut`, CE-11) commits
     /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is the snapshot
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
@@ -5659,9 +5661,9 @@ mod tests {
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (3, 0, 2, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
-        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (8, 3, 7, 1, 1, 0)),
         ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
@@ -5674,9 +5676,9 @@ mod tests {
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (3, 0, 2, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
-        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (8, 3, 7, 1, 1, 0)),
         ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),

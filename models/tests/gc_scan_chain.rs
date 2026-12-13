@@ -93,12 +93,27 @@ fn controls_a_collector_with_no_chain_loses_nothing() {
     green("control", m);
 }
 
-/// The pass record is lost (a kill, a lost reply) at every step: every claimed pack is kept, never a pack lost.
+/// The pass record is lost (a kill, a lost reply) at every step: every claimed pack is kept, never a pack lost. No cutter: a cut's snapshot PUT
+/// that is given up on and lands late is a different loss (`a_cut_put_that_lands_after_the_cut_gave_up_..._expected_red`).
 #[test]
 fn a_lost_record_reply_or_a_kill_loses_nothing() {
-    let m = |b: Bounds| gc::scenario(Store::with(gc::volume(1, 1 << 0)), vec![Collector::new(1), gc::Cutter::new(1, 1), Writer::new(1, 1, vec![gc::Job::Drop(1 << 0)])], b);
+    let m = |b: Bounds| gc::scenario(Store::with(gc::volume(1, 1 << 0)), vec![Collector::new(1), Writer::new(1, 1, vec![gc::Job::Drop(1 << 0)])], b);
     green("lost reply", m(Bounds { kills: 0, timeouts: 1, page: 2, liveness: false, only_p1: true }));
     green("kill", m(Bounds { kills: 1, timeouts: 0, page: 2, liveness: false, only_p1: true }));
+}
+
+/// KNOWN GAP, not introduced by `gc_scan` and never covered by the copy epoch it replaces: a cut whose snapshot PUT times out is given up on after
+/// its retries (`cut_plan` `Retry::GiveUp`, `Done { persisted: false }`), its flush lock is released and the head may drop the pack; the abandoned
+/// request can still land afterwards, after the pass listed the snapshots. The epoch moved only after a PUT that answered, so it never fenced
+/// this either. This test PASSES while the loss exists; when it is closed, flip it to `green`.
+#[test]
+fn a_cut_put_that_lands_after_the_cut_gave_up_loses_the_pack_expected_red() {
+    let m = gc::scenario(
+        Store::with(gc::volume(1, 1 << 0)),
+        vec![Collector::new(1), gc::Cutter::new(1, 1), Writer::new(1, 1, vec![gc::Job::Drop(1 << 0)])],
+        Bounds { kills: 0, timeouts: 1, page: 2, liveness: false, only_p1: true },
+    );
+    red("late landing", m);
 }
 
 /// The cut does not hold its head's flush lock: the head drops the pack between the cut's read and its landing.
