@@ -3458,13 +3458,15 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::CREATED);
             let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
             assert_eq!(resp.status(), StatusCode::OK);
+            // The tag writes no index entry now; the entry a release before this one wrote for it is what the purge still cleans.
+            node_a.save_image_entry(&crate::block::registry::ImageEntry { name: name.into(), pool: name.into(), manifest: name.into() }).await.unwrap();
             let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
         assert_eq!(kind_of(&node_b, "vol1").await, Some(ExportKind::DataVolume), "the definition records the kind");
 
         // A re-attach that declares no kind keeps the stored one.
-        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "from": "image:vol1"}"#)).await;
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
         // So does a resize, which rewrites the definition.
         let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.02}"#)).await;
@@ -4139,7 +4141,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tag_is_forkable_as_image() {
+    async fn test_a_tag_is_not_forkable_as_image() {
         let temp = TempDir::new().unwrap();
         let router = create_test_router(&temp).await;
 
@@ -4160,11 +4162,9 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // The tag is registered in the image index and resolvable by name.
+        // The tag has no index entry, so it is not resolvable and not a create source.
         let resp = request(&router, Method::GET, "/api/images/setup-v1", None).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        // And forkable via `from: "image:<tag>"`.
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let resp = request(
             &router,
             Method::PUT,
@@ -4172,7 +4172,7 @@ mod tests {
             Some(r#"{"size_gb": 0.01, "from": "image:setup-v1"}"#),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     // =========================================================================
