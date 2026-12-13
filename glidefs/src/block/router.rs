@@ -179,6 +179,14 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    /// A create met a head of another definition at its name: a different volume under the same id (T4.2). A bug, loud; never adopted.
+    #[error("name_exists: '{0}' is a head of another definition")]
+    NameExists(String),
+
+    /// A create met its own head while a purge of that incarnation runs (T4.2): the purge ends within its retry, then the create writes a fresh one.
+    #[error("retry_later: a purge of '{0}' is running")]
+    RetryLater(String),
+
     /// The caller's `{pool, inc}` is not the current incarnation of the volume (T4.13): another inc at the pool, or another pool for an export
     /// attached here. One code, one meaning: re-read your record. Never retried.
     #[error("stale_record: '{0}' record (pool, inc) is not the current incarnation")]
@@ -602,8 +610,6 @@ pub struct Withheld {
     pub fate: glidefs_kernels::export_lifecycle::Fate,
     pub message: String,
     pub config: Option<ExportConfig>,
-    /// The definition is not in the store yet (a static export): the retry saves it.
-    pub save: bool,
 }
 
 /// What `admit_mutation` read of a volume's holder record.
@@ -891,10 +897,10 @@ pub struct ExportRouter {
 /// Validate an export name: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// must start with an alphanumeric character. Rejects path traversal attempts.
 /// The files an export owns in `cache_dir` as `{name}.{ext}`: the cache, the flushing file, metadata, the WAL and its lockfile, the WAL's two
-/// rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker and the token with its temporary. `{name}.meta.tmp.{id}` carries a counter and
+/// rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker, the token with its temporary and the pool record (`{name}.pool`, `ExportRouter::write_local_pool`) with its temporary. `{name}.meta.tmp.{id}` carries a counter and
 /// is swept by `remove_local_files`. The write trace (`GLIDEFS_WRITE_TRACE_DIR`) is an operator's diagnostic output in a directory of the operator's,
 /// not volume state, and is not removed.
-const LOCAL_FILE_EXTS: [&str; 10] = ["cache", "flushing", "meta", "wal", "wal.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp"];
+const LOCAL_FILE_EXTS: [&str; 12] = ["cache", "flushing", "meta", "wal", "wal.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp"];
 
 /// Remove a file. A file that is not there is gone already (`Ok`); any other failure is returned, never logged and dropped.
 fn remove_file_if_exists(path: &std::path::Path) -> std::io::Result<()> {
@@ -1489,77 +1495,34 @@ impl ExportRouter {
     }
 
     // =========================================================================
-    // Export persistence to S3
+    // The definition lives in the head (`head.def`); no object of its own (T4.1)
     // =========================================================================
 
-    /// S3 path for export definition.
-    fn export_json_path(&self, name: &str) -> Path {
-        Path::from(format!("{}/exports/{}/export.json", self.db_path, name))
+    /// The definition and incarnation of the head of `name` at `pool`: `None` when there is none. A name is never mapped to a pool: `pool` is the
+    /// caller's (the route's, or the node's own record of what it attached, [`Self::local_pool`]).
+    pub async fn read_definition(&self, name: &str, pool: &str) -> Result<Option<ExportConfig>, RouterError> {
+        validate_export_name(name)?;
+        Ok(self.read_def(name, pool).await?.map(|(c, _)| c))
     }
 
-    /// Save export definition to S3 (idempotent).
-    /// Persist export definition to S3 for discovery on restart.
-    pub async fn save_export(&self, config: &ExportConfig) -> Result<(), RouterError> {
-        let path = self.export_json_path(&config.name);
-        let json = serde_json::to_vec(config)?;
-        // The definition names where the volume's data lives (`s3_prefix`) and what it was forked from: a save never repoints either of an
-        // existing definition (a second create of the name with another pool or source would orphan the first volume's data), and it replaces
-        // only the version it read (create-or-If-Match).
-        if let Some(existing) = self.load_export(&config.name).await?
-            && (existing.s3_prefix() != config.s3_prefix() || (existing.source.is_some() && existing.source != config.source))
-        {
-            return Err(RouterError::Manifest(format!(
-                "export '{}' is already defined with pool '{}' and source {:?}: a save does not repoint it",
-                config.name,
-                existing.s3_prefix(),
-                existing.source
-            )));
-        }
-        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
-        debug!("Saved export definition to S3: {}", path);
-        Ok(())
+    async fn read_def(&self, name: &str, pool: &str) -> Result<Option<(ExportConfig, u128)>, RouterError> {
+        let heads = self.content_store_for_prefix(pool).heads()?;
+        let Some(read) = heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
+        let config: ExportConfig = serde_json::from_slice(&read.body.def)?;
+        Ok(Some((config, read.head().inc)))
     }
 
-    /// [`Self::save_export`] for a definition `resolve_export` just read as absent: one create-only PUT (no read of the key, no HEAD). If the
-    /// key exists by the time of the PUT (a racing creator), the PUT is refused and the save runs as `save_export` does, reading what is there.
-    pub async fn save_new_export(&self, config: &ExportConfig) -> Result<(), RouterError> {
-        let path = self.export_json_path(&config.name);
-        let json = serde_json::to_vec(config)?;
-        match crate::block::content_store::put_json_create(self.object_store.as_ref(), &path, json).await {
-            Ok(()) => {
-                debug!("Saved export definition to S3: {}", path);
-                Ok(())
-            }
-            Err(crate::block::content_store::ContentStoreError::PreconditionFailed(_)) => self.save_export(config).await,
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Load export definition from S3.
-    async fn load_export(&self, name: &str) -> Result<Option<ExportConfig>, RouterError> {
-        let path = self.export_json_path(name);
-        match self.object_store.get(&path).await {
-            Ok(result) => {
-                let data = result.bytes().await?;
-                let config: ExportConfig = serde_json::from_slice(&data)?;
-                Ok(Some(config))
-            }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// The source the volume's definition names, for a durable record of its lineage (a snapshot entry's parent, the `export.json` a resize
+    /// The source the volume's definition names, for a durable record of its lineage (a snapshot entry's parent, the definition a resize
     /// rewrites). A read that failed is refused with its own error, never recorded as "no lineage" (`export_lifecycle::lineage_record`).
-    async fn recorded_source(&self, name: &str) -> Result<Option<String>, RouterError> {
-        Ok(self.recorded_lineage(name).await?.0)
+    async fn recorded_source(&self, name: &str, pool: &str) -> Result<Option<String>, RouterError> {
+        Ok(self.recorded_lineage(name, pool).await?.0)
     }
 
     /// [`Self::recorded_source`] and the kind the definition records ([`ExportConfig::kind`]), from the one read: a call that rewrites the
     /// definition (a resize) carries both.
-    async fn recorded_lineage(&self, name: &str) -> Result<(Option<String>, Option<crate::config::ExportKind>), RouterError> {
+    async fn recorded_lineage(&self, name: &str, pool: &str) -> Result<(Option<String>, Option<crate::config::ExportKind>), RouterError> {
         use glidefs_kernels::export_lifecycle::{DefRead, Lineage, lineage_record};
-        let read = self.load_export(name).await;
+        let read = self.read_def(name, pool).await.map(|r| r.map(|(c, _)| c));
         let seen = match &read {
             Ok(Some(c)) if c.source.is_some() => DefRead::Source,
             Ok(Some(_)) => DefRead::NoSource,
@@ -1573,18 +1536,6 @@ impl ExportRouter {
                 Ok(_) => RouterError::Manifest(format!("the lineage of '{name}' is unknown")),
             }),
         }
-    }
-
-    /// Resolve a volume's persisted physical location by its stable logical name.
-    ///
-    /// Reads `export.json` (the name-keyed, prefix-independent index) directly
-    /// from S3, so ANY node can learn where a volume's data lives given only its
-    /// name — even one that never attached or discovered it. This is the
-    /// durable logical→physical mapping GlideFS owns: callers no longer need to
-    /// remember `s3_prefix`. Returns `None` if no such volume was ever persisted.
-    pub async fn resolve_export(&self, name: &str) -> Result<Option<ExportConfig>, RouterError> {
-        validate_export_name(name)?;
-        self.load_export(name).await
     }
 
     /// Whether `name` is attached in this process.
@@ -1629,17 +1580,28 @@ impl ExportRouter {
     /// (pool and inc are set only from the head it holds); a name not in the map answers from the head at `pool`: no head is `ExportNotFound`,
     /// a `Purging` head is `PurgeRunning`, another inc is `StaleRecord`. A name is never mapped to a pool: `pool` is the caller's.
     pub async fn admit_record(&self, name: &str, pool: &str, inc: Option<u128>) -> Result<(), RouterError> {
+        self.admit_record_inner(name, pool, inc, false).await.map(|_| ())
+    }
+
+    /// [`Self::admit_record`] for an attach of a volume not in the map, which also takes the definition from the head the check read
+    /// (`head.def`, T4.1): one read answers both, there is no second object to ask. `None` is an export attached here.
+    pub async fn admit_record_def(&self, name: &str, pool: &str, inc: Option<u128>) -> Result<Option<ExportConfig>, RouterError> {
+        self.admit_record_inner(name, pool, inc, true).await
+    }
+
+    async fn admit_record_inner(&self, name: &str, pool: &str, inc: Option<u128>, want_def: bool) -> Result<Option<ExportConfig>, RouterError> {
         validate_export_name(name)?;
         if let Some(entry) = self.exports.get(name) {
             let s = entry.value();
-            return if s.pool == pool && (inc.is_none_or(|i| s.inc == i) || cfg!(feature = "mut_map_ignores_inc")) { Ok(()) } else { Err(RouterError::StaleRecord(name.to_string())) };
+            return if s.pool == pool && (inc.is_none_or(|i| s.inc == i) || cfg!(feature = "mut_map_ignores_inc")) { Ok(None) } else { Err(RouterError::StaleRecord(name.to_string())) };
         }
         let heads = self.content_store_for_prefix(pool).heads()?;
         match heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? {
             None => Err(RouterError::ExportNotFound(name.to_string())),
             Some(r) if inc.is_some_and(|i| r.head().inc != i) => Err(RouterError::StaleRecord(name.to_string())),
             Some(r) if r.head().life == crate::head::HeadLife::Purging => Err(RouterError::PurgeRunning(name.to_string())),
-            Some(_) => Ok(()),
+            Some(r) if want_def => Ok(Some(serde_json::from_slice(&r.body.def)?)),
+            Some(_) => Ok(None),
         }
     }
 
@@ -1768,6 +1730,7 @@ impl ExportRouter {
     pub async fn resolve_source(
         &self,
         from: &FromRef,
+        volume: Option<(&str, u128)>,
     ) -> Result<ResolvedSource, RouterError> {
         match from {
             FromRef::Blank => Ok(ResolvedSource::blank()),
@@ -1783,14 +1746,17 @@ impl ExportRouter {
                 })
             }
             FromRef::Volume(name) => {
-                let cfg = self
-                    .load_export(name)
-                    .await?
-                    .ok_or_else(|| RouterError::SourceNotFound(format!("volume:{name}")))?;
-                // Fork from the volume's current committed manifest, which lives
-                // at `manifests/{name}` within the volume's pool.
+                // A volume source is named by the caller's record of it, `{from_pool, from_inc}` (T4.12): glidefs never looks a name up. The
+                // head there must exist at that incarnation; a refusal is `source_not_found`, never a fork of another incarnation.
+                let (pool, inc) = volume.ok_or_else(|| RouterError::SourceNotFound(format!("volume:{name} (no from_pool and from_inc)")))?;
+                validate_export_name(name)?;
+                let at = self.head_incarnation(name, pool).await?;
+                if at != Some(inc) && !cfg!(feature = "mut_volume_source_ignores_inc") {
+                    return Err(RouterError::SourceNotFound(format!("volume:{name}")));
+                }
+                // Fork from the volume's current committed manifest, which lives at `manifests/{name}` within the volume's pool.
                 Ok(ResolvedSource {
-                    pool: Some(cfg.s3_prefix().to_string()),
+                    pool: Some(pool.to_string()),
                     manifest_name: Some(name.clone()),
                     snapshot_sequence: None,
                 })
@@ -1810,25 +1776,6 @@ impl ExportRouter {
                     snapshot_sequence: Some(entry.sequence),
                 })
             }
-        }
-    }
-
-    /// Delete export definition from S3 (idempotent).
-    async fn delete_export_definition(&self, name: &str) -> Result<(), RouterError> {
-        let path = self.export_json_path(name);
-        let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
-            return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
-        };
-        match self.object_store.delete(&Path::from(target.key())).await {
-            Ok(()) => {
-                debug!("Deleted export definition from S3: {}", path);
-                Ok(())
-            }
-            Err(object_store::Error::NotFound { .. }) => {
-                debug!("Export definition already gone: {}", path);
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
         }
     }
 
@@ -1911,8 +1858,7 @@ impl ExportRouter {
         }
         // The head goes LAST of the volume's own state (DESIGN-v5.1 s8): while it stands, the name is claimed and its snapshots and index entries
         // can still be found by a retry. The definition after it is the retry handle for everything before.
-        self.purge_head(cs, name).await?;
-        self.delete_export_definition(name).await
+        self.purge_head(cs, name).await
     }
 
     /// `W-delete` of the volume's head, ending its purge: the claim this process made, or one a crashed purge left (`resume_claim`), or, for a
@@ -1970,81 +1916,21 @@ impl ExportRouter {
         Ok(())
     }
 
-    /// Discover ALL exports under the global `{db_path}/exports/` prefix.
-    ///
-    /// Lists the prefix and loads each `export.json` in parallel. Boot no
-    /// longer uses this (it would resurrect every export on a shared bucket as
-    /// a live device — see [`discover_local_exports`]); retained for tests and
-    /// potential admin/debug enumeration, hence `allow(dead_code)` in the
-    /// binary build where it currently has no non-test caller.
-    #[allow(dead_code)]
-    pub async fn discover_exports(&self) -> Result<Vec<ExportConfig>, RouterError> {
-        use futures::stream::{self, StreamExt};
-
-        let prefix = Path::from(format!("{}/exports/", self.db_path));
-
-        // List all objects under the exports prefix
-        let mut list_stream = self.object_store.list(Some(&prefix));
-
-        // Collect export names from export.json files
-        let mut export_names = std::collections::HashSet::new();
-        while let Some(result) = list_stream.next().await {
-            let meta = result?;
-            let path_str = meta.location.to_string();
-            // Look for paths like "{db_path}/exports/{name}/export.json"
-            if path_str.ends_with("/export.json") {
-                // Extract export name from path
-                if let Some(name) = extract_export_name(&path_str, &self.db_path) {
-                    export_names.insert(name);
-                }
-            }
-        }
-
-        // Load export definitions in parallel
-        // A definition that cannot be read fails the discovery: a list that silently omits it is not the set of exports.
-        let loaded: Vec<Result<Option<ExportConfig>, RouterError>> = stream::iter(export_names)
-            .map(|name| async move {
-                match self.load_export(&name).await {
-                    Ok(None) => {
-                        warn!("Export.json disappeared during discovery: {}", name);
-                        Ok(None)
-                    }
-                    r => r,
-                }
-            })
-            .buffer_unordered(32)
-            .collect()
-            .await;
-        let mut exports = Vec::new();
-        for l in loaded {
-            exports.extend(l?);
-        }
-        Ok(exports)
-    }
-
-    /// Recover one export at boot or on a retry, and decide its fate (`export_lifecycle::boot_fate`): it serves only when `create_export` succeeded
-    /// and its definition is in the store (`save`: this export's definition is not yet, so it is saved now). Otherwise it is withheld: out of the
-    /// map (its local files kept while they hold acked writes, `cleanup_failed_create`), recorded with its typed error, and retried by
+    /// Recover one export at boot or on a retry, and decide its fate (`export_lifecycle::boot_fate`): it serves only when `create_export` succeeded.
+    /// Its definition is its head's, which `create_export` reads or writes, so there is no separate definition to save. Otherwise it is withheld:
+    /// out of the map (its local files kept while they hold acked writes, `cleanup_failed_create`), recorded with its typed error, and retried by
     /// [`Self::retry_withheld`]. Never affects another export.
-    pub async fn boot_recover(&self, config: ExportConfig, save: bool) -> glidefs_kernels::export_lifecycle::Fate {
+    pub async fn boot_recover(&self, config: ExportConfig) -> glidefs_kernels::export_lifecycle::Fate {
         use glidefs_kernels::export_lifecycle::{Fate, Recovery, boot_fate};
         let name = config.name.clone();
         let transport = config.transport.clone().unwrap_or_else(|| "nbd".to_string());
-        let (rec, saved, message) = match self.create_export(config.clone(), false, None, None).await {
-            Ok(()) => {
-                if save {
-                    match self.save_export(&config).await {
-                        Ok(()) => (Recovery::Recovered, true, String::new()),
-                        Err(e) => (Recovery::Recovered, false, format!("definition not saved: {e}")),
-                    }
-                } else {
-                    (Recovery::Recovered, true, String::new())
-                }
-            }
-            Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, true, e.to_string()),
-            Err(e) => (Recovery::Failed, true, e.to_string()),
+        let (rec, message) = match self.create_export(config.clone(), false, None, None).await {
+            Ok(()) => (Recovery::Recovered, String::new()),
+            Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, e.to_string()),
+            Err(e) => (Recovery::Failed, e.to_string()),
         };
-        let fate = boot_fate(rec, saved);
+        // `saved` is true: the definition is the head's, written by the create that made it (T4.1).
+        let fate = boot_fate(rec, true);
         if fate == Fate::Serve {
             self.withheld.remove(&name);
             return fate;
@@ -2053,7 +1939,7 @@ impl ExportRouter {
         if self.exports.contains_key(&name) {
             self.cleanup_failed_create(&name, &transport).await;
         }
-        self.withheld.insert(name, Withheld { fate, message, config: Some(config), save });
+        self.withheld.insert(name, Withheld { fate, message, config: Some(config) });
         fate
     }
 
@@ -2061,7 +1947,7 @@ impl ExportRouter {
     pub fn withhold_unreadable(&self, name: &str, message: String) {
         use glidefs_kernels::export_lifecycle::{Recovery, boot_fate};
         let fate = boot_fate(Recovery::Failed, true);
-        self.withheld.insert(name.to_string(), Withheld { fate, message, config: None, save: false });
+        self.withheld.insert(name.to_string(), Withheld { fate, message, config: None });
     }
 
     /// The typed answer for an export boot withheld (`410` lost lineage, `503` otherwise), if it is withheld and not served.
@@ -2082,10 +1968,10 @@ impl ExportRouter {
         for (name, w) in pending {
             let config = match w.config {
                 Some(c) => c,
-                None => match self.load_export(&name).await {
+                None => match self.load_local_export(&name).await {
                     Ok(Some(c)) => c,
                     Ok(None) => {
-                        // A stale device-map entry (its definition was purged): nothing to recover.
+                        // A stale device-map entry (its volume was purged): nothing to recover.
                         self.withheld.remove(&name);
                         continue;
                     }
@@ -2096,21 +1982,61 @@ impl ExportRouter {
                 },
             };
             // The fate is not a result to act on here: `boot_recover` records a withheld export (with its error) or clears it.
-            self.boot_recover(config, w.save).await;
+            self.boot_recover(config).await;
         }
+    }
+
+    /// The pool a volume of this node was attached at: the node's own record (`{name}.pool` in `cache_dir`), written before the export is
+    /// served and removed with the volume's other local files. `None` when there is none. A name is never mapped to a pool through the store (T4.1).
+    fn local_pool(&self, name: &str) -> std::io::Result<Option<String>> {
+        match std::fs::read_to_string(self.cache_dir.join(format!("{name}.pool"))) {
+            Ok(p) if !p.trim().is_empty() => Ok(Some(p.trim().to_string())),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Record the pool of an export this node serves (`{name}.pool`): temporary file, fsync, rename, directory fsync, so a restart reads the old
+    /// record or the new, never a torn one. Idempotent: the same pool is a read and no write. A failure is the create's (it is not served).
+    async fn write_local_pool(&self, name: &str, pool: &str) -> Result<(), RouterError> {
+        let dir = self.cache_dir.clone();
+        let (name, pool) = (name.to_string(), pool.to_string());
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let final_path = dir.join(format!("{name}.pool"));
+            if matches!(std::fs::read_to_string(&final_path), Ok(p) if p == pool) {
+                return Ok(());
+            }
+            let tmp = dir.join(format!("{name}.pool.tmp"));
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(pool.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &final_path)?;
+            std::fs::File::open(&dir)?.sync_all()
+        })
+        .await
+        .map_err(|e| RouterError::Io(std::io::Error::other(format!("pool record write did not finish: {e}"))))??;
+        Ok(())
+    }
+
+    /// The definition of a volume this node served, from the head at the pool the node recorded for it. `None`: no pool record, or no head there
+    /// (a purged volume). A pool is never guessed from the name (`mut_boot_guesses_pool`).
+    async fn load_local_export(&self, name: &str) -> Result<Option<ExportConfig>, RouterError> {
+        let pool = match self.local_pool(name)? {
+            Some(p) => p,
+            None if cfg!(feature = "mut_boot_guesses_pool") => name.to_string(),
+            None => return Ok(None),
+        };
+        Ok(self.read_def(name, &pool).await?.map(|(c, _)| c))
     }
 
     /// Discover only the exports **this node** currently owns a device for.
     ///
-    /// Unlike [`discover_exports`], which lists every `export.json` under the
-    /// global `{db_path}/exports/` prefix — and would resurrect every export on
-    /// a shared bucket as a live kernel device — this reads the node-local
-    /// device maps (`ublk_devices.json` / `nbd_devices.json` in `cache_dir`,
-    /// rewritten on every device add/remove) and loads only those exports'
-    /// configs. A node thus recovers only its working set on boot; everything
-    /// else stays dormant in S3 and attaches on demand by name
-    /// (`resolve_export` / `PUT /api/exports/{name}`). A fresh node (no maps)
-    /// recovers nothing — correct, it attaches by name when a caller asks.
+    /// Reads the node-local device maps (`ublk_devices.json` / `nbd_devices.json` in `cache_dir`, rewritten on every device add/remove), and for
+    /// each name the pool the node recorded for it ([`Self::local_pool`]); the definition is its head's. A node thus recovers only its working
+    /// set on boot; everything else stays dormant in S3 and attaches on demand by `{pool, inc}` (`PUT /api/exports/{name}?intent=attach`). A
+    /// fresh node (no maps) recovers nothing: correct, it attaches when a caller asks.
     pub async fn discover_local_exports(&self) -> Result<LocalExports, RouterError> {
         use futures::stream::{self, StreamExt};
 
@@ -2147,13 +2073,12 @@ impl ExportRouter {
         let total = names.len();
         let loads: Vec<Result<Option<ExportConfig>, (String, String)>> = stream::iter(names)
             .map(|name| async move {
-                match self.load_export(&name).await {
+                match self.load_local_export(&name).await {
                     Ok(Some(config)) => Ok(Some(config)),
                     Ok(None) => {
-                        // Stale map entry: the device was persisted but the
-                        // export.json was purged. Skip — the map is rewritten
-                        // without it on the next persist_devices.
-                        debug!("Local device-map entry '{}' has no export.json, skipping", name);
+                        // Stale map entry: the device was persisted but the volume was purged (its pool record or its head is gone). Skip:
+                        // the map is rewritten without it on the next persist_devices.
+                        warn!("Local device-map entry '{}' has no pool record or no head, skipping", name);
                         Ok(None)
                     }
                     Err(e) => {
@@ -2679,6 +2604,25 @@ impl ExportRouter {
             let stored_vm = match &stored {
                 Some(read) => {
                     use crate::head::HeadLife;
+                    // A create (an attempt, `stamp`) that finds a head at its name is a retry of itself or a collision (T4.2): its own, same
+                    // definition, Creating or Live, is adopted; the same definition under a purge waits (`retry_later`); another definition is
+                    // somebody's volume (`name_exists`). An attach (no attempt) is admitted by the record the route checked.
+                    if stamp.is_some() {
+                        let life = match read.head().life {
+                            HeadLife::Creating => create_kernel::HLife::Creating,
+                            HeadLife::Live => create_kernel::HLife::Live,
+                            HeadLife::Purging => create_kernel::HLife::Purging,
+                        };
+                        let same = read.body.def == def_bytes(&config);
+                        match create_kernel::retry_of(life, same) {
+                            create_kernel::Retry::Own => {}
+                            create_kernel::Retry::Other if same && life == create_kernel::HLife::Purging && !cfg!(feature = "mut_create_adopts_purging") => {
+                                return Err(RouterError::RetryLater(name.clone()));
+                            }
+                            create_kernel::Retry::Other if same && life == create_kernel::HLife::Purging => {}
+                            create_kernel::Retry::Other => return Err(RouterError::NameExists(name.clone())),
+                        }
+                    }
                     match read.head().life {
                         HeadLife::Live => {}
                         // A create that never went live is completed by the create that made it, never served (`create_kernel::creating_on_attach`).
@@ -2968,6 +2912,14 @@ impl ExportRouter {
             (None, Some(i)) => i,
             (None, None) => return Err(RouterError::Manifest(format!("export '{name}' holds no head: its incarnation is unknown"))),
         };
+        // The node's own record of the pool, before the export is served: a restart finds the export's head by it (`load_local_export`).
+        if let Err(e) = self.write_local_pool(&name, &pool).await {
+            flush_handle.abort();
+            if let Some(h) = &prefetch_handle {
+                h.abort();
+            }
+            return Err(e);
+        }
         let state = ExportState {
             handler,
             cache,
@@ -3055,7 +3007,7 @@ impl ExportRouter {
     ) -> Result<SnapshotResponse, RouterError> {
         info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
         let snapshot_id = crate::block::registry::snapshot_id(name, sequence);
-        let parent = self.recorded_source(name).await?;
+        let parent = self.recorded_source(name, pool).await?;
         let entry = SnapshotEntry {
             id: snapshot_id.clone(),
             pool: pool.to_string(),
@@ -3211,7 +3163,7 @@ impl ExportRouter {
         // Uses manifest_bytes captured under the flush lock inside snapshot()
         // to ensure the tag is a consistent point-in-time snapshot.
         if let Some(tag) = tag {
-            self.refuse_tag_of_export(name, tag).await?;
+            self.refuse_tag_of_export(name, &pool, tag).await?;
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), result.sequence))).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
             self.index_image(tag, &pool, tag).await?;
@@ -3227,7 +3179,7 @@ impl ExportRouter {
         if result.snapshot_persisted {
             // Lineage: the parent volume's own source, if any. A definition that cannot be read leaves the entry unwritten and the snapshot
             // unreported (below), never an entry without its lineage; the caller retries.
-            match self.recorded_source(name).await {
+            match self.recorded_source(name, &pool).await {
                 Ok(parent) => {
                     let entry = SnapshotEntry {
                         id: snapshot_id.clone(),
@@ -3274,11 +3226,11 @@ impl ExportRouter {
         })
     }
 
-    /// A tag is a manifest nobody CASes, so it must not be the live manifest of another export of the pool: a tag naming a defined export would
+    /// A tag is a manifest nobody CASes, so it must not be the live manifest of another export of the pool: a tag naming a volume of the pool (one with a head there) would
     /// replace that export's manifest with this one's bytes (N6). The tag of the export's own name is its live manifest and is published
     /// If-Match under the flush lock instead.
-    async fn refuse_tag_of_export(&self, name: &str, tag: &str) -> Result<(), RouterError> {
-        if tag != name && self.load_export(tag).await?.is_some() {
+    async fn refuse_tag_of_export(&self, name: &str, pool: &str, tag: &str) -> Result<(), RouterError> {
+        if tag != name && self.head_incarnation(tag, pool).await?.is_some() {
             return Err(RouterError::ExportExists(tag.to_string()));
         }
         Ok(())
@@ -3303,7 +3255,7 @@ impl ExportRouter {
             let pool = s.pool.clone();
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
-        self.refuse_tag_of_export(name, tag).await?;
+        self.refuse_tag_of_export(name, &pool, tag).await?;
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
         // A tag is a named, forkable manifest — register it in the image index
         // so it resolves via `from: "image:<tag>"`.
@@ -4948,41 +4900,11 @@ impl ExportRouter {
     async fn read_holder_in(&self, name: &str, store: Option<Arc<ContentStore>>) -> HolderRead {
         use glidefs_kernels::export_lifecycle::Stored;
         let in_map = store.or_else(|| self.exports.get(name).map(|e| Arc::clone(&e.value().content_store)));
+        // A volume neither in the map nor named by a store is one whose pool this call does not know: it is never looked up by name (T4.1), so
+        // the holder is unreadable and the gate answers `Unavailable`. Every caller outside the map passes its pool's store.
         let cs = match in_map {
             Some(cs) => cs,
-            None => match self.load_export(name).await {
-                Ok(Some(config)) => {
-                    let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
-                    Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone())
-                            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
-                    )
-                }
-                // No definition names a pool, so the one a create writes without a source is read: a blank volume's pool is its name. A volume
-                // whose create failed before its definition was saved leaves its manifest there, and nothing else can find it
-                // (`object_owner`: a leaked manifest pins its packs). A fork's child sits in its source's pool and is removed by the failed fork.
-                Ok(None) => {
-                    use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
-                    let cs = Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name)).with_metastore(self.meta.clone())
-                            .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
-                    );
-                    let read = match cs.heads() {
-                        Ok(heads) => match heads.read(name).await {
-                            Ok(None) => OrphanRead::Nothing,
-                            Ok(Some(_)) => OrphanRead::Manifest,
-                            Err(_) => OrphanRead::Unreadable,
-                        },
-                        Err(_) => OrphanRead::Unreadable,
-                    };
-                    match orphan_purge(read) {
-                        OrphanPurge::SweepPool => cs,
-                        OrphanPurge::IndexOnly => return HolderRead { stored: Stored::Unfenced, read: None, manifest: None, cs: None },
-                        OrphanPurge::Refuse => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
-                    }
-                }
-                Err(_) => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
-            },
+            None => return HolderRead { stored: Stored::Unreadable, read: None, manifest: None, cs: None },
         };
         // The holder record is the volume's head (DESIGN-v5.1 s2): its token, and the manifest it holds inline.
         let heads = match cs.heads() {
@@ -5311,8 +5233,8 @@ impl ExportRouter {
         self.detach_export(name).await?;
 
         // Preserve lineage across resize: remove_export(purge=false) left
-        // export.json in S3, so recover its `source` ref before recreating.
-        let (prior_source, prior_kind) = self.recorded_lineage(name).await?;
+        // the head in S3, so recover its definition's `source` ref before recreating.
+        let (prior_source, prior_kind) = self.recorded_lineage(name, &orig_pool).await?;
 
         // Recreate with new size, loading from the manifest we just drained.
         // This preserves access to pre-resize data via the block_map.
@@ -5333,7 +5255,6 @@ impl ExportRouter {
 
         self.create_export(config.clone(), readonly, Some(name), None)
             .await?;
-        self.save_export(&config).await?;
 
         info!("Export '{}' resized to {}GB", name, new_size_gb);
         Ok(())
@@ -5554,14 +5475,12 @@ impl ExportRouter {
         use glidefs_kernels::attach_kernel::Know;
         use glidefs_kernels::export_lifecycle::Mutation;
         let cs = self.unsaved_store(&i.pool);
-        let admitted = if matches!(self.export_defined(&i.name).await, Ok(false)) {
-            match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce), None).await {
-                Ok(()) => Know::Yes,
-                Err(RouterError::Fenced { .. }) => Know::No,
-                Err(_) => Know::Unknown,
-            }
-        } else {
-            Know::Unknown
+        // The head is the volume's only record (T4.1): there is no definition outside it that a concurrent save could have made, so the claim is
+        // taken on the attempt's identity (the manifest's writer nonce) alone.
+        let admitted = match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce), None).await {
+            Ok(()) => Know::Yes,
+            Err(RouterError::Fenced { .. }) => Know::No,
+            Err(_) => Know::Unknown,
         };
         self.finish_unsaved(i, &cs, admitted).await
     }
@@ -5576,11 +5495,8 @@ impl ExportRouter {
     /// A writer that read the manifest before the claim fails its If-Match; one that seized first changed the nonce and the claim refused.
     async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, fence_claim: glidefs_kernels::attach_kernel::Know) -> Result<(), RouterError> {
         use glidefs_kernels::attach_kernel::{Know, Purge, unwind_purge};
-        let defined_now = match self.export_defined(&i.name).await {
-            Ok(true) => Know::Yes,
-            Ok(false) => Know::No,
-            Err(_) => Know::Unknown,
-        };
+        // No definition exists outside the head (T4.1): the identity the claim checked is the whole of "this attempt made it".
+        let defined_now = Know::No;
         match unwind_purge(false, defined_now, fence_claim) {
             Purge::Delete => {
                 if let Err(e) = self.purge_s3_state(&i.name, &i.pool, cs).await {
@@ -5722,11 +5638,6 @@ impl ExportRouter {
             self.remove_local_files_counted(name);
         }
         info!(export = %name, purged, "export forgotten (handoff successor)");
-    }
-
-    /// Whether the export's definition is still in S3. `Err` is "can't tell".
-    pub(crate) async fn export_defined(&self, name: &str) -> Result<bool, RouterError> {
-        Ok(self.load_export(name).await?.is_some())
     }
 
     /// Delete every local file an export owns: cache, flushing file, metadata,
@@ -5910,6 +5821,8 @@ impl ExportRouter {
             Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
             Claim::Absent(_held) => {
                 if purge {
+                    // A purge always names its pool (`purge_export_at`); a detach has nothing to sweep.
+                    let pool = pool.ok_or_else(|| RouterError::Manifest(format!("a purge of '{name}' names no pool")))?;
                     self.purge_absent_export(name, pool).await?;
                 }
                 return Ok(());
@@ -5971,51 +5884,14 @@ impl ExportRouter {
         Ok(())
     }
 
-    /// A purge of a name with no export in this process: clean its local files and sweep its store state.
-    async fn purge_absent_export(&self, name: &str, pool: Option<&str>) -> Result<(), RouterError> {
-        // Clean local cache files
+    /// A purge of a name with no export in this process: clean its local files and sweep its store state. The caller named the pool: that pool's
+    /// state is swept, with no pool looked up by name (T4.12). A pool with no head is swept for the volume's snapshots, index entries and manifests
+    /// a crashed purge or create left (every step is idempotent), and the index entries are keyed by name alone, so they go too.
+    async fn purge_absent_export(&self, name: &str, pool: &str) -> Result<(), RouterError> {
         self.remove_local_files(name)?;
-        // S3 cleanup: load export config to discover s3_prefix,
-        // then delete manifest, snapshots, and export definition.
-        // The caller named the pool: that pool's state is swept, with no definition looked up by name (T4.12).
-        let looked_up = match pool {
-            Some(p) => Ok(Some(ExportConfig { name: name.to_string(), size_gb: 0.0, s3_prefix: Some(p.to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None })),
-            None => self.load_export(name).await,
-        };
-        match looked_up {
-            Ok(Some(config)) => {
-                let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
-                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-                self.purge_s3_state(name, config.s3_prefix(), &cs).await?;
-            }
-            Ok(None) => {
-                // No definition (an earlier purge finished it, or the create that wrote this manifest failed before it saved one): the pool
-                // is unknown, so the one a blank create uses (the name) is swept when a manifest stands in it, and index entries are keyed by
-                // name alone, so sweep them. `purge_export` admitted the purge against that manifest's token (`read_holder`).
-                {
-                    use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
-                    let s3_prefix = format!("{}/exports/{}", self.db_path, name);
-                    let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-                    let (read, err) = match cs.heads()?.read(name).await {
-                        Ok(Some(_)) => (OrphanRead::Manifest, None),
-                        Ok(None) => (OrphanRead::Nothing, None),
-                        Err(e) => (OrphanRead::Unreadable, Some(crate::block::content_store::ContentStoreError::from(e))),
-                    };
-                    match (orphan_purge(read), err) {
-                        (OrphanPurge::SweepPool, _) => self.purge_s3_state(name, name, &cs).await?,
-                        (OrphanPurge::IndexOnly, _) => {}
-                        (OrphanPurge::Refuse, Some(e)) => return Err(e.into()),
-                        (OrphanPurge::Refuse, None) => unreachable!("Refuse is only for an unreadable pool"),
-                    }
-                }
-                self.delete_snapshot_index_entries(name).await?;
-            }
-            Err(e) => {
-                warn!("Failed to load export definition for S3 cleanup: {}", e);
-                return Err(e);
-            }
-        }
-        Ok(())
+        let s3_prefix = format!("{}/exports/{}", self.db_path, pool);
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        self.purge_s3_state(name, pool, &cs).await
     }
 
     /// Shutdown all exports gracefully.
@@ -6372,8 +6248,13 @@ impl ExportRouter {
     /// Uses a temporary directory and in-memory S3.
     #[cfg(test)]
     pub(crate) async fn new_for_test() -> Self {
+        Self::new_for_test_with_store(Arc::new(object_store::memory::InMemory::new())).await
+    }
+
+    /// [`Self::new_for_test`] over a given store: a second node of the same bucket.
+    #[cfg(test)]
+    pub(crate) async fn new_for_test_with_store(s3: Arc<dyn ObjectStore>) -> Self {
         use crate::block::cache::SimpleBlockCache;
-        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let temp_dir = tempfile::tempdir().expect("Failed to create test cache dir");
         let cache_dir = temp_dir.path().to_path_buf();
 
@@ -6402,21 +6283,6 @@ impl ExportRouter {
     }
 }
 
-/// Extract export name from a path like "{db_path}/exports/{name}/export.json".
-fn extract_export_name(path: &str, db_path: &str) -> Option<String> {
-    // Path format: "{db_path}/exports/{name}/export.json"
-    let prefix = format!("{}/exports/", db_path);
-    let suffix = "/export.json";
-
-    if let Some(rest) = path.strip_prefix(&prefix)
-        && let Some(name) = rest.strip_suffix(suffix)
-        && !name.contains('/')
-        && !name.is_empty()
-    {
-        return Some(name.to_string());
-    }
-    None
-}
 
 /// The filesystem uuid of a bless, from the image's manifest digest (as `cli/bless.rs` does): the same image gives the same ext4 bytes and
 /// the same content-addressed packs, so a bless run again after a failed cleanup publishes identical manifest content (`publish_base`
@@ -7062,10 +6928,10 @@ mod tests {
         use glidefs_kernels::export_lifecycle::Fate;
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
-        assert_eq!(router.boot_recover(test_export_config("good"), false).await, Fate::Serve);
+        assert_eq!(router.boot_recover(test_export_config("good")).await, Fate::Serve);
         let mut lost = test_export_config("lost");
         lost.source = Some("volume:gone".to_string());
-        assert_eq!(router.boot_recover(lost, false).await, Fate::Withhold410);
+        assert_eq!(router.boot_recover(lost).await, Fate::Withhold410);
         assert_eq!(router.list_exports().await.len(), 1, "only the recovered export serves");
         assert!(matches!(router.withheld_answer("lost"), Some((Fate::Withhold410, _))));
         assert!(router.withheld_answer("good").is_none());
@@ -7216,57 +7082,6 @@ mod tests {
     // Export persistence tests
     // =========================================================================
 
-    #[tokio::test]
-    async fn test_save_and_load_export() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        let config = test_export_config("persist-vol");
-
-        // Save export definition
-        router.save_export(&config).await.unwrap();
-
-        // Load it back
-        let loaded = router.load_export("persist-vol").await.unwrap();
-        assert!(loaded.is_some(), "Should load saved export");
-
-        let loaded = loaded.unwrap();
-        assert_eq!(loaded.name, "persist-vol");
-        assert!((loaded.size_gb - 0.01).abs() < 0.001);
-    }
-
-    #[tokio::test]
-    async fn test_load_export_not_found() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        let loaded = router.load_export("nonexistent").await.unwrap();
-        assert!(loaded.is_none(), "Should return None for nonexistent");
-    }
-
-    #[tokio::test]
-    async fn test_delete_export_definition_idempotent() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        // Delete nonexistent should succeed (idempotent)
-        let result = router.delete_export_definition("nonexistent").await;
-        assert!(result.is_ok(), "Delete nonexistent should succeed");
-
-        // Save then delete
-        let config = test_export_config("delete-vol");
-        router.save_export(&config).await.unwrap();
-        router.delete_export_definition("delete-vol").await.unwrap();
-
-        // Verify deleted
-        let loaded = router.load_export("delete-vol").await.unwrap();
-        assert!(loaded.is_none(), "Should be deleted");
-
-        // Delete again (idempotent)
-        let result = router.delete_export_definition("delete-vol").await;
-        assert!(result.is_ok(), "Delete again should succeed");
-    }
-
     /// A create and a purge of one name exclude each other (`mut_create_unclaimed`, glidefs-create-purge-same-name-race): a purge that starts while
     /// a create holds the name (its files open, not yet in `exports`) is refused, not reported done over the create; a create that starts while a
     /// purge sweeps the name is refused; once each ends the other runs.
@@ -7368,14 +7183,14 @@ mod tests {
         let router = create_test_router(&temp_dir).await;
         let config = test_export_config("stuck-file");
         router.create_export(config.clone(), false, None, None).await.unwrap();
-        router.save_export(&config).await.unwrap();
+        router.create_export(config.clone(), false, None, None).await.unwrap();
 
         // `remove_file` on a directory fails with a kind that is not NotFound.
         let stuck = temp_dir.path().join("stuck-file.token.tmp");
         std::fs::create_dir(&stuck).unwrap();
         let err = router.purge_export("stuck-file", 0, 0).await.expect_err("a file that stays fails the purge");
         assert!(err.to_string().contains("stuck-file.token.tmp"), "the error names the file: {err}");
-        assert!(router.load_export("stuck-file").await.unwrap().is_some(), "the definition stays: it is the retry handle");
+        assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_some(), "the definition stays: it is the retry handle");
 
         // The counted path (a failed-create unwind or a handoff forget) cannot return it: it counts.
         assert_eq!(router.local_file_remove_failures(), 0);
@@ -7384,7 +7199,7 @@ mod tests {
 
         std::fs::remove_dir(&stuck).unwrap();
         router.purge_export("stuck-file", 0, 0).await.expect("the retry finds every file removable");
-        assert!(router.load_export("stuck-file").await.unwrap().is_none(), "the retry deleted the definition last");
+        assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_none(), "the retry deleted the definition last");
     }
 
     /// A purge leaves none of the files the code creates for an export (`LOCAL_FILE_EXTS` and the `meta.tmp.{id}` checkpoint temporaries), and
@@ -7464,91 +7279,6 @@ mod tests {
         no_h_in_objects().await;
     }
 
-    /// A definition that cannot be read fails the discovery: a list that omits it silently is not the set of exports.
-    #[tokio::test]
-    async fn discover_exports_fails_on_an_unreadable_definition() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-        router.save_export(&test_export_config("readable")).await.unwrap();
-        router
-            .object_store
-            .put(&router.export_json_path("garbled"), bytes::Bytes::from_static(b"{not json").into())
-            .await
-            .unwrap();
-        router.discover_exports().await.expect_err("one unreadable definition fails the discovery");
-    }
-
-    #[tokio::test]
-    async fn test_discover_exports_empty() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        let discovered = router.discover_exports().await.unwrap();
-        assert!(discovered.is_empty(), "Should discover no exports");
-    }
-
-    #[tokio::test]
-    async fn test_discover_exports_multiple() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        // Save multiple export definitions directly to S3
-        let configs = vec![
-            ExportConfig {
-                name: "discover-vol1".to_string(),
-                size_gb: 1.0,
-                s3_prefix: None,
-                block_size: None,
-                flush_threshold: None,
-                flush_mode: None,
-                transport: None,
-                compaction_cooldown: None,
-                source: None,
-                kind: None,
-                ublk_queues: None,
-            },
-            ExportConfig {
-                name: "discover-vol2".to_string(),
-                size_gb: 2.0,
-                s3_prefix: None,
-                block_size: None,
-                flush_threshold: None,
-                flush_mode: None,
-                transport: None,
-                compaction_cooldown: None,
-                source: None,
-                kind: None,
-                ublk_queues: None,
-            },
-            ExportConfig {
-                name: "discover-vol3".to_string(),
-                size_gb: 3.0,
-                s3_prefix: None,
-                block_size: None,
-                flush_threshold: None,
-                flush_mode: None,
-                transport: None,
-                compaction_cooldown: None,
-                source: None,
-                kind: None,
-                ublk_queues: None,
-            },
-        ];
-
-        for config in &configs {
-            router.save_export(config).await.unwrap();
-        }
-
-        // Discover exports
-        let discovered = router.discover_exports().await.unwrap();
-        assert_eq!(discovered.len(), 3, "Should discover 3 exports");
-
-        let names: Vec<_> = discovered.iter().map(|c| c.name.as_str()).collect();
-        assert!(names.contains(&"discover-vol1"));
-        assert!(names.contains(&"discover-vol2"));
-        assert!(names.contains(&"discover-vol3"));
-    }
-
     #[tokio::test]
     async fn test_discover_local_exports_only_mapped() {
         let temp_dir = TempDir::new().unwrap();
@@ -7556,7 +7286,7 @@ mod tests {
 
         // S3 holds three exports (as if created across the shared bucket)...
         for name in ["local-a", "local-b", "global-c"] {
-            router.save_export(&test_export_config(name)).await.unwrap();
+            router.create_export(test_export_config(name).clone(), false, None, None).await.unwrap();
         }
 
         // ...but THIS node's device maps own only local-a (ublk) + local-b
@@ -7584,7 +7314,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         for name in ["u-a", "u-b", "n-a"] {
-            router.save_export(&test_export_config(name)).await.unwrap();
+            router.create_export(test_export_config(name).clone(), false, None, None).await.unwrap();
         }
         write_file(&temp_dir.path().join("ublk_devices.json"), &[("u-a".to_string(), 1), ("u-b".to_string(), 2)]).unwrap();
         write_file(&temp_dir.path().join("nbd_devices.json"), &[("n-a".to_string(), 0)]).unwrap();
@@ -7604,7 +7334,7 @@ mod tests {
         // export.json exists in S3, but no device maps on disk → a fresh node
         // recovers nothing (it attaches by name on demand instead).
         router
-            .save_export(&test_export_config("orphan"))
+            .create_export(test_export_config("orphan").clone(), false, None, None)
             .await
             .unwrap();
         let discovered = router.discover_local_exports().await.unwrap().configs;
@@ -7622,10 +7352,10 @@ mod tests {
             .create_export(config.clone(), false, None, None)
             .await
             .unwrap();
-        router.save_export(&config).await.unwrap();
+        router.create_export(config.clone(), false, None, None).await.unwrap();
 
         // Verify it was persisted
-        let loaded = router.load_export("auto-persist").await.unwrap();
+        let loaded = router.read_definition("auto-persist", "auto-persist").await.unwrap();
         assert!(loaded.is_some(), "Export should be persisted to S3");
     }
 
@@ -7640,17 +7370,17 @@ mod tests {
             .create_export(config.clone(), false, None, None)
             .await
             .unwrap();
-        router.save_export(&config).await.unwrap();
+        router.create_export(config.clone(), false, None, None).await.unwrap();
 
         // Verify persisted
-        let loaded = router.load_export("purge-vol").await.unwrap();
+        let loaded = router.read_definition("purge-vol", "purge-vol").await.unwrap();
         assert!(loaded.is_some(), "Should be persisted");
 
         // Remove with purge
         router.purge_export("purge-vol", 0, 0).await.unwrap();
 
         // Verify deleted from S3
-        let loaded = router.load_export("purge-vol").await.unwrap();
+        let loaded = router.read_definition("purge-vol", "purge-vol").await.unwrap();
         assert!(loaded.is_none(), "Should be deleted from S3");
     }
 
@@ -7703,14 +7433,14 @@ mod tests {
             .create_export(config.clone(), false, None, None)
             .await
             .unwrap();
-        router.save_export(&config).await.unwrap();
+        router.create_export(config.clone(), false, None, None).await.unwrap();
         let handler = router.get_handler("gone-purge").await.unwrap();
         handler.write(0, &[0xBB; 4096], false).await.unwrap();
         router.drain_export("gone-purge").await.unwrap();
 
         // Verify manifest + export definition exist
         assert!(router.head_manifest("gone-purge", "gone-purge").await.unwrap());
-        assert!(router.load_export("gone-purge").await.unwrap().is_some());
+        assert!(router.read_definition("gone-purge", "gone-purge").await.unwrap().is_some());
 
         // Remove WITHOUT purge (simulates shutdown drain)
         drop(handler);
@@ -7718,7 +7448,7 @@ mod tests {
 
         // Export is gone from memory, but S3 artifacts remain
         assert!(router.head_manifest("gone-purge", "gone-purge").await.unwrap());
-        assert!(router.load_export("gone-purge").await.unwrap().is_some());
+        assert!(router.read_definition("gone-purge", "gone-purge").await.unwrap().is_some());
 
         // Now purge the already-gone export
         router.purge_export("gone-purge", 0, 0).await.unwrap();
@@ -7732,7 +7462,7 @@ mod tests {
             "manifest should be deleted after purge-when-gone"
         );
         assert!(
-            router.load_export("gone-purge").await.unwrap().is_none(),
+            router.read_definition("gone-purge", "gone-purge").await.unwrap().is_none(),
             "export definition should be deleted after purge-when-gone"
         );
     }
@@ -8110,7 +7840,7 @@ mod tests {
         let first = node_a.snapshot_export_owned("source", None, Some("cap-a")).await.unwrap();
         assert!(!first.snapshot_persisted, "the index entry was not saved, so the snapshot is not reported persisted");
         assert!(
-            matches!(node_b.resolve_source(&FromRef::Snapshot(first.snapshot_id.clone())).await, Err(RouterError::SourceNotFound(_))),
+            matches!(node_b.resolve_source(&FromRef::Snapshot(first.snapshot_id.clone()), None).await, Err(RouterError::SourceNotFound(_))),
             "the second node cannot resolve a snapshot with no index entry"
         );
 
@@ -8121,7 +7851,7 @@ mod tests {
         assert_eq!(retry.snapshot_id, first.snapshot_id);
         assert!(retry.snapshot_persisted, "the retry saved the index entry and is reported persisted");
 
-        let src = node_b.resolve_source(&FromRef::Snapshot(retry.snapshot_id.clone())).await.unwrap();
+        let src = node_b.resolve_source(&FromRef::Snapshot(retry.snapshot_id.clone()), None).await.unwrap();
         assert_eq!(src.snapshot_sequence, Some(first.sequence), "the second node resolves the snapshot from the store alone");
     }
 
@@ -8148,13 +7878,13 @@ mod tests {
         assert!(failed.is_err(), "an index write that failed must fail the promote, got {failed:?}");
         assert!(node_a.head_manifest("source", "bases/img").await.unwrap(), "the base's bytes are durable");
         assert!(
-            matches!(node_b.resolve_source(&FromRef::Image("img".into())).await, Err(RouterError::SourceNotFound(_))),
+            matches!(node_b.resolve_source(&FromRef::Image("img".into()), None).await, Err(RouterError::SourceNotFound(_))),
             "the second node cannot resolve an image with no index entry"
         );
 
         store.fail_images.store(false, Ordering::SeqCst);
         assert!(!node_a.promote_snapshot_to_base("source", snap.sequence, "img", Some("req-1")).await.unwrap(), "the retry (same request id) finds its own base and indexes it");
-        node_b.resolve_source(&FromRef::Image("img".into())).await.unwrap();
+        node_b.resolve_source(&FromRef::Image("img".into()), None).await.unwrap();
     }
 
     /// P.snapshot.a-sandbox-created-from-a-filesystem-snapshot-has-the-files-the-snapshot-captured-after-the-source-is-gone: the clone, taken on the
@@ -8176,7 +7906,7 @@ mod tests {
         // A write after the cut is not in the snapshot.
         node_a.get_handler("source").await.unwrap().write(0, &[0xCD; 4096], false).await.unwrap();
 
-        let src = node_b.resolve_source(&FromRef::Snapshot(snap.snapshot_id.clone())).await.unwrap();
+        let src = node_b.resolve_source(&FromRef::Snapshot(snap.snapshot_id.clone()), None).await.unwrap();
         let clone_config = ExportConfig { s3_prefix: src.pool.clone(), ..test_export_config("clone") };
         node_b
             .create_export(clone_config, false, src.manifest_name.as_deref(), src.snapshot_sequence)
@@ -8361,28 +8091,10 @@ mod tests {
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
         router.create_export(test_export_config("vol2"), false, None, None).await.unwrap();
-        router.save_export(&test_export_config("vol2")).await.unwrap();
+        router.create_export(test_export_config("vol2").clone(), false, None, None).await.unwrap();
         let err = router.tag_export("vol1", "vol2").await.unwrap_err();
         assert!(matches!(err, RouterError::ExportExists(_)), "{err}");
         router.tag_export("vol1", "release-1").await.unwrap();
-    }
-
-    /// A save of an export definition never repoints an existing definition's pool, and replaces only the version it read.
-    #[tokio::test]
-    async fn test_save_export_never_repoints_a_definition() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-        let mut a = test_export_config("vol1");
-        a.s3_prefix = Some("pool-a".to_string());
-        router.save_export(&a).await.unwrap();
-        router.save_export(&a).await.unwrap();
-        let mut b = a.clone();
-        b.s3_prefix = Some("pool-b".to_string());
-        assert!(router.save_export(&b).await.is_err(), "another pool is a repoint");
-        assert_eq!(router.load_export("vol1").await.unwrap().unwrap().s3_prefix(), "pool-a");
-        let mut resized = a.clone();
-        resized.size_gb = a.size_gb + 1.0;
-        router.save_export(&resized).await.unwrap();
     }
 
     /// Only the copies a collector's re-LIST of the manifests cannot find move the pool's copy epoch (`gc_hop`, Theorem H): a cut (it lands
@@ -9502,37 +9214,6 @@ mod tests {
         assert!(validate_export_name("name\0null").is_err());
     }
 
-    #[test]
-    fn test_extract_export_name() {
-        // Valid paths
-        assert_eq!(
-            super::extract_export_name("test/exports/vol1/export.json", "test"),
-            Some("vol1".to_string())
-        );
-        assert_eq!(
-            super::extract_export_name("my-data/exports/my-export/export.json", "my-data"),
-            Some("my-export".to_string())
-        );
-
-        // Invalid paths
-        assert_eq!(
-            super::extract_export_name("test/exports/vol1/lease.json", "test"),
-            None
-        );
-        assert_eq!(
-            super::extract_export_name("test/exports/vol1/batches/000000000000", "test"),
-            None
-        );
-        assert_eq!(
-            super::extract_export_name("other/exports/vol1/export.json", "test"),
-            None
-        );
-        assert_eq!(
-            super::extract_export_name("test/exports//export.json", "test"),
-            None
-        );
-    }
-
     // =========================================================================
     // Per-export flush config tests
     // =========================================================================
@@ -9698,8 +9379,7 @@ mod tests {
     }
 
     /// The per-export cooldown knob must survive the persistence boundary:
-    /// save_export serializes ExportConfig to export.json in S3, discover_exports
-    /// reads it back on (re)start. A daemon restart must not silently lose it.
+    /// The create writes the ExportConfig into the head (`head.def`), the boot reads it back from there. A daemon restart must not silently lose it.
     #[tokio::test]
     async fn test_compaction_cooldown_persists_across_discover() {
         let router = ExportRouter::new_for_test().await;
@@ -9716,19 +9396,14 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        router.save_export(&config).await.unwrap();
+        router.create_export(config.clone(), false, None, None).await.unwrap();
 
-        // discover_exports reads from S3 (export.json), independent of in-memory
-        // state — i.e. what a fresh daemon would load on restart.
-        let discovered = router.discover_exports().await.unwrap();
-        let found = discovered
-            .iter()
-            .find(|c| c.name == "cooldown-export")
-            .expect("export should be discovered");
+        // The definition is the head's, independent of in-memory state: what a fresh daemon reads on restart.
+        let found = router.read_definition("cooldown-export", "cooldown-export").await.unwrap().expect("the head holds the definition");
         assert_eq!(
             found.compaction_cooldown,
             Some(8),
-            "cooldown must persist across save/discover"
+            "cooldown must persist in the head's definition"
         );
         assert_eq!(found.compaction_cooldown(), 8);
     }
@@ -9822,126 +9497,6 @@ mod tests {
     // =========================================================================
     // Stale export.json discovery tests
     // =========================================================================
-
-    /// export.json exists in S3 but no manifest was ever uploaded (no flush/drain).
-    /// The export should create successfully with an empty manifest and reads
-    /// return zeros.
-    #[tokio::test]
-    async fn test_discover_exports_missing_manifest() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        // Save export config to S3 without creating the export locally
-        // (simulates: export.json persisted, but node was replaced before first flush)
-        let config = test_export_config("stale-vol");
-        router.save_export(&config).await.unwrap();
-
-        // Discover should find it
-        let discovered = router.discover_exports().await.unwrap();
-        assert_eq!(discovered.len(), 1);
-        assert_eq!(discovered[0].name, "stale-vol");
-
-        // Create from discovered config — normal path (no manifest_name)
-        // The manifest doesn't exist in S3 so it starts with an empty one
-        router
-            .create_export(discovered[0].clone(), false, None, None)
-            .await
-            .unwrap();
-
-        // Read block 0 — should return zeros (no data in manifest)
-        let handler = router.get_handler("stale-vol").await.unwrap();
-        let data = handler.read(0, 4096).await.unwrap();
-        assert!(
-            data.iter().all(|&b| b == 0),
-            "missing manifest should yield zero-filled reads"
-        );
-    }
-
-    /// export.json references an export whose manifest was deleted from S3
-    /// (e.g., manual cleanup). The export should create successfully and start
-    /// fresh rather than failing or blocking startup.
-    #[tokio::test]
-    async fn test_discover_exports_deleted_manifest() {
-        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let temp_dir = TempDir::new().unwrap();
-        let router = ExportRouter::new(RouterConfig {
-            object_store: Arc::clone(&s3),
-            db_path: "test".to_string(),
-            cache_dir: temp_dir.path().to_path_buf(),
-            block_size: 128 * 1024,
-            clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
-            pack_index_cache: None,
-            max_s3_uploads: 0,
-            max_s3_downloads: 0,
-            default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
-            ublk_nr_queues: 1,
-            ublk_max_devices: None,
-            nbd_dead_conn_timeout: 0,
-            max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
-            profile: None,
-        })
-        .await
-        .unwrap();
-
-        // Create export, write data, flush + sync manifest
-        let config = test_export_config("del-manifest");
-        router
-            .create_export(config.clone(), false, None, None)
-            .await
-            .unwrap();
-        let handler = router.get_handler("del-manifest").await.unwrap();
-        handler
-            .write(0, &vec![0xAA; 128 * 1024], false)
-            .await
-            .unwrap();
-        router.drain_export("del-manifest").await.unwrap();
-        router.save_export(&config).await.unwrap();
-
-        // Manually delete the manifest from S3
-        let manifest_path = Path::from(format!("test/exports/del-manifest/{}", crate::head::key_of("del-manifest")));
-        s3.delete(&manifest_path).await.unwrap();
-
-        // Simulate node replacement: create a new router with the same S3
-        let temp_dir2 = TempDir::new().unwrap();
-        let router2 = ExportRouter::new(RouterConfig {
-            object_store: Arc::clone(&s3),
-            db_path: "test".to_string(),
-            cache_dir: temp_dir2.path().to_path_buf(),
-            block_size: 128 * 1024,
-            clean_cache: Arc::new(SimpleBlockCache::new(256 * 1024 * 1024)),
-            pack_index_cache: None,
-            max_s3_uploads: 0,
-            max_s3_downloads: 0,
-            default_flush_threshold: crate::block::pack::DEFAULT_FLUSH_THRESHOLD,
-            ublk_nr_queues: 1,
-            ublk_max_devices: None,
-            nbd_dead_conn_timeout: 0,
-            max_exports: 10_000,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
-            profile: None,
-        })
-        .await
-        .unwrap();
-
-        // Discover finds the config
-        let discovered = router2.discover_exports().await.unwrap();
-        assert_eq!(discovered.len(), 1);
-
-        // Create export from discovered config — manifest is gone, should start fresh
-        router2
-            .create_export(discovered[0].clone(), false, None, None)
-            .await
-            .unwrap();
-
-        // Export is usable — reads return zeros (manifest was deleted)
-        let handler2 = router2.get_handler("del-manifest").await.unwrap();
-        let data = handler2.read(0, 4096).await.unwrap();
-        assert!(
-            data.iter().all(|&b| b == 0),
-            "deleted manifest should yield zero-filled reads"
-        );
-    }
 
     // =========================================================================
     // Partial block / async sub-block backfill tests
@@ -10088,19 +9643,6 @@ mod tests {
 
         // Flush child to S3
         router.drain_export("child").await.unwrap();
-        router.save_export(&ExportConfig {
-            name: "child".to_string(),
-            size_gb: 0.01,
-            s3_prefix: Some("parent".to_string()),
-            block_size: None,
-            flush_threshold: None,
-            flush_mode: None,
-            transport: None,
-            compaction_cooldown: None,
-            source: None,
-            kind: None,
-            ublk_queues: None,
-        }).await.unwrap();
         drop(child);
 
         // Cold reader from a fresh directory
@@ -10789,7 +10331,7 @@ mod tests {
         router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the landed PUT is the fork's own");
         assert!(store.child_in_store.load(Ordering::SeqCst));
         assert_eq!(router.fork_rollback_failures(), 0);
-        router.save_export(&fork_child_config()).await.unwrap();
+        router.create_export(fork_child_config().clone(), false, None, None).await.unwrap();
         router.purge_export("child", 0, 0).await.unwrap();
         assert_eq!(store.keys().await, before, "nothing of the fork is left after the purge");
     }
@@ -10827,7 +10369,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let router = create_test_router_on(&temp, Arc::new(object_store::memory::InMemory::new())).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
-        router.save_export(&test_export_config("vol1")).await.unwrap();
+        router.create_export(test_export_config("vol1").clone(), false, None, None).await.unwrap();
         router.book(crate::block::owed::Cleanup { name: "vol1".to_string(), purge: true, pool: "vol1".to_string(), generation: 0, lease_revision: 0, nonce: 0 }, glidefs_kernels::object_owner::Owed::Failed);
         assert_eq!(router.owed_cleanups(), 1);
 
@@ -10844,7 +10386,7 @@ mod tests {
         let store = Arc::new(object_store::memory::InMemory::new());
         let router = create_test_router_on(&temp, store.clone()).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
-        router.save_export(&test_export_config("vol1")).await.unwrap();
+        router.create_export(test_export_config("vol1").clone(), false, None, None).await.unwrap();
         router.detach_export("vol1").await.unwrap();
         let purge = crate::block::owed::Cleanup { name: "vol1".into(), purge: true, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 0 };
         let unwind = crate::block::owed::Cleanup { name: "vol1".into(), purge: false, pool: "vol1".into(), generation: 0, lease_revision: 0, nonce: 42 };
@@ -10887,7 +10429,7 @@ mod tests {
         store.fail_child_deletes.store(0, Ordering::SeqCst); // the outage ends
         router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry settles the owed child and creates afresh");
         assert_eq!(router.owed_fork_children(), 0);
-        router.save_export(&fork_child_config()).await.unwrap();
+        router.create_export(fork_child_config().clone(), false, None, None).await.unwrap();
         router.purge_export("child", 0, 0).await.unwrap();
         assert_eq!(store.keys().await, before, "nothing of the fork is left after the retry and the purge");
     }
@@ -11000,7 +10542,7 @@ mod tests {
         router.drain_export("orphan").await.unwrap();
         router.detach_export("orphan").await.unwrap();
         assert!(router.head_manifest("orphan", "orphan").await.unwrap());
-        assert!(router.load_export("orphan").await.unwrap().is_none(), "no definition names the pool");
+        assert!(router.read_definition("orphan", "orphan").await.unwrap().is_none(), "no definition names the pool");
 
         // A stale token is refused: the manifest is fenced at a newer one.
         let fenced = {

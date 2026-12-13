@@ -179,8 +179,6 @@ struct GcStats {
     prefixes_scanned: usize,
     manifests_scanned: usize,
     manifest_errors: usize,
-    /// Markers whose volume's definition the store did not answer for (a HEAD error that is not a 404): they block, the pass is blocked on them.
-    markers_unknown: usize,
     /// Markers held by a base or bless scratch cache with no manifest (not published yet, or its holder is gone and nothing released them: a
     /// crashed bless; `glidefs gc --abandon-bless`), and markers whose holder name is no known kind. Both block their pack.
     markers_held_unpublished: usize,
@@ -263,7 +261,6 @@ impl GcStats {
         self.creating_heads_failed += other.creating_heads_failed;
         self.total_wipe_refused += other.total_wipe_refused;
         self.manifest_errors += other.manifest_errors;
-        self.markers_unknown += other.markers_unknown;
         self.markers_held_unpublished += other.markers_held_unpublished;
         self.markers_unknown_holder += other.markers_unknown_holder;
         self.markers_unreadable += other.markers_unreadable;
@@ -404,7 +401,6 @@ pub async fn run_gc(
     println!("Stale creating heads:    {} reaped, {} failed", stats.creating_heads_reaped, stats.creating_heads_failed);
     println!("Total-wipe refusals:     {}", stats.total_wipe_refused);
     println!("Manifest parse errors:   {}", stats.manifest_errors);
-    println!("Markers blocked unknown: {}", stats.markers_unknown);
     println!("Markers held by an unpublished base or scratch: {}", stats.markers_held_unpublished);
     println!("Markers with an unknown holder name: {}", stats.markers_unknown_holder);
     println!("Markers unreadable:      {}", stats.markers_unreadable);
@@ -1398,7 +1394,7 @@ async fn reconcile_chunk_packs(
         };
         // A marker blocks unless its holder was superseded or its volume is gone; only unnamed packs with markers are looked into.
         let blocked = if marked_packs.contains(&(chunk_idx, pack_id)) && !listed.in_manifest && !listed.in_snapshot {
-            match markers_block(content_store, &db, chunk_idx, pack_id, &mut stats).await {
+            match markers_block(content_store, chunk_idx, pack_id, &mut stats).await {
                 Ok((blocking, _)) => blocking,
                 Err(e) => {
                     stats.markers_unreadable += 1;
@@ -1484,7 +1480,7 @@ async fn reconcile_chunk_packs(
                     false
                 }
             };
-            let blocking = match markers_block(content_store, db, chunk_idx, pack_id, &mut stats).await {
+            let blocking = match markers_block(content_store, chunk_idx, pack_id, &mut stats).await {
                 Ok((blocking, reclaim)) => {
                     for key in content_store.delete_reclaimable_markers(&reclaim).await {
                         stats.markers_undeleted += 1;
@@ -1905,7 +1901,6 @@ fn classify_chunk_key(rel: &str) -> Option<ChunkKey> {
 /// the volume, or the volume is gone): `gc_liveness::marker_reclaimable` decides each.
 async fn markers_block(
     content_store: &ContentStore,
-    db: &str,
     chunk_idx: u32,
     pack_id: PackId,
     stats: &mut GcStats,
@@ -1948,23 +1943,15 @@ async fn markers_block(
                 // What kind of holder this is is the kernel's call (`holder_of`): only a volume has a definition to read (any other kind is
                 // passed `Def::Found`, which the kernel ignores for it); a base and a bless scratch cache with no manifest have not
                 // published yet; an unknown shape blocks.
-                let definition = if unparsed || holder != Holder::Volume {
-                    Def::Found
-                } else {
-                    let def = ObjectPath::from(format!("{}/exports/{}/export.json", db, volume));
-                    definition_of(content_store.object_store().head(&def).await)
-                };
+                // A volume's definition is its head (T4.1), which the read above answered: found, or a 404 (the volume is gone). A head the store
+                // could not answer for returned `Err` above (the pack stays, `markers_unreadable`), so the definition is never `Unknown` here.
+                let definition = if unparsed || holder != Holder::Volume || stamp.is_some() { Def::Found } else { Def::Absent };
                 if holder == Holder::Unknown {
                     stats.markers_unknown_holder += 1;
                     warn!(volume, chunk_idx, pack_id, "marker kept: the holder's name is none of a volume, a base or a bless scratch cache");
                 }
                 if stamp.is_none() && matches!(holder, Holder::Base | Holder::Scratch) {
                     stats.markers_held_unpublished += 1;
-                }
-                // Only a manifest-less volume's marker reads the definition; count the ones it could not.
-                if stamp.is_none() && holder == Holder::Volume && definition == Def::Unknown {
-                    stats.markers_unknown += 1;
-                    warn!(volume, chunk_idx, pack_id, "marker kept: the volume's definition could not be read (not a 404)");
                 }
                 !unparsed && gc_liveness::marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())
             }
@@ -1977,15 +1964,6 @@ async fn markers_block(
         }
     }
     Ok((blocking, reclaim))
-}
-
-/// What a HEAD of a volume's definition says: only a 404 is "absent"; any other error is "unknown" and never reclaims a marker.
-fn definition_of(head: std::result::Result<object_store::ObjectMeta, object_store::Error>) -> Def {
-    match head {
-        Ok(_) => Def::Found,
-        Err(object_store::Error::NotFound { .. }) => Def::Absent,
-        Err(_) => Def::Unknown,
-    }
 }
 
 /// `{hex of the volume name}@{generation:x}.{lease:x}`.
@@ -2394,9 +2372,6 @@ impl GcTestReport {
         self.stats.markers_unknown_holder
     }
 
-    pub fn markers_unknown(&self) -> usize {
-        self.stats.markers_unknown
-    }
 
     pub fn dead_found(&self) -> usize {
         self.stats.dead_found
@@ -3864,25 +3839,17 @@ mod tests {
         // Gone: no head, no definition.
         let p2: PackId = 0x3232323232323232;
         cs.stream_chunk_pack(0, p2, one_block_pack(4), 4096, &owner("vmgone", 1)).await.unwrap();
-        // First manifest in flight: the definition exists, the manifest does not.
-        let p3: PackId = 0x3333333333333333;
-        cs.stream_chunk_pack(0, p3, one_block_pack(5), 4096, &owner("vmnew", 1)).await.unwrap();
-        s3.put(&ObjectPath::from("test/exports/vmnew/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert_eq!(report.packs_deleted(), 2, "the superseded holder's pack and the gone volume's pack go");
         let left = list_all_packs(&cs).await.unwrap();
-        assert!(!left.contains(&(0, p1)) && !left.contains(&(0, p2)) && left.contains(&(0, p3)));
+        assert!(!left.contains(&(0, p1)) && !left.contains(&(0, p2)));
         assert!(cs.list_markers(0, p1).await.unwrap().is_empty() && cs.list_markers(0, p2).await.unwrap().is_empty());
     }
 
-    /// The tri-state on the real kernel and the production mapping: only a 404 is "absent"; a definition HEAD that errored is unknown and
-    /// never reclaims a marker; red under `mut_unknown_reads_absent`.
+    /// The tri-state on the real kernel: only an answered absence is "gone"; a definition the store did not answer for is unknown and never
+    /// reclaims a marker; red under `mut_unknown_reads_absent`.
     #[test]
-    fn test_an_unanswered_definition_head_is_not_absent() {
-        let generic = || object_store::Error::Generic { store: "t", source: Box::new(std::io::Error::other("503")) };
-        let notfound = || object_store::Error::NotFound { path: "p".into(), source: Box::new(std::io::Error::other("404")) };
-        assert_eq!(definition_of(Err(generic())), Def::Unknown);
-        assert_eq!(definition_of(Err(notfound())), Def::Absent);
+    fn test_an_unanswered_definition_is_not_absent() {
         for token in [(0, 0), (1, 1), (u64::MAX, u64::MAX)] {
             assert!(!gc_liveness::marker_reclaimable(None, Holder::Volume, Def::Unknown, token), "unknown is never gone");
             assert!(!gc_liveness::marker_reclaimable(None, Holder::Volume, Def::Found, token));
@@ -3890,22 +3857,22 @@ mod tests {
         }
     }
 
-    /// A volume whose manifest is not published yet but whose definition exists: a 503 on the definition HEAD keeps its pack and marker,
-    /// and the pass counts the marker as blocked; with the store answering, the pack stays too (the definition is found); red under
-    /// `mut_unknown_reads_absent`.
+    /// A volume's definition is its head (T4.1): a head the store would not answer for (a 503) keeps the pack and its marker and the pass
+    /// counts the marker as unreadable, never as "the volume is gone"; with the head answering, the pack stays too (the volume holds a head at
+    /// a token not newer than the marker's).
     #[tokio::test]
-    async fn test_a_failing_definition_head_keeps_the_pack_of_a_volume_with_no_manifest() {
+    async fn test_a_failing_head_read_keeps_the_pack_of_a_volume() {
         let faulty = Arc::new(FaultyGetStore::new());
         let s3: Arc<dyn object_store::ObjectStore> = faulty.clone();
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
         let mut state = new_gc_state_for_test();
         let pack: PackId = 0x3636363636363636;
         cs.stream_chunk_pack(0, pack, one_block_pack(6), 4096, &owner("vmnew", 1)).await.unwrap();
-        s3.put(&ObjectPath::from("test/exports/vmnew/export.json"), object_store::PutPayload::from_static(b"{}")).await.unwrap();
-        faulty.fail_on_get("test/exports/vmnew/export.json");
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        cs.heads().unwrap().create("vmnew", crate::block::fence::compose_token(1, 1), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        faulty.fail_on_get(&format!("test/exports/vm1/{}", crate::head::key_of("vmnew")));
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
-        assert_eq!(report.packs_deleted(), 0, "a 503 on the definition HEAD is not 'the volume is gone'");
-        assert_eq!(report.markers_unknown(), 1, "the pass reports the marker it could not judge");
+        assert_eq!(report.packs_deleted(), 0, "a 503 on the head is not 'the volume is gone'");
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays");
     }
@@ -3928,7 +3895,7 @@ mod tests {
         assert_eq!(cs.list_markers(0, pack).await.unwrap().len(), 1, "the marker stays: an unparsable manifest is not 'no manifest'");
         // The marker's own verdict (the incomplete scan above holds the pack before it is asked): blocking, nothing to reclaim.
         let mut stats = GcStats::default();
-        let (blocking, reclaim) = markers_block(&cs, "test", 0, pack, &mut stats).await.unwrap();
+        let (blocking, reclaim) = markers_block(&cs, 0, pack, &mut stats).await.unwrap();
         assert!(blocking && reclaim.is_empty(), "an unparsable holder manifest blocks and its marker is not reclaimed");
     }
 
