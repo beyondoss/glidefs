@@ -5430,7 +5430,7 @@ mod tests {
         store.reset();
         let resp = request(&router, Method::PUT, "/api/exports/stale2", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        assert_eq!(store.count("HEAD", "/s/"), 1, "{}", store.table());
+        assert_eq!(store.count("HEAD", "/s/"), 2, "{}", store.table());
         assert_eq!(store.count("DELETE", "/h/"), 0, "{}", store.table());
         assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
     }
@@ -5466,6 +5466,10 @@ mod tests {
     /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
     ///
+    /// P7d adds two ops: "tag: a cut and a pointer" (CT 3.5: a tag is a cut, 1 PUT more for the image-index pointer, never a manifest copy) and "snapshot delete: tomb"
+    /// (CT 4.6: PUT the tomb, DELETE the index entry, LIST the owner markers; no object DELETE, the collector removes the object). "cut, nothing dirty" is GET 2 (was 1):
+    /// the `cut_recheck` re-reads the head (T2.2).
+    ///
     /// Re-pinned after #308/#314 (the base went red at 337d7c5c): "cut, nothing dirty" is PUT 4 because #314's W-cut (`commit_cut`, CE-11) commits
     /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is `copy.epoch`, the snapshot
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
@@ -5474,6 +5478,8 @@ mod tests {
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
+        ("tag: a cut and a pointer", (4, 1, 5, 0, 0, 0)),
+        ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (0, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
@@ -5485,6 +5491,8 @@ mod tests {
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
+        ("tag: a cut and a pointer", (4, 1, 5, 0, 0, 0)),
+        ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (0, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
@@ -5512,6 +5520,12 @@ mod tests {
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/snapshot"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "cut {vol}:\n{}", store.table());
         op(&mut out, "cut, nothing dirty", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/tag"), Some(&format!(r#"{{"tag": "{vol}-pin"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "tag a cut {vol}:\n{}", store.table());
+        op(&mut out, "tag: a cut and a pointer", store);
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}/snapshots/1"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "snapshot delete {vol}:\n{}", store.table());
+        op(&mut out, "snapshot delete: tomb", store);
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/drain"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "drain {vol}:\n{}", store.table());
         op(&mut out, "detach clean: drain", store);
