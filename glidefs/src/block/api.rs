@@ -93,6 +93,14 @@ pub struct CreateVolumeRequest {
     pub ublk_queues: Option<u16>,
 }
 
+/// What a `PUT /api/exports/{name}` is for (`?intent=`, T4.12): a create may make the volume (or adopt the head its own earlier attempt made);
+/// an attach never does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Intent {
+    Create,
+    Attach,
+}
+
 /// Optional request body for POST /api/exports/{name}/snapshot.
 #[derive(Debug, Deserialize)]
 pub struct SnapshotRequest {
@@ -121,9 +129,13 @@ pub struct ExportInfoResponse {
     pub transport: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
-    /// S3 prefix for pack/manifest storage (None = export name).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub s3_prefix: Option<String>,
+    /// The pool holding the volume's head, packs and manifests: half of the caller's record (T4.12). From the head the export holds.
+    pub pool: String,
+    /// The incarnation of the volume's head, 32 lowercase hex digits (T4.13): the other half of the caller's record.
+    pub inc: String,
+    /// What the definition records the export to be (`"data_volume"`); absent when it records none.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub kind: Option<ExportKind>,
     /// Unflushed bytes waiting to be synced to S3.
     pub dirty_bytes: u64,
     /// Bytes actually stored: non-zero blocks x block_size. Exact or omitted
@@ -163,7 +175,9 @@ impl From<ExportInfo> for ExportInfoResponse {
             readonly: e.readonly,
             transport: e.transport,
             device: e.device.map(|p| p.to_string_lossy().into_owned()),
-            s3_prefix: e.s3_prefix,
+            pool: e.pool,
+            inc: inc_hex(e.inc),
+            kind: e.kind,
             dirty_bytes: e.dirty_bytes,
             stored_bytes: e.stored_bytes,
             fs_used_bytes: e.fs_used_bytes,
@@ -177,40 +191,6 @@ impl From<ExportInfo> for ExportInfoResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListExportsResponse {
     pub exports: Vec<ExportInfoResponse>,
-}
-
-/// Response for `GET /api/resolve/{name}`: where a volume's data physically
-/// lives, resolved from the durable name-keyed index (`export.json`). Lets any
-/// node locate a volume given only its stable name — no `s3_prefix` required.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ResolveResponse {
-    pub name: String,
-    /// Effective S3 prefix (pool) holding this volume's packs + manifests.
-    pub s3_prefix: String,
-    /// Manifest name within the pool (equals the volume name).
-    pub manifest_name: String,
-    pub size_gb: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub block_size: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transport: Option<String>,
-    /// The kind the definition records ([`ExportConfig::kind`]); absent when it records none.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub kind: Option<ExportKind>,
-}
-
-impl ResolveResponse {
-    fn from_config(name: &str, cfg: &ExportConfig) -> Self {
-        ResolveResponse {
-            name: name.to_string(),
-            s3_prefix: cfg.s3_prefix().to_string(),
-            manifest_name: name.to_string(),
-            size_gb: cfg.size_gb,
-            block_size: cfg.block_size,
-            transport: cfg.transport.clone(),
-            kind: cfg.kind,
-        }
-    }
 }
 
 /// Request to bless an OCI image (POST /api/bless/{s3_prefix}/{name}).
@@ -357,6 +337,107 @@ fn error_response(status: StatusCode, message: &str) -> Response<BoxBody> {
     json_response(status, &ApiResponse::error(message))
 }
 
+/// The 32 lowercase hex digits an `inc` travels as (T4.13): fixed width, no bigint needed by a Go or JS client.
+pub fn inc_hex(inc: u128) -> String {
+    format!("{inc:032x}")
+}
+
+/// An `inc` as [`inc_hex`] writes it; any other width or digit set is `None`.
+fn parse_inc(s: &str) -> Option<u128> {
+    (s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| u128::from_str_radix(s, 16).ok()).flatten()
+}
+
+/// The caller's record and intent, from the query string of every name-addressed route (T4.12): `?intent=&pool=&inc=`.
+#[derive(Default)]
+struct RecordQuery {
+    intent: Option<String>,
+    pool: Option<String>,
+    inc: Option<String>,
+    expect_ver: Option<String>,
+    expect_inc: Option<String>,
+    holder: Option<String>,
+    class: Option<String>,
+}
+
+fn record_query(uri: &hyper::Uri) -> RecordQuery {
+    let mut q = RecordQuery::default();
+    if let Some(query) = uri.query() {
+        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+            match k.as_ref() {
+                "intent" => q.intent = Some(v.into_owned()),
+                "pool" => q.pool = Some(v.into_owned()),
+                "inc" => q.inc = Some(v.into_owned()),
+                "expect_ver" => q.expect_ver = Some(v.into_owned()),
+                "expect_inc" => q.expect_inc = Some(v.into_owned()),
+                "holder" => q.holder = Some(v.into_owned()),
+                "class" => q.class = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+    }
+    q
+}
+
+/// A pool is a path under the db: non-empty, no empty or dot segment, no backslash.
+fn valid_pool(pool: &str) -> bool {
+    !pool.is_empty() && pool.len() <= 512 && !pool.contains('\\') && pool.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+impl RecordQuery {
+    /// `pool` as the request gave it: absent is `missing_pool`, malformed is `invalid_pool` (never guessed).
+    fn pool(&self) -> Result<String, Response<BoxBody>> {
+        match &self.pool {
+            None => Err(error_response(StatusCode::BAD_REQUEST, "missing_pool: every name-addressed call carries the pool of the volume's record")),
+            Some(p) if !valid_pool(p) => Err(error_response(StatusCode::BAD_REQUEST, "invalid_pool: not a pool name")),
+            Some(p) => Ok(p.clone()),
+        }
+    }
+
+    /// `inc` as the request gave it: absent is `missing_inc`, not 32 lowercase hex digits is `invalid_inc`.
+    fn inc(&self) -> Result<u128, Response<BoxBody>> {
+        match &self.inc {
+            None => Err(error_response(StatusCode::BAD_REQUEST, "missing_inc: every name-addressed call carries the incarnation of the volume's record")),
+            Some(i) => parse_inc(i).ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid_inc: an incarnation is 32 lowercase hex digits")),
+        }
+    }
+
+    /// Who the PUT is (`?holder=<node_id>:<incarnation>&class=`, T4.14 r17): both required on every PUT.
+    fn holder(&self) -> Result<crate::head::Holder, Response<BoxBody>> {
+        use crate::head::HeadClass;
+        let h = self.holder.as_deref().ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "missing_holder: a PUT names its node and incarnation (holder=<node_id>:<incarnation>)"))?;
+        let (node, inc) = h
+            .split_once(':')
+            .and_then(|(n, i)| Some((n.parse::<u64>().ok()?, i.parse::<u64>().ok()?)))
+            .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid_holder: holder is <node_id>:<incarnation>, both decimal u64"))?;
+        let class = match self.class.as_deref() {
+            None => return Err(error_response(StatusCode::BAD_REQUEST, "missing_class: a PUT names the class of the volume")),
+            Some("instance") => HeadClass::Instance,
+            Some("data_volume") => HeadClass::DataVolume,
+            Some("node_scoped") => HeadClass::NodeScoped,
+            Some(_) => return Err(error_response(StatusCode::BAD_REQUEST, "invalid_class: class is instance, data_volume or node_scoped")),
+        };
+        Ok(crate::head::Holder::new(node, inc, class))
+    }
+
+    /// The full record, pool first.
+    fn record(&self) -> Result<(String, u128), Response<BoxBody>> {
+        let pool = self.pool()?;
+        Ok((pool, self.inc()?))
+    }
+}
+
+/// The answer for a record the router refused (`ExportRouter::admit_record`).
+fn record_error(name: &str, e: RouterError) -> Response<BoxBody> {
+    match e {
+        RouterError::StaleRecord(_) => error_response(StatusCode::CONFLICT, &format!("stale_record: the record of '{name}' is not its current incarnation; re-read it")),
+        RouterError::ExpectMismatch(_) => error_response(StatusCode::CONFLICT, &format!("expect_mismatch: the head of '{name}' is not what the purge expected")),
+        RouterError::PurgeRunning(_) => error_response(StatusCode::GONE, &format!("lineage_lost: a purge of '{name}' is running")),
+        RouterError::ExportNotFound(_) => error_response(StatusCode::NOT_FOUND, &format!("Export '{name}' not found")),
+        RouterError::InvalidExportName(_) => error_response(StatusCode::BAD_REQUEST, &format!("Invalid export name '{name}'")),
+        e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// Check if an export name is valid: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// starting with an alphanumeric character.
 /// Proxy to the local handoff control socket. Used by the HTTP API
@@ -432,6 +513,10 @@ async fn create_or_attach_volume(
     name: &str,
     req: &CreateVolumeRequest,
     from: &FromRef,
+    intent: Intent,
+    req_pool: Option<String>,
+    req_inc: Option<u128>,
+    who: crate::head::Holder,
 ) -> Response<BoxBody> {
     if let Some(q) = req.ublk_queues
         && !glidefs_kernels::ublk_admit_kernel::queues_request_ok(q)
@@ -457,10 +542,13 @@ async fn create_or_attach_volume(
     let my_gen = req.generation.unwrap_or(0);
     let my_lease = req.lease_revision.unwrap_or(0);
 
-    // Already attached on this node → resize-or-noop (idempotent create).
+    // Already attached on this node → resize-or-noop (idempotent create). The record the caller names, if it names one, is the export's.
     let looked_up = router.get_export_info(name).await;
     router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
     if let Some(export) = looked_up {
+        if req_pool.as_deref().is_some_and(|p| p != export.pool) || req_inc.is_some_and(|i| i != export.inc) {
+            return record_error(name, RouterError::StaleRecord(name.to_string()));
+        }
         // A create of this name is between its recheck and the acknowledgement of its head's `Live` PUT: its export is in the map but must not be
         // handed to a retry (a device, a 200) until the create answers. The map is read FIRST and the hold second: the create inserts the hold
         // before the export becomes visible and drops it after the `Live` ack, so an export seen here with no hold has an acknowledged head.
@@ -470,7 +558,7 @@ async fn create_or_attach_volume(
         // Re-PUT of an already-attached export: re-run the fence. A strictly
         // higher composite token (the same instance re-placed cross-node OR
         // re-forked same-node) seizes and is honored; a stale token is rejected.
-        match router.enforce_attach_fence(name, my_gen, my_lease).await {
+        match router.enforce_attach_fence(name, my_gen, my_lease, Some(who)).await {
             Ok(crate::block::fence::Fence::Grant) => {}
             Ok(crate::block::fence::Fence::Reject) => {
                 return error_response(
@@ -558,6 +646,39 @@ async fn create_or_attach_volume(
         }
     };
 
+    // An attach never creates (T4.5): its pool is the caller's (or its source's), the head there must exist and be the caller's incarnation,
+    // and the definition must agree with the pool. Absent is `lineage_lost`; a stale record is 409.
+    if intent == Intent::Attach {
+        let pool = match req_pool.clone().or_else(|| source.as_ref().ok().and_then(|s| s.pool.clone())) {
+            Some(p) => p,
+            None => return error_response(StatusCode::BAD_REQUEST, "missing_pool: an attach names the pool of the volume's record"),
+        };
+        match router.admit_record(name, &pool, req_inc).await {
+            Ok(()) => {}
+            Err(RouterError::ExportNotFound(_)) => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: no head of '{name}' in pool '{pool}'")),
+            Err(e) => return record_error(name, e),
+        }
+        match &resolved {
+            Some(def) if def.s3_prefix() == pool => {}
+            Some(_) => return record_error(name, RouterError::StaleRecord(name.to_string())),
+            None => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: no definition of '{name}'")),
+        }
+    }
+    // A create's pool is its source's; naming another is refused, never silently overridden (T4.2).
+    if intent == Intent::Create
+        && let (Some(want), Ok(src)) = (&req_pool, &source)
+        && let Some(have) = &src.pool
+        && want != have
+    {
+        return error_response(StatusCode::BAD_REQUEST, &format!("pool_mismatch: the source of '{name}' lives in pool '{have}', not '{want}'"));
+    }
+    if intent == Intent::Create
+        && let (Some(want), Some(def)) = (&req_pool, &resolved)
+        && def.s3_prefix() != want
+    {
+        return error_response(StatusCode::CONFLICT, &format!("name_exists: '{name}' exists in pool '{}', not '{want}'", def.s3_prefix()));
+    }
+
     // The definition was read as absent: a new volume's definition is written create-only, with no second read of the key.
     let defined = resolved.is_some();
     let (config, fork_manifest, fork_seq) = if let Some(existing) = resolved {
@@ -604,7 +725,7 @@ async fn create_or_attach_volume(
         let config = ExportConfig {
             name: name.to_string(),
             size_gb: req.size_gb,
-            s3_prefix: src.pool,
+            s3_prefix: src.pool.or(req_pool),
             block_size: req.block_size,
             flush_threshold: req.flush_threshold,
             flush_mode: req.flush_mode.clone(),
@@ -630,7 +751,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref())
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref(), Some(who))
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -655,7 +776,7 @@ async fn create_or_attach_volume(
             // data packs, so there is nothing to orphan — this is what prevents
             // the at-sync orphaned-packs data loss. (0,0) is Grant only
             // against an unfenced volume.
-            match router.enforce_attach_fence(name, my_gen, my_lease).await {
+            match router.enforce_attach_fence(name, my_gen, my_lease, Some(who)).await {
                 Ok(crate::block::fence::Fence::Grant) => {}
                 Ok(crate::block::fence::Fence::Reject) => {
                     attach.finish();
@@ -821,7 +942,7 @@ async fn create_or_attach_volume(
 /// prefix, a snapshot sequence or an owner is not a volume name.
 fn volume_name_of<'a>(parts: &[&'a str]) -> Option<&'a str> {
     match parts {
-        ["api", "exports", name, ..] | ["api", "resolve", name] | ["api", "images", name] => Some(name),
+        ["api", "exports", name, ..] | ["api", "images", name] => Some(name),
         ["api", "manifests", _, "bases", name] | ["api", "manifests", _, name] => Some(name),
         ["api", "bless" | "profile", _, name] => Some(name),
         _ => None,
@@ -971,8 +1092,8 @@ where
     let path_parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
 
     // Every request that names a held name, other than the create's own PUT (which orders its own check after the map read), is refused while
-    // that name's create waits on its head's `Live` PUT: a DELETE (purge), drain, snapshot, tag, promote, a bless or profile, a manifest HEAD or a
-    // resolve must not read or act on a head still `Creating`. Only the segment that carries a volume name is read (`volume_name_of`): a pool
+    // that name's create waits on its head's `Live` PUT: a DELETE (purge), drain, snapshot, tag, promote, a bless or profile or a manifest HEAD
+    // must not read or act on a head still `Creating`. Only the segment that carries a volume name is read (`volume_name_of`): a pool
     // prefix, a snapshot sequence or an owner that equals a held name is not that volume. instd's cleanup DELETE of a held name gets this 503
     // only while the create is in flight; the hold is released when the create ends (acknowledged or unwound).
     let is_create_put = method == Method::PUT && matches!(path_parts.as_slice(), ["api", "exports", _]);
@@ -981,6 +1102,28 @@ where
         && router.is_going_live(held)
     {
         return Ok(going_live_response(held));
+    }
+
+    // Every name-addressed route takes the caller's `{pool, inc}` (T4.12) and refuses a stale one (T4.13): one gate, before any handler. The
+    // PUT is the exception: its intent decides what the record must be (`create_or_attach_volume`). A purge also runs for a head that is
+    // absent (an earlier purge finished) or `Purging` (it resumes): only a stale record is refused there.
+    let mut record: Option<(String, u128)> = None;
+    if let ["api", "exports", name, rest @ ..] = path_parts.as_slice()
+        && !(method == Method::PUT && rest.is_empty())
+        && !cfg!(feature = "mut_gate_skips_pool")
+    {
+        let (pool, inc) = match record_query(&uri).record() {
+            Ok(r) => r,
+            Err(resp) => return Ok(resp),
+        };
+        // A purge on the caller's read (`expect_ver`) takes ONE GET of the head, its own: the gate reads none for a name not attached here.
+        let conditional = method == Method::DELETE && rest.is_empty() && record_query(&uri).expect_ver.is_some() && !router.is_attached(name);
+        match if conditional { Ok(()) } else { router.admit_record(name, &pool, Some(inc)).await } {
+            Ok(()) => {}
+            Err(RouterError::ExportNotFound(_) | RouterError::PurgeRunning(_)) if method == Method::DELETE && rest.is_empty() => {}
+            Err(e) => return Ok(record_error(name, e)),
+        }
+        record = Some((pool, inc));
     }
 
     let response = match (method.clone(), path_parts.as_slice()) {
@@ -1010,6 +1153,33 @@ where
                     ),
                 ));
             }
+
+            // The intent and the caller's record (T4.12): a create names no incarnation yet; an attach names the volume's own.
+            let rq = record_query(&uri);
+            let intent = match rq.intent.as_deref() {
+                Some("create") => Intent::Create,
+                Some("attach") => Intent::Attach,
+                Some(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_intent: intent is 'create' or 'attach'")),
+                None => return Ok(error_response(StatusCode::BAD_REQUEST, "missing_intent: a PUT says whether it creates or attaches")),
+            };
+            let who = match rq.holder() {
+                Ok(w) => w,
+                Err(resp) => return Ok(resp),
+            };
+            let req_pool = match rq.pool.is_some() {
+                true => match rq.pool() {
+                    Ok(p) => Some(p),
+                    Err(resp) => return Ok(resp),
+                },
+                false => None,
+            };
+            let req_inc = match rq.inc.is_some() {
+                true => match rq.inc() {
+                    Ok(i) => Some(i),
+                    Err(resp) => return Ok(resp),
+                },
+                false => None,
+            };
 
             let body = match req.collect().await {
                 Ok(b) => {
@@ -1103,10 +1273,17 @@ where
             // future when its connection closes, and a drop between `create_export` and
             // `register_device` leaves an export in the map with no block device. A spawned task is
             // not dropped with the request; the client that went away simply never reads the reply.
+            // An attach names the volume it attaches: its pool and incarnation, unless a source names the pool (a re-attach on a node that
+            // keeps no record). A blank source has no pool to give, so the record is required whole.
+            if intent == Intent::Attach && matches!(from, FromRef::Blank) {
+                if let Err(resp) = rq.record() {
+                    return Ok(resp);
+                }
+            }
             let router = Arc::clone(&router);
             let name = name.to_string();
             match tokio::spawn(async move {
-                create_or_attach_volume(&router, &name, &put_req, &from).await
+                create_or_attach_volume(&router, &name, &put_req, &from, intent, req_pool, req_inc, who).await
             })
             .await
             {
@@ -1131,31 +1308,16 @@ where
                         error_response(StatusCode::GONE, &format!("lineage_lost: {msg}"))
                     }
                     Some((_, msg)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {msg}")),
-                    None => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                    None => match record.as_ref() {
+                        // Not attached here: the head at the caller's pool answers (the gate admitted the record).
+                        Some((pool, _)) => match router.stored_export_info(name, pool).await {
+                            Ok(Some(info)) => json_response(StatusCode::OK, &ExportInfoResponse::from(info)),
+                            Ok(None) => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                            Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                        },
+                        None => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                    },
                 },
-            }
-        }
-
-        // GET /api/resolve/{name} - Resolve a volume's physical location by its
-        // stable logical name. Reads export.json directly from S3, so it works on
-        // ANY node — even one that has never attached or discovered the volume.
-        // This is the durable logical→physical mapping GlideFS owns.
-        (Method::GET, ["api", "resolve", name]) => {
-            if !is_valid_export_name(name) {
-                return Ok(error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Invalid name '{}'", name),
-                ));
-            }
-            match router.resolve_export(name).await {
-                Ok(Some(cfg)) => {
-                    json_response(StatusCode::OK, &ResolveResponse::from_config(name, &cfg))
-                }
-                Ok(None) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
 
@@ -1340,7 +1502,7 @@ where
                     StatusCode::BAD_REQUEST,
                     "snapshot sequence must be a valid u64",
                 ),
-                Ok(sequence) => match router.snapshot_stored_bytes(name, sequence).await {
+                Ok(sequence) => match router.snapshot_stored_bytes(name, record.as_ref().map_or(name, |r| r.0.as_str()), sequence).await {
                     Ok(stored_bytes) => json_response(
                         StatusCode::OK,
                         &SnapshotInfoResponse { name: name.to_string(), sequence, stored_bytes },
@@ -1485,7 +1647,18 @@ where
 
             let _set = router.export_set_changing().await;
             let (generation, lease_revision) = request_token(&req);
-            let removed = if purge { router.purge_export(name, generation, lease_revision).await } else { router.detach_export(name).await };
+            let pool = record.as_ref().map(|r| r.0.as_str()).unwrap_or(name);
+            // `expect_ver`: a purge on the caller's earlier read of the head (instd's staging eviction). 409 `expect_mismatch:` leaves the head alone.
+            let rq = record_query(&uri);
+            let expect = match (rq.expect_ver.as_deref(), rq.expect_inc.as_deref()) {
+                (None, None) => None,
+                (Some(v), Some(i)) => match (v.parse::<u64>(), parse_inc(i)) {
+                    (Ok(v), Some(i)) => Some((v, i)),
+                    _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver is a number and expect_inc 32 lowercase hex digits")),
+                },
+                _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver and expect_inc come together")),
+            };
+            let removed = if purge { router.purge_export_at(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await } else { router.detach_export(name).await };
             match removed {
                 Ok(()) => json_response(
                     StatusCode::OK,
@@ -1499,6 +1672,7 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}'", name),
                 ),
+                Err(e @ RouterError::ExpectMismatch(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e @ RouterError::HolderUnreadable { .. }) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -2272,8 +2446,42 @@ mod tests {
         )
     }
 
-    /// Helper to make a request and get the response.
+    /// Helper to make a request and get the response. A name-addressed URL with no `pool` gets the record a caller holding the volume would
+    /// send: a PUT is `intent=create`; any other route carries the pool and incarnation of the export attached here, or of the head at pool =
+    /// name. The raw request is [`request_raw`]; the tests of the missing, malformed and stale record use it.
     async fn request(
+        router: &Arc<ExportRouter>,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> Response<BoxBody> {
+        let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+        let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let mut q = query.to_string();
+        if let ["api", "exports", name, rest @ ..] = parts.as_slice()
+            && !query.split('&').any(|kv| kv.starts_with("pool="))
+        {
+            let sep = |q: &str| if q.is_empty() { "" } else { "&" };
+            if method == Method::PUT && rest.is_empty() {
+                if !query.split('&').any(|kv| kv.starts_with("intent=")) {
+                    q = format!("{q}{}intent=create", sep(&q));
+                }
+                if !query.split('&').any(|kv| kv.starts_with("holder=")) {
+                    q = format!("{q}{}holder=1:1&class=instance", sep(&q));
+                }
+            } else {
+                let (pool, inc) = match router.get_export_info(name).await {
+                    Some(i) => (i.pool, i.inc),
+                    None => (name.to_string(), router.head_incarnation(name, name).await.ok().flatten().unwrap_or(0)),
+                };
+                q = format!("{q}{}pool={pool}&inc={}", sep(&q), inc_hex(inc));
+            }
+        }
+        let uri = if q.is_empty() { path.to_string() } else { format!("{path}?{q}") };
+        request_raw(router, method, &uri, body).await
+    }
+
+    async fn request_raw(
         router: &Arc<ExportRouter>,
         method: Method,
         uri: &str,
@@ -2455,32 +2663,6 @@ mod tests {
         }
     }
 
-    /// A volume living in a CUSTOM pool (name != pool, as forks do) must be
-    /// resolvable by name alone on a fresh node that never attached or
-    /// discovered it.
-    #[tokio::test]
-    async fn test_resolve_by_name_custom_pool_fresh_node() {
-        let shared: Arc<dyn object_store::ObjectStore> =
-            Arc::new(object_store::memory::InMemory::new());
-
-        // Node A persists the binding (name=vol1 lives in pool "custompool").
-        let temp_a = TempDir::new().unwrap();
-        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
-        node_a
-            .save_export(&custom_pool_config("vol1", "custompool"))
-            .await
-            .unwrap();
-
-        // Node B: fresh node, same bucket, never saw vol1.
-        let temp_b = TempDir::new().unwrap();
-        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
-        let resp = request(&node_b, Method::GET, "/api/resolve/vol1", None).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let v = body_json(resp).await;
-        assert_eq!(v["s3_prefix"], "custompool");
-        assert_eq!(v["manifest_name"], "vol1");
-    }
-
     /// Re-attaching by name on a fresh node must adopt the persisted custom
     /// pool — NOT create a fresh empty volume at the wrong pool and clobber
     /// export.json.
@@ -2505,7 +2687,7 @@ mod tests {
         let made = cs
             .heads()
             .unwrap()
-            .create("vol1", 0, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), seed.serialize().unwrap().into())
+            .create_unheld("vol1", 0, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), seed.serialize().unwrap().into())
             .await
             .unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));
@@ -2526,9 +2708,7 @@ mod tests {
         // proving node B adopted the pool instead of overwriting export.json.
         let temp_c = TempDir::new().unwrap();
         let node_c = create_test_router_with_store(&temp_c, Arc::clone(&shared)).await;
-        let resp = request(&node_c, Method::GET, "/api/resolve/vol1", None).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(body_json(resp).await["s3_prefix"], "custompool");
+        assert_eq!(node_c.resolve_export("vol1").await.unwrap().unwrap().s3_prefix(), "custompool");
     }
 
     /// An evacuated source's release: node A's export is superseded by node B's
@@ -2846,8 +3026,154 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        let resp = request(&router, Method::GET, "/api/resolve/v2", None).await;
-        assert_eq!(body_json(resp).await["s3_prefix"], "v2");
+        assert_eq!(body_json(request(&router, Method::GET, "/api/exports/v2", None).await).await["pool"], "v2");
+    }
+
+    /// The name-addressed routes, one request each (T4.12). The PUT is checked by its own tests (its record depends on the intent).
+    fn name_routes() -> Vec<(Method, &'static str, Option<&'static str>)> {
+        vec![
+            (Method::GET, "/api/exports/vol1", None),
+            (Method::POST, "/api/exports/vol1/drain", None),
+            (Method::POST, "/api/exports/vol1/snapshot", None),
+            (Method::POST, "/api/exports/vol1/snapshot-owners/o1/close", None),
+            (Method::POST, "/api/exports/vol1/tag", Some(r#"{"tag": "t1"}"#)),
+            (Method::GET, "/api/exports/vol1/snapshots", None),
+            (Method::GET, "/api/exports/vol1/snapshot-owners/o1", None),
+            (Method::GET, "/api/exports/vol1/snapshots/1", None),
+            (Method::DELETE, "/api/exports/vol1/snapshots/1", None),
+            (Method::POST, "/api/exports/vol1/promote", None),
+            (Method::POST, "/api/exports/vol1/promote-base", Some(r#"{"sequence": 1, "base_name": "b1"}"#)),
+            (Method::GET, "/api/exports/vol1/metrics", None),
+            (Method::DELETE, "/api/exports/vol1", None),
+        ]
+    }
+
+    /// A name-addressed call without a pool or an incarnation is 400 and changes nothing: glidefs never searches pools (`mut_resolve_by_name_kept`).
+    #[tokio::test]
+    async fn every_name_route_refuses_a_missing_pool() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let put = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        for (method, uri, body) in name_routes() {
+            let resp = request_raw(&router, method.clone(), uri, body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+            assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("missing_pool:"), "{method} {uri}");
+            let resp = request_raw(&router, method.clone(), &format!("{uri}?pool=vol1"), body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+            assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("missing_inc:"), "{method} {uri}");
+            let resp = request_raw(&router, method.clone(), &format!("{uri}?pool=vol1&inc=12"), body).await;
+            assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("invalid_inc:"), "{method} {uri}");
+        }
+        let resp = request_raw(&router, Method::GET, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "the export is still there and still guarded");
+    }
+
+    /// A record of another incarnation or another pool is 409 `stale_record:` on EVERY route, for an export attached here (`mut_map_ignores_inc`).
+    #[tokio::test]
+    async fn a_stale_record_is_409_on_every_route() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let put = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        let info = body_json(put).await;
+        let (pool, inc) = (info["pool"].as_str().unwrap().to_string(), info["inc"].as_str().unwrap().to_string());
+        assert_eq!(inc.len(), 32);
+        let other = inc_hex(parse_inc(&inc).unwrap() ^ 1);
+        for (method, uri, body) in name_routes() {
+            for q in [format!("pool={pool}&inc={other}"), format!("pool=elsewhere&inc={inc}")] {
+                let resp = request_raw(&router, method.clone(), &format!("{uri}?{q}"), body).await;
+                assert_eq!(resp.status(), StatusCode::CONFLICT, "{method} {uri}?{q}");
+                assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("stale_record:"), "{method} {uri}?{q}");
+            }
+        }
+        let ok = request_raw(&router, Method::GET, &format!("/api/exports/vol1?pool={pool}&inc={inc}"), None).await;
+        assert_eq!(ok.status(), StatusCode::OK, "the current record is admitted");
+    }
+
+    /// The create reply carries the head's `{pool, inc}`; a retry of the same create answers the same ones (T4.2).
+    #[tokio::test]
+    async fn a_create_reply_carries_the_record_and_a_retry_returns_the_same() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let a = body_json(request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let b = body_json(request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        assert_eq!((&a["pool"], &a["inc"]), (&b["pool"], &b["inc"]));
+        let none = request_raw(&router, Method::PUT, "/api/exports/vol2", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(none.status(), StatusCode::BAD_REQUEST);
+        assert!(body_json(none).await["error"].as_str().unwrap().starts_with("missing_intent:"));
+    }
+
+    /// An attach never creates: no head at the pool is 404 `lineage_lost:`, and it needs the whole record (`mut_attach_creates_absent`).
+    #[tokio::test]
+    async fn an_attach_of_an_absent_volume_is_404_and_creates_nothing() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let zero = inc_hex(0);
+        let resp = request_raw(&router, Method::PUT, &format!("/api/exports/ghost?intent=attach&pool=ghost&inc={zero}&holder=1:1&class=instance"), Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(router.head_incarnation("ghost", "ghost").await.unwrap().is_none(), "nothing was created");
+        let resp = request_raw(&router, Method::PUT, "/api/exports/ghost?intent=attach&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A purge with `expect_ver` is conditional on the caller's read: another version is 409 `expect_mismatch:` and the head is untouched
+    /// (`mut_purge_ignores_expect`).
+    #[tokio::test]
+    async fn a_purge_on_a_stale_read_is_409_and_leaves_the_head() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let info = body_json(request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let (pool, inc) = (info["pool"].as_str().unwrap().to_string(), info["inc"].as_str().unwrap().to_string());
+        let resp = request_raw(&router, Method::DELETE, &format!("/api/exports/vol1?pool={pool}&inc={inc}&purge=true&expect_ver=99999&expect_inc={inc}"), None).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("expect_mismatch:"));
+        assert!(router.head_incarnation("vol1", &pool).await.unwrap().is_some(), "the head stands");
+    }
+
+    /// A conditional purge of a clean head takes ONE GET of it and deletes on that read (`delete_clean_at`): `mut_expect_path_rereads` reads
+    /// again (`delete_clean`), `mut_purge_ignores_expect` ignores the version. The same purge at the head's own `{ver, inc}` lands.
+    #[tokio::test]
+    async fn a_conditional_purge_reads_the_head_once_and_deletes_on_that_read() {
+        let store = Arc::new(PutFailingStore::new());
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let info = body_json(request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let (pool, inc) = (info["pool"].as_str().unwrap().to_string(), info["inc"].as_str().unwrap().to_string());
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK, "detached: not attached here");
+        let heads = router.content_store_for_test(&pool).heads().unwrap();
+        let ver = heads.read("vol1").await.unwrap().unwrap().head().ver;
+        let wrong = request_raw(&router, Method::DELETE, &format!("/api/exports/vol1?pool={pool}&inc={inc}&purge=true&expect_ver={}&expect_inc={inc}", ver + 1), None).await;
+        assert_eq!(wrong.status(), StatusCode::CONFLICT);
+        assert!(heads.read("vol1").await.unwrap().is_some(), "a mismatch leaves the head");
+        store.head_gets.store(0, std::sync::atomic::Ordering::SeqCst);
+        let ok = request_raw(&router, Method::DELETE, &format!("/api/exports/vol1?pool={pool}&inc={inc}&purge=true&expect_ver={ver}&expect_inc={inc}"), None).await;
+        assert_eq!(ok.status(), StatusCode::OK, "{:?}", body_json(ok).await);
+        assert_eq!(store.head_gets.load(std::sync::atomic::Ordering::SeqCst), 1, "one GET of the head, then the delete on that read");
+        assert!(heads.read("vol1").await.unwrap().is_none());
+    }
+
+    /// A purge that crashed after its claim leaves the head `Purging`; a conditional purge carrying the Purging head's `{ver, inc}` adopts that
+    /// read as the claim and finishes it. Another version is 409 and the head stays.
+    #[tokio::test]
+    async fn a_conditional_purge_finishes_a_claimed_purge_that_crashed() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let info = body_json(request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let (pool, inc) = (info["pool"].as_str().unwrap().to_string(), info["inc"].as_str().unwrap().to_string());
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+        let heads = router.content_store_for_test(&pool).heads().unwrap();
+        let live = heads.read("vol1").await.unwrap().unwrap();
+        drop(heads.claim_at("vol1", live).await.unwrap()); // the purge's claim landed; the process died
+        let claimed = heads.read("vol1").await.unwrap().unwrap();
+        assert_eq!(claimed.head().life, crate::head::HeadLife::Purging);
+        let ver = claimed.head().ver;
+        let q = |v: u64| format!("/api/exports/vol1?pool={pool}&inc={inc}&purge=true&expect_ver={v}&expect_inc={inc}");
+        assert_eq!(request_raw(&router, Method::DELETE, &q(ver + 1), None).await.status(), StatusCode::CONFLICT);
+        assert!(heads.read("vol1").await.unwrap().is_some(), "another version: the head stays");
+        let ok = request_raw(&router, Method::DELETE, &q(ver), None).await;
+        assert_eq!(ok.status(), StatusCode::OK, "{:?}", body_json(ok).await);
+        assert!(heads.read("vol1").await.unwrap().is_none(), "the claimed purge is finished");
     }
 
     /// Forking from a logical source that doesn't exist → 404.
@@ -2897,20 +3223,14 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// `GET /api/resolve/{name}` is gone (T4.12): glidefs never maps a name to a pool, so there is nothing to resolve.
     #[tokio::test]
-    async fn test_resolve_missing_returns_404() {
+    async fn the_resolve_route_is_gone() {
         let temp = TempDir::new().unwrap();
         let router = create_test_router(&temp).await;
-        let resp = request(&router, Method::GET, "/api/resolve/ghost", None).await;
+        request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request_raw(&router, Method::GET, "/api/resolve/vol1", None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_invalid_name_returns_400() {
-        let temp = TempDir::new().unwrap();
-        let router = create_test_router(&temp).await;
-        let resp = request(&router, Method::GET, "/api/resolve/-bad", None).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     /// Wraps `InMemory` and fails `put_opts` when armed. Used to simulate
@@ -2929,6 +3249,8 @@ mod tests {
         def_saved: tokio::sync::Notify,
         /// The next this-many DELETEs of the volume `vol1`'s head fail.
         fail_manifest_deletes: std::sync::atomic::AtomicU32,
+        /// GETs of any volume head (`.../h/{4 hex}/{name}`) served: a conditional purge reads the head once.
+        head_gets: std::sync::atomic::AtomicU32,
     }
 
     impl PutFailingStore {
@@ -2942,6 +3264,7 @@ mod tests {
                 live_stalled: tokio::sync::Notify::new(),
                 def_saved: tokio::sync::Notify::new(),
                 fail_manifest_deletes: std::sync::atomic::AtomicU32::new(0),
+                head_gets: std::sync::atomic::AtomicU32::new(0),
             }
         }
 
@@ -3031,6 +3354,9 @@ mod tests {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if !options.head && location.as_ref().contains("/h/") {
+                self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             self.inner.get_opts(location, options).await
         }
 
@@ -3300,7 +3626,7 @@ mod tests {
         let a = router.begin_unsaved("vol1", "vol1", 1, 1);
         router.create_export(blank_config(), false, None, None).await.unwrap();
         router.stamp_writer("vol1", &a);
-        assert_eq!(router.enforce_attach_fence("vol1", 1, 1).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert_eq!(router.enforce_attach_fence("vol1", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
         a
     }
 
@@ -3650,9 +3976,9 @@ mod tests {
         let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         async fn kind_of(router: &Arc<ExportRouter>, name: &str) -> Option<ExportKind> {
-            let resp = request(router, Method::GET, &format!("/api/resolve/{name}"), None).await;
+            let resp = request(router, Method::GET, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
-            let r: ResolveResponse = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            let r: ExportInfoResponse = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
             r.kind
         }
         for name in ["vol1", "vol2"] {
@@ -3681,8 +4007,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = request(&node_b, Method::GET, "/api/images/vol1", None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "the purge deleted the volume's own image-index entry");
-        let resp = request(&node_b, Method::GET, "/api/resolve/vol1", None).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "and its definition");
+        assert!(node_b.resolve_export("vol1").await.unwrap().is_none(), "and its definition");
         let resp = request(&node_b, Method::GET, "/api/images/vol2", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "another volume's entry stays");
         assert_eq!(kind_of(&node_b, "vol2").await, Some(ExportKind::DataVolume));
@@ -3763,8 +4088,7 @@ mod tests {
         // a purge deletes no pack (D13) and the `p/` collector reclaims it. Every other key family of the volume stays gone.
         let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && !k.contains("/p/") && k.contains("vol1")).collect();
         assert!(named.is_empty(), "no key of the purged volume is re-created: {named:?}");
-        let resp = request(&purger, Method::GET, "/api/resolve/vol1", None).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(purger.resolve_export("vol1").await.unwrap().is_none());
     }
 
     /// An export created without a kind records none, and its resolve answer carries none: instd's `datavolume:` delete refuses it.
@@ -3774,7 +4098,7 @@ mod tests {
         let router = create_test_router(&temp).await;
         let resp = request(&router, Method::PUT, "/api/exports/vm1", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        let resp = request(&router, Method::GET, "/api/resolve/vm1", None).await;
+        let resp = request(&router, Method::GET, "/api/exports/vm1", None).await;
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(v.get("kind").is_none(), "{v}");
@@ -4152,8 +4476,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
 
         // fork1 was placed in source's pool for CoW sharing.
-        let resp = request(&router, Method::GET, "/api/resolve/fork1", None).await;
-        assert_eq!(body_json(resp).await["s3_prefix"], "source");
+        assert_eq!(body_json(request(&router, Method::GET, "/api/exports/fork1", None).await).await["pool"], "source");
     }
 
     /// A fork into a NEW name has no prior owner: it must not inherit its source's fence stamp, or a child whose placement
@@ -4281,8 +4604,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
 
         // vm1 was placed in the image's pool (CoW sharing) and records lineage.
-        let resp = request(&router, Method::GET, "/api/resolve/vm1", None).await;
-        assert_eq!(body_json(resp).await["s3_prefix"], "golden");
+        assert_eq!(body_json(request(&router, Method::GET, "/api/exports/vm1", None).await).await["pool"], "golden");
     }
 
     /// A fork is at least as large as its base whatever size_gb asked for. export.json must record the
@@ -4877,7 +5199,7 @@ mod tests {
             ublk_queues: None,
         };
         let pending = router
-            .create_export_deferred(config, false, Some("base"), Some(snap.sequence), None)
+            .create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None)
             .await
             .unwrap()
             .expect("a fork into a new name is deferred");
@@ -4915,7 +5237,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
         // The definition the create saves beside its `Live` PUT, so the source resolves by name and the request reaches the source read.
         save_definition(&router, &crate::config::ExportConfig { name: "vol1".to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None }, false).await.unwrap();
         let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
@@ -4958,12 +5280,12 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
         for (m, uri) in [(Method::GET, "/api/exports/base/snapshots/vol1"), (Method::HEAD, "/api/manifests/vol1/other"), (Method::HEAD, "/api/manifests/vol1/bases/other"), (Method::GET, "/api/bless/vol1/other")] {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
         }
-        for (m, uri) in [(Method::GET, "/api/resolve/vol1"), (Method::HEAD, "/api/manifests/p/vol1"), (Method::HEAD, "/api/manifests/p/bases/vol1"), (Method::GET, "/api/bless/p/vol1"), (Method::GET, "/api/profile/p/vol1"), (Method::GET, "/api/exports/vol1/snapshots")] {
+        for (m, uri) in [(Method::HEAD, "/api/manifests/p/vol1"), (Method::HEAD, "/api/manifests/p/bases/vol1"), (Method::GET, "/api/bless/p/vol1"), (Method::GET, "/api/profile/p/vol1"), (Method::GET, "/api/exports/vol1/snapshots")] {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}");
         }
@@ -4989,7 +5311,7 @@ mod tests {
             tokio::spawn(async move {
                 let put_req: CreateVolumeRequest = serde_json::from_str(r#"{"size_gb": 0.01}"#).unwrap();
                 let from_ref = FromRef::parse(Some(&from)).unwrap();
-                create_or_attach_volume(&router, "vol1", &put_req, &from_ref).await.status()
+                create_or_attach_volume(&router, "vol1", &put_req, &from_ref, Intent::Create, None, None, crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance)).await.status()
             })
         };
         gate.reached.notified().await; // the PUT has read the map: no export, and has not read the hold
@@ -5007,7 +5329,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
         gate.release.notify_one();
         assert_eq!(put.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE, "the export is in the map with its head Creating");
         drop(pending);
@@ -5038,7 +5360,7 @@ mod tests {
                 kind: None,
                 ublk_queues: None,
             };
-            let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None).await.unwrap().expect("deferred");
+            let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
             let guard = AttachGuard::new(&router, "vol1", "nbd", false, None, Some(pending));
             (router, guard)
         });
@@ -5083,7 +5405,7 @@ mod tests {
             // (`handle_request`), so the guard's drop is reached by cancelling the create itself (task abort, shutdown, panic).
             let put_req: CreateVolumeRequest = serde_json::from_str(&format!(r#"{{"size_gb": 0.01, "generation": 2, "lease_revision": 1}}"#)).unwrap();
             let from_ref = FromRef::parse(Some(&format!("snapshot:{id}"))).unwrap();
-            let mut req = Box::pin(create_or_attach_volume(&router, "vol1", &put_req, &from_ref));
+            let mut req = Box::pin(create_or_attach_volume(&router, "vol1", &put_req, &from_ref, Intent::Create, None, None, crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance)));
             let both = async {
                 store.live_stalled.notified().await;
                 store.def_saved.notified().await;

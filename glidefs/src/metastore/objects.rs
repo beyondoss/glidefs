@@ -45,15 +45,32 @@ impl CreateOnlyMultipart for S3Delete {
     }
 }
 
+/// The request bound of a head write (create, put-if, delete-if), seconds. A head write is one small object: past this it is ambiguous (the caller re-reads).
+pub const HEAD_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The request bound a head write runs under, whatever the configured bound is.
+pub fn head_write_timeout(configured: Option<Duration>) -> Option<Duration> {
+    if cfg!(feature = "mut_head_write_unbounded") { configured } else { Some(HEAD_WRITE_TIMEOUT) }
+}
+
 pub struct ObjectMetaStore {
+    /// The head WRITES: one attempt, a 10 s request bound ([`HEAD_WRITE_TIMEOUT`]). A write that stalls past it is ambiguous, never retried here.
     store: Arc<dyn ObjectStore>,
+    /// The head READS (get, head, list): the default retry policy. A read repeats safely; only a write must not.
+    reader: Arc<dyn ObjectStore>,
     cd: Arc<dyn CondDelete>,
     base: Path,
 }
 
 impl ObjectMetaStore {
     pub fn new(store: Arc<dyn ObjectStore>, cd: Arc<dyn CondDelete>, base: Path) -> Self {
-        Self { store, cd, base }
+        Self { reader: Arc::clone(&store), store, cd, base }
+    }
+
+    /// [`Self::new`] with a reader of its own (the production S3 store: writes are bounded and unretried, reads keep their retries).
+    pub fn with_reader(mut self, reader: Arc<dyn ObjectStore>) -> Self {
+        self.reader = reader;
+        self
     }
 
     /// The production S3 store and conditional DELETE for `url` (`s3://bucket/prefix`), through the builders every other GlideFS store goes through.
@@ -68,10 +85,13 @@ impl ObjectMetaStore {
         let retry = (!cfg!(feature = "mut_metastore_retries")).then(|| object_store::RetryConfig { max_retries: 0, ..Default::default() });
         // One HTTP client for the reads and writes and the conditional DELETE: one connection pool, one set of client options.
         let http = SharedHttp::default();
-        let (store, base) = parse_url_opts_retry_on(url, options.clone(), connect_timeout, request_timeout, retry, http.clone())?;
-        let cd = s3_conditional_delete_on(url, options, connect_timeout, request_timeout, http)?
+        let write_timeout = head_write_timeout(request_timeout);
+        let (store, base) = parse_url_opts_retry_on(url, options.clone(), connect_timeout, write_timeout, retry, http.clone())?;
+        // The reads keep the default retry policy and the configured request bound, on a client of their own (a client's timeouts are its own).
+        let (reader, _) = parse_url_opts_retry_on(url, options.clone(), connect_timeout, request_timeout, None, SharedHttp::default())?;
+        let cd = s3_conditional_delete_on(url, options, connect_timeout, write_timeout, http)?
             .ok_or_else(|| anyhow::anyhow!("the metadata store needs a conditional DELETE: {url} is not an S3 URL"))?;
-        Ok(Self::new(Arc::from(store), Arc::new(cd), base))
+        Ok(Self::new(Arc::from(store), Arc::new(cd), base).with_reader(Arc::from(reader)))
     }
 
     fn path(&self, key: &str) -> Result<Path> {
@@ -114,7 +134,7 @@ impl MetaStore for ObjectMetaStore {
         // `object_store` reads a 412 and a 409 alike as AlreadyExists; the key says which, and the kernel reads it (`refused_create`):
         // present, it exists; absent, a delete won (S3's create-only 409); unreadable, no answer.
         if answer == Answer::ConditionFailed {
-            let readback = match self.store.head(&path).await {
+            let readback = match self.reader.head(&path).await {
                 Ok(_) => Readback::Present,
                 Err(Error::NotFound { .. }) => Readback::Absent,
                 Err(_) => Readback::Unreadable,
@@ -167,7 +187,7 @@ impl MetaStore for ObjectMetaStore {
 
     async fn get(&self, key: &str) -> Result<Option<Versioned>> {
         let path = self.path(key)?;
-        let got = self.store.get(&path).await;
+        let got = self.reader.get(&path).await;
         refused(&got)?;
         match got {
             Ok(r) => {
@@ -183,7 +203,7 @@ impl MetaStore for ObjectMetaStore {
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let under: Path = self.base.parts().chain(parse_prefix(prefix)?.parts()).collect();
-        let mut stream = self.store.list(Some(&under));
+        let mut stream = self.reader.list(Some(&under));
         let mut keys = Vec::new();
         while let Some(m) = stream.next().await {
             let m = m.map_err(|e| ambiguous("object", "list", e))?;
@@ -199,7 +219,7 @@ impl MetaStore for ObjectMetaStore {
     /// 1 + ceil(pools / 1000) + pools requests, each stopped after its first key.
     async fn any_head(&self) -> Result<bool> {
         let any = |under: Path| async move {
-            let mut s = self.store.list(Some(&under));
+            let mut s = self.reader.list(Some(&under));
             match s.next().await {
                 None => Ok(false),
                 Some(Ok(_)) => Ok(true),
@@ -210,7 +230,7 @@ impl MetaStore for ObjectMetaStore {
         if any(join(&["h"])).await? {
             return Ok(true);
         }
-        let pools = self.store.list_with_delimiter(Some(&join(&["exports"]))).await.map_err(|e| ambiguous("object", "list", e))?;
+        let pools = self.reader.list_with_delimiter(Some(&join(&["exports"]))).await.map_err(|e| ambiguous("object", "list", e))?;
         for pool in pools.common_prefixes {
             let Some(name) = pool.filename() else { continue };
             if any(join(&["exports", name, "h"])).await? {
@@ -248,5 +268,17 @@ mod cap_tests {
         assert!(matches!(ms.create("h/0000/at", at).await.unwrap(), Created::Created(_)), "a value at the cap is stored");
         let v = ms.get("h/0000/at").await.unwrap().unwrap();
         assert!(matches!(ms.put_if("h/0000/at", &v.etag, over).await, Err(Failure::Refused(_))), "an oversized conditional write is refused");
+    }
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+
+    /// A head write is bounded at 10 s whatever the configured request timeout is (`mut_head_write_unbounded` is red).
+    #[test]
+    fn a_head_write_is_bounded_at_ten_seconds() {
+        assert_eq!(head_write_timeout(Some(Duration::from_secs(300))), Some(Duration::from_secs(10)));
+        assert_eq!(head_write_timeout(None), Some(Duration::from_secs(10)));
     }
 }

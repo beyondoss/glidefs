@@ -5,6 +5,7 @@ pub mod bless;
 pub mod gc;
 pub mod handoff_cmd;
 pub mod metastore;
+pub mod orphan;
 pub mod profile;
 pub mod push;
 pub mod server;
@@ -151,6 +152,24 @@ pub enum Commands {
         /// every key under that root's own incarnation and goes on without its names. Repeatable. Asserts the root is unservable.
         #[arg(long)]
         quarantine: Vec<String>,
+    },
+    /// Heads nothing has written to (leaks of a create that landed after its caller gave up): list them, purge one on the version read.
+    Orphan {
+        /// Config file (storage URL, credentials and `[metastore]`)
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Print every head that was never written, with its holder and class
+        #[arg(long, conflicts_with = "purge")]
+        list: bool,
+        /// Delete this head, conditional on `--ver`: one GET, then a delete that fails if the head moved
+        #[arg(long, requires_all = ["pool", "ver"])]
+        purge: Option<String>,
+        /// The pool of the head to purge
+        #[arg(long)]
+        pool: Option<String>,
+        /// The head version `--list` printed
+        #[arg(long)]
+        ver: Option<u64>,
     },
     /// Metadata store operator acts.
     Metastore {

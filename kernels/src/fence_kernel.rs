@@ -150,6 +150,9 @@ pub struct Attach {
     /// The caller's token is higher than the stored one, so the grant must stamp it into the manifest (the seize). Equal tokens (an idempotent
     /// re-attach, and the `0/0` caller against an unfenced volume) stamp nothing.
     pub seize: bool,
+    /// The grant writes the head: the token rose (`seize`) or the stored holder is not the caller (T4.14 (b): every holder change moves `ver`).
+    /// An equal token from the same holder writes nothing.
+    pub write: bool,
     /// How the seize's stamp is put: `Create` when no manifest was read, `IfMatch` on the ETag that was; never unconditional.
     pub stamp: PutMode,
 }
@@ -161,8 +164,10 @@ pub open spec fn attach_step_spec(stored: int, mine: int) -> (Fence, int) {
 
 /// `enforce_attach_fence`'s decision (glidefs `block::router`): the fence's answer, the token the volume holds after, and whether the grant
 /// stamps a new token. Called verbatim by the router, under the manifest's `If-Match` compare-and-swap for the stamp.
-pub fn attach_seize(stored_generation: u64, stored_lease_revision: u64, my_generation: u64, my_lease_revision: u64, etag_known: bool) -> (r: Attach)
+pub fn attach_seize(stored_generation: u64, stored_lease_revision: u64, stored_holder: u128, my_generation: u64, my_lease_revision: u64, me: u128, etag_known: bool) -> (r: Attach)
     ensures
+        r.write == (r.fence == Fence::Grant && (r.seize || stored_holder != me)),
+        r.fence == Fence::Reject ==> !r.write,
         r.stamp == stamp_mode_spec(etag_known),
         etag_known ==> r.stamp == PutMode::IfMatch,
         !etag_known ==> r.stamp == PutMode::Create,
@@ -192,6 +197,7 @@ pub fn attach_seize(stored_generation: u64, stored_lease_revision: u64, my_gener
                     holder_generation: stored_generation,
                     holder_lease_revision: stored_lease_revision,
                     seize: false,
+                    write: stored_holder != me,
                     stamp,
                 };
             }
@@ -200,6 +206,7 @@ pub fn attach_seize(stored_generation: u64, stored_lease_revision: u64, my_gener
                 holder_generation: my_generation,
                 holder_lease_revision: my_lease_revision,
                 seize: my_generation != stored_generation || my_lease_revision != stored_lease_revision,
+                write: my_generation != stored_generation || my_lease_revision != stored_lease_revision || (stored_holder != me && !cfg!(feature = "mut_attach_skips_holder_change")),
                 stamp,
             }
         },
@@ -208,6 +215,7 @@ pub fn attach_seize(stored_generation: u64, stored_lease_revision: u64, my_gener
             holder_generation: stored_generation,
             holder_lease_revision: stored_lease_revision,
             seize: false,
+            write: false,
             stamp,
         },
     }

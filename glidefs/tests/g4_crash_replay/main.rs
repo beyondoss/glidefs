@@ -188,7 +188,7 @@ async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
             .map_err(|e| format!("first fork: {e}")),
         Op::DeleteSnapshot => a.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("first delete: {e}")),
         Op::Attach => {
-            let f = a.enforce_attach_fence(VOL, 2, 0).await.map_err(|e| format!("first attach: {e}"))?;
+            let f = a.enforce_attach_fence(VOL, 2, 0, None).await.map_err(|e| format!("first attach: {e}"))?;
             ensure(f == glidefs::block::fence::Fence::Grant, || format!("first attach at (2,0): {f:?}"))
         }
         Op::FlushCommit => {
@@ -291,10 +291,10 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
         Op::Attach => {
             // The retry finds the head either untouched (it seizes) or already at (2,0) (it adopts): both grant, and the old holder is fenced.
             for round in 0..2 {
-                let f = b.enforce_attach_fence(VOL, 2, 0).await.map_err(|e| format!("retry attach {round}: {e}"))?;
+                let f = b.enforce_attach_fence(VOL, 2, 0, None).await.map_err(|e| format!("retry attach {round}: {e}"))?;
                 ensure(f == glidefs::block::fence::Fence::Grant, || format!("retry attach {round} at (2,0): {f:?}"))?;
             }
-            let old = b.enforce_attach_fence(VOL, 1, 0).await.map_err(|e| format!("stale attach: {e}"))?;
+            let old = b.enforce_attach_fence(VOL, 1, 0, None).await.map_err(|e| format!("stale attach: {e}"))?;
             ensure(old == glidefs::block::fence::Fence::Reject, || format!("the stale holder (1,0) after a seize: {old:?}"))
         }
         Op::FlushCommit => {
