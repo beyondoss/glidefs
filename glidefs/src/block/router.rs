@@ -5538,6 +5538,16 @@ impl ExportRouter {
         self.lifecycle.read().await
     }
 
+    /// Test hook (T8.3): wait for `name`'s boot-prefetch / backfill task to finish, so its requests are all in the store's log before a request
+    /// budget is read (the task is otherwise unawaited and lands in whichever op's window it happens to run in).
+    #[cfg(test)]
+    pub(crate) async fn settle_boot_prefetch(&self, name: &str) {
+        let handle = self.exports.get_mut(name).and_then(|mut e| e.prefetch_handle.take());
+        if let Some(h) = handle {
+            h.await.expect("boot prefetch joined").expect("boot prefetch did not panic");
+        }
+    }
+
     /// Drop an export from this process without writing anything: no drain,
     /// no metadata save, no S3 call. For a handoff successor that warmed an
     /// export the predecessor has since removed; the predecessor already

@@ -449,6 +449,15 @@ mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_re
 mut_cache_serves_without_revalidation	y	glidefs:a_changed_base_is_refetched_on_a_warm_node	DESIGN-v5.2 T5.5
 mut_cache_keeps_on_200	y	glidefs:a_changed_base_is_refetched_on_a_warm_node	DESIGN-v5.2 T5.5
 mut_cli_bless_repoints	-	glidefs:a_bless_into_another_pool_is_refused	DESIGN-v5.2 T1.6
+mut_cut_plan_snapshot_before_cut_commit	y	kernels	cut_plan
+mut_cut_plan_accepts_a_non_cut_commit	y	kernels	cut_plan
+mut_cut_plan_slot_is_wal	y	kernels	cut_plan
+mut_cut_plan_expired_cut_writes	y	kernels	cut_plan
+mut_cut_plan_retries_forever	y	kernels	cut_plan
+mut_cut_plan_unfenced_is_persisted	y	kernels	cut_plan
+mut_cut_plan_refuses_a_cut_commit	y	kernels	cut_plan
+mut_cut_plan_expires_early	y	kernels	cut_plan
+mut_cut_plan_gives_up_at_once	y	kernels	cut_plan
 mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	-
 mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	-
 mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-
