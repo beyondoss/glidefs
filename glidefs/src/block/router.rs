@@ -187,6 +187,11 @@ pub enum RouterError {
     #[error("retry_later: a purge of '{0}' is running")]
     RetryLater(String),
 
+    /// A device-map name has no `{name}.pool` record on this node: its pool is unknown, so it is not served and NOT treated as purged (a head
+    /// may stand at a pool no record names). Withheld with this message; an operator restores the record or purges the volume.
+    #[error("pool_record_missing: '{0}' is in this node's device map but its pool record is gone; not served, not treated as purged")]
+    PoolRecordMissing(String),
+
     /// The caller's `{pool, inc}` is not the current incarnation of the volume (T4.13): another inc at the pool, or another pool for an export
     /// attached here. One code, one meaning: re-read your record. Never retried.
     #[error("stale_record: '{0}' record (pool, inc) is not the current incarnation")]
@@ -851,6 +856,8 @@ pub struct ExportRouter {
     fork_rollback_failures: AtomicU64,
     /// Creates whose `Creating -> Live` PUT, run beside the attach's local io, failed: the attach was unwound (`glidefs_create_live_failures_total`).
     unlive_creates: AtomicU64,
+    /// Device-map names whose `{name}.pool` record is missing (`glidefs_pool_record_missing_total`): not served, never treated as purged.
+    pool_record_missing: AtomicU64,
     /// Names whose fork head is `Creating` while its `Live` PUT runs beside the attach's io: a re-PUT of the name is told to retry, never handed the
     /// export (`LiveHold`).
     going_live: Arc<dashmap::DashSet<String>>,
@@ -1284,6 +1291,7 @@ impl ExportRouter {
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
             unlive_creates: AtomicU64::new(0),
+            pool_record_missing: AtomicU64::new(0),
             going_live: Arc::new(dashmap::DashSet::new()),
             unindexed_bases: AtomicU64::new(0),
             cond_delete,
@@ -1940,6 +1948,11 @@ impl ExportRouter {
 
     /// `W-delete` of the volume's head, ending its purge: the claim this process made, or one a crashed purge left (`resume_claim`), or, for a
     /// head that was never `Live`, a clean delete. Absent is done. `Ok(false)` from the delete (another version stands) is left for the next purge.
+    /// The head's holder is this create's (`who`): a retry of the same create. `mut_create_adopts_other_holder` adopts any holder's head.
+    fn holder_is_creators(head_holder: u128, who: Option<crate::head::Holder>) -> Result<bool, RouterError> {
+        Ok(cfg!(feature = "mut_create_adopts_other_holder") || head_holder == holder_of(who)?.id)
+    }
+
     async fn purge_head(&self, cs: &ContentStore, name: &str) -> Result<(), RouterError> {
         let heads = cs.heads()?;
         let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
@@ -2098,13 +2111,18 @@ impl ExportRouter {
         Ok(())
     }
 
-    /// The definition of a volume this node served, from the head at the pool the node recorded for it. `None`: no pool record, or no head there
-    /// (a purged volume). A pool is never guessed from the name (`mut_boot_guesses_pool`).
+    /// The definition of a volume this node served, from the head at the pool the node recorded for it. `None`: no head there (a purged
+    /// volume). No pool record is an error (`PoolRecordMissing`, counted and logged at ERROR): a head may stand at a pool no record names, so
+    /// the volume is neither served nor treated as purged. A pool is never guessed from the name (`mut_boot_guesses_pool`).
     async fn load_local_export(&self, name: &str) -> Result<Option<ExportConfig>, RouterError> {
         let pool = match self.local_pool(name)? {
             Some(p) => p,
             None if cfg!(feature = "mut_boot_guesses_pool") => name.to_string(),
-            None => return Ok(None),
+            None => {
+                self.pool_record_missing.fetch_add(1, Ordering::Relaxed);
+                error!(export = %name, "device-map entry has no pool record: the volume is not served and not treated as purged");
+                return Err(RouterError::PoolRecordMissing(name.to_string()));
+            }
         };
         Ok(self.read_def(name, &pool).await?.map(|(c, _)| c))
     }
@@ -2154,9 +2172,9 @@ impl ExportRouter {
                 match self.load_local_export(&name).await {
                     Ok(Some(config)) => Ok(Some(config)),
                     Ok(None) => {
-                        // Stale map entry: the device was persisted but the volume was purged (its pool record or its head is gone). Skip:
+                        // Stale map entry: the device was persisted but the volume was purged (its head is gone). Skip:
                         // the map is rewritten without it on the next persist_devices.
-                        warn!("Local device-map entry '{}' has no pool record or no head, skipping", name);
+                        warn!("Local device-map entry '{}' has no head at its recorded pool (purged), skipping", name);
                         Ok(None)
                     }
                     Err(e) => {
@@ -2194,6 +2212,11 @@ impl ExportRouter {
     /// Forks whose rollback left a child manifest it could not remove or read (`glidefs_fork_rollback_failures_total`).
     pub fn fork_rollback_failures(&self) -> u64 {
         self.fork_rollback_failures.load(Ordering::Relaxed)
+    }
+
+    /// Device-map names found with no pool record (`glidefs_pool_record_missing_total`).
+    pub fn pool_record_missing(&self) -> u64 {
+        self.pool_record_missing.load(Ordering::Relaxed)
     }
 
     /// Creates whose head `Live` PUT failed beside the attach's io (`glidefs_create_live_failures_total`).
@@ -2675,7 +2698,9 @@ impl ExportRouter {
                             crate::head::HeadLife::Live => create_kernel::HLife::Live,
                             crate::head::HeadLife::Purging => create_kernel::HLife::Purging,
                         };
-                        let same = read.body.def == def;
+                        // Own: the same definition, not purging, AND this create's holder (node, incarnation) stands on the head: a create adopts
+                        // only its own retry (T4.2). The same definition from another holder is another creator's volume: `name_exists`.
+                        let same = read.body.def == def && Self::holder_is_creators(read.head().holder, who)?;
                         if create_kernel::retry_of(life, same) != create_kernel::Retry::Own {
                             return Err(if same && life == create_kernel::HLife::Purging { RouterError::RetryLater(name.clone()) } else { RouterError::NameExists(name.clone()) });
                         }
@@ -2793,7 +2818,7 @@ impl ExportRouter {
                             HeadLife::Live => create_kernel::HLife::Live,
                             HeadLife::Purging => create_kernel::HLife::Purging,
                         };
-                        let same = read.body.def == def_bytes(&config);
+                        let same = read.body.def == def_bytes(&config) && Self::holder_is_creators(read.head().holder, who)?;
                         match create_kernel::retry_of(life, same) {
                             create_kernel::Retry::Own => {}
                             create_kernel::Retry::Other if same && life == create_kernel::HLife::Purging && !cfg!(feature = "mut_create_adopts_purging") => {
@@ -5900,6 +5925,9 @@ impl ExportRouter {
     /// one the store holds (`admit_mutation`).
     ///
     /// **Idempotent**: If export doesn't exist, the store state is still swept.
+    ///
+    /// Test-only: the pool is the volume's name (a blank create's default). A production purge names its pool (`purge_export_at`, T4.12).
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn purge_export(&self, name: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
         self.purge_export_at(name, name, generation, lease_revision, None, None).await
     }
@@ -7504,8 +7532,18 @@ mod tests {
 
         // The record of `by-name` is lost: its head stands in the pool of its own name, which no record says.
         std::fs::remove_file(temp_dir.path().join("by-name.pool")).unwrap();
-        let names: Vec<_> = router.discover_local_exports().await.unwrap().configs.into_iter().map(|c| c.name).collect();
+        let local = router.discover_local_exports().await.unwrap();
+        let names: Vec<_> = local.configs.into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["in-pool"], "a pool is never guessed from the name");
+        // Not served and not treated as purged: a loud, counted error that withholds it.
+        assert_eq!(local.load_failed.len(), 1, "{:?}", local.load_failed);
+        assert_eq!(local.load_failed[0].0, "by-name");
+        assert!(local.load_failed[0].1.starts_with("pool_record_missing:"), "{}", local.load_failed[0].1);
+        assert_eq!(router.pool_record_missing(), 1, "counted");
+        // The retry pass keeps it withheld instead of dropping it as a purged volume.
+        router.withhold_unreadable("by-name", local.load_failed[0].1.clone());
+        router.retry_withheld().await;
+        assert_eq!(router.withheld_count(), 1, "still withheld, never silently dropped");
     }
 
     /// A restart finds what the maps recorded: both device maps written by the atomic writer (`device_map::write_file`, the ublk and the

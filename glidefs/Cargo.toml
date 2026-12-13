@@ -187,6 +187,8 @@ mut_volume_source_ignores_inc = []
 # (`mut_create_retry_adopts_other`, forwarded below, is the kernel's: a create onto another definition is adopted; `a_create_onto_another_definition_is_name_exists` must fail.)
 # A create that meets its own head while a purge claims it adopts it (not `retry_later`): `a_create_onto_a_purging_head_is_retry_later`.
 mut_create_adopts_purging = []
+# A create adopts a head of its definition whatever holder stands on it (T4.2: only its own retry is adopted).
+mut_create_adopts_other_holder = []
 # Boot recovers an export with no local pool record from the pool named like the export: `a_device_with_no_pool_record_is_withheld_not_guessed`.
 mut_boot_guesses_pool = []
 mut_attach_skips_holder_change = ["glidefs-kernels/mut_attach_skips_holder_change"]

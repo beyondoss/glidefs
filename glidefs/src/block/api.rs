@@ -1962,6 +1962,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_local_file_remove_failures_total Exports whose local cache, WAL or metadata file could not be removed by a failed-create unwind or a handoff forget: the file stays until the name is purged (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_local_file_remove_failures_total counter");
                 let _ = writeln!(output, "glidefs_local_file_remove_failures_total {}", router.local_file_remove_failures());
+                let _ = writeln!(output, "# HELP glidefs_pool_record_missing_total Device-map names with no pool record: withheld, never treated as purged");
+                let _ = writeln!(output, "# TYPE glidefs_pool_record_missing_total counter");
+                let _ = writeln!(output, "glidefs_pool_record_missing_total {}", router.pool_record_missing());
                 let _ = writeln!(output, "# HELP glidefs_create_live_failures_total Creates unwound because the head's Creating -> Live PUT, run beside the attach's io, failed");
                 let _ = writeln!(output, "# TYPE glidefs_create_live_failures_total counter");
                 let _ = writeln!(output, "glidefs_create_live_failures_total {}", router.unlive_creates());
@@ -2684,6 +2687,23 @@ mod tests {
         assert_eq!(other.status(), StatusCode::CONFLICT);
         assert!(body_json(other).await["error"].as_str().unwrap().starts_with("name_exists:"));
         assert!(node_a.get_export_info("vol1").await.is_none(), "a refused create attaches nothing");
+    }
+
+    /// A create adopts only its own retry: the same definition from another holder (node, incarnation) is `409 name_exists`, nothing attached
+    /// (T4.2; red under `mut_create_adopts_other_holder`).
+    #[tokio::test]
+    async fn a_create_of_the_same_definition_from_another_holder_is_name_exists() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (ta, tb) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&ta, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&tb, Arc::clone(&shared)).await;
+        let first = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(request(&node_a, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+        let other = request(&node_b, Method::PUT, "/api/exports/vol1?intent=create&holder=2:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(other.status(), StatusCode::CONFLICT, "another holder's create is not this create's retry");
+        assert!(body_json(other).await["error"].as_str().unwrap().starts_with("name_exists:"));
+        assert!(node_b.get_export_info("vol1").await.is_none(), "a refused create attaches nothing");
     }
 
     /// A create onto its own head while a purge claims it waits: `503` with `Retry-After`, nothing written (T4.2; red under `mut_create_adopts_purging`).
