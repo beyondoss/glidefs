@@ -3505,7 +3505,9 @@ mod tests {
         assert!(router.unsaved_unwind_failures() >= 1, "the failure is counted");
         store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst); // the outage ends
 
-        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
+        // The create's token: a head the unwind could not delete is unclaimed (an uncut head takes no claim) and holds the creator's token, so a
+        // tokenless purge is fenced as it is for any held volume; the owed sweep and instd purge with the token.
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         let status = resp.status();
         let body = http_body_util::BodyExt::collect(resp.into_body()).await.map(|b| b.to_bytes()).unwrap_or_default();
         assert!(status.is_success(), "{status} {}", String::from_utf8_lossy(&body));
@@ -5413,7 +5415,7 @@ mod tests {
         ("detach clean: tag", (2, 0, 3, 0, 0)),
         ("detach clean: retaining delete", (1, 0, 5, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-        ("purge, held on this node", (1, 1, 2, 2, 3)),
+        ("purge, held on this node", (2, 1, 2, 2, 4)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
@@ -5422,7 +5424,7 @@ mod tests {
         ("detach clean: tag", (2, 0, 3, 0, 0)),
         ("detach clean: retaining delete", (1, 0, 5, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-        ("purge, held on this node", (1, 1, 2, 2, 3)),
+        ("purge, held on this node", (2, 1, 2, 2, 4)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach

@@ -1915,6 +1915,11 @@ impl ExportRouter {
         if !glidefs_kernels::purge_gate::image_entry_goes(entry.pool.as_bytes(), entry.manifest.as_bytes(), pool.as_bytes(), name.as_bytes()) {
             return Ok(());
         }
+        self.delete_image_key(name).await
+    }
+
+    /// The image entry's key, through the purge gate. The caller has already decided the entry is the purged volume's own.
+    async fn delete_image_key(&self, name: &str) -> Result<(), RouterError> {
         let path = self.index_image_path(name);
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
             return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
@@ -2027,7 +2032,8 @@ impl ExportRouter {
                         Obs::Err
                     }
                 },
-                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, pool).await {
+                // The plan read the entry (`ReadImage`) and names it ours: delete it, no second GET.
+                P::DeleteImageIf { .. } => match self.delete_image_key(name).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(e);
@@ -8499,7 +8505,7 @@ mod tests {
         let create = body(src, "async fn create_export_once(");
         assert!(create.contains("let fork_vm = fork_manifest(source);"), "a fork takes its source manifest through the fork's manifest intake");
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
-        let read = fork.find("get_snapshot_object(manifest_name, 0x7e57u128, seq)").expect("the fork reads the snapshot from the store");
+        let read = fork.find("get_snapshot_object(manifest_name, snap_inc, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
         let put = fork.find("heads.create_as(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
