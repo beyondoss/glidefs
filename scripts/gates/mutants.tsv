@@ -206,6 +206,7 @@ mut_json_deleted_is_conflict	y	kernels	-
 mut_json_foreign_refusal_done	y	kernels	-
 mut_keep_omits_clock_skew	y	kernels	-
 mut_keymap_insert_drops	y	kernels	-
+mut_image_kind_unchecked	-	glidefs:an_image_entry_of_the_wrong_kind_is_refused	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
