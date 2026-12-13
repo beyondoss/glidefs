@@ -673,6 +673,11 @@ impl ContentStore {
         self
     }
 
+    /// The pool's view of the daemon's metadata store (`None`: a test stand-in with none).
+    pub fn meta(&self) -> Option<&Arc<dyn crate::metastore::MetaStore>> {
+        self.meta.as_ref()
+    }
+
     /// The head register of this pool: `h/{h}/{vol}` in the daemon's metadata store (DESIGN-v5.1 s1, s10). One path for every backend: a store
     /// built without a metadata store has no register, and says so (never an object-store default).
     pub fn heads(&self) -> Result<crate::head::HeadRegister, ContentStoreError> {
