@@ -18,7 +18,7 @@ mut_attach_keeps_deviceless	y	kernels	-
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
 mut_attach_serves_creating	y	kernels	-
 mut_attach_skips_holder_change	y	kernels	P6b
-mut_attach_stamp_unconditional	claimed	glidefs:test_an_attach_stamp_cannot_overwrite_a_purge_claim	GATES-1
+mut_attach_stamp_unconditional	claimed	kernels	GATES-1
 mut_attempts_off_by_one	-	kernels	-
 mut_attempts_retries_permanent	-	kernels	-
 mut_attempts_unbounded	-	kernels	-
