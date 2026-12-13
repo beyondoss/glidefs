@@ -24,7 +24,7 @@ pub mod probe;
 #[cfg(test)]
 mod s3_stub_tests;
 #[cfg(test)]
-mod dynamo_tests;
+pub(crate) mod dynamo_tests;
 
 pub use objects::{CondDelete, CreateOnlyMultipart};
 #[cfg(any(test, feature = "test-utils"))]

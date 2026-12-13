@@ -23,8 +23,7 @@ use glidefs_kernels::key_grammar::{Fam, KeyArgs, build};
 
 #[allow(unused_imports)]
 use crate::metastore::dynamo::DdbApi; // mem_ddb.rs names the trait through its parent
-#[path = "../../../tests/store_contract/mem_ddb.rs"]
-mod mem_ddb;
+use crate::metastore::dynamo_tests::mem_ddb;
 
 const BASE: &str = "test/exports/pool";
 const DB: &str = "test";
