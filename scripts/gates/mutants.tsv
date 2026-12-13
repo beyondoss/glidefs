@@ -428,6 +428,10 @@ mut_ddb_table_missing_is_absent	y	kernels	-
 mut_ddb_limit_ignores_key	y	kernels	-
 mut_pair_ignores_table_identity	y	kernels	-
 mut_pair_ignores_backend	y	kernels	-
+mut_pair_completes_foreign	y	kernels	-
+mut_pair_item_first	y	kernels	-
+mut_repair_over_s3_heads	y	kernels	-
+mut_start_ignores_s3_heads	y	kernels	-
 mut_gate_reuses_stale_validation	y	kernels	-
 mut_ddb_probe_skips_ttl	y	kernels	-
 mut_ddb_probe_skips_protection	y	kernels	-
