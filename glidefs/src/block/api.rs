@@ -4611,7 +4611,7 @@ mod tests {
         let router = create_test_router_with_store(&temp, store.clone()).await;
         let resp = request(&router, Method::PUT, "/api/exports/src", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        let entry = serde_json::json!({"name": "old", "pool": "src", "manifest": "old"}).to_string();
+        let entry = serde_json::json!({"name": "old", "pool": "src", "manifest": "old", "kind": "tag"}).to_string();
         store.inner.put(&object_store::path::Path::from("test/index/images/old.json"), entry.into_bytes().into()).await.unwrap();
         store.reset();
         let resp = request(&router, Method::PUT, "/api/exports/kid", Some(r#"{"size_gb": 0.01, "from": "image:old"}"#)).await;
