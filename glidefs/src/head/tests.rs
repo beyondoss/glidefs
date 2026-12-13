@@ -145,6 +145,43 @@ fn a_head_key_is_the_grammars_and_parses_back() {
     assert_eq!(p.vol_of(full.as_bytes()), b"vol1");
 }
 
+/// The release's one head fmt (DESIGN-v5.2-delta T0.2 b): a head of any other fmt, whatever its CRC says, is refused at decode, loudly (an error naming
+/// it as a legacy head, `glidefs_head_fmt_refused_total{fmt}` counts it) and never served. A head of this release's fmt decodes (the partner).
+/// Red under `mut_head_fmt_unchecked`.
+#[test]
+fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
+    let h = Head {
+        fmt: hk::FMT,
+        vol: 1,
+        inc: 2,
+        ver: 3,
+        tok: 4,
+        life: Life::Live,
+        def: content_id(b"d"),
+        published: 5,
+        cut_hw: 6,
+        indexed: false,
+        manifest: Manifest::Inline(content_id(b"m")),
+        holder: 0,
+        class: hk::Class::DataVolume,
+    };
+    let body = Body { def: b("d"), manifest: b("m") };
+    assert!(decode("k", &encode(&h, &body)).is_ok(), "this release's fmt decodes");
+    let before = head_fmt_refused_count(hk::FMT - 1);
+    for legacy in [hk::FMT - 1, hk::FMT + 1] {
+        // A head an older binary wrote carries its own fmt and a valid CRC over it.
+        let mut x = encode(&Head { fmt: legacy, ..h }, &body).to_vec();
+        let crc = crc_fast::crc32_iscsi(&x[..WIRE_LEN - 4]) as u32;
+        x[WIRE_LEN - 4..WIRE_LEN].copy_from_slice(&crc.to_be_bytes());
+        let err = decode("k", &Bytes::from(x)).unwrap_err();
+        assert!(err.to_string().contains("legacy head"), "{err}");
+    }
+    assert_eq!(head_fmt_refused_count(hk::FMT - 1), before + 1, "the refusal is counted by the fmt it carries");
+    let mut out = String::new();
+    write_prometheus(&mut out);
+    assert!(out.contains(&format!("glidefs_head_fmt_refused_total{{fmt=\"{}\"}}", hk::FMT - 1)), "{out}");
+}
+
 #[test]
 fn the_codec_round_trips_and_refuses_a_foreign_body() {
     let h = Head {

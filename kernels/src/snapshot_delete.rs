@@ -1,0 +1,213 @@
+//! A snapshot's delete as a step machine (DESIGN-v5.1 s7.2, DESIGN-v5.2-delta CT 4.6), proven with Verus. `ExportRouter::delete_export_snapshot` performs the
+//! request [`Next`] names and feeds the reply back as an [`Obs`]; the order, and what a failure does, are here.
+//!
+//! The order: PUT the snapshot's tomb (create-only; from then on no list serves the snapshot and no fork reads it), delete its index entry, delete its owner
+//! markers, report. No request deletes the snapshot object: the collector is the only object deleter (D13) and removes it once its tomb is persistent
+//! (`gc_pass`: object first, then the tomb). [`Next`] has no such request, so no plan, mutant or otherwise, can ask for one.
+//!
+//! * Safety [`thm_the_tomb_precedes_every_other_write`]: the entry is deleted only after the tomb landed, and the markers only after the entry went, so a
+//!   crash anywhere leaves a tombed snapshot (unreadable) or a tombed snapshot with a stale entry or marker that the retry clears, never a readable snapshot
+//!   with no entry or marker.
+//! * Fail loud [`thm_a_failed_step_ends_the_delete_in_an_error`]: an error is never a fall-through to `Done`; the caller retries the whole (idempotent) delete.
+//! * Liveness [`lemma_a_delete_ends`] (ranking: the phase) and [`lemma_a_delete_whose_steps_land_is_done`] (the partner of the error: steps that land end `Done`).
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/snapshot_delete.rs` must fail too):
+//! `mut_snapshot_delete_ix_before_tomb`, `mut_snapshot_delete_markers_before_ix`, `mut_snapshot_delete_error_is_done`; liveness partner
+//! `mut_snapshot_delete_stops_after_the_tomb`.
+
+use vstd::prelude::*;
+
+verus! {
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// The tomb PUT is in flight.
+    Tomb,
+    /// The index entry delete is in flight.
+    Entry,
+    /// The owner-marker deletes are in flight.
+    Markers,
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Del {
+    pub phase: Phase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fail {
+    /// A step failed: the delete is not done and the caller retries it whole.
+    Step,
+    /// A step after the delete ended.
+    Ended,
+}
+
+/// The request the production performs next. There is no request that deletes the snapshot object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Next {
+    /// PUT `s/{h}/{vol}/{inc}/{seq}.tomb`, create-only (an existing tomb is success). Reply `Ok` or `Err`.
+    PutTomb,
+    /// Delete `D/ix/{vol}/{inc}/{seq}` (a missing entry is success). Reply `Ok` or `Err`.
+    DeleteEntry,
+    /// Delete every owner marker of the sequence (none is success). Reply `Ok` or `Err`.
+    DeleteMarkers,
+    /// The snapshot is deleted.
+    Done,
+    /// The delete ends loudly.
+    Fail(Fail),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Obs {
+    Ok,
+    Err,
+}
+
+pub open spec fn start_spec() -> Del {
+    Del { phase: if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") { Phase::Entry } else { Phase::Tomb } }
+}
+
+pub open spec fn first_spec() -> Next {
+    if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") { Next::DeleteEntry } else { Next::PutTomb }
+}
+
+pub fn start() -> (r: (Del, Next))
+    ensures
+        r.0 == start_spec(),
+        r.1 == first_spec(),
+{
+    if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") {
+        (Del { phase: Phase::Entry }, Next::DeleteEntry)
+    } else {
+        (Del { phase: Phase::Tomb }, Next::PutTomb)
+    }
+}
+
+pub open spec fn step_spec(d: Del, o: Obs) -> (Del, Next) {
+    match (d.phase, o) {
+        (Phase::Ended, _) => (d, Next::Fail(Fail::Ended)),
+        (Phase::Tomb, Obs::Ok) => if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") {
+            (Del { phase: Phase::Markers }, Next::DeleteMarkers)
+        } else if cfg!(feature = "mut_snapshot_delete_markers_before_ix") {
+            (Del { phase: Phase::Markers }, Next::DeleteMarkers)
+        } else {
+            (Del { phase: Phase::Entry }, Next::DeleteEntry)
+        },
+        (Phase::Entry, Obs::Ok) => if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") {
+            (Del { phase: Phase::Tomb }, Next::PutTomb)
+        } else if cfg!(feature = "mut_snapshot_delete_stops_after_the_tomb") {
+            (Del { phase: Phase::Ended }, Next::Done)
+        } else {
+            (Del { phase: Phase::Markers }, Next::DeleteMarkers)
+        },
+        (Phase::Markers, Obs::Ok) => if cfg!(feature = "mut_snapshot_delete_markers_before_ix") {
+            (Del { phase: Phase::Entry }, Next::DeleteEntry)
+        } else {
+            (Del { phase: Phase::Ended }, Next::Done)
+        },
+        (_, Obs::Err) => if cfg!(feature = "mut_snapshot_delete_error_is_done") {
+            (Del { phase: Phase::Ended }, Next::Done)
+        } else {
+            (Del { phase: Phase::Ended }, Next::Fail(Fail::Step))
+        },
+    }
+}
+
+pub fn step(d: Del, o: Obs) -> (r: (Del, Next))
+    ensures
+        r == step_spec(d, o),
+{
+    match (d.phase, o) {
+        (Phase::Ended, _) => (d, Next::Fail(Fail::Ended)),
+        (Phase::Tomb, Obs::Ok) => if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") {
+            (Del { phase: Phase::Markers }, Next::DeleteMarkers)
+        } else if cfg!(feature = "mut_snapshot_delete_markers_before_ix") {
+            (Del { phase: Phase::Markers }, Next::DeleteMarkers)
+        } else {
+            (Del { phase: Phase::Entry }, Next::DeleteEntry)
+        },
+        (Phase::Entry, Obs::Ok) => if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") {
+            (Del { phase: Phase::Tomb }, Next::PutTomb)
+        } else if cfg!(feature = "mut_snapshot_delete_stops_after_the_tomb") {
+            (Del { phase: Phase::Ended }, Next::Done)
+        } else {
+            (Del { phase: Phase::Markers }, Next::DeleteMarkers)
+        },
+        (Phase::Markers, Obs::Ok) => if cfg!(feature = "mut_snapshot_delete_markers_before_ix") {
+            (Del { phase: Phase::Entry }, Next::DeleteEntry)
+        } else {
+            (Del { phase: Phase::Ended }, Next::Done)
+        },
+        (_, Obs::Err) => if cfg!(feature = "mut_snapshot_delete_error_is_done") {
+            (Del { phase: Phase::Ended }, Next::Done)
+        } else {
+            (Del { phase: Phase::Ended }, Next::Fail(Fail::Step))
+        },
+    }
+}
+
+/// What the store holds, as far as the order is concerned: the tomb, then the entry, then the markers go in that order.
+pub open spec fn tomb_done(d: Del) -> bool {
+    d.phase is Entry || d.phase is Markers || d.phase is Ended
+}
+
+/// Safety: the entry delete is requested only from the phase the tomb's success led to, and the marker delete only from the entry's.
+pub proof fn thm_the_tomb_precedes_every_other_write(d: Del, o: Obs)
+    ensures
+        step_spec(d, o).1 is DeleteEntry ==> (d.phase is Tomb && o is Ok),
+        step_spec(d, o).1 is DeleteMarkers ==> (d.phase is Entry && o is Ok),
+        step_spec(d, o).1 is PutTomb ==> false,
+        first_spec() == Next::PutTomb,
+{
+}
+
+/// Fail loud: an error ends the delete in `Fail`, and no `Done` follows an error.
+pub proof fn thm_a_failed_step_ends_the_delete_in_an_error(d: Del)
+    requires
+        !(d.phase is Ended),
+    ensures
+        step_spec(d, Obs::Err).1 == Next::Fail(Fail::Step),
+{
+}
+
+/// A `Done` only follows the markers' success.
+pub proof fn thm_done_follows_only_the_markers(d: Del, o: Obs)
+    ensures
+        step_spec(d, o).1 is Done ==> (d.phase is Markers && o is Ok),
+{
+}
+
+/// The ranking that ends every delete: the phase.
+pub open spec fn rank(d: Del) -> int {
+    match d.phase {
+        Phase::Tomb => 3,
+        Phase::Entry => 2,
+        Phase::Markers => 1,
+        Phase::Ended => 0,
+    }
+}
+
+/// Liveness: every observation of a running delete advances it or ends it.
+pub proof fn lemma_a_delete_ends(d: Del, o: Obs)
+    requires
+        !(d.phase is Ended),
+    ensures
+        rank(step_spec(d, o).0) < rank(d),
+{
+}
+
+/// Partner of the error: steps that land take the delete through its three requests to `Done`.
+pub proof fn lemma_a_delete_whose_steps_land_is_done()
+    ensures
+        ({
+            let (d0, n0) = (start_spec(), first_spec());
+            let (d1, n1) = step_spec(d0, Obs::Ok);
+            let (d2, n2) = step_spec(d1, Obs::Ok);
+            let (_d3, n3) = step_spec(d2, Obs::Ok);
+            n0 == Next::PutTomb && n1 == Next::DeleteEntry && n2 == Next::DeleteMarkers && n3 == Next::Done
+        }),
+{
+}
+
+} // verus!

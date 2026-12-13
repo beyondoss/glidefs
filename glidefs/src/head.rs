@@ -138,14 +138,29 @@ fn live_peer_halt(key: &str) -> Error {
     }
 }
 
+/// `glidefs_head_fmt_refused_total{fmt}`: heads refused at decode because their `fmt` is not this release's (DESIGN-v5.2-delta T0.2 b), by the `fmt`
+/// they carry. Anything an older binary wrote into the wiped store is visible here and inert: never served, never fast-purged.
+static HEAD_FMT_REFUSED: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+
 /// The Prometheus text for the head register's counters.
 pub fn write_prometheus(out: &mut String) {
     use std::fmt::Write;
+    let _ = writeln!(out, "# HELP glidefs_head_fmt_refused_total Heads refused at decode: their fmt is not this release's (legacy head), by fmt");
+    let _ = writeln!(out, "# TYPE glidefs_head_fmt_refused_total counter");
+    for (fmt, n) in HEAD_FMT_REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        let _ = writeln!(out, "glidefs_head_fmt_refused_total{{fmt=\"{fmt}\"}} {n}");
+    }
     let _ = writeln!(out, "# HELP glidefs_same_token_live_peer_total Commits that halted because another live writer holds the same token (DESIGN-v5.1 s4.3), by volume");
     let _ = writeln!(out, "# TYPE glidefs_same_token_live_peer_total counter");
     for (vol, n) in LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
         let _ = writeln!(out, "glidefs_same_token_live_peer_total{{volume=\"{vol}\"}} {n}");
     }
+}
+
+/// How many heads of `fmt` were refused at decode (tests).
+#[cfg(test)]
+pub(crate) fn head_fmt_refused_count(fmt: u32) -> u64 {
+    HEAD_FMT_REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&fmt).copied().unwrap_or(0)
 }
 
 /// How many times `vol`'s commits halted as a live peer (tests).
@@ -231,7 +246,16 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
         holder: u128::from_be_bytes(take(&mut s)),
         class_tag: take::<1>(&mut s)[0],
     };
-    let fresh = hk::decode(&w, WIRE_LEN, crc_ok).ok_or_else(|| bad("the kernel refuses its fields"))?;
+    let Some(fresh) = hk::decode(&w, WIRE_LEN, crc_ok) else {
+        // The release's one head fmt (T0.2 b): the kernel refuses any other; a head of another fmt is counted by the fmt it carries and named a legacy
+        // head, so anything an older binary wrote into the wiped store is visible and inert (never served, never fast-purged).
+        if w.fmt != hk::FMT {
+            *HEAD_FMT_REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(w.fmt).or_default() += 1;
+            tracing::error!(key, fmt = w.fmt, want = hk::FMT, "a legacy head: its fmt is not this release's; refused, never served");
+            return Err(bad("a legacy head: its fmt is not this release's"));
+        }
+        return Err(bad("the kernel refuses its fields"));
+    };
     let rest = &bytes[WIRE_LEN..];
     let def_len = u32::from_be_bytes(rest[..4].try_into().expect("4 bytes")) as usize;
     if rest.len() < 4 + def_len {

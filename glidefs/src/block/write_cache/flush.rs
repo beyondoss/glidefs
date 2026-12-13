@@ -2533,12 +2533,14 @@ impl WriteCache<Active> {
         // removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
         // (`glidefs_kernels::snapshot_owner::a_removed_closed_marker_has_no_late_cut_to_stop`).
         use glidefs_kernels::cut_plan::{start, step, Fail, Next, Obs, Req};
-        use glidefs_kernels::copy_verdict::CutHead;
+        use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead};
         let mut stats = FlushStats::default();
         let mut manifest_bytes = Vec::new();
         let mut manifest_etag = None;
         let mut acked_manifest = None;
         let mut error: Option<CacheError> = None;
+        // What the cut's W-cut left in the head: the recheck judges the fresh head against it.
+        let mut commit = CutCommit { inc: 0, published: 0, man: 0, ver: 0 };
         let (mut cut, mut next) = start(Req { owned: owner.is_some() });
         loop {
             let obs = match next {
@@ -2566,15 +2568,12 @@ impl WriteCache<Active> {
                         Ok(bytes) => {
                             manifest_bytes = bytes;
                             // What the W-cut left in the head: the recheck compares the fresh head with it (`copy_verdict::cut_recheck`).
-                            let (inc, man, ver) = match self.head_handle() {
-                                Some(h) => {
-                                    manifest_etag = Some(h.etag().await);
-                                    let (head, _) = h.current().await;
-                                    (head.inc, crate::head::manifest_id(&head.manifest), head.ver)
-                                }
-                                None => (0, 0, 0),
-                            };
-                            Obs::Committed { published, cut_hw, inc, man, ver }
+                            if let Some(h) = self.head_handle() {
+                                manifest_etag = Some(h.etag().await);
+                                let (head, _) = h.current().await;
+                                commit = CutCommit { inc: head.inc, published, man: crate::head::manifest_id(&head.manifest), ver: head.ver };
+                            }
+                            Obs::Committed { published, cut_hw }
                         }
                         Err(e) => {
                             error = Some(e.into());
@@ -2631,16 +2630,20 @@ impl WriteCache<Active> {
                         None => Err("no head handle".to_string()),
                     };
                     match read {
-                        Ok(r) => Obs::Head(match r {
-                            None => CutHead::Absent,
-                            Some(r) => CutHead::Present {
-                                inc: r.head().inc,
-                                purging: r.head().life == crate::head::HeadLife::Purging,
-                                published: r.head().published,
-                                man: crate::head::manifest_id(&r.head().manifest),
-                                ver: r.head().ver,
+                        // `copy_verdict::cut_recheck` judges the fresh head against the cut's own commit; the plan acts on its verdict.
+                        Ok(r) => Obs::Rechecked(cut_recheck(
+                            commit,
+                            match r {
+                                None => CutHead::Absent,
+                                Some(r) => CutHead::Present {
+                                    inc: r.head().inc,
+                                    purging: r.head().life == crate::head::HeadLife::Purging,
+                                    published: r.head().published,
+                                    man: crate::head::manifest_id(&r.head().manifest),
+                                    ver: r.head().ver,
+                                },
                             },
-                        }),
+                        )),
                         Err(e) => {
                             warn!(error = %e, "the cut's recheck could not read the head: the snapshot is tombed");
                             Obs::Err

@@ -3,18 +3,13 @@
 //! `mut_cut_plan_unfenced_is_persisted`, and the liveness partners `mut_cut_plan_refuses_a_cut_commit`, `mut_cut_plan_expires_early`,
 //! `mut_cut_plan_gives_up_at_once`.
 use glidefs_kernels::cut_plan::{start, step, Cut, Fail, Next, Obs, Req};
-use glidefs_kernels::copy_verdict::CutHead;
+use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict, Why};
 
 const INC: u128 = 7;
 const MAN: u128 = 11;
 
-/// The head a recheck reads when nothing moved since the cut's commit at `published`.
-fn head(published: u64) -> CutHead {
-    CutHead::Present { inc: INC, purging: false, published, man: MAN, ver: 3 }
-}
-
 fn committed_obs(published: u64, cut_hw: u64) -> Obs {
-    Obs::Committed { published, cut_hw, inc: INC, man: MAN, ver: 2 }
+    Obs::Committed { published, cut_hw }
 }
 
 const OWNED: Req = Req { owned: true };
@@ -163,12 +158,21 @@ fn a_reply_the_machine_did_not_ask_for_ends_the_cut() {
     assert_eq!(step(c, Obs::Put, true).1, Next::Fail(Fail::Protocol));
 }
 
-/// A plain cut driven to its snapshot PUT and past it: the state that waits for the recheck's head.
+/// A plain cut driven to its snapshot PUT and past it: the state that waits for the recheck's verdict.
 fn rechecking() -> Cut {
     let (c, _) = committed(PLAIN, 1, 2, 2, true);
     let (c, n) = step(c, Obs::Put, true);
     assert_eq!(n, Next::Recheck);
     c
+}
+
+/// The verdict production feeds back: `copy_verdict::cut_recheck` of the cut's commit (slot 2) against the head the recheck read.
+fn verdict_of(head: CutHead) -> Obs {
+    Obs::Rechecked(cut_recheck(CutCommit { inc: INC, published: 2, man: MAN, ver: 2 }, head))
+}
+
+fn head(published: u64) -> CutHead {
+    CutHead::Present { inc: INC, purging: false, published, man: MAN, ver: 3 }
 }
 
 #[test]
@@ -182,7 +186,7 @@ fn a_head_that_still_names_the_cut_is_indexed_and_the_indexed_cut_is_persisted()
         assert_eq!(n, Next::PutSnapshot { slot: 2 });
         let (c, n) = step(c, Obs::Put, true);
         assert_eq!(n, Next::Recheck);
-        let (c, n) = step(c, Obs::Head(head(2)), true);
+        let (c, n) = step(c, verdict_of(head(2)), true);
         assert_eq!(n, Next::PutIx { slot: 2 });
         assert_eq!(step(c, Obs::Put, true).1, Next::Done { slot: 2, persisted: true });
     }
@@ -190,16 +194,18 @@ fn a_head_that_still_names_the_cut_is_indexed_and_the_indexed_cut_is_persisted()
 
 #[test]
 fn a_head_that_moved_gone_or_purging_tombs_the_snapshot_and_fails_the_cut() {
-    // red: mut_cut_plan_refused_cut_indexed, mut_cut_plan_index_without_recheck
+    // red: mut_cut_plan_refused_cut_indexed, mut_cut_plan_index_without_recheck, and `copy_verdict`'s mut_cut_reports_without_recheck
     let moved = [
-        head(3),
-        CutHead::Present { inc: INC, purging: false, published: 2, man: MAN + 1, ver: 3 },
-        CutHead::Present { inc: INC + 1, purging: false, published: 2, man: MAN, ver: 3 },
-        CutHead::Present { inc: INC, purging: true, published: 2, man: MAN, ver: 3 },
-        CutHead::Absent,
+        (head(3), Why::CutHeadMoved),
+        (CutHead::Present { inc: INC, purging: false, published: 2, man: MAN + 1, ver: 3 }, Why::CutHeadMoved),
+        (CutHead::Present { inc: INC + 1, purging: false, published: 2, man: MAN, ver: 3 }, Why::HeadOfAnotherInc),
+        (CutHead::Present { inc: INC, purging: true, published: 2, man: MAN, ver: 3 }, Why::HeadPurging),
+        (CutHead::Absent, Why::CutHeadGone),
     ];
-    for h in moved {
-        let (c, n) = step(rechecking(), Obs::Head(h), true);
+    for (h, why) in moved {
+        let obs = verdict_of(h);
+        assert_eq!(obs, Obs::Rechecked(Verdict::Refuse(why)), "{h:?}");
+        let (c, n) = step(rechecking(), obs, true);
         assert_eq!(n, Next::PutTomb { slot: 2 }, "{h:?}");
         assert_eq!(step(c, Obs::Put, true).1, Next::Fail(Fail::CutRefused), "{h:?}");
     }
@@ -210,12 +216,12 @@ fn a_head_that_moved_gone_or_purging_tombs_the_snapshot_and_fails_the_cut() {
 #[test]
 fn a_promote_flag_that_moves_the_head_version_does_not_refuse_the_cut() {
     let h = CutHead::Present { inc: INC, purging: false, published: 2, man: MAN, ver: 99 };
-    assert_eq!(step(rechecking(), Obs::Head(h), true).1, Next::PutIx { slot: 2 });
+    assert_eq!(step(rechecking(), verdict_of(h), true).1, Next::PutIx { slot: 2 });
 }
 
 #[test]
 fn an_index_put_that_keeps_failing_is_tried_its_bound_then_tombed() {
-    let (mut c, mut n) = step(rechecking(), Obs::Head(head(2)), true);
+    let (mut c, mut n) = step(rechecking(), verdict_of(head(2)), true);
     let mut puts = 0;
     while matches!(n, Next::PutIx { .. }) && puts < 20 {
         puts += 1;
