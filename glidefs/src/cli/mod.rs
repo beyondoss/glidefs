@@ -138,6 +138,14 @@ pub enum Commands {
         /// reclaimed. Releases the total-wipe guard for the named pool, and only while its head register lists no head. Repeatable.
         #[arg(long = "pool-drained")]
         pool_drained: Vec<String>,
+        /// This collector's id (DESIGN-v5.1 s5.1): the segment of its pass records `P/gc.pass/{id}/{boot}/{pass}`. Stable across restarts; two
+        /// collectors never share one. Required for a collection run.
+        #[arg(long)]
+        collector_id: Option<String>,
+        /// Operator-driven (s5.4): declare this root's object key LOST (a head `{pool}/h/..` or snapshot that cannot be read). The pass then holds
+        /// every key under that root's own incarnation and goes on without its names. Repeatable. Asserts the root is unservable.
+        #[arg(long)]
+        quarantine: Vec<String>,
     },
     /// Metadata store operator acts.
     Metastore {
