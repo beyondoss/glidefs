@@ -3456,6 +3456,7 @@ impl ExportRouter {
             self.refuse_tag_of_export(name, tag).await?;
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), self.export_inc(name)?, result.sequence))).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
+            Self::record_own_image(&content_store, &cache, name, tag).await?;
             self.index_image(tag, &pool, tag).await?;
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
         }
@@ -3533,6 +3534,16 @@ impl ExportRouter {
     /// The tag is stored within the export's S3 namespace, so it can be used
     /// as `manifest_name` when forking. Caller should snapshot first if they
     /// want the tag to include all dirty data.
+    /// The head records that an image entry may name this volume (`head.indexed`, `W-promote`: before the index write, DESIGN-v5.1 s2), so a
+    /// purge's plan takes the slow path and removes the volume's own entry (`purge_plan::Next::ReadImage`). Only a tag that carries the volume's
+    /// own name is the entry a purge deletes (`purge_gate::image_entry_goes`); idempotent.
+    async fn record_own_image(content_store: &ContentStore, cache: &WriteCache<Active>, name: &str, tag: &str) -> Result<(), RouterError> {
+        if tag != name {
+            return Ok(());
+        }
+        content_store.heads()?.promote(name, { let (g, l) = cache.held_token(); crate::block::fence::compose_token(g, l) }).await.map_err(|e| RouterError::ContentStore(e.into()))
+    }
+
     pub async fn tag_export(&self, name: &str, tag: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
         validate_export_name(tag)?;
@@ -3551,6 +3562,7 @@ impl ExportRouter {
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
         // A tag is a named, forkable manifest — register it in the image index
         // so it resolves via `from: "image:<tag>"`.
+        Self::record_own_image(&content_store, &cache, name, tag).await?;
         self.index_image(tag, &pool, tag).await?;
         info!("Tagged export '{}' as '{}'", name, tag);
         Ok(())

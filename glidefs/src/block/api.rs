@@ -4882,7 +4882,7 @@ mod tests {
         store.reset();
         // The name's definition and the source's index entry are read together: each GET waits for the other to be in flight, so a serial
         // resolve (`mut_serial_resolve`) fails its first read and the fork is not created.
-        *store.rendezvous.lock().unwrap() = Some(("/fork1/export.json", "index/snapshots/", Arc::new(tokio::sync::Barrier::new(2))));
+        *store.rendezvous.lock().unwrap() = Some(("/fork1/export.json", "/ix/", Arc::new(tokio::sync::Barrier::new(2))));
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
         let resp = request(&router, Method::PUT, "/api/exports/fork1", Some(&from)).await;
         *store.rendezvous.lock().unwrap() = None;
@@ -4906,22 +4906,22 @@ mod tests {
         store.reset();
         let resp = request(&router2, Method::PUT, "/api/exports/fork1", Some(r#"{"size_gb": 0.01}"#)).await;
         assert!(resp.status().is_success(), "re-attach: {}", resp.status());
-        assert_eq!(store.count("GET", "index/snapshots/"), 0, "a re-attach with no `from` reads no source:\n{}", store.table());
+        assert_eq!(store.count("GET", "/ix/"), 0, "a re-attach with no `from` reads no source:\n{}", store.table());
         // A fork PUT re-sent to a node that does not hold the volume (`from` still set) also reads the source, in the same round trip as the
         // definition: one extra GET and no extra latency. Callers that re-attach send no `from` (instd's `fork_inner`).
         let router3 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
         store.reset();
         let resp = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
         assert!(resp.status().is_success(), "re-sent fork: {}", resp.status());
-        assert_eq!(store.count("GET", "index/snapshots/"), 1, "{}", store.table());
+        assert_eq!(store.count("GET", "/ix/"), 1, "{}", store.table());
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/fork1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         eprintln!("== PURGE requests ==\n{}", store.table());
         eprintln!("PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
-        // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
-        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
-        assert_eq!(store.total("LIST"), 2, "{}", store.table());
+        // A never-snapshotted fork's purge takes `purge_plan`'s fast path: no LIST at all (it listed its two per-name prefixes before).
+        assert_eq!(store.count("LIST", "/ix/"), 0, "{}", store.table());
+        assert_eq!(store.total("LIST"), 0, "{}", store.table());
     }
 
     /// D29: a snapshot restored into its own volume's name is refused with 409 and writes nothing.
@@ -5212,7 +5212,7 @@ mod tests {
         router.set_lookup_gate(Some(Arc::clone(&gate)));
         let put = {
             let router = Arc::clone(&router);
-            let from = format!("snapshot:base@{}", snap.sequence);
+            let from = format!("snapshot:{}", snap.snapshot_id);
             tokio::spawn(async move {
                 let put_req: CreateVolumeRequest = serde_json::from_str(r#"{"size_gb": 0.01}"#).unwrap();
                 let from_ref = FromRef::parse(Some(&from)).unwrap();
@@ -5350,7 +5350,7 @@ mod tests {
         let id = body["snapshot_id"].as_str().unwrap().to_string();
         let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}"}}"#);
         // The snapshot's manifest is in the cache (its PUT put it there). Rewrite the object: same bytes, a new ETag.
-        let key = store.seen.lock().unwrap().iter().rev().find(|(v, k)| *v == "PUT" && k.contains("/snapshots/base/")).map(|(_, k)| k.clone()).expect("the snapshot PUT");
+        let key = store.seen.lock().unwrap().iter().rev().find(|(v, k)| *v == "PUT" && k.contains("/s/") && !k.ends_with(".purged")).map(|(_, k)| k.clone()).expect("the snapshot PUT");
         let path = object_store::path::Path::from(key.as_str());
         use object_store::ObjectStore as _;
         let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
@@ -5362,16 +5362,16 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED, "the fork survives a stale cache entry");
         assert_eq!(router.fork_stale_cache_retries(), 1, "the retry is counted");
         // Attempt 1 (cached): PUT child, HEAD recheck (moved), DELETE child. Attempt 2 (store): GET source, PUT child, HEAD recheck, PUT definition.
-        assert_eq!(store.count("HEAD", "/snapshots/base/"), 2, "{}", store.table());
+        assert_eq!(store.count("HEAD", "/s/"), 2, "{}", store.table());
         assert_eq!(store.count("DELETE", &format!("/{}", crate::head::key_of("stale1"))), 1, "the first child is rolled back:\n{}", store.table());
-        assert_eq!(store.count("GET", "/snapshots/base/"), 1, "the retry reads the store:\n{}", store.table());
+        assert_eq!(store.count("GET", "/s/"), 1, "the retry reads the store:\n{}", store.table());
         assert_eq!(store.count("PUT", "/stale1/export.json"), 1, "{}", store.table());
 
         // Cached again by the retry: the next fork is the plain path.
         store.reset();
         let resp = request(&router, Method::PUT, "/api/exports/stale2", Some(&from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        assert_eq!(store.count("HEAD", "/snapshots/base/"), 1, "{}", store.table());
+        assert_eq!(store.count("HEAD", "/s/"), 1, "{}", store.table());
         assert_eq!(store.count("DELETE", "/h/"), 0, "{}", store.table());
         assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
     }
