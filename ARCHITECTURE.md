@@ -431,12 +431,14 @@ Forking a VM copies the VolumeManifest — a compact binary blob mapping chunk i
 ```
 router.create_export(config, fork_from="parent-vm")
     │
-    ├── HeadRegister::read("parent-vm")            ← GET h/{h}/parent-vm (~53KB for 1TB); a snapshot: its manifest object (never cached); a base: `BaseCache`,
+    ├── cut_for_fork("parent-vm")                  ← (a live volume only, CT 3.5) GET its head (Creating: SourceNotLive; not held here: SourceNotHeld), then a cut
+    │                                                (`snapshot_export`): the fork continues as a fork of that snapshot, and the cut is deleted when the fork ends
+    ├── snapshot: its manifest object (never cached); a base: `BaseCache`,
     │                                                one GET conditional on the cached ETag (304: cached bytes; `cache_kernel::serve`), the boot-set likewise
     ├── VolumeManifest::deserialize()              ← parse binary GLVM
     ├── WriteCache::open_fresh_active(config)      ← empty SparseStateMap (all NotPresent)
     ├── HeadRegister::create("fork-vm", tok, life, def, manifest)   ← create-only PUT h/{h}/fork-vm; `create_kernel::step` picks `life`:
-    │                                                a base fork is born Live (no recheck, no second PUT); snapshot/tag/volume: Creating
+    │                                                a base fork is born Live (no recheck, no second PUT); snapshot/tag: Creating (a fork of a live volume is a snapshot fork)
     ├── source recheck (copy_verdict)              ← (Creating only) the source is still the version the fork read, else roll the child back
     │       (a snapshot fork reads the source volume's head in the same step: a Purging head refuses, no head is a wiped volume's snapshot, never assumed live: `copy_verdict::fork_source_read`; +1 GET, no PUT/COPY)
     └── HeadHandle::live()                         ← (Creating only) Creating → Live (one conditional PUT)
@@ -937,7 +939,7 @@ basis for dead-node recovery: kill the node holding a mapping, the bytes stay ad
 
 | Index | Key | S3 location | Resolves a… | Written by |
 |-------|-----|-------------|-------------|------------|
-| **Volume** | volume name + the caller's pool | the head `{db_path}/exports/{pool}/h/{h}/{name}` | `volume:<name>` + `from_pool`/`from_inc` → `(pool, head)` | the create, a resize (`head.def`) |
+| **Volume** | volume name + the caller's pool | the head `{db_path}/exports/{pool}/h/{h}/{name}` | `volume:<name>` + `from_pool`/`from_inc` → `(pool, head)`; the fork cuts it (`cut_for_fork`, CT 3.5) | the create, a resize (`head.def`) |
 | **Image** | image name | `{db_path}/index/images/{name}.json` | `image:<name>` → `(pool, bases/{name})`; the entry stores its `kind` (`base` or `tag`, CT 3.12) and a read or write of an entry whose kind is not its manifest's (`bases/` prefix) is refused (`ImageEntry::check`); an entry with no `kind` is not read | bless (HTTP + `glidefs bless` CLI) and `promote-base` (`index_image` / `registry::index_image_entry`) |
 | **Snapshot** | `{volume}@{seq}` | `{db_path}/index/snapshots/{id}.json` | `snapshot:<id>` → `(pool, volume, sequence)` | `snapshot_export` (`save_snapshot_entry`) |
 
@@ -1340,4 +1342,4 @@ Snapshot objects are inc-keyed: `s/{h}/{vol}/{inc}/{seq}` (manifest), `so/{h}/{v
 
 **Head fmt.** `head_kernel::FMT` is 2, this release's only fmt: `decode` refuses any other (`mut_head_fmt_unchecked`), `HeadHandle::decode` logs it as a legacy head and counts `glidefs_head_fmt_refused_total{fmt}`.
 
-S3 requests, before to after (n = 1, in-memory store, `request_budget`): a cut with nothing dirty GET 1 to 2 (the recheck's head GET); a tag of a cut volume was one manifest copy and an epoch move, now a cut plus the pointer: GET 4, HEAD 1, PUT 5; a snapshot delete was a manifest DELETE plus marker deletes, now PUT 1 (tomb), LIST 1 (markers), DELETE 1 (index entry) and no object DELETE; a fork from a snapshot HEAD 1 to 2 (the tomb).
+S3 requests, before to after (n = 1, in-memory store, `request_budget`): a fork of a live volume (`from: "volume:<name>"`) is a cut of the volume and a fork of that snapshot (CT 3.5; `ForkSource::Head` and the head-manifest copy are gone, so no head-to-head hop exists; a name with no head is no source either: a tag is a pointer, so no tag-to-head hop), the cut deleted after: a fork of a live volume is a snapshot fork plus the cut (`request_budget` "fork of a live volume": the numbers there), and a volume this node does not hold is refused 409 `fork_source_not_held` (only the holder cuts); a cut the fork could not delete stays listed and counts `glidefs_fork_cuts_leaked`; a cut with nothing dirty GET 1 to 2 (the recheck's head GET); a tag of a cut volume was one manifest copy and an epoch move, now a cut plus the pointer: GET 4, HEAD 1, PUT 5; a snapshot delete was a manifest DELETE plus marker deletes, now PUT 1 (tomb), LIST 1 (markers), DELETE 1 (index entry) and no object DELETE; a fork from a snapshot HEAD 1 to 2 (the tomb).

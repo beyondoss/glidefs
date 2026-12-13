@@ -273,6 +273,11 @@ pub enum RouterError {
     #[error("fork source '{0}' is still completing its head; retry the request")]
     SourceNotLive(String),
 
+    /// A fork of a live volume is a cut of it plus a fork of that snapshot (DESIGN-v5.2 CT 3.5), and only the node that holds the volume can cut.
+    /// This node does not (409): the caller forks a snapshot of the volume, or sends the request to the holder.
+    #[error("fork source '{0}' is not held by this node: a fork of a live volume cuts it here; fork a snapshot of it instead")]
+    SourceNotHeld(String),
+
     /// The manifest of a volume the index lists is not in the store (`get_manifest` answered `None`). The same text as
     /// `Manifest`'s, a typed variant: the API answers it `404 manifest_missing:` so a client never reads the text.
     #[error("Manifest error: manifest '{0}' not found")]
@@ -839,6 +844,8 @@ pub struct ExportRouter {
     /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
     /// find a fork child's pool; documented in ARCHITECTURE.md).
     owed_fork_children: parking_lot::Mutex<std::collections::HashMap<String, u128>>,
+    /// Cuts of forks of live volumes whose delete failed (`glidefs_fork_cuts_leaked`).
+    fork_cuts_leaked: std::sync::atomic::AtomicU64,
     /// The purge claims this process made (`W-claim`, the head `Purging`): the purge's own version, which its last step deletes
     /// (`purge_s3_state`). A purge in another process, or after a restart, resumes the claim from the head (`HeadRegister::resume_claim`).
     purge_claims: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Claim>>,
@@ -1254,6 +1261,7 @@ impl ExportRouter {
             device_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            fork_cuts_leaked: std::sync::atomic::AtomicU64::new(0),
             purge_claims: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_incs: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_clean_reads: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -1731,7 +1739,8 @@ impl ExportRouter {
                 if at != Some(inc) && !cfg!(feature = "mut_volume_source_ignores_inc") {
                     return Err(RouterError::SourceNotFound(format!("volume:{name}")));
                 }
-                // Fork from the volume's current committed manifest, which lives at `manifests/{name}` within the volume's pool.
+                // Only the volume's pool and name resolve here: the fork cuts the volume and forks that snapshot (`cut_for_fork`, CT 3.5), at the
+                // create, so a re-attach that names this source (its `from` is ignored) cuts nothing.
                 if name.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
                     return Err(RouterError::BaseNotByImage(format!("volume:{name}")));
                 }
@@ -2290,17 +2299,45 @@ impl ExportRouter {
         self.owed_fork_children.lock().len()
     }
 
-    /// A volume's manifest as its head holds it, with the head's version (what a fork's recheck compares). `None`: no head.
-    async fn read_head_manifest(&self, cs: &ContentStore, name: &str, child: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
+    /// A volume's own manifest as its head holds it (a resize or a reconstitute into the SAME name: no copy, so no hop). `None`: no head.
+    async fn read_own_head_manifest(&self, cs: &ContentStore, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
         let Some(read) = cs.heads()?.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
-        // A fork copies only an acknowledged head: a `Creating` one is a create whose `Live` PUT has not landed (or never will). The read that
-        // takes the manifest is the check, so no window lies between a check and the read.
-        // (A volume attaching its own `Creating` head, `child == name`, takes it as it is: completing it is the create kernel's.)
-        if name != child && read.head().life == crate::head::HeadLife::Creating && !cfg!(feature = "mut_fork_copies_creating_source") {
-            return Err(RouterError::SourceNotLive(name.to_string()));
-        }
         let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
         Ok(Some(StoreObject::new(Arc::new(vm), Some(read.etag))))
+    }
+
+    /// A fork of a live volume is a cut of it and a fork of that snapshot (DESIGN-v5.2 CT 3.5): no head's manifest is copied, so no head-to-head
+    /// hop exists. Returns the cut's `(inc, sequence)`; `None` when `source` has no head (a tag's manifest, which the caller reads as an object).
+    /// A head that is `Creating` is refused (`SourceNotLive`: nobody has acknowledged it), and a head this node does not hold is refused
+    /// (`SourceNotHeld`: only the holder can cut). The cut is the call's own and must be persisted, or the fork fails and nothing was forked.
+    async fn cut_for_fork(&self, cs: &ContentStore, source: &str) -> Result<Option<(u128, u64)>, RouterError> {
+        let Some(read) = cs.heads()?.read(source).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
+        if read.head().life == crate::head::HeadLife::Creating && !cfg!(feature = "mut_fork_copies_creating_source") {
+            return Err(RouterError::SourceNotLive(source.to_string()));
+        }
+        if !self.exports.contains_key(source) {
+            return Err(RouterError::SourceNotHeld(source.to_string()));
+        }
+        let snap = self.snapshot_export(source, None).await?;
+        if !snap.snapshot_persisted {
+            return Err(RouterError::Manifest(format!("fork of '{source}': its cut (sequence {}) was not persisted; nothing was forked", snap.sequence)));
+        }
+        Ok(Some((self.export_inc(source)?, snap.sequence)))
+    }
+
+    /// The cut a fork of a live volume made is the fork's own intermediate: deleted once the fork has ended, whether it was made or not (the child
+    /// holds the packs it names; a failed fork leaves nothing). A delete that fails leaves the snapshot listed (visible, deletable by the caller)
+    /// and counts `glidefs_fork_cuts_leaked`: never silent.
+    async fn drop_fork_cut(&self, source: &str, sequence: u64) {
+        if let Err(e) = self.delete_export_snapshot(source, sequence).await {
+            self.fork_cuts_leaked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            error!(source = %source, sequence, error = %e, "the cut of a fork of a live volume could not be deleted; it stays listed as a snapshot of the source");
+        }
+    }
+
+    /// Snapshots a fork of a live volume cut and could not delete (`glidefs_fork_cuts_leaked`).
+    pub fn fork_cuts_leaked(&self) -> u64 {
+        self.fork_cuts_leaked.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Create a new export.
@@ -2365,10 +2402,17 @@ impl ExportRouter {
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
-        self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who).await
+        let mut cut = None;
+        let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who, &mut cut).await;
+        // A fork of a live volume cut its source for the copy (`cut_for_fork`); the cut goes with the fork, made or not.
+        if let (Some(sequence), Some(source)) = (cut, manifest_name) {
+            self.drop_fork_cut(source, sequence).await;
+        }
+        made
     }
 
-    async fn create_export_once(
+    /// `create_export_once`'s body. `cut` is set to the sequence of the cut a fork of a live volume made of its source, as soon as it exists.
+    async fn create_export_cutting(
         &self,
         config: ExportConfig,
         readonly: bool,
@@ -2377,6 +2421,7 @@ impl ExportRouter {
         stamp: Option<(u64, u64, u128)>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
+        cut: &mut Option<u64>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
         let mut pending: Option<PendingLive> = None;
@@ -2470,6 +2515,23 @@ impl ExportRouter {
         let mut t_cache_init_ms: u128 = 0;
 
         let mut seen_inc: Option<u128> = None;
+        // A fork of a live volume into a new name is a cut and a fork of that snapshot (CT 3.5): from here it is a snapshot fork.
+        let snapshot_sequence = match manifest_name {
+            Some(source) if snapshot_sequence.is_none() && source != name.as_str() && !source.starts_with("bases/") => {
+                let made = self.cut_for_fork(&content_store, source).await?;
+                *cut = made.map(|(_, sequence)| sequence);
+                made
+            }
+            _ => snapshot_sequence,
+        };
+        // Any other fork into a new name is a base or a snapshot: a volume with no head is a tag, and a tag is a pointer, never a source (CT 3.5).
+        if let Some(source) = manifest_name
+            && source != name.as_str()
+            && !source.starts_with("bases/")
+            && snapshot_sequence.is_none()
+        {
+            return Err(RouterError::SourceNotFound(format!("volume:{source}")));
+        }
         let (cache, volume_manifest) = if let Some(manifest_name) = manifest_name {
             // Fork path: load VolumeManifest, preferring in-memory cache for bases/*
             let is_base = manifest_name.starts_with("bases/");
@@ -2483,7 +2545,7 @@ impl ExportRouter {
                 self.settle_owed_child(&content_store, &name).await?;
             }
             // A snapshot is read through the volume it was cut from: that volume's head must be acknowledged (`Live`), as a fork of the volume
-            // itself requires (`read_head_manifest`). No head: the snapshot outlives its volume, which a fork may still read.
+            // itself requires (`cut_for_fork`). No head: the snapshot outlives its volume, which a fork may still read.
             if snapshot_sequence.is_some() && manifest_name != name.as_str()
                 && let Some(read) = content_store.heads()?.read(manifest_name).await.map_err(|e| RouterError::ContentStore(e.into()))?
                 && read.head().life == crate::head::HeadLife::Creating
@@ -2491,7 +2553,6 @@ impl ExportRouter {
             {
                 return Err(RouterError::SourceNotLive(manifest_name.to_string()));
             }
-            let mut source_is_tag = false;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some((snap_inc, seq)) = snapshot_sequence {
                 match content_store.get_snapshot_object(manifest_name, snap_inc, seq).await {
                     Ok(Some(fetched)) => fetched,
@@ -2509,18 +2570,11 @@ impl ExportRouter {
                     Err(e) => return Err(RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e))),
                 }
             } else {
-                // A volume's own manifest is its head's (DESIGN-v5.1 s2): always read fresh, never cached. A name with no head is a tag,
-                // whose manifest is a `manifests/{tag}` object (a tag is a frozen copy, not a volume).
-                match self.read_head_manifest(&content_store, manifest_name, &name).await? {
+                // The volume's own manifest is its head's (DESIGN-v5.1 s2): read fresh, never cached. Only a reconstitute into the SAME name reads it
+                // (a copy of a head into itself, no hop); a fork into another name is a snapshot or a base, never a head's or a tag's manifest.
+                match self.read_own_head_manifest(&content_store, manifest_name).await? {
                     Some(fetched) => fetched,
-                    None => match content_store.get_manifest_object(manifest_name).await {
-                        Ok(Some(fetched)) => {
-                            source_is_tag = true;
-                            fetched
-                        }
-                        Ok(None) => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
-                        Err(e) => return Err(RouterError::Manifest(format!("manifest '{manifest_name}' fetch error: {e}"))),
-                    },
+                    None => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
                 }
             };
             // What the fork read, for its recheck after the child manifest is PUT.
@@ -2595,10 +2649,9 @@ impl ExportRouter {
                     create_kernel::Req::Snapshot
                 } else if is_base {
                     create_kernel::Req::Base
-                } else if source_is_tag {
-                    create_kernel::Req::Tag
                 } else {
-                    create_kernel::Req::Snapshot
+                    // A fork into a new name is a snapshot or a base (refused above otherwise).
+                    create_kernel::Req::Base
                 };
                 let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                 let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
@@ -2636,8 +2689,7 @@ impl ExportRouter {
                 if child.life != crate::head::HeadLife::Live {
                     let fork_source = match snapshot_sequence {
                         Some((sinc, seq)) => ForkSource::Snapshot(manifest_name, sinc, seq),
-                        None if is_base || source_is_tag => ForkSource::Manifest(manifest_name),
-                        None => ForkSource::Head(manifest_name),
+                        None => ForkSource::Manifest(manifest_name),
                     };
                     let t_recheck = Instant::now();
                     // A snapshot's source is read as it is NOW: its object (a HEAD) and its volume's head (a GET), together. Nothing is assumed of
@@ -8187,7 +8239,7 @@ mod tests {
             "the only manifest cache is the revalidated base cache"
         );
         assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
-        let create = body(src, "async fn create_export_once(");
+        let create = body(src, "async fn create_export_cutting(");
         assert!(create.contains("let fork_vm = fork_manifest(source);"), "a fork takes its source manifest through the fork's manifest intake");
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, snap_inc, seq)").expect("the fork reads the snapshot from the store");
@@ -9891,7 +9943,8 @@ mod tests {
             .write(0, &vec![parent_fill; 128 * 1024], false)
             .await
             .unwrap();
-        router.snapshot_export("parent", None).await.unwrap();
+        let cut = router.snapshot_export("parent", None).await.unwrap();
+        let cut = Some((router.export_inc("parent").unwrap(), cut.sequence));
         drop(parent);
 
         let fork_router = ExportRouter::new(RouterConfig {
@@ -9928,7 +9981,7 @@ mod tests {
             ublk_queues: None,
         };
         fork_router
-            .create_export(fork_config, false, Some("parent"), None)
+            .create_export(fork_config, false, Some("parent"), cut)
             .await
             .unwrap();
 
@@ -10575,7 +10628,7 @@ mod tests {
     /// An object store for the fork's failure ends. Each knob is a count of faults left to inject, on the child's manifest
     /// (`.../h/{h}/child`) unless noted:
     /// * `land_then_fail`: the next PUTs land and answer with an error (a 503 whose PUT was applied);
-    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's manifest is deleted (the source changed before the recheck);
+    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's snapshot (the fork's source) is deleted (the source changed before the recheck);
     /// * `fail_source_head`: the recheck's HEAD of the source (`.../h/{h}/src`) fails once the child is in the store;
     /// * `fail_child_deletes`, `fail_child_gets`: the next deletes / GETs of the child fail.
     /// The object keys of the fork tests' heads: the child's and the source's (both live in the source's pool `test/exports/src`).
@@ -10625,7 +10678,11 @@ mod tests {
             if child && put.is_ok() {
                 self.child_in_store.store(true, Ordering::SeqCst);
                 if Self::take(&self.vanish_source_on_child_put) {
-                    self.inner.delete(&Path::from(src_head_key())).await.unwrap();
+                    use futures::TryStreamExt;
+                    let cut: Vec<object_store::ObjectMeta> = self.inner.list(Some(&Path::from("test/exports/src/s"))).try_collect().await.unwrap();
+                    for m in cut {
+                        self.inner.delete(&m.location).await.unwrap();
+                    }
                 }
                 if Self::take(&self.land_then_fail) {
                     return Err(Self::injected("503 SlowDown: the PUT was applied"));
@@ -10674,8 +10731,16 @@ mod tests {
         router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
         router.drain_export("src").await.unwrap();
         assert!(router.head_manifest("src", "src").await.unwrap(), "the source is in the store");
+        // These tests fork a snapshot of `src` (a fork of a live volume is a cut and a fork of that snapshot, `cut_for_fork`): the cut is
+        // taken here, so what is left after a failed fork is compared against a store that holds it. They are about the fork's own steps.
+        router.snapshot_export("src", None).await.unwrap();
         let before = store.keys().await;
         (router, store, before)
+    }
+
+    /// The cut of `src` that `fork_fault_setup` took, as a fork source.
+    async fn src_cut(router: &ExportRouter) -> Option<(u128, u64)> {
+        Some((router.export_inc("src").unwrap(), *router.list_export_snapshots("src").await.unwrap().last().expect("the setup's cut")))
     }
 
     fn fork_child_config() -> ExportConfig {
@@ -10693,13 +10758,13 @@ mod tests {
         // The re-read after the 503 also fails (the outage): the PUT is not known to have landed, so the fork fails and rolls the child back.
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(failed.is_err(), "the child's PUT answered with an error: {failed:?}");
         assert!(store.child_in_store.load(Ordering::SeqCst), "the PUT landed");
         assert_eq!(store.keys().await, before, "a failed fork left objects in the store");
         assert_eq!(router.fork_rollback_failures(), 0);
 
-        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry creates the child afresh");
+        router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await.expect("the retry creates the child afresh");
     }
 
     /// The child's PUT lands and answers 503 and the store is readable: the publish re-reads, finds exactly the bytes it sent, and owns the
@@ -10711,7 +10776,7 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.land_then_fail.store(1, Ordering::SeqCst);
-        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the landed PUT is the fork's own");
+        router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await.expect("the landed PUT is the fork's own");
         assert!(store.child_in_store.load(Ordering::SeqCst));
         assert_eq!(router.fork_rollback_failures(), 0);
         router.create_export(fork_child_config().clone(), false, None, None).await.unwrap();
@@ -10726,7 +10791,7 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.fail_source_head.store(1, Ordering::SeqCst);
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ContentStore(_))), "the HEAD's error is the fork's: {failed:?}");
         assert_eq!(store.keys().await, before, "a failed fork left objects in the store");
     }
@@ -10742,7 +10807,7 @@ mod tests {
             crate::head::decode(&crate::head::key_of("child"), &bytes).unwrap().0.head().life
         };
 
-        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), None, None, None).await.unwrap().expect("a fork into a new name is deferred");
+        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, None, None).await.unwrap().expect("a fork into a new name is deferred");
         assert!(router.is_going_live("child"), "the name is held from before the export is visible");
         assert!(router.get_handler("child").await.is_some(), "the export is in the map");
         assert_eq!(stored_life().await, crate::head::HeadLife::Creating, "the recheck passed and the head is still Creating");
@@ -10760,10 +10825,10 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.vanish_source_on_child_put.store(1, Ordering::SeqCst);
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ForkSourceChanged { .. })), "{failed:?}");
         let mut expected = before.clone();
-        expected.remove(&src_head_key());
+        expected.retain(|k| !k.contains("/s/"));
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
     }
 
@@ -10840,7 +10905,7 @@ mod tests {
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
         store.fail_child_deletes.store(100, Ordering::SeqCst); // an outage: past the delete's bounded retry
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         match &failed {
             Err(RouterError::ForkRollbackFailed { name, rollback, .. }) => {
                 assert_eq!(name, "child");
@@ -10854,7 +10919,7 @@ mod tests {
         assert_eq!(router.owed_fork_children(), 1, "the leftover is owed, not forgotten");
         // The cleanup: the next create of the name deletes the owed child, then the fork goes through and is purged like any volume.
         store.fail_child_deletes.store(0, Ordering::SeqCst); // the outage ends
-        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry settles the owed child and creates afresh");
+        router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await.expect("the retry settles the owed child and creates afresh");
         assert_eq!(router.owed_fork_children(), 0);
         router.create_export(fork_child_config().clone(), false, None, None).await.unwrap();
         router.purge_export("child", 0, 0).await.unwrap();
@@ -10871,7 +10936,7 @@ mod tests {
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(1, Ordering::SeqCst);
         store.fail_child_deletes.store(100, Ordering::SeqCst); // the rollback cannot delete
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ForkRollbackFailed { .. })), "{failed:?}");
         assert_eq!(router.owed_fork_children(), 1);
         // The restart: a new process on the same store knows nothing of the owed child.
@@ -10901,7 +10966,7 @@ mod tests {
 
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(2, Ordering::SeqCst); // the publish's re-read after the 503, then the rollback's read
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         match &failed {
             Err(RouterError::ForkRollbackFailed { rollback, .. }) => assert!(rollback.contains("could not be read"), "{rollback}"),
             other => panic!("an unreadable child must be reported: {other:?}"),
@@ -10923,7 +10988,7 @@ mod tests {
         assert!(matches!(made, crate::head::Created::Created(_)));
         let theirs = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
 
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(failed.is_err(), "the create-only PUT was refused: {failed:?}");
         let held = store.inner.get(&Path::from(child_head_key())).await.expect("another writer's volume was deleted by a failed fork").bytes().await.unwrap();
         assert_eq!(held, theirs, "another writer's head was changed");
@@ -10942,15 +11007,64 @@ mod tests {
         let temp2 = TempDir::new().unwrap();
         let loser = create_test_router_on(&temp2, store.clone()).await;
         let child = Path::from(child_head_key());
+        let cut = src_cut(&winner).await;
 
-        winner.create_export(fork_child_config(), false, Some("src"), None).await.expect("the winner creates the child");
+        winner.create_export(fork_child_config(), false, Some("src"), cut).await.expect("the winner creates the child");
         let held = store.inner.get(&child).await.unwrap().bytes().await.unwrap();
 
-        let second = loser.create_export(fork_child_config(), false, Some("src"), None).await;
+        let second = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
         assert!(second.is_ok(), "the same create again is the same volume: {second:?}");
         let after = store.inner.get(&child).await.expect("the loser deleted the winner's head").bytes().await.unwrap();
         assert_eq!(after, held, "the winner's head changed");
         assert_eq!(loser.fork_rollback_failures(), 0);
+    }
+
+    /// A fork of a live volume is a cut of it and a fork of that snapshot (DESIGN-v5.2 CT 3.5): the child has the source's data, the cut is
+    /// deleted when the fork ends (the source lists no snapshot, none leaked), and nothing copies the source's head.
+    #[tokio::test]
+    async fn a_fork_of_a_live_volume_is_a_cut_and_a_fork_of_that_snapshot() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(ForkFaultStore::default());
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        // Dirty, not drained: the cut flushes it, so the fork has every write acknowledged before it.
+        assert!(router.list_export_snapshots("src").await.unwrap().is_empty());
+        router.create_export(fork_child_config(), false, Some("src"), None).await.unwrap();
+        let data = router.get_handler("child").await.unwrap().read(0, 4096).await.unwrap();
+        assert!(data.iter().all(|&b| b == 0xAA), "the child reads what the source had acknowledged");
+        assert!(router.list_export_snapshots("src").await.unwrap().is_empty(), "the fork's cut is deleted with the fork");
+        assert_eq!(router.fork_cuts_leaked(), 0);
+        // The source's tomb says the cut is gone; its object stays for the collector, which is the only deleter.
+        let keys = store.keys().await;
+        assert!(keys.iter().any(|k| k.contains("/s/") && k.ends_with(".tomb")), "the cut is tombed: {keys:?}");
+    }
+
+    /// A fork into a new name is a snapshot or a base: a name with no head is a tag (a pointer) or nothing, and is no source (CT 3.5).
+    #[tokio::test]
+    async fn a_fork_of_a_name_with_no_head_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let refused = router.create_export(ExportConfig { s3_prefix: Some("src".to_string()), ..test_export_config("child") }, false, Some("gone"), None).await;
+        assert!(matches!(refused, Err(RouterError::SourceNotFound(ref s)) if s == "volume:gone"), "{refused:?}");
+        assert_eq!(store.keys().await, before, "a refused fork wrote nothing");
+    }
+
+    /// Only the holder cuts: a fork of a volume this node does not hold is refused (`SourceNotHeld`, 409), and nothing is written for it: no
+    /// child head, no cut. (A snapshot of the volume forks from any node.)
+    #[tokio::test]
+    async fn a_fork_of_a_volume_this_node_does_not_hold_is_refused_and_writes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let (holder, store, before) = fork_fault_setup(&temp).await;
+        let temp2 = TempDir::new().unwrap();
+        let other = create_test_router_on(&temp2, store.clone()).await;
+        let refused = other.create_export(fork_child_config(), false, Some("src"), None).await;
+        assert!(matches!(refused, Err(RouterError::SourceNotHeld(ref s)) if s == "src"), "{refused:?}");
+        assert_eq!(store.keys().await, before, "a refused fork wrote nothing");
+        assert!(other.get_export_info("child").await.is_none());
+        // The same fork from the snapshot is served by the node that does not hold the volume.
+        let cut = src_cut(&holder).await;
+        other.create_export(fork_child_config(), false, Some("src"), cut).await.unwrap();
     }
 
     /// A create that failed before it saved a definition leaves a manifest in its own pool (a blank volume's pool is its name). A purge of
