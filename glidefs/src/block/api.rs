@@ -5209,15 +5209,18 @@ mod tests {
     async fn a_fork_of_a_live_volume_held_elsewhere_is_409() {
         let store = Arc::new(CountingStore::default());
         let holder = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
-        assert_eq!(request(&holder, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let created = request(&holder, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let rec = body_json(created).await;
+        let (pool, inc) = (rec["pool"].as_str().unwrap().to_string(), rec["inc"].as_str().unwrap().to_string());
         let other = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
-        let resp = request(&other, Method::PUT, "/api/exports/child", Some(r#"{"size_gb": 0.01, "from": "volume:vol"}"#)).await;
+        let resp = request(&other, Method::PUT, &format!("/api/exports/child?from_pool={pool}&from_inc={inc}"), Some(r#"{"size_gb": 0.01, "from": "volume:vol"}"#)).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(body.contains("fork_source_not_held"), "{body}");
         assert!(other.get_export_info("child").await.is_none());
         // The holder forks it: a cut and a fork of that snapshot.
-        let resp = request(&holder, Method::PUT, "/api/exports/child", Some(r#"{"size_gb": 0.01, "from": "volume:vol"}"#)).await;
+        let resp = request(&holder, Method::PUT, &format!("/api/exports/child?from_pool={pool}&from_inc={inc}"), Some(r#"{"size_gb": 0.01, "from": "volume:vol"}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
     }
 
@@ -5604,7 +5607,7 @@ mod tests {
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("fork of a live volume: cut + snapshot fork", (7, 3, 7, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
         ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
@@ -5619,7 +5622,7 @@ mod tests {
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("fork of a live volume: cut + snapshot fork", (7, 3, 7, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
         ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
@@ -5642,6 +5645,9 @@ mod tests {
         let from = r#"{"size_gb": 0.01, "from": "image:ubuntu", "generation": 2, "lease_revision": 1}"#;
         let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "create {vol}:\n{}", store.table());
+        // The caller's record of the volume (T4.12): a fork of it names `{from_pool, from_inc}`.
+        let rec = body_json(resp).await;
+        let (src_pool, src_inc) = (rec["pool"].as_str().unwrap().to_string(), rec["inc"].as_str().unwrap().to_string());
         router.settle_boot_prefetch(vol).await;
         let prefetch = store.take_boot_prefetch();
         op(&mut out, "create from a base", store);
@@ -5655,7 +5661,7 @@ mod tests {
         // A fork of the live volume (CT 3.5): a cut of it and a fork of that snapshot, the cut deleted after. The child is purged unbudgeted.
         let child = format!("{vol}-fork");
         let fork = format!(r#"{{"size_gb": 0.01, "from": "volume:{vol}", "generation": 2, "lease_revision": 1}}"#);
-        let resp = request(router, Method::PUT, &format!("/api/exports/{child}"), Some(&fork)).await;
+        let resp = request(router, Method::PUT, &format!("/api/exports/{child}?from_pool={src_pool}&from_inc={src_inc}"), Some(&fork)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "fork {vol}:\n{}", store.table());
         router.settle_boot_prefetch(&child).await;
         let prefetch = store.take_boot_prefetch();
