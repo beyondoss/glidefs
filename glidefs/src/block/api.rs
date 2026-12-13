@@ -3957,7 +3957,7 @@ mod tests {
             let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
             assert_eq!(resp.status(), StatusCode::OK);
             // The tag writes no index entry now; the entry a release before this one wrote for it is what the purge still cleans.
-            node_a.save_image_entry(&crate::block::registry::ImageEntry { name: name.into(), pool: name.into(), manifest: name.into() }).await.unwrap();
+            node_a.save_image_entry(&crate::block::registry::ImageEntry::new(name, name, name)).await.unwrap();
             let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
@@ -4898,10 +4898,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 4 GETs (the name's `export.json`, the source's index entry, the base's boot-set, and the source volume's head: a snapshot is read only through an acknowledged head, `SourceNotLive`), 1 HEAD (the recheck of the
+        // Pin: a fork PUT is 5 GETs (the name's `export.json`, the source's index entry, the base's boot-set, the source volume's head before the child (a snapshot is read only through an acknowledged head, `SourceNotLive`), and that head again with the recheck (P7c, CT 3.3: the source read is built from this call's replies, `fork_source_read`)), 1 HEAD (the recheck of the
         // snapshot's manifest after the child head is created: the source is served from the cache with no HEAD of its own), 3 PUTs (the child
         // head `Creating`, the child head `Live`, the definition), 0 LISTs. v5.1 s6: one more PUT than the manifest-object fork it replaces (see the PR).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 1, 3, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (5, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source

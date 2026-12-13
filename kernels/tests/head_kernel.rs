@@ -10,7 +10,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use glidefs_kernels::head_kernel::{
+use glidefs_kernels::head_kernel::{Class, 
     Cas, Checked, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
     attach as adopt_read, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, write,
 };
@@ -31,6 +31,8 @@ fn head() -> Head {
         cut_hw: 0,
         indexed: false,
         manifest: Manifest::Inline(1),
+        holder: 0,
+        class: Class::Instance,
     }
 }
 
@@ -143,7 +145,7 @@ fn a_commit_naming_a_passed_other_token_or_foreign_slot_is_refused() {
 fn a_superseded_holder_is_fenced_on_every_holder_write() {
     let h = head();
     assert_eq!(step_owned(&attach(&h), &commit(&h, 9, vec![])), Err(Refusal::Fenced));
-    for e in [FreshEvent::Resize { inc: INC, held: 9, def: 5 }, FreshEvent::Promote { inc: INC, held: 9 }] {
+    for e in [FreshEvent::Resize { inc: INC, held: 9, def: 5 }] {
         assert_eq!(step_fresh(&fresh(&h), &e), Err(Refusal::Fenced), "{e:?}");
     }
 }
@@ -152,12 +154,12 @@ fn a_superseded_holder_is_fenced_on_every_holder_write() {
 fn a_seize_needs_a_strictly_higher_token_and_keeps_the_incarnation() {
     let h = head();
     for t in [0u128, 9, 10] {
-        assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: t }), Err(Refusal::NotHigher));
+        assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: t, holder: 0, class: Class::Instance }), Err(Refusal::NotHigher));
     }
-    let c = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 11 }));
+    let c = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance }));
     assert_eq!((c.head().tok, c.head().inc, c.head().ver, c.head().published), (11, INC, 6, 3));
     assert_eq!(c.cond(), 5);
-    assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: TOK_MAX }), Err(Refusal::BadToken));
+    assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: TOK_MAX, holder: 0, class: Class::Instance }), Err(Refusal::BadToken));
 }
 
 #[test]
@@ -171,10 +173,9 @@ fn a_foreign_incarnation_is_refused_for_every_event_and_reread_says_lineage_lost
         assert_eq!(step_owned(&attach(&h), &e), Err(Refusal::WrongIncarnation), "{e:?}");
     }
     let f = [
-        FreshEvent::Seize { inc: 8, tok: 11 },
+        FreshEvent::Seize { inc: 8, tok: 11, holder: 0, class: Class::Instance },
         FreshEvent::Claim { inc: 8 },
         FreshEvent::Resize { inc: 8, held: 10, def: 1 },
-        FreshEvent::Promote { inc: 8, held: 10 },
     ];
     for e in f {
         assert_eq!(step_fresh(&fresh(&h), &e), Err(Refusal::WrongIncarnation), "{e:?}");
@@ -196,10 +197,9 @@ fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating(
         assert_eq!(step_owned(&mine, &e), Err(Refusal::Purging), "{e:?}");
     }
     for e in [
-        FreshEvent::Seize { inc: INC, tok: 11 },
+        FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance },
         FreshEvent::Claim { inc: INC },
         FreshEvent::Resize { inc: INC, held: 10, def: 1 },
-        FreshEvent::Promote { inc: INC, held: 10 },
     ] {
         assert_eq!(step_fresh(&fresh(&p), &e), Err(Refusal::Purging), "{e:?}");
     }
@@ -210,13 +210,11 @@ fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating(
 }
 
 #[test]
-fn a_writer_changes_only_the_fields_it_owns_and_resize_and_promote_never_raise_the_fence() {
+fn a_writer_changes_only_the_fields_it_owns_and_resize_never_raises_the_fence() {
     let h = Head { indexed: true, cut_hw: 9, ..head() };
     let r = ok(step_fresh(&fresh(&h), &FreshEvent::Resize { inc: INC, held: 12, def: 5 }));
     assert_eq!(*r.head(), Head { ver: 6, def: 5, ..h }, "a resize holding 12 over a stored 10 leaves the token at 10");
-    let p = ok(step_fresh(&fresh(&h), &FreshEvent::Promote { inc: INC, held: 12 }));
-    assert_eq!(*p.head(), Head { ver: 6, ..h }, "a promote holding 12 over a stored 10 leaves the token at 10");
-    let s = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 12 }));
+    let s = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 12, holder: 0, class: Class::Instance }));
     assert_eq!(*s.head(), Head { ver: 6, tok: 12, ..h });
 }
 
@@ -224,10 +222,9 @@ fn a_writer_changes_only_the_fields_it_owns_and_resize_and_promote_never_raise_t
 fn a_write_on_a_fresh_read_never_moves_the_chain_of_commits() {
     let h = Head { cut_hw: 2, indexed: false, ..head() };
     for e in [
-        FreshEvent::Seize { inc: INC, tok: 11 },
+        FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance },
         FreshEvent::Claim { inc: INC },
         FreshEvent::Resize { inc: INC, held: 10, def: 5 },
-        FreshEvent::Promote { inc: INC, held: 10 },
     ] {
         let g = *ok(step_fresh(&fresh(&h), &e)).head();
         assert_eq!((g.published, g.manifest, g.cut_hw), (h.published, h.manifest, h.cut_hw), "{e:?}");
@@ -267,12 +264,12 @@ fn a_commit_names_a_spill_only_after_its_content_is_stored() {
 
 #[test]
 fn the_create_mints_its_own_incarnation_and_is_create_only() {
-    let c = create(VOL, 9, 4, 10, Life::Creating, 100, Manifest::Inline(1)).unwrap();
+    let c = create(VOL, 9, 4, 10, Life::Creating, 100, Manifest::Inline(1), 0, Class::Instance).unwrap();
     let h = c.head();
     assert_eq!((h.inc, h.ver, h.published, h.cut_hw, h.indexed), (9, 1, 0, 0, false));
     assert_eq!(c.cond(), 0);
-    assert_eq!(create(VOL, 9, 4, TOK_MAX, Life::Live, 1, Manifest::Inline(1)), Err(Refusal::BadToken));
-    assert_eq!(create(VOL, 9, 4, 1, Life::Purging, 1, Manifest::Inline(1)), Err(Refusal::BadLife));
+    assert_eq!(create(VOL, 9, 4, TOK_MAX, Life::Live, 1, Manifest::Inline(1), 0, Class::Instance), Err(Refusal::BadToken));
+    assert_eq!(create(VOL, 9, 4, 1, Life::Purging, 1, Manifest::Inline(1), 0, Class::Instance), Err(Refusal::BadLife));
 }
 
 #[test]
@@ -412,10 +409,9 @@ fn every_admitted_write_keeps_the_invariants() {
                                 OwnedEvent::Live { inc: INC },
                             ];
                             let fresh_evs = [
-                                FreshEvent::Seize { inc: INC, tok: held },
+                                FreshEvent::Seize { inc: INC, tok: held, holder: 0, class: Class::Instance },
                                 FreshEvent::Claim { inc: INC },
                                 FreshEvent::Resize { inc: INC, held, def: 1 },
-                                FreshEvent::Promote { inc: INC, held },
                             ];
                             let mut results: Vec<(Option<&OwnedEvent>, Option<&FreshEvent>, Checked)> = vec![];
                             for e in &owned_evs {
@@ -444,9 +440,7 @@ fn every_admitted_write_keeps_the_invariants() {
                                     if !matches!(e, FreshEvent::Resize { .. }) {
                                         assert_eq!(g.def, h.def);
                                     }
-                                    if !matches!(e, FreshEvent::Promote { .. }) {
-                                        assert_eq!(g.indexed, h.indexed);
-                                    }
+                                    assert_eq!(g.indexed, h.indexed);
                                     if matches!(e, FreshEvent::Claim { .. }) {
                                         assert_eq!(h.life, Life::Live, "a claim needs a live head");
                                     }
@@ -495,7 +489,7 @@ fn a_write_is_owned_only_when_it_landed() {
     let Written::Refused(Some(f)) = block_on(write(&Mock::new(Some(foreign)), &c)).unwrap() else { panic!("landed") };
     assert_eq!(f.head(), &foreign);
     // Create-only.
-    let cr = create(VOL, 9, 4, 10, Life::Live, 100, Manifest::Inline(1)).unwrap();
+    let cr = create(VOL, 9, 4, 10, Life::Live, 100, Manifest::Inline(1), 0, Class::Instance).unwrap();
     assert!(matches!(block_on(write(&Mock::new(None), &cr)).unwrap(), Written::Landed(_)));
     assert!(matches!(block_on(write(&Mock::new(Some(h)), &cr)).unwrap(), Written::Refused(_)));
 }

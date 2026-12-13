@@ -364,15 +364,15 @@ pub enum ForkSource<'a> {
     Snapshot(&'a str, u128, u64),
 }
 
-pub use glidefs_kernels::copy_verdict::fork_source_read;
+pub use glidefs_kernels::copy_verdict::{SourceHead, fork_source_read, object_source_read};
 
-/// The recheck of a fork of a manifest (a base or a volume): `copy_verdict::copy_verdict` over [`fork_source_read`].
+/// The recheck of a fork of a manifest object (a base or a tag, no head governs it): `copy_verdict::copy_verdict` over [`object_source_read`].
 pub fn fork_source_verdict(
     read_version: Option<&str>,
     now: &Option<Option<String>>,
 ) -> glidefs_kernels::copy_verdict::Verdict {
     use glidefs_kernels::copy_verdict::{Phase, Via, copy_verdict};
-    copy_verdict(Via::Snapshot, Phase::Recheck, fork_source_read(read_version, now))
+    copy_verdict(Via::Snapshot, Phase::Recheck, object_source_read(read_version, now))
 }
 
 /// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
@@ -1322,6 +1322,16 @@ impl ContentStore {
         }
     }
 
+    /// A GET of the source volume's head (`P/h/{h}/{vol}`): what a snapshot fork's recheck reads of the source's incarnation (`fork_source_read`).
+    /// Fails the fork on a store error; a head that does not decode is the head's error, never read as absent.
+    pub async fn read_source_head(&self, volume: &str) -> Result<SourceHead, ContentStoreError> {
+        self.check_circuit()?;
+        Ok(match self.heads()?.read(volume).await? {
+            None => SourceHead::Absent,
+            Some(read) => SourceHead::Present { inc: read.head().inc, purging: read.head().life == crate::head::HeadLife::Purging },
+        })
+    }
+
     /// List snapshot sequence numbers for an export, sorted ascending.
     #[instrument(skip(self), fields(name = %name))]
     pub async fn list_snapshots(&self, name: &str, inc: u128) -> Result<Vec<u64>, ContentStoreError> {
@@ -2130,29 +2140,68 @@ impl ContentStore {
             // limit — the pack can't fan out into unbounded connections.
             use super::pack::{BoundedMultipart, stream_pack_to_writer};
 
-            let upload = self
-                .object_store
-                .put_multipart_opts(path, PutMultipartOptions::default())
-                .await;
-            self.record_s3_result(&upload);
-            let upload = upload?;
+            // The completion is create-only (`If-None-Match: *`, CT 2.6): it can never replace an object. A key that already holds one answers
+            // `AlreadyExists` from `finish` (after the upload was aborted); `pack_put::after_exists` decides, as for the small pack's PUT: stored
+            // only if present at the pack's size, absent: stream it again (bounded by `attempts::Site::PackCreate`), anything else: an error.
+            use glidefs_kernels::pack_put::{after_exists, Probe, Verdict};
+            let size = estimated_size as u64;
+            let mut failed = 0u32;
+            let entries = loop {
+                let upload = self
+                    .object_store
+                    .put_multipart_opts(path, PutMultipartOptions::default())
+                    .await;
+                self.record_s3_result(&upload);
+                let upload = upload?;
 
-            let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
-            let entries = match stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer).await {
-                Ok(entries) => entries,
-                Err(e) => {
-                    // The upload exists: abort it (awaited, so no part outlives this call) before the error leaves.
-                    writer.abort().await;
-                    return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
-                        store: "pack-stream",
-                        source: Box::new(e),
-                    }));
+                let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
+                let entries = match stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer).await {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        // The upload exists: abort it (awaited, so no part outlives this call) before the error leaves.
+                        writer.abort().await;
+                        return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                            store: "pack-stream",
+                            source: Box::new(e),
+                        }));
+                    }
+                };
+
+                let finish_result = writer.finish().await;
+                match &finish_result {
+                    Err(object_store::Error::AlreadyExists { .. }) => {
+                        failed += 1;
+                        let head = self.object_store.head(path).await;
+                        let probe = match &head {
+                            Ok(meta) => Probe::Present { size_matches: meta.size == size },
+                            Err(object_store::Error::NotFound { .. }) => Probe::Absent,
+                            Err(_) => Probe::Unknown,
+                        };
+                        self.record_s3_result(&head);
+                        match after_exists(probe, failed) {
+                            Verdict::Stored => {
+                                debug!("chunk pack already exists at its size (dedup hit, multipart completion refused)");
+                                break entries;
+                            }
+                            Verdict::Create => {
+                                tracing::warn!(key = %path, failed, "a create-only multipart completion answered already-exists and the key is absent: streamed again");
+                            }
+                            Verdict::Fail => {
+                                tracing::error!(key = %path, failed, ?probe, "a create-only multipart completion answered already-exists and the pack is not verified in the store: not stored");
+                                return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                                    store: "pack-put",
+                                    source: format!("{path}: already-exists answered but the pack is not verified in the store ({probe:?}, try {failed})").into(),
+                                }));
+                            }
+                        }
+                    }
+                    _ => {
+                        self.record_s3_result(&finish_result);
+                        finish_result?;
+                        break entries;
+                    }
                 }
             };
-
-            let finish_result = writer.finish().await;
-            self.record_s3_result(&finish_result);
-            finish_result?;
             debug!("streamed chunk pack (multipart)");
             Ok(entries)
         }
@@ -3017,6 +3066,54 @@ mod tests {
         // ...and one of another size is a conflict, not a hit.
         dup.inner.put(&path, PutPayload::from(vec![1u8; 3])).await.unwrap();
         assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err(), "another object stands at the key");
+    }
+
+    /// CT 2.6 on the pack path, against a fake S3 that enforces `If-None-Match` on the completion: a pack over the multipart cutoff is created
+    /// with a create-only completion; the same pack again is a dedup hit (the refused upload aborted, the object untouched); another object at
+    /// the key is an error and is not replaced. Red under `mut_multipart_unconditional` (the completion carries no header, so it overwrites).
+    #[tokio::test]
+    async fn the_multipart_completion_is_create_only_on_the_pack_path() {
+        use crate::parse_object_store::slack_tests::fake_mp;
+        let fake = Arc::new(fake_mp::Fake { enforces: true, exists: Default::default(), size: Default::default(), staged: Default::default(), asked: Default::default() });
+        let addr = fake_mp::serve(Arc::clone(&fake)).await;
+        let cs = ContentStore::new(Arc::new(fake_mp::store(addr)) as Arc<dyn ObjectStore>, "db");
+        let blocks: Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> = (0..48u32)
+            .map(|i| {
+                let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
+                let data: Vec<u8> = (0..128 * 1024)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        x as u8
+                    })
+                    .collect();
+                (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
+            })
+            .collect();
+        let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
+        let completions = || fake.asked.lock().unwrap().iter().filter(|(m, q, _)| m == "POST" && q.starts_with("uploadId")).cloned().collect::<Vec<(String, String, Option<String>)>>();
+        let aborts = || fake.asked.lock().unwrap().iter().filter(|(m, _, _)| m == "DELETE").count();
+
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        let size = *fake.size.lock().unwrap();
+        assert!(size > 5 * 1024 * 1024, "the pack landed as a multipart object: {size}");
+        assert_eq!(aborts(), 0, "a completed upload is not aborted");
+
+        // The same pack again: the key holds it at its size, so the refusal is a dedup hit; the refused upload is aborted.
+        cs.upload_pack(&blocks, 4096, &path).await.unwrap();
+        assert_eq!(*fake.size.lock().unwrap(), size, "the object was not replaced");
+        assert_eq!(aborts(), 1, "the refused upload was aborted (no orphaned parts)");
+
+        // Another object at the key: an error, and it stays.
+        *fake.size.lock().unwrap() = 7;
+        assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err(), "another object stands at the key");
+        assert_eq!(*fake.size.lock().unwrap(), 7, "the other object was not replaced");
+        assert_eq!(aborts(), 2, "the failed upload was aborted");
+
+        let completions = completions();
+        assert_eq!(completions.len(), 3);
+        assert!(completions.iter().all(|(_, _, inm)| inm.as_deref() == Some("*")), "every completion carried If-None-Match: *: {completions:?}");
     }
 
     /// A pack over the multipart cutoff whose part or `complete` fails leaves no upload open: `ListMultipartUploads` is empty afterwards.
