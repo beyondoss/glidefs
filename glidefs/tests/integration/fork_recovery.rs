@@ -165,11 +165,14 @@ async fn fork_with_lost_manifest_is_refused_not_recovered_empty() {
         s3.delete(&m.location).await.unwrap();
     }
 
+    // The head is the volume's only record (definition and manifest are one object, DESIGN-v5.2 T4.1: no export.json): with it gone there is no
+    // definition to recover from, and the device-map entry is skipped as a purged volume. Nothing comes up and nothing serves I/O: the WAL on this
+    // node's disk is never "recovered" over an empty volume. (`LineageLost` is the answer for a head whose spilled manifest is gone, which a
+    // DynamoDB store can arrange and an S3 one cannot: the spill's own test is in `head.rs`.)
     let r = router(crashed.path(), s3).await;
     let results = boot_recover(&r, crashed.path(), &["fork1"]).await;
-    let err = results[0].1.as_ref().expect_err("a fork with no manifest must not come up");
-    assert!(matches!(err, RouterError::LineageLost { .. }), "unexpected error: {err}");
-    assert!(r.get_handler("fork1").await.is_none(), "refused export must not serve I/O");
+    assert!(results.is_empty(), "a fork with no head must not come up: {:?}", results.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    assert!(r.get_handler("fork1").await.is_none(), "an unrecovered export must not serve I/O");
 }
 
 /// A blank (never-forked, never-flushed) volume legitimately has no manifest

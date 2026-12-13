@@ -124,12 +124,13 @@ async fn a_put_whose_client_goes_away_still_completes() {
     let key = Path::from(format!("test/exports/ghost/{}", glidefs::head::key_of("ghost")));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if s3.head(&key).await.is_ok() {
+        // The head lands first and the attach after it: wait for both, not the first.
+        if s3.head(&key).await.is_ok() && router.get_export_info("ghost").await.is_some() {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the export was left half-created: its head never reached S3 after the client dropped the PUT"
+            "the export was left half-created: its head or its attach never finished after the client dropped the PUT"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
