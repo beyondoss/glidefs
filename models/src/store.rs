@@ -48,8 +48,6 @@ pub enum Class {
     IncTomb,
     /// `gc.pass/{collector}/{boot}/{pass}`
     Rec,
-    /// `copy.epoch`: the pool's copy epoch (`gc_hop`, Theorem H), one object.
-    Epoch,
     /// The wall clock, one object a clock actor advances: an actor reads the time with a GET, so a read is a step like any other.
     Clock,
     /// `bases/{name}`: a promoted base object (the snapshot's manifest and its trailer).
@@ -148,9 +146,6 @@ impl Key {
     pub const fn ix(name: u8) -> Key {
         Key { class: Class::Ix, a: name, b: 0, c: 0 }
     }
-    pub const fn epoch() -> Key {
-        Key { class: Class::Epoch, a: 0, b: 0, c: 0 }
-    }
 }
 
 /// A LIST prefix: a class, and optionally the pack or name that follows it (`chunks/{pack}.pack.`).
@@ -210,8 +205,8 @@ pub enum Body {
     Tomb,
     IncTomb,
     Rec,
-    /// The copy epoch: the token the last cut or live tag wrote (`gc_hop::epoch_token`).
-    Epoch(u8),
+    /// A `manifests/` object that names packs: a promoted base, or a self-tag (`manifests/{name}`, a detach's live manifest).
+    BasePacks { packs: PackSet },
     /// The time, as an index into the scenario's instants (`gc::instant`).
     Clock(u8),
     /// A bless's claim on its base name (`base_trailer::claim_bytes`): the scratch's token. Names no pack.
@@ -234,7 +229,7 @@ impl Body {
     /// The packs a root names (`VolumeManifest::all_pack_ids`).
     pub fn names(&self) -> PackSet {
         match self {
-            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } | Body::SpillHead { packs, .. } => *packs,
+            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } | Body::SpillHead { packs, .. } | Body::BasePacks { packs } => *packs,
             _ => 0,
         }
     }
@@ -485,13 +480,12 @@ impl Key {
             Class::Tomb => "tomb",
             Class::IncTomb => "inc-tomb",
             Class::Rec => "pass-record",
-            Class::Epoch => "copy.epoch",
             Class::Clock => "clock",
             Class::Base => "base",
             Class::Ix => "ix",
         };
         match self.class {
-            Class::Epoch | Class::Clock => n.to_string(),
+            Class::Clock => n.to_string(),
             Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb | Class::Base | Class::Ix => format!("{n}/{}", self.a),
             Class::Spill => format!("{n}/v{}.#{}", self.a, self.b),
             Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
@@ -523,7 +517,7 @@ impl Body {
             Body::Tomb => "tomb".into(),
             Body::IncTomb => "inc-tomb".into(),
             Body::Rec => "record".into(),
-            Body::Epoch(t) => format!("epoch#{t}"),
+            Body::BasePacks { packs } => format!("manifests/{}", packs_short(*packs)),
             Body::BaseClaim(t) => format!("base-claim#{t}"),
             Body::Clock(t) => format!("clock@{t}"),
             Body::Base { vol, inc, seq } => format!("base(src v{vol}@i{inc}#{seq})"),

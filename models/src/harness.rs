@@ -217,7 +217,7 @@ impl<A: Actor> World<A> {
         let cuts = self.slots.iter().any(|s| s.actor.cuts_snapshots());
         self.store
             .iter()
-            .filter(|(k, _)| !(matches!(k.class, Class::Manifest | Class::Head) && provisional.contains(&k.a)))
+            .filter(|(k, _)| !(matches!(k.class, Class::Manifest | Class::Head | Class::Base) && provisional.contains(&k.a)))
             .filter(|(k, _)| {
                 k.class != Class::Snapshot
                     || !cuts

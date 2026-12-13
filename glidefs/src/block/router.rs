@@ -273,6 +273,11 @@ pub enum RouterError {
     #[error("fork source '{0}' is still completing its head; retry the request")]
     SourceNotLive(String),
 
+    /// A fork of a live volume is a cut of it plus a fork of that snapshot (DESIGN-v5.2 CT 3.5), and only the node that holds the volume can cut.
+    /// This node does not (409): the caller forks a snapshot of the volume, or sends the request to the holder.
+    #[error("fork source '{0}' is not held by this node: a fork of a live volume cuts it here; fork a snapshot of it instead")]
+    SourceNotHeld(String),
+
     /// The manifest of a volume the index lists is not in the store (`get_manifest` answered `None`). The same text as
     /// `Manifest`'s, a typed variant: the API answers it `404 manifest_missing:` so a client never reads the text.
     #[error("Manifest error: manifest '{0}' not found")]
@@ -839,6 +844,8 @@ pub struct ExportRouter {
     /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
     /// find a fork child's pool; documented in ARCHITECTURE.md).
     owed_fork_children: parking_lot::Mutex<std::collections::HashMap<String, u128>>,
+    /// Cuts of forks of live volumes whose delete failed (`glidefs_fork_cuts_leaked`).
+    fork_cuts_leaked: std::sync::atomic::AtomicU64,
     /// The purge claims this process made (`W-claim`, the head `Purging`): the purge's own version, which its last step deletes
     /// (`purge_s3_state`). A purge in another process, or after a restart, resumes the claim from the head (`HeadRegister::resume_claim`).
     purge_claims: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Claim>>,
@@ -1254,6 +1261,7 @@ impl ExportRouter {
             device_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            fork_cuts_leaked: std::sync::atomic::AtomicU64::new(0),
             purge_claims: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_incs: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_clean_reads: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -1731,7 +1739,8 @@ impl ExportRouter {
                 if at != Some(inc) && !cfg!(feature = "mut_volume_source_ignores_inc") {
                     return Err(RouterError::SourceNotFound(format!("volume:{name}")));
                 }
-                // Fork from the volume's current committed manifest, which lives at `manifests/{name}` within the volume's pool.
+                // Only the volume's pool and name resolve here: the fork cuts the volume and forks that snapshot (`cut_for_fork`, CT 3.5), at the
+                // create, so a re-attach that names this source (its `from` is ignored) cuts nothing.
                 if name.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
                     return Err(RouterError::BaseNotByImage(format!("volume:{name}")));
                 }
@@ -2290,17 +2299,45 @@ impl ExportRouter {
         self.owed_fork_children.lock().len()
     }
 
-    /// A volume's manifest as its head holds it, with the head's version (what a fork's recheck compares). `None`: no head.
-    async fn read_head_manifest(&self, cs: &ContentStore, name: &str, child: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
+    /// A volume's own manifest as its head holds it (a resize or a reconstitute into the SAME name: no copy, so no hop). `None`: no head.
+    async fn read_own_head_manifest(&self, cs: &ContentStore, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
         let Some(read) = cs.heads()?.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
-        // A fork copies only an acknowledged head: a `Creating` one is a create whose `Live` PUT has not landed (or never will). The read that
-        // takes the manifest is the check, so no window lies between a check and the read.
-        // (A volume attaching its own `Creating` head, `child == name`, takes it as it is: completing it is the create kernel's.)
-        if name != child && read.head().life == crate::head::HeadLife::Creating && !cfg!(feature = "mut_fork_copies_creating_source") {
-            return Err(RouterError::SourceNotLive(name.to_string()));
-        }
         let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
         Ok(Some(StoreObject::new(Arc::new(vm), Some(read.etag))))
+    }
+
+    /// A fork of a live volume is a cut of it and a fork of that snapshot (DESIGN-v5.2 CT 3.5): no head's manifest is copied, so no head-to-head
+    /// hop exists. Returns the cut's `(inc, sequence)`; `None` when `source` has no head (a tag's manifest, which the caller reads as an object).
+    /// A head that is `Creating` is refused (`SourceNotLive`: nobody has acknowledged it), and a head this node does not hold is refused
+    /// (`SourceNotHeld`: only the holder can cut). The cut is the call's own and must be persisted, or the fork fails and nothing was forked.
+    async fn cut_for_fork(&self, cs: &ContentStore, source: &str) -> Result<Option<(u128, u64)>, RouterError> {
+        let Some(read) = cs.heads()?.read(source).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
+        if read.head().life == crate::head::HeadLife::Creating && !cfg!(feature = "mut_fork_copies_creating_source") {
+            return Err(RouterError::SourceNotLive(source.to_string()));
+        }
+        if !self.exports.contains_key(source) {
+            return Err(RouterError::SourceNotHeld(source.to_string()));
+        }
+        let snap = self.snapshot_export(source, None).await?;
+        if !snap.snapshot_persisted {
+            return Err(RouterError::Manifest(format!("fork of '{source}': its cut (sequence {}) was not persisted; nothing was forked", snap.sequence)));
+        }
+        Ok(Some((self.export_inc(source)?, snap.sequence)))
+    }
+
+    /// The cut a fork of a live volume made is the fork's own intermediate: deleted once the fork has ended, whether it was made or not (the child
+    /// holds the packs it names; a failed fork leaves nothing). A delete that fails leaves the snapshot listed (visible, deletable by the caller)
+    /// and counts `glidefs_fork_cuts_leaked`: never silent.
+    async fn drop_fork_cut(&self, source: &str, sequence: u64) {
+        if let Err(e) = self.delete_export_snapshot(source, sequence).await {
+            self.fork_cuts_leaked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            error!(source = %source, sequence, error = %e, "the cut of a fork of a live volume could not be deleted; it stays listed as a snapshot of the source");
+        }
+    }
+
+    /// Snapshots a fork of a live volume cut and could not delete (`glidefs_fork_cuts_leaked`).
+    pub fn fork_cuts_leaked(&self) -> u64 {
+        self.fork_cuts_leaked.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Create a new export.
@@ -2365,10 +2402,17 @@ impl ExportRouter {
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
-        self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who).await
+        let mut cut = None;
+        let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who, &mut cut).await;
+        // A fork of a live volume cut its source for the copy (`cut_for_fork`); the cut goes with the fork, made or not.
+        if let (Some(sequence), Some(source)) = (cut, manifest_name) {
+            self.drop_fork_cut(source, sequence).await;
+        }
+        made
     }
 
-    async fn create_export_once(
+    /// `create_export_once`'s body. `cut` is set to the sequence of the cut a fork of a live volume made of its source, as soon as it exists.
+    async fn create_export_cutting(
         &self,
         config: ExportConfig,
         readonly: bool,
@@ -2377,6 +2421,7 @@ impl ExportRouter {
         stamp: Option<(u64, u64, u128)>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
+        cut: &mut Option<u64>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
         let mut pending: Option<PendingLive> = None;
@@ -2470,6 +2515,23 @@ impl ExportRouter {
         let mut t_cache_init_ms: u128 = 0;
 
         let mut seen_inc: Option<u128> = None;
+        // A fork of a live volume into a new name is a cut and a fork of that snapshot (CT 3.5): from here it is a snapshot fork.
+        let snapshot_sequence = match manifest_name {
+            Some(source) if snapshot_sequence.is_none() && source != name.as_str() && !source.starts_with("bases/") => {
+                let made = self.cut_for_fork(&content_store, source).await?;
+                *cut = made.map(|(_, sequence)| sequence);
+                made
+            }
+            _ => snapshot_sequence,
+        };
+        // Any other fork into a new name is a base or a snapshot: a volume with no head is a tag, and a tag is a pointer, never a source (CT 3.5).
+        if let Some(source) = manifest_name
+            && source != name.as_str()
+            && !source.starts_with("bases/")
+            && snapshot_sequence.is_none()
+        {
+            return Err(RouterError::SourceNotFound(format!("volume:{source}")));
+        }
         let (cache, volume_manifest) = if let Some(manifest_name) = manifest_name {
             // Fork path: load VolumeManifest, preferring in-memory cache for bases/*
             let is_base = manifest_name.starts_with("bases/");
@@ -2483,7 +2545,7 @@ impl ExportRouter {
                 self.settle_owed_child(&content_store, &name).await?;
             }
             // A snapshot is read through the volume it was cut from: that volume's head must be acknowledged (`Live`), as a fork of the volume
-            // itself requires (`read_head_manifest`). No head: the snapshot outlives its volume, which a fork may still read.
+            // itself requires (`cut_for_fork`). No head: the snapshot outlives its volume, which a fork may still read.
             if snapshot_sequence.is_some() && manifest_name != name.as_str()
                 && let Some(read) = content_store.heads()?.read(manifest_name).await.map_err(|e| RouterError::ContentStore(e.into()))?
                 && read.head().life == crate::head::HeadLife::Creating
@@ -2491,7 +2553,6 @@ impl ExportRouter {
             {
                 return Err(RouterError::SourceNotLive(manifest_name.to_string()));
             }
-            let mut source_is_tag = false;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some((snap_inc, seq)) = snapshot_sequence {
                 match content_store.get_snapshot_object(manifest_name, snap_inc, seq).await {
                     Ok(Some(fetched)) => fetched,
@@ -2509,18 +2570,11 @@ impl ExportRouter {
                     Err(e) => return Err(RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e))),
                 }
             } else {
-                // A volume's own manifest is its head's (DESIGN-v5.1 s2): always read fresh, never cached. A name with no head is a tag,
-                // whose manifest is a `manifests/{tag}` object (a tag is a frozen copy, not a volume).
-                match self.read_head_manifest(&content_store, manifest_name, &name).await? {
+                // The volume's own manifest is its head's (DESIGN-v5.1 s2): read fresh, never cached. Only a reconstitute into the SAME name reads it
+                // (a copy of a head into itself, no hop); a fork into another name is a snapshot or a base, never a head's or a tag's manifest.
+                match self.read_own_head_manifest(&content_store, manifest_name).await? {
                     Some(fetched) => fetched,
-                    None => match content_store.get_manifest_object(manifest_name).await {
-                        Ok(Some(fetched)) => {
-                            source_is_tag = true;
-                            fetched
-                        }
-                        Ok(None) => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
-                        Err(e) => return Err(RouterError::Manifest(format!("manifest '{manifest_name}' fetch error: {e}"))),
-                    },
+                    None => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
                 }
             };
             // What the fork read, for its recheck after the child manifest is PUT.
@@ -2595,10 +2649,9 @@ impl ExportRouter {
                     create_kernel::Req::Snapshot
                 } else if is_base {
                     create_kernel::Req::Base
-                } else if source_is_tag {
-                    create_kernel::Req::Tag
                 } else {
-                    create_kernel::Req::Snapshot
+                    // A fork into a new name is a snapshot or a base (refused above otherwise).
+                    create_kernel::Req::Base
                 };
                 let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                 let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
@@ -2630,14 +2683,14 @@ impl ExportRouter {
                 let mut recheck_ms = 0u64;
                 let handle = Arc::new(handle);
                 let (child, _) = handle.current().await;
-                // The collector scans the snapshots, then the heads: a child head in the store before its source goes is seen by the head scan.
+                // The child head is in the store before the recheck: a source that is gone or tombed refuses the fork (`head_fork_source`), so no child lives that
+                // the pass's order (heads, snapshots, manifests) could miss.
                 // The fork goes live only if its source is still found at the version it read; else the child is deleted and the fork fails
                 // (`copy_verdict::copy_verdict`, `create_kernel`). A head that was already Live passed its recheck when it went live.
                 if child.life != crate::head::HeadLife::Live {
                     let fork_source = match snapshot_sequence {
                         Some((sinc, seq)) => ForkSource::Snapshot(manifest_name, sinc, seq),
-                        None if is_base || source_is_tag => ForkSource::Manifest(manifest_name),
-                        None => ForkSource::Head(manifest_name),
+                        None => ForkSource::Manifest(manifest_name),
                     };
                     let t_recheck = Instant::now();
                     // A snapshot's source is read as it is NOW: its object (a HEAD) and its volume's head (a GET), together. Nothing is assumed of
@@ -2779,8 +2832,6 @@ impl ExportRouter {
                     // The writer holds the head at the token its cache holds (V_own and V_a, s2.3). A token below the stored one is fenced: the
                     // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
                     cache.attach_head(&heads, stored.clone()).await.map_err(|e| RouterError::ContentStore(e.into()))?;
-                    // The process that held this head may have died between landing a cut and moving the copy epoch (`gc_hop::unfenced_on_open`).
-                    content_store.opened_on_head(true);
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -2810,7 +2861,6 @@ impl ExportRouter {
                     // attempt's token and nonce when this is an attach (the attach fence then stamps nothing); create-only, so a head another
                     // writer made in the meantime is attached, never replaced.
                     info!("No existing head for '{}', creating it", name);
-                    content_store.opened_on_head(false);
                     let mut vm = VolumeManifest::new(device_size, block_size as u32);
                     if let Some((_, _, w)) = stamp {
                         vm.writer = w;
@@ -8187,7 +8237,7 @@ mod tests {
             "the only manifest cache is the revalidated base cache"
         );
         assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
-        let create = body(src, "async fn create_export_once(");
+        let create = body(src, "async fn create_export_cutting(");
         assert!(create.contains("let fork_vm = fork_manifest(source);"), "a fork takes its source manifest through the fork's manifest intake");
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, snap_inc, seq)").expect("the fork reads the snapshot from the store");
@@ -8332,55 +8382,17 @@ mod tests {
         assert!(router.resolve_source(&FromRef::Image("b".into()), None).await.is_ok(), "a base is a source");
     }
 
-    /// Only the copies a collector's re-LIST of the manifests cannot find move the pool's copy epoch (`gc_hop`, Theorem H): a cut (it lands
-    /// a snapshot) and a tag of the live manifest (it overwrites a name under the head's flush lock). A fork, a snapshot's tag and a promote
-    /// land a manifest and write nothing else: the create path pays no extra request.
-    #[tokio::test]
-    async fn test_only_a_cut_and_a_live_tag_move_the_copy_epoch() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
-        let handler = router.get_handler("src").await.unwrap();
-        handler.write(0, &vec![0xAB; 128 * 1024], false).await.unwrap();
-        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
-        let mut last = cs.copy_epoch().await.unwrap();
-        assert_eq!(last, 0, "no copy has landed in the pool");
-
-        let snap = router.snapshot_export("src", None).await.unwrap();
-        let now = cs.copy_epoch().await.unwrap();
-        assert_ne!(now, last, "a cut left the copy epoch where it was");
-        last = now;
-        router.tag_export("src", "release-1").await.unwrap();
-        let now = cs.copy_epoch().await.unwrap();
-        assert_ne!(now, last, "a tag of the live manifest left the copy epoch where it was");
-        last = now;
-
-        router.snapshot_export("src", Some("release-2")).await.unwrap();
-        let after_tagged_cut = cs.copy_epoch().await.unwrap();
-        assert_ne!(after_tagged_cut, last, "the cut of a tagged snapshot moves it");
-        // The tag of that snapshot, a promote and a fork move nothing.
-        let before = after_tagged_cut;
-        router.promote_snapshot_to_base("src", snap.sequence, "base-1", None).await.unwrap();
-        let mut fork = test_export_config("child");
-        fork.s3_prefix = Some("src".to_string());
-        router.create_export(fork, false, Some("bases/base-1"), None).await.unwrap();
-        assert_eq!(cs.copy_epoch().await.unwrap(), before, "a promote or a fork moved the copy epoch");
-    }
-
     /// An in-memory store that logs every PUT and DELETE in order, tells whether the export's flush lock was held at each PUT (`probe`), fails
-    /// the next PUTs of `copy.epoch`, and can delete a key as another key is PUT.
+    /// and can delete a key as another key is PUT.
     #[derive(Default)]
     struct CopyStore {
         inner: object_store::memory::InMemory,
         log: parking_lot::Mutex<Vec<String>>,
         probe: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
         held: parking_lot::Mutex<Vec<(String, bool)>>,
-        fail_epoch: AtomicU32,
         /// Capture (head bytes, snapshot bytes) as a snapshot PUT lands.
         capture_at_snapshot: std::sync::atomic::AtomicBool,
         at_snapshot: parking_lot::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
-    /// Fail the next DELETEs (a take-back that the store does not confirm).
-    fail_delete: AtomicU32,
         /// When a key ending in `.0` is PUT, delete the key `.1`.
         vanish_on_put: parking_lot::Mutex<Option<(String, String)>>,
     }
@@ -8418,9 +8430,6 @@ mod tests {
     impl ObjectStore for CopyStore {
         async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
             let key = location.as_ref().to_string();
-            if key.ends_with("/copy.epoch") && self.fail_epoch.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-                return Err(object_store::Error::Generic { store: "CopyStore", source: Box::new(std::io::Error::other("503: the epoch PUT failed")) });
-            }
             let probe = self.probe.lock().clone();
             if let Some(probe) = probe {
                 self.held.lock().push((key.clone(), probe()));
@@ -8451,9 +8460,6 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            if self.fail_delete.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-                return Err(object_store::Error::Generic { store: "CopyStore", source: Box::new(std::io::Error::other("503: the DELETE failed")) });
-            }
             self.log.lock().push(format!("DELETE {}", location.as_ref()));
             self.inner.delete(location).await
         }
@@ -8485,18 +8491,18 @@ mod tests {
         (router, store)
     }
 
-    /// A cut's snapshot lands, THEN the epoch moves, both under the head's flush lock (`gc_hop`: `mut_hop_bump_before_land` bumps first; a
-    /// bump before the root lands is no fence: a pass that reads the epoch between the bump and the landing trusts a scan that missed the root).
+    /// O5: a cut's snapshot lands under the head's flush lock, so no head flush interleaves between the cut's read of the head and its landing
+    /// (`gc_scan`: the pass reads the heads, then the snapshots; a head that dropped a pack after a snapshot named it would lose the pack to it).
+    /// Red under `mut_hop_cut_unlocked`.
     #[tokio::test]
-    async fn a_cut_lands_its_snapshot_then_moves_the_epoch_under_the_flush_lock() {
+    async fn a_cut_lands_its_snapshot_under_the_flush_lock() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         let snap = router.snapshot_export("src", None).await.unwrap();
-        let landed = store.position(&format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence)).expect("the cut put its snapshot");
-        let moved = store.position("/copy.epoch").expect("the cut moved the epoch");
-        assert!(landed < moved, "the epoch moved before the snapshot landed: {:?}", store.puts());
-        assert_eq!(store.held_at(&format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence)), Some(true), "the snapshot landed without the flush lock");
-        assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
+        let landed = format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence);
+        assert!(store.position(&landed).is_some(), "the cut put its snapshot: {:?}", store.puts());
+        assert_eq!(store.held_at(&landed), Some(true), "the snapshot landed without the flush lock");
+        assert!(store.position("/copy.epoch").is_none(), "a cut wrote a copy epoch: {:?}", store.puts());
     }
 
     /// A tag is a pointer, not a manifest copy (DESIGN-v5.2-delta CT 3.5/4.8): `tag_export` of another name is a cut plus an image-index entry
@@ -8567,154 +8573,16 @@ mod tests {
         assert!(router.load_snapshot_entry(&kept.snapshot_id).await.unwrap().is_none(), "the retry cleared the entry the crashed delete left");
     }
 
-    /// A cut whose epoch cannot move is not acknowledged and leaves nothing behind: the snapshot is taken back before the lock is released
-    /// (an unbumped root a collector never covered must not outlive the lock), the cut is not reported persisted, and no index entry names it.
-    #[tokio::test]
-    async fn a_cut_whose_epoch_cannot_move_is_taken_back_and_not_acknowledged() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        store.fail_epoch.store(10, Ordering::SeqCst);
-        let snap = router.snapshot_export("src", None).await;
-        let persisted = snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false);
-        assert!(!persisted, "a cut with no fence was acknowledged: {snap:?}");
-        let keys = store.keys().await;
-        assert!(!keys.iter().any(|k| k.contains("/s/")), "the unfenced snapshot is still in the store: {keys:?}");
-        assert!(!keys.iter().any(|k| k.contains("/snapshot-index/") || k.contains("/ix/")), "an index entry names it: {keys:?}");
-        // The fence works again: the next cut is acknowledged.
-        store.fail_epoch.store(0, Ordering::SeqCst);
-        let again = router.snapshot_export("src", None).await.unwrap();
-        assert!(again.snapshot_persisted);
-    }
-
-    /// A cut whose epoch cannot move AND whose take-back delete fails leaves its snapshot in the store. The head then publishes nothing (it
-    /// could drop a pack the unfenced snapshot names while a pass that listed the snapshots before it landed trusts its scan) until the epoch
-    /// moves; the publish after that moves it first (`gc_hop::publish_fence`; red under `mut_hop_cut_failure_forgotten`, `mut_hop_unfenced_published`).
-    #[tokio::test]
-    async fn a_head_with_an_unfenced_snapshot_publishes_nothing_until_the_epoch_moves() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        store.fail_epoch.store(1000, Ordering::SeqCst);
-        store.fail_delete.store(1000, Ordering::SeqCst);
-        let snap = router.snapshot_export("src", None).await;
-        assert!(!snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false), "an unfenced cut was acknowledged");
-        assert!(store.keys().await.iter().any(|k| k.contains("/s/")), "the take-back should have failed and left the snapshot");
-        // The head drops nothing while it cannot fence: its next publish fails and writes no manifest.
-        let handler = router.get_handler("src").await.unwrap();
-        handler.write(0, &[0xBB; 4096], false).await.unwrap();
-        store.log.lock().clear();
-        assert!(router.drain_export("src").await.is_err(), "a head with an unfenced snapshot published a manifest");
-        assert!(!store.puts().iter().any(|p| p.ends_with(&format!("/{}", crate::head::key_of("src")))), "a head was written: {:?}", store.puts());
-        // The store recovers: the next publish moves the epoch first, then publishes.
-        store.fail_epoch.store(0, Ordering::SeqCst);
-        store.fail_delete.store(0, Ordering::SeqCst);
-        store.log.lock().clear();
-        router.drain_export("src").await.unwrap();
-        let moved = store.position("/copy.epoch").expect("the publish moved the epoch");
-        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
-        assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
-    }
-
-    /// A cut that is refused (its epoch cannot move) and whose take-back delete fails too leaves its manifest in the store, but the store
-    /// serves it to nothing: it is not listed, a fork's read and recheck find nothing, and the cut fails loudly (an error, and
-    /// `glidefs_take_back_failed_total`), never only a log line. Once the delete lands it is gone (`gc_hop::snapshot_visible`; red under
-    /// `mut_hop_refused_listed`).
-    #[tokio::test]
-    async fn a_refused_cuts_snapshot_is_invisible_to_list_and_fork_and_the_cut_fails_loudly() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        let failed_before = crate::block::content_store::take_backs_failed();
-        store.fail_epoch.store(1000, Ordering::SeqCst);
-        store.fail_delete.store(1000, Ordering::SeqCst);
-        let snap = router.snapshot_export("src", None).await;
-        assert!(snap.is_err(), "a refused cut whose take-back is owed did not fail: {snap:?}");
-        assert!(crate::block::content_store::take_backs_failed() > failed_before, "the owed take-back is not counted");
-        let key = store.keys().await.into_iter().find(|k| k.contains("/s/")).expect("the take-back should have failed and left the manifest");
-        let seq: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
-        let cs = router.exports.get("src").unwrap().content_store.clone();
-        assert!(cs.list_snapshots("src", router.export_inc("src").unwrap()).await.unwrap().is_empty(), "a refused snapshot is listed");
-        assert!(cs.get_snapshot_object("src", router.export_inc("src").unwrap(), seq).await.unwrap().is_none(), "a fork reads a refused snapshot");
-        assert!(
-            cs.head_fork_source(crate::block::content_store::ForkSource::Snapshot("src", router.export_inc("src").unwrap(), seq)).await.unwrap().is_none(),
-            "a fork's recheck finds a refused snapshot"
-        );
-        // The store recovers: the owed delete lands and the manifest is gone, not merely hidden.
-        store.fail_epoch.store(0, Ordering::SeqCst);
-        store.fail_delete.store(0, Ordering::SeqCst);
-        cs.settle_takebacks().await;
-        assert!(!store.keys().await.iter().any(|k| k.contains("/s/")), "the owed take-back did not land");
-    }
-
-    /// The process died between a cut's landing and its bump: a new process opening the same head owes the epoch a bump before its first
-    /// publish (`gc_hop::unfenced_on_open`; red under `mut_hop_open_trusted`).
-    #[tokio::test]
-    async fn a_head_reopened_after_a_crash_between_put_and_note_copy_moves_the_epoch_before_it_publishes() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        // The crash: the snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
-        let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
-        cs.put_snapshot("src", router.export_inc("src").unwrap(), 99, bytes).await.unwrap();
-        assert!(store.position("/copy.epoch").is_none(), "the crash was after the landing, before the bump");
-        // A new process opens the head.
-        let temp2 = TempDir::new().unwrap();
-        let restarted = create_test_router_on(&temp2, store.clone()).await;
-        restarted.create_export(test_export_config("src"), false, None, None).await.unwrap();
-        assert!(restarted.exports.get("src").unwrap().content_store.is_unfenced(), "a reopened head trusted its predecessor to have bumped");
-        restarted.get_handler("src").await.unwrap().write(0, &[0xCC; 4096], false).await.unwrap();
-        store.log.lock().clear();
-        restarted.drain_export("src").await.unwrap();
-        let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
-        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
-        assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
-    }
-
-    /// The same crash, reopened through the fork retry (`create_export` of a fork whose head already stands, `ContentStore::attach_head`): the
-    /// reopened head owes the epoch a bump before its first publish, whichever path attached it.
-    #[tokio::test]
-    async fn a_fork_retry_reopening_a_head_after_a_crash_moves_the_epoch_before_it_publishes() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        let snap = router.snapshot_export("src", None).await.unwrap();
-        router.promote_snapshot_to_base("src", snap.sequence, "base-1", None).await.unwrap();
-        let fork = || {
-            let mut f = test_export_config("child");
-            f.s3_prefix = Some("src".to_string());
-            f
-        };
-        router.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
-        // The crash: a snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
-        let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
-        cs.put_snapshot("src", router.export_inc("src").unwrap(), 99, bytes).await.unwrap();
-        // A new process retries the fork: its head stands, so it is attached, not created.
-        let temp2 = TempDir::new().unwrap();
-        let restarted = create_test_router_on(&temp2, store.clone()).await;
-        restarted.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
-        assert!(restarted.exports.get("child").unwrap().content_store.is_unfenced(), "a head attached by the fork retry trusted its predecessor to have bumped");
-        restarted.get_handler("child").await.unwrap().write(0, &[0xCC; 4096], false).await.unwrap();
-        store.log.lock().clear();
-        restarted.drain_export("child").await.unwrap();
-        let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
-        let published = store.position(&format!("/{}", crate::head::key_of("child"))).expect("the head was published");
-        assert!(moved < published, "the epoch moved after the head: {:?}", store.puts());
-    }
-
-    /// Pins why the owed bump may live in memory (gc_hop `lemma_a_root_the_epoch_never_covered_is_owed`). The process dies after a cut's
-    /// snapshot PUT, before its epoch bump: the store captures, as the snapshot lands, the head it stores at that instant, and the bump and
-    /// the take-back then fail (the stored state a crash leaves). Every pack the landed snapshot names must be named by that stored head, so
-    /// nothing but a head publish (gated on the owed bump, `fence_before_publish`) can drop one. Red under `mut_hop_snapshot_before_head`
-    /// (the cut lands its snapshot before the head commits).
+    /// A cut's snapshot names only packs the stored head names at the instant the snapshot lands: the head commits first, so no head
+    /// publish can drop a pack a landed snapshot names before the pass (heads, then snapshots) has read the snapshot. The store captures the
+    /// head it stores as the snapshot lands. Red under `mut_hop_snapshot_before_head` (the cut lands its snapshot before the head commits).
     #[tokio::test]
     async fn a_snapshot_that_lands_names_only_packs_the_stored_head_names() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         router.get_handler("src").await.unwrap().write(4096, &[0xBB; 4096], false).await.unwrap();
         store.capture_at_snapshot.store(true, Ordering::SeqCst);
-        store.fail_epoch.store(10, Ordering::SeqCst);
-        store.fail_delete.store(10, Ordering::SeqCst);
-        // The cut dies at the bump: its snapshot stands, the epoch never moved.
-        let _ = router.snapshot_export("src", None).await;
-        assert!(store.position("/copy.epoch").is_none(), "the epoch moved: this is not the crash window");
+        router.snapshot_export("src", None).await.unwrap();
         let (head_bytes, snap_bytes) = store.at_snapshot.lock().clone().expect("the snapshot PUT was seen");
         let (_, body) = crate::head::decode("head", &bytes::Bytes::from(head_bytes)).expect("the stored head decodes");
         let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest).unwrap();
@@ -8725,17 +8593,6 @@ mod tests {
         for p in cut {
             assert!(named.contains(&format!("{p:?}")), "the landed snapshot names {p:?}, which the stored head did not name");
         }
-    }
-
-    /// A tag is a cut: one whose epoch cannot move is not acknowledged, and no pointer is written, so no tag names it.
-    #[tokio::test]
-    async fn a_tag_whose_cut_cannot_move_the_epoch_writes_no_pointer() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        store.fail_epoch.store(10, Ordering::SeqCst);
-        assert!(router.tag_export("src", "rel").await.is_err());
-        assert!(router.load_image_entry("rel").await.unwrap().is_none(), "the unfenced cut's tag is still in the index");
-        assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel")), "no tag is a manifest");
     }
 
     /// The cut's recheck (`copy_verdict::cut_recheck`, T2.2 (5)): the head is read fresh after the snapshot lands, and a head that is gone refuses the cut. The
@@ -9891,7 +9748,8 @@ mod tests {
             .write(0, &vec![parent_fill; 128 * 1024], false)
             .await
             .unwrap();
-        router.snapshot_export("parent", None).await.unwrap();
+        let cut = router.snapshot_export("parent", None).await.unwrap();
+        let cut = Some((router.export_inc("parent").unwrap(), cut.sequence));
         drop(parent);
 
         let fork_router = ExportRouter::new(RouterConfig {
@@ -9928,7 +9786,7 @@ mod tests {
             ublk_queues: None,
         };
         fork_router
-            .create_export(fork_config, false, Some("parent"), None)
+            .create_export(fork_config, false, Some("parent"), cut)
             .await
             .unwrap();
 
@@ -10575,7 +10433,7 @@ mod tests {
     /// An object store for the fork's failure ends. Each knob is a count of faults left to inject, on the child's manifest
     /// (`.../h/{h}/child`) unless noted:
     /// * `land_then_fail`: the next PUTs land and answer with an error (a 503 whose PUT was applied);
-    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's manifest is deleted (the source changed before the recheck);
+    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's snapshot (the fork's source) is deleted (the source changed before the recheck);
     /// * `fail_source_head`: the recheck's HEAD of the source (`.../h/{h}/src`) fails once the child is in the store;
     /// * `fail_child_deletes`, `fail_child_gets`: the next deletes / GETs of the child fail.
     /// The object keys of the fork tests' heads: the child's and the source's (both live in the source's pool `test/exports/src`).
@@ -10625,7 +10483,11 @@ mod tests {
             if child && put.is_ok() {
                 self.child_in_store.store(true, Ordering::SeqCst);
                 if Self::take(&self.vanish_source_on_child_put) {
-                    self.inner.delete(&Path::from(src_head_key())).await.unwrap();
+                    use futures::TryStreamExt;
+                    let cut: Vec<object_store::ObjectMeta> = self.inner.list(Some(&Path::from("test/exports/src/s"))).try_collect().await.unwrap();
+                    for m in cut {
+                        self.inner.delete(&m.location).await.unwrap();
+                    }
                 }
                 if Self::take(&self.land_then_fail) {
                     return Err(Self::injected("503 SlowDown: the PUT was applied"));
@@ -10674,8 +10536,16 @@ mod tests {
         router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
         router.drain_export("src").await.unwrap();
         assert!(router.head_manifest("src", "src").await.unwrap(), "the source is in the store");
+        // These tests fork a snapshot of `src` (a fork of a live volume is a cut and a fork of that snapshot, `cut_for_fork`): the cut is
+        // taken here, so what is left after a failed fork is compared against a store that holds it. They are about the fork's own steps.
+        router.snapshot_export("src", None).await.unwrap();
         let before = store.keys().await;
         (router, store, before)
+    }
+
+    /// The cut of `src` that `fork_fault_setup` took, as a fork source.
+    async fn src_cut(router: &ExportRouter) -> Option<(u128, u64)> {
+        Some((router.export_inc("src").unwrap(), *router.list_export_snapshots("src").await.unwrap().last().expect("the setup's cut")))
     }
 
     fn fork_child_config() -> ExportConfig {
@@ -10693,13 +10563,13 @@ mod tests {
         // The re-read after the 503 also fails (the outage): the PUT is not known to have landed, so the fork fails and rolls the child back.
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(failed.is_err(), "the child's PUT answered with an error: {failed:?}");
         assert!(store.child_in_store.load(Ordering::SeqCst), "the PUT landed");
         assert_eq!(store.keys().await, before, "a failed fork left objects in the store");
         assert_eq!(router.fork_rollback_failures(), 0);
 
-        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry creates the child afresh");
+        router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await.expect("the retry creates the child afresh");
     }
 
     /// The child's PUT lands and answers 503 and the store is readable: the publish re-reads, finds exactly the bytes it sent, and owns the
@@ -10711,7 +10581,7 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.land_then_fail.store(1, Ordering::SeqCst);
-        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the landed PUT is the fork's own");
+        router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await.expect("the landed PUT is the fork's own");
         assert!(store.child_in_store.load(Ordering::SeqCst));
         assert_eq!(router.fork_rollback_failures(), 0);
         router.create_export(fork_child_config().clone(), false, None, None).await.unwrap();
@@ -10726,7 +10596,7 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.fail_source_head.store(1, Ordering::SeqCst);
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ContentStore(_))), "the HEAD's error is the fork's: {failed:?}");
         assert_eq!(store.keys().await, before, "a failed fork left objects in the store");
     }
@@ -10742,7 +10612,7 @@ mod tests {
             crate::head::decode(&crate::head::key_of("child"), &bytes).unwrap().0.head().life
         };
 
-        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), None, None, None).await.unwrap().expect("a fork into a new name is deferred");
+        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, None, None).await.unwrap().expect("a fork into a new name is deferred");
         assert!(router.is_going_live("child"), "the name is held from before the export is visible");
         assert!(router.get_handler("child").await.is_some(), "the export is in the map");
         assert_eq!(stored_life().await, crate::head::HeadLife::Creating, "the recheck passed and the head is still Creating");
@@ -10760,10 +10630,10 @@ mod tests {
         let (router, store, before) = fork_fault_setup(&temp).await;
 
         store.vanish_source_on_child_put.store(1, Ordering::SeqCst);
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ForkSourceChanged { .. })), "{failed:?}");
         let mut expected = before.clone();
-        expected.remove(&src_head_key());
+        expected.retain(|k| !k.contains("/s/"));
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
     }
 
@@ -10840,7 +10710,7 @@ mod tests {
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(1, Ordering::SeqCst); // the publish's re-read after the 503
         store.fail_child_deletes.store(100, Ordering::SeqCst); // an outage: past the delete's bounded retry
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         match &failed {
             Err(RouterError::ForkRollbackFailed { name, rollback, .. }) => {
                 assert_eq!(name, "child");
@@ -10854,7 +10724,7 @@ mod tests {
         assert_eq!(router.owed_fork_children(), 1, "the leftover is owed, not forgotten");
         // The cleanup: the next create of the name deletes the owed child, then the fork goes through and is purged like any volume.
         store.fail_child_deletes.store(0, Ordering::SeqCst); // the outage ends
-        router.create_export(fork_child_config(), false, Some("src"), None).await.expect("the retry settles the owed child and creates afresh");
+        router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await.expect("the retry settles the owed child and creates afresh");
         assert_eq!(router.owed_fork_children(), 0);
         router.create_export(fork_child_config().clone(), false, None, None).await.unwrap();
         router.purge_export("child", 0, 0).await.unwrap();
@@ -10871,7 +10741,7 @@ mod tests {
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(1, Ordering::SeqCst);
         store.fail_child_deletes.store(100, Ordering::SeqCst); // the rollback cannot delete
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ForkRollbackFailed { .. })), "{failed:?}");
         assert_eq!(router.owed_fork_children(), 1);
         // The restart: a new process on the same store knows nothing of the owed child.
@@ -10901,7 +10771,7 @@ mod tests {
 
         store.land_then_fail.store(1, Ordering::SeqCst);
         store.fail_child_gets.store(2, Ordering::SeqCst); // the publish's re-read after the 503, then the rollback's read
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         match &failed {
             Err(RouterError::ForkRollbackFailed { rollback, .. }) => assert!(rollback.contains("could not be read"), "{rollback}"),
             other => panic!("an unreadable child must be reported: {other:?}"),
@@ -10923,7 +10793,7 @@ mod tests {
         assert!(matches!(made, crate::head::Created::Created(_)));
         let theirs = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
 
-        let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
+        let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(failed.is_err(), "the create-only PUT was refused: {failed:?}");
         let held = store.inner.get(&Path::from(child_head_key())).await.expect("another writer's volume was deleted by a failed fork").bytes().await.unwrap();
         assert_eq!(held, theirs, "another writer's head was changed");
@@ -10942,15 +10812,64 @@ mod tests {
         let temp2 = TempDir::new().unwrap();
         let loser = create_test_router_on(&temp2, store.clone()).await;
         let child = Path::from(child_head_key());
+        let cut = src_cut(&winner).await;
 
-        winner.create_export(fork_child_config(), false, Some("src"), None).await.expect("the winner creates the child");
+        winner.create_export(fork_child_config(), false, Some("src"), cut).await.expect("the winner creates the child");
         let held = store.inner.get(&child).await.unwrap().bytes().await.unwrap();
 
-        let second = loser.create_export(fork_child_config(), false, Some("src"), None).await;
+        let second = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
         assert!(second.is_ok(), "the same create again is the same volume: {second:?}");
         let after = store.inner.get(&child).await.expect("the loser deleted the winner's head").bytes().await.unwrap();
         assert_eq!(after, held, "the winner's head changed");
         assert_eq!(loser.fork_rollback_failures(), 0);
+    }
+
+    /// A fork of a live volume is a cut of it and a fork of that snapshot (DESIGN-v5.2 CT 3.5): the child has the source's data, the cut is
+    /// deleted when the fork ends (the source lists no snapshot, none leaked), and nothing copies the source's head.
+    #[tokio::test]
+    async fn a_fork_of_a_live_volume_is_a_cut_and_a_fork_of_that_snapshot() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(ForkFaultStore::default());
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        // Dirty, not drained: the cut flushes it, so the fork has every write acknowledged before it.
+        assert!(router.list_export_snapshots("src").await.unwrap().is_empty());
+        router.create_export(fork_child_config(), false, Some("src"), None).await.unwrap();
+        let data = router.get_handler("child").await.unwrap().read(0, 4096).await.unwrap();
+        assert!(data.iter().all(|&b| b == 0xAA), "the child reads what the source had acknowledged");
+        assert!(router.list_export_snapshots("src").await.unwrap().is_empty(), "the fork's cut is deleted with the fork");
+        assert_eq!(router.fork_cuts_leaked(), 0);
+        // The source's tomb says the cut is gone; its object stays for the collector, which is the only deleter.
+        let keys = store.keys().await;
+        assert!(keys.iter().any(|k| k.contains("/s/") && k.ends_with(".tomb")), "the cut is tombed: {keys:?}");
+    }
+
+    /// A fork into a new name is a snapshot or a base: a name with no head is a tag (a pointer) or nothing, and is no source (CT 3.5).
+    #[tokio::test]
+    async fn a_fork_of_a_name_with_no_head_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, before) = fork_fault_setup(&temp).await;
+        let refused = router.create_export(ExportConfig { s3_prefix: Some("src".to_string()), ..test_export_config("child") }, false, Some("gone"), None).await;
+        assert!(matches!(refused, Err(RouterError::SourceNotFound(ref s)) if s == "volume:gone"), "{refused:?}");
+        assert_eq!(store.keys().await, before, "a refused fork wrote nothing");
+    }
+
+    /// Only the holder cuts: a fork of a volume this node does not hold is refused (`SourceNotHeld`, 409), and nothing is written for it: no
+    /// child head, no cut. (A snapshot of the volume forks from any node.)
+    #[tokio::test]
+    async fn a_fork_of_a_volume_this_node_does_not_hold_is_refused_and_writes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let (holder, store, before) = fork_fault_setup(&temp).await;
+        let temp2 = TempDir::new().unwrap();
+        let other = create_test_router_on(&temp2, store.clone()).await;
+        let refused = other.create_export(fork_child_config(), false, Some("src"), None).await;
+        assert!(matches!(refused, Err(RouterError::SourceNotHeld(ref s)) if s == "src"), "{refused:?}");
+        assert_eq!(store.keys().await, before, "a refused fork wrote nothing");
+        assert!(other.get_export_info("child").await.is_none());
+        // The same fork from the snapshot is served by the node that does not hold the volume.
+        let cut = src_cut(&holder).await;
+        other.create_export(fork_child_config(), false, Some("src"), cut).await.unwrap();
     }
 
     /// A create that failed before it saved a definition leaves a manifest in its own pool (a blank volume's pool is its name). A purge of

@@ -1,7 +1,7 @@
 //! Theorem G: with every root class read in ONE observation (`GObs`), no pack is deleted while any reachable manifest, snapshot, fork or
 //! in-flight publish names it; and a pack no root names is reclaimed. No clock, any grace (`--grace-period 0` included), any number of
 //! collectors interleaved in any way. G does NOT model how production reads a class (LIST, then a GET per object over time) while copies land
-//! new roots and their sources drop the pack or go: that is Theorem H, [`crate::gc_hop`], whose epoch rule the collector's second scan also obeys. The decisions are kernel
+//! new roots and their sources drop the pack or go: that is [`crate::gc_scan`] (the order heads, snapshots, manifests, which refines the (snapshots, manifests) order this theorem is stated on) and the pass record that holds snapshot removal while a pass stands. The decisions are kernel
 //! fns called verbatim by the collector (`cli::gc::reconcile_prefix`), the pack upload (`ContentStore::stream_chunk_pack`) and the fork
 //! (`ExportRouter::create_export`); the model below calls their specs.
 //!

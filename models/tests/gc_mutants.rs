@@ -2,7 +2,7 @@
 //! that decision is mutated (`--features glidefs-kernels/mut_x`, run by `model-run-aws.sh --expect-red`). The harness drives the real
 //! kernels, so a mutant of a kernel is a mutant of the model with no second place to edit.
 #![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
-use glidefs_models::gc::{self, Collector, Forker, Job, Writer};
+use glidefs_models::gc::{self, Collector, Job, Writer};
 use glidefs_models::harness::Bounds;
 use glidefs_models::store::{Body, Key, Store};
 use stateright::{Checker, Model};
@@ -36,15 +36,6 @@ fn scenario_a_snapshot_outlives_the_blocks_its_volume_overwrote() {
     no_property_is_violated(gc::scenario(store, actors, B));
 }
 
-/// A fork whose source changed is rolled back, not committed (`mut_g3_no_recheck`: red). The recheck is also explored with no ETag from the
-/// store (`Unknown`, so a refusal: `mut_unknown_version_is_same`: red).
-#[test]
-fn scenario_a_fork_of_a_volume_that_changed_is_rolled_back() {
-    let store = Store::with(gc::volume(1, 1));
-    let actors = vec![Collector::new(1), Forker::new(Key::manifest(1), 2), Writer::new(1, 1, vec![Job::Drop(1)])];
-    no_property_is_violated(gc::scenario(store, actors, B));
-}
-
 /// The same publish against a pass when one reply is lost on the way back (the claim PUT, a LIST, the delete: each is a place the pass
 /// or the writer must act on "ambiguous").
 #[test]
@@ -62,22 +53,22 @@ fn scenario_one_kill_never_loses_a_pack() {
     no_property_is_violated(gc::scenario(store, actors, Bounds { kills: 1, ..B }));
 }
 
-/// A fork's child lands after the pass's LIST of the manifests and the source drops the pack: the pass's re-LIST finds the child
-/// (`mut_hop_no_relist`: red, today's collector).
+/// A cut lands its snapshot after the pass listed the snapshots, then the volume drops the pack; a fork child of it lands after the heads were
+/// listed: the heads are read first, then the snapshots, and the cut's snapshot is the root the pass finds (`mut_scan_heads_last`: the kernel's
+/// old order, red in `kernels/tests/gc_scan.rs` and in Verus; the model finds no loss because no snapshot is removed here).
 #[test]
-fn scenario_a_fork_chain_is_found_by_the_relist() {
+fn scenario_a_hop_chain_through_snapshots_is_found_by_the_scan_order() {
     no_property_is_violated(gc::hop_chain(true));
 }
 
-/// The same through snapshots, as instd evacuates a disk (`mut_hop_no_relist`: red).
+/// The same through snapshots, as instd evacuates a disk.
 #[test]
-fn scenario_an_evacuation_chain_is_found_by_the_relist() {
+fn scenario_an_evacuation_chain_is_found_by_the_scan_order() {
     no_property_is_violated(gc::evacuation_chain(true));
 }
 
-/// A clone cut into a snapshot after the pass LISTed the snapshots, and then dropping the pack: the epoch the cut moved is what the
-/// pass sees change (`mut_hop_today`: red, today's collector).
+/// A clone cut into a snapshot after the pass listed the snapshots, and then dropping the pack.
 #[test]
-fn scenario_a_cut_of_a_fresh_clone_is_seen_by_the_epoch() {
+fn scenario_a_cut_of_a_fresh_clone_is_found_by_the_scan_order() {
     no_property_is_violated(gc::fork_then_cut(true));
 }
