@@ -15,6 +15,8 @@
 //!   collector's bookkeeping, not data), and the `--max-deletes` budget caps the keys a DELETE actually sends (the rest are reported as failed:
 //!   a leak until the next run, never a loss).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
@@ -33,9 +35,6 @@ use crate::head::{Error as HeadError, HeadRegister};
 /// Passes one run makes per pool: the margin of s5.2 ("two consecutive complete passes of the same collector") needs a pass before the one that
 /// deletes. The pass that deletes is the last.
 pub(super) const PASSES_PER_RUN: usize = 2;
-
-/// `DELETE`s in flight at once within one bulk delete.
-const DELETE_CONCURRENCY: usize = 16;
 
 /// Who is collecting: the configured id (stable across restarts, s5.1), this process's boot nonce, and the operator's quarantine (s5.4).
 pub(super) struct Collector {
@@ -81,14 +80,18 @@ pub(super) async fn collect(
         }
     };
     let db = base.rsplit_once("/exports/").map_or(base.as_str(), |(d, _)| d).to_string();
-    let mut gc = Gc::new(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
     // s5.2: until M3 is green with the one-pass feature, a pack goes only in a pass whose predecessor (this run's first, or an earlier one of this
-    // process) was complete and found it dead too.
-    gc.margin = !cfg!(feature = "mut_gc_pass_margin_off");
+    // process) was complete and found it dead too. `Gc::new` is that two-pass kernel; the one-pass constructor exists only for the mutant.
+    #[cfg(not(feature = "mut_gc_pass_margin_off"))]
+    let mut gc = Gc::new(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
+    #[cfg(feature = "mut_gc_pass_margin_off")]
+    let mut gc = Gc::new_one_pass(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
+    // What the last GET of each `s/` and `manifests/` key decoded to, by the ETag it answered with: a LIST that shows the same ETag needs no GET.
+    let memo = Memo::default();
     let quarantine: Vec<Vec<u8>> = col.quarantine.iter().filter(|k| k.starts_with(&format!("{base}/"))).map(|k| k.as_bytes().to_vec()).collect();
     let mut buckets = 4096usize;
     for n in 1..=PASSES_PER_RUN {
-        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default() };
+        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default() };
         let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets).await;
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
         stats.pass_legacy_snapshots_refused += io.counts.legacy_snapshots.load(Ordering::Relaxed);
@@ -143,7 +146,14 @@ pub(super) struct Io<'a> {
     pub dry_run: bool,
     pub budget: &'a AtomicUsize,
     pub counts: Counts,
+    pub memo: &'a Memo,
+    /// The ETag each key of this pass's LISTs showed.
+    pub listed: Mutex<HashMap<Vec<u8>, String>>,
 }
+
+/// `key -> (ETag of the GET that was decoded, what it decoded to)`, kept across the passes of a run.
+#[derive(Default)]
+pub(super) struct Memo(Mutex<HashMap<Vec<u8>, (String, Dec)>>);
 
 fn path(key: &[u8]) -> Option<ObjectPath> {
     std::str::from_utf8(key).ok().map(ObjectPath::from)
@@ -227,7 +237,13 @@ impl Io<'_> {
             let mut it = self.cs.object_store().list(Some(&p));
             while let Some(m) = it.next().await {
                 match m {
-                    Ok(m) => out.push(Listed { key: m.location.to_string().into_bytes() }),
+                    Ok(m) => {
+                        let key = m.location.to_string().into_bytes();
+                        if let Some(t) = m.e_tag {
+                            self.listed.lock().unwrap().insert(key.clone(), t);
+                        }
+                        out.push(Listed { key });
+                    },
                     Err(e) => {
                         warn!(prefix = %p, error = %e, "a listing failed");
                         if cfg!(feature = "mut_gc_pass_list_error_is_empty") {
@@ -287,17 +303,37 @@ impl Io<'_> {
 
     async fn get_object(&self, key: Vec<u8>, dec: impl FnOnce(&[u8], &[u8]) -> Dec) -> Obs {
         let Some(p) = path(&key) else { return Obs::GetErr { key } };
+        // A key whose LIST ETag is the one we last decoded is the same object: its decoding stands (s5.2 memo). Heads and pass records are never memoised.
+        let memoise = !matches!(parse(self.base.as_bytes(), self.base.rsplit_once("/exports/").map_or(self.base, |(d, _)| d).as_bytes(), &key).fam, Fam::GcPass);
+        if memoise {
+            let now = self.listed.lock().unwrap().get(&key).cloned();
+            if let Some(now) = now.filter(|_| !cfg!(feature = "mut_gc_pass_memo_off")) {
+                if let Some((t, d)) = self.memo.0.lock().unwrap().get(&key) {
+                    if *t == now || cfg!(feature = "mut_gc_pass_memo_ignores_etag") {
+                        return Obs::Got { key, dec: d.clone() };
+                    }
+                }
+            }
+        }
         match self.cs.object_store().get(&p).await {
-            Ok(r) => match r.bytes().await {
+            Ok(r) => {
+                let tag = r.meta.e_tag.clone();
+                match r.bytes().await {
                 Ok(b) => {
                     let dec = dec(&key, &b);
+                    if memoise {
+                        if let Some(t) = tag {
+                            self.memo.0.lock().unwrap().insert(key.clone(), (t, dec.clone()));
+                        }
+                    }
                     Obs::Got { key, dec }
                 }
                 Err(e) => {
                     warn!(key = %p, error = %e, "a GET's body could not be read");
                     Obs::GetErr { key }
                 }
-            },
+                }
+            }
             Err(object_store::Error::NotFound { .. }) => Obs::NotFound { key },
             Err(e) => {
                 warn!(key = %p, error = %e, "a GET failed");
@@ -346,24 +382,37 @@ impl Io<'_> {
             info!(kind = ?kind, keys = send.len(), "dry run: not deleted");
             return Obs::Deleted { failed };
         }
-        let store = self.cs.object_store();
-        let mut results = futures::stream::iter(send)
-            .map(|k| async move {
+        // One bulk request per call (the kernel hands at most 1000 keys): a key is gone when the store returned its path or answered 404; every other
+        // key is failed, whatever the stream's errors say about which key they belong to (a whole-request failure carries no key).
+        if cfg!(feature = "mut_gc_pass_delete_one_by_one") {
+            for k in send {
                 let ok = match path(&k) {
-                    Some(p) => match store.delete(&p).await {
-                        Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
-                        Err(e) => {
-                            warn!(key = %p, error = %e, "a DELETE failed");
-                            false
-                        }
-                    },
+                    Some(p) => matches!(self.cs.object_store().delete(&p).await, Ok(()) | Err(object_store::Error::NotFound { .. })),
                     None => false,
                 };
-                (k, ok)
-            })
-            .buffer_unordered(DELETE_CONCURRENCY);
-        while let Some((k, ok)) = results.next().await {
-            if !ok {
+                if !ok {
+                    failed.push(k);
+                }
+            }
+            return Obs::Deleted { failed };
+        }
+        let paths: Vec<ObjectPath> = send.iter().filter_map(|k| path(k)).collect();
+        let input = futures::stream::iter(paths.into_iter().map(Ok)).boxed();
+        let mut gone = HashSet::new();
+        let mut results = self.cs.object_store().delete_stream(input);
+        while let Some(r) = results.next().await {
+            match r {
+                Ok(p) => {
+                    gone.insert(p.to_string());
+                }
+                Err(object_store::Error::NotFound { path, .. }) => {
+                    gone.insert(path);
+                }
+                Err(e) => warn!(error = %e, "a bulk DELETE reported an error"),
+            }
+        }
+        for k in send {
+            if !std::str::from_utf8(&k).is_ok_and(|s| gone.contains(s)) {
                 failed.push(k);
             }
         }

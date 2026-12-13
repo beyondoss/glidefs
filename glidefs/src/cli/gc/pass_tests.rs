@@ -32,6 +32,14 @@ struct Store {
     fail_get: Mutex<Vec<String>>,
     /// Keys each LIST of `.../p/` answered, one entry per LIST.
     p_lists: Mutex<Vec<HashSet<String>>>,
+    /// Every GET (key), in order.
+    gets: Mutex<Vec<String>>,
+    /// The size of every bulk DELETE request, in order.
+    bulk_deletes: Mutex<Vec<usize>>,
+    /// Single-key DELETEs.
+    single_deletes: AtomicUsize,
+    /// After the next GET of this key answers, the object is overwritten with this body (a writer racing the collector between two passes).
+    rewrite_after_get: Mutex<Option<(String, Vec<u8>)>>,
 }
 
 impl std::fmt::Display for Store {
@@ -56,10 +64,39 @@ impl ObjectStore for Store {
         if self.fail_get.lock().unwrap().iter().any(|f| location.as_ref().contains(f.as_str())) {
             return Err(boom("get"));
         }
-        self.inner.get_opts(location, options).await
+        if !options.head {
+            self.gets.lock().unwrap().push(location.to_string());
+        }
+        let r = self.inner.get_opts(location, options).await;
+        let rewrite = {
+            let mut g = self.rewrite_after_get.lock().unwrap();
+            if g.as_ref().is_some_and(|(k, _)| k == location.as_ref()) { g.take() } else { None }
+        };
+        if let Some((k, body)) = rewrite {
+            self.inner.put(&ObjectPath::from(k), body.into()).await.unwrap();
+        }
+        r
     }
     async fn delete(&self, location: &ObjectPath) -> ObjectStoreResult<()> {
+        self.single_deletes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.delete(location).await
+    }
+    /// S3 multi-delete: one request for the whole input (the store under test has no 1000-key cap to model; the pass's kernel sends at most 1000).
+    fn delete_stream<'a>(&'a self, locations: BoxStream<'a, ObjectStoreResult<ObjectPath>>) -> BoxStream<'a, ObjectStoreResult<ObjectPath>> {
+        use futures::StreamExt;
+        Box::pin(futures::stream::once(async move {
+            let ks: Vec<_> = locations.collect().await;
+            self.bulk_deletes.lock().unwrap().push(ks.len());
+            let mut out = Vec::new();
+            for k in ks {
+                out.push(match k {
+                    Ok(p) => self.inner.delete(&p).await.map(|()| p),
+                    Err(e) => Err(e),
+                });
+            }
+            futures::stream::iter(out)
+        })
+        .flatten())
     }
     fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
         if let Some(p) = prefix {
@@ -336,4 +373,45 @@ async fn a_new_boot_deletes_the_records_an_earlier_boot_left() {
     let stats = w.run(false, 100).await;
     assert_eq!(stats.pass_no_verdict, 0);
     assert_eq!(w.records().await, vec![theirs], "only this id's earlier records go");
+}
+
+/// The cost of a run, as a formula (ARCHITECTURE.md, "p/ pass in production"): per pass, the LISTs, one GET per head and per `s/`/`manifests/` object
+/// whose LIST ETag changed since the last GET, and bulk DELETEs of at most 1000 keys. Two orphan packs go in one bulk request; an unchanged base
+/// is read once in the run, not once per pass. Red under `mut_gc_pass_delete_one_by_one` and `mut_gc_pass_memo_off`.
+#[tokio::test]
+async fn a_run_costs_the_lists_the_changed_gets_and_one_bulk_delete_per_thousand_keys() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let w = World::new();
+    w.pack(vol_pack("orphan", 1)).await;
+    w.pack(vol_pack("orphan", 2)).await;
+    w.pack(vol_pack("src", 9)).await;
+    let base = format!("{BASE}/manifests/base1");
+    w.put(&base, manifest_naming(&[vol_pack("src", 9)])).await;
+    let skey = String::from_utf8(build(BASE.as_bytes(), DB.as_bytes(), &KeyArgs { fam: Fam::Snap, h: vol_h("src"), vol: b"src", inc: 7, tok: 0, seq: 1, cid: 0, x: b"" })).unwrap();
+    w.put(&skey, manifest_naming(&[vol_pack("src", 9)])).await;
+    w.head("child", &[]).await;
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_packs_deleted), (PASSES_PER_RUN, 2));
+    let gets = w.store.gets.lock().unwrap().clone();
+    let n = |k: &str| gets.iter().filter(|g| g.as_str() == k).count();
+    assert_eq!((n(&base), n(&skey)), (1, 1), "an object whose ETag did not change is read once in the run, not once per pass");
+    let bulk = w.store.bulk_deletes.lock().unwrap().clone();
+    assert_eq!(bulk.iter().filter(|&&k| k == 2).count(), 1, "the two orphan packs are one bulk request: {bulk:?}");
+    assert_eq!(w.store.single_deletes.load(Relaxed), 0, "no data key is deleted one request at a time");
+}
+
+/// A base rewritten between two passes is read again (its ETag changed): the memo never serves a stale decoding. Red under
+/// `mut_gc_pass_memo_ignores_etag`.
+#[tokio::test]
+async fn a_changed_object_is_read_again() {
+    let w = World::new();
+    let p = w.pack(vol_pack("src", 9)).await;
+    let base = format!("{BASE}/manifests/base1");
+    w.put(&base, manifest_naming(&[]).to_vec()).await;
+    w.head("child", &[]).await;
+    // The first pass reads the base (naming nothing); a writer then makes it name the pack; the second pass must read it again.
+    *w.store.rewrite_after_get.lock().unwrap() = Some((base.clone(), manifest_naming(&[vol_pack("src", 9)])));
+    let stats = w.run(false, 100).await;
+    assert_eq!(stats.pass_no_verdict, 0);
+    assert!(w.present(&p).await, "the rewritten base names it");
 }
