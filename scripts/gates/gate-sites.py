@@ -15,6 +15,9 @@ behind an old listing. The row's status:
         now guarded or gone is STALE).
   ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
         is ALLOW-GREW unless it was a gap there: guard the site); a new failloud/bound `ok` row (or a gap flipped to ok) must carry why = `visible: metric|error ...`, the outcome a reviewer sees.
+  performer  an effect fn that only executes what a kernel decided: its row says `performer`, ref = `<kernel module>::<Type>[::Variant]`, and the fn's
+        signature takes that type (not raw keys). It needs no lock/CAS word: the kernel judged the facts. The gate checks the ref names a kernel
+        module and the signature names the type; the reviewer reads that the fn decides nothing.
 Limits (documented, not hidden; the reviewer reads the fn): the key is a COUNT of calls per fn, so it cannot see an argument: swapping what a
 `delete(..)` deletes, in a fn that keeps the same kind and count, keeps its row and its verdict (test-gate-sites.sh "key limit"). GUARDED is a
 text check: release_marker (content_store.rs) counts as guarded because it names a kernel and a `.lock(`, though that lock guards the owed list,
@@ -110,7 +113,7 @@ def scan(read, files, MODS):
             if fam == "effect": v = "GUARDED" if KERNEL.search(body) and LOCK.search(body) else "OPEN"
             elif fam == "bound": v = "GUARDED" if any(re.search(r"(?:" + "|".join(MODS or ["_no_"]) + r")::\w+|_kernel::", m[1]) for m in ms) else "OPEN"
             else: v = "OPEN"
-            out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
+            out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}), t[s:t.index("{", s)])
     return out
 def tab(text):
     return [l.split("\t") for l in text.split("\n") if l.strip() and not l.startswith("#")]
@@ -125,14 +128,22 @@ rows = tab(rd(ROWS)) if os.path.exists(os.path.join(tree, ROWS)) else []
 bad = []
 listed = {}
 for r in rows:
-    if len(r) < 8 or r[5] not in ("gap", "ok") or not r[4].isdigit(): bad.append(f"BAD-ROW {' '.join(r[:5])}: want family file fn kind calls status(gap|ok) ref why"); continue
+    if len(r) < 8 or r[5] not in ("gap", "ok", "performer") or not r[4].isdigit(): bad.append(f"BAD-ROW {' '.join(r[:5])}: want family file fn kind calls status(gap|ok|performer) ref why"); continue
     if r[0] not in ("effect", "failloud", "bound"): bad.append(f"BAD-ROW {' '.join(r[:5])}: family {r[0]}"); continue
     if r[5] == "gap" and not re.match(r"^(GAPS:[A-D]\d+|UNREVIEWED|[A-Za-z]+-\d+|#\d+)$", r[6]): bad.append(f"BAD-GAP-REF {' '.join(r[:5])}: ref {r[6]!r} is not a tracker row (GAPS:D2, a bead id, #PR, or UNREVIEWED)")
+    if r[5] == "performer":
+        # a performer executes what a kernel decided: its parameter is the kernel's output type (ref = `<kernel module>::<Type>`, written in the
+        # signature), so the facts it acts on were read and judged by the kernel, not here. Only an effect can be one.
+        kmods = kernel_modules(lsfiles()); sg = sites.get(keyof(r)) if r[4].isdigit() else None
+        if r[0] != "effect": bad.append(f"BAD-PERFORMER {' '.join(r[:5])}: only an effect row can be a performer")
+        elif not re.match(r"^(\w+)::\w+", r[6]) or re.match(r"^(\w+)", r[6]).group(1) not in kmods: bad.append(f"BAD-PERFORMER {' '.join(r[:5])}: ref {r[6]!r} must name a kernel decision type `<kernel module>::<Type>`")
+        elif sg is not None and not re.search(r"\b" + re.escape("::".join(r[6].split("::")[:2])) + r"\b", sg[2]): bad.append(f"BAD-PERFORMER {' '.join(r[:5])}: the fn's signature does not take {r[6]!r} (a performer's argument is the kernel's decided output, not raw keys)")
+        if len(r[7].strip()) < 20: bad.append(f"BAD-OK-WHY {' '.join(r[:5])}: name the kernel decision it executes (>= 20 chars)")
     if r[5] == "ok" and len(r[7].strip()) < 20: bad.append(f"BAD-OK-WHY {' '.join(r[:5])}: say what makes it fine (>= 20 chars)")
     if keyof(r) in listed: bad.append(f"DUP-ROW {' '.join(r[:5])}")
     listed[keyof(r)] = r
 verdict = {}
-for k, (v, lines) in sites.items():
+for k, (v, lines, _sig) in sites.items():
     verdict[k] = v if v == "GUARDED" else (listed[k][5].upper() if k in listed else "NEW")
 for k in sorted(listed):
     if k not in sites: bad.append(f"STALE-ROW {' '.join(map(str, k))}: no such site any more; delete the row")
@@ -168,7 +179,7 @@ if base:
                 if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
                 elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")
 cnt = collections.Counter((k[0], v) for k, v in verdict.items())
-print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
+print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')] + cnt[(fam,'PERFORMER')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
 if tsv:
     with open(tsv, "w") as o:
         for k in sorted(sites): o.write("\t".join([verdict[k], *map(str, k), ",".join(map(str, sites[k][1]))]) + "\n")

@@ -202,3 +202,4 @@ failloud	glidefs/src/cli/gc/pass.rs	head	log_only	1	ok	-	visible: error a failed
 failloud	glidefs/src/cli/gc/pass.rs	path	ok_discard	1	ok	-	visible: error `.ok()` is a UTF-8 check of a key: a bad key is `GetErr`, the pass has no verdict
 failloud	glidefs/src/cli/gc/pass.rs	put_create	log_only	1	ok	-	visible: error a PUT that is neither applied nor existing is `Refused`/`Ambiguous` to the kernel, which re-reads or ends with no verdict
 failloud	glidefs/src/cli/gc/pass.rs	send_delete	log_only	1	ok	-	visible: error a failed DELETE is returned in `failed`: the kernel counts it (pass_deletes_failed) and keeps the key for the next run
+effect	glidefs/src/cli/gc/pass.rs	send_delete	store_delete	1	performer	gc_pass::Next::Delete	executes the keys gc_pass::Gc::step licensed (dead_f/snap_f/tomb_f and the own-record recheck); it reads no fact and decides nothing

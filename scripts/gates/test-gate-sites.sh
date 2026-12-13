@@ -65,6 +65,20 @@ git checkout -q -- .
 printf 'struct A; struct B;\nimpl A { fn cleanup(s: &S) { s.object_store.delete(&p).await?; } }\nimpl B { fn cleanup(s: &S) { let g = s.lock(); let v = purge_gate::verdict(); s.object_store.delete(&p).await?; } }\n' > glidefs/src/b.rs
 git add glidefs/src/b.rs
 red "same-named fns: the unguarded one is not hidden by the guarded one" 'NEW-SITE glidefs/src/b.rs.*cleanup#1'
+# a performer: an effect fn whose parameter is the kernel's decided output type, listed with status performer and the decision's name
+git checkout -q -- .; git reset -q; git clean -fdq
+printf 'pub enum Next { Delete }\n' > kernels/src/purge_gate.rs; git add -A; git commit -qm "kernel type"
+printf 'fn perform(s: &S, d: purge_gate::Next) { s.object_store.delete(&p).await?; }\n' > glidefs/src/p.rs; git add -A
+printf 'effect\tglidefs/src/p.rs\tperform\tstore_delete\t1\tperformer\tpurge_gate::Next::Delete\texecutes the keys purge_gate licensed; reads no fact\n' >> $rows
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer taking the kernel's output type must be green"; exit 1; }; echo "green ok: performer"
+perf() { printf 'fn perform(s: &S, d: purge_gate::Next) { s.object_store.delete(&p).await?; }\n' > glidefs/src/p.rs; git add -A
+  printf 'effect\tglidefs/src/p.rs\tperform\tstore_delete\t1\tperformer\t%s\texecutes the keys purge_gate licensed; reads no fact\n' "${1:-purge_gate::Next::Delete}" >> $rows; }
+sed -i 's|^fn perform.*|fn perform(s: \&S, keys: Vec<Vec<u8>>) { s.object_store.delete(\&p).await?; }|' glidefs/src/p.rs
+red "a performer that takes raw keys, not the kernel's output type" 'BAD-PERFORMER .*signature'
+perf elsewhere::Next::Delete
+red "a performer whose ref names no kernel module" 'BAD-PERFORMER .*kernel decision type'
+perf; sed -i 's|^effect\(.*\)performer|failloud\1performer|' $rows
+red "a performer row that is not an effect" 'BAD-PERFORMER .*only an effect'
 red_base() { if out=$(python3 "$here/gate-sites.py" "$d" "$1"); then echo "FAIL: base $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: base $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; }
 red_base no-such-ref BAD-BASE
 if out=$(python3 "$here/gate-sites.py" "$d"); then echo "FAIL: no base stayed green"; exit 1; fi; echo "red ok: no base ref"
