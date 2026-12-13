@@ -1906,7 +1906,11 @@ impl ExportRouter {
         let owed = self.purge_claims.lock().remove(name);
         let claim = match owed {
             Some(c) => Some(c),
-            None => match heads.resume_claim(name).await.map_err(map_err)? {
+            // The purge's incarnation is the one the head holds now: this process has no other (the create reply's `inc` reaches the purge with K10).
+            None => match match heads.read(name).await.map_err(map_err)? {
+                None => return Ok(()),
+                Some(r) => heads.resume_claim(name, r.head().inc).await.map_err(map_err)?,
+            } {
                 Some(c) => Some(c),
                 // The claim is on the version just read (`claim_at`), so it names the incarnation read and no other: a head moved since is
                 // `Raced`, loud, and the redelivered purge decides again.
