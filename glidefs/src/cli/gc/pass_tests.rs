@@ -159,7 +159,7 @@ impl World {
         self.cs
             .heads()
             .unwrap()
-            .create(vol, crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
+            .create_unheld(vol, crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
             .await
             .unwrap();
     }
