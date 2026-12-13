@@ -56,6 +56,7 @@ mut_closed_marker_removed_early	y	glidefs:test_a_closed_marker_is_removed_only_w
 mut_closed_tag_still_cuts	y	glidefs:test_a_closed_owner_refuses_a_late_cut	-
 mut_commit_accepts_fresh	y	kernels	head_kernel
 mut_commit_conditions_on_fresh_read	y	kernels	head_kernel
+mut_commit_elided_when_manifest_moved	y	glidefs:a_detach_after_a_write_lands_it	-
 mut_compaction_dead_entries_zero	y	kernels	-
 mut_compaction_drops_newest	y	kernels	-
 mut_compaction_released_keeps_result	y	kernels	-
@@ -67,6 +68,8 @@ mut_counter_wraps	y	kernels	-
 mut_create_conflict_retries	y	kernels	-
 mut_create_takes_caller_inc	y	kernels	head_kernel
 mut_create_unclaimed	-	glidefs:a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live	-
+mut_cut_commit_elided	y	glidefs:a_cut_commit_is_never_elided	-
+mut_commit_elided_when_not_live	y	glidefs:a_commit_of_a_creating_head_is_never_elided	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
 mut_cut_publishes_with_skips	claimed	kernels	GATES-1
 mut_cut_recheck_on_ver	y	kernels	-
@@ -447,6 +450,12 @@ mut_create_retry_adopts_other	y	kernels	-
 mut_scratch_reclaim_unexpired	y	glidefs:a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused	-
 mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
 mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-
+mut_gc_pass_margin_off	-	glidefs:the_first_pass_of_a_run_deletes_nothing	-
+mut_gc_pass_dry_run_deletes	-	glidefs:a_dry_run_deletes_no_pack	-
+mut_gc_pass_budget_ignored	-	glidefs:the_delete_budget_caps_what_a_run_sends	-
+mut_gc_pass_base_unread	-	glidefs:a_pack_a_base_names_stays	-
+mut_gc_pass_legacy_snapshots_unchecked	-	glidefs:an_old_layout_snapshot_in_the_pool_means_no_verdict	-
+mut_gc_pass_list_error_is_empty	-	glidefs:a_failed_listing_is_no_verdict_never_an_empty_page	-
 mut_cut_plan_snapshot_before_cut_commit	y	kernels	cut_plan
 mut_cut_plan_accepts_a_non_cut_commit	y	kernels	cut_plan
 mut_cut_plan_slot_is_wal	y	kernels	cut_plan
