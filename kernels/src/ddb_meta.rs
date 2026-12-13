@@ -25,7 +25,7 @@
 //! `mut_ddb_limit_ignores_key` (`thm_a_fitting_value_makes_an_item_within_the_limit`), `mut_pair_ignores_table_identity` and `mut_pair_ignores_backend`
 //! (`thm_paired_means_this_table_and_this_backend`), `mut_gate_reuses_stale_validation` (`thm_a_grant_follows_a_validation_begun_after_the_ask`),
 //! `mut_ddb_probe_skips_ttl` and `mut_ddb_probe_skips_protection` (`thm_a_passing_table_has_no_ttl_and_is_protected`), `mut_m404_is_lineage_lost`
-//! (`thm_a_missing_spill_is_lost_only_if_the_current_head_names_it`).
+//! (`thm_a_missing_spill_is_lost_only_if_the_current_head_names_it`), `mut_pair_completes_foreign`, `mut_pair_item_first` (`pair_plan`'s postconditions), `mut_repair_over_s3_heads` (`repair_plan`'s), `mut_start_ignores_s3_heads` (`start_verdict`'s).
 
 use crate::metastore_reply::{Answer, Call};
 use vstd::prelude::*;
@@ -385,20 +385,137 @@ pub proof fn thm_an_unreadable_check_is_waited_out(s3: Rec, item: Rec, live: Liv
 {
 }
 
+/// The process-start verdict (CE-I, DESIGN-v5.1 s10: a DynamoDB-configured process refuses a pool whose `P/h/` is non-empty): the pairing verdict,
+/// except that an S3 head, with ANY pair, is `Unpaired` (an S3-era pool's volumes would be orphaned, or the pool was written by an S3 process after
+/// the pairing). `Unknown` stays `Unknown` (waited out), `Unpaired` stays `Unpaired`. Liveness partner: a matching pair with no S3 head is `Paired`.
+pub fn start_verdict(v: PairVerdict, s3_head_exists: bool) -> (r: PairVerdict)
+    ensures
+        r == PairVerdict::Paired <==> (v == PairVerdict::Paired && !s3_head_exists),
+        v == PairVerdict::Unknown ==> r == PairVerdict::Unknown,
+{
+    match v {
+        PairVerdict::Paired => {
+            #[cfg(not(feature = "mut_start_ignores_s3_heads"))]
+            { if s3_head_exists { PairVerdict::Unpaired } else { PairVerdict::Paired } }
+            #[cfg(feature = "mut_start_ignores_s3_heads")]
+            { PairVerdict::Paired }
+        }
+        PairVerdict::Unpaired => PairVerdict::Unpaired,
+        PairVerdict::Unknown => PairVerdict::Unknown,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairAct {
-    /// Write both sentinels (create-only).
-    Create,
+    /// Neither sentinel exists: create the S3 copy (a fresh `E`, the live TableId). The item is a LATER step: the caller re-reads and plans again.
+    PutS3,
+    /// The S3 sentinel exists, names this backend and the LIVE table, and the item is absent (a first pairing's second step, or a crash between the
+    /// two writes): create the item with the S3 copy's bytes.
+    PutItem,
     Refuse,
 }
 
-/// The first pairing (an explicit act) is allowed only when neither sentinel exists and the head store holds no head (CE-I: a DynamoDB process
-/// refuses a pool whose `P/h/` is non-empty: those heads are S3 heads).
-pub fn pair_plan(s3: Rec, item: Rec, h_empty: bool) -> (a: PairAct)
+/// A sentinel that names the DynamoDB backend and the live table.
+pub open spec fn names_live_spec(r: Rec, live: u128) -> bool {
+    r is Is && r->Is_0.backend is Ddb && r->Is_0.table_id == live
+}
+
+fn names_live(r: Rec, live: u128) -> (b: bool)
     ensures
-        a == PairAct::Create <==> (s3 is Absent && item is Absent && h_empty),
+        b == names_live_spec(r, live),
 {
-    if is_absent(s3) && is_absent(item) && h_empty { PairAct::Create } else { PairAct::Refuse }
+    match r {
+        #[cfg(not(feature = "mut_pair_completes_foreign"))]
+        Rec::Is(p) => is_ddb(p.backend) && p.table_id == live,
+        #[cfg(feature = "mut_pair_completes_foreign")]
+        Rec::Is(p) => is_ddb(p.backend),
+        _ => false,
+    }
+}
+
+/// The first pairing (an explicit act), one write at a time (the caller re-reads the sentinels and plans again after each). Allowed only over an
+/// EMPTY head store (CE-I: a DynamoDB process refuses a pool whose heads, on EITHER side, exist: S3 heads would be orphaned), and then only when
+/// * neither sentinel exists (`PutS3`), or
+/// * the S3 sentinel exists, names this backend and the LIVE table, and the item is absent (`PutItem`). The item takes the S3 copy's bytes, so `E`
+///   is kept and the result is `Paired`.
+/// The item is NEVER written while the S3 copy is absent (`PutItem ==> s3 is Is`, `thm`-by-postcondition; `mut_pair_item_first` is red): a TableId
+/// is unique to one table, so "the S3 sentinel names the live table and the item is absent" can only be this pool's own half-written pairing. The
+/// opposite half (item present, S3 absent) is also what a table already paired to ANOTHER S3 store looks like from this store's side, so it is
+/// never completed: it is `Refuse`, and `repair_plan` (FA-operator) is the act that rewrites it.
+/// The `ensures` are the proof AND its liveness partner (both directions: that half-pair is always completed, nothing else is). Every other
+/// state is `Refuse`: a sentinel of another table or backend, an unreadable copy, both present (the check says whether they match), a non-empty
+/// head store.
+pub fn pair_plan(s3: Rec, item: Rec, live: u128, h_empty: bool) -> (a: PairAct)
+    ensures
+        a == PairAct::PutS3 <==> (s3 is Absent && item is Absent && h_empty),
+        a == PairAct::PutItem <==> (h_empty && item is Absent && names_live_spec(s3, live)),
+        a == PairAct::PutItem ==> s3 is Is,
+{
+    if !h_empty {
+        PairAct::Refuse
+    } else if is_absent(s3) && is_absent(item) {
+        #[cfg(not(feature = "mut_pair_item_first"))]
+        { PairAct::PutS3 }
+        #[cfg(feature = "mut_pair_item_first")]
+        { PairAct::PutItem }
+    } else if is_absent(item) && names_live(s3, live) {
+        PairAct::PutItem
+    } else {
+        PairAct::Refuse
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairAct {
+    /// Rewrite both copies with the live TableId and a fresh `E` (FA-operator: "restored, I accept the loss").
+    Rewrite,
+    /// Both copies already pair the live table: nothing to do.
+    Noop,
+    Refuse,
+}
+
+/// A sentinel the repair may overwrite: absent, or one that names the DynamoDB backend (a table's old pairing, any TableId).
+pub open spec fn repairable_spec(r: Rec) -> bool {
+    r is Absent || (r is Is && r->Is_0.backend is Ddb)
+}
+
+fn repairable(r: Rec) -> (b: bool)
+    ensures
+        b == repairable_spec(r),
+{
+    match r {
+        Rec::Absent => true,
+        Rec::Is(p) => is_ddb(p.backend),
+        Rec::Unreadable => false,
+    }
+}
+
+/// The operator's re-pair of a DynamoDB pool (`glidefs metastore pair --repair`): a restored table (a new TableId), or "item with no S3 copy" (the
+/// first pairing's refusal). It rewrites a sentinel only when it can say what it replaces. Refused: an S3 side that holds heads (`s3_h_empty`
+/// false: an S3-era pool is not converted, CE-I), an unreadable copy, a sentinel of another backend, and no sentinel at all (that is the first
+/// pairing). A pair that already matches the live table is `Noop`. The `ensures` are both directions (the liveness partner): every other state
+/// is rewritten.
+pub fn repair_plan(s3: Rec, item: Rec, live: u128, s3_h_empty: bool) -> (a: RepairAct)
+    ensures
+        a == RepairAct::Noop <==> (s3 is Is && item is Is && paired_spec(s3->Is_0, item->Is_0, live)),
+        a == RepairAct::Rewrite <==> (s3_h_empty && repairable_spec(s3) && repairable_spec(item) && (s3 is Is || item is Is)
+            && !(s3 is Is && item is Is && paired_spec(s3->Is_0, item->Is_0, live))),
+{
+    let healthy = match (s3, item) {
+        (Rec::Is(a), Rec::Is(b)) => is_ddb(a.backend) && is_ddb(b.backend) && a.e == b.e && a.table_id == live && b.table_id == live,
+        _ => false,
+    };
+    #[cfg(not(feature = "mut_repair_over_s3_heads"))]
+    let heads_ok = s3_h_empty;
+    #[cfg(feature = "mut_repair_over_s3_heads")]
+    let heads_ok = true;
+    if healthy {
+        RepairAct::Noop
+    } else if heads_ok && repairable(s3) && repairable(item) && !(is_absent(s3) && is_absent(item)) {
+        RepairAct::Rewrite
+    } else {
+        RepairAct::Refuse
+    }
 }
 
 // ---- the table gate (CE-D1) ----
