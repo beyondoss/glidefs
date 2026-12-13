@@ -128,6 +128,16 @@ async fn publish_tag(
     Ok(())
 }
 
+/// The holder a create writes into its head (T4.14 r17). A create names its node, incarnation and class; one that does not (a recovery of a definition whose head is
+/// gone) is refused loudly, except in tests, whose heads belong to node 0.
+fn holder_of(who: Option<crate::head::Holder>) -> Result<crate::head::Holder, RouterError> {
+    match who {
+        Some(w) => Ok(w),
+        None if cfg!(any(test, feature = "test-utils")) => Ok(crate::head::Holder::new(0, 0, crate::head::HeadClass::Instance)),
+        None => Err(RouterError::Manifest("a create names its holder (node, incarnation, class): none was given".to_string())),
+    }
+}
+
 /// The definition a head records (`def`, DESIGN-v5.1 s2): the export's `ExportConfig`, serialized once, so one request is one byte string (a retried
 /// create finds its own head by it).
 fn def_bytes(config: &ExportConfig) -> bytes::Bytes {
@@ -1586,6 +1596,32 @@ impl ExportRouter {
         Ok(heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.map(|r| r.head().inc))
     }
 
+    /// `GET /api/exports/{name}` for a volume not attached here (T4.12, "store"): the head at `pool`, answered as an [`ExportInfo`]. Size and geometry come from the
+    /// head's manifest, kind and transport from its definition; nothing is attached, so no device, no dirty bytes and no exact stored size.
+    pub async fn stored_export_info(&self, name: &str, pool: &str) -> Result<Option<ExportInfo>, RouterError> {
+        validate_export_name(name)?;
+        let heads = self.content_store_for_prefix(pool).heads()?;
+        let Some(read) = heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
+        let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
+        let def: Option<ExportConfig> = serde_json::from_slice(&read.body.def).ok();
+        let tok = read.head().tok;
+        Ok(Some(ExportInfo {
+            name: name.to_string(),
+            size: vm.size,
+            readonly: false,
+            transport: def.as_ref().map_or("nbd", |d| d.transport()).to_string(),
+            device: None,
+            pool: pool.to_string(),
+            inc: read.head().inc,
+            kind: def.as_ref().and_then(|d| d.kind),
+            dirty_bytes: 0,
+            stored_bytes: None,
+            fs_used_bytes: None,
+            generation: (tok >> 64) as u64,
+            lease_revision: tok as u64,
+        }))
+    }
+
     /// The request's `{pool, inc}` against the volume's current incarnation (T4.12, T4.13). An export attached here answers from its map entry
     /// (pool and inc are set only from the head it holds); a name not in the map answers from the head at `pool`: no head is `ExportNotFound`,
     /// a `Purging` head is `PurgeRunning`, another inc is `StaleRecord`. A name is never mapped to a pool: `pool` is the caller's.
@@ -1617,6 +1653,7 @@ impl ExportRouter {
         name: &str,
         my_gen: u64,
         my_lease: u64,
+        who: Option<crate::head::Holder>,
     ) -> Result<crate::block::fence::Fence, RouterError> {
         use crate::block::fence::Fence;
         self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Attach)?;
@@ -1639,14 +1676,14 @@ impl ExportRouter {
         let latched = cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire);
         if let (Some(handle), false) = (cache.head_handle(), latched) {
             let (head, _) = handle.current().await;
-            let a = crate::block::fence::attach_seize((head.tok >> 64) as u64, head.tok as u64, my_gen, my_lease, true);
-            if a.fence == Fence::Grant && !a.seize {
+            let a = crate::block::fence::attach_seize((head.tok >> 64) as u64, head.tok as u64, head.holder, my_gen, my_lease, who.map_or(head.holder, |w| w.id), true);
+            if a.fence == Fence::Grant && !a.write {
                 cache.install_held_token(my_gen, my_lease)?;
                 cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
                 return Ok(Fence::Grant);
             }
         }
-        match content_store.attach_head(name, held).await {
+        match content_store.attach_head_as(name, held, who).await {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
@@ -2253,7 +2290,7 @@ impl ExportRouter {
         manifest_name: Option<&str>,
         snapshot_sequence: Option<u64>,
     ) -> Result<(), RouterError> {
-        self.create_export_for(config, readonly, manifest_name, snapshot_sequence, None).await
+        self.create_export_for(config, readonly, manifest_name, snapshot_sequence, None, None).await
     }
 
     /// [`Self::create_export`] for an attach: with `attempt` (a new volume's attempt, `begin_unsaved`), a fork into a new name stamps the
@@ -2267,16 +2304,17 @@ impl ExportRouter {
         manifest_name: Option<&str>,
         snapshot_sequence: Option<u64>,
         attempt: Option<&UnsavedAttempt>,
+        who: Option<crate::head::Holder>,
     ) -> Result<(), RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
         // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
         // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
         // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
-        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp).await {
+        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp, who).await {
             Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
                 self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
                 warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
-                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp).await
+                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, who).await
             }
             r => r,
         }
@@ -2289,6 +2327,7 @@ impl ExportRouter {
         manifest_name: Option<&str>,
         snapshot_sequence: Option<u64>,
         stamp: Option<(u64, u64, u128)>,
+        who: Option<crate::head::Holder>,
     ) -> Result<(), RouterError> {
         let name = config.name.clone();
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
@@ -2381,6 +2420,7 @@ impl ExportRouter {
         let mut manifest_cache_hit: Option<bool> = None;
         let mut t_cache_init_ms: u128 = 0;
 
+        let mut seen_inc: Option<u128> = None;
         let (cache, volume_manifest) = if let Some(manifest_name) = manifest_name {
             // Fork path: load VolumeManifest, preferring in-memory cache for bases/*
             let is_base = manifest_name.starts_with("bases/");
@@ -2530,7 +2570,7 @@ impl ExportRouter {
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
-                let handle = match heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await {
+                let handle = match heads.create_as(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into(), holder_of(who)?).await {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
                         let life = match read.head().life {
@@ -2544,7 +2584,7 @@ impl ExportRouter {
                         // The stored manifest is the create's (or what the volume has become since): never the fresh copy.
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
-                        content_store.attach_head(&name, tok).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                        content_store.attach_head_as(&name, tok, who).await.map_err(|e| RouterError::ContentStore(e.into()))?
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
@@ -2623,6 +2663,7 @@ impl ExportRouter {
             let stored = heads.read(&name).await.map_err(|e| RouterError::Manifest(format!(
                 "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
             )))?;
+            seen_inc = stored.as_ref().map(|r| r.head().inc);
             let stored_vm = match &stored {
                 Some(read) => {
                     use crate::head::HeadLife;
@@ -2711,7 +2752,7 @@ impl ExportRouter {
                     let tok = stamp.map_or(held, |(g, l, _)| crate::block::fence::compose_token(g, l));
                     let bytes = vm.serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                     let def = def_bytes(&config);
-                    match heads.create(&name, tok, crate::head::HeadLife::Live, def, bytes.into()).await {
+                    match heads.create_as(&name, tok, crate::head::HeadLife::Live, def, bytes.into(), holder_of(who)?).await {
                         Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
                         Ok(crate::head::Created::Exists(_)) => return Err(RouterError::ContentStore(crate::head::Error::Exists.into())),
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
@@ -2909,9 +2950,11 @@ impl ExportRouter {
         // head from `set_head`/`attach_head` on every path above, so a missing handle is an internal error, not a default.
         let transport = config.transport().to_string();
         let pool = config.s3_prefix().to_string();
-        let inc = match cache.head_handle() {
-            Some(h) => h.current().await.0.inc,
-            None => return Err(RouterError::Manifest(format!("export '{name}' holds no head: its incarnation is unknown"))),
+        // A writer fenced at its open (a token below the head's) serves reads with no handle: the incarnation is the head's that was read.
+        let inc = match (cache.head_handle(), seen_inc) {
+            (Some(h), _) => h.current().await.0.inc,
+            (None, Some(i)) => i,
+            (None, None) => return Err(RouterError::Manifest(format!("export '{name}' holds no head: its incarnation is unknown"))),
         };
         let state = ExportState {
             handler,
@@ -4991,6 +5034,15 @@ impl ExportRouter {
             {
                 return Err(RouterError::ExpectMismatch(name.to_string()));
             }
+            // A conditional purge of a head a crashed purge left `Purging` at the expected `{ver, inc}`: that read is the claim (no `claim_at`, no re-read).
+            if expect.is_some()
+                && let (Some(read), Some(cs)) = (&held.read, &held.cs)
+                && read.head().life == crate::head::HeadLife::Purging
+                && let Some(claim) = cs.heads()?.adopt_claim_at(name, read).await
+            {
+                self.purge_claims.lock().insert(name.to_string(), claim);
+                return Ok(());
+            }
             // An unreadable holder is not "not ours": it falls to the gate, which answers `Unavailable` (a retry).
             if let Some(w) = writer
                 && !cfg!(feature = "mut_unwind_ignores_identity")
@@ -6949,11 +7001,11 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
-        assert_eq!(router.enforce_attach_fence("vol1", 5, 2).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert_eq!(router.enforce_attach_fence("vol1", 5, 2, None).await.unwrap(), crate::block::fence::Fence::Grant);
 
         router.admit_mutation(Mutation::Purge, "vol1", 5, 2).await.unwrap();
 
-        assert_eq!(router.enforce_attach_fence("vol1", 6, 0).await.unwrap(), crate::block::fence::Fence::Reject, "a higher token is refused after the claim");
+        assert_eq!(router.enforce_attach_fence("vol1", 6, 0, None).await.unwrap(), crate::block::fence::Fence::Reject, "a higher token is refused after the claim");
         assert!(matches!(router.promote_export("vol1", 9, 9).await, Err(RouterError::Fenced { .. })));
         router.admit_mutation(Mutation::Purge, "vol1", 1, 1).await.expect("an interrupted purge resumes");
         router.purge_export("vol1", 5, 2).await.unwrap();
@@ -6986,10 +7038,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
-        assert_eq!(router.enforce_attach_fence("vol1", 5, 2).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert_eq!(router.enforce_attach_fence("vol1", 5, 2, None).await.unwrap(), crate::block::fence::Fence::Grant);
         router.admit_mutation(Mutation::Purge, "vol1", 5, 2).await.unwrap();
 
-        assert_eq!(router.enforce_attach_fence("vol1", 9, 0).await.unwrap(), crate::block::fence::Fence::Reject);
+        assert_eq!(router.enforce_attach_fence("vol1", 9, 0, None).await.unwrap(), crate::block::fence::Fence::Reject);
         assert!(matches!(router.promote_export("vol1", 9, 9).await, Err(RouterError::Fenced { .. })), "the record is still Purging");
     }
 
@@ -8278,7 +8330,7 @@ mod tests {
             assert!(matches!(router.remove_export("vol1", false).await, Err(RouterError::Resizing(_))), "a detach is refused");
             assert!(matches!(router.remove_export("vol1", true).await, Err(RouterError::Resizing(_))), "a purge is refused");
             assert!(matches!(router.promote_export("vol1", 0, 0).await, Err(RouterError::Resizing(_))), "a promote is refused");
-            assert!(matches!(router.enforce_attach_fence("vol1", 1, 1).await, Err(RouterError::Resizing(_))), "an attach is refused");
+            assert!(matches!(router.enforce_attach_fence("vol1", 1, 1, None).await, Err(RouterError::Resizing(_))), "an attach is refused");
             assert!(
                 matches!(router.create_export(test_export_config("vol1"), false, None, None).await, Err(RouterError::Resizing(_))),
                 "a create is refused"

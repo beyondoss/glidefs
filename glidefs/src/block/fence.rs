@@ -72,7 +72,7 @@ mod tests {
         let lo = (6u64, 2u64);
         let hi = (6u64, 9u64);
         let step = |s: (u64, u64), m: (u64, u64)| {
-            let d = attach_seize(s.0, s.1, m.0, m.1, true);
+            let d = attach_seize(s.0, s.1, 0, m.0, m.1, 0, true);
             (d.fence, (d.holder_generation, d.holder_lease_revision))
         };
         let (f1, s1) = step(stored, lo);
@@ -88,11 +88,11 @@ mod tests {
     /// An equal-token re-attach (and a `0/0` caller against an unfenced volume) is granted and stamps nothing.
     #[test]
     fn an_equal_token_attach_stamps_nothing() {
-        let d = attach_seize(5, 3, 5, 3, true);
+        let d = attach_seize(5, 3, 0, 5, 3, 0, true);
         assert_eq!((d.fence, d.seize), (Fence::Grant, false));
-        let d = attach_seize(0, 0, 0, 0, true);
+        let d = attach_seize(0, 0, 0, 0, 0, 0, true);
         assert_eq!((d.fence, d.seize), (Fence::Grant, false));
-        let d = attach_seize(5, 3, 5, 4, true);
+        let d = attach_seize(5, 3, 0, 5, 4, 0, true);
         assert_eq!((d.fence, d.seize), (Fence::Grant, true));
     }
 

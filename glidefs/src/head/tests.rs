@@ -146,6 +146,8 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
         cut_hw: 6,
         indexed: true,
         manifest: Manifest::Inline(content_id(b"m")),
+        holder: (9u128 << 64) | 7,
+        class: hk::Class::DataVolume,
     };
     let body = Body { def: b("d"), manifest: b("m") };
     let bytes = encode(&h, &body);

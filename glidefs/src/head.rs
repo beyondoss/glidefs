@@ -23,7 +23,7 @@ use crate::metastore::{self, Failure, MetaStore};
 use bytes::{BufMut, Bytes, BytesMut};
 use glidefs_kernels::attempts::{Next, Site, next_try};
 use glidefs_kernels::fence_kernel::{Fence, attach_seize};
-use glidefs_kernels::head_kernel::{self as hk, Cas, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Reread, WIRE_LEN, Written};
+use glidefs_kernels::head_kernel::{self as hk, Cas, Class, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Reread, WIRE_LEN, Written};
 use std::sync::{Arc, Mutex};
 
 pub use glidefs_kernels::head_kernel::{Head as KernelHead, Life as HeadLife, PackKey as HeadPackKey, Refusal};
@@ -83,6 +83,22 @@ impl Read {
     }
 }
 
+/// Who a create or an attach is, for the head's `holder` and `class` (T4.14 r17): the node and its `holder_incarnation`, and what the volume is.
+pub use glidefs_kernels::head_kernel::Class as HeadClass;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    /// `(node_id << 64) | holder_incarnation`.
+    pub id: u128,
+    pub class: Class,
+}
+
+impl Holder {
+    pub fn new(node_id: u64, incarnation: u64, class: Class) -> Self {
+        Holder { id: ((node_id as u128) << 64) | incarnation as u128, class }
+    }
+}
+
 /// The 128-bit content id the kernel's `def` and `Inline` manifest hold.
 pub fn content_id(bytes: &[u8]) -> u128 {
     u128::from_be_bytes(blake3::hash(bytes).as_bytes()[..16].try_into().expect("16 bytes"))
@@ -123,6 +139,8 @@ fn put_wire(h: &Head) -> [u8; WIRE_LEN] {
     b.put_u8(w.indexed_tag);
     b.put_u8(w.man_tag);
     b.put_u128(w.man);
+    b.put_u128(w.holder);
+    b.put_u8(w.class_tag);
     let crc = crc_fast::crc32_iscsi(&b);
     b.put_u32(crc as u32);
     b.as_ref().try_into().expect("WIRE_LEN bytes")
@@ -165,6 +183,8 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
         indexed_tag: take::<1>(&mut s)[0],
         man_tag: take::<1>(&mut s)[0],
         man: u128::from_be_bytes(take(&mut s)),
+        holder: u128::from_be_bytes(take(&mut s)),
+        class_tag: take::<1>(&mut s)[0],
     };
     let fresh = hk::decode(&w, WIRE_LEN, crc_ok).ok_or_else(|| bad("the kernel refuses its fields"))?;
     let rest = &bytes[WIRE_LEN..];
@@ -378,8 +398,14 @@ impl HeadRegister {
         HeadHandle { store: self.store.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body, unresolved: None }) }
     }
 
-    /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
+    /// [`Self::create_as`] by a test holder (node 0, incarnation 0, an instance): only tests create a head with no holder of their own.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes) -> Result<Created> {
+        self.create_as(name, tok, life, def, manifest, Holder::new(0, 0, Class::Instance)).await
+    }
+
+    /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
+    pub async fn create_as(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
         check_name(name)?;
         // CE-D1: a create is a grant: no write reaches a table that is not the paired one.
         if !cfg!(feature = "mut_create_ungated") {
@@ -387,7 +413,7 @@ impl HeadRegister {
         }
         let key = key_of(name);
         let draw = rand::random::<u128>();
-        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), Manifest::Inline(content_id(&manifest))).map_err(Error::Refused)?;
+        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), Manifest::Inline(content_id(&manifest)), who.id, who.class).map_err(Error::Refused)?;
         let body = Body { def, manifest };
         let io = Io::new(&*self.store, &key, vec![], body.clone());
         match hk::write(&io, &c).await? {
@@ -410,6 +436,13 @@ impl HeadRegister {
     /// [`Self::attach`] on a read the caller just made (`first`): the first decision uses it, saving the GET a recovering writer would repeat. A
     /// lost race re-reads, as `attach` does.
     pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>) -> Result<HeadHandle> {
+        self.attach_as(name, held, first, None).await
+    }
+
+    /// [`Self::attach_on`] as `who` (an API attach): the CAS is written iff `fence_kernel::attach_seize` says so, which is when the token rose or the stored
+    /// holder is not `who` (every holder change moves `ver`). With no `who` (a recovery or a collector attach) the stored holder and class are kept: it writes
+    /// only when the token rose.
+    pub async fn attach_as(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
@@ -427,15 +460,16 @@ impl HeadRegister {
                 }
             };
             let stored = *f.head();
-            // The whole decision is the fence kernel's: reject, grant without a stamp (an equal token writes nothing), or grant and seize.
-            let a = attach_seize((stored.tok >> 64) as u64, stored.tok as u64, (held >> 64) as u64, held as u64, true);
+            // The whole decision is the fence kernel's: reject, grant without a stamp (an equal token from the same holder writes nothing), or grant and seize.
+            let me = who.map_or(stored.holder, |w| w.id);
+            let a = attach_seize((stored.tok >> 64) as u64, stored.tok as u64, stored.holder, (held >> 64) as u64, held as u64, me, true);
             if a.fence == Fence::Reject {
                 return Err(Error::Fenced { stored: stored.tok });
             }
-            if !a.seize {
+            if !a.write {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
             }
-            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held }).map_err(Error::Refused)?;
+            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class) }).map_err(Error::Refused)?;
             let io = Io::new(&*self.store, &key, vec![(stored.ver, r.etag.clone())], r.body.clone());
             match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
@@ -524,6 +558,12 @@ impl HeadRegister {
             return Ok(None);
         }
         Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag }))
+    }
+
+    /// [`Self::resume_claim`] on the read the caller decided on (`on`): a `Purging` head adopted as the purge's claim, with no GET. `None`: not claimed.
+    pub async fn adopt_claim_at(&self, name: &str, on: &Read) -> Option<Claim> {
+        (on.head().life == Life::Purging).then_some(())?;
+        Some(Claim { key: key_of(name), owned: adopt(&on.fresh).await, etag: on.etag.clone() })
     }
 
     /// `W-delete` of the purge's claim, last. `Ok(false)`: another version stands (left).

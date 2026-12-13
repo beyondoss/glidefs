@@ -355,6 +355,8 @@ struct RecordQuery {
     inc: Option<String>,
     expect_ver: Option<String>,
     expect_inc: Option<String>,
+    holder: Option<String>,
+    class: Option<String>,
 }
 
 fn record_query(uri: &hyper::Uri) -> RecordQuery {
@@ -367,6 +369,8 @@ fn record_query(uri: &hyper::Uri) -> RecordQuery {
                 "inc" => q.inc = Some(v.into_owned()),
                 "expect_ver" => q.expect_ver = Some(v.into_owned()),
                 "expect_inc" => q.expect_inc = Some(v.into_owned()),
+                "holder" => q.holder = Some(v.into_owned()),
+                "class" => q.class = Some(v.into_owned()),
                 _ => {}
             }
         }
@@ -395,6 +399,24 @@ impl RecordQuery {
             None => Err(error_response(StatusCode::BAD_REQUEST, "missing_inc: every name-addressed call carries the incarnation of the volume's record")),
             Some(i) => parse_inc(i).ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid_inc: an incarnation is 32 lowercase hex digits")),
         }
+    }
+
+    /// Who the PUT is (`?holder=<node_id>:<incarnation>&class=`, T4.14 r17): both required on every PUT.
+    fn holder(&self) -> Result<crate::head::Holder, Response<BoxBody>> {
+        use crate::head::HeadClass;
+        let h = self.holder.as_deref().ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "missing_holder: a PUT names its node and incarnation (holder=<node_id>:<incarnation>)"))?;
+        let (node, inc) = h
+            .split_once(':')
+            .and_then(|(n, i)| Some((n.parse::<u64>().ok()?, i.parse::<u64>().ok()?)))
+            .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid_holder: holder is <node_id>:<incarnation>, both decimal u64"))?;
+        let class = match self.class.as_deref() {
+            None => return Err(error_response(StatusCode::BAD_REQUEST, "missing_class: a PUT names the class of the volume")),
+            Some("instance") => HeadClass::Instance,
+            Some("data_volume") => HeadClass::DataVolume,
+            Some("node_scoped") => HeadClass::NodeScoped,
+            Some(_) => return Err(error_response(StatusCode::BAD_REQUEST, "invalid_class: class is instance, data_volume or node_scoped")),
+        };
+        Ok(crate::head::Holder::new(node, inc, class))
     }
 
     /// The full record, pool first.
@@ -494,6 +516,7 @@ async fn create_or_attach_volume(
     intent: Intent,
     req_pool: Option<String>,
     req_inc: Option<u128>,
+    who: crate::head::Holder,
 ) -> Response<BoxBody> {
     if let Some(q) = req.ublk_queues
         && !glidefs_kernels::ublk_admit_kernel::queues_request_ok(q)
@@ -527,7 +550,7 @@ async fn create_or_attach_volume(
         // Re-PUT of an already-attached export: re-run the fence. A strictly
         // higher composite token (the same instance re-placed cross-node OR
         // re-forked same-node) seizes and is honored; a stale token is rejected.
-        match router.enforce_attach_fence(name, my_gen, my_lease).await {
+        match router.enforce_attach_fence(name, my_gen, my_lease, Some(who)).await {
             Ok(crate::block::fence::Fence::Grant) => {}
             Ok(crate::block::fence::Fence::Reject) => {
                 return error_response(
@@ -718,7 +741,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_for(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref())
+        .create_export_for(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref(), Some(who))
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -736,7 +759,7 @@ async fn create_or_attach_volume(
             // data packs, so there is nothing to orphan — this is what prevents
             // the at-sync orphaned-packs data loss. (0,0) is Grant only
             // against an unfenced volume.
-            match router.enforce_attach_fence(name, my_gen, my_lease).await {
+            match router.enforce_attach_fence(name, my_gen, my_lease, Some(who)).await {
                 Ok(crate::block::fence::Fence::Grant) => {}
                 Ok(crate::block::fence::Fence::Reject) => {
                     attach.finish();
@@ -1011,6 +1034,10 @@ where
                 Some(_) => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_intent: intent is 'create' or 'attach'")),
                 None => return Ok(error_response(StatusCode::BAD_REQUEST, "missing_intent: a PUT says whether it creates or attaches")),
             };
+            let who = match rq.holder() {
+                Ok(w) => w,
+                Err(resp) => return Ok(resp),
+            };
             let req_pool = match rq.pool.is_some() {
                 true => match rq.pool() {
                     Ok(p) => Some(p),
@@ -1128,7 +1155,7 @@ where
             let router = Arc::clone(&router);
             let name = name.to_string();
             match tokio::spawn(async move {
-                create_or_attach_volume(&router, &name, &put_req, &from, intent, req_pool, req_inc).await
+                create_or_attach_volume(&router, &name, &put_req, &from, intent, req_pool, req_inc, who).await
             })
             .await
             {
@@ -1153,7 +1180,15 @@ where
                         error_response(StatusCode::GONE, &format!("lineage_lost: {msg}"))
                     }
                     Some((_, msg)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {msg}")),
-                    None => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                    None => match record.as_ref() {
+                        // Not attached here: the head at the caller's pool answers (the gate admitted the record).
+                        Some((pool, _)) => match router.stored_export_info(name, pool).await {
+                            Ok(Some(info)) => json_response(StatusCode::OK, &ExportInfoResponse::from(info)),
+                            Ok(None) => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                            Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                        },
+                        None => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
+                    },
                 },
             }
         }
@@ -2290,6 +2325,9 @@ mod tests {
                 if !query.split('&').any(|kv| kv.starts_with("intent=")) {
                     q = format!("{q}{}intent=create", sep(&q));
                 }
+                if !query.split('&').any(|kv| kv.starts_with("holder=")) {
+                    q = format!("{q}{}holder=1:1&class=instance", sep(&q));
+                }
             } else {
                 let (pool, inc) = match router.get_export_info(name).await {
                     Some(i) => (i.pool, i.inc),
@@ -2889,8 +2927,8 @@ mod tests {
     async fn a_create_reply_carries_the_record_and_a_retry_returns_the_same() {
         let temp = TempDir::new().unwrap();
         let router = create_test_router(&temp).await;
-        let a = body_json(request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create", Some(r#"{"size_gb": 0.01}"#)).await).await;
-        let b = body_json(request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let a = body_json(request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let b = body_json(request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
         assert_eq!((&a["pool"], &a["inc"]), (&b["pool"], &b["inc"]));
         let none = request_raw(&router, Method::PUT, "/api/exports/vol2", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(none.status(), StatusCode::BAD_REQUEST);
@@ -2903,10 +2941,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let router = create_test_router(&temp).await;
         let zero = inc_hex(0);
-        let resp = request_raw(&router, Method::PUT, &format!("/api/exports/ghost?intent=attach&pool=ghost&inc={zero}"), Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request_raw(&router, Method::PUT, &format!("/api/exports/ghost?intent=attach&pool=ghost&inc={zero}&holder=1:1&class=instance"), Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert!(router.head_incarnation("ghost", "ghost").await.unwrap().is_none(), "nothing was created");
-        let resp = request_raw(&router, Method::PUT, "/api/exports/ghost?intent=attach", Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request_raw(&router, Method::PUT, "/api/exports/ghost?intent=attach&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -2944,6 +2982,29 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK, "{:?}", body_json(ok).await);
         assert_eq!(store.head_gets.load(std::sync::atomic::Ordering::SeqCst), 1, "one GET of the head, then the delete on that read");
         assert!(heads.read("vol1").await.unwrap().is_none());
+    }
+
+    /// A purge that crashed after its claim leaves the head `Purging`; a conditional purge carrying the Purging head's `{ver, inc}` adopts that
+    /// read as the claim and finishes it. Another version is 409 and the head stays.
+    #[tokio::test]
+    async fn a_conditional_purge_finishes_a_claimed_purge_that_crashed() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let info = body_json(request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let (pool, inc) = (info["pool"].as_str().unwrap().to_string(), info["inc"].as_str().unwrap().to_string());
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+        let heads = router.content_store_for_test(&pool).heads().unwrap();
+        let live = heads.read("vol1").await.unwrap().unwrap();
+        drop(heads.claim_at("vol1", live).await.unwrap()); // the purge's claim landed; the process died
+        let claimed = heads.read("vol1").await.unwrap().unwrap();
+        assert_eq!(claimed.head().life, crate::head::HeadLife::Purging);
+        let ver = claimed.head().ver;
+        let q = |v: u64| format!("/api/exports/vol1?pool={pool}&inc={inc}&purge=true&expect_ver={v}&expect_inc={inc}");
+        assert_eq!(request_raw(&router, Method::DELETE, &q(ver + 1), None).await.status(), StatusCode::CONFLICT);
+        assert!(heads.read("vol1").await.unwrap().is_some(), "another version: the head stays");
+        let ok = request_raw(&router, Method::DELETE, &q(ver), None).await;
+        assert_eq!(ok.status(), StatusCode::OK, "{:?}", body_json(ok).await);
+        assert!(heads.read("vol1").await.unwrap().is_none(), "the claimed purge is finished");
     }
 
     /// Forking from a logical source that doesn't exist → 404.
@@ -2998,7 +3059,7 @@ mod tests {
     async fn the_resolve_route_is_gone() {
         let temp = TempDir::new().unwrap();
         let router = create_test_router(&temp).await;
-        request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create", Some(r#"{"size_gb": 0.01}"#)).await;
+        request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
         let resp = request_raw(&router, Method::GET, "/api/resolve/vol1", None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
@@ -3361,7 +3422,7 @@ mod tests {
         let a = router.begin_unsaved("vol1", "vol1", 1, 1);
         router.create_export(blank_config(), false, None, None).await.unwrap();
         router.stamp_writer("vol1", &a);
-        assert_eq!(router.enforce_attach_fence("vol1", 1, 1).await.unwrap(), crate::block::fence::Fence::Grant);
+        assert_eq!(router.enforce_attach_fence("vol1", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
         a
     }
 
