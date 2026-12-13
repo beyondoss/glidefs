@@ -172,6 +172,10 @@ mut_delete_ignores_snapshots = ["glidefs-kernels/mut_delete_ignores_snapshots"]
 mut_index_skips_listed = ["glidefs-kernels/mut_index_skips_listed"]
 mut_index_off_by_one = ["glidefs-kernels/mut_index_off_by_one"]
 mut_serial_resolve = []
+# A map route admits a request whose inc is not the export's: `a_stale_record_is_409_on_every_route` must fail.
+mut_map_ignores_inc = []
+# A conditional purge (`expect_ver`) ignores the version: `a_purge_on_a_stale_read_is_409_and_leaves_the_head` must fail.
+mut_purge_ignores_expect = []
 mut_unwind_ignores_identity = []
 mut_unwind_keeps_manifest = ["glidefs-kernels/mut_unwind_keeps_manifest"]
 mut_purge_manifest_first = ["glidefs-kernels/mut_purge_manifest_first"]

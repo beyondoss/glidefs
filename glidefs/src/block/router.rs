@@ -169,6 +169,19 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    /// The caller's `{pool, inc}` is not the current incarnation of the volume (T4.13): another inc at the pool, or another pool for an export
+    /// attached here. One code, one meaning: re-read your record. Never retried.
+    #[error("stale_record: '{0}' record (pool, inc) is not the current incarnation")]
+    StaleRecord(String),
+
+    /// The head at the request's pool is `Purging`: a purge of the request's own incarnation runs (T4.13: 410 is kept only for this).
+    #[error("lineage_lost: the head of '{0}' is being purged")]
+    PurgeRunning(String),
+
+    /// A conditional purge's `expect` ({ver, inc}) is not the head's: the caller's read is stale. Nothing was written.
+    #[error("expect_mismatch: the head of '{0}' is not what the purge expected")]
+    ExpectMismatch(String),
+
     /// A fork's source was rewritten or deleted between its read and the recheck after the child manifest was PUT (`fork_source_verdict`
     /// is `Rollback`); the child is deleted. `cached`: the source was read from `manifest_cache` without a HEAD, so the entry was stale and
     /// is evicted: one retry reads the store.
@@ -374,8 +387,12 @@ pub struct ExportInfo {
     pub readonly: bool,
     pub transport: String,
     pub device: Option<PathBuf>,
-    /// S3 prefix for pack/manifest storage (None = export name).
-    pub s3_prefix: Option<String>,
+    /// The pool holding the volume's head, packs and manifests.
+    pub pool: String,
+    /// The incarnation of the volume's head.
+    pub inc: u128,
+    /// The kind the definition records, if any.
+    pub kind: Option<crate::config::ExportKind>,
     /// Unflushed bytes waiting to be synced to S3.
     pub dirty_bytes: u64,
     /// Bytes actually stored: non-zero blocks × block_size (dedup and
@@ -458,8 +475,12 @@ pub struct ExportState {
     pub volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,
     pub readonly: bool,
     pub metrics: Arc<ExportMetrics>,
-    /// Original s3_prefix from ExportConfig (None = use export name).
-    pub s3_prefix: Option<String>,
+    /// The pool whose head key this export holds (T4.13). Set ONLY from the head the export holds; never from a request.
+    pub pool: String,
+    /// The incarnation of that head (`V_own.inc`). A different inc is a different `ExportState`.
+    pub inc: u128,
+    /// The kind the definition records ([`ExportConfig::kind`]), answered by `GET /api/exports/{name}`.
+    pub kind: Option<crate::config::ExportKind>,
     /// Transport type: "nbd" or "ublk".
     pub transport: String,
     /// Cooldown compaction window (flush cycles, 0 = disabled). Retained so a
@@ -1550,6 +1571,36 @@ impl ExportRouter {
         self.load_export(name).await
     }
 
+    /// Whether `name` is attached in this process.
+    pub fn is_attached(&self, name: &str) -> bool {
+        self.exports.contains_key(name)
+    }
+
+    /// The incarnation of the head of `name` at `pool`, or `None` when there is none. A read of the head, for a caller that holds the pool.
+    pub async fn head_incarnation(&self, name: &str, pool: &str) -> Result<Option<u128>, RouterError> {
+        validate_export_name(name)?;
+        let heads = self.content_store_for_prefix(pool).heads()?;
+        Ok(heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.map(|r| r.head().inc))
+    }
+
+    /// The request's `{pool, inc}` against the volume's current incarnation (T4.12, T4.13). An export attached here answers from its map entry
+    /// (pool and inc are set only from the head it holds); a name not in the map answers from the head at `pool`: no head is `ExportNotFound`,
+    /// a `Purging` head is `PurgeRunning`, another inc is `StaleRecord`. A name is never mapped to a pool: `pool` is the caller's.
+    pub async fn admit_record(&self, name: &str, pool: &str, inc: Option<u128>) -> Result<(), RouterError> {
+        validate_export_name(name)?;
+        if let Some(entry) = self.exports.get(name) {
+            let s = entry.value();
+            return if s.pool == pool && (inc.is_none_or(|i| s.inc == i) || cfg!(feature = "mut_map_ignores_inc")) { Ok(()) } else { Err(RouterError::StaleRecord(name.to_string())) };
+        }
+        let heads = self.content_store_for_prefix(pool).heads()?;
+        match heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? {
+            None => Err(RouterError::ExportNotFound(name.to_string())),
+            Some(r) if inc.is_some_and(|i| r.head().inc != i) => Err(RouterError::StaleRecord(name.to_string())),
+            Some(r) if r.head().life == crate::head::HeadLife::Purging => Err(RouterError::PurgeRunning(name.to_string())),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Single-attach fence (attach side). Attach this node's cache to the volume's head with composite token `(my_gen, my_lease)`
     /// (`HeadRegister::attach`): the fence decision is `fence_kernel::attach_seize` (grant iff the caller's token is at least the stored one; a
     /// higher one is stamped into the head, an equal one writes nothing), and a refusal installs nothing. A grant installs the token durably
@@ -2229,7 +2280,6 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         let name = config.name.clone();
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
-        let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
         // D29: refused before anything is read or written, whether or not the export is attached here.
         if snapshot_sequence.is_some() && manifest_name == Some(name.as_str()) {
@@ -2843,8 +2893,14 @@ impl ExportRouter {
             ),
         );
 
-        // Store export state
+        // Store export state. `pool` and `inc` come from the head this export holds (T4.13), never from a request: the writer holds its
+        // head from `set_head`/`attach_head` on every path above, so a missing handle is an internal error, not a default.
         let transport = config.transport().to_string();
+        let pool = config.s3_prefix().to_string();
+        let inc = match cache.head_handle() {
+            Some(h) => h.current().await.0.inc,
+            None => return Err(RouterError::Manifest(format!("export '{name}' holds no head: its incarnation is unknown"))),
+        };
         let state = ExportState {
             handler,
             cache,
@@ -2853,7 +2909,9 @@ impl ExportRouter {
             volume_manifest,
             readonly,
             metrics,
-            s3_prefix: orig_s3_prefix,
+            pool,
+            inc,
+            kind: config.kind,
             transport: transport.clone(),
             compaction_cooldown,
             ublk_queues: config.ublk_queues,
@@ -3031,7 +3089,7 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
             // Effective pool: the volume's s3_prefix, or its name by default.
-            let pool = s.s3_prefix.clone().unwrap_or_else(|| name.to_string());
+            let pool = s.pool.clone();
             (
                 Arc::clone(&s.cache),
                 Arc::clone(&s.content_store),
@@ -3175,7 +3233,7 @@ impl ExportRouter {
                 .get(name)
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            let pool = s.s3_prefix.clone().unwrap_or_else(|| name.to_string());
+            let pool = s.pool.clone();
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
         self.refuse_tag_of_export(name, tag).await?;
@@ -3213,7 +3271,7 @@ impl ExportRouter {
                 .get(name)
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            let pool = s.s3_prefix.clone().unwrap_or_else(|| name.to_string());
+            let pool = s.pool.clone();
             (Arc::clone(&s.content_store), pool)
         };
 
@@ -3919,15 +3977,12 @@ impl ExportRouter {
     pub async fn snapshot_stored_bytes(
         &self,
         name: &str,
+        pool: &str,
         sequence: u64,
     ) -> Result<Option<u64>, RouterError> {
         use crate::block::live_count::{SnapshotSizeError, snapshot_stored_bytes};
         validate_export_name(name)?;
-        let config = self
-            .load_export(name)
-            .await?
-            .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-        let cs = self.content_store_for_prefix(config.s3_prefix());
+        let cs = self.content_store_for_prefix(pool);
         match snapshot_stored_bytes(&cs, &self.pack_index_cache, name, sequence).await {
             Ok(b) => Ok(b),
             Err(SnapshotSizeError::NotFound) => Err(RouterError::SnapshotNotFound(name.to_string(), sequence)),
@@ -3978,7 +4033,9 @@ impl ExportRouter {
                 readonly: state.readonly,
                 transport: state.transport.clone(),
                 device: None,
-                s3_prefix: state.s3_prefix.clone(),
+                pool: state.pool.clone(),
+                inc: state.inc,
+                kind: state.kind,
                 dirty_bytes: state.cache.dirty_block_count() * block_size,
                 stored_bytes,
                 fs_used_bytes: None,
@@ -4021,7 +4078,9 @@ impl ExportRouter {
                     readonly: state.readonly,
                     transport: state.transport.clone(),
                     device: None,
-                    s3_prefix: state.s3_prefix.clone(),
+                    pool: state.pool.clone(),
+                    inc: state.inc,
+                    kind: state.kind,
                     dirty_bytes: state.cache.dirty_block_count() * block_size,
                     stored_bytes: manifest.stored_bytes(),
                     fs_used_bytes: None,
@@ -4883,7 +4942,7 @@ impl ExportRouter {
         generation: u64,
         lease_revision: u64,
     ) -> Result<(), RouterError> {
-        self.admit_mutation_in(op, name, generation, lease_revision, None, None).await
+        self.admit_mutation_in(op, name, generation, lease_revision, None, None, None).await
     }
 
     /// [`Self::admit_mutation`] against an explicit store, and, with `writer`, only for a manifest that carries that writer nonce (an unsaved
@@ -4897,6 +4956,7 @@ impl ExportRouter {
         lease_revision: u64,
         store: Option<Arc<ContentStore>>,
         writer: Option<u128>,
+        expect: Option<(u64, u128)>,
     ) -> Result<(), RouterError> {
         use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Mutation, lifecycle_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
@@ -4905,6 +4965,15 @@ impl ExportRouter {
         let mut claims_lost = 0u32;
         loop {
             let held = self.read_holder_in(name, store.clone()).await;
+            // A conditional purge (`expect_ver`, the caller's earlier read): the head must be at that version, and the claim is on this one read,
+            // never decided again on a newer head. A mismatch writes nothing.
+            if let Some((v, i)) = expect
+                && !cfg!(feature = "mut_purge_ignores_expect")
+                && !matches!(held.stored, glidefs_kernels::export_lifecycle::Stored::Unreadable)
+                && held.read.as_ref().map(|r| (r.head().ver, r.head().inc)) != Some((v, i))
+            {
+                return Err(RouterError::ExpectMismatch(name.to_string()));
+            }
             // An unreadable holder is not "not ours": it falls to the gate, which answers `Unavailable` (a retry).
             if let Some(w) = writer
                 && !cfg!(feature = "mut_unwind_ignores_identity")
@@ -4935,6 +5004,9 @@ impl ExportRouter {
                         Err(crate::head::Error::NotFound) | Err(crate::head::Error::Refused(_)) => return Ok(()),
                         // The head moved under the claim: re-read and decide again.
                         Err(crate::head::Error::Raced) => {
+                            if expect.is_some() && !cfg!(feature = "mut_purge_ignores_expect") {
+                                return Err(RouterError::ExpectMismatch(name.to_string()));
+                            }
                             claims_lost += 1;
                             if next_try(Site::AdmitClaim, claims_lost, true) == Next::GiveUp {
                                 return Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name });
@@ -5102,7 +5174,7 @@ impl ExportRouter {
     async fn resize_export_claimed(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
         validate_export_name(name)?;
         // Get current export info from the per-shard guard.
-        let (current_size, readonly, block_size, orig_s3_prefix, transport, compaction_cooldown, ublk_queues) = {
+        let (current_size, readonly, block_size, orig_pool, transport, compaction_cooldown, ublk_queues) = {
             let entry = self
                 .exports
                 .get(name)
@@ -5112,7 +5184,7 @@ impl ExportRouter {
                 state.handler.device_size(),
                 state.readonly,
                 state.cache.block_size(),
-                state.s3_prefix.clone(),
+                state.pool.clone(),
                 state.transport.clone(),
                 state.compaction_cooldown,
                 state.ublk_queues,
@@ -5161,7 +5233,7 @@ impl ExportRouter {
         let config = ExportConfig {
             name: name.to_string(),
             size_gb: new_size_gb,
-            s3_prefix: orig_s3_prefix,
+            s3_prefix: (orig_pool != name).then_some(orig_pool),
             block_size: Some(block_size),
             flush_threshold: None,
             flush_mode: None,
@@ -5316,7 +5388,7 @@ impl ExportRouter {
             } else {
                 self.owed_attempts.fetch_add(1, Ordering::Relaxed);
                 let done = if c.purge {
-                    self.purge_export(&c.name, c.generation, c.lease_revision).await
+                    self.purge_export_at(&c.name, &c.pool, c.generation, c.lease_revision, None).await
                 } else {
                     self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }).await
                 };
@@ -5397,7 +5469,7 @@ impl ExportRouter {
         use glidefs_kernels::export_lifecycle::Mutation;
         let cs = self.unsaved_store(&i.pool);
         let admitted = if matches!(self.export_defined(&i.name).await, Ok(false)) {
-            match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce)).await {
+            match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce), None).await {
                 Ok(()) => Know::Yes,
                 Err(RouterError::Fenced { .. }) => Know::No,
                 Err(_) => Know::Unknown,
@@ -5653,11 +5725,16 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, the store state is still swept.
     pub async fn purge_export(&self, name: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
+        self.purge_export_at(name, name, generation, lease_revision, None).await
+    }
+
+    /// [`Self::purge_export`] of the volume at `pool`: the caller's pool, never one found by name (T4.12).
+    pub async fn purge_export_at(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>) -> Result<(), RouterError> {
         validate_export_name(name)?;
-        self.admit_mutation(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision).await?;
+        self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), None, expect).await?;
         use glidefs_kernels::object_owner::Owed;
-        let purged = self.remove_export(name, true).await;
-        let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: name.to_string(), generation, lease_revision, nonce: 0 };
+        let purged = self.remove_export_at(name, true, Some(pool)).await;
+        let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: 0 };
         match &purged {
             Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
             // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
@@ -5681,6 +5758,11 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
+        self.remove_export_at(name, purge, None).await
+    }
+
+    /// [`Self::remove_export`]; `pool` is the caller's pool for a purge of a name with no export here.
+    async fn remove_export_at(&self, name: &str, purge: bool, pool: Option<&str>) -> Result<(), RouterError> {
         use glidefs_kernels::detach_handoff::Op;
         validate_export_name(name)?;
         self.admit_lifecycle(
@@ -5742,14 +5824,14 @@ impl ExportRouter {
             Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
             Claim::Absent(_held) => {
                 if purge {
-                    self.purge_absent_export(name).await?;
+                    self.purge_absent_export(name, pool).await?;
                 }
                 return Ok(());
             }
             Claim::Live(state) => {
                 info!("Removing export '{}'...", name);
                 // Retain a handle to the content store for snapshot cleanup after teardown.
-                let snapshot_cs = if purge { Some((Arc::clone(&state.content_store), state.s3_prefix.clone().unwrap_or_else(|| name.to_string()))) } else { None };
+                let snapshot_cs = if purge { Some((Arc::clone(&state.content_store), state.pool.clone())) } else { None };
                 let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
                 let task_name = name.to_string();
                 let retain = !purge;
@@ -5804,9 +5886,15 @@ impl ExportRouter {
     }
 
     /// A purge of a name with no export in this process: clean its local files and sweep its store state.
-    async fn purge_absent_export(&self, name: &str) -> Result<(), RouterError> {
+    async fn purge_absent_export(&self, name: &str, pool: Option<&str>) -> Result<(), RouterError> {
         // Clean local cache files
         self.remove_local_files(name)?;
+        // The caller named the pool: sweep THAT pool's state for the name, with no lookup of a definition by name (T4.12).
+        if let Some(pool) = pool {
+            let cs = self.content_store_for_prefix(pool);
+            self.purge_s3_state(name, pool, &cs).await?;
+            return self.delete_snapshot_index_entries(name).await.map(|_| ());
+        }
 
         // S3 cleanup: load export config to discover s3_prefix,
         // then delete manifest, snapshots, and export definition.
