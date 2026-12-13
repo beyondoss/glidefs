@@ -1,10 +1,12 @@
-//! The hop chain and the cut in flight (`opus-review/V4-REVIEW.txt` s2, CE-C) against the collector Theorem H describes (`kernels/src/gc_hop.rs`).
+//! The hop chain and the cut in flight (`opus-review/V4-REVIEW.txt` s2, CE-C) against the `chunks/` collector `kernels/src/gc_scan.rs` describes: the
+//! heads, then the snapshots, then the manifests, a pass record before the second scan and no copy epoch.
 //!
-//! Every decision of the pass (`relist_next`, `needs_reread`, `epoch_stable`, `epoch_token`) is a call into `glidefs_kernels::gc_hop`, the
-//! functions `cli::gc`, the content store and the router run. Each scenario is green with the real kernels; the same scenario is red under the
-//! kernel mutant that restores today's collector (`tests/gc_mutants.rs`: `mut_hop_no_relist`, `mut_hop_today`) and under each order of
-//! calls production does not have (the `order_*` tests below, which PASS when the counterexample is found).
-//! `origin/main`'s collector (the `gfs-stateright` branch, #253) is red on the first three: its `bug_repro_*` tests print the traces.
+//! Every decision of the pass (`scan_after`, `record_begins`, `record_stands`, `gc_action`, `delete_decision`) is a call into `glidefs_kernels`, the
+//! functions `cli::gc` runs. Each scenario is green with the real kernels; the order production does not have (a cut without its head's flush lock) is
+//! red, and so is the old scan order under `--features glidefs-kernels/mut_scan_heads_last` (`tests/gc_mutants.rs`).
+//! What this model leaves to others: a snapshot is removed only by the `p/` pass, whose removal waits for every record open when it first saw the
+//! snapshot tombed (`gc_pass::snap_f`; `glidefs/src/cli/gc/pass_tests.rs`: `a_snapshot_waits_for_a_chunks_pass_record`), so no snapshot vanishes
+//! while a pass stands on it: the model removes none.
 #![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::gc::{self, Collector, CutOrder, Forker, Writer};
 use glidefs_models::harness::{Act, Bounds};
@@ -59,15 +61,22 @@ fn a_cut_in_flight_when_the_volume_drops_the_pack_loses_nothing() {
     green("cut in flight", gc::cut_in_flight(true));
 }
 
-/// The cut that needs the epoch: a clone cut into a snapshot after the pass listed the snapshots.
+/// A clone cut into a snapshot after the pass listed the snapshots: the pass read the heads first, and the clone's source snapshot stays.
 #[test]
 fn a_cut_of_a_fresh_clone_loses_nothing() {
     green("fork then cut", gc::fork_then_cut(true));
 }
 
+/// A detach's self-tag (a copy of the head under its flush lock) is read in the `manifests/` class, after the heads.
 #[test]
-fn a_snapshot_tagged_then_deleted_loses_nothing() {
-    green("tag of a cut", gc::tag_of_a_cut(true));
+fn a_self_tag_then_a_drop_loses_nothing() {
+    green("self tag", gc::self_tag_then_drop(true));
+}
+
+/// A promote (a copy of a snapshot into `manifests/`) and a fork of the base.
+#[test]
+fn a_promote_and_a_fork_of_the_base_lose_nothing() {
+    green("promote then fork base", gc::promote_then_fork_base(true));
 }
 
 #[test]
@@ -79,25 +88,21 @@ fn a_single_evacuation_loses_nothing() {
 fn controls_a_collector_with_no_chain_loses_nothing() {
     use glidefs_models::gc::Job::{Add, Drop};
     let store = Store::with(gc::volume(1, 1 << 0));
-    let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Drop(1 << 0), Add(vec![1, 2])]), Forker::new(Key::manifest(1), 2)];
+    let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Drop(1 << 0), Add(vec![1, 2])]), gc::Cutter::new(1, 1), Forker::new(Key::snapshot(1), 2).after(2)];
     let m = gc::scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: false });
     green("control", m);
 }
 
-/// The cut moves the epoch before its snapshot lands: a pass that reads the epoch in between trusts a scan that missed the snapshot.
+/// The pass record is lost (a kill, a lost reply) at every step: every claimed pack is kept, never a pack lost.
 #[test]
-fn order_a_cut_that_bumps_before_it_lands_loses_the_pack_expected_red() {
-    red("bump before land", gc::fork_then_cut_with(CutOrder::BumpBeforeLand, false, true));
+fn a_lost_record_reply_or_a_kill_loses_nothing() {
+    let m = |b: Bounds| gc::scenario(Store::with(gc::volume(1, 1 << 0)), vec![Collector::new(1), gc::Cutter::new(1, 1), Writer::new(1, 1, vec![gc::Job::Drop(1 << 0)])], b);
+    green("lost reply", m(Bounds { kills: 0, timeouts: 1, page: 2, liveness: false, only_p1: true }));
+    green("kill", m(Bounds { kills: 1, timeouts: 0, page: 2, liveness: false, only_p1: true }));
 }
 
 /// The cut does not hold its head's flush lock: the head drops the pack between the cut's read and its landing.
 #[test]
 fn order_a_cut_without_the_flush_lock_loses_the_pack_expected_red() {
     red("cut unlocked", gc::cut_in_flight_with(CutOrder::Unlocked, true));
-}
-
-/// The pass reads the epoch after its scan's LISTs: a cut that landed during the scan has already moved it.
-#[test]
-fn order_a_pass_that_reads_the_epoch_late_loses_the_pack_expected_red() {
-    red("epoch late", gc::fork_then_cut_with(CutOrder::Production, true, true));
 }

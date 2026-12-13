@@ -32,7 +32,6 @@ pub mod multipart_abort;
 pub mod marker_release;
 pub mod pack_index;
 pub mod pack_layout;
-pub mod gc_hop;
 pub mod gc_scan;
 pub mod copy_verdict;
 pub mod create_kernel;

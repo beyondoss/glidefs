@@ -20,7 +20,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/cut_plan.rs` calls the real kernel red):
 //! `mut_cut_plan_snapshot_before_cut_commit`, `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`,
-//! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
+//! `mut_cut_plan_retries_forever`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
 //! `mut_cut_plan_expires_early`, `mut_cut_plan_gives_up_at_once`.
 
 use crate::attempts::{next_try, Next as Retry, Site};
@@ -86,8 +86,6 @@ pub enum Fail {
     Marker,
     /// An owned cut's request is older than the bound: no further object is written.
     Expired,
-    /// The snapshot PUT was refused, and the take-back of it is owed (`gc_hop`): the cut is not acknowledged.
-    Unfenced,
     /// The recheck refused (the head moved, was purged or is gone) or the index entry could not be written; the snapshot is tombed and the cut is not acknowledged.
     CutRefused,
     /// The tomb of a refused snapshot could not be written: the unindexed snapshot object stays, counted.
@@ -107,7 +105,7 @@ pub enum Next {
     Commit,
     /// PUT the owner marker for `slot`. Reply `Put` or `Err`.
     PutMarker { slot: u64 },
-    /// PUT the snapshot for `slot`, create-only. Reply `Put`, `Err` or `Unfenced`.
+    /// PUT the snapshot for `slot`, create-only. Reply `Put` or `Err`.
     PutSnapshot { slot: u64 },
     /// GET the head, fresh, and judge it with `copy_verdict::cut_recheck` against the cut's own commit. Reply `Rechecked` or `Err` (the head could not be read).
     Recheck,
@@ -134,8 +132,6 @@ pub enum Obs {
     Put,
     /// The step failed (the store refused or did not answer, or the commit was not applied).
     Err,
-    /// The snapshot PUT landed and was refused after: `owed` says its take-back did not land (`gc_hop`).
-    Unfenced { owed: bool },
 }
 
 /// The snapshot PUT's tries: `attempts::bound(Site::CutSnapshotPut)`.
@@ -242,13 +238,6 @@ pub open spec fn step_spec(c: Cut, o: Obs, may_write: bool) -> (Cut, Next) {
                 },
                 Retry::GiveUp => (ended(c), Next::Done { slot: c.slot, persisted: false }),
             }
-        },
-        (Phase::Snapshot, Obs::Unfenced { owed }) => if owed && !cfg!(feature = "mut_cut_plan_unfenced_is_persisted") {
-            (ended(c), Next::Fail(Fail::Unfenced))
-        } else if owed {
-            (ended(c), Next::Done { slot: c.slot, persisted: true })
-        } else {
-            (ended(c), Next::Done { slot: c.slot, persisted: false })
         },
         (Phase::Recheck, Obs::Rechecked(v)) => {
             let committed = if cfg!(feature = "mut_cut_plan_refused_cut_indexed") {
@@ -375,13 +364,6 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
                 (ended_exec(c), Next::Done { slot: c.slot, persisted: false })
             }
         },
-        (Phase::Snapshot, Obs::Unfenced { owed }) => if owed && !cfg!(feature = "mut_cut_plan_unfenced_is_persisted") {
-            (ended_exec(c), Next::Fail(Fail::Unfenced))
-        } else if owed {
-            (ended_exec(c), Next::Done { slot: c.slot, persisted: true })
-        } else {
-            (ended_exec(c), Next::Done { slot: c.slot, persisted: false })
-        },
         (Phase::Recheck, Obs::Rechecked(v)) => {
             let committed = if cfg!(feature = "mut_cut_plan_refused_cut_indexed") {
                 true
@@ -486,15 +468,6 @@ pub proof fn thm_an_expired_cut_writes_nothing(c: Cut, o: Obs)
     ensures
         step_spec(c, o, false).1 is PutMarker ==> false,
         step_spec(c, o, false).1 is PutSnapshot ==> false,
-{
-}
-
-/// A take-back that is still owed is an error, never a persisted snapshot.
-pub proof fn thm_an_owed_take_back_is_never_reported_persisted(c: Cut, may_write: bool)
-    requires
-        c.phase is Snapshot,
-    ensures
-        step_spec(c, Obs::Unfenced { owed: true }, may_write).1 == Next::Fail(Fail::Unfenced),
 {
 }
 

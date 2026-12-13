@@ -201,15 +201,13 @@ struct GcStats {
     leases_waiting: usize,
     /// Claims or deletes a pass did not start because its lease would expire first (left to the next pass).
     claims_expired: usize,
-    /// Passes whose second scan was not trusted because a copy (a fork, a cut, a tag, a promote) landed during it: every pack kept
-    /// (`gc_liveness::epoch_stable`).
-    copy_epoch_moved: usize,
-    /// Passes whose copy epoch could not be read: every pack kept.
-    copy_epoch_unreadable: usize,
-    /// Manifests a pass read again because its re-LIST showed a version it had not read (a fork or tag that landed during the scan).
-    manifests_reread: usize,
-    /// Passes whose re-LIST kept finding manifests it had not read for `gc_hop::MAX_RELIST_ROUNDS` rounds, or could not be run: every pack kept.
-    relist_gave_up: usize,
+    /// `chunks/` passes whose pass record did not begin them (`gc_scan::record_begins`): every pack kept.
+    chunks_record_not_begun: usize,
+    /// `chunks/` passes whose own record was gone or unreadable at the recheck before the deletes (`gc_scan::record_stands`): every pack kept.
+    chunks_record_lost: usize,
+    /// `chunks/` pass records that could not be deleted: logged at error; the next process start of this collector id reaps it, and until then it
+    /// defers the removal of snapshot objects (a leak, never a loss).
+    chunks_record_undeleted: usize,
     /// Lone leases that could not be listed or deleted: logged at error, retried next pass.
     leases_unreaped: usize,
     /// Own layer or blob claims whose delete failed on every try (`attempts::Site::ClaimRelease`): only the owner's token may remove a claim
@@ -298,10 +296,9 @@ impl GcStats {
         self.leases_reaped += other.leases_reaped;
         self.leases_waiting += other.leases_waiting;
         self.claims_expired += other.claims_expired;
-        self.copy_epoch_moved += other.copy_epoch_moved;
-        self.copy_epoch_unreadable += other.copy_epoch_unreadable;
-        self.manifests_reread += other.manifests_reread;
-        self.relist_gave_up += other.relist_gave_up;
+        self.chunks_record_not_begun += other.chunks_record_not_begun;
+        self.chunks_record_lost += other.chunks_record_lost;
+        self.chunks_record_undeleted += other.chunks_record_undeleted;
         self.leases_unreaped += other.leases_unreaped;
         self.claims_undeleted += other.claims_undeleted;
         self.pack_deletes_failed += other.pack_deletes_failed;
@@ -471,10 +468,9 @@ pub async fn run_gc(
     println!("Leases waiting:          {}", stats.leases_waiting);
     println!("Leases unreaped:         {}", stats.leases_unreaped);
     println!("Claims past lease expiry:{}", stats.claims_expired);
-    println!("Copy epoch moved:        {}", stats.copy_epoch_moved);
-    println!("Copy epoch unreadable:   {}", stats.copy_epoch_unreadable);
-    println!("Manifests re-read:       {}", stats.manifests_reread);
-    println!("Re-LIST gave up:         {}", stats.relist_gave_up);
+    println!("Chunks record not begun: {}", stats.chunks_record_not_begun);
+    println!("Chunks record lost:      {}", stats.chunks_record_lost);
+    println!("Chunks record undeleted: {}", stats.chunks_record_undeleted);
     println!("Claims failed:           {}", stats.claims_failed);
     println!("Claims undeleted:        {}", stats.claims_undeleted);
     println!("Pack deletes failed:     {}", stats.pack_deletes_failed);
@@ -1289,8 +1285,8 @@ async fn reconcile_prefix(
     }
     // `chunks/` (base and layer packs, s9.5) is collected by the claim collector; `p/` and `m/` (a volume's packs and DynamoDB spills) by the
     // `gc_pass` state machine (s9.2). The two share no key and no state; the claim collector goes first because its tests schedule writes
-    // between its own reads (`hop_tests`).
-    let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run).await?;
+    // between its own reads (`scan_tests`).
+    let (mut delta, mut stats) = reconcile_chunk_packs(content_store, state, grace_period, budget, dry_run, collector).await?;
     pass::collect(content_store, collector, budget, dry_run, pool_drained, &mut stats).await;
     let (blob_delta, blob_stats) = reconcile_oci_blobs(content_store.object_store(), content_store.base_path(), state, grace_period, budget, dry_run).await?;
     delta.merge(blob_delta);
@@ -1421,6 +1417,7 @@ async fn reconcile_chunk_packs(
     grace_period: Duration,
     budget: &AtomicUsize,
     dry_run: bool,
+    collector: &pass::Collector,
 ) -> Result<(GcStateDelta, GcStats)> {
     let mut stats = GcStats::default();
     let mut delta = GcStateDelta::default();
@@ -1470,7 +1467,7 @@ async fn reconcile_chunk_packs(
 
     // First scan: which unnamed packs are worth claiming. Snapshots then manifests, in the kernel's order; a root that cannot be read ends
     // the scans and the pass is incomplete.
-    let (complete, _) = scan_roots(content_store, &mut packs, &mut stats).await;
+    let complete = scan_roots(content_store, &mut packs, &mut stats).await;
     if !complete {
         warn!("a manifest or snapshot could not be read — keeping every pack in the prefix");
     }
@@ -1605,46 +1602,36 @@ async fn reconcile_chunk_packs(
         .iter()
         .map(|&(key, _, _)| (key, ListedPack { written: pass_start, in_manifest: false, in_snapshot: false }))
         .collect();
-    // Theorem H. A snapshot a cut lands during the scan: the copy epoch is read before the first LIST and again after the last read, and a
-    // moved or unreadable epoch keeps every pack. A manifest a fork, a snapshot's tag or a promote lands during the scan: the manifests are
-    // LISTed again after the last read, and what the pass has not read at the version listed is read (again), until a LIST shows nothing
-    // new; the rounds are bounded and a pass that runs out keeps every pack.
-    let (complete2, epoch_moved) = if second.is_empty() {
-        (true, false)
+    // It reads the heads, then the snapshots, then the manifests
+    // (`gc_scan::scan_after`; `thm_no_named_pack_is_collected`: no copy epoch, no re-LIST). Its preconditions, each held in production:
+    // O1 the pass record stands before the heads are listed, so a snapshot tombed during the scan is not removed until it ends (below);
+    // O2 no copy from a tag or a head to a head (CT 3.5); O3 a base is never dropped while a head or snapshot names it (G9): only its own failed promote or bless scratch deletes one (`delete_base_if`,
+    // `end_scratch`), and a purge deletes only the disk's own manifest (`purge_gate`);
+    // O4 no writer publishes into a claimed pack (Theorem G: the claims above); O5 a cut lands its snapshot under its head's flush lock
+    // (`WriteCache::snapshot_owned`, `put_cut_manifest`), as does a self-tag (`publish_self_tag`).
+    let mut record: Option<PassRecord> = None;
+    let complete2 = if second.is_empty() {
+        true
     } else {
-        match content_store.copy_epoch().await {
-            Err(e) => {
-                stats.copy_epoch_unreadable += 1;
-                warn!(error = %e, "every pack kept: the copy epoch could not be read");
-                (false, false)
+        match PassRecord::begin(content_store, collector, token, &db).await {
+            Err(why) => {
+                stats.chunks_record_not_begun += 1;
+                warn!(%why, "every pack kept: the chunks pass record did not begin the pass");
+                false
             }
-            Ok(mut before) => {
-                let (scanned, mut reads) = scan_roots(content_store, &mut second, &mut GcStats::default()).await;
-                // Mutant `mut_hop_epoch_late`: the epoch is read after the scan's LISTs, so a cut that landed during the scan moved it before.
-                if cfg!(feature = "mut_hop_epoch_late") {
-                    if let Ok(late) = content_store.copy_epoch().await {
-                        before = late;
-                    }
+            Ok(r) => {
+                let scanned = scan_roots(content_store, &mut second, &mut GcStats::default()).await;
+                // F5: a delete follows a read of the own record that found it.
+                let stands = r.stands(content_store).await;
+                if !stands {
+                    stats.chunks_record_lost += 1;
+                    warn!("every pack kept: the chunks pass record is gone or unreadable");
                 }
-                let verified = scanned && relist_manifests(content_store, &mut second, &mut stats, &mut reads).await;
-                match content_store.copy_epoch().await {
-                    Err(e) => {
-                        stats.copy_epoch_unreadable += 1;
-                        warn!(error = %e, "every pack kept: the copy epoch could not be read");
-                        (false, false)
-                    }
-                    Ok(after) => {
-                        let stable = glidefs_kernels::gc_hop::epoch_stable(before, after);
-                        (verified && stable, !stable)
-                    }
-                }
+                record = Some(r);
+                scanned && stands
             }
         }
     };
-    if epoch_moved {
-        stats.copy_epoch_moved += 1;
-        warn!("every pack kept: a copy landed during the second scan");
-    }
     let mut decisions: Vec<(u32, PackId, FinalAction)> = Vec::with_capacity(claimed.len());
     for &((chunk_idx, pack_id), own_claim, blocking) in &claimed {
         let listed = &second[&(chunk_idx, pack_id)];
@@ -1677,6 +1664,13 @@ async fn reconcile_chunk_packs(
         }
         deleted_keys.extend(deleted.gone.iter().copied());
         unsettled.extend(deleted.failed.iter().copied());
+    }
+    // The pass is over: its record goes, so it no longer defers a snapshot's removal. One that cannot be deleted stays (counted, logged at error):
+    // the next process start of this collector id reaps it (`gc_pass::Ph::StaleList`), and until then snapshot objects wait, never packs.
+    if let Some(r) = record.take() {
+        if !r.end(content_store).await {
+            stats.chunks_record_undeleted += 1;
+        }
     }
     // The collector drops its own claims, and only those, in one bulk request: after a DELETE the store confirmed, or when nothing was sent
     // for the pack (released). A pack whose DELETE failed or is unconfirmed KEEPS its claim: the request may yet apply, and the claim stands
@@ -1758,14 +1752,10 @@ async fn settle_lease(
     let base = content_store.base_path().to_string();
     let lease = ObjectPath::from(format!("{base}/gc.lease"));
     let prefix = ObjectPath::from(base.clone());
-    // The pool's copy epoch (`copy.epoch`, Theorem H) is not a root: a prefix holding only it and the lease is lone, and reaping the lease
-    // deletes it with it.
-    let epoch = ObjectPath::from(format!("{base}/copy.epoch"));
     let mut list = content_store.object_store().list(Some(&prefix));
     let mut others = Vec::new();
     while let Some(item) = list.next().await {
         match item {
-            Ok(m) if m.location == epoch => {}
             Ok(m) => {
                 others.push(m.location);
                 if others.len() > 1 {
@@ -1816,14 +1806,6 @@ async fn settle_lease(
         stats.leases_reaped += 1;
         return;
     }
-    // The epoch first: a lease that cannot be deleted is retried next pass, with the epoch gone or not.
-    if let Err(e) = content_store.object_store().delete(&epoch).await {
-        if !matches!(e, object_store::Error::NotFound { .. }) {
-            stats.leases_unreaped += 1;
-            tracing::error!(prefix = %base, error = %e, "could not delete the copy epoch of a lone collector lease's prefix");
-            return;
-        }
-    }
     match content_store.object_store().delete(&lease).await {
         Ok(()) | Err(object_store::Error::NotFound { .. }) => {
             stats.leases_reaped += 1;
@@ -1836,38 +1818,103 @@ async fn settle_lease(
     }
 }
 
-/// The manifests a pass has read: name -> the ETag of the version it read (`None`: the store gave none, so the version is never the one a
-/// LIST shows and the manifest is read again until the rounds run out).
-type ManifestReads = HashMap<String, Option<String>>;
+/// The `chunks/` pass's record: the same `P/gc.pass/{collector}/{boot}/{pass}` object `gc_pass` writes (`gc/pass.rs`), so a `p/` pass that lists the open
+/// records defers the removal of a snapshot object while this pass reads the snapshots (s9.4, `snap_f`). It shares the collector id and boot, so
+/// the `p/` pass's process-start reap of the collector's own earlier records (`Ph::StaleList`) also clears one a crash left. Its `pass` number
+/// sets the top bit of the pass's lease token, so it can never be a `p/` pass's (1, 2, ...). The body is the key (as `gc_pass`'s: a read-back after
+/// an ambiguous PUT can tell the record is ours).
+struct PassRecord {
+    path: ObjectPath,
+}
 
-/// Scan every snapshot, then every manifest, in the order the kernel gives; set the flags of the packs each names. Returns
-/// `(complete, manifests read)`: `false` if any root could not be read (the scans then stop).
+impl PassRecord {
+    fn path_of(content_store: &ContentStore, collector: &pass::Collector, token: u64, db: &str) -> ObjectPath {
+        use glidefs_kernels::key_grammar::{Fam, KeyArgs, build};
+        let args = KeyArgs { fam: Fam::GcPass, h: 0, vol: &[], inc: collector.boot, tok: 0, seq: token | (1 << 63), cid: 0, x: collector.id.as_bytes() };
+        let key = build(content_store.base_path().as_bytes(), db.as_bytes(), &args);
+        ObjectPath::from(String::from_utf8(key).expect("a pass record key is UTF-8"))
+    }
+
+    /// PUT the record create-only; `Ok` only if the pass may begin (`gc_scan::record_begins`).
+    async fn begin(content_store: &ContentStore, collector: &pass::Collector, token: u64, db: &str) -> std::result::Result<Self, &'static str> {
+        use glidefs_kernels::gc_pass::PutEnd;
+        use glidefs_kernels::gc_scan::{ReadBack, record_begins};
+        use object_store::{PutMode, PutOptions, PutPayload};
+        let path = Self::path_of(content_store, collector, token, db);
+        let store = content_store.object_store();
+        let end = match store.put_opts(&path, PutPayload::from(path.to_string().into_bytes()), PutOptions::from(PutMode::Create)).await {
+            Ok(_) => PutEnd::Applied,
+            Err(object_store::Error::AlreadyExists { .. }) => PutEnd::Exists,
+            Err(object_store::Error::Precondition { .. }) => PutEnd::Refused,
+            // Any other answer may have landed: the read-back decides.
+            Err(e) => {
+                warn!(key = %path, error = %e, "the chunks pass record PUT is ambiguous");
+                PutEnd::Ambiguous
+            }
+        };
+        let back = if end == PutEnd::Ambiguous { Self::read_back(store, &path).await } else { ReadBack::Gone };
+        if record_begins(end, back) { Ok(Self { path }) } else { Err("the record was not written") }
+    }
+
+    async fn read_back(store: &Arc<dyn object_store::ObjectStore>, path: &ObjectPath) -> glidefs_kernels::gc_scan::ReadBack {
+        use glidefs_kernels::gc_scan::ReadBack;
+        match store.get(path).await {
+            Ok(r) => match r.bytes().await {
+                Ok(b) if b.as_ref() == path.to_string().as_bytes() => ReadBack::Found,
+                Ok(_) => ReadBack::Gone,
+                Err(_) => ReadBack::Unreadable,
+            },
+            Err(object_store::Error::NotFound { .. }) => ReadBack::Gone,
+            Err(_) => ReadBack::Unreadable,
+        }
+    }
+
+    /// The recheck before any delete: the own record is read and found (`gc_scan::record_stands`).
+    async fn stands(&self, content_store: &ContentStore) -> bool {
+        glidefs_kernels::gc_scan::record_stands(Self::read_back(content_store.object_store(), &self.path).await)
+    }
+
+    /// Delete the record (idempotent: a record already gone is success). `false`: it could not be deleted.
+    async fn end(self, content_store: &ContentStore) -> bool {
+        match content_store.object_store().delete(&self.path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
+            Err(e) => {
+                error!(key = %self.path, error = %e, "could not delete the chunks pass record: snapshot objects wait until the next process start reaps it");
+                false
+            }
+        }
+    }
+}
+
+/// Scan the heads, then the snapshots, then the manifests, in the order [`glidefs_kernels::gc_scan::scan_after`] gives; set the flags of the packs
+/// each names. `false`: a root could not be read (the scans then stop and the pass keeps every pack).
 async fn scan_roots(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
-) -> (bool, ManifestReads) {
+) -> bool {
+    use glidefs_kernels::gc_scan::{scan_after, Class};
     let mut complete = true;
-    let mut reads = ManifestReads::new();
     let mut prev = None;
-    while let Some(root) = gc_liveness::scan_after(gc_liveness::Kind::Pack, prev) {
+    while let Some(class) = scan_after(prev) {
         if complete {
-            complete = match root {
-                gc_liveness::Root::Snapshots => scan_snapshots(content_store, packs, stats).await,
-                gc_liveness::Root::Manifests => scan_manifests(content_store, packs, stats, &mut reads).await,
+            complete = match class {
+                Class::Heads => scan_heads(content_store, packs, stats).await,
+                Class::Snapshots => scan_snapshots(content_store, packs, stats).await,
+                Class::Manifests => scan_manifests(content_store, packs, stats).await,
             };
         }
-        prev = Some(root);
+        prev = Some(class);
     }
-    (complete, reads)
+    complete
 }
 
-/// Read one manifest: the ETag of the version read and the packs it names. A manifest that is gone is `Ok(None)`.
+/// Read one manifest: the packs it names. A manifest that is gone is `Ok(None)`.
 async fn read_manifest(
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     location: &ObjectPath,
     name: &str,
-) -> Result<Option<(Option<String>, Vec<(u32, PackId)>)>> {
+) -> Result<Option<Vec<(u32, PackId)>>> {
     let response = match store.get(location).await {
         Ok(r) => r,
         Err(object_store::Error::NotFound { .. }) => {
@@ -1876,100 +1923,14 @@ async fn read_manifest(
         }
         Err(e) => return Err(anyhow::anyhow!("failed to fetch manifest {}: {}", name, e)),
     };
-    let etag = response.meta.e_tag.clone();
     let data = response.bytes().await.map_err(|e| anyhow::anyhow!("failed to read manifest {} bytes: {}", name, e))?;
-    // A bless's claim on a base name names no pack: a root with nothing in it (it must be read, or the relist would take it for unread for ever).
+    // A bless's claim on a base name names no pack: a root with nothing in it (it is read as one).
     if crate::block::base_trailer::claim_token(&data).is_some() {
-        return Ok(Some((etag, Vec::new())));
+        return Ok(Some(Vec::new()));
     }
     match VolumeManifest::deserialize(&data) {
-        Ok(vm) => Ok(Some((etag, vm.chunk_packs()))),
+        Ok(vm) => Ok(Some(vm.chunk_packs())),
         Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
-    }
-}
-
-/// The manifests under `manifests/` now, as `(name, meta)`: no sidecars (`.boot-set`, `.hot-set`).
-async fn list_manifests(content_store: &ContentStore) -> Result<Vec<(String, object_store::ObjectMeta)>> {
-    let prefix_str = format!("{}/manifests/", content_store.base_path());
-    let prefix = ObjectPath::from(prefix_str.clone());
-    let mut stream = content_store.object_store().list(Some(&prefix));
-    let mut out = Vec::new();
-    while let Some(result) = stream.next().await {
-        let meta = result.map_err(|e| anyhow::anyhow!("failed to list manifests: {}", e))?;
-        let path_str = meta.location.to_string();
-        if let Some(r) = path_str.strip_prefix(&prefix_str) {
-            if !r.is_empty() && !crate::block::content_store::is_manifest_sidecar(r) {
-                out.push((r.to_string(), meta));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Theorem H, the manifests a fork, a snapshot's tag or a promote lands during the scan: LIST them again after the last read and read what
-/// the pass has not read at the listed version (`gc_hop::needs_reread`), until a LIST shows nothing new (`gc_hop::relist_next`). A fork
-/// that lands after this LIST has a source this pass already read (it names the pack, so the pack is kept) or one that dropped the pack
-/// before, and its recheck then rolls the child back. `false`: the rounds ran out or a read failed; nothing is deleted then.
-async fn relist_manifests(
-    content_store: &ContentStore,
-    packs: &mut HashMap<(u32, PackId), ListedPack>,
-    stats: &mut GcStats,
-    reads: &mut ManifestReads,
-) -> bool {
-    let store = std::sync::Arc::clone(content_store.object_store());
-    let mut round = 0u32;
-    loop {
-        let listed = match list_manifests(content_store).await {
-            Ok(l) => l,
-            Err(e) => {
-                warn!(error = %e, "every pack kept: the manifests could not be listed again");
-                stats.relist_gave_up += 1;
-                return false;
-            }
-        };
-        let todo: Vec<(String, ObjectPath)> = listed
-            .into_iter()
-            .filter(|(name, meta)| {
-                let same = matches!((reads.get(name), &meta.e_tag), (Some(Some(read)), Some(listed)) if read == listed);
-                glidefs_kernels::gc_hop::needs_reread(reads.contains_key(name), same)
-            })
-            .map(|(name, meta)| (name, meta.location))
-            .collect();
-        match glidefs_kernels::gc_hop::relist_next(todo.is_empty(), round) {
-            glidefs_kernels::gc_hop::RelistStep::Done => return true,
-            glidefs_kernels::gc_hop::RelistStep::GiveUp => {
-                stats.relist_gave_up += 1;
-                warn!(round, "every pack kept: manifests kept landing faster than they were read");
-                return false;
-            }
-            glidefs_kernels::gc_hop::RelistStep::Reread => {}
-        }
-        stats.manifests_reread += todo.len();
-        let mut results = futures::stream::iter(todo.into_iter().map(|(name, location)| {
-            let store = std::sync::Arc::clone(&store);
-            async move { read_manifest(&store, &location, &name).await.map(|r| (name, r)) }
-        }))
-        .buffer_unordered(16);
-        while let Some(result) = results.next().await {
-            match result {
-                Ok((name, Some((etag, pack_ids)))) => {
-                    for id in pack_ids {
-                        if let Some(listed) = packs.get_mut(&id) {
-                            listed.in_manifest = true;
-                        }
-                    }
-                    reads.insert(name, etag);
-                }
-                Ok((_, None)) => {}
-                Err(e) => {
-                    warn!("{}", e);
-                    stats.manifest_errors += 1;
-                    stats.relist_gave_up += 1;
-                    return false;
-                }
-            }
-        }
-        round += 1;
     }
 }
 
@@ -2129,13 +2090,12 @@ struct ListedPack {
     in_snapshot: bool,
 }
 
-/// Scan every live manifest 16-wide; mark the listed packs each names; record the version of each read in `reads`. `false`: a manifest could
-/// not be read (a manifest that vanished between the listing and its read is deleted, not unreadable).
+/// Scan every live manifest 16-wide (the bases and the self-tags); mark the listed packs each names. `false`: a manifest could not be read (a manifest
+/// that vanished between the listing and its read is deleted, not unreadable).
 async fn scan_manifests(
     content_store: &ContentStore,
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
-    reads: &mut ManifestReads,
 ) -> bool {
     let manifests_prefix_str = format!("{}/manifests/", content_store.base_path());
     let manifests_prefix = ObjectPath::from(manifests_prefix_str.clone());
@@ -2154,19 +2114,18 @@ async fn scan_manifests(
                     // skip legacy sidecars (.boot-set, .hot-set) + non-manifest entries
                     _ => return Ok::<_, anyhow::Error>(None),
                 };
-                Ok(read_manifest(&store, &meta.location, &name).await?.map(|read| (name, read)))
+                read_manifest(&store, &meta.location, &name).await
             }
         })
         .buffer_unordered(16);
     while let Some(result) = results.next().await {
         match result {
-            Ok(Some((name, (etag, pack_ids)))) => {
+            Ok(Some(pack_ids)) => {
                 for id in pack_ids {
                     if let Some(listed) = packs.get_mut(&id) {
                         listed.in_manifest = true;
                     }
                 }
-                reads.insert(name, etag);
                 stats.manifests_scanned += 1;
             }
             Ok(None) => {}
@@ -2177,7 +2136,7 @@ async fn scan_manifests(
             }
         }
     }
-    scan_heads(content_store, packs, stats).await
+    true
 }
 
 /// The base a bless scratch cache's holder name is for (`bless-oci-{base}`, `bless-erofs-{base}`).
@@ -2544,16 +2503,16 @@ impl GcTestReport {
     pub fn claims_expired(&self) -> usize {
         self.stats.claims_expired
     }
-    pub fn copy_epoch_moved(&self) -> usize {
-        self.stats.copy_epoch_moved
+    pub fn chunks_record_not_begun(&self) -> usize {
+        self.stats.chunks_record_not_begun
     }
 
-    pub fn manifests_reread(&self) -> usize {
-        self.stats.manifests_reread
+    pub fn chunks_record_lost(&self) -> usize {
+        self.stats.chunks_record_lost
     }
 
-    pub fn relist_gave_up(&self) -> usize {
-        self.stats.relist_gave_up
+    pub fn chunks_record_undeleted(&self) -> usize {
+        self.stats.chunks_record_undeleted
     }
     pub fn leases_unreaped(&self) -> usize {
         self.stats.leases_unreaped
@@ -2620,7 +2579,7 @@ impl GcTestReport {
 }
 
 #[cfg(test)]
-mod hop_tests;
+mod scan_tests;
 #[cfg(test)]
 mod pass_tests;
 
@@ -4335,9 +4294,8 @@ mod tests {
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        // The pass reads the copy epoch before scan 2 and again after its last read (Theorem H): the circuit opens right after the second read,
-        // before any delete is sent.
-        *faulty.open_circuit_after_get.lock().unwrap() = Some(("copy.epoch".into(), 2, Arc::clone(&cb)));
+        // The pass reads its own record after the second scan, before any delete (`PassRecord::stands`): the circuit opens right after that read.
+        *faulty.open_circuit_after_get.lock().unwrap() = Some(("gc.pass".into(), 1, Arc::clone(&cb)));
         let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
         #[derive(Clone)]
         struct Sink(Arc<Mutex<Vec<u8>>>);

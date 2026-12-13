@@ -1,4 +1,4 @@
-//! `gc_pass::Gc` (K9) against the three repros of `gc_hop_chain.rs`, on the v5.1 layout. Those tests pass while today's collector loses the pack
+//! `gc_pass::Gc` (K9) against the three repros of `gc_scan_chain.rs`, on the v5.1 layout. Those tests pass while today's collector loses the pack
 //! (`bug_repro_*`); here the same scenarios run the new pass, and P1 (no pack a committed root names is missing) must hold in every schedule:
 //! the hop chain (V4-REVIEW s2), two evacuations through snapshots (instd's path), a cut in flight (CE-C).
 #![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]

@@ -323,31 +323,12 @@ mut_claims_past_expiry = []
 mut_g2_today = []
 # A pass scans the manifests before the snapshots.
 mut_g3_manifests_first = []
-# gc_scan: the `chunks/` collector scans snapshots, manifests, then heads (the order the copy epoch fenced): Verus red on `gc_scan::thm_no_named_pack_is_collected`; kernels `gc_scan::a_cut_between_the_snapshot_and_the_head_reads_is_found`.
+# gc_scan: the `chunks/` collector scans the heads last (the old order, which the copy epoch used to fence): Verus red on `gc_scan::thm_no_named_pack_is_collected`; kernels `gc_scan::a_cut_between_the_snapshot_and_the_head_reads_is_found`.
 mut_scan_heads_last = []
-# gc_hop: a pass trusts its second scan whatever copy landed during it (today): Verus red in `gc_hop::thm_h_no_live_pack_is_deleted`; glidefs `gfs_gc_hop_chain` and kernels `gc_hop::epoch`.
-mut_hop_today = []
-# gc_hop: a pass reads the copy epoch after its first LIST (Verus red).
-mut_hop_epoch_late = []
-# gc_hop: a copy bumps the epoch before its root lands (Verus red).
-mut_hop_bump_before_land = []
-# gc_hop: a cut lands its snapshot before the head commits the packs the snapshot names (glidefs test `a_snapshot_that_lands_names_only_packs_the_stored_head_names`).
+# O5: a cut lands its snapshot before the head commits the packs the snapshot names (glidefs test `a_snapshot_that_lands_names_only_packs_the_stored_head_names`).
 mut_hop_snapshot_before_head = []
-# gc_hop: a cut does not hold its source head's flush lock until it bumps (Verus red).
+# O5: a cut does not hold its source head's flush lock while its snapshot lands (glidefs test `a_cut_lands_its_snapshot_under_the_flush_lock`; the v5.1 model's `CutOrder::Unlocked`).
 mut_hop_cut_unlocked = []
-# gc_hop: a copy may write the token 0, which a pool no copy touched reads (kernels `gc_hop::a_copy_never_writes_the_untouched_token`).
-mut_hop_zero_token = []
-# gc-hop: a pass trusts its scan though the manifests re-LIST shows a manifest it has not read (a fork that landed during the scan).
-mut_hop_no_relist = []
-# gc_hop: a cut whose bump failed owes the epoch nothing once its take-back was tried (a delete that is not confirmed leaves the root).
-mut_hop_cut_failure_forgotten = []
-# gc_hop: a store opened on an existing head trusts it to have bumped for every root it landed.
-mut_hop_open_trusted = []
-mut_hop_refused_listed = []
-# gc_hop: a head publishes whatever bump it owes.
-mut_hop_unfenced_published = []
-# gc-hop: the re-LIST compares keys only: a manifest overwritten after it was read is not read again.
-mut_hop_relist_keys_only = []
 # An unreadable root names nothing: the pass decides on an incomplete scan.
 mut_g4_skip_unreadable = []
 
@@ -789,7 +770,6 @@ mut_cut_plan_accepts_a_non_cut_commit = []
 mut_cut_plan_slot_is_wal = []
 mut_cut_plan_expired_cut_writes = []
 mut_cut_plan_retries_forever = []
-mut_cut_plan_unfenced_is_persisted = []
 mut_cut_plan_refuses_a_cut_commit = []
 mut_cut_plan_expires_early = []
 mut_cut_plan_gives_up_at_once = []
@@ -867,7 +847,6 @@ vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
 glidefs-kernels = { path = ".", features = ["gc_one_pass"] }
-# The liveness model (tests/gc_hop_live.rs) drives the production kernels under every interleaving of the pass and the forks.
 stateright = "0.31"
 trybuild = "1"
 

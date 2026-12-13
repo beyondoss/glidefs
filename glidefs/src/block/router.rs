@@ -2718,7 +2718,8 @@ impl ExportRouter {
                 let mut recheck_ms = 0u64;
                 let handle = Arc::new(handle);
                 let (child, _) = handle.current().await;
-                // The collector scans the snapshots, then the heads: a child head in the store before its source goes is seen by the head scan.
+                // The child head is in the store before the recheck: a source that is gone or tombed refuses the fork (`head_fork_source`), so no child lives that
+                // the pass's order (heads, snapshots, manifests) could miss.
                 // The fork goes live only if its source is still found at the version it read; else the child is deleted and the fork fails
                 // (`copy_verdict::copy_verdict`, `create_kernel`). A head that was already Live passed its recheck when it went live.
                 if child.life != crate::head::HeadLife::Live {
@@ -2843,8 +2844,6 @@ impl ExportRouter {
                     // The writer holds the head at the token its cache holds (V_own and V_a, s2.3). A token below the stored one is fenced: the
                     // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
                     cache.attach_head(&heads, stored.clone()).await.map_err(|e| RouterError::ContentStore(e.into()))?;
-                    // The process that held this head may have died between landing a cut and moving the copy epoch (`gc_hop::unfenced_on_open`).
-                    content_store.opened_on_head(true);
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -2874,7 +2873,6 @@ impl ExportRouter {
                     // attempt's token and nonce when this is an attach (the attach fence then stamps nothing); create-only, so a head another
                     // writer made in the meantime is attached, never replaced.
                     info!("No existing head for '{}', creating it", name);
-                    content_store.opened_on_head(false);
                     let mut vm = VolumeManifest::new(device_size, block_size as u32);
                     if let Some((_, _, w)) = stamp {
                         vm.writer = w;
@@ -8587,55 +8585,17 @@ mod tests {
         router.save_export(&resized).await.unwrap();
     }
 
-    /// Only the copies a collector's re-LIST of the manifests cannot find move the pool's copy epoch (`gc_hop`, Theorem H): a cut (it lands
-    /// a snapshot) and a tag of the live manifest (it overwrites a name under the head's flush lock). A fork, a snapshot's tag and a promote
-    /// land a manifest and write nothing else: the create path pays no extra request.
-    #[tokio::test]
-    async fn test_only_a_cut_and_a_live_tag_move_the_copy_epoch() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
-        let handler = router.get_handler("src").await.unwrap();
-        handler.write(0, &vec![0xAB; 128 * 1024], false).await.unwrap();
-        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
-        let mut last = cs.copy_epoch().await.unwrap();
-        assert_eq!(last, 0, "no copy has landed in the pool");
-
-        let snap = router.snapshot_export("src", None).await.unwrap();
-        let now = cs.copy_epoch().await.unwrap();
-        assert_ne!(now, last, "a cut left the copy epoch where it was");
-        last = now;
-        router.tag_export("src", "release-1").await.unwrap();
-        let now = cs.copy_epoch().await.unwrap();
-        assert_ne!(now, last, "a tag of the live manifest left the copy epoch where it was");
-        last = now;
-
-        router.snapshot_export("src", Some("release-2")).await.unwrap();
-        let after_tagged_cut = cs.copy_epoch().await.unwrap();
-        assert_ne!(after_tagged_cut, last, "the cut of a tagged snapshot moves it");
-        // The tag of that snapshot, a promote and a fork move nothing.
-        let before = after_tagged_cut;
-        router.promote_snapshot_to_base("src", snap.sequence, "base-1", None).await.unwrap();
-        let mut fork = test_export_config("child");
-        fork.s3_prefix = Some("src".to_string());
-        router.create_export(fork, false, Some("bases/base-1"), None).await.unwrap();
-        assert_eq!(cs.copy_epoch().await.unwrap(), before, "a promote or a fork moved the copy epoch");
-    }
-
     /// An in-memory store that logs every PUT and DELETE in order, tells whether the export's flush lock was held at each PUT (`probe`), fails
-    /// the next PUTs of `copy.epoch`, and can delete a key as another key is PUT.
+    /// and can delete a key as another key is PUT.
     #[derive(Default)]
     struct CopyStore {
         inner: object_store::memory::InMemory,
         log: parking_lot::Mutex<Vec<String>>,
         probe: parking_lot::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
         held: parking_lot::Mutex<Vec<(String, bool)>>,
-        fail_epoch: AtomicU32,
         /// Capture (head bytes, snapshot bytes) as a snapshot PUT lands.
         capture_at_snapshot: std::sync::atomic::AtomicBool,
         at_snapshot: parking_lot::Mutex<Option<(Vec<u8>, Vec<u8>)>>,
-    /// Fail the next DELETEs (a take-back that the store does not confirm).
-    fail_delete: AtomicU32,
         /// When a key ending in `.0` is PUT, delete the key `.1`.
         vanish_on_put: parking_lot::Mutex<Option<(String, String)>>,
     }
@@ -8673,9 +8633,6 @@ mod tests {
     impl ObjectStore for CopyStore {
         async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
             let key = location.as_ref().to_string();
-            if key.ends_with("/copy.epoch") && self.fail_epoch.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-                return Err(object_store::Error::Generic { store: "CopyStore", source: Box::new(std::io::Error::other("503: the epoch PUT failed")) });
-            }
             let probe = self.probe.lock().clone();
             if let Some(probe) = probe {
                 self.held.lock().push((key.clone(), probe()));
@@ -8706,9 +8663,6 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            if self.fail_delete.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-                return Err(object_store::Error::Generic { store: "CopyStore", source: Box::new(std::io::Error::other("503: the DELETE failed")) });
-            }
             self.log.lock().push(format!("DELETE {}", location.as_ref()));
             self.inner.delete(location).await
         }
@@ -8740,18 +8694,18 @@ mod tests {
         (router, store)
     }
 
-    /// A cut's snapshot lands, THEN the epoch moves, both under the head's flush lock (`gc_hop`: `mut_hop_bump_before_land` bumps first; a
-    /// bump before the root lands is no fence: a pass that reads the epoch between the bump and the landing trusts a scan that missed the root).
+    /// O5: a cut's snapshot lands under the head's flush lock, so no head flush interleaves between the cut's read of the head and its landing
+    /// (`gc_scan`: the pass reads the heads, then the snapshots; a head that dropped a pack after a snapshot named it would lose the pack to it).
+    /// Red under `mut_hop_cut_unlocked`.
     #[tokio::test]
-    async fn a_cut_lands_its_snapshot_then_moves_the_epoch_under_the_flush_lock() {
+    async fn a_cut_lands_its_snapshot_under_the_flush_lock() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         let snap = router.snapshot_export("src", None).await.unwrap();
-        let landed = store.position(&format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence)).expect("the cut put its snapshot");
-        let moved = store.position("/copy.epoch").expect("the cut moved the epoch");
-        assert!(landed < moved, "the epoch moved before the snapshot landed: {:?}", store.puts());
-        assert_eq!(store.held_at(&format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence)), Some(true), "the snapshot landed without the flush lock");
-        assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
+        let landed = format!("/src/{:032x}/{:020}", router.export_inc("src").unwrap(), snap.sequence);
+        assert!(store.position(&landed).is_some(), "the cut put its snapshot: {:?}", store.puts());
+        assert_eq!(store.held_at(&landed), Some(true), "the snapshot landed without the flush lock");
+        assert!(store.position("/copy.epoch").is_none(), "a cut wrote a copy epoch: {:?}", store.puts());
     }
 
     /// A tag is a pointer, not a manifest copy (DESIGN-v5.2-delta CT 3.5/4.8): `tag_export` of another name is a cut plus an image-index entry
@@ -8822,154 +8776,16 @@ mod tests {
         assert!(router.load_snapshot_entry(&kept.snapshot_id).await.unwrap().is_none(), "the retry cleared the entry the crashed delete left");
     }
 
-    /// A cut whose epoch cannot move is not acknowledged and leaves nothing behind: the snapshot is taken back before the lock is released
-    /// (an unbumped root a collector never covered must not outlive the lock), the cut is not reported persisted, and no index entry names it.
-    #[tokio::test]
-    async fn a_cut_whose_epoch_cannot_move_is_taken_back_and_not_acknowledged() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        store.fail_epoch.store(10, Ordering::SeqCst);
-        let snap = router.snapshot_export("src", None).await;
-        let persisted = snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false);
-        assert!(!persisted, "a cut with no fence was acknowledged: {snap:?}");
-        let keys = store.keys().await;
-        assert!(!keys.iter().any(|k| k.contains("/s/")), "the unfenced snapshot is still in the store: {keys:?}");
-        assert!(!keys.iter().any(|k| k.contains("/snapshot-index/") || k.contains("/ix/")), "an index entry names it: {keys:?}");
-        // The fence works again: the next cut is acknowledged.
-        store.fail_epoch.store(0, Ordering::SeqCst);
-        let again = router.snapshot_export("src", None).await.unwrap();
-        assert!(again.snapshot_persisted);
-    }
-
-    /// A cut whose epoch cannot move AND whose take-back delete fails leaves its snapshot in the store. The head then publishes nothing (it
-    /// could drop a pack the unfenced snapshot names while a pass that listed the snapshots before it landed trusts its scan) until the epoch
-    /// moves; the publish after that moves it first (`gc_hop::publish_fence`; red under `mut_hop_cut_failure_forgotten`, `mut_hop_unfenced_published`).
-    #[tokio::test]
-    async fn a_head_with_an_unfenced_snapshot_publishes_nothing_until_the_epoch_moves() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        store.fail_epoch.store(1000, Ordering::SeqCst);
-        store.fail_delete.store(1000, Ordering::SeqCst);
-        let snap = router.snapshot_export("src", None).await;
-        assert!(!snap.as_ref().map(|s| s.snapshot_persisted).unwrap_or(false), "an unfenced cut was acknowledged");
-        assert!(store.keys().await.iter().any(|k| k.contains("/s/")), "the take-back should have failed and left the snapshot");
-        // The head drops nothing while it cannot fence: its next publish fails and writes no manifest.
-        let handler = router.get_handler("src").await.unwrap();
-        handler.write(0, &[0xBB; 4096], false).await.unwrap();
-        store.log.lock().clear();
-        assert!(router.drain_export("src").await.is_err(), "a head with an unfenced snapshot published a manifest");
-        assert!(!store.puts().iter().any(|p| p.ends_with(&format!("/{}", crate::head::key_of("src")))), "a head was written: {:?}", store.puts());
-        // The store recovers: the next publish moves the epoch first, then publishes.
-        store.fail_epoch.store(0, Ordering::SeqCst);
-        store.fail_delete.store(0, Ordering::SeqCst);
-        store.log.lock().clear();
-        router.drain_export("src").await.unwrap();
-        let moved = store.position("/copy.epoch").expect("the publish moved the epoch");
-        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
-        assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
-    }
-
-    /// A cut that is refused (its epoch cannot move) and whose take-back delete fails too leaves its manifest in the store, but the store
-    /// serves it to nothing: it is not listed, a fork's read and recheck find nothing, and the cut fails loudly (an error, and
-    /// `glidefs_take_back_failed_total`), never only a log line. Once the delete lands it is gone (`gc_hop::snapshot_visible`; red under
-    /// `mut_hop_refused_listed`).
-    #[tokio::test]
-    async fn a_refused_cuts_snapshot_is_invisible_to_list_and_fork_and_the_cut_fails_loudly() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        let failed_before = crate::block::content_store::take_backs_failed();
-        store.fail_epoch.store(1000, Ordering::SeqCst);
-        store.fail_delete.store(1000, Ordering::SeqCst);
-        let snap = router.snapshot_export("src", None).await;
-        assert!(snap.is_err(), "a refused cut whose take-back is owed did not fail: {snap:?}");
-        assert!(crate::block::content_store::take_backs_failed() > failed_before, "the owed take-back is not counted");
-        let key = store.keys().await.into_iter().find(|k| k.contains("/s/")).expect("the take-back should have failed and left the manifest");
-        let seq: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
-        let cs = router.exports.get("src").unwrap().content_store.clone();
-        assert!(cs.list_snapshots("src", router.export_inc("src").unwrap()).await.unwrap().is_empty(), "a refused snapshot is listed");
-        assert!(cs.get_snapshot_object("src", router.export_inc("src").unwrap(), seq).await.unwrap().is_none(), "a fork reads a refused snapshot");
-        assert!(
-            cs.head_fork_source(crate::block::content_store::ForkSource::Snapshot("src", router.export_inc("src").unwrap(), seq)).await.unwrap().is_none(),
-            "a fork's recheck finds a refused snapshot"
-        );
-        // The store recovers: the owed delete lands and the manifest is gone, not merely hidden.
-        store.fail_epoch.store(0, Ordering::SeqCst);
-        store.fail_delete.store(0, Ordering::SeqCst);
-        cs.settle_takebacks().await;
-        assert!(!store.keys().await.iter().any(|k| k.contains("/s/")), "the owed take-back did not land");
-    }
-
-    /// The process died between a cut's landing and its bump: a new process opening the same head owes the epoch a bump before its first
-    /// publish (`gc_hop::unfenced_on_open`; red under `mut_hop_open_trusted`).
-    #[tokio::test]
-    async fn a_head_reopened_after_a_crash_between_put_and_note_copy_moves_the_epoch_before_it_publishes() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        // The crash: the snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
-        let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
-        cs.put_snapshot("src", router.export_inc("src").unwrap(), 99, bytes).await.unwrap();
-        assert!(store.position("/copy.epoch").is_none(), "the crash was after the landing, before the bump");
-        // A new process opens the head.
-        let temp2 = TempDir::new().unwrap();
-        let restarted = create_test_router_on(&temp2, store.clone()).await;
-        restarted.create_export(test_export_config("src"), false, None, None).await.unwrap();
-        assert!(restarted.exports.get("src").unwrap().content_store.is_unfenced(), "a reopened head trusted its predecessor to have bumped");
-        restarted.get_handler("src").await.unwrap().write(0, &[0xCC; 4096], false).await.unwrap();
-        store.log.lock().clear();
-        restarted.drain_export("src").await.unwrap();
-        let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
-        let published = store.position(&format!("/{}", crate::head::key_of("src"))).expect("the head was published");
-        assert!(moved < published, "the epoch moved after the manifest: {:?}", store.puts());
-    }
-
-    /// The same crash, reopened through the fork retry (`create_export` of a fork whose head already stands, `ContentStore::attach_head`): the
-    /// reopened head owes the epoch a bump before its first publish, whichever path attached it.
-    #[tokio::test]
-    async fn a_fork_retry_reopening_a_head_after_a_crash_moves_the_epoch_before_it_publishes() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        let snap = router.snapshot_export("src", None).await.unwrap();
-        router.promote_snapshot_to_base("src", snap.sequence, "base-1", None).await.unwrap();
-        let fork = || {
-            let mut f = test_export_config("child");
-            f.s3_prefix = Some("src".to_string());
-            f
-        };
-        router.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
-        // The crash: a snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
-        let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
-        cs.put_snapshot("src", router.export_inc("src").unwrap(), 99, bytes).await.unwrap();
-        // A new process retries the fork: its head stands, so it is attached, not created.
-        let temp2 = TempDir::new().unwrap();
-        let restarted = create_test_router_on(&temp2, store.clone()).await;
-        restarted.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
-        assert!(restarted.exports.get("child").unwrap().content_store.is_unfenced(), "a head attached by the fork retry trusted its predecessor to have bumped");
-        restarted.get_handler("child").await.unwrap().write(0, &[0xCC; 4096], false).await.unwrap();
-        store.log.lock().clear();
-        restarted.drain_export("child").await.unwrap();
-        let moved = store.position("/copy.epoch").expect("the first publish moved the epoch");
-        let published = store.position(&format!("/{}", crate::head::key_of("child"))).expect("the head was published");
-        assert!(moved < published, "the epoch moved after the head: {:?}", store.puts());
-    }
-
-    /// Pins why the owed bump may live in memory (gc_hop `lemma_a_root_the_epoch_never_covered_is_owed`). The process dies after a cut's
-    /// snapshot PUT, before its epoch bump: the store captures, as the snapshot lands, the head it stores at that instant, and the bump and
-    /// the take-back then fail (the stored state a crash leaves). Every pack the landed snapshot names must be named by that stored head, so
-    /// nothing but a head publish (gated on the owed bump, `fence_before_publish`) can drop one. Red under `mut_hop_snapshot_before_head`
-    /// (the cut lands its snapshot before the head commits).
+    /// A cut's snapshot names only packs the stored head names at the instant the snapshot lands: the head commits first, so no head
+    /// publish can drop a pack a landed snapshot names before the pass (heads, then snapshots) has read the snapshot. The store captures the
+    /// head it stores as the snapshot lands. Red under `mut_hop_snapshot_before_head` (the cut lands its snapshot before the head commits).
     #[tokio::test]
     async fn a_snapshot_that_lands_names_only_packs_the_stored_head_names() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         router.get_handler("src").await.unwrap().write(4096, &[0xBB; 4096], false).await.unwrap();
         store.capture_at_snapshot.store(true, Ordering::SeqCst);
-        store.fail_epoch.store(10, Ordering::SeqCst);
-        store.fail_delete.store(10, Ordering::SeqCst);
-        // The cut dies at the bump: its snapshot stands, the epoch never moved.
-        let _ = router.snapshot_export("src", None).await;
-        assert!(store.position("/copy.epoch").is_none(), "the epoch moved: this is not the crash window");
+        router.snapshot_export("src", None).await.unwrap();
         let (head_bytes, snap_bytes) = store.at_snapshot.lock().clone().expect("the snapshot PUT was seen");
         let (_, body) = crate::head::decode("head", &bytes::Bytes::from(head_bytes)).expect("the stored head decodes");
         let stored = crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest).unwrap();
@@ -8980,17 +8796,6 @@ mod tests {
         for p in cut {
             assert!(named.contains(&format!("{p:?}")), "the landed snapshot names {p:?}, which the stored head did not name");
         }
-    }
-
-    /// A tag is a cut: one whose epoch cannot move is not acknowledged, and no pointer is written, so no tag names it.
-    #[tokio::test]
-    async fn a_tag_whose_cut_cannot_move_the_epoch_writes_no_pointer() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        store.fail_epoch.store(10, Ordering::SeqCst);
-        assert!(router.tag_export("src", "rel").await.is_err());
-        assert!(router.load_image_entry("rel").await.unwrap().is_none(), "the unfenced cut's tag is still in the index");
-        assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel")), "no tag is a manifest");
     }
 
     /// The cut's recheck (`copy_verdict::cut_recheck`, T2.2 (5)): the head is read fresh after the snapshot lands, and a head that is gone refuses the cut. The

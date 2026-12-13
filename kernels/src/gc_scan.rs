@@ -35,6 +35,7 @@
 //! Mutants: `mut_scan_heads_last` (the old order: snapshots, manifests, heads) is red in Verus on [`thm_no_named_pack_is_collected`], and
 //! `kernels/tests/gc_scan.rs` replays the race it allows against [`scan_after`].
 
+use crate::gc_pass::PutEnd;
 use vstd::prelude::*;
 
 verus! {
@@ -330,6 +331,60 @@ pub proof fn thm_no_named_pack_is_collected(evs: Seq<Ev>)
 {
     lemma_init_in_inv();
     lemma_run_preserves_inv(init(), evs);
+}
+
+/// What the read-back of the pass's own record showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBack {
+    Found,
+    Gone,
+    Unreadable,
+}
+
+/// The pass record (O1: the same `P/gc.pass/{collector}/{boot}/{pass}` record `gc_pass` writes, whose open set defers a snapshot's removal, s9.4). The
+/// scans begin only when it is in the store: the create-only PUT applied, or its answer was lost and the read-back found it. Anything else
+/// (it exists already, the store refused it, the read-back found nothing or failed) begins nothing and deletes nothing: `gc_pass::on_put_rec`.
+pub open spec fn record_begins_spec(end: PutEnd, back: ReadBack) -> bool {
+    end == PutEnd::Applied || (end == PutEnd::Ambiguous && back == ReadBack::Found)
+}
+
+pub fn record_begins(end: PutEnd, back: ReadBack) -> (r: bool)
+    ensures
+        r == record_begins_spec(end, back),
+{
+    match end {
+        PutEnd::Applied => true,
+        PutEnd::Ambiguous => match back {
+            ReadBack::Found => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The recheck before any delete (`gc_pass`'s F5): a delete follows a read of the own record that found it. A record that is gone (reaped by
+/// another process of this collector's id) or cannot be read keeps every pack.
+pub open spec fn record_stands_spec(back: ReadBack) -> bool {
+    back == ReadBack::Found
+}
+
+pub fn record_stands(back: ReadBack) -> (r: bool)
+    ensures
+        r == record_stands_spec(back),
+{
+    match back {
+        ReadBack::Found => true,
+        _ => false,
+    }
+}
+
+/// Liveness partner of both refusals: a record whose PUT applied begins the pass, and one the recheck found lets it delete.
+pub proof fn lemma_a_standing_record_lets_the_pass_run()
+    ensures
+        record_begins_spec(PutEnd::Applied, ReadBack::Gone),
+        record_begins_spec(PutEnd::Ambiguous, ReadBack::Found),
+        record_stands_spec(ReadBack::Found),
+{
 }
 
 } // verus!

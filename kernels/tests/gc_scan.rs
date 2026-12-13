@@ -116,3 +116,19 @@ fn a_pack_nothing_names_is_found_by_no_root() {
     let s = steps();
     assert!(explore(World::default(), Pass::default(), &s, 0), "nothing names the pack: no schedule has anything to miss");
 }
+
+/// The pass record's rules (`gc_pass::on_put_rec` / `on_amb_rec` / the phase-4 recheck): begin on an applied PUT, or an ambiguous one the read-back found.
+#[test]
+fn the_record_begins_and_stands_only_as_gc_pass_does() {
+    use glidefs_kernels::gc_pass::PutEnd;
+    use glidefs_kernels::gc_scan::{record_begins, record_stands, ReadBack};
+    let backs = [ReadBack::Found, ReadBack::Gone, ReadBack::Unreadable];
+    for b in backs {
+        assert!(record_begins(PutEnd::Applied, b));
+        for e in [PutEnd::Exists, PutEnd::Refused, PutEnd::Err] {
+            assert!(!record_begins(e, b), "{e:?} began a pass");
+        }
+        assert_eq!(record_begins(PutEnd::Ambiguous, b), b == ReadBack::Found);
+        assert_eq!(record_stands(b), b == ReadBack::Found);
+    }
+}
