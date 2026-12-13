@@ -5729,6 +5729,16 @@ impl ExportRouter {
         self.lifecycle.read().await
     }
 
+    /// Test hook (T8.3): wait for `name`'s boot-prefetch / backfill task to finish, so its requests are all in the store's log before a request
+    /// budget is read (the task is otherwise unawaited and lands in whichever op's window it happens to run in).
+    #[cfg(test)]
+    pub(crate) async fn settle_boot_prefetch(&self, name: &str) {
+        let handle = self.exports.get_mut(name).and_then(|mut e| e.prefetch_handle.take());
+        if let Some(h) = handle {
+            h.await.expect("boot prefetch joined").expect("boot prefetch did not panic");
+        }
+    }
+
     /// Drop an export from this process without writing anything: no drain,
     /// no metadata save, no S3 call. For a handoff successor that warmed an
     /// export the predecessor has since removed; the predecessor already
@@ -8415,10 +8425,10 @@ mod tests {
         for t in ["rel", "src", "rel2"] {
             assert!(router.load_image_entry(t).await.unwrap().is_none(), "a tag wrote an index entry: {t}");
         }
-        router.save_image_entry(&ImageEntry { name: "old".into(), pool: "src".into(), manifest: "old".into() }).await.unwrap();
+        router.save_image_entry(&ImageEntry::new("old", "src", "old")).await.unwrap();
         let err = router.resolve_source(&FromRef::Image("old".into())).await.unwrap_err();
         assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
-        router.save_image_entry(&ImageEntry { name: "b".into(), pool: "src".into(), manifest: "bases/b".into() }).await.unwrap();
+        router.save_image_entry(&ImageEntry::new("b", "src", "bases/b")).await.unwrap();
         assert!(router.resolve_source(&FromRef::Image("b".into())).await.is_ok(), "a base is a source");
     }
 
@@ -8822,7 +8832,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         let before = router.load_image_entry("img").await.unwrap().unwrap();
         assert_eq!(before.manifest, "img", "the tag's entry names the tag");
 
@@ -8869,7 +8879,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         assert!(matches!(router.promote_snapshot_to_base("composed", snap.sequence, "img", Some("r")).await, Err(RouterError::BaseConflict(_))));
         assert_eq!(router.unindexed_bases(), 1);
         assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays, counted");
@@ -8885,7 +8895,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img", None).await.is_err());
         assert_eq!(router.unindexed_bases(), 0, "the rollback removed the base");
         assert!(!router.head_manifest("composed", "bases/img").await.unwrap(), "the refused promote's base was deleted");
