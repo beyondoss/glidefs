@@ -5561,7 +5561,7 @@ mod tests {
     /// P6a-2 (the head is the definition) moved three rows against the layout-v51 base: create from a base lost the name's `export.json` GET (404) and its
     /// create-only PUT (3,0,2,0,0,0 -> 2,0,1,0,0,0); the churn's re-attach is `intent=attach` with the record `{pool, inc}`, which reads the head and writes
     /// nothing, where a create-from-the-tag read the image entry and the head and wrote the head (4,1,1 -> 2,0,0); and the held purge lost the `export.json`
-    /// DELETE (D4 -> D3). Each is the measured count on the in-memory store (exact).
+    /// DELETE (the layout-v51 purge's D3 -> D2, after #330's purge_plan: head and image-entry deletes remain). Each is the measured count on the in-memory store (exact).
     ///
     /// T4.1 (export.json deleted) moved three numbers, one per row of S3-BUDGET: create from a base lost the name's `export.json` GET (404) and its
     /// create-only PUT (4,1,3,0,0 -> 3,1,2,0,0: the head twice, no definition), and the held purge lost the `export.json` DELETE (D5 -> D4). The churn's re-attach is now what instd sends, `intent=attach` with the record `{pool, inc}`
@@ -5582,7 +5582,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 2, 2, 3, 0)),
+        ("purge, held on this node", (2, 1, 2, 2, 2, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
@@ -5593,7 +5593,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 2, 2, 3, 0)),
+        ("purge, held on this node", (2, 1, 2, 2, 2, 0)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
