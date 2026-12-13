@@ -117,6 +117,7 @@ mut_dv3_today	claimed	kernels	GATES-1
 mut_dv4_today	claimed	kernels	GATES-1
 mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
+mut_cut_names_by_wal_counter	y	glidefs:a_relocated_volume_cuts_above_every_earlier_slot	head_kernel
 mut_empty_cut_skips_commit	y	kernels	head_kernel
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
 mut_existing_base_indexed_unchecked	y	kernels	-
@@ -347,7 +348,6 @@ mut_scratch_marker_reclaimable	y	glidefs:test_a_bless_scratchs_marker_blocks_the
 mut_scratch_markers_kept_after_drop	y	glidefs:test_a_scratchs_end_releases_the_markers_its_store_holds	-
 mut_scratch_token_shared	y	glidefs:test_two_blesses_of_a_name_write_different_scratch_markers	-
 mut_second_slot_lost_merges	y	kernels	head_kernel
-mut_seed_ignores_store	-	glidefs:test_a_relocated_export_cuts_above_every_earlier_cut	-
 mut_seize_admits_lower	y	kernels	head_kernel
 mut_seize_stamps_the_lower	y	kernels	-
 mut_serial_resolve	-	glidefs:s3_requests_of_a_fork_and_of_its_purge	-
