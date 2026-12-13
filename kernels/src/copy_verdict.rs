@@ -540,15 +540,36 @@ pub proof fn lemma_a_cut_refusal_is_exactly_its_cause(c: CutCommit, h: CutHead)
 
 } // verus!
 
-/// The fresh read of a fork's source after the child manifest is PUT, as the layout of today holds it. Today's layout has no tomb or head object for a
-/// snapshot's source, so the read carries the facts that layout cannot express (no tomb, a live head of the source's incarnation); the metastore wiring
-/// reads them fresh (design v5.1 s6.2). A source with no ETag on either side is `Unknown`: it never matches, the fork fails closed. `now` is the
-/// recheck's HEAD: `None` the object is gone, `Some(None)` it is there and the store gave no ETag. Production (`content_store::fork_source_verdict`)
-/// and the GC model (`models/src/gc.rs`) both build the read here.
-pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> SourceRead {
+/// What this call's read of the source volume's head found (`P/h/{h}/{vol}`): the head's incarnation and whether it is Purging, or no head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceHead {
+    Absent,
+    Present { inc: u128, purging: bool },
+}
+
+/// The fresh read of a snapshot fork's source after the child is PUT, built only from this call's store replies: `now` is the recheck's HEAD of S
+/// (`None` the object is gone, `Some(None)` it is there and the store gave no ETag), `head` is a GET of the source volume's head. A source with no
+/// ETag on either side is `Unknown`: it never matches, the fork fails closed. Snapshots are not yet keyed by incarnation (no `s_inc` on the object:
+/// DESIGN-v5.2 T3.2), so S's incarnation is the head's own: a Purging head refuses, an absent head is a wiped volume's snapshot (CE-9), and the
+/// cross-incarnation refusal and the tombs (`tomb`, `inc_tomb`) come with the inc-keyed keys, when a tomb family has a writer; until then no tomb
+/// is claimed read. Production (`content_store::fork_source_read`) and the GC model (`models/src/gc.rs`) both build the read here.
+/// Mutant `mut_fork_source_read_fabricated`: the head reply is ignored and a live head of S's incarnation is assumed (the removed constructor).
+pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>, head: SourceHead) -> SourceRead {
     let s = match now {
         None => SObs::Absent,
-        Some(head) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), head.as_deref().map(str::as_bytes)) },
+        Some(v) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), v.as_deref().map(str::as_bytes)) },
     };
-    SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } }
+    if cfg!(feature = "mut_fork_source_read_fabricated") {
+        return SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } };
+    }
+    match head {
+        SourceHead::Absent => SourceRead { s_inc: 0, s, tomb: false, head: Head::Absent { inc_tomb: false } },
+        SourceHead::Present { inc, purging } => SourceRead { s_inc: inc, s, tomb: false, head: Head::Present { inc, purging } },
+    }
+}
+
+/// The read of a source object no volume's head governs (a base manifest, a tag): it has no incarnation, tomb or head, so it is bound by its
+/// ETag alone (`fork_source_read` with no head, `Head::Absent`, is a wiped volume's snapshot: forkable).
+pub fn object_source_read(read_version: Option<&str>, now: &Option<Option<String>>) -> SourceRead {
+    fork_source_read(read_version, now, SourceHead::Absent)
 }
