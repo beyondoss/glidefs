@@ -206,6 +206,9 @@ mod tests {
         assert!(matches!(refused, Err(IndexError::Refused(_))), "{refused:?}");
         let held = crate::block::content_store::get_json_object::<ImageEntry>(store.as_ref(), &image_index_path("db", "ubuntu")).await.unwrap().unwrap();
         assert_eq!(held.get().pool, "poolA", "image:ubuntu was repointed");
+        // Liveness partner of the refusal: a bless under a new name is registered.
+        let other = ImageEntry { name: "debian".into(), pool: "poolB".into(), manifest: "bases/debian".into() };
+        index_image_entry(&store, "db", &other).await.expect("a free name is created");
     }
 
     #[test]
