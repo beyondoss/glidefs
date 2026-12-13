@@ -3583,14 +3583,6 @@ impl ExportRouter {
         {
             return Ok(true);
         }
-        // A tag is a pointer (P7d, T2.2): the image-index entry `index/images/{tag}.json` naming the snapshot, in this pool. It is the tag's only record.
-        if !manifest_name.contains('/') && !manifest_name.starts_with("bless-oci-") {
-            if let Some(entry) = self.load_image_entry(manifest_name).await? {
-                if entry.pool == s3_prefix {
-                    return Ok(true);
-                }
-            }
-        }
         cs.head_manifest(manifest_name)
             .await
             .map_err(RouterError::ContentStore)
