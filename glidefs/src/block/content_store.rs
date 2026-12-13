@@ -1678,6 +1678,20 @@ impl ContentStore {
         put_json_guarded(self.object_store.as_ref(), &path, json).await
     }
 
+    /// Whether the snapshot's index entry `D/ix/...` is in the store (a HEAD): a snapshot with an entry passed its cut's recheck.
+    pub async fn snapshot_indexed(&self, db_path: &str, id: &str) -> Result<bool, ContentStoreError> {
+        self.check_circuit()?;
+        let path = crate::block::registry::snapshot_index_path(db_path, id)
+            .ok_or(ContentStoreError::PurgeIncomplete("a snapshot index entry's id is not {volume}@{inc}@{sequence}"))?;
+        let result = self.object_store.head(&path).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether the snapshot's tomb is in the store (a HEAD): a tombed snapshot is gone to every reader.
     pub async fn snapshot_tombed(&self, name: &str, inc: u128, sequence: u64) -> Result<bool, ContentStoreError> {
         self.check_circuit()?;

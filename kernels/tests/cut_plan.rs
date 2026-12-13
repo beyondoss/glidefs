@@ -2,7 +2,7 @@
 //! `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`, `mut_cut_plan_retries_forever`,
 //! and the liveness partners `mut_cut_plan_refuses_a_cut_commit`, `mut_cut_plan_expires_early`,
 //! `mut_cut_plan_gives_up_at_once`.
-use glidefs_kernels::cut_plan::{start, step, Cut, Fail, Next, Obs, Req};
+use glidefs_kernels::cut_plan::{retry_plan, start, step, Cut, Fail, Next, Obs, Req, Retry2};
 use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict, Why};
 
 const INC: u128 = 7;
@@ -132,8 +132,50 @@ fn puts_until_done(req: Req) -> (u32, Next) {
 fn a_failing_snapshot_put_is_tried_exactly_its_bound_then_reported_not_persisted() {
     // `attempts::Site::CutSnapshotPut` = 3 (red: mut_cut_plan_retries_forever, and mut_cut_plan_gives_up_at_once as the partner).
     for req in [OWNED, PLAIN] {
-        assert_eq!(puts_until_done(req), (3, Next::Done { slot: 2, persisted: false }));
+        let (puts, n) = puts_until_done(req);
+        assert_eq!((puts, n), (3, Next::PutTomb { slot: 2 }), "the give-up asks for the slot's tomb, not for the end (red: mut_cut_plan_gives_up_untombed)");
     }
+}
+
+/// The late landing: the abandoned snapshot PUT may still land, so the cut ends only after the slot's tomb landed (a snapshot under a tomb is no root and
+/// is hidden). Red under `mut_cut_plan_gives_up_untombed` (the cut ends `Done` at the give-up, the PUT free to land unhidden).
+#[test]
+fn a_snapshot_put_given_up_on_is_tombed_before_the_cut_ends() {
+    for req in [OWNED, PLAIN] {
+        let (mut c, mut n) = committed(req, 1, 2, 2, true);
+        if req.owned {
+            (c, n) = step(c, Obs::Put, true);
+        }
+        for _ in 0..3 {
+            assert!(matches!(n, Next::PutSnapshot { slot: 2 }), "{n:?}");
+            (c, n) = step(c, Obs::Err, true);
+        }
+        assert_eq!(n, Next::PutTomb { slot: 2 });
+        // The tomb is tried its bound, as every take-back is; one that lands ends the cut not persisted.
+        let (c2, n2) = step(c, Obs::Err, true);
+        assert_eq!(n2, Next::PutTomb { slot: 2 });
+        assert_eq!(step(c2, Obs::Put, true).1, Next::Done { slot: 2, persisted: false });
+        // A tomb that cannot be written is owed loudly, never a clean end.
+        let (mut cc, mut nn) = (c, n);
+        for _ in 0..10 {
+            if !matches!(nn, Next::PutTomb { .. }) {
+                break;
+            }
+            (cc, nn) = step(cc, Obs::Err, true);
+        }
+        assert_eq!(nn, Next::Fail(Fail::TombOwed));
+    }
+}
+
+/// An owned cut past its bound whose snapshot PUT failed once may not write again, but that PUT may have landed: it is tombed, then the cut is expired.
+#[test]
+fn an_expired_cut_tombs_its_failed_snapshot_put() {
+    let (mut c, mut n) = committed(OWNED, 1, 2, 2, true);
+    (c, n) = step(c, Obs::Put, true);
+    assert_eq!(n, Next::PutSnapshot { slot: 2 });
+    let (c, n) = step(c, Obs::Err, false);
+    assert_eq!(n, Next::PutTomb { slot: 2 }, "a failed PUT of an expired cut is tombed, not left");
+    assert_eq!(step(c, Obs::Put, false).1, Next::Fail(Fail::Expired));
 }
 
 #[test]
@@ -233,4 +275,18 @@ fn a_tomb_that_cannot_be_written_is_owed_loudly_after_its_bound() {
     }
     assert_eq!(puts, 3);
     assert_eq!(n, Next::Fail(Fail::TombOwed));
+}
+
+/// An owned retry answers a snapshot with no index entry (its cut gave up and the PUT landed late, or its cut crashed before the entry) only after its
+/// recheck committed; a refused one is tombed and cut again; an indexed one is answered as it stands. Red under `mut_cut_plan_retry_answers_unchecked`,
+/// and `mut_cut_plan_retry_never_answers` as the liveness partner.
+#[test]
+fn an_unindexed_snapshot_is_answered_only_after_a_committing_recheck() {
+    let refused = [Why::CutHeadMoved, Why::CutHeadGone, Why::HeadPurging, Why::HeadOfAnotherInc];
+    for why in refused {
+        assert_eq!(retry_plan(false, Verdict::Refuse(why)), Retry2::TombAndCut, "{why:?}");
+        assert_eq!(retry_plan(true, Verdict::Refuse(why)), Retry2::Answer, "an indexed snapshot passed its recheck when its entry was written");
+    }
+    assert_eq!(retry_plan(false, Verdict::Commit), Retry2::Answer);
+    assert_eq!(retry_plan(true, Verdict::Commit), Retry2::Answer);
 }

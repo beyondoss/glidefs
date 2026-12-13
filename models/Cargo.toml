@@ -13,6 +13,7 @@ stateright = "0.31.0"
 [features]
 # A mutant of a kernel the models drive, turned on for a model's red run (scripts/gates/mutants.tsv `models:` legs).
 mut_bless_put_plain = ["glidefs-kernels/mut_bless_put_plain"]
+mut_cut_plan_retry_answers_unchecked = ["glidefs-kernels/mut_cut_plan_retry_answers_unchecked"]
 mut_tag_replaces_base_entry = ["glidefs-kernels/mut_tag_replaces_base_entry"]
 mut_promote_trailer_source_inc_zero = ["glidefs-kernels/mut_promote_trailer_source_inc_zero"]
 mut_head_fmt_unchecked = ["glidefs-kernels/mut_head_fmt_unchecked"]
