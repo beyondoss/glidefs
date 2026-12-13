@@ -294,7 +294,7 @@ impl Drop for PublishTicket {
 /// An object the store returned from a GET, or acknowledged on a PUT, and nothing else: its field is private to this module and only
 /// [`ContentStore::get_manifest_object`], [`ContentStore::get_snapshot_object`], [`ContentStore::put_snapshot`]'s [`PutAcked`] and
 /// [`get_json_object`] build one. A fork reads its index entry and its manifest only as `StoreObject`s ([`fork_entry`], [`fork_manifest`]),
-/// and the manifest cache holds only `StoreObject`s, so a fork on any node reads nothing a node holds alone (compile-fail:
+/// and the base cache holds only `StoreObject`s, so a fork on any node reads nothing a node holds alone (compile-fail:
 /// `glidefs/tests/ui/*.rs`, run by `tests/store_object.rs`).
 ///
 /// Code outside this module cannot build one (the field is private, E0451):
@@ -334,17 +334,14 @@ pub enum StoreHead {
     Etag(String),
 }
 
-impl StoreHead {
-    /// Whether a manifest cached at `cached` is the object the store holds now (`manifest_publish::cache_verdict`).
-    pub fn serves(&self, cached: Option<&str>) -> bool {
-        use glidefs_kernels::manifest_publish::{CacheVerdict, Head, cache_verdict};
-        let head = match self {
-            Self::Absent => Head::Absent,
-            Self::NoEtag => Head::NoEtag,
-            Self::Etag(e) => Head::Etag(e.as_bytes()),
-        };
-        cache_verdict(cached.map(str::as_bytes), head) == CacheVerdict::Serve
-    }
+/// The store's answer to a conditional GET ([`ContentStore::get_if_none_match`]).
+#[derive(Debug)]
+pub enum Conditional {
+    /// 304: the object still has the ETag the GET named.
+    NotModified,
+    /// 200: the body and the ETag it carries (`None`: the backend names no version).
+    Body(Vec<u8>, Option<String>),
+    Absent,
 }
 
 /// A snapshot manifest PUT the store acknowledged: its ETag and the manifest as the store now holds it.
@@ -373,17 +370,6 @@ pub fn fork_source_verdict(
 ) -> glidefs_kernels::copy_verdict::Verdict {
     use glidefs_kernels::copy_verdict::{Phase, Via, copy_verdict};
     copy_verdict(Via::Snapshot, Phase::Recheck, object_source_read(read_version, now))
-}
-
-/// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
-/// recheck's answer through `manifest_publish::cache_verdict` (`StoreHead::serves`).
-pub fn cached_source_serves(read_version: Option<&str>, now: &Option<Option<String>>) -> bool {
-    match now {
-        None => StoreHead::Absent,
-        Some(None) => StoreHead::NoEtag,
-        Some(Some(e)) => StoreHead::Etag(e.clone()),
-    }
-    .serves(read_version)
 }
 
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
@@ -1241,6 +1227,33 @@ impl ContentStore {
                 Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
+        }
+    }
+
+    /// GET `key` (relative to the pool's base path) with `If-None-Match: etag` when `etag` is given: the store compares against its own ETag
+    /// and answers 304 (no body) when it still holds that version. The revalidating read of `BaseCache` (DESIGN-v5.2 T5).
+    pub async fn get_if_none_match(&self, key: &str, etag: Option<&str>) -> Result<Conditional, ContentStoreError> {
+        self.check_circuit()?;
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, key));
+        let opts = object_store::GetOptions { if_none_match: etag.map(str::to_owned), ..Default::default() };
+        let result = self.object_store.get_opts(&path, opts).await;
+        match result {
+            Err(object_store::Error::NotModified { .. }) => {
+                self.record_s3_result(&Ok::<(), object_store::Error>(()));
+                Ok(Conditional::NotModified)
+            }
+            result => {
+                self.record_s3_result(&result);
+                match result {
+                    Ok(response) => {
+                        let etag = response.meta.e_tag.clone();
+                        let bytes = response.bytes().await?;
+                        Ok(Conditional::Body(bytes.to_vec(), etag))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok(Conditional::Absent),
+                    Err(e) => Err(e.into()),
+                }
+            }
         }
     }
 
@@ -4041,16 +4054,6 @@ mod tests {
         store.delete_snapshot("vol", 7).await.unwrap_err();
         store.delete_snapshot("vol", 7).await.expect("already gone is done");
         assert!(store.get_snapshot("vol", 7).await.unwrap().is_none());
-    }
-
-    /// A cached manifest is served only at the store's ETag (`mut_cache_serves_unchecked`).
-    #[test]
-    fn a_cached_manifest_is_served_only_at_the_stores_etag() {
-        assert!(StoreHead::Etag("e1".into()).serves(Some("e1")));
-        assert!(!StoreHead::Etag("e2".into()).serves(Some("e1")), "a re-bless or a recreate changes the ETag");
-        assert!(!StoreHead::Absent.serves(Some("e1")));
-        assert!(!StoreHead::NoEtag.serves(Some("e1")));
-        assert!(!StoreHead::Etag("e1".into()).serves(None));
     }
 
     /// OCI-8 (`mut_oci8_today`), the path every CLI bless takes: a base is published into a free name, the same content under another fence stamp
