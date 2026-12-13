@@ -2503,11 +2503,11 @@ impl WriteCache<Active> {
         #[cfg(not(feature = "mut_owner_check_outside_lock"))]
         if let Some(owner) = owner {
             let view = self.owned_cut_view(&hold, content_store, owner).await?;
-            let closed = content_store.owner_closed(&self.inner.export_name, owner).await?;
+            let closed = content_store.owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
             match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
                 glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
                     // A cut whose epoch could not be moved and whose take-back delete is still owed is not answered (`gc_hop`, Theorem H).
-                    if content_store.snapshot_owed(&self.inner.export_name, sequence).await {
+                    if content_store.snapshot_owed(&self.inner.export_name, self.snap_inc()?, sequence).await {
                         return Err(CacheError::CutUnfenced { sequence });
                     }
                     return Ok(SnapshotResult {
@@ -2653,14 +2653,19 @@ impl WriteCache<Active> {
         }
     }
 
+    /// The incarnation a snapshot's keys carry (T3.2): the pack slot's, set when the head is read or created.
+    pub(crate) fn snap_inc(&self) -> Result<u128, CacheError> {
+        (*self.inner.pack_slot.lock()).map(|s| s.inc).ok_or(CacheError::NoPackSlot)
+    }
+
     /// Close an owner tag. Takes the flush lock, so every cut of the tag ahead of it has landed (and is listed) and every one behind it is
     /// refused: once this returns the tag's listing only shrinks (`snapshot_owner::a_closed_tags_listing_is_final`). Idempotent. Also
     /// removes the export's closed markers older than the request bound.
     pub async fn close_owner(&self, content_store: &ContentStore, owner: &str) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
-        content_store.put_owner_closed(&self.inner.export_name, owner).await?;
+        content_store.put_owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
         content_store
-            .gc_closed_owners(&self.inner.export_name, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
+            .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
             .await?;
         Ok(())
     }
@@ -2674,9 +2679,9 @@ impl WriteCache<Active> {
     ) -> Result<Vec<(u64, bool)>, CacheError> {
         let name = &self.inner.export_name;
         let mut owned = Vec::new();
-        for sequence in content_store.list_snapshots_owned(name, owner).await? {
+        for sequence in content_store.list_snapshots_owned(name, self.snap_inc()?, owner).await? {
             // Existence, not visibility: a refused cut whose take-back is owed has a manifest the retry must not answer (`snapshot_owed`).
-            owned.push((sequence, content_store.head_snapshot_etag(name, sequence).await? != crate::block::content_store::StoreHead::Absent));
+            owned.push((sequence, content_store.head_snapshot_etag(name, self.snap_inc()?, sequence).await? != crate::block::content_store::StoreHead::Absent));
         }
         Ok(owned)
     }
@@ -2689,7 +2694,7 @@ impl WriteCache<Active> {
         owner: &str,
         sequence: u64,
     ) -> Result<(), CacheError> {
-        content_store.put_snapshot_owner(&self.inner.export_name, owner, sequence).await?;
+        content_store.put_snapshot_owner(&self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
         Ok(())
     }
 
@@ -2706,7 +2711,7 @@ impl WriteCache<Active> {
         if cfg!(feature = "mut_hop_bump_before_land") {
             content_store.note_copy().await.map_err(CutPutError::Put)?;
         }
-        let acked = content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await.map_err(CutPutError::Put)?;
+        let acked = content_store.put_snapshot(&self.inner.export_name, self.snap_inc().map_err(|_| CutPutError::Put(crate::block::content_store::ContentStoreError::PurgeIncomplete("no pack slot: the cut's incarnation is unknown")))?, sequence, manifest_bytes).await.map_err(CutPutError::Put)?;
         // A cut is a copy of the head into a new root, made under the head's flush lock: the epoch moves before the lock is released, so
         // the head cannot drop a pack its cut names before a collector that did not read the cut has seen the epoch move (`gc_hop`,
         // Theorem H). If it cannot move, the snapshot is taken back under the lock (a delete the store does not confirm is owed and counted,
@@ -2717,7 +2722,7 @@ impl WriteCache<Active> {
         let bumped = content_store.note_copy().await;
         content_store.note_cut_bump(bumped.is_ok());
         if let Err(e) = bumped {
-            let owed = content_store.take_back_snapshot(&self.inner.export_name, sequence).await;
+            let owed = content_store.take_back_snapshot(&self.inner.export_name, self.snap_inc().unwrap_or(0), sequence).await;
             tracing::error!(sequence, owed, error = %e, "cut not acknowledged: the copy epoch could not be moved, the snapshot is taken back");
             return Err(CutPutError::Unfenced { error: e, owed });
         }

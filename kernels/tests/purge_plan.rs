@@ -1,7 +1,7 @@
 //! K8 (`purge_plan::start`, `step`): design v5.1 s8, F4. A step machine over a tiny store, driven by the real kernel. Red under
 //! `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`,
 //! `mut_purge_plan_ignores_inc` and `mut_ix_deleted_by_cut_hw_range`.
-use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Req, Plan, start, step};
+use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, admit_from, start, step};
 
 const INC: u128 = 9;
 
@@ -220,4 +220,32 @@ fn a_moved_image_entry_is_re_read_not_deleted() {
     assert_eq!(next, Next::DeleteImageIf { inc: INC, tag: 3 });
     let (_, next) = step(plan, Obs::Moved);
     assert_eq!(next, Next::ReadImage);
+}
+
+/// `mut_held_version_dropped`: a held head is deleted at the version held, never another: the fast purge of a held head is ONE request (the
+/// conditional delete), with no `ReadHead`.
+#[test]
+fn a_held_head_is_deleted_at_the_version_held() {
+    let h = head(5, 0, false);
+    let (_, next) = admit_from(req(), Source::Held(h));
+    assert_eq!(next, Next::DeleteHead { inc: INC, ver: h.ver });
+    // The same head read from the store admits the same request.
+    assert_eq!(admit_from(req(), Source::Read(Some(h))).1, next);
+    // A cut head held takes the slow path, claimed at the version held.
+    let cut = head(5, 3, false);
+    assert_eq!(admit_from(req(), Source::Held(cut)).1, Next::Claim { inc: INC, ver: cut.ver });
+}
+
+/// The liveness partner: a head of this incarnation, admitted by the token, is never turned away from either source; an absent head or another
+/// incarnation's writes nothing.
+#[test]
+fn an_admitted_held_head_is_never_turned_away() {
+    for h in [head(5, 0, false), head(7, 0, false), head(PURGING, 3, true), head(5, 9, true)] {
+        for src in [Source::Held(h), Source::Read(Some(h))] {
+            let n = admit_from(req(), src).1;
+            assert!(!matches!(n, Next::Failed | Next::Stale | Next::AlreadyGone), "{n:?}");
+        }
+    }
+    assert_eq!(admit_from(req(), Source::Read(None)).1, Next::AlreadyGone);
+    assert_eq!(admit_from(req(), Source::Held(HeadRead { inc: INC + 1, ..head(5, 0, false) })).1, Next::AlreadyGone);
 }

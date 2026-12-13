@@ -913,7 +913,7 @@ impl TestServer {
             ublk_queues: None,
         };
         self.router
-            .create_export(config, false, Some(source_manifest), Some(snapshot_sequence))
+            .create_export(config, false, Some(source_manifest), Some((self.router.export_inc(source_manifest).expect("the source export"), snapshot_sequence)))
             .await
             .unwrap();
         self.register_nbd_kernel_device(name).await;

@@ -84,8 +84,8 @@ pub struct ResolvedSource {
     pub pool: Option<String>,
     /// Manifest name within the pool to fork from. `None` for a blank volume.
     pub manifest_name: Option<String>,
-    /// Snapshot sequence, when forking from a snapshot.
-    pub snapshot_sequence: Option<u64>,
+    /// `(inc, sequence)` of the snapshot, when forking from one.
+    pub snapshot_sequence: Option<(u128, u64)>,
 }
 
 impl ResolvedSource {
@@ -157,6 +157,9 @@ pub struct SnapshotEntry {
     pub pool: String,
     /// Volume the snapshot was taken from (`snapshot_s3_key` uses this name).
     pub volume: String,
+    /// The incarnation of the volume that cut it (32 lowercase hex): the snapshot's keys carry it (T3.2).
+    #[serde(with = "inc_hex_serde")]
+    pub inc: u128,
     /// Monotonic sequence assigned by `snapshot_export`.
     pub sequence: u64,
     /// Optional human label supplied at snapshot time.
@@ -167,10 +170,33 @@ pub struct SnapshotEntry {
     pub parent: Option<String>,
 }
 
-/// Stable snapshot id from `(volume, sequence)`. Unique by construction
-/// (sequences are monotonic and never reused for a volume).
-pub fn snapshot_id(volume: &str, sequence: u64) -> String {
-    format!("{volume}@{sequence}")
+mod inc_hex_serde {
+    pub fn serialize<S: serde::Serializer>(inc: &u128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{inc:032x}"))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        let t = <String as serde::Deserialize>::deserialize(d)?;
+        if t.len() != 32 || !t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(serde::de::Error::custom("inc is 32 lowercase hex digits"));
+        }
+        u128::from_str_radix(&t, 16).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Stable snapshot id from `(volume, inc, sequence)`: `{volume}@{inc:032x}@{sequence}`. Unique by construction (a sequence is never reused
+/// within an incarnation, and a re-created name has a new one).
+pub fn snapshot_id(volume: &str, inc: u128, sequence: u64) -> String {
+    format!("{volume}@{inc:032x}@{sequence}")
+}
+
+/// `(volume, inc, sequence)` of a snapshot id; `None` for any other text.
+pub fn parse_snapshot_id(id: &str) -> Option<(&str, u128, u64)> {
+    let (rest, seq) = id.rsplit_once('@')?;
+    let (vol, inc) = rest.rsplit_once('@')?;
+    if vol.is_empty() || inc.len() != 32 || !inc.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    Some((vol, u128::from_str_radix(inc, 16).ok()?, seq.parse().ok()?))
 }
 
 /// S3 path for an image-index entry, derived from `db_path` + name alone.
@@ -178,9 +204,23 @@ pub fn image_index_path(db_path: &str, name: &str) -> object_store::path::Path {
     object_store::path::Path::from(format!("{db_path}/index/images/{name}.json"))
 }
 
-/// S3 path for a snapshot-index entry, derived from `db_path` + id alone.
-pub fn snapshot_index_path(db_path: &str, id: &str) -> object_store::path::Path {
-    object_store::path::Path::from(format!("{db_path}/index/snapshots/{id}.json"))
+/// S3 path for a snapshot-index entry, derived from `db_path` + id alone: `D/ix/{vol}/{inc}/{seq}` (key_grammar's `Ix`). `None` for an id that is
+/// not `{volume}@{inc}@{sequence}`.
+pub fn snapshot_index_path(db_path: &str, id: &str) -> Option<object_store::path::Path> {
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs, build};
+    let (vol, inc, seq) = parse_snapshot_id(id)?;
+    if vol.is_empty() || inc == 0 || seq == 0 || vol.contains('/') {
+        return None;
+    }
+    let key = build(b"", db_path.as_bytes(), &KeyArgs { fam: Fam::Ix, h: 0, vol: vol.as_bytes(), inc, tok: 0, seq, cid: 0, x: b"" });
+    Some(object_store::path::Path::from(String::from_utf8(key).ok()?))
+}
+
+/// The prefix of one incarnation's index entries: `D/ix/{vol}/{inc}/`.
+pub fn snapshot_index_prefix(db_path: &str, vol: &str, inc: u128) -> object_store::path::Path {
+    let p = snapshot_index_path(db_path, &snapshot_id(vol, inc, 1)).expect("a valid volume and incarnation");
+    let s = p.to_string();
+    object_store::path::Path::from(s[..s.rfind('/').expect("an ix key has a directory")].to_string())
 }
 
 /// Why [`index_image_entry`] wrote nothing.
@@ -315,6 +355,6 @@ mod tests {
 
     #[test]
     fn snapshot_id_format() {
-        assert_eq!(snapshot_id("vol0", 7), "vol0@7");
+        assert_eq!(snapshot_id("vol0", 0x7e57u128, 7), format!("vol0@{:032x}@7", 0x7e57u128));
     }
 }

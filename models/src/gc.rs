@@ -573,25 +573,20 @@ impl Cutter {
 pub struct Purger {
     after: Option<usize>,
     vol: u8,
-    snaps: Vec<u8>,
     i: u8,
 }
 
 impl Purger {
-    /// Deletes the manifest, then each snapshot, then the definition (`purge_s3_state`).
-    pub fn new(vol: u8, snaps: Vec<u8>) -> Role {
-        Role::Purger(Purger { after: None, vol, snaps, i: 0 })
+    /// Deletes the manifest, then the definition (`purge_s3_state`). A purge deletes no snapshot object and no pack (D13): the collector is the
+    /// only deleter of either, so a snapshot outlives its volume's purge.
+    pub fn new(vol: u8) -> Role {
+        Role::Purger(Purger { after: None, vol, i: 0 })
     }
     fn step(&self) -> Option<(Site, Key)> {
-        let i = self.i as usize;
-        if i == 0 {
-            Some((Site::PurgeManifest, Key::manifest(self.vol)))
-        } else if i <= self.snaps.len() {
-            Some((Site::PurgeSnapshot, Key::snapshot(self.snaps[i - 1])))
-        } else if i == self.snaps.len() + 1 {
-            Some((Site::PurgeDef, Key::def(self.vol)))
-        } else {
-            None
+        match self.i {
+            0 => Some((Site::PurgeManifest, Key::manifest(self.vol))),
+            1 => Some((Site::PurgeDef, Key::def(self.vol))),
+            _ => None,
         }
     }
     fn moves(&self) -> Vec<Move<Purger>> {
@@ -1486,17 +1481,17 @@ pub fn hop_chain(only_p1: bool) -> Gc {
 }
 
 /// The same disk evacuated through a snapshot (V4-REVIEW s2, instd's path), twice: cut S from V, fork S into C, purge V (which deletes
-/// V's manifest and S); then the same from C into D.
+/// V's manifest, never S: the collector owns it); then the same from C into D.
 pub fn evacuation_chain(only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
         Cutter::new(1, 1),                           // 1: cut V -> S1
         Forker::new(Key::snapshot(1), 2).after(1),   // 2: fork S1 -> C
-        Purger::new(1, vec![1]).after(2),            // 3: purge V (and S1)
+        Purger::new(1).after(2),  // 3: purge V (S1 stays)
         Cutter::new(2, 2).after(2),                  // 4: cut C -> S2
         Forker::new(Key::snapshot(2), 3).after(4),   // 5: fork S2 -> D
-        Purger::new(2, vec![2]).after(5),            // 6: purge C (and S2)
+        Purger::new(2).after(5),  // 6: purge C (S2 stays)
     ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
@@ -1504,7 +1499,7 @@ pub fn evacuation_chain(only_p1: bool) -> Gc {
 /// One evacuation: cut S from V, fork S into C, purge V. Safe: the fork recheck and the scan order close this single hop.
 pub fn evacuation(only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
-    let actors = vec![Collector::new(1), Cutter::new(1, 1), Forker::new(Key::snapshot(1), 2).after(1), Purger::new(1, vec![1]).after(2)];
+    let actors = vec![Collector::new(1), Cutter::new(1, 1), Forker::new(Key::snapshot(1), 2).after(1), Purger::new(1).after(2)];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }
 
@@ -1554,7 +1549,7 @@ pub fn tag_of_a_cut(only_p1: bool) -> Gc {
         Cutter::new(1, 1),                                     // 1: cut V -> S1
         Forker::new(Key::snapshot(1), 2).after(1),             // 2: tag S1 as manifest 2
         Writer::new(1, 1, vec![Job::Drop(bit(0))]).after(1),   // 3: V drops the pack once its cut returned
-        Purger::new(9, vec![1]).after(1),                      // 4: the snapshot is deleted
+        Purger::new(9).after(1),  // 4: the snapshot is deleted
     ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
 }

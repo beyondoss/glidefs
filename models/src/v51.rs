@@ -21,6 +21,7 @@ use glidefs_kernels::gc_liveness::creating_head_reapable;
 use glidefs_kernels::ddb_meta::{Form, HeadNow, Spill as SpillVerdict, after_404, manifest_form};
 use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
+use glidefs_kernels::purge_plan as pp;
 
 pub const P: &[u8] = b"db/exports/pool";
 pub const D: &[u8] = b"db";
@@ -664,52 +665,101 @@ impl Forker {
 // Purger: the slow purge (s8): claim, incarnation tomb, then the head
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Ppc {
-    Get,
-    Claim { etag: u32, body: Body },
-    Tomb { etag: u32 },
-    Delete { etag: u32 },
-    Done,
-}
-
+/// The slow purge (s8), driven by `purge_plan::step`: the model performs the request the plan names against the store and feeds the reply
+/// back. The model's head has no `cut_hw` or `indexed`, so every head reads as cut (the slow path); the model's store has no `ix/` or `so/`
+/// objects, so those requests answer `Ok` at once.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Purger {
     after: Option<usize>,
     vol: u8,
-    pc: Ppc,
+    plan: pp::Plan,
+    next: pp::Next,
+    /// The etag of the head the plan last saw, and the claim body to PUT.
+    etag: u32,
+    claim: Option<Body>,
+    done: bool,
 }
 
 impl Purger {
     pub fn new(vol: u8) -> Role {
-        Role::Purger(Purger { after: None, vol, pc: Ppc::Get })
+        let (plan, next) = pp::start(Self::req(vol));
+        Role::Purger(Purger { after: None, vol, plan, next, etag: 0, claim: None, done: false })
+    }
+    /// A crash or a timeout: the plan is lost and restarts at admission, which resumes from the head.
+    fn restarted(&self) -> Purger {
+        let (plan, next) = pp::start(Self::req(self.vol));
+        Purger { plan, next, etag: 0, claim: None, done: false, ..self.clone() }
+    }
+    fn req(vol: u8) -> pp::Req {
+        // The purge's token is above every holder's: it is admitted.
+        let _ = vol;
+        pp::Req { inc: 0, token: u128::MAX - 1 }
     }
     fn moves(&self) -> Vec<Move<Purger>> {
         let s = self.clone();
-        match &self.pc {
-            Ppc::Get => vec![Move::call(Site::V51PurgeGet, Op::Get { key: Key::head(self.vol) }, s)],
-            Ppc::Claim { etag, body } => vec![Move::call(Site::V51PurgeClaim, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, s)],
-            Ppc::Tomb { .. } => vec![Move::call(Site::V51PurgeIncTomb, Op::Put { key: Key::inc_tomb(self.vol), body: Body::IncTomb, cond: Cond::Create }, s)],
-            Ppc::Delete { etag } => vec![Move::call(Site::V51PurgeHead, Op::DeleteIfMatch { key: Key::head(self.vol), etag: *etag }, s)],
-            Ppc::Done => vec![],
+        match self.next {
+            pp::Next::ReadHead => vec![Move::call(Site::V51PurgeGet, Op::Get { key: Key::head(self.vol) }, s)],
+            pp::Next::Claim { .. } => match &self.claim {
+                Some(body) => vec![Move::call(Site::V51PurgeClaim, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(self.etag) }, s)],
+                None => vec![],
+            },
+            pp::Next::PutIncTomb { .. } => vec![Move::call(Site::V51PurgeIncTomb, Op::Put { key: Key::inc_tomb(self.vol), body: Body::IncTomb, cond: Cond::Create }, s)],
+            pp::Next::DeleteHead { .. } => vec![Move::call(Site::V51PurgeHead, Op::DeleteIfMatch { key: Key::head(self.vol), etag: self.etag }, s)],
+            _ => vec![],
         }
     }
-    fn on_reply(&self, reply: &Reply) -> Reacted<Purger> {
-        let at = |pc| Purger { pc, ..self.clone() };
-        match (&self.pc, reply) {
-            (Ppc::Get, Reply::Got { etag, body: Body::Head { packs, inc, published, .. } }) => {
-                let body = Body::Head { packs: *packs, inc: *inc, tok: PURGING, published: *published, creating: false };
-                Reacted::from(at(Ppc::Claim { etag: *etag, body }))
-            }
-            (Ppc::Get, _) => Reacted::from(at(Ppc::Done)),
-            (Ppc::Claim { .. }, Reply::PutOk { etag }) => Reacted::from(at(Ppc::Tomb { etag: *etag })),
-            // The head moved under the claim: read it again.
-            (Ppc::Claim { .. }, _) => Reacted::from(at(Ppc::Get)),
-            // The tomb is create-only: "already there" is the same purge, retried.
-            (Ppc::Tomb { etag }, _) => Reacted::from(at(Ppc::Delete { etag: *etag })),
-            (Ppc::Delete { .. }, _) => Reacted { to: at(Ppc::Done), note: Some(Note::Purged { vol: self.vol }) },
-            (Ppc::Done, _) => Reacted::from(self.clone()),
+    /// Feed `o` to the plan, then answer `ix/`, `so/` and image requests (the model's store has none) until the plan names a store request.
+    fn advance(&self, mut o: pp::Obs, etag: u32, claim: Option<Body>) -> Purger {
+        self.advance_from(None, o, etag, claim)
+    }
+    /// [`Self::advance`], admitting `first` (the head the purge read: `purge_plan::admit_from`) instead of stepping on `o` when it is given.
+    fn advance_from(&self, first: Option<pp::Source>, mut o: pp::Obs, etag: u32, claim: Option<Body>) -> Purger {
+        let (mut plan, mut next) = match first {
+            Some(src) => pp::admit_from(self.plan.req, src),
+            None => pp::step(self.plan, o),
+        };
+        loop {
+            o = match next {
+                pp::Next::DeleteIx { inc } | pp::Next::DeleteIxRange { inc, .. } => {
+                    // The incarnation's index entries and owner markers are keys a purge may delete (`key_grammar::purge_allowed_inc`).
+                    let a = |fam| KeyArgs { fam, h: 0, vol: b"v", inc, tok: 0, seq: 1, cid: 0, x: b"o" };
+                    for fam in [Fam::Ix, Fam::Owner] {
+                        let k = build(b"db/exports/p", b"db", &a(fam));
+                        assert!(glidefs_kernels::key_grammar::purge_allowed_inc(b"db/exports/p", b"db", &k), "a purge of an incarnation deletes {fam:?}");
+                    }
+                    pp::Obs::Ok
+                }
+                pp::Next::DeleteSo { .. } => pp::Obs::Ok,
+                pp::Next::ReadImage => pp::Obs::Image(None),
+                pp::Next::DeleteImageIf { .. } => pp::Obs::Ok,
+                _ => break,
+            };
+            (plan, next) = pp::step(plan, o);
         }
+        let done = matches!(next, pp::Next::Done | pp::Next::AlreadyGone | pp::Next::Stale | pp::Next::Failed);
+        Purger { plan, next, etag, claim, done, ..self.clone() }
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Purger> {
+        use pp::Obs;
+        let to = match (self.next, reply) {
+            (pp::Next::ReadHead, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, .. } }) => {
+                // The plan's purge names the incarnation it destroys: the model's purger names the one it reads (the request's `inc` is the head's).
+                let mut p = self.clone();
+                p.plan.req.inc = u128::from(*inc);
+                let h = pp::HeadRead { inc: u128::from(*inc), tok: u128::from(*tok), ver: u64::from(*etag), cut_hw: u64::from(*published).max(1), indexed: false };
+                let claim = Body::Head { packs: *packs, inc: *inc, tok: PURGING, published: *published, creating: false };
+                p.advance_from(Some(pp::Source::Read(Some(h))), Obs::Head(Some(h)), *etag, Some(claim))
+            }
+            (pp::Next::ReadHead, _) => self.advance(Obs::Head(None), self.etag, None),
+            (pp::Next::Claim { .. }, Reply::PutOk { etag }) => self.advance(Obs::Applied(u64::from(*etag)), *etag, None),
+            (pp::Next::Claim { .. }, _) => self.advance(Obs::Moved, self.etag, None),
+            (pp::Next::PutIncTomb { .. }, _) => self.advance(Obs::Ok, self.etag, None),
+            (pp::Next::DeleteHead { .. }, Reply::CondDeleted(true) | Reply::Deleted) => self.advance(Obs::Ok, self.etag, None),
+            (pp::Next::DeleteHead { .. }, _) => self.advance(Obs::Moved, self.etag, None),
+            _ => self.clone(),
+        };
+        let purged = matches!(self.next, pp::Next::DeleteHead { .. }) && matches!(to.next, pp::Next::Done);
+        Reacted { to, note: purged.then_some(Note::Purged { vol: self.vol }) }
     }
 }
 
@@ -1020,7 +1070,7 @@ impl Actor for Role {
             Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, ..a.clone() }),
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
-            Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
+            Role::Purger(a) => Role::Purger(a.restarted()),
             // An unanswered delete is read again next pass: the reaper reads the head afresh.
             Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
             // A commit or read that lost its answer reads the head again; a reader whose re-read failed has the kernel's `Err` (see `on_reply`).
@@ -1040,7 +1090,7 @@ impl Actor for Role {
             Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, staged: None, ..a.clone() }),
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
-            Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
+            Role::Purger(a) => Role::Purger(a.restarted()),
             Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
             Role::Spiller(a) => Role::Spiller(Spiller { pc: Spc::Get, ..a.clone() }),
             Role::SpillReader(a) => Role::SpillReader(SpillReader { pc: Rdc::Head, tried: 0, ..a.clone() }),

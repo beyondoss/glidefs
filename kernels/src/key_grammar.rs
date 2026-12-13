@@ -3511,6 +3511,50 @@ proof fn lemma_shape_tree(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u
     }
 }
 
+/// The families a purge deletes by LIST of one incarnation's prefix (T3.1): the owner markers `so/{h}/{vol}/{inc}/...` and the index entries
+/// `ix/{vol}/{inc}/{seq}`. `Snap` is named so the denylist is the layer that refuses it (a snapshot object is never one of these: D13).
+pub open spec fn purge_inc_scope(f: Fam) -> bool {
+    !purge_refused(f) && (f == Fam::Owner || f == Fam::OwnerClosed || f == Fam::Ix || f == Fam::Snap)
+}
+
+/// `true` exactly when the grammar reads `key` (under the pool prefix `p` or the database prefix `d`) as an owner marker or an index entry.
+pub fn purge_allowed_inc(p: &[u8], d: &[u8], key: &[u8]) -> (r: bool)
+    ensures r == purge_inc_scope(key_of(p@, d@, key@).fam),
+{
+    let k = parse(p, d, key);
+    proof {
+        assert(view(k, key@).fam == k.fam);
+    }
+    !is_refused_fam(k.fam) && match k.fam {
+        Fam::Owner | Fam::OwnerClosed | Fam::Ix | Fam::Snap => true,
+        _ => false,
+    }
+}
+
+/// A purge of an incarnation's owner markers and index entries deletes no pack, spill, chunk or snapshot object, and no head or manifest.
+pub proof fn thm_an_incarnation_purge_deletes_only_owner_markers_and_index_entries(p: Seq<u8>, d: Seq<u8>, key: Seq<u8>)
+    requires
+        purge_inc_scope(key_of(p, d, key).fam),
+    ensures
+        key_of(p, d, key).fam != Fam::Snap,
+        key_of(p, d, key).fam != Fam::Tomb,
+        key_of(p, d, key).fam != Fam::IncTomb,
+        key_of(p, d, key).fam != Fam::Pack,
+        key_of(p, d, key).fam != Fam::Spill,
+        key_of(p, d, key).fam != Fam::Head,
+        key_of(p, d, key).fam != Fam::Manifest,
+{
+}
+
+/// Liveness partner: the owner markers and index entries of an incarnation are admitted (a purge that lists them can delete them).
+pub proof fn lemma_the_owner_markers_and_index_entries_are_admitted(p: Seq<u8>, d: Seq<u8>, key: Seq<u8>)
+    requires
+        key_of(p, d, key).fam == Fam::Owner || key_of(p, d, key).fam == Fam::OwnerClosed || key_of(p, d, key).fam == Fam::Ix,
+    ensures
+        purge_inc_scope(key_of(p, d, key).fam),
+{
+}
+
 /// `is_refused` over bytes: `key` is a refused family's key (a pack, spill, chunk or snapshot object), whatever its shape.
 pub fn purge_family_refused(db: &[u8], key: &[u8]) -> (r: bool)
     ensures r == is_refused(db@, key@),

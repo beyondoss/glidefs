@@ -4258,7 +4258,7 @@ async fn publish_flush_fails_on_unexplained_crc_skip() {
     );
     assert_eq!(h.cache.dirty_block_count(), 1, "skipped block stays dirty");
     assert!(
-        h.content_store.list_snapshots(&h.cache.inner().export_name).await.unwrap().is_empty(),
+        h.content_store.list_snapshots(&h.cache.inner().export_name, 0x7e57u128).await.unwrap().is_empty(),
         "nothing published"
     );
 }

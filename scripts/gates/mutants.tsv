@@ -45,6 +45,7 @@ mut_c2_today	claimed	kernels	GATES-1
 mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
 mut_checkpoint_failure_uncounted	-	glidefs:a_failed_scheduler_checkpoint_is_counted	-
 mut_child_live_before_recheck	y	kernels	-
+mut_cid_no_domain	y	glidefs:a_content_id_is_domain_separated_by_the_pack_format_version	-
 mut_claim_admitted_on_creating	y	kernels	head_kernel
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_ignores_inc	y	kernels	head_kernel
@@ -75,6 +76,7 @@ mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_re
 mut_cut_commit_elided	y	glidefs:a_cut_commit_is_never_elided	-
 mut_commit_elided_when_not_live	y	glidefs:a_commit_of_a_creating_head_is_never_elided	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
+mut_cut_names_by_wal_counter	y	glidefs:a_relocated_volume_cuts_above_every_earlier_slot	head_kernel
 mut_cut_publishes_with_skips	claimed	kernels	GATES-1
 mut_cut_recheck_on_ver	y	kernels	-
 mut_cut_refuses_a_clean_pass	claimed	kernels	GATES-1
@@ -132,7 +134,6 @@ mut_dv3_today	claimed	kernels	GATES-1
 mut_dv4_today	claimed	kernels	GATES-1
 mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
-mut_cut_names_by_wal_counter	y	glidefs:a_relocated_volume_cuts_above_every_earlier_slot	head_kernel
 mut_empty_cut_skips_commit	y	kernels	head_kernel
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
 mut_existing_base_indexed_unchecked	y	kernels	-
@@ -158,6 +159,7 @@ mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
 mut_family_name_forgets_ix	y	glidefs:a_volume_named_for_a_key_family_is_refused	-
+mut_fast_path_claims	-	glidefs:a_never_snapshotted_volumes_purge_is_one_delete	-
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_flush_unwritten	-	kernels	-
@@ -202,6 +204,7 @@ mut_head_token_gen_only	y	kernels	head_kernel
 mut_head_trailing_bytes_accepted	y	kernels	head_kernel
 mut_head_write_unbounded	-	glidefs:a_head_write_is_bounded_at_ten_seconds	P6b
 mut_heads_in_object_store	-	glidefs:heads_land_in_the_metastore_and_never_in_the_object_store	-
+mut_held_version_dropped	y	kernels	-
 mut_higher_tok_reads_dead	y	kernels	head_kernel
 mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
 mut_hop_bump_before_land	y	glidefs:a_cut_lands_its_snapshot_then_moves_the_epoch_under_the_flush_lock	-
@@ -295,8 +298,8 @@ mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
-mut_cid_no_domain	y	glidefs:a_content_id_is_domain_separated_by_the_pack_format_version	-
 mut_pack_name_passes_held	-	glidefs:a_writer_whose_token_is_not_the_heads_names_nothing	-
+mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-
 mut_pair_completes_foreign	y	kernels	-
 mut_pair_ignores_backend	y	kernels	-
 mut_pair_ignores_table_identity	y	kernels	-
@@ -332,7 +335,7 @@ mut_purge_gate_family_set_drifts	y	kernels	-
 mut_purge_gate_skips_image_index	claimed	kernels	GATES-1
 mut_purge_ignores_expect	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	P6b
 mut_purge_ignores_inc	y	kernels	head_kernel
-mut_purge_manifest_first	claimed	glidefs:a_purge_deletes_a_snapshots_index_entry_before_its_manifest	GATES-1
+mut_purge_manifest_first	claimed	kernels	GATES-1
 mut_purge_plan_ignores_inc	y	kernels	-
 mut_purge_prefix_refuses_all	claimed	kernels	GATES-1
 mut_purge_prefix_unchecked	claimed	kernels	GATES-1
@@ -364,8 +367,8 @@ mut_resize_raises_token	y	kernels	head_kernel
 mut_restage_everything	y	glidefs:a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names	-
 mut_restage_skips_syncing	y	glidefs:a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot	-
 mut_restart_forgets_token	-	glidefs:test_a_restarted_writer_recovers_its_token_and_flushes	-
-mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	W1-1.4
-mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	W1-1.4
+mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	-
+mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	-
 mut_retry_answers_bare_marker	y	kernels	-
 mut_retry_answers_lowest	y	kernels	-
 mut_rollback_deletes_other	-	kernels	-
@@ -489,5 +492,4 @@ mut_cut_plan_unfenced_is_persisted	y	kernels	cut_plan
 mut_cut_plan_refuses_a_cut_commit	y	kernels	cut_plan
 mut_cut_plan_expires_early	y	kernels	cut_plan
 mut_cut_plan_gives_up_at_once	y	kernels	cut_plan
-mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-
 mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-

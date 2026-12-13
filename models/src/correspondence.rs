@@ -61,7 +61,6 @@ pub enum Site {
     CutTakeBack,
     // purge
     PurgeManifest,
-    PurgeSnapshot,
     PurgeDef,
     // layout v5.1 (`v51.rs`)
     V51RecordPut,
@@ -165,7 +164,7 @@ pub fn info(s: Site) -> SiteInfo {
         WrMarkerConfirm => s!("writer: the markers go once the manifest naming the pack is published", CS, "PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock())"),
         WrFlushLock => s!("writer: the manifest commit runs under the volume's flush lock", FL, "pub async fn sync_manifest("),
         ForkSourceGet => s!("fork: GET the source manifest or snapshot, remembering its version", RT, "let fork_source = match snapshot_sequence {"),
-        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "heads.create(&name, tok, born_life, def.clone(), bytes.into()).await"),
+        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await"),
         ForkRecheck => s!("fork: read the source again (HEAD; model: GET)", RT, "content_store.head_fork_source(fork_source).await"),
         ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
         CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn get_manifest("),
@@ -173,8 +172,7 @@ pub fn info(s: Site) -> SiteInfo {
         CutFlushLock => s!("cut: the cut holds its head's flush lock from its read to its epoch bump", FL, "The cut's one hold of the lock"),
         CutEpochPut => s!("cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token)", CS, "pub async fn note_copy(&self)"),
         CutTakeBack => s!("cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged", CS, "pub async fn take_back_snapshot("),
-        PurgeManifest => s!("purge: DELETE the volume's manifest (v5.1: its head), first", RT, "async fn purge_head(&self, cs: &ContentStore, name: &str)"),
-        PurgeSnapshot => s!("purge: DELETE a snapshot manifest at once", RT, "cs.delete_all_snapshots(&self.db_path, name).await"),
+        PurgeManifest => s!("purge: DELETE the volume's manifest (v5.1: its head), first", RT, "async fn purge_s3_state(&self, name: &str, pool: &str, cs: &ContentStore)"),
         V51RecordPut => s!("v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`)", GP, "Next::PutCreate { key }"),
         V51List => s!("v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`)", GP, "Next::List { prefix, continuation: None }"),
         V51Get => s!("v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`)", GP, "Next::Get { key }"),
@@ -222,7 +220,7 @@ pub const ALL: &[Site] = &{
         GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcEpochGet, GcRelistList, GcReread, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
         WrMultipartComplete, WrClaimsList, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrBaseClaimPut, WrBlessSlotGet, WrBlessPut, WrMarkerConfirm,
         WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
-        PurgeSnapshot, PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
+        PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
         V51CutSnapshotPut, V51CutTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
     ]
