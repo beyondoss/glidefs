@@ -1087,18 +1087,18 @@ impl ContentStore {
     /// no object is left as it is. Idempotent. The bless's own end and the collector's reap-before-reclaim both call it: only after it returns `Ok` may
     /// the scratch's markers go, because a PUT of the base that lands later is then refused by the store. A version that changes under the delete (the
     /// base landed, or another bless took the name) is read again; rounds are bounded (`ManifestRaced`).
-    pub async fn drop_base_claim(&self, name: &str, token: u64) -> Result<(), ContentStoreError> {
+    pub async fn drop_base_claim(&self, name: &str, token: u64) -> Result<bool, ContentStoreError> {
         use glidefs_kernels::promote_base::{Reap, reap_verdict};
         let cd = Arc::clone(&self.cond_delete);
         let mut tries = 0u32;
         loop {
             let existing = self.get_bless_slot(name).await?;
             match reap_verdict(slot_of(&existing, &[]), token) {
-                Reap::Leave => return Ok(()),
+                Reap::Leave => return Ok(false),
                 Reap::Delete => {
                     let etag = existing.and_then(|(_, etag)| etag).ok_or_else(|| ContentStoreError::ManifestUnversioned(name.to_string()))?;
                     if self.delete_base_if(cd.as_ref(), name, glidefs_kernels::promote_plan::Guard::IfEtag, &etag).await? {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }

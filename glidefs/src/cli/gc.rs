@@ -382,8 +382,8 @@ pub async fn run_gc(
     .await?;
 
     if let Some(base) = abandon_bless {
-        let removed = abandon_bless_markers(&object_store, &db_path, &base, &cond_delete).await?;
-        println!("Abandoned {removed} pending-publish markers of base '{base}'");
+        let (removed, left) = abandon_bless_markers(&object_store, &db_path, &base, &cond_delete).await?;
+        println!("Abandoned {removed} pending-publish markers and claims of base '{base}' ({left} claim(s) left: not the claim read)");
         return Ok(());
     }
 
@@ -1049,11 +1049,13 @@ async fn list_all_packs(
 /// the base is running (a live one could still publish, which is what a marker guards); this is the same removal a newer bless's publish
 /// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
 /// rescans and deletes only what nothing names.
-pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>) -> Result<usize> {
+pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>) -> Result<(usize, usize)> {
     // The base's own markers and those of its bless scratch caches (`bless-oci-{base}`, `bless-erofs-{base}`): a scratch cache has no
     // definition, so a crashed bless's scratch markers stand until this removes them (`marker_reclaimable`: no manifest is "not published yet").
     let owners = [format!("bases/{base}"), format!("bless-oci-{base}"), format!("bless-erofs-{base}")];
     let mut removed = 0usize;
+    // Claims read but not deleted by this call (a base landed since, or another bless holds the name).
+    let mut left = 0usize;
     // The bless's own layer markers (`layer-pending/{hex}/{image}.mk`) and, the operator asserting no collector is running, the layer
     // claims a crashed collector left (they would stop that layer's bless: a layer's path is its digest, so it has no fresh id).
     for (prefix, only_image) in [("layer-pending", true), ("layer-claims", false)] {
@@ -1097,8 +1099,12 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
         if let Some((bytes, _)) = cs.get_bless_slot(&format!("bases/{base}")).await?
             && let Some(token) = crate::block::base_trailer::claim_token(&bytes)
         {
-            cs.drop_base_claim(&format!("bases/{base}"), token).await?;
-            removed += 1;
+            if cs.drop_base_claim(&format!("bases/{base}"), token).await? {
+                removed += 1;
+            } else {
+                warn!(base, token, "the claim read is no longer there (a base landed, or another bless took the name): left");
+                left += 1;
+            }
         }
         while let Some(meta) = stream.next().await {
             let key = meta?.location;
@@ -1114,7 +1120,7 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
             removed += 1;
         }
     }
-    Ok(removed)
+    Ok((removed, left))
 }
 
 /// Take the collector lease at `key`: `{token} {expires_ms}`, advanced by a conditional PUT. The token rises over the last one while the
@@ -2011,7 +2017,7 @@ async fn markers_block(
                 if reclaimable && reap && holder == Holder::Scratch && let Some(base) = scratch_base_of(&volume) {
                     // The claim goes before the marker. The scratch's token (`scratch_token`, its `.0`) is the claim's.
                     match content_store.drop_base_claim(&format!("bases/{base}"), generation).await {
-                        Ok(()) => true,
+                        Ok(_) => true,
                         Err(e) => {
                             stats.base_claims_failed += 1;
                             warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the dead bless's claim on its base name could not be deleted");
@@ -2146,7 +2152,8 @@ pub(crate) async fn reap_stale_base_claims_at(content_store: &ContentStore, now_
         match content_store.get_bless_slot(&name).await {
             Ok(Some((bytes, _))) => match crate::block::base_trailer::claim_token(&bytes) {
                 Some(token) if gc_liveness::claim_reapable(token, now_ms) => match content_store.drop_base_claim(&name, token).await {
-                    Ok(()) => {
+                    Ok(false) => {}
+                    Ok(true) => {
                         warn!(base, token, "deleted the claim of a dead bless (its bless crashed, or ran past the scratch TTL)");
                         reaped += 1;
                     }
@@ -3258,7 +3265,7 @@ mod tests {
         // A publish that crashed leaves its marker; the operator's abandon removes it and the blob is collectable again.
         s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
         hold_blob(&s3, oci, "layer", "crashed", 1).await.unwrap();
-        assert_eq!(abandon_bless_markers(&s3, "test", "crashed", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), 1);
+        assert_eq!(abandon_bless_markers(&s3, "test", "crashed", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (1, 0));
         assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().is_empty());
     }
 
@@ -4599,7 +4606,7 @@ mod tests {
             Arc::new(HandCd { store: Arc::clone(&s3), before: parking_lot::Mutex::new(Some((key, base))) });
         let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
         cs.claim_base("bases/x", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
-        abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (0, 1), "the claim that was not deleted is counted left, not removed");
         assert!(cs.get_manifest("bases/x").await.unwrap().is_some(), "the base that landed after the read was deleted");
     }
 
@@ -4696,7 +4703,7 @@ mod tests {
         let p3: PackId = 0x3a3a3a3a3a3a3a3a;
         cs.stream_chunk_pack(0, p3, one_block_pack(11), 4096, &owner("bless-oci-x", 0)).await.unwrap();
         let removed = abandon_bless_markers(&s3, "test", "x", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap();
-        assert_eq!(removed, 2);
+        assert_eq!(removed, (2, 0));
         assert!(cs.list_markers(0, p3).await.unwrap().is_empty(), "the abandoned bless's scratch marker is released");
         assert!(cs.list_markers(0, p1).await.unwrap().is_empty());
         assert_eq!(cs.list_markers(0, p2).await.unwrap().len(), 1, "another owner's marker stays");
@@ -4710,7 +4717,7 @@ mod tests {
         let layer = format!("sha256:{}", "dd".repeat(32));
         s3.put(&ObjectPath::from(layer_claim_key("test", &layer, 4)), object_store::PutPayload::from_static(b"4")).await.unwrap();
         assert!(hold_layer_for_publish(&s3, "test", &layer, "img").await.is_err(), "the stale claim blocks the bless");
-        assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), 1);
+        assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (1, 0));
         hold_layer_for_publish(&s3, "test", &layer, "img").await.unwrap();
     }
 
