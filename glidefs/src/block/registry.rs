@@ -110,6 +110,40 @@ pub struct ImageEntry {
     pub pool: String,
     /// Manifest name within the pool (e.g. `"bases/<name>"`).
     pub manifest: String,
+    /// What the entry is (CT 3.12): stored, never inferred by a reader. An entry whose kind disagrees with its manifest is refused
+    /// ([`ImageEntry::check`]).
+    pub kind: ImageKind,
+}
+
+/// The kind of an image-index entry: a blessed or promoted base (`manifests/bases/...`, immortal) or a tag (a pointer a retag moves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageKind {
+    Base,
+    Tag,
+}
+
+impl ImageKind {
+    /// The kind a manifest name has: bases live under `bases/`.
+    pub fn of_manifest(manifest: &str) -> Self {
+        if manifest.starts_with("bases/") { Self::Base } else { Self::Tag }
+    }
+}
+
+impl ImageEntry {
+    /// A new entry: its kind is the manifest's.
+    pub fn new(name: &str, pool: &str, manifest: &str) -> Self {
+        Self { name: name.to_string(), pool: pool.to_string(), manifest: manifest.to_string(), kind: ImageKind::of_manifest(manifest) }
+    }
+
+    /// Refuse (loud) an entry whose stored kind is not the kind its manifest has: neither a read nor a write acts on it.
+    pub fn check(&self) -> Result<(), String> {
+        let want = ImageKind::of_manifest(&self.manifest);
+        if self.kind != want && !cfg!(feature = "mut_image_kind_unchecked") {
+            return Err(format!("image index entry '{}' is kind {:?} but its manifest '{}' is a {:?}", self.name, self.kind, self.manifest, want));
+        }
+        Ok(())
+    }
 }
 
 /// Durable snapshot-index entry: resolves a stable snapshot id to its physical
@@ -157,6 +191,7 @@ pub async fn put_image_entry(
     db_path: &str,
     entry: &ImageEntry,
 ) -> Result<(), object_store::Error> {
+    entry.check().map_err(|e| object_store::Error::Generic { store: "image-index", source: e.into() })?;
     let path = image_index_path(db_path, &entry.name);
     let json = serde_json::to_vec(entry).map_err(|e| object_store::Error::Generic {
         store: "image-index",
@@ -171,6 +206,30 @@ pub async fn put_image_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CT 3.12 refusal: an entry whose kind is not its manifest's is refused. Red under `mut_image_kind_unchecked`.
+    #[test]
+    fn an_image_entry_of_the_wrong_kind_is_refused() {
+        let mut e = ImageEntry::new("ubuntu", "pool", "bases/ubuntu");
+        e.kind = ImageKind::Tag;
+        assert!(e.check().is_err(), "a Tag entry naming a bases/ manifest is refused");
+        let mut t = ImageEntry::new("vol", "pool", "vol");
+        t.kind = ImageKind::Base;
+        assert!(t.check().is_err(), "a Base entry naming a tag manifest is refused");
+    }
+
+    /// Liveness partner of the refusal: an entry made by `new` is never refused, for either kind, and its kind survives the stored JSON.
+    #[test]
+    fn a_well_formed_image_entry_of_either_kind_is_accepted_and_round_trips() {
+        for m in ["bases/ubuntu", "ubuntu", "snap/a@3"] {
+            let e = ImageEntry::new("n", "pool", m);
+            e.check().expect("a well-formed entry passes");
+            let back: ImageEntry = serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
+            assert_eq!(back.kind, ImageKind::of_manifest(m));
+            assert!(serde_json::to_string(&e).unwrap().contains(if m.starts_with("bases/") { "\"base\"" } else { "\"tag\"" }));
+        }
+        assert!(serde_json::from_str::<ImageEntry>(r#"{"name":"n","pool":"p","manifest":"bases/n"}"#).is_err(), "an entry with no kind field is not read");
+    }
 
     #[test]
     fn parse_blank() {

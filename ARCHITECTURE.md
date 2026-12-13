@@ -918,7 +918,7 @@ basis for dead-node recovery: kill the node holding a mapping, the bytes stay ad
 | Index | Key | S3 location | Resolves a… | Written by |
 |-------|-----|-------------|-------------|------------|
 | **Volume** | volume name | `{db_path}/exports/{name}/export.json` | `volume:<name>` → `(pool, manifests/{name})` | every create/fork/re-attach (`save_export`) |
-| **Image** | image name | `{db_path}/index/images/{name}.json` | `image:<name>` → `(pool, bases/{name})` | bless (HTTP + `glidefs bless` CLI) and `promote-base` (`index_image` / `registry::put_image_entry`) |
+| **Image** | image name | `{db_path}/index/images/{name}.json` | `image:<name>` → `(pool, bases/{name})`; the entry stores its `kind` (`base` or `tag`, CT 3.12) and a read or write of an entry whose kind is not its manifest's (`bases/` prefix) is refused (`ImageEntry::check`); an entry with no `kind` is not read | bless (HTTP + `glidefs bless` CLI) and `promote-base` (`index_image` / `registry::put_image_entry`) |
 | **Snapshot** | `{volume}@{seq}` | `{db_path}/index/snapshots/{id}.json` | `snapshot:<id>` → `(pool, volume, sequence)` | `snapshot_export` (`save_snapshot_entry`) |
 
 A create/fork request carries a logical `from` ref (`FromRef`, `block/registry.rs`); the

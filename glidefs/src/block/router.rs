@@ -1697,6 +1697,7 @@ impl ExportRouter {
 
     /// Persist an image-index entry (idempotent).
     pub async fn save_image_entry(&self, entry: &ImageEntry) -> Result<(), RouterError> {
+        entry.check().map_err(RouterError::Manifest)?;
         let path = self.index_image_path(&entry.name);
         let json = serde_json::to_vec(entry)?;
         crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
@@ -1710,7 +1711,9 @@ impl ExportRouter {
         match self.object_store.get(&path).await {
             Ok(result) => {
                 let data = result.bytes().await?;
-                Ok(Some(serde_json::from_slice(&data)?))
+                let entry: ImageEntry = serde_json::from_slice(&data)?;
+                entry.check().map_err(RouterError::Manifest)?;
+                Ok(Some(entry))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -3508,20 +3511,20 @@ impl ExportRouter {
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
     async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
         use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
-        let entry = ImageEntry {
-            name: name.to_string(),
-            pool: pool.to_string(),
-            manifest: manifest.to_string(),
-        };
+        let entry = ImageEntry::new(name, pool, manifest);
         // The entry never changes kind and a base entry is never replaced (`promote_plan::index_plan`): a base promoted or blessed under a name a tag's
         // entry holds is refused, not written over it.
-        let kind_of = |m: &str| if m.starts_with("bases/") { Kind::Base } else { Kind::Tag };
+        // The existing entry's kind is the one it stores (CT 3.12), not one read off its manifest name.
+        let kind_of = |k: crate::block::registry::ImageKind| match k {
+            crate::block::registry::ImageKind::Base => Kind::Base,
+            crate::block::registry::ImageKind::Tag => Kind::Tag,
+        };
         let existing = self.load_image_entry(name).await?;
         let (ek, same) = match &existing {
             None => (None, false),
-            Some(e) => (Some(kind_of(&e.manifest)), e.pool == pool && e.manifest == manifest),
+            Some(e) => (Some(kind_of(e.kind)), e.pool == pool && e.manifest == manifest),
         };
-        let saved = match index_plan(kind_of(manifest), same, ek) {
+        let saved = match index_plan(kind_of(entry.kind), same, ek) {
             IxPlan::Same => Ok(()),
             IxPlan::Refuse => Err(RouterError::BaseConflict(name.to_string())),
             IxPlan::Create => {
