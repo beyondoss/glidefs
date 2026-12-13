@@ -125,7 +125,7 @@ impl Collector {
     }
 
     fn fresh(boot: u128, quarantine: Vec<Vec<u8>>, pool_drained: bool) -> Collector {
-        let mut gc = gp::Gc::new(P, D, COLLECTOR, boot);
+        let mut gc = gp::Gc::new_one_pass(P, D, COLLECTOR, boot);
         let next = gc.step(Obs::Start { quarantine: quarantine.clone(), pool_drained, buckets: 4 });
         Collector { gc, boot, next: Some(next), tok: None, del: None, verdict: None, deleted: vec![], pool_drained, quarantine }
     }

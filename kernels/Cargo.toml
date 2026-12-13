@@ -9,6 +9,12 @@ description = "GlideFS's pure decision kernels: no I/O, no clock, proven with Ve
 name = "glidefs_kernels"
 
 [features]
+# `Gc::new_one_pass`: a pass collector without the s5.2 two-pass margin. For models and kernel tests; production never enables it.
+gc_one_pass = []
+# `mut_gc_new_without_margin`: `Gc::new` has the margin off, so production gets the one-pass rule (red: `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`).
+mut_gc_new_without_margin = ["gc_one_pass"]
+# `mut_pack_margin_never_goes`: the margin is never met, so a pack never goes: red in Verus on `thm_a_pack_dead_in_two_passes_goes` and in `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`.
+mut_pack_margin_never_goes = []
 default = []
 
 # mut_attempts_off_by_one: see kernels/src/attempts.rs
@@ -834,6 +840,7 @@ mut_pass_ignores_snapshots = []
 vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
+glidefs-kernels = { path = ".", features = ["gc_one_pass"] }
 # The liveness model (tests/gc_hop_live.rs) drives the production kernels under every interleaving of the pass and the forks.
 stateright = "0.31"
 trybuild = "1"
