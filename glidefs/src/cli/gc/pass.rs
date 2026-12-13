@@ -18,6 +18,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
+use glidefs_kernels::ddb_meta::PairVerdict;
 use glidefs_kernels::gc_pass::{Dec, DelKind, Gc, HeadRec, Listed, Next, Obs, PutEnd, Reason, Report};
 use glidefs_kernels::key_grammar::{Fam, parse};
 use object_store::path::Path as ObjectPath;
@@ -87,9 +88,11 @@ pub(super) async fn collect(
     gc.margin = !cfg!(feature = "mut_gc_pass_margin_off");
     let quarantine: Vec<Vec<u8>> = col.quarantine.iter().filter(|k| k.starts_with(&format!("{base}/"))).map(|k| k.as_bytes().to_vec()).collect();
     let mut buckets = 4096usize;
+    // A DynamoDB pool: the pass starts with the pairing check (s10: "at the start of every GC pass"); an S3 pool with the check that `P/store.pair` is absent.
+    let ddb = cs.meta().is_some_and(|m| m.backend() == crate::metastore::dynamo::BACKEND);
     for n in 1..=PASSES_PER_RUN {
         let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default() };
-        let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets).await;
+        let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets, ddb).await;
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
         stats.pass_legacy_snapshots_refused += io.counts.legacy_snapshots.load(Ordering::Relaxed);
         match end {
@@ -118,8 +121,9 @@ pub(super) async fn collect(
 }
 
 /// One pass: the kernel's loop. Everything the pass decides comes out of `Gc::step`.
-pub(super) async fn run_pass(gc: &mut Gc, io: &Io<'_>, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize) -> End {
-    let mut next = gc.step(Obs::Start { quarantine, pool_drained, buckets });
+pub(super) async fn run_pass(gc: &mut Gc, io: &Io<'_>, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize, ddb: bool) -> End {
+    let start = if ddb { Obs::StartDdb { quarantine, pool_drained, buckets } } else { Obs::Start { quarantine, pool_drained, buckets } };
+    let mut next = gc.step(start);
     loop {
         match next {
             Next::Done { report } => return End::Done(report),
@@ -170,10 +174,21 @@ impl Io<'_> {
             }
             Next::Get { key } => self.get(key).await,
             Next::Head { key } => self.head(key).await,
-            Next::PairCheck => unreachable!("the DynamoDB pairing check is answered by the DynamoDB pass (Obs::StartDdb is never sent here)"),
+            Next::PairCheck => self.pair_check().await,
             n @ Next::Delete { .. } => self.send_delete(n).await,
             Next::Done { .. } | Next::NoVerdict { .. } => unreachable!("the loop ends at Done and NoVerdict"),
         }
+    }
+
+    /// The pairing check of a DynamoDB pool: the backend's `ddb_meta::pair_verdict` over a fresh DescribeTable and both sentinel copies. A pool whose
+    /// store has no pairing is not paired (never `Paired` by default).
+    async fn pair_check(&self) -> Obs {
+        let v = match self.cs.meta() {
+            Some(_) if cfg!(feature = "mut_gc_pass_pair_is_paired") => PairVerdict::Paired,
+            Some(m) => m.pairing().await.unwrap_or(PairVerdict::Unpaired),
+            None => PairVerdict::Unknown,
+        };
+        Obs::PairVerdict { v }
     }
 
     /// The pass record: its body is its own key, so a re-GET after an ambiguous PUT can tell it is ours.

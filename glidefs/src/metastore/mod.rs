@@ -24,7 +24,7 @@ pub mod probe;
 #[cfg(test)]
 mod s3_stub_tests;
 #[cfg(test)]
-mod dynamo_tests;
+pub(crate) mod dynamo_tests;
 
 pub use objects::{CondDelete, CreateOnlyMultipart};
 #[cfg(any(test, feature = "test-utils"))]
@@ -125,6 +125,12 @@ pub trait MetaStore: Send + Sync {
     async fn before_grant(&self) -> Result<()> {
         Ok(())
     }
+    /// The backend's pairing check as a collector's pass asks it (DESIGN-v5.1 s10: "at the start of every GC pass"): `Some(verdict)` of
+    /// `ddb_meta::pair_verdict` over a fresh DescribeTable and both sentinel copies; `None` for a backend with no table to pair (S3 Standard: the
+    /// pass checks that `P/store.pair` is absent).
+    async fn pairing(&self) -> Option<glidefs_kernels::ddb_meta::PairVerdict> {
+        None
+    }
 }
 
 /// One pool's view of the daemon's metadata store: every key lives under `scope/`, so pools that share one store (one DynamoDB table, one
@@ -176,6 +182,9 @@ impl MetaStore for Scoped {
     }
     async fn before_grant(&self) -> Result<()> {
         self.store.before_grant().await
+    }
+    async fn pairing(&self) -> Option<glidefs_kernels::ddb_meta::PairVerdict> {
+        self.store.pairing().await
     }
 }
 
