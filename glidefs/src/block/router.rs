@@ -3475,6 +3475,20 @@ impl ExportRouter {
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
         self.refuse_tag_of_export(name, tag).await?;
+        // A tag is a manifest nobody CASes: only the volume's holder may name one. Mutant `mut_tag_unconditional` skips the question.
+        if !cfg!(feature = "mut_tag_unconditional") {
+            if let Some(handle) = cache.head_handle() {
+                let (g, l) = cache.held_token();
+                let held = glidefs_kernels::fence_kernel::compose_token(g, l);
+                match handle.holds(held).await {
+                    Ok(()) => {}
+                    Err(crate::head::Error::Fenced { .. }) => {
+                        return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
+                    }
+                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                }
+            }
+        }
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
         // No index entry: a tag is a movable manifest and never a create source (`resolve_source`), so no `index/images/{tag}` is written
         // (the entry of a detach's tag of the volume's own name was the "self-tag").

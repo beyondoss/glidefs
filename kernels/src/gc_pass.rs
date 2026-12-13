@@ -17,12 +17,12 @@
 //! * A snapshot object is removed (object first, then its tomb) only when it is persistent (its tomb or its incarnation's tomb is in THIS pass's
 //!   `s/` listing) and the set of open records recorded when it was first seen persistent has no member in this pass's phase-4 listing (s9.4).
 //! * An incarnation tomb is deleted only when this pass's `s/` listing has no key under that incarnation.
-//! * With `margin` on (s5.2, until M3 is green with the one-pass feature) a pack is deleted only if the last pass of this process was complete and found it dead too
+//! * With `margin` on (always, in [`Gc::new`]; s5.2, until M3 is green with the one-pass feature) a pack is deleted only if the last pass of this process was complete and found it dead too
 //!   (`prev`); a pass that decides nothing clears `prev`, and a process restart starts with none (later, never earlier).
 //! * A pass that decides nothing deletes its own record (so it does not block removals until the next boot) and reports why.
 //!
 //! Scope of this kernel (S3 Standard): the DynamoDB spill re-read (s9.6) and the `ETag` memo (a pass re-GETs every root) are not here; an
-//! unreadable root without an operator quarantine is [`Reason::GetErr`] for the whole pool (s5.4). The two-pass margin is `margin` and `prev`; the caller only turns it on and runs two passes.
+//! unreadable root without an operator quarantine is [`Reason::GetErr`] for the whole pool (s5.4). The two-pass margin is `margin` and `prev`; it is always on in [`Gc::new`] (s5.2 forbids the one-pass rule in production), the caller runs two passes.
 
 use crate::ddb_meta::{HeadNow, PairVerdict, Spill, after_404};
 use crate::key_grammar::{Fam, KeyArgs, Parsed, build, parse};
@@ -265,7 +265,9 @@ pub struct Gc {
     pub a_gens: Vec<Vec<Vec<u8>>>,
     /// The two-pass margin (s5.2: "until M3 is green with the one-pass feature, production requires two consecutive complete passes of the same
     /// collector"). On: a pack is deleted only if it was also dead in the last pass of this process, and that pass completed.
-    pub margin: bool,
+    /// [`Gc::new`] sets [`Margin::On`] and `Margin::Off` does not exist without the feature `gc_one_pass` (models and kernel tests only), so
+    /// production cannot express the one-pass rule s5.2 forbids.
+    pub margin: Margin,
     /// The `p/` and `m/` keys the last COMPLETE pass of this process found dead (and not held); empty after any pass that decided nothing.
     pub prev: KeyMap<()>,
     /// This pass's dead keys, collected at the decision; becomes `prev` when the pass is done.
@@ -411,10 +413,40 @@ pub open spec fn dead_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap
     crate::pack_window::dead(kk, named.has(k), head_f(heads, kk.vol))
 }
 
+/// The two-pass margin of s5.2. Production has only `On`: `Off` (one complete pass licenses a delete) exists under `gc_one_pass`, for models and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Margin {
+    On,
+    #[cfg(feature = "gc_one_pass")]
+    Off,
+}
+
+/// The two-pass margin (s5.2): with it on, the key was dead in the last complete pass too.
+#[cfg(not(feature = "mut_pack_margin_never_goes"))]
+pub open spec fn margin_f(margin: Margin, prev: KeyMap<()>, k: Seq<u8>) -> bool {
+    margin is On ==> prev.has(k)
+}
+
+/// `mut_pack_margin_never_goes`: the margin is never met, so a pack never goes (safe, and red under [`thm_a_pack_dead_in_two_passes_goes`]).
+#[cfg(feature = "mut_pack_margin_never_goes")]
+pub open spec fn margin_f(margin: Margin, prev: KeyMap<()>, k: Seq<u8>) -> bool {
+    !(margin is On)
+}
+
 /// A pack key may go: dead over what this pass read, and (margin on) dead in the last complete pass too.
-pub open spec fn pack_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, margin: bool, prev: KeyMap<()>, k: Seq<u8>) -> bool {
+pub open spec fn pack_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, margin: Margin, prev: KeyMap<()>, k: Seq<u8>) -> bool {
     &&& dead_f(p, d, named, heads, k)
-    &&& (margin ==> prev.has(k))
+    &&& margin_f(margin, prev, k)
+}
+
+/// Liveness partner of the margin refusal in `decide_packs` (s5.2). A pack no root names (`dead_f`: no name, no head that may name it) that the last
+/// complete pass also found dead (`prev`) is licensed with the margin ON, so the refusal is never permanent: a pack dead in one complete pass is
+/// licensed in the next. No bound on the pack's age or the number of keys. Fairness axiom: passes keep running and the roots stay unnamed
+/// (a root that names it again makes it not dead, which is the safety side). The pass-to-pass step is `on_del_rec`'s ensures: a pass that ends `Done` leaves `prev == dead_now` (the keys it found dead).
+pub proof fn thm_a_pack_dead_in_two_passes_goes(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, prev: KeyMap<()>, k: Seq<u8>)
+    requires dead_f(p, d, named, heads, k), prev.has(k),
+    ensures pack_f(p, d, named, heads, Margin::On, prev, k),
+{
 }
 
 pub open spec fn persistent_f(tomb_set: KeyMap<()>, inc_set: KeyMap<()>, k: Seq<u8>) -> bool {
@@ -620,7 +652,10 @@ impl Gc {
             },
             a_gen: KeyMap::new(1),
             a_gens: Vec::new(),
-            margin: false,
+            #[cfg(not(feature = "mut_gc_new_without_margin"))]
+            margin: Margin::On,
+            #[cfg(feature = "mut_gc_new_without_margin")]
+            margin: Margin::Off,
             prev: KeyMap::new(1),
             dead_now: KeyMap::new(1),
         }
@@ -1508,6 +1543,17 @@ impl Gc {
         }
     }
 
+    /// The two-pass margin is met for `k`: off, or `k` was dead in the last complete pass.
+    fn margin_met(&self, k: &[u8]) -> (r: bool)
+        requires self.prev.wf(),
+        ensures r == margin_f(self.margin, self.prev, k@),
+    {
+        #[cfg(not(feature = "mut_pack_margin_never_goes"))]
+        { match self.margin { Margin::On => self.prev.contains(k), #[cfg(feature = "gc_one_pass")] Margin::Off => true } }
+        #[cfg(feature = "mut_pack_margin_never_goes")]
+        { match self.margin { Margin::On => false, #[cfg(feature = "gc_one_pass")] Margin::Off => true } }
+    }
+
     /// A candidate's volume and incarnation are held by an operator quarantine.
     fn held(&self, vol: &[u8], inc: u128) -> (r: bool) {
         let mut i: usize = 0;
@@ -1578,7 +1624,7 @@ impl Gc {
                 if dead && !self.held(vol, r.inc) {
                     self.dead_now.insert(bytes(k), ());
                 }
-                if dead && !self.held(vol, r.inc) && (!self.margin || cfg!(feature = "mut_pass_margin_ignored") || self.prev.contains(k)) {
+                if dead && !self.held(vol, r.inc) && (cfg!(feature = "mut_pass_margin_ignored") || self.margin_met(k)) {
                     proof {
                         let kk = crate::key_grammar::key_of(self.p@, self.d@, k@);
                         assert(kk.vol =~= vol@);
@@ -2016,7 +2062,7 @@ impl Gc {
 
     fn on_del_rec(&mut self, obs: Obs) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
-        ensures final(self).wf(),
+        ensures final(self).wf(), (obs is Deleted) ==> (forall|k: Seq<u8>| final(self).prev.has(k) == old(self).dead_now.has(k)),
     {
         match obs {
             Obs::Deleted { failed } => {
@@ -2050,3 +2096,14 @@ fn bytes_vec(v: &Vec<Vec<u8>>) -> (r: Vec<Vec<u8>>)
 }
 
 } // verus!
+
+#[cfg(feature = "gc_one_pass")]
+impl Gc {
+    /// A collector with the margin off: one complete pass licenses a delete (the rule s5.2 forbids until M3 is green with the one-pass feature).
+    /// Models and kernel tests only: production's `Gc::new` has the margin on and there is no way to turn it off.
+    pub fn new_one_pass(p: &[u8], d: &[u8], collector: &[u8], boot: u128) -> Gc {
+        let mut g = Gc::new(p, d, collector, boot);
+        g.margin = Margin::Off;
+        g
+    }
+}

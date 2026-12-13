@@ -116,7 +116,7 @@ fn pass(gc: &mut Gc, st: &mut Store, quarantine: Vec<Vec<u8>>, pool_drained: boo
 }
 
 fn fresh() -> Gc {
-    Gc::new(P, D, b"coll1", 1)
+    Gc::new_one_pass(P, D, b"coll1", 1)
 }
 
 /// `mut_dead_ignores_named`: a pack a head names stays; one nothing names (and no head holds pending) goes.
@@ -314,9 +314,7 @@ fn answer(n: &Next, mut st: Store) -> (Obs, Store) {
 }
 
 fn margin_gc() -> Gc {
-    let mut gc = fresh();
-    gc.margin = true;
-    gc
+    Gc::new(P, D, b"coll1", 1)
 }
 
 /// `mut_pass_margin_ignored`: with the margin on (s5.2, two consecutive complete passes), a pack found dead for the first time stays, and goes in
