@@ -187,6 +187,25 @@ impl From<ExportInfo> for ExportInfoResponse {
     }
 }
 
+/// `GET /api/heads`: the heads a holder holds.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeadsResponse {
+    pub heads: Vec<HeadRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeadRow {
+    pub name: String,
+    pub ver: u64,
+    /// `creating | live | purging`.
+    pub life: String,
+    /// `<node_id>:<incarnation>`, decimal u64s (as the PUT's `holder`).
+    pub holder: String,
+    pub class: String,
+    /// Something was committed, cut or indexed under it.
+    pub written: bool,
+}
+
 /// Response for list exports.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListExportsResponse {
@@ -1126,6 +1145,41 @@ where
     }
 
     let response = match (method.clone(), path_parts.as_slice()) {
+        // GET /api/heads?pool=&node= - the heads of a pool that `node` (a u64 node id) holds. One LIST of the pool's head store and one GET per
+        // head, no index (T4.14 r17). Reads only; a store failure is 503 `retry_later`, never a short answer.
+        (Method::GET, ["api", "heads"]) => {
+            let q = record_query(&uri);
+            let node = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).find(|(k, _)| k == "node").and_then(|(_, v)| v.parse::<u64>().ok());
+            match (q.pool.as_deref().filter(|p| valid_pool(p)), node) {
+                (None, _) => error_response(StatusCode::BAD_REQUEST, "missing_pool: GET /api/heads takes ?pool=<pool>&node=<node_id>"),
+                (_, None) => error_response(StatusCode::BAD_REQUEST, "missing_node: GET /api/heads takes ?pool=<pool>&node=<node_id> (decimal u64)"),
+                (Some(pool), Some(node)) => match router.heads_held_by(pool, node).await {
+                    Ok(rows) => json_response(
+                        StatusCode::OK,
+                        &HeadsResponse {
+                            heads: rows
+                                .into_iter()
+                                .map(|h| HeadRow {
+                                    name: h.name,
+                                    ver: h.ver,
+                                    life: format!("{:?}", h.life).to_lowercase(),
+                                    holder: format!("{}:{}", (h.holder >> 64) as u64, h.holder as u64),
+                                    class: match h.class {
+                                        crate::head::HeadClass::Instance => "instance",
+                                        crate::head::HeadClass::DataVolume => "data_volume",
+                                        crate::head::HeadClass::NodeScoped => "node_scoped",
+                                    }
+                                    .to_string(),
+                                    written: h.written,
+                                })
+                                .collect(),
+                        },
+                    ),
+                    Err(e) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("retry_later: {e}")),
+                },
+            }
+        }
+
         // GET /api/exports - List all exports
         (Method::GET, ["api", "exports"]) => {
             let exports = router.list_exports().await;
@@ -3196,6 +3250,26 @@ mod tests {
         request_raw(&router, Method::PUT, "/api/exports/vol1?intent=create&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
         let resp = request_raw(&router, Method::GET, "/api/resolve/vol1", None).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `GET /api/heads?pool=&node=` lists exactly the heads that node holds, with their holder and class; a missing pool or node is 400.
+    #[tokio::test]
+    async fn the_heads_route_lists_the_heads_a_node_holds() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let a = body_json(request_raw(&router, Method::PUT, "/api/exports/va?intent=create&holder=1:7&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let b = body_json(request_raw(&router, Method::PUT, "/api/exports/vb?intent=create&holder=2:9&class=node_scoped", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let pool = a["pool"].as_str().unwrap().to_string();
+        assert_eq!(b["pool"].as_str().unwrap(), pool, "the two volumes share the default pool");
+        let got = body_json(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}&node=1"), None).await).await;
+        let rows = got["heads"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{got}");
+        assert_eq!((rows[0]["name"].as_str(), rows[0]["holder"].as_str(), rows[0]["class"].as_str()), (Some("va"), Some("1:7"), Some("instance")));
+        assert_eq!(rows[0]["written"], false);
+        let got = body_json(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}&node=2"), None).await).await;
+        assert_eq!(got["heads"][0]["class"], "node_scoped");
+        assert_eq!(request_raw(&router, Method::GET, "/api/heads?node=1", None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}"), None).await.status(), StatusCode::BAD_REQUEST);
     }
 
     /// Wraps `InMemory` and fails `put_opts` when armed. Used to simulate
