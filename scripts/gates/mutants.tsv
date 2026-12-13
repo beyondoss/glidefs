@@ -41,7 +41,6 @@ mut_c2_never_resumes	-	kernels	-
 mut_c2_purge_keeps_strand	-	kernels	-
 mut_c2_resume_done	-	kernels	-
 mut_c2_today	claimed	kernels	GATES-1
-mut_cache_serves_unchecked	-	kernels	-
 mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
 mut_checkpoint_failure_uncounted	-	glidefs:a_failed_scheduler_checkpoint_is_counted	-
 mut_child_live_before_recheck	y	kernels	-
@@ -453,6 +452,14 @@ mut_create_retry_adopts_other	y	kernels	-
 mut_scratch_reclaim_unexpired	y	glidefs:a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused	-
 mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
 mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-
+mut_cache_serves_without_revalidation	y	glidefs:a_changed_base_is_refetched_on_a_warm_node	DESIGN-v5.2 T5.5
+mut_cache_keeps_on_200	y	glidefs:a_changed_base_is_refetched_on_a_warm_node	DESIGN-v5.2 T5.5
+mut_cli_bless_repoints	-	glidefs:a_bless_into_another_pool_is_refused	DESIGN-v5.2 T1.6
+mut_entry_base_deletable	y	kernels	DESIGN-v5.2 T1.9 (production test a_live_base_survives_every_command lands with the wiring)
+mut_stage_unconditioned	y	kernels	DESIGN-v5.2 T1.9
+mut_promote_over_claim	y	kernels	DESIGN-v5.2 T1.5
+mut_base_fork_creating	-	glidefs:a_base_fork_is_born_live	DESIGN-v5.2 T1.6
+mut_born_live_without_base_entry	-	glidefs:a_bases_manifest_name_is_refused	DESIGN-v5.2 T1.6
 mut_gc_pass_margin_off	-	glidefs:the_first_pass_of_a_run_deletes_nothing	-
 mut_gc_pass_memo_off	-	glidefs:a_second_pass_over_an_unchanged_pool_reads_no_root_it_read_before	-
 mut_gc_pass_memo_ignores_change	-	glidefs:a_root_that_changed_between_passes_is_read_again	-

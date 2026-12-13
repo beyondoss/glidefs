@@ -171,7 +171,6 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         .context("Failed to open pack index cache")?,
     );
 
-    let db_path_for_prewarm = db_path.clone();
     let router = Arc::new(
         ExportRouter::new(crate::block::router::RouterConfig {
             object_store: Arc::clone(&object_store),
@@ -187,7 +186,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             ublk_max_devices: settings.ublk_max_devices(),
             nbd_dead_conn_timeout: nbd_config.nbd_dead_conn_timeout(),
             max_exports: nbd_config.max_exports(),
-            manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: settings.profile.clone(),
         })
         .await
@@ -225,11 +224,6 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             let total = discovered.len();
             info!("Found {} local export(s), recovering in parallel...", total);
 
-            let s3_prefixes: std::collections::HashSet<String> = discovered
-                .iter()
-                .map(|c| format!("{}/exports/{}", &db_path_for_prewarm, c.s3_prefix()))
-                .collect();
-
             let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(discovered)
                 .map(|config| {
                     let router = Arc::clone(&router);
@@ -240,10 +234,6 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
                 .await;
             let count = fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
             info!("Discovered {}/{} export(s) from S3", count, total);
-
-            for prefix in &s3_prefixes {
-                router.prewarm_base_caches(prefix).await;
-            }
 
             count
         }

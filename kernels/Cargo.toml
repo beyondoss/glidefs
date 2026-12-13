@@ -43,10 +43,15 @@ mut_m2_today = []
 # A conflict adopts another writer's version: `a_foreign_version_is_a_conflict_not_adopted`.
 mut_adopt_foreign = []
 mut_ambiguous_not_landed = []
-# A cached manifest is served without asking the store: `a_cached_manifest_is_served_only_at_the_stores_etag`.
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
-mut_cache_serves_unchecked = []
+# cache_kernel: a cached base is used whatever the store answered / a body does not replace the entry (see kernels/src/cache_kernel.rs).
+mut_cache_serves_without_revalidation = []
+mut_cache_keeps_on_200 = []
+# base_entry: see kernels/src/base_entry.rs
+mut_entry_base_deletable = []
+mut_stage_unconditioned = []
+mut_promote_over_claim = []
 
 # manifest_publish (K7, head register conflict rows, design v5.1 s4.3, F1)
 # SlotLost on every equal-token foreign commit (v5's rule): `a_second_equal_token_commit_is_a_live_peer`.
