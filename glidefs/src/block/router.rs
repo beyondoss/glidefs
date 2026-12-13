@@ -10999,7 +10999,7 @@ mod tests {
     /// An object store for the fork's failure ends. Each knob is a count of faults left to inject, on the child's manifest
     /// (`.../h/{h}/child`) unless noted:
     /// * `land_then_fail`: the next PUTs land and answer with an error (a 503 whose PUT was applied);
-    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's manifest is deleted (the source changed before the recheck);
+    /// * `vanish_source_on_child_put`: after the child's PUT lands, the source's snapshot (the fork's source) is deleted (the source changed before the recheck);
     /// * `fail_source_head`: the recheck's HEAD of the source (`.../h/{h}/src`) fails once the child is in the store;
     /// * `fail_child_deletes`, `fail_child_gets`: the next deletes / GETs of the child fail.
     /// The object keys of the fork tests' heads: the child's and the source's (both live in the source's pool `test/exports/src`).
@@ -11049,7 +11049,11 @@ mod tests {
             if child && put.is_ok() {
                 self.child_in_store.store(true, Ordering::SeqCst);
                 if Self::take(&self.vanish_source_on_child_put) {
-                    self.inner.delete(&Path::from(src_head_key())).await.unwrap();
+                    use futures::TryStreamExt;
+                    let cut: Vec<object_store::ObjectMeta> = self.inner.list(Some(&Path::from("test/exports/src/s"))).try_collect().await.unwrap();
+                    for m in cut {
+                        self.inner.delete(&m.location).await.unwrap();
+                    }
                 }
                 if Self::take(&self.land_then_fail) {
                     return Err(Self::injected("503 SlowDown: the PUT was applied"));
@@ -11195,7 +11199,7 @@ mod tests {
         let failed = router.create_export(fork_child_config(), false, Some("src"), src_cut(&router).await).await;
         assert!(matches!(failed, Err(RouterError::ForkSourceChanged { .. })), "{failed:?}");
         let mut expected = before.clone();
-        expected.remove(&src_head_key());
+        expected.retain(|k| !k.contains("/s/"));
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
     }
 
